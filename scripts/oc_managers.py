@@ -22,8 +22,9 @@ Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them wi
     their Conductor, a helper its lead); a conversation known not to be a Manager never acts as one (its --session)
   · refused: a closed sub-session or an older primary steered by anyone else (a sub-session is shown the command to
     steer the current Manager instead); a folded page (it cannot be reopened); yourself; an unknown sender or target
-The Manager on duty (bare `oc.sh steer --manager`, current_target): the program inbox (an open sub-session whose page
-carries #mgr-inbox; the newest if several), else the current primary; neither reachable → refused, nothing sent.
+The Manager on duty (bare `oc.sh steer --manager`, current_target): the program inbox (an open sub-session of any primary
+whose page carries #mgr-inbox; several: the most recent by session number, with a warning; a closed page never), else
+the current primary, saying no inbox is open; neither reachable → refused, nothing sent.
 """
 from __future__ import annotations
 
@@ -328,6 +329,10 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
         sessions.append(attach({"id": p["id"], "kind": "sub", "state": p["state"], "parent": p["parent"],
                                 "page": p["page"], "page_uuid": p["uuid"], "topic": p["topic"],
                                 "inbox": bool(p.get("inbox"))}))
+    stale = [p["id"] for p in pages if p["state"] == "closed" and p.get("inbox")]
+    if stale:
+        notes.append(f"🔚 closed {', '.join(stale)} still carr{'ies' if len(stale) == 1 else 'y'} #{INBOX_TAG}: never "
+                     "the inbox while closed, but reopened it would be (take the tag off its page)")
     me, how = (norm(session), "--session") if session else (None, None)
     if not me and caller.get("manager") and len(caller.get("numbers") or []) == 1:
         me, how = caller["numbers"][0], f"its own conversation {caller['conversation']}"
@@ -508,35 +513,56 @@ def steer_command(target: str, sender: str | None, file: str | None = None, rule
             + f" --file {shlex.quote(file or 'steer.md')} {'--rules' if rules else '--asks'}")
 
 
+def recency(sid: str) -> tuple[int, str]:
+    """A session number's place in time: the higher Manager-Session number, then the later letter (1000-a > 999-z)."""
+    nnn, letter = parse_session_id(sid)
+    return int(nnn), letter or ""
+
+
 # @beacon[
 #   id=oc-managers@current_target,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the program inbox (an open sub-session whose page carries #mgr-inbox, the newest if several, skipped when its conversation is missing) → the current primary's conversation → nobody (id None, with why and the fallback: decide by the HALT table, or HALT as before; nothing sent). A Manager sender skips the inbox. `oc.sh managers` prints it as `Programs ask:`.,
+#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the program inbox (an open sub-session whose page carries #mgr-inbox, of any primary; several → the most recent by session number, with a warning naming the others; one whose conversation is missing is skipped) → the current primary's conversation, saying plainly that no inbox is open → nobody (id None, with why and the fallback: decide by the HALT table, or HALT as before; nothing sent). A closed page is never the inbox. A Manager sender skips the inbox. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
 # ]
 def current_target(state: dict, *, manager: bool = False) -> dict:
-    """→ {id, conversation, how, why}. id None: no Manager can be reached now (`why` says so and ends with the
-    fallback). `manager`: the sender is a Manager, for whom `current` is the current primary."""
+    """→ {id, conversation, how, why, warnings}. id None: no Manager can be reached now (`why` says so and ends with
+    the fallback). `warnings`: several open inboxes (the most recent takes the questions). `manager`: the sender is a
+    Manager, for whom `current` is the current primary."""
+    warnings: list[str] = []
+
     def none(why):
-        return {"id": None, "conversation": None, "how": "", "why": f"no current Manager can be reached now ({why}): "
-                                                                     f"{UNREACHED}"}
+        return {"id": None, "conversation": None, "how": "", "warnings": warnings,
+                "why": f"no current Manager can be reached now ({why}): {UNREACHED}"}
 
     if state.get("current") is None:
         return none("the current Manager is UNKNOWN: the Manager Sessions Dock could not be read")
-    sessions, missing = state.get("sessions") or [], []
+    sessions, missing, chosen = state.get("sessions") or [], [], None
     if not manager:
         inboxes = sorted((s for s in sessions if s["kind"] == "sub" and s["state"] == "open" and s.get("inbox")),
-                         key=lambda s: parse_session_id(s["id"]), reverse=True)
+                         key=lambda s: recency(s["id"]), reverse=True)
         for s in inboxes:
             if s["conversation"]:
-                return {"id": s["id"], "conversation": s["conversation"], "why": "",
-                        "how": f"the program inbox, sub-session {s['id']} (#{INBOX_TAG})"}
+                chosen = s
+                break
             missing.append(f"the inbox {s['id']} has no conversation")
+        if len(inboxes) > 1:
+            others = [s["id"] for s in inboxes if s is not chosen]
+            warnings.append(f"several inboxes: {len(inboxes)} open sub-sessions carry #{INBOX_TAG} "
+                            f"({', '.join(s['id'] for s in inboxes)}). "
+                            + (f"The most recent, {chosen['id']}, takes the programs' questions; "
+                               f"{', '.join(others)} get{'s' if len(others) == 1 else ''} none until "
+                               f"{'it closes or takes' if len(others) == 1 else 'each closes or takes'} the tag off "
+                               "its page" if chosen else "None has a conversation"))
+        if chosen:
+            return {"id": chosen["id"], "conversation": chosen["conversation"], "why": "", "warnings": warnings,
+                    "how": f"the program inbox, sub-session {chosen['id']} (#{INBOX_TAG})"}
     primary = next((s for s in sessions if s["kind"] == "primary"), None)
     if primary and primary["conversation"]:
-        return {"id": primary["id"], "conversation": primary["conversation"], "why": "",
-                "how": "the current primary" + ("" if manager or missing else ", no inbox open")
-                       + (f" ({'; '.join(missing)})" if missing else "")}
+        return {"id": primary["id"], "conversation": primary["conversation"], "why": "", "warnings": warnings,
+                "how": "the current primary" + ("" if manager else
+                                                f", as no inbox can be reached ({'; '.join(missing)})" if missing
+                                                else f", as no inbox is open (no open sub-session carries #{INBOX_TAG})")}
     return none("; ".join(missing + [f"no conversation carries Manager-Session-{state['current']}, the newest "
                                      "Manager-Session Dock (a new Manager Session opening?)"]))
 
@@ -599,6 +625,7 @@ def render(state: dict) -> str:
     ask = state.get("programs_ask") or current_target(state)
     lines.append(f"Programs ask: Manager-Session-{ask['id']}, {ask['how']} · {describe(ask['conversation'])} "
                  "(bare `oc.sh steer --manager`)" if ask["id"] else f"Programs ask: nobody: {ask['why']}")
+    lines.extend(f"  ⚠️  {w}" for w in ask.get("warnings") or [])
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(

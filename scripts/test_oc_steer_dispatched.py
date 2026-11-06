@@ -307,15 +307,18 @@ def test_a_conductor_steer_is_recorded_in_working_notes(env, monkeypatch):
 
 # ------------------------------------------------------------------------------------ a program asking the Manager
 
-def manager_world(env, monkeypatch, who, inbox=True):
-    """OpenCode Manager conversations for 260 (the current primary) and 260-a (open; the inbox when `inbox`)."""
+def manager_world(env, monkeypatch, who, inbox=True, second=False):
+    """OpenCode Manager conversations for 260 (the current primary) and 260-a (open; the inbox when `inbox`); `second`
+    adds 260-b, open and also tagged #mgr-inbox."""
     mgrs = {n: {"id": f"ses_mgr0000000000000{n.replace('-', '')}", "agent": "manager", "title": f"Manager-Session-{n}",
-                "time": {"created": 1, "updated": 2}} for n in ("260", "260-a")}
+                "time": {"created": 1, "updated": 2}} for n in ("260", "260-a") + (("260-b",) if second else ())}
     env.sessions = list(mgrs.values())
     convs = {m["id"]: {"id": m["id"], "backend": "opencode", "numbers": [n], "title": m["title"], "status": "idle",
                        "busy": False, "active_at": 2} for n, m in mgrs.items()}
-    page = "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch" + (" #mgr-inbox" if inbox else "")
-    state = oc_managers.assemble((260, {"uuid": "dock-260"}), oc_managers.pages_of([{"name": page, "uuid": "u-a"}]),
+    pages = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch" + (" #mgr-inbox" if inbox else ""),
+              "uuid": "u-a"}] + ([{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board — halt watch #mgr-inbox",
+                                   "uuid": "u-b"}] if second else [])
+    state = oc_managers.assemble((260, {"uuid": "dock-260"}), oc_managers.pages_of(pages),
                                  convs, {"claude": True, "opencode": True}, who)
 
     async def fixed(**k):
@@ -350,10 +353,25 @@ def test_bare_manager_from_a_conductor_reaches_the_inbox_labelled_and_always_rec
 def test_with_no_inbox_a_conductor_reaches_the_primary_and_a_dry_run_sends_nothing(env, monkeypatch):
     mgrs = manager_world(env, monkeypatch, CONDUCTOR, inbox=False)
     code, out = ask_manager(env, dry_run=True)
-    assert code == 0 and "DRY RUN" in out and "the Manager on duty: the current primary, no inbox open" in out
+    assert code == 0 and "DRY RUN" in out
+    assert ("conversation: the Manager on duty: the current primary, as no inbox is open (no open sub-session carries "
+            "#mgr-inbox)") in out
     assert env.sent == [] and env.recorded == []
     code, out = steer(env, program=None, manager="260", rules=False, asks=True, session=None)
     assert code == 0 and env.sent[0][0] == mgrs["260"]["id"]
+
+
+def test_several_inboxes_the_most_recent_takes_it_and_the_steer_shows_the_warning(env, monkeypatch):
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR, second=True)
+    code, out = ask_manager(env, dry_run=True)
+    assert code == 0 and "DRY RUN" in out and env.sent == []
+    assert "the Manager on duty: the program inbox, sub-session 260-b (#mgr-inbox)" in out
+    assert ("  ⚠️  several inboxes: 2 open sub-sessions carry #mgr-inbox (260-b, 260-a). The most recent, 260-b, takes "
+            "the programs' questions; 260-a gets none until it closes or takes the tag off its page") in out
+    code, out = ask_manager(env)
+    assert code == 0 and env.sent[0][0] == mgrs["260-b"]["id"] and "several inboxes" in out
+    code, out = steer(env, program=None, manager="260-a", rules=False, asks=True, session=None)   # by number: no warning
+    assert code == 0 and env.sent[-1][0] == mgrs["260-a"]["id"] and "several inboxes" not in out
 
 
 def test_what_a_program_may_not_send_a_manager(env, monkeypatch):

@@ -83,9 +83,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       Conductor is shown the exact command to steer the current Manager instead), a folded page, yourself, an unknown
       sender or target, a --session from a conversation known not to be a Manager (a borrowed stamp)
     Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the program inbox (an
-    open sub-session tagged #mgr-inbox), else the current primary (a Manager sender: the current primary); none →
-    refused with the fallback, nothing sent. A Manager sender is the --session stamp (else .oc_config.json, which a
-    sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
+    open sub-session tagged #mgr-inbox; several: the most recent, with a warning in the header), else the current
+    primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. A Manager
+    sender is the --session stamp (else .oc_config.json, which a sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
     `Manager-Session-X asks: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
     `Conductor -NNN of [ap:P] asks: … (from Conductor -NNN of [ap:P], not Dan; reply with oc.sh steer "[ap:P]")`;
     --rules only relays an actual ruling of Dan's (`Dan rules: … (relayed by Manager-Session-X; …)`), --rules --under
@@ -1020,7 +1020,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, asks only, at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, asks only, at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1043,6 +1043,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 
     current = str(handle or "").strip().lower() in ("current", "")
     sender = note = None
+    warnings: list[str] = []
     if non:
         if args.session is not None:
             return refused(oc_managers.sender_identity(state, args.session, "--session")[1])
@@ -1059,6 +1060,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         if duty["id"] is None:
             return refused(duty["why"], sender=sender)
         tid, conv, why = duty["id"], duty["conversation"], f"the Manager on duty: {duty['how']}"
+        warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
     rule = oc_managers.steer_rule(state, sender, tid, who=who if non else None) if tid and (sender or non) else None
@@ -1083,7 +1085,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     origin = (f"{who['label']} ({who['kind']}, not a Manager)" if non
               else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
     header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← {origin}",
-              f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else [])
+              f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else []) + [f"⚠️  {w}" for w in warnings]
     if non:
         args.record = True   # a program's question to a Manager is always recorded
     record_parent = record_where = None

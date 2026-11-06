@@ -508,7 +508,9 @@ Archive version 3 keeps what version 2 dropped:
   a queued task notification. Each is a user turn whose `id` is the input's own
   uuid (`source_uuid`, the id the host's live rows star it by) and whose `origin`
   says what the transcript tells: `queued` (a prompt sent mid-turn; on a Manager,
-  Dan's), `steer` (it opens with `oc_steer`'s `Dan rules:` / `Dan asks:`),
+  Dan's), `steer` (it opens with one of `oc_steer`'s heads: `Dan rules:` /
+  `Dan asks:`, `Manager-Session-NNN asks:`, `Conductor -NNN of [ap:P] asks:`,
+  `worker on [ap:S] asks:` …, `oc_history.STEER_HEAD`),
   `relay` (the transcript names another origin, e.g. a coordinator) or
   `task-notification`. Other attachments stay dropped. Every turn version 2 kept
   keeps its `id`; later turns' `seq` moves on by the turns inserted before them.
