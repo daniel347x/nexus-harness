@@ -211,7 +211,8 @@ def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
     from oc_running import is_manager_session
     session = oc_session(sid)
     if is_manager_session(session):
-        raise Refused(f"{sid} is a Manager conversation: Dan writes to it through the pane, never a script")
+        raise Refused(f"{sid} is a Manager conversation: only `oc.sh steer --manager` reaches one, under the steering "
+                      "rules (`oc.sh managers`)")
     ok, status = oc_status()
     state = ("busy (read at its next step boundary)" if sid in status else "idle") if ok else "status unknown"
     code, item = oc_prompt(sid, message, delivery="steer")

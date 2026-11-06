@@ -126,6 +126,34 @@ def test_a_conductor_is_still_steered_as_a_conductor(env):
     assert env.resumed == [(PROG, {'halted_only': True})]
 
 
+def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch):
+    import oc_common
+    import oc_managers
+    mgr = {"id": "ses_mgr0000000000000260", "agent": "manager", "title": "Manager-Session-260",
+           "time": {"created": 1, "updated": 2}}
+    env.sessions, env.status = [mgr], {mgr["id"]: "busy"}
+    conv = {"id": mgr["id"], "backend": "opencode", "numbers": ["260"], "title": mgr["title"], "status": "busy",
+            "busy": True, "active_at": 2}
+    pages = oc_common.sub_session_pages([{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board", "uuid": "u"}])
+    state = oc_managers.assemble((260, {"uuid": "dock-260"}), pages, {mgr["id"]: conv},
+                                 {"claude": True, "opencode": True},
+                                 {"conversation": None, "backend": None, "manager": None, "numbers": []})
+
+    async def fixed():
+        return state
+    monkeypatch.setattr(oc_managers, "manager_state", fixed)
+    code, out = steer(env, program=None, manager="260", session="260-a", rules=False, asks=True, record=True)
+    assert code == 0, out
+    sid, message, delivery = env.sent[0]
+    assert sid == mgr["id"] and delivery == "steer"
+    assert message == (f"Manager-Session-260-a asks: {TEXT} (from Manager-Session-260-a, not Dan; reply with oc.sh "
+                       "steer --manager 260-a)")
+    assert "taken at its next step boundary" in out and "🛎️" not in out and not env.resumed
+    assert env.recorded[0][1]["parent"] == "dock-260" and "WORKER" not in out
+    code, out = steer(env, sid=mgr["id"], session="259")                 # --sid on it: the same rules
+    assert code == 1 and "the only lockout" in out and len(env.sent) == 1
+
+
 @pytest.mark.parametrize('state', ['pending', 'missing'])
 def test_unconfirmed_conductor_delivery_never_stamps(env, monkeypatch, state):
     env.sessions = [{'id': 'ses_cond1', 'metadata': {'kind': 'conductor'}}]

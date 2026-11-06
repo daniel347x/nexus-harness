@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""oc_steer.py — send a `Dan rules:` / `Dan asks:` relay into a program's live Conductor session.
+"""oc_steer.py — send a `Dan rules:` / `Dan asks:` relay into a program's live Conductor session, or a message from
+one Manager session to another.
 
     oc.sh steer "[ap:PROG]" --file steer.md (--rules | --asks)
                                [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
+    oc.sh steer --manager (NNN | NNN-x | cc-… | ses_…) --file steer.md (--asks | --rules) [--session NNN[-x]]
+                               [--record] [--queue] [--dry-run]
 
 What it does (the mechanics the Manager used to re-write as a one-off .py every time):
   1. reads the steer text from --file (or `--file -` for stdin) — never JSON on the command line
@@ -47,11 +50,25 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     · starting, closing, a settings readback or a recovery's `continue` in flight → not sent (the host withholds
       every message then); a Conductor's --queue waits it out. A native API retry inside the open turn is no blocker:
       the steer is queued through it
-    · an idle Claude worker is refused unless --force, as on OpenCode; a Manager conversation, unknown ownership or an
-      escalation awaiting a disposition → refused (nothing a wait fixes)
+    · an idle Claude worker is refused unless --force, as on OpenCode; unknown ownership → refused (nothing a wait
+      fixes); a Manager conversation only as a MANAGER target (below)
     · --model anthropic/M and/or --variant LEVEL switch the SAME conversation's model/thinking level before the message
       is sent (oc_claude.plan_switch / apply_switch: verified by the native readback, else nothing is sent). A switch
       needs its own turn closed: mid-turn it is refused unless --queue. On an OpenCode target: not implemented yet.
+
+  MANAGER targets (--manager, or a --sid that is a Manager conversation; either backend): one Manager session steering
+  another, under Dan's rules, enforced here by oc_managers.steer_rule on the state `oc.sh managers` prints:
+    · a sub-session, open or closed, may steer any OPEN sub-session of any number, and the CURRENT primary
+    · the current primary may steer any open sub-session, and a CLOSED one: the message tells it to reopen first
+    · the only lockout: one primary steering another (an older primary is still a primary)
+    · refused, nothing sent: a closed sub-session or an older primary steered by anyone else (a sub-session is shown the
+      exact command to steer the current Manager instead), a folded page, yourself, an unknown sender or target
+    The sender is the --session stamp (else .oc_config.json, which a sub-session or a non-Manager conversation must
+    not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
+    `Manager-Session-X asks: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`; --rules
+    only relays an actual ruling of Dan's (`Dan rules: … (relayed by Manager-Session-X; …)`). A number takes its most
+    recently active conversation. Delivery and confirmation as above; --record lands in the target session's Dock (a
+    sub-session: its sub-Dock).
 
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
 prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by reading the session back, not by the
@@ -62,6 +79,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 
@@ -95,6 +113,7 @@ import oc_claude
 import oc_doorbell
 from oc_backend import is_claude_handle
 from oc_card import resume_card
+from oc_running import is_manager_session
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
 STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a delivered steer (oc_doorbell)
@@ -160,6 +179,18 @@ def compose(text: str, rules: bool, nnn: str, worker_reminder: bool = False) -> 
     if "\n" in text:
         return f"{prefix}{text}\n\n{suffix}"
     return f"{prefix}{text} {suffix}"
+
+
+def compose_manager(text: str, rules: bool, sender: str, reopen: str | None = None) -> str:
+    """A steer between Manager sessions, labelled as the sender's and never as Dan's; --rules relays an actual ruling
+    of Dan's. A closed target's reopen instruction comes first; the suffix says how to reply."""
+    body = f"{reopen}\n\n{text}" if reopen else text
+    if rules:
+        prefix, origin = "Dan rules: ", f"relayed by Manager-Session-{sender}"
+    else:
+        prefix, origin = f"Manager-Session-{sender} asks: ", f"from Manager-Session-{sender}, not Dan"
+    suffix = f"({origin}; reply with oc.sh steer --manager {sender})"
+    return f"{prefix}{body}\n\n{suffix}" if "\n" in body else f"{prefix}{body} {suffix}"
 
 
 SEAT_KINDS = ("seat", "helper")   # session metadata `kind` of every seat the scripts start (oc_seat dispatch/fork/quick)
@@ -347,15 +378,16 @@ def _turn_reason(record: dict) -> str | None:
 #   id=oc_steer@claude_gate,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (Manager, unknown ownership, failed launch). An open escalation is noted, never a refusal (the host records it on the receipt).,
+#   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (unknown ownership, failed launch; a Manager unless manager=True, the --manager path that applied the steering rules). An open escalation is noted, never a refusal (the host records it on the receipt).,
 # ]
 def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True,
-                records_escalations: bool = True) -> tuple[str, str]:
+                records_escalations: bool = True, manager: bool = False) -> tuple[str, str]:
     """Whether a message can reach this Claude Code session now (see _claude_gate). Open escalations never refuse: the
     sender is their addressee, so the host records them on the message's receipt; the reason says so.
     `records_escalations=False` (oc_claude.host_records_escalations: a host started before that change) keeps the old
-    host's refusal until Dan's next guarded host restart."""
-    verdict, reason = _claude_gate(record, recovery, steers=steers)
+    host's refusal until Dan's next guarded host restart. `manager=True`: the caller applied the steering rules
+    between Managers (run_manager), so a Manager conversation is gated like any other; every other caller refuses one."""
+    verdict, reason = _claude_gate(record, recovery, steers=steers, manager=manager)
     escalations = record.get("pending_escalations") or []
     if escalations and verdict in ("open", "steer", "resume") and not records_escalations:
         return "refuse", (f"{len(escalations)} escalation(s) await a disposition, and this Claude host (started before "
@@ -368,7 +400,8 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
     return verdict, reason
 
 
-def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True) -> tuple[str, str]:
+def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True,
+                 manager: bool = False) -> tuple[str, str]:
     """Whether a message can reach this Claude Code session now: the host's own Send gate (NativeSession.send) read
     off one host record, plus what waiting would or would not fix. → (verdict, plain reason):
       open    the host accepts a message now: idle, or its own turn closed while it waits on background tasks (a
@@ -380,11 +413,13 @@ def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = T
       wait    it is starting, closing, reading back settings or sending a recovery's `continue` (or, its turn
               closed or the host predating the steer, inside a native API retry): the host withholds the message
               until that clears; --queue waits for it
-      refuse  nothing a wait fixes: a Manager, unknown ownership, a failed launch or a positive settings mismatch."""
+      refuse  nothing a wait fixes: unknown ownership, a failed launch, a positive settings mismatch, or a Manager
+              when `manager` is False (only `oc.sh steer --manager` reaches one, under the steering rules)."""
     eid = record.get("execution_id")
     owner, state = record.get("owner"), record.get("state")
-    if record.get("role") == "Manager":
-        return "refuse", "a Manager conversation: Dan writes to it through the pane, never a script"
+    if record.get("role") == "Manager" and not manager:
+        return "refuse", ("a Manager conversation: only `oc.sh steer --manager` reaches one, under the steering rules "
+                          "(`oc.sh managers`)")
     if record.get("infrastructure_error") or record.get("incident_unpersisted"):
         return "refuse", f"the host reports a durability failure for it (`oc.sh seat info {eid}`)"
     if owner == "unknown" or state == "ownership_unknown":
@@ -448,7 +483,7 @@ def _host_gap(e: oc_backend.SeatError) -> bool:
 #   comment=--queue's watch, held in this process with no hidden host queue: one fast host attempt per lap inside max; returns the open gate, still-mid-turn at the deadline, or UNKNOWN when the host is unavailable then. Nothing was sent.,
 # ]
 def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
-                 clock=None) -> tuple[str, str, dict] | None:
+                 clock=None, manager: bool = False) -> tuple[str, str, dict] | None:
     """--queue on a Claude target: observe the host until the gate opens → (verdict, reason, record); None when the
     deadline (a time.monotonic() value) passes first: nothing sent; ("unknown", why, {}) when the deadline passes while
     the Claude host is unreachable, so the caller reports UNKNOWN rather than a turn it never read. Every lap is ONE
@@ -462,7 +497,8 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
         try:
             record = host.call("state", execution_id=eid, wait=False)
             verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=False),  # `steer` = mid-turn
-                                          records_escalations=oc_claude.host_records_escalations(host))
+                                          records_escalations=oc_claude.host_records_escalations(host),
+                                          manager=manager)
         except oc_backend.SeatError as e:
             if not _host_gap(e):
                 raise
@@ -533,17 +569,21 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line.,
+#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line. `manager` (run_manager, its rules already applied) carries a Manager target's message, header and record home.,
 # ]
-async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
+async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str,
+                     manager: dict | None = None) -> int:
     """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
-    is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
-    message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
+    is_worker = not manager and (role in oc_backend.SEAT_ROLES
+                                 or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS)
+    message = manager["message"] if manager else compose(text, args.rules, nnn,
+                                                         worker_reminder=is_worker and not args.no_reminder)
     steers = oc_claude.host_steers(host)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
-                                  records_escalations=oc_claude.host_records_escalations(host))
+                                  records_escalations=oc_claude.host_records_escalations(host),
+                                  manager=bool(manager))
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:
@@ -558,9 +598,14 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     print("=" * 96)
     print(f"STEER → {target['title'] or oc_claude.describe(record)}   [Claude Code]")
-    print(f"  program: {args.program}  ({short})" + (f"  registry row -{int(row.get('number') or 0):03d}" if row
-                                                     else "  [explicit --sid]"))
-    if record.get("program") and oc_backend.ap_core(str(record["program"])) != oc_backend.ap_core(args.program):
+    if manager:
+        for line in manager["header"]:
+            print(f"  {line}")
+    else:
+        print(f"  program: {args.program}  ({short})" + (f"  registry row -{int(row.get('number') or 0):03d}" if row
+                                                         else "  [explicit --sid]"))
+    if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
+                                                  != oc_backend.ap_core(args.program)):
         print(f"  ⚠️  its host record names program {record['program']}, not {args.program}")
     if is_worker:
         print(f"  target: {role.upper()} (@{record.get('agent') or '?'}) — a Claude Code seat; its Conductor "
@@ -570,8 +615,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                   else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
     print(f"  sid: {eid}  status: {reason}")
     print(f"  {claude_quota(host, record)}")
-    print(f"  kind: {'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}"
-          + (" · --record" if args.record else ""))
+    kind = manager["kind"] if manager else f"{'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}"
+    print(f"  kind: {kind}" + (" · --record" if args.record else ""))
     print("-" * 96)
     print(message)
     print("-" * 96)
@@ -615,8 +660,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
               "will wait on it again.")
         return 1
     if verdict == "wait" and not args.queue:
-        print(f"NOT SENT: the Conductor is {reason}. Re-run with --queue: the command then watches and sends the moment "
-              f"this clears, printing as it waits (up to --max {args.max:.0f}s).")
+        print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue: the command then "
+              f"watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
         return 1
 
     if args.dry_run:
@@ -635,7 +680,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
     while verdict != "steer":
         if verdict == "wait":
-            got = claude_queue(host, eid, deadline=deadline)
+            got = claude_queue(host, eid, deadline=deadline, manager=bool(manager))
             if got is None:
                 print(f"⏳ STILL MID-TURN after {args.max:.0f}s: NOTHING SENT. Run the same command again (or a longer "
                       "--max).")
@@ -694,32 +739,49 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             detail = (f"accepted and durable on the host (message {mid}) but not yet acknowledged by Claude; it was "
                       "NOT resent")
             print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
-    print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
+    if not manager:   # a Manager answers in its own chat: no doorbell on it
+        print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
 
     if (role == 'conductor' and not is_worker
             and any(receipt.get(k) for k in ('delivered', 'acknowledged', 'completed'))):
         resume_card(args.program, halted_only=True)
 
     if args.record:
-        try:
-            reply = await record_steer(args.program, short, row, eid, message, status, detail,
+        return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
+                                      is_worker=is_worker, manager=manager)
+    return 0
+
+
+async def record_delivered(args: argparse.Namespace, short: str, row: dict | None, sid: str, message: str,
+                           status: str, detail: str, *, worker_socket: str | None, is_worker: bool,
+                           manager: dict | None = None) -> int:
+    """--record after a delivered steer, on either backend: capture it, print where it landed; a failed capture never
+    resends the steer. A Manager target's record goes to manager['record_parent'] (the target session's Dock)."""
+    try:
+        if manager:
+            reply = await record_steer(args.program, short, row, sid, message, status, detail,
+                                       parent=manager["record_parent"], name=manager["record_name"],
+                                       kind="steer to a Manager conversation")
+        else:
+            reply = await record_steer(args.program, short, row, sid, message, status, detail,
                                        worker_socket=worker_socket, is_worker=is_worker)
-            j = note_json(reply)
-            if j and j.get("success") is False:
-                print(f"❌ --record failed: {reply}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
-                return 1
-            handle = ""
-            if j:
-                handle = find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or ""
-                if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
-                    handle = f"[ap:{handle}]"
-            where = worker_socket if (is_worker and worker_socket) else args.program
-            print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
-            if not handle:
-                print(f"   (capture reply: {reply[:300]})")
-        except Exception as e:  # noqa: BLE001
-            print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
+        j = note_json(reply)
+        if j and j.get("success") is False:
+            print(f"❌ --record failed: {reply}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
             return 1
+        handle = ""
+        if j:
+            handle = find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or ""
+            if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
+                handle = f"[ap:{handle}]"
+        where = (manager["record_where"] if manager
+                 else worker_socket if (is_worker and worker_socket) else args.program)
+        print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
+        if not handle:
+            print(f"   (capture reply: {reply[:300]})")
+    except Exception as e:  # noqa: BLE001
+        print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
+        return 1
     return 0
 
 
@@ -728,23 +790,25 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 #   role=record_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Record an already delivered steer under the worker socket or program; name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
+#   comment=Record an already delivered steer under the worker socket or program (a Manager target: the parent its caller names, the target session's Dock); name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
 # ]
-async def record_steer(program: str, short: str, row: dict | None, sid: str, message: str, status: str,
+async def record_steer(program: str | None, short: str, row: dict | None, sid: str, message: str, status: str,
                        delivered: str, *, worker_socket: str | None = None, is_worker: bool = False,
-                       name: str | None = None, body: str | None = None) -> str:
+                       name: str | None = None, body: str | None = None, parent: str | None = None,
+                       kind: str | None = None) -> str:
     """Capture the steer as an AP. Conductor steer → program root, `for -NNN`.
     Worker steer → beside the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
-    `name`/`body` replace the composed title and note (oc_ask's `💬 Q&A · …`, question and answer).
+    `name`/`body` replace the composed title and note (oc_ask's `💬 Q&A · …`, question and answer); `parent`/`kind`
+    replace the placement and the kind line (a Manager target).
     Returns the tool's reply text (JSON). Delivery is outside this record-only recovery path."""
     if is_worker:
         for_whom = f"for worker {worker_socket}" if worker_socket else f"for worker {sid[:12]}"
-        parent = worker_socket or program
-        kind = "direct steer into a WORKER session"
+        parent = parent or worker_socket or program
+        kind = kind or "direct steer into a WORKER session"
     else:
         for_whom = f"for -{int(row.get('number') or 0):03d}" if row else f"for {sid[:12]}"
-        parent = program
-        kind = "steer to the Conductor"
+        parent = parent or program
+        kind = kind or "steer to the Conductor"
     name = name or f"📨 Steer · {short} · {for_whom} · {today()}"
     body = body or (
         f"# {name}\n\n"
@@ -763,7 +827,7 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and relay a Dan steer on either backend; record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
+#   comment=Resolve and relay a Dan steer on either backend; a Manager target (--manager, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
@@ -774,6 +838,8 @@ async def run(args: argparse.Namespace) -> int:
     text = read_text_source(args.file)
     nnn, source = manager_session_and_source(args)
     _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
+    if getattr(args, "manager", None):
+        return await run_manager(args, text, nnn, source, args.manager)
 
     oc_error = None
     try:
@@ -782,14 +848,106 @@ async def run(args: argparse.Namespace) -> int:
         sessions, oc_error = None, str(e)   # only a Claude target can still be steered (resolve_conductor decides)
     session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
     if session.get("backend") == "claude":
+        if (session.get("record") or {}).get("role") == "Manager":
+            return await run_manager(args, text, nnn, source, session["id"])
         return await run_claude(args, session, short, row, text, nnn)
+    if is_manager_session(session):
+        return await run_manager(args, text, nnn, source, session["id"])
     if switching:
         print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({session.get('id')}); nothing sent.")
         return 1
+    return await run_opencode(args, session, short, row, text, nnn)
+
+
+# @beacon[
+#   id=oc_steer@run_manager,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead; the message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+# ]
+async def run_manager(args: argparse.Namespace, text: str, nnn: str, source: str, handle: str) -> int:
+    """One Manager session steering another: rules first (nothing sent on a refusal), then run_claude / run_opencode."""
+    import oc_managers
+    state = await oc_managers.manager_state()
+    sender, note = oc_managers.sender_identity(state, nnn, source)
+    tid, conv, why = oc_managers.resolve_target(state, handle)
+    rule = oc_managers.steer_rule(state, sender, tid) if tid and sender else None
+    if rule is None or not rule["allowed"]:
+        print("=" * 96)
+        print(f"STEER → {f'Manager-Session-{tid}' if tid else handle}"
+              + (f"   from Manager-Session-{sender}" if sender else ""))
+        print(f"REFUSED: {why if not tid else note if not sender else rule['why']}. Nothing sent.")
+        if rule and rule["instead"]:
+            print(f"Steer the current Manager (Manager-Session-{rule['instead']}) instead:\n  "
+                  + oc_managers.steer_command(rule["instead"], sender, args.file, args.rules))
+        return 1
+    if note:
+        print(note)
+    if conv is None:
+        print(f"REFUSED: no conversation carries Manager-Session-{tid} in its title or labels; pass its id with "
+              "--manager cc-… or ses_… (`oc.sh managers` lists them). Nothing sent.")
+        return 1
+    t, s = oc_managers.classify(state, tid), oc_managers.classify(state, sender)
+    reopen = (f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed. Reopen it first (its "
+              "leading 🔚 back to 🟢 with node.update_emoji, as SUB-SESSIONS [ap:M8T0EO] says), then proceed."
+              if rule["reopen"] else None)
+    header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← Manager-Session-{sender} "
+              f"({oc_managers.role_of(s)})", f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else [])
+    record_parent = record_where = None
+    if args.record or args.dry_run:
+        record_parent, record_where = await manager_record_home(state, t)
+        header.append(f"record: in {record_where}")
+    ctx = {"message": compose_manager(text, args.rules, sender, reopen), "header": header,
+           "kind": f"{'Dan rules, relayed' if args.rules else 'asks'} · from Manager-Session-{sender}",
+           "record_parent": record_parent, "record_where": record_where,
+           "record_name": f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"}
+    short = f"Manager-Session-{tid}"
+    if conv["backend"] == "claude":
+        target = claude_target(conv["id"])
+        target["title"] = target["title"] or conv["title"] or short
+        return await run_claude(args, target, short, None, text, sender, manager=ctx)
+    if getattr(args, "model", None) or getattr(args, "variant", None):
+        print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({conv['id']}); nothing sent.")
+        return 1
+    try:
+        sessions = oc_sessions()
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"OpenCode unavailable: {e}") from None
+    return await run_opencode(args, resolve_sid_prefix(conv["id"], sessions), short, None, text, sender, manager=ctx)
+
+
+async def manager_record_home(state: dict, target: dict) -> tuple[str | None, str]:
+    """Where --record puts a Manager steer: the target session's Dock (the current primary's session Dock; a
+    sub-session's sub-Dock, named on its page). A page that names no sub-Dock takes the record itself."""
+    if target["kind"] == "primary":
+        dock = next((s["dock"] for s in state["sessions"] if s["kind"] == "primary"), None)
+        return dock, f"Manager-Session-{target['id']}'s Dock {(dock or '?')[:8]}"
+    page = target["page"]
+    try:
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(page["page_uuid"])
+        m = re.search(r"\*\*Sub-Dock:\*\*\s*`([0-9a-f]{8}-[0-9a-f-]{27})`", note)
+    except Exception:  # noqa: BLE001
+        m = None
+    if m:
+        return m.group(1), f"sub-session {target['id']}'s sub-Dock {m.group(1)[:8]}"
+    return page["page_uuid"], f"sub-session {target['id']}'s page {page['page']} (it names no sub-Dock)"
+
+
+# @beacon[
+#   id=oc_steer@run_opencode,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One OpenCode delivery: status and when it will be read, worker rules (idle refused unless --force, reminder, record beside its socket), POST prompt (steer, or --queue) confirmed by its msg_ id; a delivered Conductor steer stamps a halted card. `manager` as in run_claude.,
+# ]
+async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str, nnn: str,
+                       manager: dict | None = None) -> int:
+    """Steer one OpenCode session and confirm it by the prompt's own message id."""
     sid = session["id"]
-    is_worker = is_worker_session(session)
+    is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
-    message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
+    message = manager["message"] if manager else compose(text, args.rules, nnn,
+                                                         worker_reminder=is_worker and not args.no_reminder)
     status_ok, status = oc_status()
     st = status.get(sid, "idle") if status_ok else "unknown"
     delivery = "queue" if args.queue else "steer"
@@ -816,7 +974,11 @@ async def run(args: argparse.Namespace) -> int:
 
     print("=" * 96)
     print(f"STEER → {session.get('title') or '(untitled)'}")
-    print(f"  program: {args.program}  ({short})" + (f"  registry row -{int(row.get('number') or 0):03d}" if row else "  [explicit --sid]"))
+    if manager:
+        for line in manager["header"]:
+            print(f"  {line}")
+    else:
+        print(f"  program: {args.program}  ({short})" + (f"  registry row -{int(row.get('number') or 0):03d}" if row else "  [explicit --sid]"))
     if is_worker:
         parent_sid = session.get("parentID") or ""
         if parent_sid:
@@ -831,7 +993,8 @@ async def run(args: argparse.Namespace) -> int:
             print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
                   else f"  record: ⚠️ at the program root — socket unknown ({socket_note}); pass --socket \"[ap:X]\" to place it")
     print(f"  sid: {sid}  status={st} → {when}")
-    print(f"  kind: {'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}" + (" · --record" if args.record else ""))
+    kind = manager["kind"] if manager else f"{'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}"
+    print(f"  kind: {kind}" + (" · --record" if args.record else ""))
     print("-" * 96)
     print(message)
     print("-" * 96)
@@ -858,46 +1021,38 @@ async def run(args: argparse.Namespace) -> int:
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
+    if manager:
+        return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=None, is_worker=False,
+                                      manager=manager) if args.record else 0
     print(oc_doorbell.seat_wake_line(sid, STEER_ARMS_NOTHING))
     if not is_worker and state == 'delivered' and (row is not None or session.get('_program_conductor') or session.get('agent') == 'conductor'
                                                 or md.get('kind') == 'conductor'):
         resume_card(args.program, halted_only=True)
 
     if args.record:
-        try:
-            reply = await record_steer(args.program, short, row, sid, message, st, detail,
-                                       worker_socket=worker_socket, is_worker=is_worker)
-            j = note_json(reply)
-            if j and j.get("success") is False:
-                print(f"❌ --record failed: {reply}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
-                return 1
-            handle = ""
-            if j:
-                handle = find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or ""
-                if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
-                    handle = f"[ap:{handle}]"
-            where = worker_socket if (is_worker and worker_socket) else args.program
-            print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
-            if not handle:
-                print(f"   (capture reply: {reply[:300]})")
-        except Exception as e:  # noqa: BLE001
-            print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
-            return 1
+        return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=worker_socket,
+                                      is_worker=is_worker)
     return 0
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="send a Dan rules / Dan asks relay to a program's live Conductor")
-    ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
+    ap = argparse.ArgumentParser(description="send a Dan rules / Dan asks relay to a program's live Conductor, or a "
+                                             "message to another Manager session (--manager)")
+    ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] (omitted with --manager)")
+    ap.add_argument("--manager", metavar="NNN|NNN-x|ID",
+                    help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
+                         "ses_…); Dan's steering rules decide (`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
     kind = ap.add_mutually_exclusive_group(required=True)
-    kind.add_argument("--rules", action="store_true", help="prefix 'Dan rules:' — a ruling (authority)")
-    kind.add_argument("--asks", action="store_true", help="prefix 'Dan asks:' — a question (not authority)")
+    kind.add_argument("--rules", action="store_true", help="prefix 'Dan rules:' — a ruling (authority); to a Manager, "
+                                                           "only to relay an actual ruling of Dan's")
+    kind.add_argument("--asks", action="store_true", help="prefix 'Dan asks:' — a question (not authority); to a "
+                                                          "Manager: 'Manager-Session-‹yours› asks:'")
     ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix) or Claude Code `cc-…` "
                                   "(exact, or cc- plus 8+ hex); overrides the registry lookup")
-    ap.add_argument("--session", help="Manager session number NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt")
+    ap.add_argument("--session", help="Manager session number NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) under the program root (a worker steer: beside the worker's socket)")
+    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) under the program root (a worker steer: beside the worker's socket; a Manager steer: in the target session's Dock)")
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
@@ -915,6 +1070,10 @@ def main() -> None:
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
                     help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
     args = ap.parse_args()
+    if bool(args.program) == bool(args.manager):
+        ap.error("give a program root, or --manager (not both)")
+    if args.manager and args.sid:
+        ap.error("--manager names its own target: drop --sid")
     sys.exit(asyncio.run(run(args)))
 
 
