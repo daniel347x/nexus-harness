@@ -625,7 +625,9 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
 # 🧩 SUB-SESSIONS container, so while any 🟢 live page exists a call with no --session is refused, and the message
 # tells the caller exactly what to type (the primary passes --session NNN, the sub-session --session NNN-x).
 # No sub-session live → nothing changes. The primary needs no standing rule: the error teaches it when it matters.
-# Used by oc_steer and oc_seal (Manager-only). NOT by oc_seat, which conductors and lead seats run too.
+# Only a MANAGER conversation can be confused that way: a Conductor, worker, lead seat, helper or fork (known from its
+# own session id, caller_is_manager) passes through, so a Conductor stopping its own worker is never refused here.
+# Used by oc_steer, oc_seal and oc_session. NOT by oc_seat, which conductors and lead seats run too.
 
 SUB_SESSIONS_CONTAINER = "1a58a7e3-7783-412d-a275-3a794527ed72"   # 🧩 SUB-SESSIONS (local Dock at the root)
 _SUB_PAGE_RE = re.compile(r"^\s*(?:\[ap:([A-Z0-9]+)\]\s*)?(🟢|🔚)\s*Sub-session\s+(\d{3,4})-([a-z])\b")
@@ -681,15 +683,30 @@ def sub_session_refusal(nnn: str, live: list[str]) -> str:
     return "\n".join(lines)
 
 
+async def caller_is_manager(env: Any = None) -> bool | None:
+    """Is the calling conversation a Manager (a primary or a sub-session)? From its own session id and runtime, on the
+    same reading `oc.sh managers` uses (oc_managers.caller_of): True a Manager · False a known non-Manager session (a
+    Conductor, worker, lead seat, helper or fork) · None not known (no session id, an unreadable backend, a timeout)."""
+    try:
+        import oc_doorbell
+        import oc_managers
+        env = os.environ if env is None else env
+        convs, ok, _ = await asyncio.wait_for(asyncio.to_thread(oc_managers.read_conversations), STAMP_CHECK_TIMEOUT_S)
+        return oc_managers.caller_of(convs, ok, env, oc_doorbell.nearest_runtime(env)).get("manager")
+    except Exception:  # noqa: BLE001 — unknown, never a reason to let a Manager through unstamped
+        return None
+
+
 async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
-    """Raise SystemExit (the refusal) when any sub-session is live. An unreadable container prints a one-line note and
-    lets the call through: the guard never becomes the reason a script cannot run."""
+    """Raise SystemExit (the refusal) when any sub-session is live and the caller may be a Manager. A known non-Manager
+    caller passes silently. An unreadable container prints a one-line note and lets the call through: the guard never
+    becomes the reason a script cannot run."""
     try:
         live = await asyncio.wait_for(live_sub_sessions(wf), STAMP_CHECK_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001
         print(f"(note: sub-session guard not checked — SUB-SESSIONS container unreadable: {str(e)[:160]})")
         return
-    if live:
+    if live and await caller_is_manager() is not False:
         raise SystemExit(sub_session_refusal(nnn, live))
 
 

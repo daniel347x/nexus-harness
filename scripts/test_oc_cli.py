@@ -553,9 +553,9 @@ class ManagerSessionStamp(unittest.TestCase):
         "Manager-Session-054 #wfy-ns--local",
     ]
 
-    def _run(self, nnn, source, newest, config=None, live_subs=()):
+    def _run(self, nnn, source, newest, config=None, live_subs=(), caller_manager=None):
         """→ (verdict, nnn to act as, printed output, the config file afterwards). The config file is a TEMP file:
-        the real scripts/.oc_config.json is never touched."""
+        the real scripts/.oc_config.json is never touched. `caller_manager` fakes caller_is_manager (None: not known)."""
         import asyncio
         import io
         import json
@@ -570,8 +570,13 @@ class ManagerSessionStamp(unittest.TestCase):
         async def fake_subs(_wf=None):
             return list(live_subs)
 
+        async def fake_caller(env=None):
+            return caller_manager
+
         orig, orig_path, orig_subs = oc_common.newest_manager_session, oc_common.CONFIG_PATH, oc_common.live_sub_sessions
+        orig_caller = oc_common.caller_is_manager
         oc_common.live_sub_sessions = fake_subs
+        oc_common.caller_is_manager = fake_caller
         tmp = tempfile.TemporaryDirectory()
         oc_common.CONFIG_PATH = Path(tmp.name) / ".oc_config.json"
         if config is not None:
@@ -586,16 +591,45 @@ class ManagerSessionStamp(unittest.TestCase):
             oc_common.newest_manager_session = orig
             oc_common.CONFIG_PATH = orig_path
             oc_common.live_sub_sessions = orig_subs
+            oc_common.caller_is_manager = orig_caller
             tmp.cleanup()
         return verdict, eff, buf.getvalue(), saved
 
     # the sub-session guard (Manager-Session-086-a)
     def test_guard_refuses_config_stamp_while_a_sub_session_is_live(self):
-        with self.assertRaises(SystemExit) as cm:
-            self._run("086", oc_common.CONFIG_SOURCE, 86, live_subs=["086-a"])
-        msg = str(cm.exception.code)
-        self.assertIn("--session 086\n", msg + "\n")
-        self.assertIn("re-run with --session 086-a", msg)
+        for caller in (None, True):   # not known, or a Manager conversation: still refused
+            with self.assertRaises(SystemExit) as cm:
+                self._run("086", oc_common.CONFIG_SOURCE, 86, live_subs=["086-a"], caller_manager=caller)
+            msg = str(cm.exception.code)
+            self.assertIn("--session 086\n", msg + "\n")
+            self.assertIn("re-run with --session 086-a", msg)
+
+    def test_guard_lets_a_non_manager_caller_through(self):
+        # a Conductor stopping its own worker while 260-a is open (Manager-Session-260): no refusal, nothing printed
+        verdict, eff, out, _ = self._run("086", oc_common.CONFIG_SOURCE, 86, live_subs=["086-a"], caller_manager=False)
+        self.assertEqual((verdict, eff, out), ("ok", "086", ""))
+
+    def test_caller_is_manager_reads_the_caller_from_its_own_session_id(self):
+        import asyncio
+        import oc_doorbell
+        import oc_managers
+        convs = {"cc-mgr": {"id": "cc-mgr", "numbers": ["086"]}}
+        orig_read, orig_rt = oc_managers.read_conversations, oc_doorbell.nearest_runtime
+        oc_doorbell.nearest_runtime = lambda env: "claude"
+        try:
+            oc_managers.read_conversations = lambda: (convs, {"claude": True, "opencode": True}, [])
+            self.assertIs(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-mgr"})), True)
+            self.assertIs(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-conductor"})), False)
+            self.assertIsNone(asyncio.run(oc_common.caller_is_manager({})))   # no session id: not known
+            oc_managers.read_conversations = lambda: (convs, {"claude": False, "opencode": True}, [])
+            self.assertIsNone(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-conductor"})))
+
+            def broken():
+                raise OSError("host down")
+            oc_managers.read_conversations = broken
+            self.assertIsNone(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-conductor"})))
+        finally:
+            oc_managers.read_conversations, oc_doorbell.nearest_runtime = orig_read, orig_rt
 
     def test_guard_lets_explicit_session_through(self):
         for sid in ("086", "086-a"):
