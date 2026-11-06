@@ -916,10 +916,14 @@ hover for each background task's shared compact command preview and “waiting, 
 “not blocking: wakes when that session stops”); `oc_map_refresh.sh` shows **🗺️ Map refresh** (folder's first
 eight characters and observed start time). Mixed waits keep **waiting**; missing commands or provenance
 say not recorded / not listed. Commands begin with tasks started after the host's guarded activation restart.
-**OpenCode waits:** every two seconds, `/api/opencode/activity` reads busy/idle, running
+**OpenCode waits:** every two seconds while Programs is on screen (desktop pane shown, phone Programs view),
+`/api/opencode/activity` reads busy/idle, running
 tools and the live `/api/shell` registry independently of the slower inventory. Shell lists are
 location-scoped: one read per known session directory plus the server default, shared across rows,
 with the existing fanout/deadline and single-flight cache; newly discovered locations join the next cycle.
+Hiding desktop Programs stops its scheduled activity reads, not the selected conversation or Send authority.
+Showing it resumes on the next poll tick; activity can be unknown/partial while the server warms old locations.
+Explicit Refresh still requests activity. Other shown tabs and phone OpenCode Chat can continue polling.
 An idle session owning a running shell shows **waiting** (its command preview and start time on hover),
 including a background timer or SSH/remote-job watcher. A background `oc_seat.sh wait SID` /
 `oc.sh seat wait SID` shows **🔔 Doorbell**, with the target's details and conversation link.

@@ -658,6 +658,25 @@ test('activity failure and stale cache say unknown, never idle or a timeless spi
   assert.equal(f.api.ocEvidence({id:sid}).busy,false,'newer independent conversation read wins');
 });
 
+test('Programs visibility gates scheduled activity, not selected conversation evidence or explicit Refresh',async()=>{
+  const page=fixturePage(),srv=ocServer({[SID]:page});
+  const f=fixture({script:shipped,oc:srv,ocRows:[ocRow(SID)]});
+  await openListed(f);
+  const activityReads=()=>f.requests.filter(([u])=>u==='/api/opencode/activity').length;
+  f.api.programsShown(false);f.advance();await f.api.poll();await f.flush();
+  assert.equal(activityReads(),0,'hidden Programs must not start the all-location activity scan');
+  assert.equal(f.api.ocEvidence({id:SID}).busy,true,'selected conversation keeps its own current busy fact');
+  page.busy=false;f.advance();await f.api.poll();await f.flush();
+  assert.equal(activityReads(),0);
+  assert.equal(f.api.ocEvidence({id:SID}).busy,false,'selected page still refreshes while Programs is hidden');
+  f.api.programsShown(true);await f.api.poll();await f.flush();
+  assert.equal(activityReads(),1,'showing Programs reads activity on the next existing poll tick');
+  await f.api.poll();await f.flush();
+  assert.equal(activityReads(),1,'show does not add a timer or bypass the ordinary two-second cadence');
+  f.api.programsShown(false);await f.api.pollOpenCodeActivity(true);await f.flush();
+  assert.equal(activityReads(),2,'explicit Refresh retains its separate force path');
+});
+
 test('Refresh requests fast activity immediately and repeats a click during its in-flight read; phone helper links open read-only Chat',async()=>{
   const lead='ses_phonewait01',helper='ses_phonehelp01';let release,requests=0;
   const response=()=>({schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,active:[lead],sessions:[{id:lead,toolStatus:'complete',runningCalls:[{command:'bash /a/oc_seat.sh wait '+helper}]}]});
