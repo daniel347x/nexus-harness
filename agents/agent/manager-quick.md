@@ -108,7 +108,7 @@ To start one:
 2. **Start it:**
    `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh quick --agent ‹agent› --socket "[ap:HELPER_SOCKET]" --parent-seat ‹your session id› --no-wait`
    `--parent-seat` names **the new helper's parent, which is you**: pass your own session id (from your first message). It is what makes the session your helper, filed under you and your program. Use the helper agent your prompt names; if it names none, use the current helper default above, with its outage fallbacks and its company-facing exception. It prints the helper's session id. Copy it, never retype it.
-3. **Collect it:** `bash …/oc_seat.sh wait ‹helper session id› --max 540` (exit 2 = still running: call it again), then read its socket's `## Result`. `oc_seat.sh info ‹session id›` looks at a session; never use raw `curl`.
+3. **Collect it:** a helper sends you no completion notice; only a wait you started wakes you. `bash …/oc_seat.sh wait ‹helper session id› --max 540` (exit 2 = still running: call it again), or, to keep working or end your turn meanwhile, the same `wait` with `--max 3000` run with the shell tool's `background: true` (its end wakes you; exit 2: start it again). Never end your turn while a helper runs with no wait of yours running. Then read its socket's `## Result`. `oc_seat.sh info ‹session id›` looks at a session; never use raw `curl`.
 
 ## 7 · Context: land, don't run dry
 
