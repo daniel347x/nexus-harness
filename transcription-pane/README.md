@@ -3123,6 +3123,33 @@ and read by ElevenLabs in a pop-over player.
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
     its fixed key are unchanged; future lead-ins use this new route.
+- **Document sectioner API (foundation only):** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
+  No page loads it yet, and it owns no player, DOM or shell bridge. `section(text, {gatheredTags: false})` synchronously
+  returns `{text, chars, target, sections, empty, message, titlesStatus}`. Its `text` is LF-normalized Markdown; all
+  offsets and hashes use that same text. Each section has zero-based `index`, `start`, `end` (exclusive), exact `text`,
+  `chars`, deterministic `title`, `covers` (initially empty), `minutes` (source characters / 1,200, rounded up) and
+  `oversized`. `units(text)` exposes the same parser's `{kind, level, start, end, text}` slices for tests or consumers.
+  - Units are headings, paragraphs, tables, intact fenced blocks and top-level list items (nested items and loose
+    continuations stay attached). The DP uses `T = clamp(sqrt(N * 4,000), 16,000, 40,000)`, `DOC_ONE = 24,000`,
+    `SECTION_MAX = 48,000` and the written cut/section costs, without the study prototype's extra ×4 multiplier.
+    Oversized prose gains sentence-end cut points. A single indivisible fence, table or unbreakable prose unit stays
+    intact under the design's single-unit exception and is labelled `oversized: true`; it is never refused or silently split.
+  - `await prepare({identity, text, gatheredTags: false}, options)` waits only for hashing/cache lookup, not Claude.
+    `identity` is a stable string naming the document/render scope, **not its content hash**. The returned plan adds
+    `hash` (the whole document's SHA-256), and each section adds `sourceHash` (its full SHA-256) and the View `key` above.
+    `sectionKey(identity, sectionText)` separately computes that key. An empty/image-only document or a gathered-tags
+    inventory has `empty: true`, no sections and `message: 'Nothing to read aloud here'`; View can explicitly set
+    `gatheredTags` when its selection is a vocabulary inventory, not a rendered tag slice.
+  - Paint the plan immediately, then `plan.titled.then(plan => repaintTitles(plan))`. The sections and keys never move;
+    only `title`, `covers` and `titlesStatus` change. One `POST /api/note-writer` (`claude-haiku-5-5`, `low`) sees only a
+    skeleton: sizes, first 14 headings per section indented by level, first 220 prose characters. It asks for titles
+    covering the whole section, parses `N | TITLE | COVERS` and keeps deterministic titles for missing/malformed rows.
+    Failure or the 20-second request abort resolves normally with deterministic titles (`titlesStatus: 'fallback'`).
+  - Device cache: `pane_read_aloud_doc_v1:<document hash>` in localStorage holds boundaries/titles, never another copy
+    of the document. A settled model result or fallback is reused until the content changes or that cache is cleared;
+    keys are recomputed for the caller's current identity. Concurrent opens share one titling call. Optional `options`
+    injects `storage`, `fetch` and `timers` for offline tests; unavailable storage does not block reading. No new route
+    or whole-document model call is involved.
 - **Measured** (2026-10-26, a 2,946-character Manager reply with two Anchor Point handles, 20 KB of context, Opus 5.5
   at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character
   one took 8.6 s), so the first audio about 13.5 s after the click, the next part ready long before the first ends;
