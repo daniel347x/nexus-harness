@@ -6,7 +6,7 @@ import { basename, join, parse } from "node:path"
 
 // The only two switches. Omit this file from a release to omit the entire feature.
 export const TAP_ENABLED = true       // Permanent watch: detect and notify, never rewrite or refuse.
-export const CLEANUP_ENABLED = true   // Qualified incremental repair. Set false, commit/push, then --activate to disable.
+export const CLEANUP_ENABLED = false  // Live qualification did not repair the TEST. Toggle true only after qualification; commit/push, then --activate.
 
 const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const VOCABULARY = join(homedir(), ".local/share/opencode-companion/runon-vocabulary.json")

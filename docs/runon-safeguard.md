@@ -3,14 +3,15 @@
 ## Status and switches
 
 `plugins/runon-safeguard.ts` is one optional OpenCode plugin. It ships with a
-permanent **tap on** and qualified incremental **cleanup on**. These are the only two switches, beside
+permanent **tap on** and **cleanup off** after an unsuccessful live qualification. These are the only two switches, beside
 one another at the top of that file:
 
 - `TAP_ENABLED = true`: detect and alert the Manager; never rewrite or refuse.
-- `CLEANUP_ENABLED = true`: one validated DeepSeek cleanup on a detection. Set it
-  to `false` to disable cleanup. Commit and push, then run `--activate` below.
+- `CLEANUP_ENABLED = false`: set it to `true` to request one validated DeepSeek
+  cleanup on a detection, or back to `false` to disable it. Commit and push, then
+  run `--activate` below.
 
-**Cleanup is enabled as a measured improvement, not a reliable complete cure.**
+**Cleanup materially improved the offline short-join sample, but is not live-qualified.**
 Its real-note evaluation below is deliberately not a promise that it will fix a note.
 The run-on-words program owns the upstream instruction, verbosity and context
 target fixes. Cleanup activation requires measured reduction of real short joins,
@@ -249,13 +250,22 @@ workload, not a future ceiling. The current real short-join note's call cost
 $0.00122 and took 12.97 seconds offline. Clean unflagged writes make no model call.
 
 Dan authorized activation on significant real short-join reduction, near-zero
-clean alarms with no wrong clean-text spaces, and modest load. This version meets
-that incremental bar, **not a zero-junk guarantee**. The 140 frozen Claude controls
+clean alarms with no wrong clean-text spaces, and modest load. These offline results
+meet that incremental bar, **not a zero-junk guarantee**. The 140 frozen Claude controls
 still produce zero detector alarms; no scoring, vocabulary, field-selection or
 alert-path change was made. Fuller-context stronger-model comparisons are retained
 under `runon-safeguard/leg4/`; they did not establish a better qualified production
 route. No fallback or retry was added. Per-field answers, applied/dropped ledgers,
 remaining-join inventories, costs and latency receipts are retained there.
+
+The single labelled post-install live TEST did **not** repair its three short joins.
+The tap fired and the Manager received its TEST alert; source/installed hashes and
+the plugin hot-load event were verified, but readback stayed byte-identical to the
+damaged input. That observation does not distinguish a skipped cleanup from a
+rejected/empty/failed answer. Cleanup was therefore restored to **off** rather than
+claiming end-to-end qualification. No second TEST, retry, new diagnostic transport
+or full process restart was used to force a pass. A bounded live trace is needed
+before activation can be accepted.
 
 The immediate tap alert describes the detected original write, not the later
 cleanup outcome. Adding that outcome would need delayed or additional notification;
