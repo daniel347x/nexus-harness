@@ -1,0 +1,30 @@
+# Readable GPT prose
+
+`plugins/readable-prose.ts` adds one writer instruction to GPT primary requests
+on OpenAI through OpenCode's public `session.context` hook. Dan reads the
+technical record too: YAML/JSON prose values, status, evidence and handoffs need
+normal word spacing, not compressed strings of labels. Brevity means fewer words.
+
+The rule explicitly keeps opaque identifiers, code, paths, schema keys, required
+verbatim quotations and search/match strings exact. It tells writers not to copy
+damaged spacing when restating facts. It does not instruct a repair pass over old
+records. The plugin never changes history, tool arguments or responses; it has no
+HTTP, execution or completion hook, formatter, validator, refusal or logging.
+It appends a new system part without modifying the cached baseline and is
+idempotent if preparation sees the same list again. Other providers are unchanged.
+
+Install with `bash scripts/restart_oc_server.sh --activate`: the normal throwaway
+server check precedes installation. No OpenCode process restart is needed. The
+hook is selected on each prepared primary call, so an existing long conversation
+can receive the instruction without a new session. Verify the installed bytes
+and a new request before claiming activation. See [server-lifecycle.md](server-lifecycle.md).
+
+This is an emission-side mitigation, not a claim that a provider/model bug has
+been eliminated. Production argument captures showed glued text already on the
+OpenAI wire. Representative long-context replay reduced severe glue with an
+explicit prose instruction, while shorter probes and a context-salting experiment
+did not reproduce it reliably. Some short label/number joins can remain; keep
+that limitation visible rather than calling every new note perfect. Optional
+diagnostic capture is documented in [raw-argument-capture.md](raw-argument-capture.md).
+
+Targeted offline check: `node --test scripts/test_readable_prose.mjs`.
