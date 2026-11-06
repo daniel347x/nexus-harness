@@ -226,7 +226,7 @@ def test_external_word_atom_gaps_in_opaque_shaped_prose(original, repaired):
     ("from483936d/tree397dc6f", "from 4839 36d/tree 397dc6f"),
     ("after_u49", "after _u49"), ("camelCase", "camel Case"),
     ("`afterU49/U50`", "`after U49/U50`"),
-    ("afterU49/U50: value", "after U49/U50: value"),
+    ("'afterU49/U50': value", "'after U49/U50': value"),
 ])
 def test_external_boundary_exceptions_never_open_technical_interiors(original, repaired):
     assert not validate_spaces(original, repaired)
@@ -241,6 +241,17 @@ def test_replacement_is_atomic_and_final_validator_still_fails_open(monkeypatch)
     monkeypatch.setattr(runon_detector, "validate_spaces", lambda *_: False)
     result = apply_replacements([text], answer)
     assert not result["valid"] and result["texts"] == [text]
+
+
+def test_embedded_camel_names_and_emphasis_flanks_stay_exact():
+    assert validate_spaces("F1WorkOrder", "F1 WorkOrder")
+    assert not validate_spaces("F1WorkOrder", "F1 Work Order")
+    for marker in ("*", "**", "***", "_", "__", "~~"):
+        original = marker + "oldbyte" + marker
+        assert validate_spaces(original, marker + "old byte" + marker)
+        assert not validate_spaces(original, marker + " oldbyte" + marker)
+        assert not validate_spaces(original, marker + "oldbyte " + marker)
+    assert validate_spaces("word**2903**[ap:ABC123]", "word **2903** [ap:ABC123]")
 
 
 def test_fence_markers_and_inline_code_remain_protected():

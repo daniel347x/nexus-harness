@@ -13,7 +13,8 @@ one another at the top of that file:
 **Cleanup is implemented but not qualified as a reliable cure.** Its real-note
 evaluation below is deliberately not a promise that enabling it will fix a note.
 The run-on-words program owns the upstream instruction, verbosity and context
-target fixes, and decides whether cleanup is needed. The tap stays on regardless.
+target fixes. Cleanup activation requires measured reduction of real short joins,
+near-zero clean alarms with no wrong clean-text spaces, and modest load. The tap stays on regardless.
 Source constants alone are not live proof: require a labelled GPT write and its
 Manager notice receipt after installation.
 
@@ -185,13 +186,35 @@ untouched. Intact opaque tokens may supply matching context around an external
 boundary, never an editable interior. All matches use the original fields, not
 earlier replacement output.
 
+Each proposal is checked independently. A bad entry is dropped without losing
+valid siblings; the bridge returns applied and dropped indices with rejection
+reasons. A proposal with several gaps is atomic: all its gaps must be eligible in
+an occurrence. Repeated protected copies stay exact. There is no deterministic
+space insertion or model retry.
+
+The cleanup mask, **not the detector**, admits a narrow external boundary inside
+otherwise opaque-shaped text. A complete number/time/count, version, hash or
+digit-bearing uppercase unit/AP name may follow one of these introducers or
+record labels (case-insensitive): `at from to is on by in of for with after before
+then main HEAD tree commit version unit contract decision result rev revision`.
+Examples are `afterU49/U50` → `after U49/U50` and
+`from483936d/tree397dc6f` → `from 483936d/tree 397dc6f`. The latter permits the
+two external label/hash gaps, not arbitrary slash-separated path segments.
+Matching must start outside an existing path/URL and consume the complete atom;
+YAML keys and code remain masked. Numeric interiors and `sha256`, `utf8`, `v2`,
+`ipv4` and `H1` stay indivisible; snake_case, camelCase and filenames are not
+opened up. Other ambiguous protected joins are deliberately still ineligible.
+The model decides whether a proposed space belongs; this grammar only admits
+locations and cannot prove English semantics.
+
 The existing final validator still checks every original character in order and
 permits only ASCII-space insertions at the same eligible gaps. Existing whitespace,
 newlines, Markdown delimiters, keys, recognized identifiers, code, handles, paths,
-URLs and hashes stay exact. This is preservation by construction, not a semantic
-proof that the model chose every word boundary correctly. An invalid proposal,
-malformed answer, refusal, failure or timeout releases the **original arguments
-unchanged**, once; there is no partial application of a rejected answer. Late
+URLs and intact hashes stay exact. This is preservation by construction, not a semantic
+proof that the model chose every word boundary correctly. A malformed top-level
+answer, refusal, failure, timeout or failed final validation releases the **original
+arguments unchanged**, once. Valid list entries still apply when siblings fail;
+an empty list or a list with no accepted change is a no-op. Late
 results never mutate a released call.
 
 **The sparse answer still does not qualify as a reliable safety net.** Final real

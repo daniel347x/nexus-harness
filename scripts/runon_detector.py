@@ -209,6 +209,12 @@ def _opaque_gaps(text: str) -> bytearray:
     return gaps
 
 
+# @beacon[
+#   id=opc-runon@space_insertion_mask,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Shared cleanup eligibility for prose plus narrow external introducer/number hash version or unit boundaries; syntax paths and intact technical atoms remain protected without changing detector coverage.,
+# ]
 def space_insertion_mask(text: str) -> bytearray:
     """Prose gaps plus external word/atom boundaries, never opaque interiors.
 
@@ -260,6 +266,15 @@ def space_insertion_mask(text: str) -> bytearray:
     # including where the older prose mask did not recognize them as opaque.
     for match in re.finditer(r"\b(?i:sha[0-9]+|utf[0-9]+|ipv[0-9]+|v[0-9]+|H[0-9]+)\b|[0-9]+(?:[.:][0-9]+)*", text):
         allowed[match.start() + 1:match.end()] = b"\0" * (match.end() - match.start() - 1)
+    # An atom can be embedded after a label/count, e.g. F1WorkOrder. Keep the
+    # camel/Pascal name intact even when the whole run evades OPAQUE's \b.
+    for match in re.finditer(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+", text):
+        allowed[match.start() + 1:match.end()] = b"\0" * (match.end() - match.start() - 1)
+    # Prose inside emphasis is editable; its opening/closing flanks are not.
+    # Inserting after ** in **2903** would break Markdown rather than fix a join.
+    for match in re.finditer(r"(?<!\\)(\*{1,3}|_{1,3}|~~)(?=\S)(.+?)(?<=\S)\1", text):
+        allowed[match.start() + len(match.group(1))] = 0
+        allowed[match.end() - len(match.group(1))] = 0
     return allowed
 
 
