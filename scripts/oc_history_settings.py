@@ -1,4 +1,4 @@
-"""The one settings loader for session history, the live universe, trimming and the Manager Library.
+"""The one loader for History, trimming, the Manager Library, archiving measurement and History's trim-plan retention.
 
 The repository file overrides DEFAULTS; OC_SESSION_HISTORY_CONFIG selects a file
 instead. Bad files/values never block work. Problems are retained for history status
@@ -34,6 +34,8 @@ DEFAULTS = {
     'trim_enabled': False,
     'measure_dir': '~/.local/state/opencode-companion/archive/measure',
     'measure_keep': 30,
+    'retention_rules_enabled': False,
+    'trim_plans_keep': 3,
     # 🔒 Seals of archived programs (local Dock under ARCHIVES in Manager Sessions): seal notes of archived roots.
     'seals_dock': '28738ef5-af91-48e5-a70c-8ac757727068',
     # The Manager's Board: a full program sealed from the Manager App loses its row there.
@@ -80,6 +82,8 @@ class Settings:
     trim_enabled: bool
     measure_dir: str
     measure_keep: int | float
+    retention_rules_enabled: bool
+    trim_plans_keep: int | float
     seals_dock: str
     seal_board: str
     problems: tuple[str, ...] = ()

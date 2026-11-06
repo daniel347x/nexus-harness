@@ -17,6 +17,8 @@
   "trim_enabled": true,
   "measure_dir": "~/.local/state/opencode-companion/archive/measure",
   "measure_keep": 30,
+  "retention_rules_enabled": false,
+  "trim_plans_keep": 3,
   "seals_dock": "28738ef5-af91-48e5-a70c-8ac757727068",
   "seal_board": "[ap:QHUADA]"
 }

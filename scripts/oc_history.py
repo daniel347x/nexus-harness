@@ -4,8 +4,9 @@
 Archiving sources are read-only; the explicit prune executor alone removes
 verified live copies. This module alone writes the history archive; the pane
 does not import it. A session, its body and its unit are committed together.
-There are deliberately no locks outside SQLite, retries, retention limits or
-source caches. Automatic trimming is Dan's trim_enabled switch; manual prune
+There are deliberately no locks outside SQLite, retries or source caches.
+Optional trim-plan count retention belongs only to the plan writer, not to
+conversation or operation-receipt retention. Automatic trimming is Dan's trim_enabled switch; manual prune
 is the Manager's one-run act on Dan's word. The host owns forget and junk:
 ``junk`` asks the host to remove only its empty-sid row residue; it never
 deletes a conversation or decides trim eligibility.
@@ -24,6 +25,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tarfile
@@ -1256,6 +1258,92 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
     return result
 
 
+# Projection limits govern diagnostic stdout, never the full result. JSON byte
+# budgets include quotes/escapes; five lists * 20 items fit below 40 KiB, even
+# with three maximal displayed ids and 64-bit counts.
+SWEEP_FAILURE_LIMIT = 20
+SWEEP_DISPLAY_IDS = 3
+SWEEP_REASON_CHARS = 200
+SWEEP_REASON_JSON_BYTES = 192
+SWEEP_ID_JSON_BYTES = 48
+SWEEP_PATH_JSON_BYTES = 512
+SWEEP_SUMMARY_MAX_BYTES = 40 * 1024
+TRIM_PLAN_RE = re.compile(r'^prune-plan-\d{8}T\d{6}\.\d{6}Z\.json$')
+
+
+def _sweep_text(value, byte_limit, char_limit=200):
+    """A bounded scalar prefix, never repr/JSON of an arbitrary nested payload."""
+    if not isinstance(value, str):
+        value = '' if value is None else '<' + type(value).__name__ + '>'
+    text = ''.join('\ufffd' if 0xD800 <= ord(c) <= 0xDFFF else c for c in value[:char_limit])
+    while len(compact(text).encode('utf-8')) > byte_limit:
+        text = text[:-1]
+    return text
+
+
+def _sweep_count(value):
+    return value if type(value) in (int, float) else len(value) if isinstance(value, (list, tuple, dict)) else 0
+
+
+def _sweep_failures(items):
+    """Full sequence count and twenty reason/id projections, with no nested copy."""
+    projected = []
+    for item in items[:SWEEP_FAILURE_LIMIT]:
+        if isinstance(item, dict):
+            reason = item.get('reason', item.get('error', item.get('detail', 'failure')))
+            ids = item.get('execution_ids', item.get('ids'))
+            if not isinstance(ids, (list, tuple)):
+                ids = next(([item[key]] for key in ('key', 'id', 'core', 'program', 'period', 'source')
+                            if key in item), [])
+        else:
+            reason, ids = item, []
+        projected.append({'reason': _sweep_text(reason, SWEEP_REASON_JSON_BYTES, SWEEP_REASON_CHARS),
+                          'ids_count': len(ids),
+                          'ids': [_sweep_text(value, SWEEP_ID_JSON_BYTES) for value in ids[:SWEEP_DISPLAY_IDS]]})
+    return projected, len(items)
+
+
+# @beacon[
+#   id=opc-history@sweep_summary,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Pure bounded sweep stdout projection: full counts and twenty reason/id samples per failure list with serialized UTF-8 bounds; keeps plan_path but no plan or growing detail and never changes full return metadata or exit truth.,
+# ]
+def sweep_summary(result):
+    """Project diagnostics only; retain full return/meta/exit and receipt detail.
+
+    Normal output is <=8 KiB; all five maximal failure samples fit the 40-KiB
+    SWEEP_SUMMARY_MAX_BYTES. Reasons: <=200 chars /192 serialized JSON bytes;
+    ids: <=48 JSON bytes each, three displayed; plan_path: <=512 JSON bytes.
+    Nested/non-text values use type markers, not wholesale repr. Invalid UTF-16
+    code units become replacement characters in diagnostics, never stored data.
+    """
+    summary = {key: _sweep_count(result.get(key, 0)) for key in ('archived', 'unchanged', 'failed', 'skipped')}
+    summary['duration_seconds'] = result.get('duration_seconds') if type(result.get('duration_seconds')) in (int, float) else None
+    if 'seal_units_updated' in result:
+        summary['seal_units_updated'] = _sweep_count(result['seal_units_updated'])
+    for key in ('failures', 'source_failures'):
+        summary[key], summary[key + '_count'] = _sweep_failures(result.get(key, []))
+    exports = result.get('exports', {})
+    failures, count = _sweep_failures(exports.get('failures', []))
+    summary['exports'] = {'exported': _sweep_count(exports.get('exported', [])),
+                          'failures': failures, 'failures_count': count}
+    if 'seals' in result:
+        seals = result['seals']
+        projected = {key: _sweep_count(seals[key]) for key in
+                     ('cores', 'sealed', 'workflowy_reads', 'workflowy_seconds', 'duration_seconds', 'fallbacks') if key in seals}
+        projected['failures'], projected['failures_count'] = _sweep_failures(seals.get('failures', []))
+        summary['seals'] = projected
+    if 'trim' in result:
+        trim = result['trim']
+        projected = {key: _sweep_count(trim.get(key, [])) for key in ('deleted', 'skipped', 'pending', 'waiting', 'originals')}
+        projected['plan_path'] = _sweep_text(trim.get('plan_path'), SWEEP_PATH_JSON_BYTES, SWEEP_PATH_JSON_BYTES)
+        projected['originals_bytes'] = sum(_sweep_count(item.get('bytes', 0)) for item in trim.get('originals', []))
+        projected['failures'], projected['failures_count'] = _sweep_failures(trim.get('failures', []))
+        summary['trim'] = projected
+    return summary
+
+
 def period_for(created_at, grain='month'):
     return datetime.fromtimestamp(created_at / 1000, timezone.utc).strftime('%Y' if grain == 'year' else '%Y-%m')
 
@@ -2026,13 +2114,44 @@ def print_trim_plan(plan, *, dry_run=True):
     print(f"Check: {check['managers']} Managers · {check['unsealed_programs']} unsealed programs · {check['pinned_units']} pinned units · {check['unverified_sessions']} unverified sessions among the eligible.")
 
 
+# @beacon[
+#   id=opc-history@write_trim_plan,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The sole unchanged-format plan writer: only after success and with the shipped-off plan switch enabled remove older exact-name plans beyond the newest observed count while protecting this pass's own plan. Cleanup errors append through the permanent receipt owner and never fail the write; overlaps may leave surplus until a quiescent pass.,
+# ]
 def write_trim_plan(plan, settings):
+    """Write unchanged plan bytes/path, then optionally retain newest plan count.
+
+    Only exact-name regular files beside archive_path are candidates. Own P is
+    protected even when superseded; overlap/error surplus is not a completed
+    bound. No diagnostic, permanent receipt or legacy gzip is owned here.
+    """
     folder = Path(settings.archive_path).parent
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = datetime.fromtimestamp(plan['created_at'] / 1000, timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     path = folder / f'prune-plan-{stamp}.json'
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as output:
         output.write(compact(plan) + '\n')
+    if getattr(settings, 'retention_rules_enabled', False):
+        keep = max(1, int(getattr(settings, 'trim_plans_keep', oc_history_settings.DEFAULTS['trim_plans_keep'])))
+        try:
+            with os.scandir(folder) as entries:
+                plans = sorted((folder / entry.name for entry in entries
+                                if TRIM_PLAN_RE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)),
+                               key=lambda candidate: candidate.name)
+        except OSError as error:
+            history_log(f'trim plan retention: could not list {folder}: {error}', settings)
+        else:
+            for old in plans[:-keep]:
+                if old == path:
+                    continue
+                try:
+                    old.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    history_log(f'trim plan retention: could not remove {old.name}: {error}', settings)
     return str(path)
 
 
@@ -2843,9 +2962,10 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/sweep/seals/export/rebuild/restore/verify/status/prune/junk dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Every writing verb first seeds a missing archive from its backups (seed_missing), so none starts empty over them. Restore verifies native data before releasing History's trim guard and publishing; prune alone executes trimming. junk monitors the host's feature-detected empty-sid cleanup without opening the archive. Complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
+#   comment=History dispatch with only sweep stdout projected through bounded sweep_summary; full-result exit truth and other verbs stay unchanged. One settings loader and trim plan/executor; writing verbs seed missing History from backups. Existing diagnostic and permanent receipt owners remain separate with no end-of-command rotator.,
 # ]
 def main(argv=None):
+    """Dispatch History; only sweep's printed acknowledgement is projected."""
     args, settings = parser().parse_args(argv), oc_history_settings.load()
     if args.verb == 'junk':
         return junk()
@@ -2889,7 +3009,7 @@ def main(argv=None):
                 result['seal_units_updated'] = refresh_seals(con)
                 result['exports'] = export_archive(con, settings)
                 failed = result['failures'] or result['exports']['failures']
-            print(compact(result))
+            print(compact(sweep_summary(result) if args.verb == 'sweep' else result))
             return int(bool(failed))
         finally:
             con.close()

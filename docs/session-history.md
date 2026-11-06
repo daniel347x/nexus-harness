@@ -23,7 +23,10 @@ into a request thread.
 | `…\ManagerLibrary\history\full-originals\YYYY-MM\<backend>-<id>.tar.gz` | One trimmed conversation's full original each, written by the trim before it deletes anything (`originals_dir`) |
 | `…\ManagerLibrary\app-marks\` | Every mark store below, written in place; locks stay in WSL `lock_dir` |
 | `…\ManagerLibrary\app-marks\program-seals.jsonl` | Append-only seal index, owned by `oc_seal_ledger.py`; a missing line means unsealed |
-| `dirname(archive_path)/history.log` | The detached seal child's and daily sweep's output, plus seal-backfill diagnostics |
+| `dirname(archive_path)/history.log` | Shared child/sweep diagnostics; existing `DiagnosticLog` bounds writes to 4 MiB, keeping about 2 MiB of recent tail on overflow |
+| `dirname(archive_path)/history-operations.log` | Permanent restore/prune/backfill receipts from `history_log`; never rotated or selected by plan retention |
+| `dirname(archive_path)/history-operations-legacy.log.gz` | Original mixed log preserved by `preserve_history_log`; durable evidence, not a cleanup candidate |
+| `dirname(archive_path)/prune-plan-<UTC>.json` | Each real/dry trim run's unchanged plan; its writer keeps newest `trim_plans_keep` only once `retention_rules_enabled` is on, subject to reported errors/overlap; count is not a byte bound |
 
 The Manager Library (`library_dir`) holds `history/`, `item-favorites/`
 (☆ single messages and tool calls, written by the pane), `app-marks/` (every other
@@ -128,8 +131,10 @@ keeps its archived body when that transcript is gone. OpenCode history uses only
 `history prune --dry-run` prints a grouped account for Dan: the programs and
 conversations that would go, estimated bytes in each store, and the first rule
 that keeps everything else. Every row is in `prune-plan-<UTC stamp>.json` beside
-the archive. The dry run writes only that plan, never a live store, archive,
-export, seal or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
+the archive. The dry run writes that plan and, only with `retention_rules_enabled`
+on, can remove older matching plans through the same sole writer; it is not a
+read-only live probe. It never changes live conversations, archive, export, seal
+or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
 not measured database pages); Claude estimates count transcripts, subagent and
 run folders. Host database and OpenCode legacy-copy sizes are not measured.
 
@@ -333,6 +338,16 @@ uses the program's last activity, logged explicitly. A source-census failure
 keeps the first-backfill marker pending even when some cores were discovered;
 `seals --backfill` can also run it explicitly.
 
+The sweep CLI prints a small acknowledgement: counts, bounded reason/id failure
+samples and the plan path, never the full plan or growing detail collections.
+Its full return, `meta.last_sweep` and full-result exit decision stay unchanged.
+This projection and existing diagnostic bounding do not wait for the new plan
+switch. Permanent receipts and preserved legacy gzip are never cleanup candidates.
+Only NEW destructive plan-count retention waits for Dan: `retention_rules_enabled`
+ships false, with `trim_plans_keep` 3. Errors or overlapping passes can leave
+surplus; the next successful quiescent writer converges, without bounding growing
+plan bytes (later W3-U4/U5 work). No end-of-command rotator or new restart is added.
+
 The CLI and seal trigger activate when these scripts are merged. The daily
 thread activates at the Manager App's next normal restart; its first production
 backfill waits at least the configured start delay. No service is restarted by
@@ -364,11 +379,13 @@ types use their defaults and are listed once by `history status`.
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
 | `measure_dir` | `~/.local/state/opencode-companion/archive/measure`: `archive measure` result files only; override this too in measurement tests |
 | `measure_keep` | 30 measurement results, newest by filename (below 1 keeps 1); no source retention effect |
+| `retention_rules_enabled` | `false`: Dan's switch for NEW plan deletion only; diagnostics and the small sweep acknowledgement remain active independently |
+| `trim_plans_keep` | 3 newest exact-name plans once enabled (below 1 keeps 1); own pass protected, errors/overlap may leave surplus; count does not bound bytes |
 | `seals_dock` | `28738ef5-…`: the local Dock 🔒 Seals of archived programs (under ARCHIVES in Manager Sessions), where `oc.sh seal` puts the seal note of a Workflowy-archived root |
 | `seal_board` | `[ap:QHUADA]`: the Board whose row a full program loses when it is sealed from the Manager App |
 
-**For tests or measurements, override all four output paths** (`archive_path`,
-`export_dir`, `library_dir`, `lock_dir`) in a scratch config; a relative
+**For behavioral tests or measurements, override all five output paths** (`archive_path`,
+`export_dir`, `library_dir`, `lock_dir`, `measure_dir`) in a scratch config; a relative
 `originals_dir` follows `export_dir` there. A fresh HOME
 alone does not redirect the absolute Windows backup folder. To isolate
 telemetry's own cache too, set `OC_TELEMETRY_DIR` before the process imports it.
