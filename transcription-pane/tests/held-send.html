@@ -103,6 +103,7 @@
       const last=()=>journals().at(-1)?.value;
       const id=op=>backend==='claude'?op.messageUuid:op.operationId;
       const original=op=>backend==='claude'?op.original:op.intent.original;
+      const wasReleased=op=>backend==='claude'?(phone?op.state==='released':!!op.released):!!op.releasedAt;
       async function tap(node) {
         check(label+' · actual target exists and is enabled',!!node&&!node.hidden&&!node.disabled);
         node.scrollIntoView({block:'center'});await sleep(80);
@@ -158,7 +159,7 @@
         dialog.textContent.includes('does not cancel host work or resend')&&dialog.textContent.includes('exact original')&&dialog.contains(d.activeElement));
       await tap(dialog.querySelector('button'));
       check(label+' · Keep waiting changes no journal/POST/draft',sendButton().disabled&&fx.posts.length===before+1&&box.value===text&&
-        !(backend==='claude'?last().released:last().releasedAt));
+        !wasReleased(last()));
       await tap(releaseButton());dialog=d.querySelector('.pane-held-send-dialog');
       // A newer receipt while the explanation is open must survive the release's older captured record.
       fx.missing=false;
@@ -169,7 +170,7 @@
       await until(()=>!sendButton().disabled,'checked release');
       const released=last();
       check(label+' · checked release preserves exact original/newest receipt and sends/cancels nothing '+JSON.stringify({posts:fx.posts.length,expectedPosts:before+1,text:box.value,expectedText:text,record:released,controls:fx.requests.filter(r=>/interrupt|cancel|control$/.test(r.path))}),fx.posts.length===before+1&&box.value===text&&original(released)===text&&
-        !!(backend==='claude'?released.released:released.releasedAt)&&
+        wasReleased(released)&&
         (backend==='claude'?released.receipt.started:released.receipt.detail==='Newest receipt while explanation open')&&
         !fx.requests.some(r=>/interrupt|cancel|control$/.test(r.path)));
       await mount();await poll();
@@ -183,7 +184,7 @@
       fx.missing=false;
       fx.finishSend();await sending;fx.defer=false;
       check(label+' · release during transport keeps late exact receipt/original without clearing or repeating',box.value===lateText&&original(last())===lateText&&
-        !!(backend==='claude'?last().released:last().releasedAt)&&last().receipt?.acknowledged===true&&!sendButton().disabled&&fx.posts.length===before+2);
+        wasReleased(last())&&last().receipt?.acknowledged===true&&!sendButton().disabled&&fx.posts.length===before+2);
       check(label+' · real input reached both controls without page errors',fx.trusted.some(e=>e.text==='Release held Send…')&&
         fx.trusted.some(e=>e.text==='I checked — release it')&&fx.errors.length===0);
     }
