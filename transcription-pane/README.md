@@ -119,7 +119,9 @@ between your messages and between final answers, a thinking open/close switch, T
 position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
 the same holds forward (scrolling to the bottom, ↓, **Load later messages**). ↑/↓ clicks queue:
 five quick clicks are five moves, in order. ⤒ First lands on the conversation's first message (paused): in place when
-its first row is still loaded, nothing read again, else it reopens the conversation at its first page; Following resumes only at the true newest turn. **Following lit always means pinned to
+its first row is still loaded, nothing read again, else it reopens the conversation at its first page. First and the
+other deliberate jumps replace the remembered width-reading position immediately, so a pending resize cannot return
+to the place before the jump; reopening a window discards its old anchor. Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
 **A change of the conversation column's width keeps what was being read:** a pane closed or opened, a divider dragged, the window
 resized and the column shown again are one event. Not Following, the line in the middle of the view stays in the middle
@@ -4833,8 +4835,8 @@ on its own; named screenshots accompany its CDP receipt.
 frames, which virtual time does not give) with a real mouse: Show in a squeezed conversation with ★ Starred then closed, and
 reopened, a divider drag at every step, the window resized, the top row wrapping in a narrow column, a row taller than the view, a tool bar deep in its row, a row
 repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
-a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width, and
-Show with the column hidden.
+a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width,
+Show with the column hidden, and First in the same frame as a pending width change, keeping its first prompt and loaded rows.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every
