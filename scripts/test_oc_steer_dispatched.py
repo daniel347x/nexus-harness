@@ -444,8 +444,40 @@ def test_with_no_live_primary_manager_primary_is_refused_and_never_falls_back_to
     assert "keep the message, say it in your own chat, and send it again at your next wake. Nothing sent." in out
 
 
-def test_a_worker_is_pointed_at_its_conductor(env, monkeypatch):
-    manager_world(env, monkeypatch, WORKER)
+HELPER = identity({"role": "helper", "socket": "[ap:HELP09]", "parent": "cc-lead0001-0000"})
+UNREAD = identity(None)   # a session id whose own record could not be read
+
+
+@pytest.mark.parametrize("who, label, home", [
+    (WORKER, "worker on [ap:SOCK09]", "[ap:SOCK09]"),
+    (HELPER, "helper on [ap:HELP09]", "[ap:HELP09]"),
+])
+def test_a_worker_or_helper_messages_the_manager_as_itself_recorded_under_its_socket(env, monkeypatch, who, label,
+                                                                                       home):
+    mgrs = manager_world(env, monkeypatch, who)
     code, out = ask_manager(env)
-    assert code == 1 and "a worker reaches no Manager" in out and f'ask "{PROG}" --max 540' in out
-    assert env.sent == []
+    assert code == 0, out
+    sid, message, _ = env.sent[0]
+    assert sid == mgrs["260-a"]["id"] and message.startswith(f"{label} writes: {TEXT} (from {label}, not Dan; reply with ")
+    assert f"record: in its socket {home} (always, from a non-Manager sender)" in out
+    (args, kwargs), = env.recorded
+    assert kwargs["parent"] == home and f"from {label}" in kwargs["name"]
+    code, out = ask_manager(env, manager="primary")
+    assert code == 0 and env.sent[-1][0] == mgrs["260"]["id"]
+    code, out = steer(env, program=None, manager="current", session=None)         # --rules: never toward a Manager
+    assert code == 1 and "never rules a Manager" in out and len(env.sent) == 2
+
+
+def test_a_session_whose_record_is_unread_is_labelled_by_its_id_never_as_a_manager_or_dan(env, monkeypatch):
+    assert (UNREAD["kind"], UNREAD["label"], UNREAD["unread"], UNREAD["manager"]) == (
+        "session", "session cc-1234abcd", True, False)
+    mgrs = manager_world(env, monkeypatch, UNREAD)
+    code, out = ask_manager(env)
+    assert code == 0 and env.sent[0][1] == f"session cc-1234abcd writes: {TEXT} (from session cc-1234abcd, not Dan)"
+    as_sender(monkeypatch, UNREAD)
+    conductor_session(env)
+    code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True, session="261")
+    assert code == 0 and env.sent[-1][1].startswith("session cc-1234abcd writes: ") and "--session 261 ignored" in out
+    code, out = steer(env, sid="ses_cond0000000000000001", session="261")          # --rules: no Dan relay, refused
+    assert code == 1 and "known only by its id" in out and len(env.sent) == 2
+    assert all("Manager-Session" not in m and not m.startswith("Dan ") for _, m, _ in env.sent)

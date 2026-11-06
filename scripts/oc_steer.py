@@ -78,9 +78,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     · a sub-session, open or closed, may steer any OPEN sub-session of any number, and the CURRENT primary
     · the current primary may steer any open sub-session, and a CLOSED one: the message tells it to reopen first
     · the only lockout: one primary steering another (an older primary is still a primary)
-    · a Conductor, or a known non-Manager with no program (a Manager's fork, a Manager-direct quick worker), has a
-      sub-session's rights and never rules (--asks only, at most MANAGER_CAP characters: put detail in a node, pass
-      its handle); workers, lead seats and helpers of a program are refused with the line that asks their Conductor
+    · any known non-Manager (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by
+      its id) has a sub-session's rights and never rules (--asks only, at most MANAGER_CAP characters: put detail
+      in a node, pass its handle)
     · refused, nothing sent: a closed sub-session or an older primary steered by anyone else (a sub-session or
       Conductor is shown the exact command to steer the current Manager instead), a folded page, yourself, an unknown
       sender or target, a --session from a conversation known not to be a Manager (a borrowed stamp)
@@ -95,8 +95,8 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     --rules only relays an actual ruling of Dan's (`Dan rules: … (relayed by Manager-Session-X; …)`), --rules --under
     is the sender's own under that delegation. A number takes its most recently active conversation. Delivery and
     confirmation as above; --record lands in the target session's Dock (a sub-session: its sub-Dock); a non-Manager's
-    message is always recorded, in its program's 📁 Working notes (else the root; no program: its socket, else the
-    target session's Dock).
+    message is always recorded: a worker's, lead seat's or helper's under its own socket; a Conductor's in its
+    program's 📁 Working notes (else the root); else its socket, else the target session's Dock.
 
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
 prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by reading the session back, not by the
@@ -268,9 +268,11 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
     """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind} for compose. A Manager
     (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's --asks and
     --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply route to a
-    Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead."""
+    Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. A session known
+    only by its id (its own record unread) speaks for itself and never relays Dan's ruling."""
     kind = oc_managers.kind_of(who)
-    if (kind in ("manager", "unknown", "session") and rules and not under) or (kind == "unknown"):
+    relays = kind in ("manager", "unknown", "session") and rules and not under and not (who or {}).get("unread")
+    if relays or kind == "unknown":
         return {"sender": None, "under": None, "reply": None, "reminder": WORKER_REMINDER,
                 "kind": f"Dan {'rules' if rules else WRITES} · relayed by Manager-Session-{nnn}"}
     if kind == "manager":
@@ -287,9 +289,13 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
 def rules_refusal(who: dict | None, program: str | None, *, target_program: str | None = None,
                   target_parent: str | None = None) -> str | None:
     """Why this caller's --rules may not go to this program target (None: it may). A Conductor rules only its own
-    program's sessions; a worker or lead seat only its own helper; a helper no one. A Manager, a caller with no session
-    id and a Manager's fork relay Dan's ruling, as before."""
+    program's sessions; a worker or lead seat only its own helper; a helper no one; a session known only by its id
+    (its own record unread) no one. A Manager, a caller with no session id and a Manager's fork relay Dan's ruling."""
     kind = oc_managers.kind_of(who)
+    if (who or {}).get("unread"):
+        return (f"{who['label']}'s own session record could not be read, so it is known only by its id and its ruling "
+                "can be labelled neither as Dan's nor as a Manager's: send it as a message instead (--asks), or again "
+                "once its record reads")
     if kind == "conductor":
         mine = oc_backend.ap_core(who.get("program"))
         for other in (program, target_program):
@@ -971,7 +977,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and send a steer on either backend, labelled with the caller's true sender (identify): a Manager or a caller with no session id is stamped as before (--session, else the config, verified); any other known session speaks for itself, its --session ignored, its --rules checked (rules_refusal). A Manager target (--manager, bare = the Manager on duty, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
+#   comment=Resolve and send a steer on either backend, labelled with the caller's true sender (identify): a Manager or a caller with no session id is stamped as before (--session, else the config, verified); any other known session speaks for itself, its --session ignored, its --rules checked (rules_refusal; a session whose own record is unread never relays Dan's ruling). A Manager target (--manager, bare = the Manager on duty, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
@@ -989,12 +995,12 @@ async def run(args: argparse.Namespace) -> int:
         print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
               f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
         return 1
-    if args.rules and kind in ("conductor", "helper"):
+    if args.rules and (kind in ("conductor", "helper") or who.get("unread")):
         refusal = rules_refusal(who, args.program)
         if refusal:
             print(f"REFUSED: {refusal}. Nothing sent.")
             return 1
-    if kind in ("manager", "unknown") or (kind == "session" and args.rules):
+    if kind in ("manager", "unknown") or (kind == "session" and args.rules and not who.get("unread")):
         if kind == "session" and args.session is None and who.get("stamp"):
             args.session = who["stamp"]   # a Manager's fork relays Dan's ruling as its own Manager
         nnn, source = manager_session_and_source(args)
@@ -1028,7 +1034,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, `primary` = the current primary itself, never the inbox, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, never rules (`SENDER writes:`), at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, `primary` = the current primary itself, never the inbox, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; any known non-Manager (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by its id) speaks for itself with a sub-session's rights, never rules (`SENDER writes:`), at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (a worker, lead seat or helper under its own socket; a Conductor in its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1103,7 +1109,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         args.record = True   # a program's question to a Manager is always recorded
     record_parent = record_where = None
     if args.record or args.dry_run:
-        if non and who.get("program"):
+        seat = oc_managers.kind_of(who) in ("worker", "lead seat", "helper")
+        if non and seat and who.get("socket"):
+            record_parent, record_where = who["socket"], f"its socket {who['socket']}"
+        elif non and who.get("program"):
             record_parent, record_where = await program_record_home(who["program"])
         elif non and who.get("socket"):
             record_parent, record_where = who["socket"], f"its socket {who['socket']}"

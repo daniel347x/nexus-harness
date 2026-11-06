@@ -18,9 +18,9 @@ Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them wi
   · a sub-session, open or closed, may steer any OPEN sub-session of any number, and the CURRENT primary
   · the current primary may steer any open sub-session, and a CLOSED one, which the message tells to reopen
   · the only lockout: one primary steering another (an older primary is still a primary)
-  · a Conductor, or a known non-Manager session with no program (a Manager's fork, a Manager-direct quick worker), has
-    a sub-session's rights; workers, lead seats and helpers of a program reach no Manager (shown the line that asks
-    their Conductor, a helper its lead); a conversation known not to be a Manager never acts as one (its --session)
+  · any known non-Manager session (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only
+    by its id) has a sub-session's rights and never rules; a conversation known not to be a Manager never acts as one
+    (its --session)
   · refused: a closed sub-session or an older primary steered by anyone else (a sub-session is shown the command to
     steer the current Manager instead); a folded page (it cannot be reopened); yourself; an unknown sender or target
 The Manager on duty (bare `oc.sh steer --manager`, current_target): the program inbox (an open sub-session of any primary
@@ -202,21 +202,26 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     socket, conductor_n, lead, stamp, label, reply}. `label` is the SENDER of the label grammar (oc_steer.LABEL_HEAD):
     `Conductor -NNN of [ap:P]`, `worker|lead seat|helper on [ap:S]`, else `session ‹id›`; a Manager's comes from its
     stamp. `reply` is the oc.sh command line that reaches the caller (None: none). `stamp` is a Manager's fork's own
-    Manager-Session number. Unknown = no session id, or neither its backend nor its record could be read."""
+    Manager-Session number. Unknown = no session id (a terminal). A session id whose own record cannot be read (no
+    Claude host role, no OpenCode session) is `session ‹id›` with `unread`: known only by its id, it never carries a
+    Manager's label or relays Dan's. Conductor is the host's role `conductor` (Claude), or OpenCode metadata kind
+    `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is."""
     who = {**caller, "kind": "unknown", "program": None, "socket": None, "conductor_n": None, "lead": None,
            "stamp": None, "label": None, "reply": None}
     cid = caller.get("conversation")
     if caller.get("manager"):
         return {**who, "kind": "manager"}
-    if not cid or (record is None and caller.get("manager") is None):
+    if not cid:
         return who
-    rec = record or {}
+    rec = record if isinstance(record, dict) else {}
+    if not rec.get("role" if caller.get("backend") == "claude" else "id"):
+        return {**who, "kind": "session", "manager": False, "unread": True, "label": f"session {short_id(cid)}"}
     if caller.get("backend") == "claude":
         role, labels = rec.get("role"), rec.get("labels") or {}
         if role == "Manager":
             return {**who, "kind": "manager", "manager": True}
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
-        if role == "conductor" or labels.get("kind") == "conductor":
+        if role == "conductor":
             kind = "conductor"
         elif labels.get("kind") == "fork" or labels.get("fork_source") == "manager":
             kind, who["stamp"] = "session", norm(labels.get("manager_session"))
@@ -228,7 +233,7 @@ def identity_of(caller: dict, record: dict | None) -> dict:
             kind = "session"
     else:
         from oc_running import CONDUCTOR_RE, SEAT_RE, is_manager_session
-        if record is not None and is_manager_session(rec):
+        if is_manager_session(rec):
             return {**who, "kind": "manager", "manager": True}
         md = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
         title = str(rec.get("title") or "")
@@ -236,7 +241,8 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         titled = m or SEAT_RE.match(title)
         program = md.get("program") or (titled.group(1) if titled else None)
         socket, n = md.get("socket"), md.get("conductor_n") or (m.group(2) if m else None)
-        if md.get("kind") == "conductor" or (rec.get("agent") == "conductor" and not rec.get("parentID")):
+        if md.get("kind") == "conductor" or (rec.get("agent") == "conductor" and not rec.get("parentID")
+                                             and not md.get("kind") and not (md.get("seat_role") or md.get("role"))):
             kind = "conductor"
         elif md.get("kind") == "helper":
             kind, who["lead"] = "helper", md.get("parent_seat") or rec.get("parentID")
@@ -281,7 +287,7 @@ def read_own(backend: str | None, cid: str):
 #   id=oc-managers@caller_identity,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, anything else known not to be a Manager) · unknown (no id, nothing readable: today's behaviour), with its program, socket, Conductor number, lead, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
+#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, anything else known not to be a Manager, or an id whose own record cannot be read: never a Manager's label or Dan's relay) · unknown (no session id: a terminal, today's behaviour), with its program, socket, Conductor number, lead, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:
@@ -295,22 +301,6 @@ def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | Non
     if caller["conversation"] and not caller["manager"]:
         record = (read or read_own)(caller["backend"], caller["conversation"])
     return identity_of(caller, record)
-
-
-def reaches_no_manager(who: dict) -> str | None:
-    """Why this caller may not steer a Manager, with the line that reaches whom it asks instead; None when it may.
-    Workers and lead seats of a program ask their Conductor; a helper its lead. No program: it has a sub-session's
-    rights (a Manager-direct quick worker, a Manager's fork)."""
-    kind = kind_of(who)
-    if kind == "helper":
-        lead = who.get("lead")
-        return ("a helper reaches no Manager: ask your lead instead, "
-                + (f"`{OC_SH} ask {short_id(lead)} --max 540` with the question in a heredoc" if lead
-                   else "with `oc.sh ask ‹your lead's id› --max 540`"))
-    if kind in ("worker", "lead seat") and who.get("program"):
-        return (f"a {kind} reaches no Manager: ask your Conductor instead, `{OC_SH} ask \"{who['program']}\" --max 540` "
-                "with the question in a heredoc (it waits for the answer; your Conductor asks the Manager if it must)")
-    return None
 
 
 # ----------------------------------------------------------------------------- the one state, and the rules on it
@@ -413,7 +403,7 @@ def classify(state: dict, sid: str) -> dict:
 #   id=oc-managers@steer_rule,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dan's rules for one session steering a Manager, read off manager_state: a sub-session (open or closed) → any open sub-session and the current primary; the current primary → any open sub-session, and a closed one told to reopen; one primary → another primary is the only lockout. A Conductor, or a known non-Manager with no program (`who`), has a sub-session's rights; workers, lead seats and helpers of a program are refused with the line that asks their Conductor (a helper its lead). Refused: closed or older targets of anyone else (a sub-session or Conductor is pointed at the current Manager), folded pages, yourself, an unknown sender or current Manager.,
+#   comment=Dan's rules for one session steering a Manager, read off manager_state: a sub-session (open or closed) → any open sub-session and the current primary; the current primary → any open sub-session, and a closed one told to reopen; one primary → another primary is the only lockout. Any known non-Manager (`who`: a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by its id) has a sub-session's rights. Refused: closed or older targets of anyone else (a sub-session or Conductor is pointed at the current Manager), folded pages, yourself, an unknown sender or current Manager.,
 # ]
 def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = None) -> dict:
     """→ {allowed, short, why, reopen, instead}: `reopen` = a closed sub-session the current primary tells to reopen;
@@ -428,9 +418,6 @@ def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = 
         return out(False, "UNKNOWN", "the current Manager is UNKNOWN (the Manager Sessions Dock could not be read), so "
                                      "the steering rules cannot be applied")
     if kind_of(who) in NON_MANAGER:
-        refusal = reaches_no_manager(who)
-        if refusal:
-            return out(False, "ask your lead" if kind_of(who) == "helper" else "ask your Conductor", refusal)
         s, t = {"id": None, "kind": "sub", "state": "open"}, classify(state, target)   # a sub-session's rights
     elif not norm(sender):
         return out(False, "sender unknown", "who is sending is unknown: pass --session NNN (a sub-session: NNN-x)")
@@ -630,10 +617,10 @@ def you_line(state: dict) -> str:
                 if c["id"] in (watch.get("others") or []) else "")
         return f"You: Manager-Session-{c['id']}, {role_of(classify(state, c['id']))} (by {c['how']}){down}"
     if kind_of(c) in NON_MANAGER:
-        refusal = reaches_no_manager(c)
-        return (f"You: {c.get('label') or c['conversation']} ({c['conversation']}, not a Manager): "
-                + (refusal if refusal else "a sub-session's rights toward Managers; bare --manager reaches the Manager "
-                                           "on duty (Programs ask, above)"))
+        unread = " (its own record could not be read, so it is known by its id)" if c.get("unread") else ""
+        return (f"You: {c.get('label') or c['conversation']} ({c['conversation']}, not a Manager{unread}): a "
+                "sub-session's rights toward Managers, never a ruling; bare --manager reaches the Manager on duty "
+                "(Programs ask, above)")
     if c.get("manager") and c.get("numbers"):
         why = f"{c['conversation']} carries several numbers ({', '.join(c['numbers'])})"
     elif c.get("manager"):

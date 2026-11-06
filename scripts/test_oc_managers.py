@@ -252,9 +252,31 @@ def test_identity_from_a_claude_host_record():
     fork = ident(c, {"role": "worker", "labels": {"kind": "fork", "fork_source": "manager", "manager_session": "261"}})
     assert (fork["kind"], fork["label"], fork["stamp"], fork["reply"]) == ("session", "session cc-1234abcd", "261", None)
     assert ident(c, {"role": "Manager"})["kind"] == "manager"
-    assert ident(c, None)["kind"] == "session"                   # known not to be a Manager, its record unread
-    assert ident({**c, "manager": None}, None)["kind"] == "unknown"   # nothing could be read
+    for caller, record in ((c, None), ({**c, "manager": None}, None), ({**c, "manager": None}, {}),
+                           ({**c, "manager": None}, {"labels": {"kind": "conductor", "registry_n": 3}})):
+        unread = ident(caller, record)                           # a session id, its own record unread (or no role)
+        assert (unread["kind"], unread["label"], unread["unread"], unread["manager"], unread["reply"]) == (
+            "session", "session cc-1234abcd", True, False, None), (caller, record)
     assert ident({"conversation": None, "backend": None, "manager": None, "numbers": []}, None)["kind"] == "unknown"
+
+
+def test_a_worker_lead_seat_or_helper_is_never_labelled_a_conductor():
+    c, o = claude_caller(), opencode_caller()
+    for record in ({"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]",
+                    "labels": {"kind": "conductor", "registry_n": 20}},
+                   {"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK02]",
+                    "labels": {"kind": "conductor", "seat_role": "lead", "registry_n": 20}},
+                   {"role": "helper", "socket": "[ap:HELP01]", "labels": {"kind": "conductor", "registry_n": 20}},
+                   {"role": "base", "program": "[ap:PROG01]", "labels": {"kind": "conductor", "registry_n": 20}}):
+        who = oc_managers.identity_of(c, record)                 # Claude: the host's role decides
+        assert who["kind"] != "conductor" and not who["label"].startswith("Conductor"), record
+    for session in ({"id": "ses_x", "agent": "conductor", "title": "[ap:PROG01]-003 · x",
+                     "metadata": {"kind": "seat", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]"}},
+                    {"id": "ses_x", "agent": "conductor", "metadata": {"kind": "helper", "socket": "[ap:HELP01]"}},
+                    {"id": "ses_x", "agent": "conductor", "metadata": {"seat_role": "lead", "socket": "[ap:SOCK02]"}},
+                    {"id": "ses_x", "agent": "conductor", "parentID": "ses_parent", "title": "[ap:PROG01]-003 · x"}):
+        who = oc_managers.identity_of(o, session)                # OpenCode: a seat kind or a parent wins over agent
+        assert who["kind"] != "conductor" and not who["label"].startswith("Conductor"), session
 
 
 def test_identity_from_an_opencode_session():
@@ -297,6 +319,7 @@ WORKER = oc_managers.identity_of(claude_caller(), {"role": "worker", "program": 
 HELPER = oc_managers.identity_of(claude_caller(), {"role": "helper", "socket": "[ap:H1]", "parent": "cc-lead0001-x"})
 DIRECT = oc_managers.identity_of(claude_caller(), {"role": "worker", "program": None, "socket": "[ap:JOB01]"})
 FORK = oc_managers.identity_of(claude_caller(), {"role": "worker", "labels": {"kind": "fork", "manager_session": "260"}})
+UNREAD = oc_managers.identity_of({**claude_caller(), "manager": None}, None)
 
 
 @pytest.mark.parametrize("who, target, allowed, short", [
@@ -307,9 +330,12 @@ FORK = oc_managers.identity_of(claude_caller(), {"role": "worker", "labels": {"k
     (CONDUCTOR, "257-z", False, "folded"),
     (FORK, "260", True, "current Manager"),             # a Manager's fork: a sub-session's rights
     (DIRECT, "260-a", True, "open"),                    # a Manager-direct quick worker (no program): the same
-    (WORKER, "260", False, "ask your Conductor"),       # a program's worker reaches no Manager
-    (WORKER, "260-a", False, "ask your Conductor"),
-    (HELPER, "260", False, "ask your lead"),
+    (WORKER, "260", True, "current Manager"),           # a program's worker, lead seat or helper: the same
+    (WORKER, "260-a", True, "open"),
+    (WORKER, "258-b", False, "closed"),
+    (HELPER, "260", True, "current Manager"),
+    (HELPER, "259", False, "no longer current"),
+    (UNREAD, "260", True, "current Manager"),           # a session known only by its id: the same
 ])
 def test_the_rule_table_for_non_manager_senders(who, target, allowed, short):
     rule = oc_managers.steer_rule(state(caller=who), None, target, who=who)
@@ -317,10 +343,6 @@ def test_the_rule_table_for_non_manager_senders(who, target, allowed, short):
     if short in ("closed", "no longer current", "folded"):
         assert rule["instead"] == "260"
         assert oc_managers.steer_command("", None, "q.md").endswith("oc.sh steer --manager --file q.md --asks")
-    if who is WORKER:
-        assert 'ask "[ap:PROG01]" --max 540' in rule["why"]
-    if who is HELPER:
-        assert "ask cc-lead0001 --max 540" in rule["why"]
 
 
 def test_an_unknown_sender_keeps_todays_rule_and_a_non_manager_status_shows_its_label():
@@ -330,7 +352,10 @@ def test_an_unknown_sender_keeps_todays_rule_and_a_non_manager_status_shows_its_
     assert "You: Conductor -020 of [ap:PROG01] (cc-1234abcd-0000-4000-8000-000000000001, not a Manager)" in text
     assert s["may_steer"]["260"]["allowed"] and not s["may_steer"]["259-a"]["allowed"]
     w = oc_managers.render(state(caller=WORKER))
-    assert "You: worker on [ap:SOCK01]" in w and "a worker reaches no Manager" in w
+    assert "You: worker on [ap:SOCK01]" in w and "a sub-session's rights toward Managers, never a ruling" in w
+    assert "You may steer: " in w and "260 ✅" in w
+    u = oc_managers.render(state(caller=UNREAD))
+    assert "You: session cc-1234abcd (" in u and "its own record could not be read" in u
 
 
 # ------------------------------------------------------------------------------------ the Manager on duty
