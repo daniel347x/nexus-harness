@@ -85,7 +85,7 @@
           `\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify(target)+';':'state.claudeTarget='+JSON.stringify(native)+';'}wire();initializeClaudeJournal();renderTarget();parent.heldFixture.api={state,send,saveDraft,draftChanged,invalidateTarget,pollClaudeManager,pollOpenCodeManager,renderTarget,drafts:()=>drafts};`;
         const libs=names.slice(4).map(n=>assets[n]);
         const ready=new Promise(r=>frame.onload=r);
-        frame.srcdoc=assets[phone?'m.html':'index.html'].replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+        frame.srcdoc=assets[phone?'m.html':'index.html'].replace('<head>','<head><base href="'+base.href+'">').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
           .replace(/(href=")\/(?!\/)/g,'$1'+base.href).replace(/(<iframe\b[^>]*\bsrc=")[^"]+/g,'$1about:blank')
           .replace('</body>',()=>[mock,...libs,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
         await ready;await until(()=>fx.api&&(!phone||(!fx.api.state.listBusy&&!fx.api.state.pollBusy)),'actual page boot');
@@ -153,7 +153,7 @@
         d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&!d.getElementById(phone?'m-refine':'refine-btn').disabled);
       await tap(button);
       let dialog=d.querySelector('.pane-held-send-dialog');
-      check(label+' · trusted click/tap opens full identity, reason and honest local-release explanation',dialog?.open&&dialog.textContent.includes(operationId)&&
+      check(label+' · trusted click/tap opens full identity, reason and honest local-release explanation '+JSON.stringify({open:dialog?.open,text:dialog?.textContent,focus:d.activeElement?.outerHTML?.slice(0,200),trusted:fx.trusted.slice(-2),errors:fx.errors}),dialog?.open&&dialog.textContent.includes(operationId)&&
         dialog.textContent.includes(backend==='claude'?native.executionId:sid)&&dialog.textContent.includes('Why it is held:')&&
         dialog.textContent.includes('does not cancel host work or resend')&&dialog.textContent.includes('exact original')&&d.activeElement===dialog.querySelector('button'));
       await tap(dialog.querySelector('button'));
