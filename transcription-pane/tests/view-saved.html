@@ -384,6 +384,51 @@
       }
       rootNoteAckEvidence.push(observed);
     }
+    // F1 residual: two issued Saves on one edit, then restore A before either ACK. Never reconstruct a lost editor.
+    const queuedRootNoteAckEvidence=[];
+    fx.queuedRootNoteAckEvidence=queuedRootNoteAckEvidence;
+    for(const dispatch of ['button','ctrl-enter','meta-enter']){
+      let v=await recent('desktop'),ed=beginNote(v);
+      const submittedA=longNote(16000,'queued-A-'+dispatch),submittedB=submittedA.slice(0,-1)+'B',before=fx.roots.db.roots.find(r=>r.key===A).note;
+      const editing=v.hist.outer.editing,requestsBefore=fx.rootNotes.length;
+      const input=text=>{ed.box.value=text;ed.box.dispatchEvent(new v.w.Event('input',{bubbles:true}));};
+      const issue=()=>dispatch==='button'?ed.save():ed.box.dispatchEvent(new v.w.KeyboardEvent('keydown',
+        {key:'Enter',ctrlKey:dispatch==='ctrl-enter',metaKey:dispatch==='meta-enter',bubbles:true}));
+      const observe=()=>{const active=cardOf(v,A)?.querySelector('textarea');return {
+        stored:fx.roots.db.roots.find(r=>r.key===A).note,buffer:active?.value??null,key:v.hist.outer.editing?.key??null,
+        sameEdit:v.hist.outer.editing===editing,sameTextarea:active===ed.box,connected:ed.box.isConnected,focused:v.d.activeElement===ed.box,
+        editable:!!active&&!active.disabled&&!active.readOnly,selectionStart:active?.selectionStart??null,selectionEnd:active?.selectionEnd??null,
+        status:v.g('roots-status').textContent};};
+      input(submittedA);fx.holdRootNotes=true;issue();await until(()=>fx.heldRootNotes.length,'queued F1 Save A');
+      const heldA=fx.heldRootNotes.shift();input(submittedB);issue();input(submittedA);
+      ed.box.focus();ed.box.setSelectionRange(11,17);await sleep(0);
+      const observed={dispatch,key:A,submittedA,submittedB,beforeAck:observe(),
+        capturedA:copy(heldA.body),requestsWhileAHeld:copy(fx.rootNotes.slice(requestsBefore)),followupObserved:false};
+      record('F1 queued '+dispatch+': Save A is captured, Save B waits in order, and restored A stays editable before ACK',
+        heldA.body.key===A&&heldA.body.note===submittedA&&fx.rootNotes.length===requestsBefore+1&&
+        observed.beforeAck.stored===before&&observed.beforeAck.buffer===submittedA&&observed.beforeAck.sameEdit&&observed.beforeAck.editable);
+      heldA.resolve();await until(()=>fx.heldRootNotes.length,'queued F1 Save B');
+      const heldB=fx.heldRootNotes.shift();observed.capturedB=copy(heldB.body);observed.afterA=observe();
+      record('F1 queued '+dispatch+': ACK A publishes only A and the queued request captures full B on the same key',
+        heldB.body.key===A&&heldB.body.note===submittedB&&observed.afterA.stored===submittedA&&fx.rootNotes.length===requestsBefore+2);
+      fx.holdRootNotes=false;heldB.resolve();await v.hist.settled();observed.afterBoth=observe();
+      const kept=observed.afterBoth;
+      record('F1 queued '+dispatch+': both ACKs leave stored B and exact restored A in the same focused editable box with its caret and unsaved distinction',
+        kept.stored===submittedB&&kept.buffer===submittedA&&kept.key===A&&kept.sameEdit&&kept.sameTextarea&&kept.connected&&kept.focused&&kept.editable&&
+        kept.selectionStart===11&&kept.selectionEnd===17&&/unsaved note edits/i.test(kept.status));
+      const active=cardOf(v,A)?.querySelector('textarea');
+      if(active===ed.box&&kept.sameEdit&&kept.buffer===submittedA){
+        // No input/retyping here: use exactly the same surviving editor for the ordinary next Save.
+        observed.followupObserved=true;ed.save();await v.hist.settled();observed.followupRequest=copy(fx.rootNotes.at(-1).body);
+        observed.followupSettled=!cardOf(v,A)?.querySelector('textarea');
+        v=await recent('desktop');ed=beginNote(v);observed.reloadedText=ed.box.value;
+        record('F1 queued '+dispatch+': ordinary surviving-editor Save A settles, then fresh reload/re-edit returns all 16000 characters',
+          observed.followupRequest.key===A&&observed.followupRequest.note===submittedA&&observed.followupSettled&&
+          observed.reloadedText===submittedA&&fx.roots.db.roots.find(r=>r.key===A).note===submittedA);
+        ed.cancel();
+      }
+      observed.requests=copy(fx.rootNotes.slice(requestsBefore));queuedRootNoteAckEvidence.push(observed);
+    }
     for(const differentKey of [false,true]){
       const v=await recent('desktop'),ed=beginNote(v),submitted='older edit submitted',key=differentKey?v.hist.cards().find(c=>c.key!==A).key:A;
       ed.box.value=submitted;ed.box.dispatchEvent(new v.w.Event('input',{bubbles:true}));fx.holdRootNotes=true;ed.save();
@@ -441,7 +486,8 @@
     O.g('menu-open').click();fx.saved.status=200;
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,rootNoteAckEvidence:fx.rootNoteAckEvidence||[]},null,2);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
+    rootNoteAckEvidence:fx.rootNoteAckEvidence||[],queuedRootNoteAckEvidence:fx.queuedRootNoteAckEvidence||[]},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>

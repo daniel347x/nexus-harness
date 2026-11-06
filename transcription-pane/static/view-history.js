@@ -151,7 +151,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history shared Recent roots and saved views and the name-first header with navigation Recent/Saved menu and maximize. Saved doors pick Saved for this opening without changing the remembered All/Saved switch. Phone Recent-root notes use the same Edit Note window and keyboard-at-end as saved-view notes through startNote; the desktop and a page without an editor keep the inline note box and the same saveNote writer. Names/descriptions retain their 256-character middle cuts and cards grow around whole Markdown notes. Navigation source/pop-up depth metadata and ordered saves stay shared.,
+  //   comment=Owns View's inner history shared Recent roots and saved views and the name-first header with navigation Recent/Saved menu and maximize. Saved doors pick Saved for this opening without changing the remembered All/Saved switch. Phone Recent-root notes use the same Edit Note window and keyboard-at-end as saved-view notes through startNote; the desktop inline box keeps newer input across queued Save ACKs through the same saveNote writer. Names/descriptions retain their 256-character middle cuts and cards grow around whole Markdown notes. Navigation source/pop-up depth metadata and ordered saves stay shared.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -468,7 +468,7 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNoteSave,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Saves a Recent-root note's captured key and full submitted text through the existing ordered writer. A successful ACK settles only that same unchanged inline edit; newer input or a different edit keeps its textarea and focus. The separate saved-view branch remains independent.,
+    //   comment=Captures each Recent-root Save's key and full text before yielding and queues its listing prerequisite and note together through the existing ordered writer. Only the latest issued Save can settle that same unchanged inline edit; older ACKs preserve restored words and the original textarea and focus even with another Save queued. The separate saved-view branch remains independent.,
     // ]
     async function saveNote(editing = outer.editing) {
       if (!editing) return false;
@@ -479,12 +479,13 @@ const opcViewHistory = (() => {
         paintPanel(!!ok); return !!ok;
       }
       // Capture this Save before any await; the inline input listener can keep changing the edit object meanwhile.
-      const {key, text} = editing;
-      // A note on the root on screen before its visit was answered: listed first, then noted.
-      if (!outer.list.some(c => c.key === key)) { const snap = snapshot(); if (snap?.key === key) await writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
+      const {key, text} = editing, submission = {};
+      editing.submission = submission;  // only the latest issued Save owns settlement of this edit, not an older text match
+      // Enqueue listing and note together before yielding: a later Save cannot overtake this note while listing waits.
+      if (!outer.list.some(c => c.key === key)) { const snap = snapshot(); if (snap?.key === key) void writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
       const reply = await writeOuter({op: 'note', key, note: text});
       if (reply?.ok !== false && reply?.data?.schemaVersion === 1) {
-        const settled = outer.editing === editing && editing.text === text;
+        const settled = outer.editing === editing && editing.submission === submission && editing.text === text;
         if (settled) outer.editing = null;
         paintPanel(settled); return true;
       }
