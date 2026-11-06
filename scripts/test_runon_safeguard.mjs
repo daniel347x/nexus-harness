@@ -36,9 +36,9 @@ async function fixture(options = {}) {
   return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, ctx }
 }
 
-test("one optional default export; permanent tap on and cleanup off after live qualification", () => {
+test("one optional default export; permanent tap and live-qualified cleanup on", () => {
   assert.equal(TAP_ENABLED, true)
-  assert.equal(CLEANUP_ENABLED, false)
+  assert.equal(CLEANUP_ENABLED, true)
   assert.equal(Plugin.id, "opencode-companion.runon-safeguard")
   assert.equal(Plugin.setup, setupSafeguard)
 })

@@ -1,12 +1,12 @@
 /** One optional Workflowy write hook: a permanent tap and an independently switchable cleanup. */
 import { spawn } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { appendFile, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, join, parse } from "node:path"
 
 // The only two switches. Omit this file from a release to omit the entire feature.
 export const TAP_ENABLED = true       // Permanent watch: detect and notify, never rewrite or refuse.
-export const CLEANUP_ENABLED = false  // Live qualification did not repair the TEST. Toggle true only after qualification; commit/push, then --activate.
+export const CLEANUP_ENABLED = true   // Leg 5 live qualification; commit/push, then --activate.
 
 const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const VOCABULARY = join(homedir(), ".local/share/opencode-companion/runon-vocabulary.json")
@@ -254,7 +254,7 @@ async function alert(payload: any): Promise<any> {
 //   id=opc-runon@setupSafeguard,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Permanent Workflowy tap plus switchable independently checked sparse space repairs under one deadline; existing keyed decisions survive hot loads and recovery without another model call or payload change.,
+//   comment=Permanent Workflowy tap plus switchable independently checked sparse space repairs under one deadline; keyed decisions survive hot loads and recovery; a temporary labelled Leg 5 TEST trace records the live decision.,
 // ]
 export async function setupSafeguard(ctx: any, options: any = {}): Promise<void> {
   const tap = options.tap ?? TAP_ENABLED, cleanup = options.cleanup ?? CLEANUP_ENABLED
@@ -269,16 +269,27 @@ export async function setupSafeguard(ctx: any, options: any = {}): Promise<void>
   })
   await ctx.tool.hook("execute.before", async (event: any) => {
     if (!/^workflowy_(?:node|anchor)$/.test(event.tool)) return
+    // Temporary bounded diagnostic, removed once the cause is known. Never normal-success logging.
+    const tracing = event.sessionID === "ses_e4f7b3467ffev7sb2IcBGbKxQH"
+      && JSON.stringify(event.input).includes("TEST — Run-on safeguard Leg 5")
+    const trace = async (stage: string, data: any = {}) => {
+      if (tracing) await appendFile("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/runon-safeguard/leg5/receipts/live-trace.jsonl",
+        JSON.stringify({ time: new Date().toISOString(), call: event.id, stage, ...data }) + "\n").catch(() => {})
+    }
+    await trace("hook", { tap, cleanup, input: event.input })
     try {
       const key = invocation(event.input)?.invocation_id
       if (typeof key === "string" && decisions.has(key)) {
         event.input = retainedInput(decisions.get(key), event.input)
+        await trace("retained", { key, input: event.input })
         return  // This logical write was already checked and alerted; never retry cleanup.
       }
       if (!tap && !cleanup) return
       const selection = await selectWrite(event.tool, event.input, options.readText ?? readText)
+      await trace("selection", { fields: selection?.fields.map(({ path, text }) => ({ path, text })) })
       if (!selection) return
       const { results } = await detect({ texts: selection.fields.map((field) => field.text) })
+      await trace("detected", { results })
       if (!Array.isArray(results) || results.length !== selection.fields.length) throw new Error("Invalid detector response")
       const hits = results.map((result: Findings, i: number) => ({ ...result, field: selection.fields[i].path }))
         .filter((result: Findings) => result.triggered)
@@ -300,20 +311,25 @@ export async function setupSafeguard(ctx: any, options: any = {}): Promise<void>
       }
       if (!cleanup) return
       const texts = selection.fields.map((field) => field.text)
+      await trace("cleanup-start", { key })
       if (typeof key === "string") decisions.set(key, structuredClone(event.input))
       const controller = new AbortController()
       let repaired: string[] | undefined
       try {
         repaired = await deadline(async () => {
           const response = await (options.generate ?? ((prompt: string, signal: AbortSignal) => cleanupText(ctx, prompt, signal)))(cleanupPrompt(selection), controller.signal)
+          await trace("provider-response", { response })
           const checked = await detect({ texts, replacements: JSON.parse(response.text) })
+          await trace("checked", { checked })
           return checked.valid === true && Array.isArray(checked.texts) && checked.texts.length === texts.length
             && checked.texts.every((text: any) => typeof text === "string") ? checked.texts as string[] : undefined
         }, options.cleanupDeadlineMs ?? CLEANUP_DEADLINE_MS)
       } finally { controller.abort() }
       if (repaired && repaired.some((text, i) => text !== texts[i])) event.input = selection.apply(repaired)
       if (typeof key === "string") decisions.set(key, structuredClone(event.input))
+      await trace("forwarded", { repaired, input: event.input })
     } catch (error: any) {
+      await trace("error", { message: error?.message ?? String(error), stack: error?.stack })
       warn(`Run-on safeguard failed open; original write proceeds: ${error?.message ?? error}`)
     }
   })
