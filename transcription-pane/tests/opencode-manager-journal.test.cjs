@@ -99,6 +99,14 @@ test('U53 checked release retains the newest receipt even when its explanation b
   assert.equal(released.receipt.detail,'Newest exact evidence retained');assert.equal(released.intent.original,fields().original);
   assert.equal(f.api.pending(A),null);
 });
+test('U53 a recovered execute read failure is not proof that an earlier execution was never posted',async()=>{
+  const f=setup({lose:true,receiptReply:()=>({ok:false,status:502,json:async()=>({error:'receipt still unavailable'})})});
+  const old=await f.api.execute(await f.api.begin('send',fields())),reload=f.create(),get=f.ctx.localStorage.getItem;
+  let first=true;f.ctx.localStorage.getItem=k=>{if(first){first=false;throw Error('scheduled recovered local read failure');}return get(k);};
+  const out=await reload.execute(old);
+  assert.equal(out.notSent,undefined);assert.equal(reload.pending(A).operationId,old.operationId);
+  assert.equal(f.calls.filter(c=>c.url.endsWith('/send')).length,1);
+});
 test('receipt target/body/id mismatch is uncertainty, never ACK or a resend',async()=>{
   const f=setup(); const r=await f.api.begin('send',fields());
   f.records.set(r.operationId,{...f.records.get(r.operationId),intent:{...r.intent,submitted:'different body'},acknowledged:true,state:'delivered'});

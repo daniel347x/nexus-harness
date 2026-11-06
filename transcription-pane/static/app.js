@@ -2628,7 +2628,7 @@ function renderClaudeManager() {
     (c.operation === 'interrupt' ? ' · task settlement '+(cr?.settlement?.settled === true ? 'proved' : 'not proved')+'; interruption receipt alone is not settlement' : '');
   const historicalSends = [...state.claudeSends.values()].filter(o=>o !== op);
   const historicalControls = [...state.claudeControls.values()].filter(o=>o !== c);
-  for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.notSent?'not sent':old.acknowledged?'exact ACK':old.released?'released by Dan':'pending/uncertain')+' · never resend'+(old.note?' · '+old.note:'');
+  for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.notSent?'not sent':old.acknowledged?'exact ACK':old.released?'released by Dan':'pending/uncertain')+' · '+(old.notSent?'never resend':'query only; never resend')+(old.note?' · '+old.note:'');
   for (const old of historicalControls) $('claude-control-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · control '+old.requestId+' · '+(old.settled?'settled':'pending/uncertain')+' · query only; never repeat'+(old.error?' · '+old.error:'');
 }
 // The Manager's open incidents (escalations addressed to Dan), each with its way out: Resolve.
