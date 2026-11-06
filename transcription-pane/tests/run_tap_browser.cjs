@@ -1,5 +1,5 @@
-// Windows Node + isolated Chrome CDP for a suite that needs a REAL input event (a trusted click places a caret; a
-// scripted one does not). The page asks with window.tapAt = {x, y} (page pixels); this clicks there and sets
+// Windows Node + isolated Chrome CDP for real frames/native dialogs and REAL input (a trusted click places a caret;
+// a scripted one does not). The page asks with window.tapAt = {x, y} (page pixels); this clicks there and sets
 // window.tapped. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite,observerMs]=process.argv.slice(2),debug=9400+Math.floor(Math.random()*499); // never production 9899
@@ -14,7 +14,10 @@ async function evaluate(expression){const r=await call('Runtime.evaluate',{expre
     const target=await until(async()=>{try{return (await (await fetch('http://127.0.0.1:'+debug+'/json')).json()).find(t=>t.type==='page');}catch{return null;}});
     ws=new WebSocket(target.webSocketDebuggerUrl);await new Promise(r=>ws.addEventListener('open',r,{once:true}));
     ws.addEventListener('message',e=>{const x=JSON.parse(e.data),p=pending.get(x.id);if(p){pending.delete(x.id);x.error?p.reject(Error(JSON.stringify(x.error))):p.resolve(x.result);}});
-    await call('Page.enable');await call('Runtime.enable');await call('Page.navigate',{url});
+    await call('Page.enable');await call('Runtime.enable');
+    // This fixture's draft.focus() needs a focused document to deliver the shell's native focus event.
+    if(suite==='phone-manager')await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await call('Page.navigate',{url});
     await until(async()=>{
       if(await evaluate('document.body?.dataset.testPassed'))return true;
       const at=await evaluate('window.tapAt?JSON.stringify(window.tapAt):""');

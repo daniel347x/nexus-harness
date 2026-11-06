@@ -35,7 +35,7 @@ function during(f, act) {
 
 test('RA&S sits beside 📤 Send, a menu button over its two choices', () => {
   const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
-  assert.match(html, /<button id="send-btn"[^>]*>📤 Send<\/button>\s*<span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send[^"]*">✨📤 RA&amp;S<\/button>/);
+  assert.match(html, /<button id="send-btn"[^>]*>📤 Send<\/button>\s*<button id="claude-send-release"[^>]*hidden>Release held Send…<\/button>\s*<button id="opencode-send-release"[^>]*hidden>Release held Send…<\/button>\s*<span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send[^"]*">✨📤 RA&amp;S<\/button>/);
   assert.match(html, /<span id="ras-menu" role="menu"[^>]*hidden>\s*<button id="ras-refine"[^>]*>Refine, then Send<small>[^<]+<\/small><\/button>\s*<button id="ras-break"[^>]*>After ---, then Send<small>[^<]+<\/small><\/button>\s*<\/span><\/span>/);
   const f = fixture();
   for (const id of ['refine-send-btn', 'ras-refine', 'ras-break']) assert.equal(typeof f.el(id).onclick, 'function');

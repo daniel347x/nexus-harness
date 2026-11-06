@@ -2,6 +2,7 @@
 
 HTTP supplies real same-origin postMessage semantics (unlike file://).
 No production pane, native host, credentials or browser profile is used.
+Native-dialog phone fixtures use real frames and retain their completion-marker requirement.
 """
 import argparse
 import functools
@@ -26,7 +27,7 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
           'teams-break', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
-          'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
+          'opencode-managers', 'phone-opencode-managers', 'held-send', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
           'refine-and-send', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device') + tuple(BASELINE_SUITES)
@@ -36,7 +37,10 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
 # Pane width changes are restored by ResizeObserver before paint; virtual time supplies no reliable observer frame.
 # Following observes row ends; round-reads measures the same row before and after a marks repaint, not before a queued
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults', 'conversation-local-state') + tuple(BASELINE_SUITES)
+# The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
+# can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
+NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults', 'conversation-local-state') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -60,7 +64,7 @@ VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000, 'boom-view': 4
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
-                  'item-stars-hold', 'item-stars-wheel', 'conversation-device')
+                   'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'held-send')
 
 
 def nexus_md_root():
@@ -124,7 +128,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites including C13 source/scale and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; observer budgets are not product thresholds. Layout/read checks use real frames; trusted-input suites including older program-menu probes keep their shared mouse driver. Sweeps day-old crash leftovers.,
+#   comment=Runs actual-markup suites including C13 source/scale and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; observer budgets are not product thresholds. Layout/read and native-dialog phone checks use real frames; the phone fixtures retain their true completion-marker requirement. Trusted-input suites keep their shared mouse driver. Sweeps day-old crash leftovers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -180,6 +184,11 @@ def main():
                     try: checks = json.loads(_raw) if _raw else {}
                     except json.JSONDecodeError: checks = {}
                     ok = process.returncode == 0 and checks.get('failed') == 0 and (checks.get('passed') or 0) > 0
+                    if suite in NATIVE_DIALOG_SUITES:
+                        # Preserve their virtual-path rule: a caught wait exception can have zero false assertions.
+                        dom_file = receipt / (suite + '.dom')
+                        dom = dom_file.read_text(errors='replace') if dom_file.is_file() else ''
+                        ok = ok and 'data-test-passed="true"' in dom and 'data-test-passed="false"' not in dom
                     results.append(dict(suite=suite, exit=process.returncode, passed=ok,
                                         checks=checks.get('passed'), failures=checks.get('failed'),
                                         timings=checks.get('timings'), profile=str(profile)))
