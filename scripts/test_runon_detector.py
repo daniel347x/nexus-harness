@@ -157,10 +157,13 @@ def test_sparse_replacements_preserve_opaque_context_at_existing_eligible_bounda
                     [("at20:51:35", "at 20:51:35"), ("main2fad9b4", "main 2fad9b4"),
                      ("DECISION[ap:ABC123]", "DECISION [ap:ABC123]")]]
     replacements.append({"field": 1, "run": "oldbyteassertionfailure", "spaced": "old byte assertion failure"})
-    assert apply_replacements(texts, replacements) == {"valid": True, "texts":
-        ["at 20:51:35 on main 2fad9b4; DECISION [ap:ABC123].", "old byte assertion failure"]}
-    assert apply_replacements(texts, []) == {"valid": True, "texts": texts}
-    assert apply_replacements(texts, [{"field": 0, "run": "unchanged", "spaced": "unchanged"}]) == {"valid": True, "texts": texts}
+    result = apply_replacements(texts, replacements)
+    assert result == {"valid": True, "texts":
+        ["at 20:51:35 on main 2fad9b4; DECISION [ap:ABC123].", "old byte assertion failure"],
+        "applied": [0, 1, 2, 3], "dropped": [], "unchanged": []}
+    assert apply_replacements(texts, []) == {"valid": True, "texts": texts, "applied": [], "dropped": [], "unchanged": []}
+    assert apply_replacements(texts, [{"field": 0, "run": "unchanged", "spaced": "unchanged"}]) == {
+        "valid": True, "texts": texts, "applied": [], "dropped": [], "unchanged": [0]}
 
 
 @pytest.mark.parametrize("replacement", [
@@ -174,20 +177,70 @@ def test_sparse_replacements_preserve_opaque_context_at_existing_eligible_bounda
     {"field": 0, "run": "oldByte", "spaced": "old Byte"},
     {"field": 0, "run": "[ap:ABC123]", "spaced": "[ap:ABC 123]"},
 ])
-def test_invalid_sparse_proposal_fails_open_the_whole_answer(replacement):
+def test_invalid_sparse_proposal_does_not_discard_valid_siblings(replacement):
     text = "oldbyte oldByte [ap:ABC123] https://host.test/oldbyte"
     answer = [{"field": 0, "run": "oldbyte", "spaced": "old byte"}, replacement]
     result = apply_replacements([text], answer)
-    assert result["valid"] is False
-    assert result["texts"] == [text]
-    assert result["reason"]
+    assert result["valid"] is True
+    assert result["texts"] == [text.replace("oldbyte", "old byte", 1)]
+    assert result["applied"] == [0]
+    assert result["dropped"][0]["index"] == 1
+    assert result["dropped"][0]["reason"]
 
 
 def test_sparse_replacements_cannot_enter_code_or_yaml_keys():
     for text in ('`oldbyte`', '```python\noldbyte\n```', 'oldbyte: unchanged'):
-        assert not apply_replacements([text], [{"field": 0, "run": "oldbyte", "spaced": "old byte"}])["valid"]
-    assert not apply_replacements(["oldbyte"], ["old byte"])["valid"]
+        result = apply_replacements([text], [{"field": 0, "run": "oldbyte", "spaced": "old byte"}])
+        assert result["valid"] and result["texts"] == [text] and result["dropped"]
+    assert apply_replacements(["oldbyte"], ["old byte"])["dropped"]
     assert not apply_replacements(["oldbyte"], {"field": 0, "run": "oldbyte", "spaced": "old byte"})["valid"]
+
+
+@pytest.mark.parametrize("original,repaired", [
+    ("afterU49/U50", "after U49/U50"),
+    ("contractX70ARU", "contract X70ARU"),
+    ("from483936d/tree397dc6f", "from 483936d/tree 397dc6f"),
+    ("HEAD483936d/tree397dc6f", "HEAD 483936d/tree 397dc6f"),
+    ("thenaeba0e608b97969f373dac6dbc948bb9adf19173/treeba43c7e1b4d6c5fdd1ac50fff239df42da8b0110",
+     "then aeba0e608b97969f373dac6dbc948bb9adf19173/tree ba43c7e1b4d6c5fdd1ac50fff239df42da8b0110"),
+    ('```yaml\nstatus: "afterU49/U50"\n```', '```yaml\nstatus: "after U49/U50"\n```'),
+])
+def test_external_word_atom_gaps_in_opaque_shaped_prose(original, repaired):
+    assert validate_spaces(original, repaired)
+    result = apply_replacements([original], [{"field": 0, "run": original.split('"')[1] if '"' in original else original,
+                                              "spaced": repaired.split('"')[1] if '"' in repaired else repaired}])
+    assert result["valid"] and result["texts"] == [repaired]
+
+
+@pytest.mark.parametrize("original,repaired", [
+    ("sha256 utf8 v2 ipv4 H1", "sha 256 utf8 v2 ipv4 H1"),
+    ("sha256 utf8 v2 ipv4 H1", "sha256 utf 8 v2 ipv4 H1"),
+    ("sha256 utf8 v2 ipv4 H1", "sha256 utf8 v 2 ipv4 H1"),
+    ("sha256 utf8 v2 ipv4 H1", "sha256 utf8 v2 ipv 4 H1"),
+    ("sha256 utf8 v2 ipv4 H1", "sha256 utf8 v2 ipv4 H 1"),
+    ("at20:51:35", "at 2 0:51:35"), ("versionv2.0", "versionv 2.0"),
+    ("afterU49/U50", "after U 49/U50"),
+    ("src/afterU49/U50", "src/after U49/U50"),
+    ("https://host.test/afterU49/U50", "https://host.test/after U49/U50"),
+    ("afterU49.txt", "after U49.txt"), ("/afterU49/U50", "/after U49/U50"),
+    ("from483936d/tree397dc6f", "from 4839 36d/tree 397dc6f"),
+    ("after_u49", "after _u49"), ("camelCase", "camel Case"),
+    ("`afterU49/U50`", "`after U49/U50`"),
+    ("afterU49/U50: value", "after U49/U50: value"),
+])
+def test_external_boundary_exceptions_never_open_technical_interiors(original, repaired):
+    assert not validate_spaces(original, repaired)
+
+
+def test_replacement_is_atomic_and_final_validator_still_fails_open(monkeypatch):
+    import runon_detector
+    text = "oldbyte afterU49/U50"
+    answer = [{"field": 0, "run": "oldbyte", "spaced": "old byte"},
+              {"field": 0, "run": "afterU49/U50", "spaced": "after U 49/U50"}]
+    assert apply_replacements([text], answer)["texts"] == ["old byte afterU49/U50"]
+    monkeypatch.setattr(runon_detector, "validate_spaces", lambda *_: False)
+    result = apply_replacements([text], answer)
+    assert not result["valid"] and result["texts"] == [text]
 
 
 def test_fence_markers_and_inline_code_remain_protected():

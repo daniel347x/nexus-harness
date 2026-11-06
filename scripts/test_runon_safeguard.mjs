@@ -155,7 +155,8 @@ test("cleanup is one stateless exact-model call, validated before execution subs
   assert.equal(f.calls.length, 1)
   assert.ok(f.calls[0].prompt.includes(original))
   assert.ok(f.calls[0].prompt.includes('"field":0'))
-  assert.ok(CLEANUP_INSTRUCTION.includes("never rewritten fields"))
+    assert.ok(CLEANUP_INSTRUCTION.includes("never rewritten fields"))
+    assert.ok(CLEANUP_INSTRUCTION.includes("one rejected entry does not discard valid entries"))
   assert.equal(f.alerts.length, 1)
 })
 
@@ -279,6 +280,18 @@ test("actual Python bridge and validator, with Unicode offsets and fenced YAML",
     const result = run({ texts: [before], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] })
     assert.equal(result.valid, true)
     assert.equal(result.texts[0], before.replaceAll("scheduleddesktop", "scheduled desktop"))
-    assert.equal(run({ texts: ["`scheduleddesktop`"], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] }).valid, false)
+    const mixed = run({ texts: [before], replacements: [
+      { field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" },
+      { field: 0, run: "absent", spaced: "ab sent" },
+      { field: 0, run: "[ap:ABC123]", spaced: "[ap:ABC 123]" },
+    ] })
+    assert.equal(mixed.valid, true)
+    assert.deepEqual(mixed.applied, [0])
+    assert.deepEqual(mixed.dropped.map((x) => x.index), [1, 2])
+    assert.equal(mixed.texts[0], before.replaceAll("scheduleddesktop", "scheduled desktop"))
+    const protectedOnly = run({ texts: ["`scheduleddesktop`"], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] })
+    assert.equal(protectedOnly.valid, true)
+    assert.equal(protectedOnly.texts[0], "`scheduleddesktop`")
+    assert.equal(protectedOnly.dropped.length, 1)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

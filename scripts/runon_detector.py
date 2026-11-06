@@ -210,7 +210,14 @@ def _opaque_gaps(text: str) -> bytearray:
 
 
 def space_insertion_mask(text: str) -> bytearray:
-    """The validator's existing eligible gaps, shared with sparse replacements."""
+    """Prose gaps plus external word/atom boundaries, never opaque interiors.
+
+    A small closed set of prose introducers and record labels may precede an
+    intact number, version, hash or digit-bearing unit/AP name, including a
+    slash-separated count/unit list or commit/tree pair. This is eligibility,
+    not a repair rule: the model must still judge whether a space belongs.
+    Arbitrary path segments and camelCase names are not opened up.
+    """
     mask = protected_mask(text)
     allowed = bytearray(len(text) + 1)
     syntax = inside = None
@@ -226,6 +233,33 @@ def space_insertion_mask(text: str) -> bytearray:
             if syntax[gap - 1] or syntax[gap] or inside[gap]:
                 continue
         allowed[gap] = 1
+    # Only this cleanup mask changes; protected_mask and detector scoring stay
+    # unchanged. Matching the whole atom prevents a filename/path prefix from
+    # masquerading as an external boundary. No dictionary or English classifier.
+    introducer = r"(?i:at|from|to|is|on|by|in|of|for|with|after|before|then|main|HEAD|tree|commit|version|unit|contract|decision|result|rev|revision)"
+    atom = (r"[0-9a-fA-F]{7,64}(?:/tree[0-9a-fA-F]{7,64})?"
+            r"|[0-9]+(?:[.:][0-9]+)*(?:[/–-][0-9]+(?:[.:][0-9]+)*)*"
+            r"|v[0-9]+(?:\.[0-9]+)*"
+            r"|[A-Z]{1,8}[0-9][A-Z0-9]*(?:/[A-Z]{1,8}[0-9][A-Z0-9]*)*")
+    boundary = re.compile(r"(?<![\w./\\@+-])(" + introducer + r")(" + atom
+                          + r")(?=$|[\s,;:!?)\]}'\"]|\.(?=$|\s))")
+    for match in boundary.finditer(text):
+        if syntax is None:
+            syntax = protected_mask(text, opaque=False)
+        # A YAML key, inline/fenced code, URL or actual path cannot authorize
+        # an exception just because its contents contain one of these labels.
+        if any(syntax[match.start():match.end()]):
+            continue
+        if any(item.start() < match.start() < item.end() for item in OPAQUE.finditer(text)):
+            continue
+        allowed[match.end(1) + 1:match.end()] = b"\0" * (match.end() - match.end(1) - 1)
+        allowed[match.end(1)] = 1
+        if "/tree" in match.group(2):
+            allowed[match.start(2) + match.group(2).index("/tree") + len("/tree")] = 1
+    # Numeric atoms and standard joined technical forms remain indivisible,
+    # including where the older prose mask did not recognize them as opaque.
+    for match in re.finditer(r"\b(?i:sha[0-9]+|utf[0-9]+|ipv[0-9]+|v[0-9]+|H[0-9]+)\b|[0-9]+(?:[.:][0-9]+)*", text):
+        allowed[match.start() + 1:match.end()] = b"\0" * (match.end() - match.start() - 1)
     return allowed
 
 
@@ -233,10 +267,10 @@ def space_insertion_mask(text: str) -> bytearray:
 #   id=opc-runon@validate_spaces,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Final ASCII-space-only subsequence check using the same eligible gaps as sparse replacements; every original character whitespace delimiter key and opaque token stays exact.,
+#   comment=Final ASCII-space-only subsequence check over shared prose and external word/atom gaps; original characters whitespace syntax and intact technical atoms stay exact.,
 # ]
 def validate_spaces(original: str, repaired: str) -> bool:
-    """A linear subsequence check, NOT a strip-whitespace equality check."""
+    """Check original characters and shared eligible gaps, not stripped equality."""
     allowed = space_insertion_mask(original)
     i = j = 0
     while j < len(repaired):
@@ -253,14 +287,15 @@ def validate_spaces(original: str, repaired: str) -> bool:
 #   id=opc-runon@apply_replacements,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Applies exact glued-run to spaced-form proposals simultaneously at eligible original gaps only; protected occurrences stay untouched and any invalid proposal fails open before the final unchanged space validator.,
+#   comment=Independently checks sparse proposals and drops bad entries while applying valid spaces at original offsets; records applied/dropped entries and runs the final shared validator.,
 # ]
 def apply_replacements(texts: list[str], replacements: object) -> dict:
     """Insert spaces ourselves; a model never supplies a rewritten field.
 
     Each proposal is {field: zero-based index, run: exact text, spaced: text}.
-    Repeated eligible occurrences share the same repair. All matching and masks
-    use the original fields, never a previous replacement's output.
+    Each valid proposal survives independently of invalid siblings. Repeated
+    eligible occurrences share the same repair. All matching and masks use the
+    original fields, never a previous replacement's output.
     """
     def rejected(reason: str) -> dict:
         return {"valid": False, "texts": texts, "reason": reason}
@@ -269,42 +304,48 @@ def apply_replacements(texts: list[str], replacements: object) -> dict:
         return rejected("The answer is not a replacement list")
     allowed: dict[int, bytearray] = {}
     insertions: dict[int, set[int]] = {}
+    applied, dropped, unchanged = [], [], []
     for index, replacement in enumerate(replacements):
-        if not isinstance(replacement, dict) or set(replacement) != {"field", "run", "spaced"}:
-            return rejected(f"Replacement {index} has an invalid shape")
-        field, run, spaced = (replacement[key] for key in ("field", "run", "spaced"))
-        if type(field) is not int or not 0 <= field < len(texts):
-            return rejected(f"Replacement {index} has an invalid field index")
-        if not isinstance(run, str) or not isinstance(spaced, str):
-            return rejected(f"Replacement {index} is not a string pair")
-        if not run or any(character.isspace() for character in run):
-            return rejected(f"Replacement {index} is not a whitespace-free glued run")
-        if spaced == run:
-            continue  # An unchanged suggestion has no effect, just like an empty list.
-        if spaced.replace(" ", "") != run:
-            return rejected(f"Replacement {index} is not a spaces-only glued-run repair")
-        gaps, offset = set(), 0
-        for character in spaced:
-            if character == " ":
-                gaps.add(offset)
-            else:
-                offset += 1
-        if field not in allowed:
-            allowed[field] = space_insertion_mask(texts[field])
-        found = False
-        for match in re.finditer(re.escape(run), texts[field]):
-            positions = {match.start() + gap for gap in gaps}
-            if all(allowed[field][position] for position in positions):
-                insertions.setdefault(field, set()).update(positions)
-                found = True
-        if not found:
-            return rejected(f"Replacement {index} has no exact occurrence with eligible insertion gaps")
+        try:
+            if not isinstance(replacement, dict) or set(replacement) != {"field", "run", "spaced"}:
+                raise ValueError("Invalid shape")
+            field, run, spaced = (replacement[key] for key in ("field", "run", "spaced"))
+            if type(field) is not int or not 0 <= field < len(texts):
+                raise ValueError("Invalid field index")
+            if not isinstance(run, str) or not isinstance(spaced, str):
+                raise ValueError("Not a string pair")
+            if not run or any(character.isspace() for character in run):
+                raise ValueError("Not a whitespace-free glued run")
+            if spaced == run:
+                unchanged.append(index)
+                continue
+            if spaced.replace(" ", "") != run:
+                raise ValueError("Not a spaces-only glued-run repair")
+            gaps, offset = set(), 0
+            for character in spaced:
+                if character == " ":
+                    gaps.add(offset)
+                else:
+                    offset += 1
+            if field not in allowed:
+                allowed[field] = space_insertion_mask(texts[field])
+            positions = set()
+            for match in re.finditer(re.escape(run), texts[field]):
+                proposed = {match.start() + gap for gap in gaps}
+                if all(allowed[field][position] for position in proposed):
+                    positions.update(proposed)
+            if not positions:
+                raise ValueError("No exact occurrence with eligible insertion gaps")
+            insertions.setdefault(field, set()).update(positions)
+            applied.append(index)
+        except ValueError as error:
+            dropped.append({"index": index, "reason": str(error)})
     repaired = ["".join((" " if offset in insertions.get(field, ()) else "") + character
                         for offset, character in enumerate(text))
                 for field, text in enumerate(texts)]
     if not all(validate_spaces(original, result) for original, result in zip(texts, repaired)):
         return rejected("The final spaces-only validator rejected the repair")
-    return {"valid": True, "texts": repaired}
+    return {"valid": True, "texts": repaired, "applied": applied, "dropped": dropped, "unchanged": unchanged}
 
 
 # @beacon[

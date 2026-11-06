@@ -174,12 +174,18 @@ Return changed runs only, never ordinary words, unchanged suggestions or a rewri
 The spaced form must equal the run exactly after removing ASCII spaces. Include every missing
 space in eligible prose, including joins before numbers and citations. One entry repairs all
 eligible occurrences of that exact run in that field. Return [] for a false alarm.
+Keep independent joins in separate entries: one rejected entry does not discard valid entries.
 Read the entire text and exact-search context to distinguish prose from legitimate compounds
 and technical names. Never split YAML keys, identifiers, code, handles, AP-IDs, UUIDs, URLs,
 paths or hashes. Human-readable YAML scalar VALUES are prose, including quoted and block values.
 An intact opaque token may be copied as matching context for a space BEFORE or AFTER it,
 for example {"field":0,"run":"at20:51:35","spaced":"at 20:51:35"} or
 {"field":0,"run":"to-do[ap:ABC123]","spaced":"to-do [ap:ABC123]"}; never insert inside it.
+Record labels and prose introducers may touch an intact number, version, hash or unit name,
+even in slash-shaped text: "from483936d/tree397dc6f" becomes "from 483936d/tree 397dc6f",
+and "afterU49/U50" becomes "after U49/U50". Split only the external word/token boundary,
+never the number, hash, path segment or name itself. Keep legitimate joins such as sha256,
+utf8, v2, ipv4, H1, snake_case, camelCase and filenames exact.
 Do not correct spelling, change punctuation, reformat, explain or wrap the answer in a fence.
 When unsure about a run, omit it. All existing text, whitespace and Markdown stay exact.`
 
