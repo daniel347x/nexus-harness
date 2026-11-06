@@ -1,7 +1,7 @@
 """test_context_profiles.py — the context_status profile table (plugins/context-status.ts, Manager-Session-150).
 
-Every model the cast uses gets its own row (never the fallback); every model hands off at 60% and lands by 65% of its
-REAL window, Grok (window already cut at the reliable point) excepted; no row carries a token price line (the plan's
+Every model the cast uses gets its own row (never the fallback); GPT hands off at 45% and lands by 50%, other models
+retain 60% / 65%, and Grok keeps its already-cut window target; no row carries a token price line (the plan's
 872K is a config limit, not a number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads the same
 table.
 """
@@ -57,13 +57,15 @@ class ContextProfiles(unittest.TestCase):
             with self.subTest(model=mid):
                 self.assertFalse(context_profile(mid).get("fallback"), f"{mid} falls into the fallback row")
 
-    def test_every_row_hands_off_at_60_and_lands_by_65_grok_excepted(self):
+    def test_each_model_uses_its_advisory_target_pair(self):
         for r in context_profiles():
             with self.subTest(row=r["name"]):
                 for key in ("price_line", "handoff_tokens", "land_by_tokens"):
                     self.assertNotIn(key, r, "no model-specific token line: targets are shares of the real window")
                 if r["match"] == "grok-4":
                     self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.9, 500000))
+                elif r["match"].startswith("gpt-"):
+                    self.assertEqual((r["handoff"], r["land_by"]), (0.45, 0.50))
                 else:
                     self.assertEqual((r["handoff"], r["land_by"]), (0.60, 0.65))
 
@@ -73,8 +75,8 @@ class ContextProfiles(unittest.TestCase):
             self.assertFalse(p.get("fallback"), mid)
             self.assertNotIn("window", p, "the plan's 872K is a config limit, never a number in the table")
             self.assertNotIn("note", p)
-            self.assertAlmostEqual(profile_target(p, 872000, worker=False), 0.60)
-            self.assertAlmostEqual(profile_target(p, 872000, worker=True), 0.65)
+            self.assertAlmostEqual(profile_target(p, 872000, worker=False), 0.45)
+            self.assertAlmostEqual(profile_target(p, 872000, worker=True), 0.50)
         self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 872000), 0.65)
         self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 1_000_000, worker=False), 0.60)
 
@@ -93,7 +95,7 @@ class ContextProfiles(unittest.TestCase):
             oc_seat.catalog_window = lambda provider, model: 872000 if "gpt" in model else 0   # no live server in tests
             _, win, lb = oc_seat.seat_context([], "gpt-6.1-sol", provider_id="openai")
             self.assertEqual(win, 872000)
-            self.assertAlmostEqual(lb, 0.65)
+            self.assertAlmostEqual(lb, 0.50)
             _, win, lb = oc_seat.seat_context([], "claude-opus-5-5", target=0.40)
             self.assertEqual((win, lb), (1_000_000, 0.40))
             _, win, lb = oc_seat.seat_context([], "grok-4.7", land_by=0.5)
