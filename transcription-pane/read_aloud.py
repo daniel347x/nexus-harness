@@ -9,7 +9,7 @@ the next click on the same turn replays at once. A long turn's rewrite arrives i
 
 Storage: ~/.local/state/opencode-companion/read-aloud/items/<id>.json (the text, its chunks, the voice it was
 saved with) and audio/<id>/<n>.mp3. Bounded: least recently used items lose their audio first once the audio
-passes the configured ceiling (cache_max_mb, default 512), and the oldest items go once there are MAX_ITEMS.
+passes the configured ceiling (cache_max_mb, default 2048), and the oldest items go once there are MAX_ITEMS.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ DEFAULTS = {
     "chunk_chars": 1000, "playback_rate": 1.35, "output_format": "mp3_44100_128",
     # Neighbouring text sent as previous_text/next_text for an even voice across chunk seams; ElevenLabs bills
     # only `text` (its character-cost header counts it alone), so this costs nothing.
-    "continuity_chars": 500, "cache_max_mb": 512,
+    "continuity_chars": 500, "cache_max_mb": 2048,
     # A short opening part: synthesis time grows with length (about 8.6 s for 786 characters, measured), so the first
     # audio arrives sooner and the rest synthesizes while it plays. 0 keeps the widget's chunks unchanged.
     "first_chunk_chars": 350,
@@ -50,7 +50,9 @@ KEY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 RUN_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")  # one multi-pass rewrite (the browser's random id); a pass appends only to its run
 BLOCK_CHARS = 600  # a long paragraph becomes several thumb-sized parts, never a third seek/alignment layer
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
-BACKENDS = ("claude", "opencode")
+BACKENDS = ("claude", "opencode", "view")
+TOUCH_SECONDS = 60
+CUE_CHARS = 240
 RETRY_DELAYS = (0.5, 1, 2, 4, 8)  # the widget's elevenFetchChunk backoff, transient failures only
 # The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
 SETTINGS_PATH = CONFIG_PATH.parent / "read-aloud.json"
@@ -192,13 +194,23 @@ def speech_text(text):
 
 
 def check_key(key):
-    """The item key the browser names a turn by: backend, conversation, message and part (text, or thinking:N)."""
+    """A turn's unchanged identity, or a content-addressed View document section (doc-16 / sec-24 hex)."""
     if (not isinstance(key, dict) or set(key) != {"backend", "conversation", "message", "part"}
             or key["backend"] not in BACKENDS
             or any(not isinstance(key[k], str) or not KEY_PART.fullmatch(key[k]) for k in ("conversation", "message", "part"))
             or not re.fullmatch(r"text|thinking:[0-9]{1,6}", key["part"])):
         raise ReadAloudError(400, "schema", "a read-aloud key needs backend, conversation, message and part (text or thinking:N)")
+    if key["backend"] == "view" and (not re.fullmatch(r"doc-[0-9a-f]{16}", key["conversation"])
+                                     or not re.fullmatch(r"sec-[0-9a-f]{24}", key["message"]) or key["part"] != "text"):
+        raise ReadAloudError(400, "schema", "a View key needs conversation doc-16 hex, message sec-24 hex and part text")
     return {k: key[k] for k in ("backend", "conversation", "message", "part")}
+
+
+def check_since(since):
+    """Optional number of parts already held by the caller; absent keeps the original full reply."""
+    if since is not None and (type(since) is not int or since < 0):
+        raise ReadAloudError(400, "schema", "since must be a nonnegative integer part count")
+    return since
 
 
 def item_id(key):
@@ -538,7 +550,7 @@ def mp3_seconds(size, output_format):
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved readings keyed to conversation + message + part: new paragraph-sized tap/synthesis parts retain display headings and separate markup-free speech; legacy items keep their original parts and MP3s. Passes append stable parts while playback continues; each part synthesizes independently on demand (one in flight per part), with spoken neighbours for continuity, so a tapped part never waits for intervening ones. Voice fixed at save/first synthesis; LRU cache bounds unchanged.,
+#   comment=Saved readings and View sections retain their exact parts and MP3s; passes append stable parts with optional since replies. A lazy in-memory item/audio-size index drives the 2 GB default LRU cache without rescanning per synthesis; cache-use timestamps persist at most once a minute. Independent on-demand parts keep voice continuity and the original voice. Short cues share this cache by text and synthesis voice.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -548,6 +560,8 @@ class ReadAloudStore:
         self.clock = clock
         self.lock = threading.RLock()
         self.flights: dict = {}
+        self.items = None  # lazy metadata only: never retain every reading's text in memory
+        self.audio_bytes = 0
 
     # ---- files
     def _item_path(self, ident):
@@ -571,45 +585,80 @@ class ReadAloudStore:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
+        if self.items is not None:
+            entry = self.items.setdefault(item["id"], {"audio": {}})
+            entry.update(usedAt=item.get("usedAt", 0), writtenAt=item.get("usedAt", 0))
 
-    def _view(self, item):
-        """Display text and cached-part lengths (spoken characters for estimates), never a path or a key."""
+    def _ensure_index(self):
+        """One disk inventory on first use; subsequent saves/syntheses update only the affected entry."""
+        if self.items is not None:
+            return
+        items, total = {}, 0
+        for path in (self.root / "items").glob("*.json"):
+            item = self._read(path.stem)
+            if item is None:
+                continue
+            audio = {int(f.stem): f.stat().st_size for f in self._audio_dir(item["id"]).glob("*.mp3")
+                     if f.stem.isdecimal() and f.is_file()}
+            items[item["id"]] = {"usedAt": item.get("usedAt", 0), "writtenAt": item.get("usedAt", 0), "audio": audio}
+            total += sum(audio.values())
+        self.items, self.audio_bytes = items, total
+
+    def _audio_size(self, ident, index, size):
+        """Keep byte totals and per-part display metadata in step with one written or removed MP3."""
+        audio = self.items[ident]["audio"]
+        self.audio_bytes -= audio.pop(index, 0)
+        if size is not None:
+            audio[index] = size
+            self.audio_bytes += size
+
+    def _view(self, item, since=None):
+        """Original full reply, or only parts at/after since, with absolute indexes and no repeated text body."""
+        self._ensure_index()
         voice = item.get("voice") or {}
         fmt = voice.get("output_format", DEFAULTS["output_format"])
         chunks = []
-        for index, chunk in enumerate(item["chunks"]):
-            audio = self._audio_dir(item["id"]) / f"{index}.mp3"
-            size = audio.stat().st_size if audio.is_file() else None
+        start = since if since is not None and since <= len(item["chunks"]) else 0
+        for index in range(start, len(item["chunks"])):
+            chunk = item["chunks"][index]
+            size = self.items[item["id"]]["audio"].get(index)
             spoken = item.get("speech", item["chunks"])[index]
             chunks.append({"index": index, "text": chunk, "chars": len(spoken), "cached": size is not None,
                            "bytes": size, "seconds": mp3_seconds(size, fmt) if size else None})
-        return {"id": item["id"], "key": item["key"], "sourceHash": item["sourceHash"], "text": item["text"],
+        result = {"id": item["id"], "key": item["key"], "sourceHash": item["sourceHash"], "text": item["text"],
                 "chunks": chunks, "meta": item.get("meta") or {}, "createdAt": item["createdAt"],
                 "complete": item.get("complete", True),
                 "voice": {"voiceId": voice["voice_id"], "modelId": voice["model_id"],
                           "voiceName": voice.get("voice_name")} if voice else None,
                 "characterCost": sum(item.get("costs", {}).values()) if item.get("costs") else None}
+        if since is not None:
+            del result["text"]
+            result.update(since=start, chunkCount=len(item["chunks"]))
+        return result
 
     # ---- operations
-    def get(self, key):
+    def get(self, key, since=None):
+        since = check_since(since)
         ident = item_id(key)
         with self.lock:
+            self._ensure_index()
             item = self._read(ident)
             if item is None:
                 return {"found": False, "id": ident, "config": self.config.public()}
-            item["usedAt"] = self.clock()
-            self._write(item)
-            return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
+            self._touch(ident)
+            return {"found": True, "id": ident, "item": self._view(item, since), "config": self.config.public()}
 
-    def save(self, key, source_hash, text, meta=None, run=None, segment=None, done=True):
+    def save(self, key, source_hash, text, meta=None, run=None, segment=None, done=True, since=None):
         """Replace this turn's saved result (its old audio goes with it) and answer the new item.
 
         A long message's rewrite arrives in passes, saved as each lands so its audio can start: segment 0 of a run
         starts a new, incomplete item; each later segment of the same run appends its text and its own parts (each
         pass split on its own into paragraph-sized tap/synthesis parts, with its first part short), so the parts
         already handed to the voice never move and a replay reuses every MP3; `done` on the last completes it.
-        Headings remain in display text; the separately saved speech has no Markdown. Old items are read as-is."""
+        Headings remain in display text; the separately saved speech has no Markdown. Old items are read as-is.
+        Optional since returns only the new parts (no full text); a replacement always starts that delta at zero."""
         key = check_key(key)
+        since = check_since(since)
         if not isinstance(source_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", source_hash):
             raise ReadAloudError(400, "schema", "sourceHash must be the message text's SHA-256 (64 hex)")
         if not isinstance(text, str) or not text.strip():
@@ -636,6 +685,7 @@ class ReadAloudStore:
             raise ReadAloudError(400, "schema", "nothing to read: the rewritten text has no words")
         if segment:
             with self.lock:
+                self._ensure_index()
                 item = self._read(ident)
                 if (item is None or item.get("run") != run or item.get("complete", True) or item["sourceHash"] != source_hash
                         or len(item.get("segments") or []) != segment):
@@ -653,7 +703,7 @@ class ReadAloudStore:
                 item["meta"] = meta or item.get("meta") or {}
                 item["usedAt"] = self.clock()
                 self._write(item)
-                return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
+                return {"found": True, "id": ident, "item": self._view(item, since), "config": self.config.public()}
         now = self.clock()
         item = {"schemaVersion": 1, "id": ident, "key": key, "sourceHash": source_hash, "text": text, "chunks": chunks, "speech": speech,
                 "voice": voice_of(config) if config else None,
@@ -661,16 +711,48 @@ class ReadAloudStore:
         if segment is not None:
             item.update(run=run, segments=[len(chunks)], complete=done)
         with self.lock:
+            self._ensure_index()
             shutil.rmtree(self._audio_dir(ident), ignore_errors=True)
+            if ident in self.items:
+                self.audio_bytes -= sum(self.items.pop(ident)["audio"].values())
             self._write(item)
             self._prune(keep=ident)
-            return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
+            return {"found": True, "id": ident, "item": self._view(item, 0 if since is not None else None),
+                    "config": self.config.public()}
+
+    # @beacon[
+    #   id=opc-pane@ReadAloudStore.cue,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=POST /api/read-aloud/cue's short plain-text clip: at most 240 characters; text plus voice/model/settings/format address one ordinary cached item and one independently deduplicated audio part. Voice renames and API-key changes reuse it; synthesis voice changes do not. Existing Auto-play CUE_KEY items stay untouched.,
+    # ]
+    def cue(self, text):
+        """One short lead-in, cached across devices by exact text and current synthesis voice, not the API key."""
+        if not isinstance(text, str) or not text.strip() or len(text) > CUE_CHARS:
+            raise ReadAloudError(400, "schema", "a cue needs nonempty text of at most 240 characters")
+        config = self.config.load()
+        voice = voice_of(config)
+        sound = {k: v for k, v in voice.items() if k != "voice_name"}
+        digest = hashlib.sha256(json.dumps([text, sound], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        key = {"backend": "claude", "conversation": "read-aloud-cue", "message": "cue-" + digest[:24], "part": "text"}
+        ident = item_id(key)
+        with self.lock:
+            self._ensure_index()
+            if self._read(ident) is None:
+                now = self.clock()
+                self._write({"schemaVersion": 1, "id": ident, "key": key,
+                             "sourceHash": hashlib.sha256(text.encode()).hexdigest(), "text": text,
+                             "chunks": [text], "speech": [text], "voice": voice, "continuity": 0,
+                             "meta": {"cue": True}, "createdAt": now, "usedAt": now, "costs": {}})
+                self._prune(keep=ident)
+        return self.audio(ident, 0)
 
     def audio(self, ident, index):
         """One requested part now, independently of earlier parts; new items voice speech, legacy items their old text."""
         if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident) or type(index) is not int or index < 0:
             raise ReadAloudError(400, "schema", "audio needs an item id and a chunk number")
         with self.lock:
+            self._ensure_index()
             item = self._read(ident)
             if item is None:
                 raise ReadAloudError(404, "missing", "this read-aloud result is no longer saved; regenerate it")
@@ -679,10 +761,17 @@ class ReadAloudStore:
             flight = self.flights.setdefault((ident, index), threading.Lock())
         path = self._audio_dir(ident) / f"{index}.mp3"
         with flight:  # the player's fetch and its prefetch of the same part never pay twice
-            if path.is_file():
-                data = path.read_bytes()
-                self._touch(ident)
-                return data, True, mp3_seconds(len(data), (item.get("voice") or DEFAULTS)["output_format"])
+            with self.lock:
+                current = self._read(ident)
+                if current is None or current["createdAt"] != item["createdAt"]:
+                    raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; play it again")
+                if path.is_file():
+                    data = path.read_bytes()
+                    self._audio_size(ident, index, len(data))
+                    self._touch(ident)
+                    return data, True, mp3_seconds(len(data), (current.get("voice") or DEFAULTS)["output_format"])
+                self._audio_size(ident, index, None)
+                item = current
             config = self.config.load()  # no key: a plain-words "set it up" error, the saved text untouched
             voice = item.get("voice") or voice_of(config)
             chunks, keep = item.get("speech", item["chunks"]), int(item.get("continuity", 0))
@@ -703,41 +792,44 @@ class ReadAloudStore:
                 current["voice"] = voice  # the first synthesis fixes the voice of an item saved before setup
                 current.setdefault("costs", {})[str(index)] = cost if cost is not None else len(chunks[index])
                 current["usedAt"] = self.clock()
+                self._audio_size(ident, index, len(data))
                 self._write(current)
                 self._prune(keep=ident)
             return data, False, mp3_seconds(len(data), voice["output_format"])
 
     def _touch(self, ident):
+        """Always update the in-memory LRU; write a use-only timestamp at most once a minute per item."""
         with self.lock:
-            item = self._read(ident)
-            if item is not None:
-                item["usedAt"] = self.clock()
-                self._write(item)
+            self._ensure_index()
+            entry = self.items.get(ident)
+            if entry is not None:
+                now = self.clock()
+                entry["usedAt"] = now
+                if now - entry["writtenAt"] >= TOUCH_SECONDS:
+                    item = self._read(ident)
+                    if item is not None:
+                        item["usedAt"] = now
+                        self._write(item)
 
     def _prune(self, keep=None):
-        """Least recently used items lose their audio past the ceiling; the oldest items go past MAX_ITEMS."""
+        """Indexed LRU eviction: no disk inventory after first use, and no sort while both ceilings fit."""
+        self._ensure_index()
         try:
             limit = int(self.config.load().get("cache_max_mb", DEFAULTS["cache_max_mb"])) * 1024 * 1024
         except ReadAloudError:
             limit = DEFAULTS["cache_max_mb"] * 1024 * 1024
-        items = []
-        for path in (self.root / "items").glob("*.json"):
-            item = self._read(path.stem)
-            if item is not None:
-                audio = self._audio_dir(item["id"])
-                size = sum(f.stat().st_size for f in audio.glob("*.mp3")) if audio.is_dir() else 0
-                items.append((item.get("usedAt", 0), item["id"], size))
-        items.sort()
-        while len(items) > MAX_ITEMS:
-            _, ident, _ = items.pop(0)
-            if ident != keep:
-                shutil.rmtree(self._audio_dir(ident), ignore_errors=True)
-                self._item_path(ident).unlink(missing_ok=True)
-        total = sum(size for _, _, size in items)
-        for _, ident, size in items:
-            if total <= limit:
+        if len(self.items) <= MAX_ITEMS and self.audio_bytes <= limit:
+            return
+        for ident in sorted(self.items, key=lambda ident: (self.items[ident]["usedAt"], ident)):
+            if len(self.items) <= MAX_ITEMS and self.audio_bytes <= limit:
                 break
-            if ident == keep or not size:
+            if ident == keep:
                 continue
-            shutil.rmtree(self._audio_dir(ident), ignore_errors=True)
-            total -= size
+            entry = self.items[ident]
+            if len(self.items) > MAX_ITEMS or entry["audio"]:
+                shutil.rmtree(self._audio_dir(ident), ignore_errors=True)
+                self.audio_bytes -= sum(entry["audio"].values())
+                entry["audio"].clear()
+            if len(self.items) > MAX_ITEMS:
+                self._item_path(ident).unlink(missing_ok=True)
+                del self.items[ident]

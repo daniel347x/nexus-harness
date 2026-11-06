@@ -3079,8 +3079,9 @@ and read by ElevenLabs in a pop-over player.
   incomplete item that grows; each pass gets its own parts, the first one short, and parts never move, so a replay reuses
   every MP3); one whose rewrite stopped part-way (a closed page, a failure, Cancel) is rewritten again on the next click,
   and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
-  recently used items lose their audio past `cache_max_mb` (512 MB), and at most 3,000 items are kept; delete the folder
-  to clear it.
+  recently used items lose their audio past `cache_max_mb` (default 2,048 MB), and at most 3,000 items are kept; delete the folder
+  to clear it. One lazy in-memory item/audio-size index replaces the per-synthesis disk inventory. Use timestamps update
+  in memory on every read; use-only writes happen at most once a minute per item. Existing parts, voices and MP3s are not migrated.
 - **ElevenLabs is called by the server only** (`read_aloud.py`), with the widget's request: Multilingual v2,
   stability 0.5, similarity 0.75, speed 1.2. New parts never merge paragraphs; a long paragraph splits at sentence/word
   boundaries up to 600 characters (or `chunk_chars` if smaller), with its headings attached to its first piece. A short
@@ -3107,9 +3108,21 @@ and read by ElevenLabs in a pop-over player.
   applies to readings made from then on (a saved reading keeps the voice it was made with; ↻ Regenerate re-reads it).
   ElevenLabs is called only on Test, ↻ Load voices and playback.
 - **Routes** (the `/m` origin guard): `GET /api/read-aloud/context`, `GET`/`POST /api/read-aloud/item`,
-  `POST /api/read-aloud/audio` (one part's MP3), `GET`/`POST /api/read-aloud/settings`, `POST
+  `POST /api/read-aloud/audio` (one part's MP3), `POST /api/read-aloud/cue`, `GET`/`POST /api/read-aloud/settings`, `POST
   /api/read-aloud/settings/test` and `/settings/catalog`. A pane restart waits for the POSTs and for the page's `read-aloud`
   activity lease while a rewrite runs.
+  - **Optional item deltas:** `since=N` on GET, or integer `since` on a save, means the number of parts already held.
+    The reply's `item.chunks` contains only parts at/after N, with their absolute indexes; `item.text` is omitted,
+    `item.since` is the actual start and `item.chunkCount` is the total. Metadata, `complete`, voice and config remain.
+    A replacement save (or N beyond the total) resets the start to 0. A polling client compares `createdAt` and
+    `sourceHash` before appending; if the generation changed, fetch a full item. Without `since`, replies are unchanged.
+  - **View sections** are ordinary saved items with `{backend: 'view', conversation: 'doc-<16 lowercase hex of document identity>',
+    message: 'sec-<24 lowercase hex of section text>', part: 'text'}`. The document identity stays stable across edits;
+    the document-content hash is separate. This foundation does not yet put a Read Aloud button in View.
+  - **Cue clips:** POST `{schemaVersion: 1, text}` (nonempty, at most 240 characters) returns one MP3 with the audio route's
+    `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
+    one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
+    its fixed key are unchanged; future lead-ins use this new route.
 - **Measured** (2026-10-26, a 2,946-character Manager reply with two Anchor Point handles, 20 KB of context, Opus 5.5
   at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character
   one took 8.6 s), so the first audio about 13.5 s after the click, the next part ready long before the first ends;

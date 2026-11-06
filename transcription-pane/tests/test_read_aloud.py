@@ -20,6 +20,7 @@ import time
 import unittest
 import urllib.error
 import urllib.parse
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
 TESTS = pathlib.Path(__file__).resolve().parent
@@ -243,6 +244,15 @@ class ListeningBlockTests(unittest.TestCase):
 
 
 class KeyTests(unittest.TestCase):
+    def test_view_keys_are_content_addressed_and_do_not_change_conversation_ids(self):
+        key = {"backend": "view", "conversation": "doc-" + "a" * 16, "message": "sec-" + "b" * 24, "part": "text"}
+        self.assertEqual(ra.check_key(key), key)
+        original_digest = hashlib.sha256(json.dumps(["claude", "conv-1", "msg-1", "text"]).encode()).hexdigest()[:32]
+        self.assertEqual(ra.item_id(KEY), original_digest)
+        for change in ({"conversation": "doc-a"}, {"message": "sec-b"}, {"part": "thinking:0"}):
+            with self.subTest(change=change), self.assertRaises(ra.ReadAloudError):
+                ra.check_key({**key, **change})
+
     def test_a_key_is_backend_conversation_message_and_part(self):
         self.assertEqual(ra.check_key(dict(KEY)), KEY)
         self.assertEqual(ra.check_key({**KEY, "part": "thinking:12"})["part"], "thinking:12")
@@ -323,6 +333,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(data["voice_settings"], ra.DEFAULTS["voice_settings"])
         self.assertEqual(data["output_format"], ra.DEFAULTS["output_format"])
         self.assertEqual(data["first_chunk_chars"], ra.DEFAULTS["first_chunk_chars"])
+        self.assertEqual(data["cache_max_mb"], 2048)
 
     def test_an_unusable_file_is_not_configured_and_says_why(self):
         cases = {"no key": ({"voice_id": "v"}, "api_key"),
@@ -634,6 +645,7 @@ class StoreTests(unittest.TestCase):
         directory = store._audio_dir(saved["id"])
         directory.mkdir(parents=True)
         (directory / "0.mp3").write_bytes(PAYLOAD)
+        store = self.store()  # the next server inventories the pre-existing legacy files without migrating them
         before = store.get(dict(KEY))["item"]
         self.assertEqual([c["text"] for c in before["chunks"]], legacy["chunks"])
         self.assertEqual(store.audio(saved["id"], 0)[0:2], (PAYLOAD, True))
@@ -800,6 +812,125 @@ class StoreTests(unittest.TestCase):
             store.audio("f" * 32, 0)
         self.assertEqual((error.exception.code, error.exception.status), (404, "missing"))
         self.assertEqual(self.voice.calls, [])
+
+    def test_index_is_built_once_and_later_syntheses_never_inventory_other_items(self):
+        original = self.store()
+        saved = original.save(dict(KEY), SOURCE_HASH, TEXT)
+        other = original.save({**KEY, "message": "other"}, SOURCE_HASH, TEXT)
+        original.audio(other["id"], 0)
+        store = self.store()
+        store.get(dict(KEY))
+        self.assertEqual(store.audio_bytes, len(PAYLOAD))
+        with patch.object(pathlib.Path, "glob", side_effect=AssertionError("a second disk inventory")), \
+                patch.object(store, "_read", wraps=store._read) as read:
+            store.audio(saved["id"], 0)
+            store.audio(saved["id"], 1)
+            store.audio(saved["id"], 0)
+            store.get(dict(KEY))
+        self.assertTrue(all(call.args[0] == saved["id"] for call in read.call_args_list))
+        self.assertEqual(store.audio_bytes, 3 * len(PAYLOAD))
+        self.assertEqual(store.items[other["id"]]["audio"], {0: len(PAYLOAD)})
+
+    def test_cache_hits_keep_used_at_in_memory_and_write_only_once_per_minute(self):
+        now = [1000.0]
+        store = ra.ReadAloudStore(self.root, fixed_config(), self.voice, clock=lambda: now[0])
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        store.audio(saved["id"], 0)
+        before = store._item_path(saved["id"]).read_bytes()
+        with patch.object(store, "_write", wraps=store._write) as write:
+            for second in (1, 10, 59):
+                now[0] = 1000 + second
+                store.get(dict(KEY))
+                store.audio(saved["id"], 0)
+            self.assertEqual(write.call_count, 0)
+            self.assertEqual(store.items[saved["id"]]["usedAt"], 1059)
+            self.assertEqual(store._item_path(saved["id"]).read_bytes(), before)
+            now[0] = 1060
+            store.get(dict(KEY))
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(store._read(saved["id"])["usedAt"], 1060)
+            now[0] = 1119
+            store.audio(saved["id"], 0)
+            self.assertEqual(write.call_count, 1)
+            now[0] = 1120
+            store.audio(saved["id"], 0)
+            self.assertEqual(write.call_count, 2)
+
+    def test_pruning_uses_unflushed_lru_and_tracks_replacement_bytes_and_item_count(self):
+        store = self.store(config=fixed_config(cache_max_mb=1), voice=FakeVoice(payload=b"x" * (700 * 1024)))
+        first_key = {**KEY, "message": "first"}
+        first = store.save(first_key, SOURCE_HASH, TEXT)
+        second = store.save({**KEY, "message": "second"}, SOURCE_HASH, TEXT)
+        store.audio(first["id"], 0)
+        store.get(first_key)  # newer in memory, but not flushed
+        third = store.save({**KEY, "message": "third"}, SOURCE_HASH, TEXT)
+        with patch.object(ra, "MAX_ITEMS", 2):
+            store._prune(keep=third["id"])
+        self.assertFalse(store._item_path(second["id"]).exists())
+        self.assertTrue(store._item_path(first["id"]).exists())
+        self.assertEqual(store.audio_bytes, 700 * 1024)
+        store.save(first_key, SOURCE_HASH, "Replaced.")
+        self.assertEqual(store.audio_bytes, 0)
+        self.assertEqual(store.items[first["id"]]["audio"], {})
+
+    def test_since_returns_only_new_stable_parts_and_replacements_reset_to_zero(self):
+        store = self.store()
+        first = store.save(KEY, SOURCE_HASH, PARAGRAPHS[0], run="run-delta", segment=0, done=False, since=0)
+        self.assertNotIn("text", first["item"])
+        self.assertEqual((first["item"]["since"], first["item"]["chunkCount"]), (0, 1))
+        later = store.save(KEY, SOURCE_HASH, "\n\n".join(PARAGRAPHS[1:]), run="run-delta", segment=1, done=True, since=1)["item"]
+        self.assertEqual([c["index"] for c in later["chunks"]], [1, 2])
+        self.assertEqual([c["text"] for c in later["chunks"]], PARAGRAPHS[1:])
+        self.assertNotIn("text", later)
+        self.assertEqual((later["since"], later["chunkCount"], later["complete"]), (1, 3, True))
+        self.assertEqual(store.get(KEY)["item"]["text"], TEXT)  # no since: the original full shape
+        self.assertEqual(store.get(KEY, since=3)["item"]["chunks"], [])
+        self.assertEqual(store.get(KEY, since=99)["item"]["since"], 0)
+        reset = store.save(KEY, SOURCE_HASH, "Replacement.", since=2)["item"]
+        self.assertEqual((reset["since"], reset["chunkCount"]), (0, 1))
+        self.assertEqual(reset["chunks"][0]["text"], "Replacement.")
+        for bad in (-1, "1", True, 1.5):
+            with self.subTest(bad=bad), self.assertRaises(ra.ReadAloudError):
+                store.save(KEY, SOURCE_HASH, "Not saved.", since=bad)
+        self.assertEqual(store.get(KEY)["item"]["text"], "Replacement.")
+
+    def test_cues_are_one_exact_plain_text_clip_cached_by_text_and_sound_not_voice_name(self):
+        config = fixed_config()
+        store = self.store(config=config)
+        text = "Section 3 of 14: The plan.\n\nNext."
+        self.assertEqual(store.cue(text)[1], False)
+        self.assertEqual(store.cue(text)[1], True)
+        config.data = {**config.data, "voice_name": "A new label", "api_key": "changed-key"}
+        self.assertEqual(store.cue(text)[1], True)
+        self.assertEqual(len(self.voice.calls), 1)
+        self.assertEqual(self.voice.calls[0]["text"], text)
+        self.assertEqual((self.voice.calls[0]["previous"], self.voice.calls[0]["next"]), ("", ""))
+        for field, value in (("voice_id", "different"), ("model_id", "eleven_v3"),
+                             ("voice_settings", {"speed": 1}), ("output_format", "mp3_44100_64")):
+            config.data = {**config.data, field: value}
+            self.assertEqual(store.cue(text)[1], False)
+        self.assertEqual(store.cue("Another cue.")[1], False)
+        self.assertEqual(store.cue("a" * 240)[1], False)
+        for bad in ("", "  ", "a" * 241, 3, None):
+            with self.subTest(bad=bad), self.assertRaises(ra.ReadAloudError):
+                store.cue(bad)
+
+    def test_two_devices_requesting_a_cue_pay_once_and_a_server_restart_reuses_it(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = FakeVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        replies = []
+        threads = [threading.Thread(target=lambda: replies.append(store.cue("Today, 4:35 PM."))) for _ in range(2)]
+        threads[0].start()
+        self.assertTrue(started.wait(5))
+        threads[1].start()
+        gate.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(sorted(reply[1] for reply in replies), [False, True])
+        self.assertEqual(len(voice.calls), 1)
+        self.assertTrue(self.store().cue("Today, 4:35 PM.")[1])
 
     def test_save_rejects_a_bad_key_hash_and_empty_text(self):
         store = self.store()
@@ -1337,6 +1468,43 @@ class RouteTests(unittest.TestCase):
         again = self.request("POST", "/api/read-aloud/audio", body)
         self.assertEqual((again[0], again[1]["X-Read-Aloud-Cached"], again[2]), (200, "1", PAYLOAD))
         self.assertEqual(len(self.voice.calls), 1)
+
+    def test_view_item_routes_accept_since_and_return_no_repeated_text(self):
+        key = {"backend": "view", "conversation": "doc-" + "a" * 16, "message": "sec-" + "b" * 24, "part": "text"}
+        body = {"schemaVersion": 1, "key": key, "sourceHash": SOURCE_HASH, "run": "route-delta"}
+        first = self.request("POST", "/api/read-aloud/item", {**body, "text": "First.", "segment": 0,
+                                                            "done": False, "since": 0})
+        self.assertEqual(first[0], 200, first[2])
+        self.assertNotIn("text", first[2]["item"])
+        later = self.request("POST", "/api/read-aloud/item", {**body, "text": "Second.", "segment": 1,
+                                                            "done": True, "since": 1})
+        self.assertEqual(later[0], 200, later[2])
+        self.assertEqual([c["text"] for c in later[2]["item"]["chunks"]], ["Second."])
+        code, _, data = self.request("GET", self.url("/api/read-aloud/item", {**key, "since": 2}))
+        self.assertEqual((code, data["item"]["chunks"], data["item"]["chunkCount"]), (200, [], 2))
+        self.assertNotIn("text", data["item"])
+        self.assertEqual(self.request("GET", self.url("/api/read-aloud/item", key))[2]["item"]["text"], "First.\n\nSecond.")
+        for since in ("-1", "1.1", "bad", ""):
+            self.assertEqual(self.request("GET", self.url("/api/read-aloud/item", {**key, "since": since}))[0], 400)
+        for since in (-1, True, "1"):
+            self.assertEqual(self.request("POST", "/api/read-aloud/item", {**body, "text": "Not saved.", "since": since})[0], 400)
+
+    def test_cue_route_returns_the_audio_envelope_and_uses_the_same_origin_and_restart_rules(self):
+        body = {"schemaVersion": 1, "text": "Today, 4:35 PM."}
+        code, headers, data = self.request("POST", "/api/read-aloud/cue", body)
+        self.assertEqual((code, data, headers["Content-Type"], headers["X-Read-Aloud-Cached"]),
+                         (200, PAYLOAD, "audio/mpeg", "0"))
+        self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(PAYLOAD), "mp3_44100_128")))
+        self.assertEqual(self.request("POST", "/api/read-aloud/cue", body)[1]["X-Read-Aloud-Cached"], "1")
+        self.assertEqual(len(self.voice.calls), 1)
+        self.assertIn("/api/read-aloud/cue", server.MUTATION_PATHS)
+        for bad in ({"schemaVersion": 1}, {**body, "extra": True}, {**body, "text": "a" * 241},
+                    {**body, "text": ""}, {**body, "text": 2}):
+            self.assertEqual(self.request("POST", "/api/read-aloud/cue", bad)[0], 400)
+        self.assertEqual(self.request("GET", "/api/read-aloud/cue")[0], 405)
+        self.assertEqual(self.request("POST", "/api/read-aloud/cue?x=1", body)[0], 403)
+        for headers in ({"Content-Type": "text/plain"}, {"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
+            self.assertEqual(self.request("POST", "/api/read-aloud/cue", body, headers=headers)[0], 403)
 
     def test_the_audio_route_reports_a_missing_item_a_bad_chunk_and_bad_fields(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)

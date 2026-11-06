@@ -94,6 +94,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   long one arrives pass by pass (+ run, segment, done): segment 0 starts an incomplete
                                   item, later segments of that run append their parts, done completes it
   POST /api/read-aloud/audio      one chunk's MP3 {schemaVersion 1, id, chunk}: cached, else synthesized once now
+  POST /api/read-aloud/cue        one short clip {schemaVersion 1, text} (at most 240 characters), cached by text/voice
   GET  /api/read-aloud/settings   the 🔊 Read Aloud settings: masked ElevenLabs key, voice, TTS model, the rewrite's
                                   provider/model override, the cached voice/model lists (no ElevenLabs call)
   POST /api/read-aloud/settings   save {schemaVersion 1, apiKey?, voiceId?, voiceName?, modelId?, rewriteProvider?,
@@ -250,7 +251,7 @@ MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/
                   "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident",
                   "/api/chatgpt/account-switch",
                   "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager",
-                  "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/settings",
+                  "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/cue", "/api/read-aloud/settings",
                   "/api/note-writer")  # a note being written holds start.sh restart until its call ends
 
 
@@ -3534,7 +3535,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item saves pass-by-pass rewrites, POST audio synthesizes/caches one chunk, and settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
+    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item accepts View keys and optional since part-count deltas without changing full replies; POST cue caches a short text by synthesis voice, POST audio caches one part, and settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -3556,9 +3557,13 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return fail(400, "schema", "one value per read-aloud query field")
                 if path == "/api/read-aloud/item":
+                    since = q.pop("since", None)
+                    if since is not None and not re.fullmatch(r"[0-9]+", since):
+                        return fail(400, "schema", "since must be a nonnegative integer part count")
                     if set(q) != {"backend", "conversation", "message", "part"}:
                         return fail(400, "schema", "item needs backend, conversation, message and part")
-                    return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **store.get(q)})
+                    return self._json(200, {"schemaVersion": 1, "backend": "read-aloud",
+                                            **store.get(q, since=int(since) if since is not None else None)})
                 mode = q.get("historyMode", "whole")
                 budget = q.get("budgetBytes", "51200")
                 if mode not in ("whole", "budgeted") or not re.fullmatch(r"[0-9]{1,7}", budget):
@@ -3585,11 +3590,11 @@ class Handler(BaseHTTPRequestHandler):
                 if len(body) > TOOL_UPSTREAM_LIMIT:
                     return fail(413, "response-limit", "this conversation's context exceeds 16 MiB; not cropped")
                 return self._send(200, body)
-            posts = ("/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/settings",
+            posts = ("/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/cue", "/api/read-aloud/settings",
                      "/api/read-aloud/settings/test", "/api/read-aloud/settings/catalog")
             if self.command != "POST" or path not in posts:
                 return fail(405 if path in posts + ("/api/read-aloud/context",) else 404,
-                            "method", "read aloud: GET context/item/settings, POST item/audio/settings[/test|/catalog]")
+                            "method", "read aloud: GET context/item/settings, POST item/audio/cue/settings[/test|/catalog]")
             if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                 return fail(403, "origin", "same-origin JSON read-aloud request only")
             body = self._bounded_json(2 * 1024 * 1024)
@@ -3606,16 +3611,21 @@ class Handler(BaseHTTPRequestHandler):
                 result = settings.test() if path.endswith("/test") else settings.refresh()
                 return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **result})
             if path == "/api/read-aloud/item":
-                if set(body) - {"schemaVersion", "key", "sourceHash", "text", "meta", "run", "segment", "done"} or \
+                if set(body) - {"schemaVersion", "key", "sourceHash", "text", "meta", "run", "segment", "done", "since"} or \
                         not {"key", "sourceHash", "text"} <= set(body):
                     return fail(400, "schema", "save needs key, sourceHash, text, optional meta, and run/segment/done for one pass")
                 return self._json(200, {"schemaVersion": 1, "backend": "read-aloud",
                                         **store.save(body["key"], body["sourceHash"], body["text"], body.get("meta"),
                                                      run=body.get("run"), segment=body.get("segment"),
-                                                     done=body.get("done", True))})
-            if set(body) != {"schemaVersion", "id", "chunk"}:
-                return fail(400, "schema", "audio needs exactly schemaVersion, id and chunk")
-            data, cached, seconds = store.audio(body["id"], body["chunk"])
+                                                      done=body.get("done", True), since=body.get("since"))})
+            if path == "/api/read-aloud/cue":
+                if set(body) != {"schemaVersion", "text"}:
+                    return fail(400, "schema", "cue needs exactly schemaVersion and text (at most 240 characters)")
+                data, cached, seconds = store.cue(body["text"])
+            else:
+                if set(body) != {"schemaVersion", "id", "chunk"}:
+                    return fail(400, "schema", "audio needs exactly schemaVersion, id and chunk")
+                data, cached, seconds = store.audio(body["id"], body["chunk"])
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.send_header("Content-Length", str(len(data)))
