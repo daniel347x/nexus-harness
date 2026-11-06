@@ -24,7 +24,7 @@ BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-base
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
+          'teams-break', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
@@ -53,8 +53,9 @@ CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-ma
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices; item-stars holds a finger down on ★ entries, half a
 # second a press; rounds-list holds on rows and their ⋯ menus on both devices; rounds-map reads a 660-row conversation
-# from ⤒ First down to its newest on both devices and waits out the phone's polls there.
-VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000,
+# from ⤒ First down to its newest on both devices and waits out the phone's polls there; boom-view loads Boom alone and
+# View's actual page twice, then resizes the phone frame through four ⋯ geometries.
+VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000, 'boom-view': 40000,
              'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',

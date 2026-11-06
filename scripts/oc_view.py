@@ -33,6 +33,8 @@ Usage:
                                                 #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
                                                 #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --all)
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
+    oc.sh view --json                            # structured NOW list, same selection and no model call
+    oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
     oc.sh view --running                        # server-wide running sessions, one line each; no histories or modal
                                                 #   (--verify-programs optionally verifies small program roots)
@@ -1443,11 +1445,19 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     return 0 if status_ok else 2
 
 
+# @beacon[
+#   id=oc-view@main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The existing CLI router extended with NOW-only JSON: preserve bare and named verbose versus classic running recent and modal routes; reject incompatible selectors through argparse and send machine requests through the same run_now builder.,
+# ]
 def main(argv: list[str] | None = None) -> None:
+    """Route existing views unchanged; --json is only another projection of the NOW view."""
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
                                              "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
     ap.add_argument("--since", metavar="SPAN", help="NOW view: the activity window, e.g. 6h, 2d, 90m (default 48h)")
+    ap.add_argument("--json", action="store_true", help="NOW only: one structured Boom v1 JSON object; named programs require -v; no modal")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
                          "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
@@ -1460,7 +1470,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
-                    help="running / --recent N only: one cache-only records line under each program header — SkyView · "
+                    help="NOW / running / --recent N: one cache-only records line per listed program — SkyView · "
                          "newest session Briefs · StageConfiguration · quick job/state · seal, read once per root from "
                          "the program root note in the daemon cache (no live read, metrics or browser); an unreadable "
                          "root says records: unknown; replaces --verify-programs' live enrichment; default running stays "
@@ -1499,13 +1509,24 @@ def main(argv: list[str] | None = None) -> None:
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
+    if args.json:
+        if args.program and not args.verbose:
+            ap.error("--json with a named program requires -v")
+        selectors = {"--running", "--recent", "--r", "--title", "--sid", "--verify-programs"}
+        if not now or any(arg.split("=", 1)[0] in selectors for arg in argv):
+            ap.error("--json is NOW-only; it cannot be combined with running/recent/title/sid/verify-programs selectors")
+        from oc_view_now import WINDOW, window_seconds
+        try:
+            window_seconds(args.since or WINDOW)
+        except ValueError as error:
+            ap.error(str(error))
     if now:
         classic = [arg for arg in argv if arg.split("=", 1)[0] in (
             "--full", "--detail", "--bytes", "--conductors", "--finished", "--lines", "--tab", "--modal", "--tags",
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--records, --no-summary, --summary-model and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

@@ -1,0 +1,129 @@
+/* 💥 Boom (boom.js): the component's own look, whatever hosts it. It follows the host's surface variables when they are
+   set (View's --line, --dim, --faint, --link, --running-text; glare.css lifts them), else these fallbacks. Narrow, one
+   pane at a time (the list, or one program with ‹); from 760 px of its own width, the two side by side. data-dense is
+   the desktop's mouse-sized density. Nothing here clips a label: rows and blocks grow with their wrapped text. */
+.boom { container-type: inline-size; container-name: boom; height: 100%; min-height: 0; color: #e4e8ef; font-size: 15px; line-height: 1.4;
+  --boom-line: var(--line, #394254); --boom-dim: var(--dim, #b8c2d4); --boom-faint: var(--faint, #7d8594); --boom-link: var(--link, #9ac3ff);
+  --boom-warn: var(--running-text, #f0d39a); --boom-card: #1b212c; --boom-run: #9ac3ff; --boom-need: #ffb4a8; --boom-done: #9fd8a8; }
+.boom *, .boom *::before, .boom *::after { box-sizing: border-box; }
+.boom-grid { height: 100%; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.boom-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.boom[data-boom-view="list"] .boom-detail, .boom[data-boom-view="program"] .boom-list { display: none; }
+/* Wide (an iPad, the desktop's sheet): the list and one program side by side; ‹ and the second Close go. */
+@container boom (min-width: 760px) {
+  .boom-grid { grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); column-gap: 10px; }
+  .boom[data-boom-view] .boom-list, .boom[data-boom-view] .boom-detail { display: flex; }
+  .boom-detail .boom-back, .boom-detail .boom-close { display: none; }
+  .boom-detail { border-left: 1px solid var(--boom-line); padding-left: 10px; }
+}
+.boom-head { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; min-width: 0; padding-bottom: 6px; border-bottom: 1px solid var(--boom-line); }
+.boom-title { flex: 1 1 auto; min-width: 0; margin: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; font-size: 18px; line-height: 1.25; }
+.boom-mark { font-size: 18px; }
+.boom-sub { font-size: 12.5px; font-weight: 400; color: var(--boom-dim); }
+.boom-btn { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 6px 12px; border: 1px solid var(--control-border, #59667d); border-radius: 10px;
+  background: var(--control, #202837); color: inherit; font: inherit; font-size: 15px; cursor: pointer; touch-action: manipulation; white-space: nowrap; }
+.boom-btn:hover { border-color: #91baff; }
+.boom-btn[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; font-weight: 600; }
+.boom-btn[data-busy="true"] { border-color: #e9c479; color: var(--boom-warn); }
+.boom-refresh { font-size: 19px; padding: 0 10px; }
+.boom-back { font-size: 22px; padding: 0 10px; }
+.boom-close { font-weight: 600; }
+.boom-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 6px 2px 14px; display: flex; flex-direction: column; gap: 6px; }
+.boom-scroll > * { flex: 0 0 auto; min-width: 0; }
+.boom-snap { font-size: 13px; color: var(--boom-dim); }
+.boom-busy { color: var(--boom-warn); }
+.boom-counts { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13.5px; }
+.boom-count { white-space: nowrap; }
+.boom-warn { color: var(--boom-warn); font-size: 13.5px; overflow-wrap: anywhere; }
+.boom-error { padding: 6px 8px; border: 1px solid #ff8a7a; border-radius: 8px; background: rgba(255,107,97,.1); color: #ffd0c8; font-size: 13.5px; overflow-wrap: anywhere; }
+.boom-note { font-size: 12.5px; color: var(--boom-dim); overflow-wrap: anywhere; }
+.boom-dim { font-size: 13px; color: var(--boom-dim); overflow-wrap: anywhere; }
+.boom-empty { padding: 14px 6px; color: var(--boom-dim); }
+
+/* The list: a heading per group, then one card per program or job, the whole card the target. */
+.boom-group { display: flex; flex-direction: column; gap: 6px; }
+.boom-group > * { flex: 0 0 auto; }
+.boom-group-head { margin: 8px 2px 0; font-size: 13px; font-weight: 700; letter-spacing: .02em; color: var(--boom-dim); }
+.boom-group[data-group="running"] .boom-group-head { color: var(--boom-run); }
+.boom-group[data-group="needs_you"] .boom-group-head { color: var(--boom-need); }
+.boom-group[data-group="finished"] .boom-group-head { color: var(--boom-done); }
+.boom-row { display: flex; flex-direction: column; gap: 2px; min-height: 44px; padding: 7px 10px; border: 1px solid var(--boom-line); border-radius: 12px;
+  background: var(--boom-card); cursor: pointer; overflow-wrap: anywhere; box-shadow: inset 3px 0 0 var(--boom-row-edge, transparent); }
+.boom-row > * { flex: 0 0 auto; min-width: 0; }
+.boom-row[data-group="running"] { --boom-row-edge: var(--boom-run); }
+.boom-row[data-group="needs_you"] { --boom-row-edge: var(--boom-need); }
+.boom-row[data-group="finished"] { --boom-row-edge: rgba(159,216,168,.45); }
+.boom-row:hover { border-color: #5d7196; }
+.boom-row[aria-current="true"] { border-color: #9ac3ff; background: #1c2638; }
+.boom-row:focus-visible, .boom-btn:focus-visible, .boom-chip:focus-visible { outline: 2px solid var(--boom-link); outline-offset: 2px; }
+.boom-row-top { display: flex; align-items: baseline; gap: 6px; }
+.boom-glyph { flex: 0 0 auto; width: 1.1em; text-align: center; color: var(--boom-dim); }
+.boom-row[data-group="running"] .boom-glyph { color: var(--boom-run); }
+.boom-row[data-group="needs_you"] .boom-glyph { color: var(--boom-need); }
+.boom-row[data-group="finished"] .boom-glyph { color: var(--boom-done); }
+.boom-row-title { flex: 1 1 auto; min-width: 0; font-weight: 600; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.boom-age { flex: 0 0 auto; font-size: 12px; color: var(--boom-faint); white-space: nowrap; }
+.boom-row-meta { padding-left: calc(1.1em + 6px); font-size: 12.5px; color: var(--boom-dim); }
+.boom-row-owed { padding-left: calc(1.1em + 6px); font-size: 13px; color: var(--boom-warn); }
+.boom-row-marker { padding-left: calc(1.1em + 6px); font-size: 12.5px; color: var(--boom-faint); }
+.boom-row-more { margin: 4px 0 0 calc(1.1em + 6px); padding-top: 4px; border-top: 1px solid var(--boom-line); font-size: 12.5px; color: var(--boom-dim); }
+.boom-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13px; color: var(--boom-dim); }
+.boom-link { min-height: 36px; padding: 4px 8px; border: 0; background: transparent; color: var(--boom-link); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.boom-beyond { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--boom-dim); }
+.boom-beyond-head { flex: 1 1 100%; }
+.boom-chip { min-height: 36px; padding: 4px 10px; border: 1px solid var(--boom-line); border-radius: 999px; background: var(--boom-card); color: var(--boom-link);
+  font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer; }
+
+/* One program: its header, its identity line and ages, then the blocks; each block folds on its own line. */
+.boom-dtitle { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 6px; font-size: 16px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+.boom-dname { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.boom-detail .boom-dtitle .boom-glyph { color: var(--boom-dim); }
+.boom-id { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13.5px; color: var(--boom-dim); }
+.boom-open { min-height: 36px; padding: 4px 10px; font: 13.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--boom-link); }
+.boom-id-text { min-width: 0; overflow-wrap: anywhere; }
+.boom-owed { padding: 6px 10px; border: 1px solid rgba(233,196,121,.45); border-radius: 10px; background: rgba(233,196,121,.08); }
+.boom-owed-list { margin: 2px 0 0; padding-left: 20px; color: var(--boom-warn); }
+.boom-block { border: 1px solid var(--boom-line); border-radius: 12px; background: var(--boom-card); overflow: hidden; }
+.boom-block > summary { list-style: none; }
+.boom-block > summary::-webkit-details-marker { display: none; }
+.boom-block-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 40px; padding: 8px 10px; cursor: pointer; }
+.boom-block-head::before { content: '▸'; flex: 0 0 auto; width: 1em; color: var(--boom-dim); transition: transform .12s; }
+.boom-block[open] > .boom-block-head::before { transform: rotate(90deg); }
+.boom-block-title { font-weight: 700; }
+.boom-block-meta { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: var(--boom-dim); overflow-wrap: anywhere; }
+.boom-block > :not(summary) { margin: 0 10px 10px; }
+.boom-card-part { display: flex; flex-direction: column; gap: 2px; }
+.boom-card-part + .boom-card-part, .boom-owed + .boom-card-part { padding-top: 6px; border-top: 1px solid var(--boom-line); }
+.boom-card-head { font-size: 12.5px; font-weight: 600; color: var(--boom-dim); }
+.boom-prov { font-size: 12px; color: var(--boom-faint); }
+.boom-msg { padding: 6px 0; border-top: 1px solid var(--boom-line); }
+.boom-msg:first-of-type { border-top: 0; padding-top: 0; }
+.boom-msg-head { font-size: 12px; color: var(--boom-faint); }
+.boom-tool { font-size: 13px; color: var(--boom-dim); overflow-wrap: anywhere; }
+.boom-busy-row { padding: 4px 0; border-top: 1px solid var(--boom-line); }
+.boom-busy-row:first-of-type { border-top: 0; }
+.boom-busy-head { font-size: 13.5px; overflow-wrap: anywhere; }
+.boom-busy-text { font-size: 12.5px; color: var(--boom-dim); white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.boom-records { font-size: 13px; color: var(--boom-dim); overflow-wrap: anywhere; white-space: pre-wrap; }
+/* Markdown inside a block (the shared renderer, or the exact text): compact, and wide code or tables scroll inside it. */
+.boom-md { min-width: 0; overflow-wrap: anywhere; }
+.boom-md[data-rendering="text"] { white-space: pre-wrap; }
+.boom-md > :first-child { margin-top: 0; }
+.boom-md > :last-child { margin-bottom: 0; }
+.boom-md :is(p, ul, ol, blockquote, pre, table) { margin: 4px 0; }
+.boom-md :is(ul, ol) { padding-left: 20px; }
+.boom-md :is(h1, h2, h3, h4, h5, h6) { margin: 6px 0 2px; font-size: 1em; }
+.boom-md pre { overflow-x: auto; padding: 6px 8px; border-radius: 6px; background: #12161d; font-size: 12.5px; white-space: pre; }
+.boom-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+.boom-md table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 13px; }
+.boom-md :is(th, td) { padding: 2px 6px; border: 1px solid var(--boom-line); }
+.boom-md a { color: var(--boom-link); }
+
+/* The desktop: mouse-sized controls and the dock's denser reading type. */
+.boom[data-dense] { font-size: 13.5px; }
+.boom[data-dense] .boom-btn { min-width: 32px; min-height: 32px; padding: 3px 10px; font-size: 13.5px; border-radius: 8px; }
+.boom[data-dense] .boom-refresh { font-size: 16px; }
+.boom[data-dense] .boom-row { min-height: 0; padding: 5px 9px; }
+.boom[data-dense] .boom-block-head { min-height: 30px; padding: 5px 9px; }
+.boom[data-dense] :is(.boom-open, .boom-chip, .boom-link) { min-height: 26px; }
+.boom[data-dense] .boom-title { font-size: 16px; }

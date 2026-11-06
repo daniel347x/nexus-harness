@@ -12,14 +12,17 @@ database cannot be read), the Claude host's inventory and transcripts, the local
 the seal ledger and the star store. A program whose Conductors are shown (running, or expanded by `-v`) also
 gets its sessions of any age, as a named program does, so an idle Conductor older than the window and its
 predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
-root note once, cache-only (oc_view.read_program_records_bounded).
+root note once, cache-only (oc_view.read_program_records_bounded). Text and --json project the same built
+snapshot, including selections, omissions and verbose material; JSON never renders or pushes a modal.
 """
 from __future__ import annotations
 
-import concurrent.futures
+import contextlib
 import json
+import math
 import re
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -141,17 +144,42 @@ class Window:
     notes: list = field(default_factory=list)
     source: str = "database"
     claude: list = field(default_factory=list)   # every Claude session the host listed, any age (program_sessions)
+    source_status: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not self.source_status:
+            self.source_status = {"opencode": "ok" if self.status_ok else "unavailable", "claude": "ok"}
 
 
-def program_sessions(handles, claude=()) -> list[dict]:
+def session_status(window: Window, sid: str) -> str | None:
+    """An observed state, idle only when that backend answered, otherwise unknown (None)."""
+    source = "claude" if sid.startswith("cc-") else "opencode"
+    if window.source_status[source] != "ok":
+        return None
+    return window.status.get(sid) or "idle"
+
+
+def display_status(window: Window) -> dict:
+    """The text projection's explicit UNKNOWN tokens, without discarding an available backend."""
+    return {s["id"]: session_status(window, s["id"]) or "UNKNOWN" for s in window.sessions}
+
+
+def program_sessions(handles, claude=(), *, window=None) -> list[dict]:
     """Every session of these programs, any age: OpenCode database rows whose title or metadata names a handle (one
-    read per hundred handles) and the given Claude sessions whose title names one."""
+    read per hundred handles) and the given Claude sessions whose title names one. An unreadable all-age
+    database read qualifies the shared window rather than pretending the older Conductors do not exist."""
     handles = [h for h in dict.fromkeys(handles) if h]
     found = []
     for start in range(0, len(handles), 100):
         part = handles[start:start + 100]
         where = " or ".join(["instr(title, ?) > 0 or instr(coalesce(metadata, ''), ?) > 0"] * len(part))
-        found += db_sessions(where, tuple(x for h in part for x in (h, h))) or []
+        rows = db_sessions(where, tuple(x for h in part for x in (h, h)))
+        if rows is None and window is not None:
+            window.source_status["opencode"] = "unavailable"
+            note = "OpenCode all-age program sessions unavailable: older Conductors UNKNOWN"
+            if note not in window.notes:
+                window.notes.append(note)
+        found += rows or []
     return found + [s for s in claude if handles and any(h in str(s.get("title") or "") for h in handles)]
 
 
@@ -159,20 +187,21 @@ def program_sessions(handles, claude=()) -> list[dict]:
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The NOW view's session window: OpenCode sessions updated since the cut from its own database read-only (the API's newest-first pages when unreadable), the Claude host's inventory filtered alike (the whole list kept for program_sessions), named programs' sessions of any age, live status of both, and any busy session the window missed; honest notes, never a guess.,
+#   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus Claude inventory and both live-status sources; retain per-backend coverage and unreadable busy rows explicitly so text and JSON never infer idle from an unavailable source.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
     """Every session updated since cut_ms on both backends, plus anything busy now, plus (for named programs) the
-    program's sessions of any age. Status: OpenCode's active list and the Claude host's own tokens."""
+    program's sessions of any age. Each backend's inventory/status coverage is explicit; unavailable is not idle."""
     from oc_claude_view import inventory as claude_inventory
     from oc_client import oc_session, oc_status
-    notes, source = [], "database"
+    notes, source, inventory_ok = [], "database", True
     sessions = db_sessions("time_updated >= ?", (int(cut_ms),))
     if sessions is None:
         source = "api"
         try:
             sessions = api_window(cut_ms, time.monotonic() + API_SECONDS)
         except Exception as error:  # noqa: BLE001 — an unreadable inventory is said, never an empty one
+            inventory_ok = False
             sessions = []
             notes.append(f"OpenCode session inventory unavailable ({brief(error, 120)}); OpenCode rows missing")
     status_ok, status = oc_status()
@@ -185,19 +214,24 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
         updated = (s.get("time") or {}).get("updated") or 0
         if updated >= cut_ms or s["id"] in claude["status"]:
             sessions.append(s)
-    sessions += program_sessions(programs, claude["sessions"])
     status = {**status, **claude["status"]}
+    window = Window(sessions, status, status_ok, notes, source, claude["sessions"],
+                    {"opencode": "ok" if inventory_ok and status_ok else "unavailable",
+                     "claude": "ok" if claude["ok"] else "unavailable"})
+    sessions += program_sessions(programs, claude["sessions"], window=window)
     known = {s.get("id") for s in sessions}
     for sid in [sid for sid in status if sid not in known and not sid.startswith("cc-")]:
         try:
             sessions.append(oc_session(sid))
         except Exception:  # noqa: BLE001 — a busy session that will not read stays counted in the notes
             notes.append(f"busy session {sid} unreadable")
+            window.source_status["opencode"] = "unavailable"
     unique = {}
     for s in sessions:
         if isinstance(s, dict) and s.get("id"):
             unique[s["id"]] = s
-    return Window(list(unique.values()), status, status_ok, notes, source, claude["sessions"])
+    window.sessions = list(unique.values())
+    return window
 
 
 # ----------------------------------------------------------------------------- program rows
@@ -235,9 +269,10 @@ def _name(label: str) -> str:
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One row per logical entry in the window: busy sessions make it running; else a program's 📇 card decides through program_cards.group (halted, stuck or kept need Dan; done with or without Owed, sealed or unjudged are finished), with seal outcome and star mark; Manager jobs and stray sessions are running or finished by their own status.,
+#   comment=The one classification owner for text and JSON: ViewEntries groups programs jobs and sessions; observed busy members and program_cards.group decide each row with cards seals and stars; unavailable coverage never supplies false liveness or discards observed Claude activity.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
+    """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
     from oc_pins import SessionPins
     from oc_view_entries import ViewEntries
     from program_cards import ProgramCards, core_of, group
@@ -253,7 +288,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     except Exception:  # noqa: BLE001
         seals = {}
     inventory = ViewEntries(window.sessions)
-    status = window.status if window.status_ok else {}
+    status = {sid: state for sid, state in window.status.items() if window.status_ok or sid.startswith("cc-")}
     rows = []
     for e in inventory.job_recent:
         busy = [s for s in e.members if _busy(status.get(s["id"]))]
@@ -263,7 +298,8 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             card = cards.load(core)
             sealed = oc_seal_ledger.outcome(seals.get(core))
             mark = (pins.get("program:" + core) or {}).get("mark")
-            verdict, reason = group(card, live=bool(busy), quiet_since=(e.updated / 1000) if e.updated else None,
+            live = True if busy else False if all(value == "ok" for value in window.source_status.values()) else None
+            verdict, reason = group(card, live=live, quiet_since=(e.updated / 1000) if e.updated else None,
                                     sealed=sealed, mark=mark)
             lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
             number = e.numbers.get(lead["id"]) if lead else None
@@ -295,7 +331,7 @@ def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=Fa
     reads: an idle Conductor older than the window, or a previous one, is still found. Other rows are unchanged."""
     chained = [r.handle for r in rows if r.kind == "program" and (r.busy or (verbose and (r.group != "finished" or show_all)))]
     known = {s.get("id") for s in window.sessions}
-    extra = {s["id"]: s for s in program_sessions(chained, window.claude)
+    extra = {s["id"]: s for s in program_sessions(chained, window.claude, window=window)
              if isinstance(s, dict) and s.get("id") and s["id"] not in known}
     if not extra:
         return rows
@@ -349,44 +385,65 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
     return " · ".join(parts)
 
 
+@dataclass
+class Selection:
+    rows: list[Row]
+    counts: dict
+    omitted: dict
+
+
+def select_rows(rows: list[Row], *, show_all=False, expanded=()) -> Selection:
+    """The existing compact display policy and complete pre-omission counts, shared by both projections."""
+    programs = [r for r in rows if r.kind == "program"]
+    jobs = [r for r in rows if r.kind != "program"]
+    counts = {g: sum(r.group == g for r in programs) for g in GLYPH}
+    counts.update(jobs=len(jobs), runningJobs=sum(r.group == "running" for r in jobs))
+    finished = [r for r in programs if r.group == "finished"]
+    shown_finished = finished if show_all else finished[:FINISHED_SHOWN]
+    shown = [r for r in rows if r.handle in expanded or
+             (r.kind == "program" and (r.group != "finished" or r in shown_finished)) or
+             (r.kind != "program" and (r.group == "running" or show_all))]
+    hidden = [r for r in rows if r not in shown]
+    return Selection(shown, counts, {"finishedPrograms": sum(r.kind == "program" for r in hidden),
+                                     "idleJobs": sum(r.kind == "job" for r in hidden),
+                                     "otherSessions": sum(r.kind == "session" for r in hidden)})
+
+
 # @beacon[
 #   id=oc-view-now@render_compact,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The bare oc.sh view: one header, one line per running and needs-you program and running Manager job, the newest finished programs (FINISHED_SHOWN unless --all), one count line for idle Manager jobs and stray sessions, starred programs needing Dan beyond the window, and the next-call hints.,
+#   comment=Text projection of the shared NOW selection: unchanged compact header rows omissions starred-beyond and hints with optional expanded blocks; counts and display membership come from select_rows and incomplete source coverage stays visibly UNKNOWN.,
 # ]
 def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False, records=None, now_ms=None,
-                   beyond=(), expanded=None, title=None) -> list[str]:
+                   beyond=(), expanded=None, title=None, selection=None) -> list[str]:
     """`expanded` maps a row's handle to its verbose block, printed in place of its line (oc.sh view -v); `title`
-    replaces the window phrase for named programs."""
+    replaces the window phrase for named programs. The builder can supply its already-owned selection."""
     now_ms = now_ms or time.time() * 1000
     expanded = expanded or {}
-    status = window.status if window.status_ok else {}
-    programs = [r for r in rows if r.kind == "program"]
-    counts = {g: sum(r.group == g for r in programs) for g in GLYPH}
-    jobs = [r for r in rows if r.kind != "program"]
-    idle_jobs = [r for r in jobs if r.group != "running"]
+    status = display_status(window)
+    selection = selection or select_rows(rows, show_all=show_all, expanded=expanded)
+    counts, omitted = selection.counts, selection.omitted
     head = (f"{title or 'NOW · active in the last ' + spec} · {counts['running']} running · {counts['needs_you']} need you · "
-            f"{counts['finished']} finished · {len(jobs)} Manager jobs/sessions ({len(jobs) - len(idle_jobs)} running)"
+            f"{counts['finished']} finished · {counts['jobs']} Manager jobs/sessions ({counts['runningJobs']} running)"
             f" · {datetime.now(EASTERN).strftime('%Y-%m-%d %H:%M')} EST")
     lines = [head] + [f"note: {brief(n, 200)}" for n in window.notes]
-    finished = [r for r in programs if r.group == "finished"]
-    shown_finished = finished if show_all else finished[:FINISHED_SHOWN]
-    for r in rows:
+    if any(value != "ok" for value in window.source_status.values()):
+        lines.append("note: source coverage incomplete; counts/groups are observed only, unavailable states UNKNOWN")
+    for r in selection.rows:
         if r.handle in expanded:
             lines.extend(expanded[r.handle])
-        elif r.kind == "program" and (r.group != "finished" or r in shown_finished):
+        elif r.kind == "program":
             lines.append(row_line(r, status, now_ms))
             if records and records.get(r.handle):
                 lines.append("    " + records[r.handle])
-        elif r.kind != "program" and (r.group == "running" or show_all):
+        else:
             lines.append(row_line(r, status, now_ms))
-    if len(shown_finished) < len(finished):
-        lines.append(f"  +{len(finished) - len(shown_finished)} more finished programs in the window (--all lists them)")
-    if idle_jobs and not show_all:
-        kinds = sum(r.kind == "job" for r in idle_jobs)
-        lines.append(f"  +{kinds} idle Manager jobs (forks, quick jobs)"
-                     + (f" and {len(idle_jobs) - kinds} other sessions" if len(idle_jobs) > kinds else "")
+    if omitted["finishedPrograms"]:
+        lines.append(f"  +{omitted['finishedPrograms']} more finished programs in the window (--all lists them)")
+    if omitted["idleJobs"] or omitted["otherSessions"]:
+        lines.append(f"  +{omitted['idleJobs']} idle Manager jobs (forks, quick jobs)"
+                     + (f" and {omitted['otherSessions']} other sessions" if omitted["otherSessions"] else "")
                      + " in the window (--all lists them)")
     if beyond:
         lines.append(f"  ⭐ {len(beyond)} starred program(s) halted or stuck, last active before the window: "
@@ -531,73 +588,161 @@ def _card_lines(card: dict | None) -> list[str]:
     return out
 
 
-def _message_lines(m: dict, head_end) -> list[str]:
-    text = crop(msg_text(m), *head_end)
-    lines = text.splitlines() or [""]
-    return [f"   [{clock(msg_created(m))}] {lines[0]}"] + ["      " + line for line in lines[1:] if line.strip()]
+def wire_time(value, *, seconds=False) -> int | None:
+    """Unix milliseconds; missing, non-finite and legacy zero-as-unknown clocks become null."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    return int(value * (1000 if seconds else 1))
+
+
+def _message_data(m: dict, head_end) -> dict:
+    original = msg_text(m)
+    text = crop(original, *head_end)
+    # Use the crop owner's own cleanup, not raw whitespace/control differences, to identify an actual crop.
+    whole = crop(original, len(original), len(original))
+    return {"at": wire_time(msg_created(m)), "text": text, "cropped": text != whole}
+
+
+def _message_lines(m: dict, head_end=None) -> list[str]:
+    """Text projection of an already cropped message (raw messages remain accepted for callers)."""
+    m = _message_data(m, head_end) if head_end is not None else m
+    lines = m["text"].splitlines() or [""]
+    return [f"   [{clock(m['at'])}] {lines[0]}"] + ["      " + line for line in lines[1:] if line.strip()]
+
+
+@dataclass
+class ConductorDetail:
+    sid: str
+    number: int | None
+    role: str
+    status: str | None
+    messages: list = field(default_factory=list)
+    latest_tool: dict | None = None
+    wake_texts: int = 0
+    error: str | None = None
+    history_error: bool = False
+    final: str | None = None
+
+    def wire(self) -> dict:
+        return {"sid": self.sid, "number": self.number, "role": self.role, "status": self.status,
+                "messages": self.messages, "latestTool": self.latest_tool, "wakeTexts": self.wake_texts,
+                "error": self.error}
+
+
+@dataclass
+class ProgramDetail:
+    records: str | None
+    conductors: list[ConductorDetail]
+    busy: list
+    omitted_busy: int
+    summary: dict | None
+
+    def wire(self) -> dict:
+        from oc_view_summary import summary_wire
+        return {"records": self.records, "conductors": [c.wire() for c in self.conductors], "busy": self.busy,
+                "omittedBusy": self.omitted_busy, "summary": summary_wire(self.summary)}
+
+
+# @beacon[
+#   id=oc-view-now@program_detail,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The shared verbose-material builder extends program_block's existing selection: current and previous Conductors with the original message crops handoff final and latest tool plus the original busy-session order and WORKER_LINES rule; errors remain data and neither projection fetches histories independently.,
+# ]
+def program_detail(row: Row, window: Window, *, records=None, summary=None) -> ProgramDetail:
+    """Collect the existing verbose block's material once, without rendering text or classifying another status."""
+    e = row.entry
+    conductors = list(getattr(e, "conductors", []) or [])
+    leads = conductors[-2:] if conductors else ([row.lead] if row.lead else [])
+    current = leads[-1] if leads else None
+    items = []
+    for lead in leads:
+        previous = lead is not current
+        item = ConductorDetail(lead["id"], getattr(e, "numbers", {}).get(lead["id"]) if previous else row.number,
+                               "previous" if previous else "current", session_status(window, lead["id"]))
+        try:
+            if previous:
+                texts, item.final, item.wake_texts = handoff_texts(lead["id"], (current.get("time") or {}).get("created"))
+                item.messages = [_message_data(m, FINAL_CROP if i == len(texts) - 1 else TEXT_CROP)
+                                 for i, m in enumerate(texts)]
+                if (item.final or "").startswith("UNKNOWN:"):
+                    item.error = item.final
+            else:
+                texts, tool = balloon(lead["id"])
+                item.messages = [_message_data(m, TEXT_CROP) for m in texts]
+                if tool and (not texts or tool[1] >= msg_created(texts[-1])):
+                    item.latest_tool = {"at": wire_time(tool[1]), "text": tool_brief(tool[0])}
+        except Exception as error:  # noqa: BLE001 — one unreadable history never stops either projection
+            item.error, item.history_error = brief(error, 160), True
+        items.append(item)
+    others = sorted((s for s in row.busy if s["id"] not in {x["id"] for x in leads}),
+                    key=lambda s: -((s.get("time") or {}).get("updated") or 0))
+    busy = []
+    for s in others[:WORKER_LINES]:
+        try:
+            newest = next((msg_text(m) for m in newest_messages(s["id"], limit=60) if msg_text(m).strip()), "")
+        except Exception:  # noqa: BLE001 — the existing busy-row fallback is no latest text
+            newest = ""
+        busy.append({"sid": s["id"], "title": s.get("title") or "", "agent": s.get("agent"),
+                     "role": metadata(s).get("kind") or "worker", "status": session_status(window, s["id"]),
+                     "updatedAt": wire_time((s.get("time") or {}).get("updated")),
+                     "latestText": first_line(newest, 120) if newest else None})
+    return ProgramDetail((records or {}).get(row.handle) or None, items, busy,
+                         max(0, len(others) - WORKER_LINES), summary)
 
 
 # @beacon[
 #   id=oc-view-now@program_block,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One program's verbose block: header line, records pointers, the 📇 card's Purpose Result Owed, the optional summary, the current Conductor's newest five assistant texts and latest tool call, the previous Conductor's last three texts ending with its handoff-turn final, the busy sessions with their newest first line; reads only local stores and session histories.,
+#   comment=Text-only projection of program_detail's shared verbose material: existing header records card summary current-then-previous Conductor wording and busy lines; the production snapshot supplies detail so formatting never fetches or scrapes another view.,
 # ]
-def program_block(row: Row, window: Window, *, records=None, summary=None, now_ms=None) -> list[str]:
+def program_block(row: Row, window: Window, *, records=None, summary=None, now_ms=None, detail=None) -> list[str]:
+    """Render shared detail; standalone callers delegate collection to the same program_detail owner."""
     now_ms = now_ms or time.time() * 1000
-    status = window.status if window.status_ok else {}
+    status = display_status(window)
+    detail = detail if detail is not None else program_detail(row, window, records=records,
+                                                            summary=summary if isinstance(summary, dict) else None)
     lines = ["", "═" * 96, row_line(row, status, now_ms)]
-    if records and records.get(row.handle):
-        lines.append(records[row.handle])
+    if detail.records:
+        lines.append(detail.records)
     if row.kind == "program":
         lines += _card_lines(row.card)
-    if summary:
+    if isinstance(summary, list):
         lines += summary
-    e = row.entry
-    conductors = list(getattr(e, "conductors", []) or [])
-    leads = conductors[-2:] if conductors else ([row.lead] if row.lead else [])
-    current = leads[-1] if leads else None
-    if current:
-        label = (f"Conductor -{row.number:03d}" if row.kind == "program" and isinstance(row.number, int)
-                 else "Lead session")
-        state = status.get(current["id"]) or "idle"
-        try:
-            texts, tool = balloon(current["id"])
-            lines.append(f"{label} · {current['id']} · {state} · its newest {len(texts)} assistant messages, oldest first:")
-            for m in texts:
-                lines += _message_lines(m, TEXT_CROP)
-            if tool and (not texts or tool[1] >= msg_created(texts[-1])):
-                lines.append(f"   latest tool call [{clock(tool[1])}]: {tool_brief(tool[0])}")
-        except Exception as error:  # noqa: BLE001 — one unreadable history never stops the view
-            lines.append(f"{label} · {current['id']} · {state} · messages unavailable: {brief(error, 160)}")
-    if len(leads) == 2:
-        previous = leads[0]
-        number = getattr(e, "numbers", {}).get(previous["id"])
-        label = f"Conductor -{number:03d}" if isinstance(number, int) else "Previous Conductor"
-        try:
-            texts, final, wakes = handoff_texts(previous["id"], (current.get("time") or {}).get("created"))
-            lines.append(f"{label} (previous) · {previous['id']} · {status.get(previous['id']) or 'idle'} · "
-                         f"its last {len(texts)} assistant messages, ending with its handoff-turn final"
-                         + (f" (+{wakes} later wake-up texts)" if wakes else "") + ":")
-            if not texts:
-                lines.append("   " + brief(final, 200))
-            for index, m in enumerate(texts):
-                lines += _message_lines(m, FINAL_CROP if index == len(texts) - 1 else TEXT_CROP)
-        except Exception as error:  # noqa: BLE001
-            lines.append(f"{label} (previous) · {previous['id']} · final message unavailable: {brief(error, 160)}")
-    others = [s for s in row.busy if s["id"] not in {x["id"] for x in leads}]
-    if others:
-        lines.append(f"Busy sessions ({len(others)}):")
-        for s in sorted(others, key=lambda s: -((s.get("time") or {}).get("updated") or 0))[:WORKER_LINES]:
-            md = metadata(s)
-            try:
-                newest = next((msg_text(m) for m in newest_messages(s["id"], limit=60) if msg_text(m).strip()), "")
-            except Exception:  # noqa: BLE001
-                newest = ""
-            lines.append(f"   {s['id'][:14]} · {status.get(s['id'])} · {md.get('kind') or 'worker'}/{s.get('agent') or '?'}"
-                         f" · {brief(s.get('title'), 90)}" + (f" · “{first_line(newest, 120)}”" if newest else ""))
-        if len(others) > WORKER_LINES:
-            lines.append(f"   … {len(others) - WORKER_LINES} more busy")
+    elif detail.summary:
+        from oc_view_summary import summary_lines
+        lines += summary_lines(detail.summary)
+    # The wire retains oldest-first identity order; the established text prints current before previous.
+    for c in reversed(detail.conductors):
+        if c.role == "current":
+            label = f"Conductor -{c.number:03d}" if row.kind == "program" and isinstance(c.number, int) else "Lead session"
+            head = f"{label} · {c.sid} · {c.status or 'UNKNOWN'} · "
+            if c.history_error:
+                lines.append(head + f"messages unavailable: {c.error}")
+                continue
+            lines.append(head + f"its newest {len(c.messages)} assistant messages, oldest first:")
+        else:
+            label = f"Conductor -{c.number:03d}" if isinstance(c.number, int) else "Previous Conductor"
+            if c.history_error:
+                lines.append(f"{label} (previous) · {c.sid} · final message unavailable: {c.error}")
+                continue
+            lines.append(f"{label} (previous) · {c.sid} · {c.status or 'UNKNOWN'} · "
+                         f"its last {len(c.messages)} assistant messages, ending with its handoff-turn final"
+                         + (f" (+{c.wake_texts} later wake-up texts)" if c.wake_texts else "") + ":")
+            if not c.messages:
+                lines.append("   " + brief(c.final, 200))
+        for m in c.messages:
+            lines += _message_lines(m)
+        if c.latest_tool:
+            lines.append(f"   latest tool call [{clock(c.latest_tool['at'])}]: {c.latest_tool['text']}")
+    if detail.busy or detail.omitted_busy:
+        lines.append(f"Busy sessions ({len(detail.busy) + detail.omitted_busy}):")
+        for s in detail.busy:
+            lines.append(f"   {s['sid'][:14]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{s['agent'] or '?'}"
+                         f" · {brief(s['title'], 90)}" + (f" · “{s['latestText']}”" if s["latestText"] else ""))
+        if detail.omitted_busy:
+            lines.append(f"   … {detail.omitted_busy} more busy")
     return lines
 
 
@@ -626,20 +771,33 @@ def _named_row(handle: str, cards) -> Row:
                list(((card or {}).get("owed") or {}).get("items") or []))
 
 
+@dataclass
+class NowSnapshot:
+    as_of: float
+    spec: str
+    programs: list
+    show_all: bool
+    window: Window
+    rows: list[Row]
+    selection: Selection
+    records: dict
+    records_requested: bool
+    details: dict[str, ProgramDetail]
+    beyond: list
+    error: str | None = None
+
+
 # @beacon[
-#   id=oc-view-now@run_now,
+#   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), running and expanded programs' Conductors read past the window (complete_rows), records pointers when asked or verbose, one proxy read for running rows' relay markers, LLM summaries in verbose unless --no-summary; a running row ends the view with the one wake line; exit 2 when status is unknown.,
+#   comment=The single production NOW snapshot builder extracted from run_now: existing inventory classification all-age completion named order display policy records relay markers and expanded program_detail plus structured summaries; text and JSON consume these same facts without a second collector.,
 # ]
-async def run_now(args) -> int:
+async def build_now(args) -> NowSnapshot:
+    """Build one logical NOW observation, including only the verbose material the existing options expand."""
     from program_cards import ProgramCards
     spec = args.since or WINDOW
-    try:
-        seconds = window_seconds(spec)
-    except ValueError as error:
-        print(f"view: {error}")
-        return 2
+    seconds = window_seconds(spec)
     now_ms = time.time() * 1000
     programs = [program_handle(p) or p for p in (args.program or [])]
     window = window_inventory(now_ms - seconds * 1000, programs=programs)
@@ -657,26 +815,126 @@ async def run_now(args) -> int:
     records = {}
     if (args.records or targets) and not args.no_workflowy:
         from oc_view import read_program_records_bounded
-        finished = [r for r in rows if r.kind == "program" and r.group == "finished"]
-        listed = finished if (args.all or programs) else finished[:FINISHED_SHOWN]
+        listed = select_rows(rows, show_all=args.all or bool(programs), expanded=[r.handle for r in targets]).rows
         shown = [r.handle for r in rows if r.kind == "program" and
-                 (r in targets or (args.records and (r.group != "finished" or r in listed)))]
+                  (r in targets or (args.records and r in listed))]
         records, notes = await read_program_records_bounded(shown)
         window.notes.extend(notes)
     summaries = {}
     if targets and getattr(args, "summary", True):
         from oc_view_summary import summarize_rows
-        summaries = summarize_rows(targets, window, model=getattr(args, "summary_model", None), records=records)
-    expanded = {r.handle: program_block(r, window, records=records, summary=summaries.get(r.handle), now_ms=now_ms)
-                for r in targets}
+        summaries = summarize_rows(targets, window, model=getattr(args, "summary_model", None), records=records,
+                                   structured=True)
+    elif targets:
+        from oc_view_summary import model_choice, summary_result
+        model, effort = model_choice(getattr(args, "summary_model", None))
+        summaries = {r.handle: summary_result("disabled", model=model, effort=effort) for r in targets}
+    details = {r.handle: program_detail(r, window, records=records, summary=summaries.get(r.handle)) for r in targets}
     from oc_relay_marker import relay_footer
     window.notes.extend(line.removeprefix("note: ") for line in relay_footer([m for r in rows for m in r.markers], proxy))
-    lines = render_compact(rows, window, spec, show_all=args.all or bool(programs),
-                           records=records if args.records else None, now_ms=now_ms,
-                           beyond=[] if programs else starred_beyond(rows, cards), expanded=expanded,
-                           title=("PROGRAM VIEW · " + " ".join(programs)) if programs else None)
-    print("\n".join(lines))
-    if any(r.group == "running" for r in rows):
+    return NowSnapshot(now_ms, spec, programs, bool(args.all), window, rows,
+                       select_rows(rows, show_all=args.all or bool(programs), expanded=details),
+                       records, bool(args.records), details, [] if programs else starred_beyond(rows, cards))
+
+
+def render_now(snapshot: NowSnapshot) -> list[str]:
+    """The established text layout, entirely projected from the same snapshot as the wire envelope."""
+    expanded = {r.handle: program_block(r, snapshot.window, now_ms=snapshot.as_of, detail=snapshot.details[r.handle])
+                for r in snapshot.rows if r.handle in snapshot.details}
+    return render_compact(snapshot.rows, snapshot.window, snapshot.spec,
+                          records=snapshot.records if snapshot.records_requested else None, now_ms=snapshot.as_of,
+                          beyond=snapshot.beyond, expanded=expanded, selection=snapshot.selection,
+                          title=("PROGRAM VIEW · " + " ".join(snapshot.programs)) if snapshot.programs else None)
+
+
+def card_wire(card: dict | None) -> dict | None:
+    """Project the existing card without inventing another status or result freshness store."""
+    if not card:
+        return None
+    out = {"purpose": None, "result": None, "owed": None, "resumedAt": wire_time(card.get("resumed_at"), seconds=True)}
+    for key in ("purpose", "result", "owed"):
+        part = card.get(key)
+        if part:
+            item = {"by": part.get("by"), "at": wire_time(part.get("at"), seconds=True)}
+            item.update({"items": list(part.get("items") or [])} if key == "owed" else {"text": part.get("text") or ""})
+            if key == "result":
+                item["state"] = part.get("state")
+            out[key] = item
+    return out
+
+
+def entry_wire(row: Row, snapshot: NowSnapshot) -> dict:
+    lead = row.lead
+    return {"kind": row.kind, "handle": row.handle, "title": row.title, "group": row.group, "reason": row.reason,
+            "updatedAt": wire_time(row.updated), "sealed": row.sealed, "owed": list(row.owed),
+            "markers": list(row.markers), "busyCount": len(row.busy),
+            "lead": {"sid": lead["id"], "number": row.number, "status": session_status(snapshot.window, lead["id"]),
+                     "updatedAt": wire_time((lead.get("time") or {}).get("updated"))} if lead else None,
+            "card": card_wire(row.card),
+            "detail": snapshot.details[row.handle].wire() if row.handle in snapshot.details else None}
+
+
+# @beacon[
+#   id=oc-view-now@snapshot_wire,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=U56 Boom v1 machine projection of the shared snapshot: fixed schema millisecond clocks complete pre-omission counts display membership and summary provenance; unavailable coverage stays qualified partial or error and never becomes a successful empty list.,
+# ]
+def snapshot_wire(snapshot: NowSnapshot) -> dict:
+    """One UTF-8 JSON object's data; this projection performs no reads, formatting scrape or model calls."""
+    sources = snapshot.window.source_status
+    missing = [name for name, status in sources.items() if status != "ok"]
+    history_errors = [c.error for d in snapshot.details.values() for c in d.conductors if c.error]
+    usable = any(status == "ok" for status in sources.values()) or bool(snapshot.window.sessions) or any(r.card for r in snapshot.rows)
+    status = "error" if snapshot.error or not usable else "partial" if missing or history_errors else "ok"
+    error = snapshot.error
+    notes = list(snapshot.window.notes)
+    notes.extend(note for d in snapshot.details.values() for note in (d.summary or {}).get("notes") or []
+                 if note not in notes)
+    if missing:
+        error = error or "Core observation incomplete: " + ", ".join(missing) + " unavailable"
+        notes.append("Source coverage incomplete; counts and groups describe observed rows only, unavailable states UNKNOWN")
+    if history_errors:
+        error = error or "Some Conductor history or handoff evidence is unavailable"
+    if snapshot.records_requested:
+        # Compact detail must remain null. Explicit --records pointers therefore travel as diagnostic notes.
+        notes.extend(f"{r.handle} {snapshot.records[r.handle]}" for r in snapshot.selection.rows
+                     if r.handle in snapshot.records and r.handle not in snapshot.details)
+    match = WINDOW_RE.fullmatch(snapshot.spec.strip())
+    spec = f"{float(match.group(1)):g}{match.group(2).lower() or 'h'}" if match else snapshot.spec
+    return {"schemaVersion": 1, "mode": "program" if snapshot.programs else "list", "asOf": wire_time(snapshot.as_of),
+            "since": spec, "all": snapshot.show_all, "status": status, "sourceStatus": dict(sources), "notes": notes,
+            "counts": snapshot.selection.counts, "omitted": snapshot.selection.omitted, "starredBeyond": list(snapshot.beyond),
+            "entries": [entry_wire(r, snapshot) for r in snapshot.selection.rows], "error": error}
+
+
+# @beacon[
+#   id=oc-view-now@run_now,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; machine diagnostics go to stderr and JSON has no wake footer or modal; incomplete observation exits 2 with its usable envelope.,
+# ]
+async def run_now(args) -> int:
+    """Collect once, then choose the text or machine projection, never a separately owned observation path."""
+    machine = getattr(args, "json", False)
+    try:
+        with contextlib.redirect_stdout(sys.stderr) if machine else contextlib.nullcontext():
+            snapshot = await build_now(args)
+    except Exception as error:  # noqa: BLE001 — a valid machine request still has one explicit failure envelope
+        if not machine:
+            if isinstance(error, ValueError):
+                print(f"view: {error}")
+                return 2
+            raise
+        window = Window([], {}, False, [], source_status={"opencode": "unavailable", "claude": "unavailable"})
+        snapshot = NowSnapshot(time.time() * 1000, args.since or WINDOW, list(args.program or []), bool(args.all),
+                               window, [], select_rows([]), {}, False, {}, [], f"NOW observation failed: {brief(error, 200)}")
+    envelope = snapshot_wire(snapshot)
+    if machine:
+        print(json.dumps(envelope, ensure_ascii=False, allow_nan=False))
+        return 0 if envelope["status"] == "ok" else 2
+    print("\n".join(render_now(snapshot)))
+    if any(r.group == "running" for r in snapshot.rows):
         from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
         print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
-    return 0 if window.status_ok else 2
+    return 0 if envelope["status"] == "ok" else 2

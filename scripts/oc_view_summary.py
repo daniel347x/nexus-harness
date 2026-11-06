@@ -14,7 +14,8 @@ One model call per program, in parallel, through the Manager App's sealed one-sh
 subscription (transcription-pane/note_writer.write: no API key, no tools, no MCP, no saved session). A summary of
 an unchanged context is reused from a local cache, so a repeated `-v` spends nothing. Nothing is sent when the Max
 quota reports overage in use or exhaustion. Model: --summary-model, else OC_VIEW_SUMMARY_MODEL, else DEFAULT_MODEL
-(`model` or `model:effort`).
+(`model` or `model:effort`). Structured results retain generation time and cache/model/effort/usage provenance;
+the established summary text is a projection of those same results, not a second call or cache policy.
 """
 from __future__ import annotations
 
@@ -341,20 +342,30 @@ def _store(key: str, value: dict) -> None:
         pass
 
 
+# @beacon[
+#   id=oc-view-summary@summarize_one,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The existing sealed summary call and context-keyed cache retain original generation time actual model effort seconds and usage; Now-only changes reuse the same key and failures including empty answers become unavailable data without changing the 180-second summary-only caller limit.,
+# ]
 def summarize_one(prompt: str, model: str, effort: str) -> dict:
-    """{text, seconds, usage, cached, model, effort} or {error}; the same context and model reuse the cached text
-    (the key leaves out the prompt's clock line, so only a changed card, state, message or note asks again)."""
+    """Structured summary provenance or an unavailable result. The unchanged context/model/effort key excludes
+    only the Now line; a cache hit retains its original generation time and actual model/usage."""
     stable = "\n".join(line for line in prompt.splitlines() if not line.startswith("Now: "))
     key = hashlib.sha256(json.dumps([SYSTEM, stable, model, effort]).encode("utf-8")).hexdigest()[:32]
     hit = _cached(key)
     if hit and hit.get("text"):
-        return {**hit, "cached": True}
+        return {**hit, "status": "ready", "error": None, "cached": True}
     try:
         answer = _writer().write(SYSTEM, prompt, model, effort, limit=CALL_SECONDS)
     except Exception as error:  # noqa: BLE001 — WriterError or an import failure: the block stays deterministic
-        return {"error": brief(error, 200)}
-    result = {"text": answer["text"].strip(), "seconds": answer.get("seconds"), "usage": answer.get("usage") or {},
-              "model": answer.get("model") or model, "effort": effort, "account": answer.get("account"), "cached": False,
+        return summary_result("unavailable", model=model, effort=effort, error=brief(error, 200))
+    text = str(answer.get("text") or "").strip()
+    if not text:
+        return summary_result("unavailable", model=model, effort=effort, error="The summary writer returned no text")
+    result = {"status": "ready", "error": None, "text": text, "seconds": answer.get("seconds"),
+              "usage": answer.get("usage") or {}, "model": answer.get("model") or model,
+              "effort": answer.get("effort") or effort, "account": answer.get("account"), "cached": False,
               "at": time.time()}
     _store(key, result)
     return result
@@ -367,8 +378,32 @@ def _tokens(usage: dict) -> str:
     return f"{(fresh + read + write) / 1000:.1f}K in / {(usage.get('output_tokens') or 0) / 1000:.1f}K out"
 
 
+def summary_result(status, *, model=None, effort=None, error=None) -> dict:
+    """A nonready result is explicit data, never a blank successful summary or a fresh generation clock."""
+    return {"status": status, "text": None, "at": None, "cached": False, "model": model, "effort": effort,
+            "seconds": None, "usage": {}, "error": error}
+
+
+def summary_wire(result: dict | None) -> dict:
+    """The frozen v1 fields; only this projection converts the cache's generation seconds to milliseconds."""
+    from oc_view_now import wire_time
+    result = result or summary_result("disabled")
+    status = result.get("status") or ("unavailable" if result.get("error") else "ready")
+    ready = status == "ready"
+    return {"status": status, "text": result.get("text") if ready else None,
+            "at": wire_time(result.get("at"), seconds=True) if ready else None,
+            "cached": bool(result.get("cached")) if ready else False, "model": result.get("model"),
+            "effort": result.get("effort"), "seconds": result.get("seconds"), "usage": result.get("usage") or {},
+            "error": result.get("error")}
+
+
 def summary_lines(result: dict) -> list[str]:
-    if result.get("error"):
+    """The existing summary wording, projected from structured provenance (internal clocks remain seconds)."""
+    if result.get("status") == "disabled":
+        return []
+    if result.get("status") == "skipped":
+        return [f"🧭 Summary skipped: {result['error']}"]
+    if result.get("error") or result.get("status") == "unavailable":
         return [f"🧭 Summary unavailable: {result['error']}"]
     if result.get("cached"):
         from oc_view_now import clock
@@ -377,19 +412,23 @@ def summary_lines(result: dict) -> list[str]:
         how = f"{result.get('seconds')} s"
     head = (f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · "
             f"{_tokens(result.get('usage') or {})}")
-    return [head] + ["   " + line for line in result["text"].splitlines() if line.strip()]
+    return ([head] + ["   " + line for line in result["text"].splitlines() if line.strip()]
+            + ["   (" + note + ")" for note in result.get("notes") or []])
 
 
 def state_text(row, window) -> str:
-    status = window.status if window.status_ok else {}
+    """The existing row state with truthful backend availability, shared by every summary projection."""
+    from oc_view_now import session_status
     busy = [s["id"] for s in row.busy]
     lead = row.lead["id"] if row.lead else None
     words = {"running": "running", "needs_you": f"stopped and needs Dan ({row.reason})", "finished": f"finished ({row.reason})"}
     text = words[row.group]
     if lead:
-        text += f"; its current Conductor is {status.get(lead) or 'idle'}"
+        text += f"; its current Conductor is {session_status(window, lead) or 'UNKNOWN'}"
     if busy:
         text += f"; {len(busy)} session(s) busy now"
+    if any(value != "ok" for value in window.source_status.values()):
+        text += "; source coverage incomplete, counts and group are observed only, unavailable states UNKNOWN"
     return text
 
 
@@ -397,27 +436,37 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=-v summaries: one Max quota check, one cache-only note probe for every program, deterministic prompts, then up to PARALLEL sealed note_writer calls; {handle: summary lines}, an unchanged context reused from the local cache, every failure a plain line.,
+#   comment=The single summary owner: quota still precedes context and cache lookup then the existing deterministic context prompts and sealed calls reuse the unchanged key; structured results preserve provenance and failures while legacy callers get summary_lines of the same data.,
 # ]
-def summarize_rows(rows, window, *, model=None, records=None) -> dict:
+def summarize_rows(rows, window, *, model=None, records=None, structured=False) -> dict:
+    """Return per-program results, or the legacy text projection; neither path changes quota, effort or cache policy."""
     model, effort = model_choice(model)
     refusal, quota = quota_check()
     window.notes.append(f"summaries: {model}:{effort} on Dan's Max subscription (no per-call charge; weekly quota) · "
                         f"{brief(quota, 140)}; --no-summary skips them")
     if refusal:
-        return {row.handle: [f"🧭 Summary skipped: {refusal}"] for row in rows}
-    chains = {row.handle: conductor_context(row) for row in rows}
-    notes, problems = read_notes_bounded({row.handle: list(cited_once(chains[row.handle])) for row in rows})
+        out = {row.handle: summary_result("skipped", model=model, effort=effort, error=refusal) for row in rows}
+        return out if structured else {handle: summary_lines(result) for handle, result in out.items()}
     from oc_view_now import EASTERN
     from datetime import datetime
-    now_text = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M EST")
-    prompts = {row.handle: build_prompt(row, chains[row.handle], notes, state_text(row, window), now_text) for row in rows}
+    try:
+        chains = {row.handle: conductor_context(row) for row in rows}
+        notes, problems = read_notes_bounded({row.handle: list(cited_once(chains[row.handle])) for row in rows})
+        now_text = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M EST")
+        prompts = {row.handle: build_prompt(row, chains[row.handle], notes, state_text(row, window), now_text) for row in rows}
+    except Exception as error:  # noqa: BLE001 — summary failure must not discard usable core/card observations
+        out = {row.handle: summary_result("unavailable", model=model, effort=effort,
+                                        error=f"Summary context unavailable: {brief(error, 160)}") for row in rows}
+        return out if structured else {handle: summary_lines(result) for handle, result in out.items()}
     out = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL) as pool:
         futures = {pool.submit(summarize_one, prompt, model, effort): handle for handle, prompt in prompts.items()}
         for future in concurrent.futures.as_completed(futures):
-            out[futures[future]] = summary_lines(future.result())
+            try:
+                out[futures[future]] = future.result()
+            except Exception as error:  # noqa: BLE001 — one call's failure is per-program data
+                out[futures[future]] = summary_result("unavailable", model=model, effort=effort, error=brief(error, 200))
     if problems:
         for handle in out:
-            out[handle].append("   (" + problems[0] + ")")
-    return out
+            out[handle]["notes"] = [problems[0]]
+    return out if structured else {handle: summary_lines(result) for handle, result in out.items()}

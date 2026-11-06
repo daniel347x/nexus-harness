@@ -1,0 +1,358 @@
+"""💥 Boom's bridge (boom_bridge.py) and its route (POST /api/boom): fake children and U56-Boom-v1 envelopes only.
+
+No real oc.sh, CLI, Workflowy, provider or model is ever run: a runner stands in for the child, except the cleanup case,
+which runs a tiny bash script under the real run_child to prove the process group is killed and reaped.
+"""
+import scratch_settings  # noqa: F401  (a scratch Library before any pane import)
+import copy
+import http.client
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import boom_bridge  # noqa: E402
+import server  # noqa: E402
+
+ENVELOPES = json.loads((pathlib.Path(__file__).resolve().parent / 'fixtures' / 'boom' / 'envelopes.json').read_text(encoding='utf-8'))
+OC_SH = str(boom_bridge.OC_SH)
+REPO = boom_bridge.REPO
+
+
+def env(name, **change):
+    out = copy.deepcopy(ENVELOPES[name])
+    out.update(change)
+    return out
+
+
+class Clock:
+    def __init__(self, t=1800000000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class Runner:
+    """Records every child (argv, cwd); answers from a list of (code, stdout, stderr), or a function of argv."""
+    def __init__(self, replies=None, gate=None):
+        self.calls, self.replies, self.gate = [], list(replies or []), gate
+
+    def __call__(self, argv, cwd):
+        self.calls.append((list(argv), str(cwd)))
+        if self.gate:
+            self.gate(argv)
+        reply = self.replies.pop(0) if self.replies else (0, json.dumps(ENVELOPES['list']), '')
+        return reply(argv) if callable(reply) else reply
+
+
+def inline(work):
+    work()
+
+
+def bridge(runner, clock=None, activity=None, start=inline):
+    return boom_bridge.BoomBridge(runner=runner, clock=clock or Clock(), activity=activity, start=start)
+
+
+# ---------------------------------------------------------------------------------------------- the owner
+
+def test_fixed_argv_and_cwd_for_list_all_since_and_program():
+    runner = Runner([(0, json.dumps(ENVELOPES['list']), '')] * 4 + [(0, json.dumps(ENVELOPES['programReady']), '')])
+    b = bridge(runner)
+    assert b.answer({'schemaVersion': 1, 'mode': 'list', 'since': '48h', 'all': False, 'refresh': False})[0] == 200
+    b.answer({'schemaVersion': 1, 'mode': 'list'})
+    b.answer({'schemaVersion': 1, 'mode': 'list', 'all': True})
+    b.answer({'schemaVersion': 1, 'mode': 'list', 'since': '6H', 'all': True, 'refresh': True})
+    b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': ' [ap:abc123] ', 'refresh': False})
+    assert [c[0] for c in runner.calls] == [
+        ['bash', OC_SH, 'view', '--json'], ['bash', OC_SH, 'view', '--json'], ['bash', OC_SH, 'view', '--json', '--all'],
+        ['bash', OC_SH, 'view', '--json', '--since', '6h', '--all'], ['bash', OC_SH, 'view', '--json', '-v', '[ap:ABC123]']]
+    assert {c[1] for c in runner.calls} == {str(REPO)} and OC_SH == str(REPO / 'scripts' / 'oc.sh')
+
+
+@pytest.mark.parametrize('body', [
+    None, [], {}, {'schemaVersion': True, 'mode': 'list'}, {'schemaVersion': 2, 'mode': 'list'}, {'schemaVersion': 1, 'mode': 'sessions'},
+    {'schemaVersion': 1, 'mode': 'list', 'argv': ['--records']}, {'schemaVersion': 1, 'mode': 'list', 'since': '48h; rm -rf'},
+    {'schemaVersion': 1, 'mode': 'list', 'since': '--all'}, {'schemaVersion': 1, 'mode': 'list', 'all': 'yes'},
+    {'schemaVersion': 1, 'mode': 'list', 'refresh': 1}, {'schemaVersion': 1, 'mode': 'list', 'model': 'claude-opus-5-5'},
+    {'schemaVersion': 1, 'mode': 'program'}, {'schemaVersion': 1, 'mode': 'program', 'handle': 'ABC123'},
+    {'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC12]'}, {'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123] --all'},
+    {'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]', 'all': True},
+    {'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]', 'summaryModel': 'x'}])
+def test_bad_bodies_are_refused_before_any_child(body):
+    runner = Runner()
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        bridge(runner).answer(body)
+    assert caught.value.code == 400 and runner.calls == []
+
+
+def test_program_payload_is_reused_for_600_s_then_collected_again_and_refresh_skips_reuse():
+    clock = Clock()
+    first, second, third = env('programReady'), env('programReady', asOf=1800000500000), env('programReady', asOf=1800000700000)
+    runner = Runner([(0, json.dumps(first), ''), (0, json.dumps(second), ''), (0, json.dumps(third), '')])
+    b = bridge(runner, clock)
+    ask = lambda refresh=False: b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]', 'refresh': refresh})
+    code, one = ask()
+    assert code == 200 and one['cacheHit'] is False and one['servedAt'] == 1800000000000 and len(runner.calls) == 1
+    assert {k: v for k, v in one.items() if k not in ('servedAt', 'cacheHit')} == first  # the envelope, unchanged
+    clock.t += 599
+    code, again = ask()
+    assert again['cacheHit'] is True and again['asOf'] == first['asOf'] and len(runner.calls) == 1
+    assert again['entries'][0]['detail']['summary']['at'] == 1799999700000 and again['servedAt'] == 1800000599000
+    code, fresh = ask(refresh=True)  # explicit refresh: a new child, a new snapshot; the old summary.at survives in it
+    assert fresh['cacheHit'] is False and fresh['asOf'] == 1800000500000 and len(runner.calls) == 2
+    assert fresh['entries'][0]['detail']['summary']['at'] == 1799999700000 and fresh['entries'][0]['detail']['summary']['cached'] is True
+    clock.t += 300
+    assert ask()[1]['asOf'] == 1800000500000 and len(runner.calls) == 2  # the refreshed payload is what is kept
+    clock.t += 300  # 600 s after the refresh: expired, collected again
+    assert ask()[1]['asOf'] == 1800000700000 and len(runner.calls) == 3
+
+
+def test_the_list_is_never_reused_and_lists_never_run_verbose():
+    runner = Runner()
+    b = bridge(runner)
+    for _ in range(3):
+        assert b.answer({'schemaVersion': 1, 'mode': 'list'})[1]['cacheHit'] is False
+    assert len(runner.calls) == 3 and all('-v' not in c[0] for c in runner.calls)
+
+
+def test_unusable_children_are_a_plain_502_never_an_empty_list_and_are_never_kept():
+    cases = [(2, '', 'view: error: unrecognized arguments: --json'), (0, 'NOW · active in the last 48h · 1 running', ''),
+             (0, json.dumps({'schemaVersion': 2, 'mode': 'program', 'status': 'ok', 'entries': []}), ''),
+             (0, json.dumps(env('list')), ''),  # a list where a program was asked
+             (1, json.dumps(env('programReady'))[:-9], 'Traceback: boom'),
+             (0, json.dumps(env('programReady')) + '\nwake: oc_seat.sh wait', '')]
+    for case in cases:
+        runner = Runner([case, (0, json.dumps(ENVELOPES['programReady']), '')])
+        b = bridge(runner)
+        code, payload = b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})
+        assert code == 502, case
+        assert payload['status'] == 'error' and payload['mode'] == 'program' and payload['cacheHit'] is False and 'entries' not in payload
+        assert f'(exit {case[0]})' in payload['error']
+        assert b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})[0] == 200 and len(runner.calls) == 2
+    assert 'unrecognized arguments: --json' in bridge(Runner([cases[0]])).answer({'schemaVersion': 1, 'mode': 'list'})[1]['error']
+
+
+def test_exit_2_partial_is_data_and_a_cli_status_error_is_a_502_with_its_envelope():
+    partial = env('listPartial')
+    code, payload = bridge(Runner([(2, json.dumps(partial), 'claude host: connection refused')])).answer({'schemaVersion': 1, 'mode': 'list'})
+    assert code == 200 and payload['status'] == 'partial' and payload['sourceStatus']['claude'] == 'unavailable'
+    failed = env('list', status='error', entries=[], error='no usable view: both sources unavailable')
+    code, payload = bridge(Runner([(2, json.dumps(failed), '')])).answer({'schemaVersion': 1, 'mode': 'list'})
+    assert code == 502 and payload['error'] == 'no usable view: both sources unavailable'
+    # A usable partial program view is kept like an ok one; an unavailable summary does not make it unusable.
+    runner = Runner([(2, json.dumps(env('programUnavailable', status='partial')), '')])
+    b = bridge(runner)
+    assert b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})[1]['entries'][0]['detail']['summary']['status'] == 'unavailable'
+    assert b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})[1]['cacheHit'] is True and len(runner.calls) == 1
+
+
+def test_a_failed_refresh_keeps_the_last_good_payload_for_the_next_ask():
+    clock = Clock()
+    runner = Runner([(0, json.dumps(ENVELOPES['programReady']), ''), (2, '', 'boom')])
+    b = bridge(runner, clock)
+    ask = lambda refresh=False: b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]', 'refresh': refresh})
+    assert ask()[0] == 200
+    assert ask(refresh=True)[0] == 502
+    code, kept = ask()
+    assert code == 200 and kept['cacheHit'] is True and kept['asOf'] == ENVELOPES['programReady']['asOf'] and len(runner.calls) == 2
+
+
+def test_identical_requests_share_one_child_and_unrelated_programs_never_wait():
+    release = {'[ap:ABC123]': threading.Event(), '[ap:RUN001]': threading.Event()}
+    started = []
+
+    def gate(argv):
+        started.append(argv[-1])
+        release[argv[-1]].wait(5)
+
+    def reply(argv):
+        return 0, json.dumps(ENVELOPES['programReady'] if argv[-1] == '[ap:ABC123]' else ENVELOPES['programOther']), ''
+    runner = Runner([reply] * 4, gate=gate)
+    b = boom_bridge.BoomBridge(runner=runner, clock=Clock())
+    out = {}
+
+    def ask(name, handle, refresh=False):
+        out[name] = b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': handle, 'refresh': refresh}, wait=0.01)
+    threads = [threading.Thread(target=ask, args=('a1', '[ap:ABC123]')), threading.Thread(target=ask, args=('a2', '[ap:ABC123]', True))]
+    threads[0].start()
+    deadline = time.monotonic() + 5
+    while not started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    threads[1].start()  # a refresh joins the child already collecting
+    other = threading.Thread(target=ask, args=('b', '[ap:RUN001]'))
+    other.start()
+    while len(started) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sorted(started) == ['[ap:ABC123]', '[ap:RUN001]'], 'B started while A was still running'
+    release['[ap:RUN001]'].set()
+    other.join(5)
+    assert out['b'][0] == 200 and 'a1' not in out and 'a2' not in out, 'B answered while A still waits'
+    release['[ap:ABC123]'].set()
+    for t in threads:
+        t.join(5)
+    assert out['a1'][0] == out['a2'][0] == 200 and out['a1'][1]['asOf'] == out['a2'][1]['asOf'] and len(runner.calls) == 2
+    assert b.jobs == {}
+
+
+def test_a_gone_page_stops_waiting_while_its_child_finishes_and_keeps_the_payload():
+    release = threading.Event()
+    runner = Runner([(0, json.dumps(ENVELOPES['programReady']), '')], gate=lambda argv: release.wait(5))
+    b = boom_bridge.BoomBridge(runner=runner, clock=Clock())
+    assert b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'}, gone=lambda: True, wait=0.01) is None
+    release.set()
+    deadline = time.monotonic() + 5
+    while b.jobs and time.monotonic() < deadline:
+        time.sleep(0.01)
+    code, kept = b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})
+    assert code == 200 and kept['cacheHit'] is True and len(runner.calls) == 1
+
+
+def test_a_running_child_holds_the_quiet_restart():
+    activity = server.PaneActivity()
+    seen = []
+    runner = Runner([(0, json.dumps(ENVELOPES['list']), '')], gate=lambda argv: seen.append(activity.snapshot()))
+    bridge(runner, activity=activity).answer({'schemaVersion': 1, 'mode': 'list'})
+    assert seen == [{'quiet': False, 'busy': ['/api/boom request in flight']}] and activity.snapshot() == {'quiet': True, 'busy': []}
+
+    def boom(argv, cwd):
+        raise OSError('bash missing')
+    code, payload = bridge(boom, activity=activity).answer({'schemaVersion': 1, 'mode': 'list'})
+    assert code == 502 and 'bash missing' in payload['error'] and activity.snapshot()['quiet'] is True
+
+
+def test_run_child_drains_and_reaps_and_kills_its_group_on_an_exception(monkeypatch):
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        ok = pathlib.Path(tmp, 'ok.sh')
+        ok.write_text('echo "{\\"x\\": 1}"; echo warn >&2; exit 2\n')
+        code, out, err = boom_bridge.run_child(['bash', str(ok)], tmp)
+        assert (code, out.strip(), err.strip()) == (2, '{"x": 1}', 'warn')
+        slow = pathlib.Path(tmp, 'slow.sh')
+        pids = pathlib.Path(tmp, 'pids')
+        slow.write_text(f'sleep 60 & echo $$ $! > {pids}; wait\n')
+        real = boom_bridge.subprocess.Popen
+
+        class Exploding(real):
+            def communicate(self, *a, **k):
+                deadline = time.monotonic() + 5
+                while not pids.exists() or not pids.read_text().strip():
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.02)
+                raise RuntimeError('drain failed')
+        monkeypatch.setattr(boom_bridge.subprocess, 'Popen', Exploding)
+        with pytest.raises(RuntimeError):
+            boom_bridge.run_child(['bash', str(slow)], tmp)
+        parent, grandchild = map(int, pids.read_text().split())
+
+        def alive(pid):
+            try:
+                with open(f'/proc/{pid}/stat') as f:
+                    return f.read().split(')')[-1].split()[0] != 'Z'
+            except FileNotFoundError:
+                return False
+        deadline = time.monotonic() + 5
+        while (alive(parent) or alive(grandchild)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not alive(parent) and not alive(grandchild)
+
+
+# ---------------------------------------------------------------------------------------------- the route
+
+@pytest.fixture
+def pane():
+    httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+    by_mode = lambda argv: (0, json.dumps(ENVELOPES['programReady' if '-v' in argv else 'list']), '')
+    httpd.boom = bridge(Runner([by_mode] * 20))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield httpd
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join()
+
+
+def request(httpd, data=None, method='POST', headers=(), path='/api/boom', raw=None):
+    connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=10)
+    body = raw if raw is not None else (json.dumps(data).encode() if data is not None else None)
+    connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    sent = dict(headers)
+    if 'Host' not in sent:
+        connection.putheader('Host', f'127.0.0.1:{httpd.server_port}')
+    for key, value in headers:
+        connection.putheader(key, value)
+    if body is not None:
+        if 'Content-Type' not in sent:
+            connection.putheader('Content-Type', 'application/json')
+        connection.putheader('Content-Length', str(len(body)))
+    connection.endheaders(body)
+    response = connection.getresponse()
+    raw_reply = response.read()
+    code, reply_headers = response.status, dict(response.getheaders())
+    connection.close()
+    try:
+        return code, reply_headers, json.loads(raw_reply)
+    except ValueError:
+        return code, reply_headers, raw_reply
+
+
+def test_route_answers_the_envelope_with_served_at_and_cache_hit(pane):
+    code, headers, payload = request(pane, {'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]', 'refresh': False})
+    assert code == 200 and headers['Cache-Control'] == 'no-store' and 'Access-Control-Allow-Origin' not in headers
+    assert payload['cacheHit'] is False and payload['servedAt'] == 1800000000000
+    assert {k: v for k, v in payload.items() if k not in ('servedAt', 'cacheHit')} == ENVELOPES['programReady']
+    assert request(pane, {'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})[2]['cacheHit'] is True
+    assert request(pane, {'schemaVersion': 1, 'mode': 'list', 'since': '48h', 'all': False, 'refresh': False})[2]['mode'] == 'list'
+    assert [c[0][-1] for c in pane.boom.runner.calls] == ['[ap:ABC123]', '--json']
+
+
+def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane):
+    good = {'schemaVersion': 1, 'mode': 'list'}
+    assert request(pane, method='GET', data=None)[0] == 405
+    assert request(pane, good, headers=[('Content-Type', 'text/plain')])[0] == 403
+    assert request(pane, good, path='/api/boom?mode=list')[0] == 403
+    assert request(pane, raw=b'{"schemaVersion":1,"mode":')[0] == 400
+    assert request(pane, raw=b'{"schemaVersion":1,"mode":"list","pad":"' + b'x' * 5000 + b'"}')[0] == 413
+    code, _, payload = request(pane, {'schemaVersion': 1, 'mode': 'program', 'handle': 'rm -rf /'})
+    assert code == 400 and payload == {'schemaVersion': 1, 'status': 'error', 'error': 'a Boom program handle is [ap:CORE]'}
+    assert request(pane, method='OPTIONS', data=None)[0] == 403
+    assert pane.boom.runner.calls == []
+
+
+def test_route_keeps_the_loopback_and_configured_serve_origin_policy(pane, tmp_path):
+    good = {'schemaVersion': 1, 'mode': 'list'}
+    for extra in ([('Origin', 'http://foreign.invalid')], [('Sec-Fetch-Site', 'cross-site')], [('Host', 'evil.example')],
+                  [('Origin', 'http://localhost:1')]):
+        assert request(pane, good, headers=extra)[0] == 403, extra
+    assert request(pane, good, headers=[('Origin', f'http://127.0.0.1:{pane.server_port}'), ('Sec-Fetch-Site', 'same-origin')])[0] == 200
+    origin, login = 'https://pane.example.ts.net', 'dan@example.test'
+    serve = [('Host', 'pane.example.ts.net'), ('Origin', origin), ('Tailscale-User-Login', login)]
+    assert request(pane, good, headers=serve)[0] == 403  # no remote policy configured: refused
+    config = tmp_path / 'pane-remote.json'
+    config.write_text(json.dumps({'origin': origin, 'login': login}))
+    pane.remote_origin_policy = server.load_remote_policy(config)
+    calls = len(pane.boom.runner.calls)
+    assert request(pane, good, headers=serve)[0] == 200
+    for wrong in ([('Host', 'pane.example.ts.net'), ('Origin', origin), ('Tailscale-User-Login', 'someone@else.test')],
+                  [('Host', 'pane.example.ts.net'), ('Origin', 'https://other.example'), ('Tailscale-User-Login', login)],
+                  serve + [('Sec-Fetch-Site', 'cross-site')]):
+        assert request(pane, good, headers=wrong)[0] == 403
+    assert len(pane.boom.runner.calls) == calls + 1
+
+
+def test_route_502_carries_a_plain_error_envelope(pane):
+    pane.boom = bridge(Runner([(2, '', 'view: error: unrecognized arguments: --json')]))
+    code, _, payload = request(pane, {'schemaVersion': 1, 'mode': 'list'})
+    assert code == 502 and payload['status'] == 'error' and 'unrecognized arguments' in payload['error'] and payload['cacheHit'] is False
+
+
+def test_the_production_bridge_reaches_the_dispatch_and_is_counted_in_the_one_activity():
+    assert isinstance(server._boom, boom_bridge.BoomBridge) and server._boom.activity is server._activity
+    assert server._boom.oc_sh == boom_bridge.OC_SH and server._boom.runner is boom_bridge.run_child

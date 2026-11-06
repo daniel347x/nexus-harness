@@ -1287,6 +1287,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
   Send, Refine, control, launch or incident resolve runs, so `start.sh restart` waits for it. Memory only.
+- `POST /api/boom` — same-origin JSON, the U56-Boom-v1 body only (below, under *💥 Boom in View*); while one of its
+  `oc.sh view --json` children runs, `/api/pane-quiet` says `/api/boom request in flight`, so `start.sh restart` waits for it.
 - `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
   `cursor`; parent-scoped discovery independent of the main inventory's cursors.
   Eight child summaries/index refreshes and 1000 directory entries per page, up to
@@ -3279,11 +3281,11 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
   up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ★ Saved views, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  ★ Saved views, 💥 Boom, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
   Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
   part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
-  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Saved views, Docks, Slice groups and
+  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Saved views, Boom, Docks, Slice groups and
   Paste, one tap each. Phone and desktop share this; the desktop is denser.
 - **Divider:** a horizontal grip (a hairline with an iOS-style pill, 26 px tall for a thumb) between the outline and the
   document. Drag it with a thumb or a mouse (pointer capture, `touch-action: none` on the grip), or focus it and press
@@ -3381,6 +3383,52 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   (the guarded pane restart, then a page reload); nothing to configure. Until the daemon is restarted,
   View is the document alone, without an error.
   Evidence so far is offline Chrome fixtures; the iPhone and the live daemon are Dan's first try.
+
+### 💥 Boom in View: what is running and what waits on you
+
+**⋯ → 💥 Boom** (right after Saved views), or the empty View's **Boom**, opens a sheet over the whole View frame, on the
+phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never printed text.
+- **The list:** a header, *Boom · last 48h*, with **All** (every program, idle job and session in the window, as `--all`
+  lists them), **↻** (a new snapshot of the list: no summaries, no model) and **Close**; then *Snapshot ‹time› · N min ago*
+  (the CLI's `asOf`, aged by the pane server's clock), the counts and the CLI's notes, then **Running**, **Needs you** and
+  **Finished**, one card per program or Manager job in the CLI's order: its title, handle, the reason's head, its Conductor
+  (*C-002 idle 2 min*), how many sessions are busy, its relay marker, a sealed outcome and its first Owed item. Under the
+  rows: what the window did not list (*Not listed: 7 finished programs · …* with **Show them (All)**) and starred programs
+  waiting on you from before the window (a tap selects one). A source that was not observed says so on a *⚠ Partial view*
+  line, its counts carry *?* and a Conductor whose state was not observed says *state unknown*, never idle. A Manager job's
+  card opens in place (its lead session, last active).
+- **One program:** a tap on a program's card shows a header (‹ back on a phone; from 760 px of the sheet's own width the
+  list and the program sit side by side), **📄 [ap:…]** (open it in View), **↻** (a new snapshot of that program; its
+  summary is written again only when its context changed), then the blocks, each folding on its own line: **Summary**
+  (*written ‹time› · N h ago*, from the summary cache or newly written, with model, effort and seconds; or *off*, *skipped*,
+  *unavailable: why*), **Card** (Owed, the Result with its state and *this Result is older than the resume* when it is, the
+  Purpose, each with its time and author), each **Conductor** (the previous folded, the current open: its newest messages
+  with their times, *cropped* where the CLI cut a message's middle, the latest tool call, later wake-ups counted), **Busy
+  sessions** (*… N more busy*) and **Records**. The snapshot's age and the summary's age are two separate lines.
+- **Back and forth:** Boom keeps every program it has shown, so switching back paints at once; the pane keeps each
+  program's payload for 10 minutes, so a selection within them answers the same snapshot (the same `asOf` and summary time)
+  without running anything, marked *reused*. **↻** always takes a new snapshot. A failed read keeps the last good snapshot
+  with its own times and says *⚠ No new snapshot: why. Still showing the one from ‹time›*. A late answer never replaces a
+  newer one, and an answer for one program never shows over another.
+- **Links:** 📄 and any handle in a program's text (handle links, as everywhere) close the sheet and open that node in View
+  as a fresh root (*tapped in Boom*), as a pick does; drafts, the Send target, the conversation and the page around are
+  never touched. List cards are whole targets, never handle links. Escape, Close, or a handle opened from outside closes
+  the sheet; it keeps its list and selection, and its next opening reads the list again (the list is never reused).
+- **How it works:** `static/boom.js` (`opcBoom.mount`, `createModel`) with `static/boom.css` is one host-neutral component:
+  View's sheet (`glimpse.js` `openBoom`, `closeBoom`, `fromBoom`) hands it a transport, an opener, a close callback and the
+  desktop's density, and it owns only its list, selection and payloads, never View's history. `POST /api/boom`
+  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) takes exactly `{schemaVersion 1, mode list, since?, all?,
+  refresh?}` or `{schemaVersion 1, mode program, handle, refresh?}`, runs one fixed `bash scripts/oc.sh view --json
+  [--since SPAN] [--all]` or `view --json -v [ap:CORE]` from this checkout as a child in its own process group on a worker
+  thread (no CLI or Workflowy work in a request thread), and answers its U56-Boom-v1 envelope unchanged plus `servedAt`
+  and `cacheHit`: 200 for ok or partial (exit 0 or 2), 502 with a plain error for anything unusable, never an empty list.
+  Identical requests in flight share one child, different programs never wait on each other, a program's usable payload
+  is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No poller, store
+  or deadline; the browser never names a flag, path or model.
+- **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart
+  Boom says it needs the pane server restarted once. Its data comes from `oc.sh view --json`; a CLI without it answers
+  with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
+  on fake envelopes; real data and the iPhone are Dan's first try.
 
 ### View: images, the lightbox and side by side
 
@@ -3604,7 +3652,8 @@ there is a root, and never folds: ‹ · the name of the entry on screen (a root
 dimmer, n/N while there is more than one entry, and its description, else its source) · › · 🕘 Recent roots (where the row
 has room) · **★ Saved views** (one icon, phone too) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
 **⋯** (`toggleMenu` in `glimpse.js`) drops a menu from its button (Layout, above); a tap outside, Escape or ⋯ again closes
-it; Up/Down move between items. **Find the conversation that wrote this**, beside *Where it lives*, appears by the same
+it; Up/Down move between items. Every item keeps its whole wrapped name and small print; a menu taller than the frame
+(a short phone frame) scrolls inside itself. **Find the conversation that wrote this**, beside *Where it lives*, appears by the same
 single-node rule: a node, subtree or Dock rooted at a known node (a focused row and a named estate's own node too),
 never a multi-parcel estate, slice group, tags, symbols or lens selection. One read-only `POST /api/glimpse/writer`
 (`view_writer.py`) follows the AP's ancestors to the nearest recorded seat socket, then a program's Conductor registry,
@@ -5342,6 +5391,21 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
   kept row (its menu under the row, inside the frame, thumb-sized items; Source closing it, Copy MD keeping its receipt open; Escape and a
   tap outside closing it; Recent roots dropped under the kept row; Controls leaving Maximized with the Controls open);
 - **layout:** 390 px (three rows, no sideways page) and glare.
+
+`boom-view` loads `boom.js` twice: alone in a plain page (an injected transport, opener and clock; no View globals) and
+inside the actual View page in `/m`'s frame and the desktop pane's frame, with an inert transport that holds each
+`/api/boom` body until the fixture answers it with a U56-Boom-v1 envelope (`tests/fixtures/boom/envelopes.json`, written
+from the frozen interface, never a real snapshot): the exact bodies; the list's groups, cards, counts, notes, omissions,
+starred programs and partial qualification; All; one program's blocks with its two separate ages and the stale-Result
+note; A then B with A late, refreshes answered out of order and a failed refresh keeping its last good snapshot; the
+contract's minimal fixture; the wide two-pane layout; the empty View's and ⋯'s entrances (their labels), Escape and
+Close; 📄 and a tapped handle rooting View (*tapped in Boom*) with the page around's conversation bridges never called;
+Maximized kept; a 300 px frame; and ⋯ at 390×700, 390×480, 375×480 and 375×360 (every item's lines inside its box, none
+overlapping or clipped, the menu scrolling to its last item). Each part runs on its own, so a page without Boom still
+gets ⋯ measured. `boom.test.cjs` drives the component's model in a VM (bodies, late and out-of-order answers,
+failures, ages on the server's clock); `test_boom_bridge.py` the bridge and its route (fixed argv and cwd, refused
+bodies, 600 s reuse and refresh, coalescing without gating, exit-2 partial data, unusable children as 502, a page gone
+while waiting, quiet-restart accounting, process-group cleanup, loopback and Serve origins).
 
 `view-size-source` loads the actual shared View host as phone and desktop frames: held-byte KB size in normal mode and
 hidden in Maximized, replacement/empty/failed renders, and clicks on Source/Rendered labels and notes visibly changing

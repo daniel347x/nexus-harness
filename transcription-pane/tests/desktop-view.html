@@ -123,7 +123,7 @@
       let out=glimpseHTML.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJS.replace("globalThis.location?.search || ''",()=>JSON.stringify(search));if(js===glimpseJS)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      return out.replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     };
     // ---- the editor page in Claude mode, then the sidebar page in its frame
     const frame=document.getElementById('pane');

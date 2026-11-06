@@ -57,6 +57,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/note-writer           {schemaVersion 1, system, user, model, effort}: Claude writes the note, one sealed
                                   one-shot Claude Code call on the Max login selected for new work (note_writer.py: no
                                   session saved, no tools/MCP, never an API key), answering its text; same origin policy as /m
+  POST /api/boom                  💥 Boom (U56-Boom-v1): {schemaVersion 1, mode list, since?, all?, refresh?} or
+                                  {schemaVersion 1, mode program, handle, refresh?} → `oc.sh view --json` run as a child off
+                                  the request thread (boom_bridge.py), its envelope unchanged plus servedAt and cacheHit; a
+                                  program's payload is reused for 600 s unless refresh; same origin policy as /m
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
@@ -170,6 +174,7 @@ import note_context  # noqa: E402  (a starred item's note context for the Edit N
 import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot Claude Code call on the subscription)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
+import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -309,6 +314,7 @@ class PaneActivity:
 
 
 _activity = PaneActivity()
+_boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
 
 
 # @beacon[
@@ -2723,6 +2729,30 @@ class Handler(BaseHTTPRequestHandler):
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
                                            'error': str(error)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._boom_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=POST /api/boom behind the shared loopback/Serve origin guard, same-origin JSON only within boom_bridge.BODY_LIMIT: the bridge (server.boom in tests, else the one _boom) maps the frozen U56-Boom-v1 body to its fixed oc.sh view --json argv off the request thread and the answer goes out under the 16 MiB final-wire convention (200 ok/partial envelope plus servedAt/cacheHit; 502 a plain error envelope; 400 a bad body). A page gone while waiting gets no answer; its child still finishes.,
+    # ]
+    def _boom_route(self, query):
+        """💥 Boom: the browser's body only; argv, checkout and children belong to boom_bridge."""
+        try:
+            self._claude_origin()
+            if self.command != 'POST':
+                raise ToolError(405, 'Boom is POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ToolError(403, 'same-origin JSON Boom request only')
+            bridge = getattr(self.server, 'boom', None) or _boom
+            reply = bridge.answer(self._bounded_json(boom_bridge.BODY_LIMIT), gone=self._client_gone)
+            if reply is None:
+                return None  # nobody is listening any more; the child keeps its payload for the next ask
+            return self._glimpse_json(*reply)
+        except boom_bridge.BoomError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
+
     def _client_gone(self):
         """True once the page has gone away (its Cancel, a closed window): the request's connection reads as closed."""
         try:
@@ -4041,6 +4071,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._marks_route(parsed.path[len("/api/marks/"):], parsed.query)
         if parsed.path == "/api/note-writer":
             return self._note_writer_route(parsed.query)
+        if parsed.path == "/api/boom":
+            return self._boom_route(parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
@@ -4177,6 +4209,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/note-writer":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "the note writer grants no cross-origin preflight"})
+        if path == "/api/boom":
+            return self._json(403, {"schemaVersion": 1, "status": "error",
+                                    "error": "Boom grants no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

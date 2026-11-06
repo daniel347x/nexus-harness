@@ -205,6 +205,34 @@ program's are, so `-v` and `oc.sh view "[ap:PROG]" -v` build the same context an
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
 
+`oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
+progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
+structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
+`--all`, `-v`, `--no-summary` and `--summary-model` retain the NOW meanings above. Named JSON requires `-v`;
+classic/running/recent selectors and detail/modal flags are incompatible and keep argparse's stderr/exit 2
+errors. Without `--json`, existing text commands and defaults remain available.
+
+The Boom v1 envelope has `schemaVersion: 1`, `mode` (`list` or explicitly selected `program`), `asOf`, normalized
+`since`, `all`, `status`, `sourceStatus`, `notes`, `counts`, `omitted`, `starredBeyond`, `entries` and `error`.
+Counts cover the complete selected inventory before the usual display omissions; `--all` removes those
+omissions. Entries keep the existing program/job/session classification, grouping reason, card wording/stamps,
+lead, observed busy count and relay markers. `detail` is null unless expanded; expanded detail holds the owner's
+records-pointer line, current/previous Conductors and cropped messages, latest tool, later-wake count, busy
+sessions and omitted count, and summary data. `--records` retains the pointer line in expanded detail, or in
+`notes` for a compact entry whose detail stays null. No text block is scraped to produce these fields.
+
+Every wire timestamp is Unix milliseconds, unknown is null. `asOf` dates the core observation, not a cached
+summary or a source event. `summary.status` is `ready`, `disabled`, `skipped` or `unavailable`; ready data retains
+the original generation `at`, `cached`, actual `model`, `effort`, `seconds` and `usage`. Refreshing/recollecting
+unchanged context reuses the context-keyed cache, excluding only the prompt's Now line, rather than forcing a
+new model call. The default remains `claude-opus-5-5:medium`, and quota checks still precede context/cache lookup.
+A summary failure remains data and does not discard a usable card/core snapshot.
+
+`sourceStatus` names actual OpenCode and Claude availability. `status: ok` exits 0; a usable but incomplete
+observation is `partial` and may exit 2; no usable observation is `error`, never a successful empty list.
+Warnings stay in `notes`, diagnostics may also use stderr, and unavailable lead status is null. Incomplete
+coverage qualifies counts/groups as observed only, never known zero-running, idle, completion or acceptance.
+
 `oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
 program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
