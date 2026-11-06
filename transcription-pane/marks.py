@@ -385,11 +385,11 @@ class SessionNotesKind(PinsKind):
 #   id=opc-marks@ViewRootsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=View's Recent roots (the outer history) as the view-roots kind, over view_roots.ViewRoots and its unchanged view-roots.json: GET answers every listed root's card keyed view:<root key>, the most recently used first, beside the list's limit, limits and notedMax (?key=<root key> adds that root's whole inner history as opened, changing nothing); POST set {view:<root key>: {note} | null} notes or removes a root; the history's own changes keep the store's op grammar (visit, open, save, note, remove, limit, describe through ViewRoots.apply / describe, unchanged), answered with the same envelope.,
+#   comment=View's Recent roots as the view-roots kind over the unchanged view-roots.json: GET answers every listed card keyed view:<root key>, most recently used first, beside limit/limits/notedMax (null: all noted roots stay); ?key adds its whole inner history without a visit. POST set notes through the store's shared 16000-character contract or removes a root; history ops and describe delegate to the same locked store, answered with the same envelope.,
 # ]
 class ViewRootsKind(LegacyKind):
     """`view-roots`: View's Recent roots, each root's card keyed `view:<root key>` (Recent roots' own root key), whose
-    root notes are its marks; the list's order, limit, inner histories and metadata are the store's own."""
+    root notes are its marks; the list's order, display limit, uncapped noted roots and metadata are the store's own."""
 
     name, forms = 'view-roots', frozenset({'view'})
     body_limit = view_roots.BODY_LIMIT
@@ -442,6 +442,7 @@ class ViewRootsKind(LegacyKind):
         if value is None:
             return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root})
         note = value.get('note') if isinstance(value, dict) else None
+        # Both the set facade and direct op use the store's one note-length contract, never a shorter caller limit.
         if not isinstance(note, str) or len(note.strip()) > view_roots.NOTE_MAX:
             raise ValueError(f'a root note is {{note: text of at most {view_roots.NOTE_MAX} characters}}, or null to remove the root')
         return lambda: self.store.apply({'schemaVersion': 1, 'op': 'note', 'key': root, 'note': note})
