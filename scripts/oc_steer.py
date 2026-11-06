@@ -5,7 +5,7 @@ labelled with its true sender: Dan's ruling relayed by the Manager, the Manager'
     oc.sh steer "[ap:PROG]" --file steer.md (--rules [--under "[ap:X]"] | --asks)
                                [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
-    oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current] --file steer.md (--asks | --rules [--under "[ap:X]"])
+    oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current | primary] --file steer.md (--asks | --rules [--under …])
                                [--session NNN[-x]] [--record] [--queue] [--dry-run]
 
 What it does (the mechanics the Manager used to re-write as a one-off .py every time):
@@ -84,7 +84,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       sender or target, a --session from a conversation known not to be a Manager (a borrowed stamp)
     Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the program inbox (an
     open sub-session tagged #mgr-inbox; several: the most recent, with a warning in the header), else the current
-    primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. A Manager
+    primary (a Manager sender: the current primary); none → refused with the fallback, nothing sent. --manager primary
+    is the current primary itself, never the inbox, from any sender (the halt watch's and the watch's escalation,
+    whichever primary they belong to; none reachable → refused, the sender keeps the message). A Manager
     sender is the --session stamp (else .oc_config.json, which a sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
     `Manager-Session-X asks: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
     `Conductor -NNN of [ap:P] asks: … (from Conductor -NNN of [ap:P], not Dan; reply with oc.sh steer "[ap:P]")`;
@@ -1020,7 +1022,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, asks only, at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, `primary` = the current primary itself, never the inbox, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, asks only, at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1033,7 +1035,9 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 
     def refused(line: str, target: str | None = None, instead: str | None = None, sender: str | None = None) -> int:
         print("=" * 96)
-        print(f"STEER → {f'Manager-Session-{target}' if target else 'the Manager on duty' if current else handle}"
+        to = (f"Manager-Session-{target}" if target else "the current primary" if primary
+              else "the Manager on duty" if current else handle)
+        print(f"STEER → {to}"
               + (f"   from Manager-Session-{sender}" if sender else f"   from {who['label']}" if non else ""))
         print(f"REFUSED: {line}. Nothing sent.")
         if instead:
@@ -1042,6 +1046,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         return 1
 
     current = str(handle or "").strip().lower() in ("current", "")
+    primary = str(handle or "").strip().lower() == "primary"
     sender = note = None
     warnings: list[str] = []
     if non:
@@ -1055,11 +1060,12 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         if not stamp:
             _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here
         sender, note = oc_managers.sender_identity(state, nnn, source)
-    if current:
-        duty = oc_managers.current_target(state, manager=not non)
+    if current or primary:
+        duty = oc_managers.current_target(state, manager=not non, primary=primary)
         if duty["id"] is None:
             return refused(duty["why"], sender=sender)
-        tid, conv, why = duty["id"], duty["conversation"], f"the Manager on duty: {duty['how']}"
+        tid, conv = duty["id"], duty["conversation"]
+        why = duty["how"] if primary else f"the Manager on duty: {duty['how']}"
         warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
@@ -1262,7 +1268,8 @@ def main() -> None:
     ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
                     help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
                          "ses_…); no value (or `current`): the Manager on duty, the program inbox (#mgr-inbox) else "
-                         "the current primary; Dan's steering rules decide (`oc.sh managers --help`)")
+                         "the current primary; `primary`: the current primary itself, never the inbox (the halt "
+                         "watch's and the watch's escalation); Dan's steering rules decide (`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
     kind = ap.add_mutually_exclusive_group(required=True)
     kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager, relays Dan's as "

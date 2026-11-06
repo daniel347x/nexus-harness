@@ -1,7 +1,7 @@
-"""oc_session sub and close, offline. `sub --halt-watch` (a SUB_KINDS row) starts the halt watch in the same writes: its
-topic, its page captured with #mgr-inbox, the one line pointing at its job's page. `close` turns the page 🟢 → 🔚 and,
-when it is the program inbox, takes the #mgr-inbox tag off, so programs ask the current primary again. Workflowy is a
-recording fake."""
+"""oc_session sub and close, offline. `sub --halt-watch` and `sub --watch` (SUB_KINDS rows) start the halt watch and the
+watch in the same writes: the topic, the page captured with its kind tag (#mgr-inbox, #mgr-watch), the one line pointing
+at the job's page. `close` turns the page 🟢 → 🔚 and takes its kind tags off, so programs ask the current primary again
+and the watch stops running there. Workflowy is a recording fake."""
 import asyncio
 import io
 import json
@@ -59,6 +59,16 @@ def test_closing_the_inbox_removes_its_tag(monkeypatch):
 def test_closing_any_other_page_touches_no_tag(monkeypatch):
     code, out, calls = close(monkeypatch, "🟢 Sub-session 261-a · Residue + Board — audit #mgr-inboxes")
     assert code == 0 and [(f, v) for f, v, _ in calls] == [("node", "update_emoji")] and "mgr-inbox" not in out
+
+
+def test_closing_the_watch_removes_its_tag_and_a_page_with_both_loses_both_in_one_call(monkeypatch):
+    code, out, calls = close(monkeypatch, "🟢 Sub-session 261-a · Residue + Board — watch #mgr-watch")
+    assert code == 0 and calls[1][2] == {"node_handle": "u-261a", "tags": ["mgr-watch"]}
+    assert "#mgr-watch removed: the watch no longer runs here." in out and "programs ask" not in out
+    code, out, calls = close(monkeypatch, "🟢 Sub-session 261-a · x #mgr-watch #mgr-inbox")
+    assert [(f, v) for f, v, _ in calls] == [("node", "update_emoji"), ("tag", "remove")]
+    assert calls[1][2]["tags"] == ["mgr-inbox", "mgr-watch"]
+    assert "#mgr-inbox #mgr-watch removed: programs ask the current primary again; the watch no longer runs here." in out
 
 
 def test_a_failed_tag_removal_is_a_warning_the_page_is_still_closed(monkeypatch):
@@ -131,17 +141,58 @@ def test_the_halt_watch_is_one_flag_its_page_tagged_its_topic_set_and_one_line_p
 
 
 def test_the_flag_is_a_row_of_data_a_sibling_kind_fits_beside(monkeypatch):
-    assert set(oc_session.SUB_KINDS["halt-watch"]) == {"topic", "tags", "page", "job", "line"}
+    assert all(set(k) == {"topic", "tags", "page", "job", "line"} for k in oc_session.SUB_KINDS.values())
     seen = []
 
     async def fake(ctx, a):
         seen.append(a.kind)
         return 0
     monkeypatch.setattr(oc_session, "cmd_sub", fake)
-    for argv in (["sub", "--halt-watch", "--dry-run"], ["sub", "--kind", "halt-watch"], ["sub"]):
+    for argv in (["sub", "--halt-watch", "--dry-run"], ["sub", "--kind", "halt-watch"], ["sub"], ["sub", "--watch"],
+                 ["sub", "--kind", "watch", "--topic", "night"]):
         monkeypatch.setattr(oc_session.sys, "argv", ["oc_session.py", *argv])
         assert oc_session.main() == 0
-    assert seen == ["halt-watch", "halt-watch", None]                       # --halt-watch is --kind halt-watch
+    assert seen == ["halt-watch", "halt-watch", None, "watch", "watch"]     # --halt-watch is --kind halt-watch …
+    for argv in (["sub", "--halt-watch", "--watch"], ["sub", "--kind", "watch", "--halt-watch"]):
+        monkeypatch.setattr(oc_session.sys, "argv", ["oc_session.py", *argv])
+        with pytest.raises(SystemExit):                                      # one kind per sub-session
+            oc_session.main()
+    assert len(seen) == 5
+
+
+WATCH_LINE = "🔭 You are the watch: read [ap:DRIVZS] in full and follow it."
+
+
+def test_the_watch_is_one_flag_its_page_tagged_mgr_watch_and_one_line_pointing_at_its_job(monkeypatch):
+    code, out, calls = sub(monkeypatch, kind="watch")
+    assert code == 0 and [(f, v) for f, v, _ in calls] == [("anchor", "dock.create"), ("anchor", "point.capture")]
+    dock, page = calls[0][2], calls[1][2]
+    assert dock["topic"] == "Manager-Session-261-b — watch"
+    assert page["name"] == "🟢 Sub-session 261-b · Residue + Board (written only by 261-b) — watch"
+    assert page["tags"] == ["mgr-watch"]                                     # never #mgr-inbox: no program questions
+    assert "- **Job:** the watch, [ap:DRIVZS]\n- **Watch:** this page carries `#mgr-watch`" in page["content"]
+    assert "Inbox:" not in page["content"] and "inbox    :" not in out
+    assert "watch    : #mgr-watch on the page" in out
+    assert out.count(WATCH_LINE) == 1 and out.rstrip().endswith(WATCH_LINE)
+    code, out, calls = sub(monkeypatch, kind="watch", dry_run=True)
+    assert calls == [] and f"the page tagged #mgr-watch, and print: {WATCH_LINE}" in out
+
+
+@pytest.mark.parametrize("topic, want", [("tonight", "watch · tonight"), ("night watch", "night watch"),
+                                         ("halt watch overflow", "watch · halt watch overflow"),
+                                         ("watch-list", "watch · watch-list")])
+def test_the_watchs_topic_is_its_own_phrase_never_part_of_halt_watch(monkeypatch, topic, want):
+    _, _, calls = sub(monkeypatch, kind="watch", topic=topic)
+    assert calls[1][2]["name"].endswith(f" — {want}")
+
+
+def test_another_open_watch_is_named_and_the_most_recent_runs(monkeypatch):
+    pages = [("260-b", "🟢", "🟢 Sub-session 260-b · Residue + Board — watch #mgr-watch"),
+             ("261-a", "🟢", "🟢 Sub-session 261-a · Residue + Board — halt watch #mgr-inbox")]   # the inbox: not a watch
+    _, out, _ = sub(monkeypatch, kind="watch", pages=pages)
+    assert ("⚠️  also open with #mgr-watch: 260-b. The most recent runs the watch: 261-b; the others stand down at "
+            "their next wake until each closes or takes the tag off its page") in out
+    assert "#mgr-inbox" not in out
 
 
 def test_a_plain_sub_session_is_unchanged(monkeypatch):
@@ -177,7 +228,8 @@ def test_another_open_inbox_is_named_and_the_most_recent_takes_the_questions(mon
     assert "The most recent takes the programs' questions: 261-a, not 260-a, until it closes" in out
 
 
-def test_inbox_note_orders_by_number_then_letter():
+def test_also_open_orders_by_number_then_letter():
     pages = [{"id": i, "state": "🟢", "name": f"🟢 Sub-session {i} #mgr-inbox"} for i in ("999-c", "1000-a")]
-    assert "1000-a, not 999-d" in oc_session.inbox_note(pages, "999-d")
-    assert oc_session.inbox_note([], "261-b") == ""
+    assert "1000-a, not 999-d" in oc_session.also_open(pages, "999-d", "mgr-inbox")
+    assert oc_session.also_open(pages, "999-d", "mgr-watch") == ""        # each tag on its own
+    assert oc_session.also_open([], "261-b", "mgr-inbox") == ""

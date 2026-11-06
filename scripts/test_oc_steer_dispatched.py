@@ -386,6 +386,64 @@ def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
     assert env.sent == [] and env.recorded == []
 
 
+def special_world(env, monkeypatch, who, primary=True):
+    """260 (the current primary, unless `primary` is False: no conversation carries it), 260-a (the halt watch, the
+    inbox) and 259-b (the watch, of an earlier primary), all OpenCode Manager conversations."""
+    names = (("260",) if primary else ()) + ("260-a", "259-b")
+    mgrs = {n: {"id": f"ses_mgr0000000000000{n.replace('-', '')}", "agent": "manager", "title": f"Manager-Session-{n}",
+                "time": {"created": 1, "updated": 2}} for n in names}
+    env.sessions = list(mgrs.values())
+    convs = {m["id"]: {"id": m["id"], "backend": "opencode", "numbers": [n], "title": m["title"], "status": "idle",
+                       "busy": False, "active_at": 2} for n, m in mgrs.items()}
+    pages = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch #mgr-inbox", "uuid": "u-a"},
+             {"name": "[ap:PG259B] 🟢 Sub-session 259-b · Residue + Board — watch #mgr-watch", "uuid": "u-b"}]
+    state = oc_managers.assemble((260, {"uuid": "dock-260"}), oc_managers.pages_of(pages), convs,
+                                 {"claude": True, "opencode": True}, who)
+
+    async def fixed(**k):
+        return state
+    monkeypatch.setattr(oc_managers, "manager_state", fixed)
+
+    async def home(program):
+        return "wn-uuid", f"📁 Working notes of {program}"
+    monkeypatch.setattr(oc_steer, "program_record_home", home)
+    return mgrs
+
+
+def manager_caller(n):
+    return {"conversation": f"ses_mgr0000000000000{n.replace('-', '')}", "backend": "opencode", "manager": True,
+            "numbers": [n], "kind": "manager"}
+
+
+@pytest.mark.parametrize("sender", ["260-a", "259-b"])    # the halt watch (itself the inbox); the watch of 259
+def test_manager_primary_reaches_the_current_primary_from_either_special_kind(env, monkeypatch, sender):
+    mgrs = special_world(env, monkeypatch, manager_caller(sender))
+    code, out = steer(env, program=None, manager="primary", session=sender, rules=False, asks=True)
+    assert code == 0, out
+    sid, message, _ = env.sent[0]
+    assert sid == mgrs["260"]["id"]                       # never the inbox, whichever primary the sender belongs to
+    assert message == (f"Manager-Session-{sender} asks: {TEXT} (from Manager-Session-{sender}, not Dan; reply with "
+                       f"oc.sh steer --manager {sender})")
+    assert "conversation: the current primary (`--manager primary`)" in out and "several" not in out
+
+
+def test_manager_primary_from_a_conductor_skips_the_inbox(env, monkeypatch):
+    mgrs = special_world(env, monkeypatch, CONDUCTOR)
+    code, out = ask_manager(env, manager="primary")
+    assert code == 0 and env.sent[0][0] == mgrs["260"]["id"] and "the program inbox" not in out
+    code, out = ask_manager(env)                          # bare: still the inbox
+    assert code == 0 and env.sent[-1][0] == mgrs["260-a"]["id"]
+
+
+def test_with_no_live_primary_manager_primary_is_refused_and_never_falls_back_to_the_inbox(env, monkeypatch):
+    special_world(env, monkeypatch, manager_caller("259-b"), primary=False)
+    code, out = steer(env, program=None, manager="primary", session="259-b", rules=False, asks=True)
+    assert code == 1 and env.sent == [] and env.recorded == []
+    assert "STEER → the current primary   from Manager-Session-259-b" in out
+    assert "no conversation carries Manager-Session-260" in out
+    assert "keep the message, say it in your own chat, and send it again at your next wake. Nothing sent." in out
+
+
 def test_a_worker_is_pointed_at_its_conductor(env, monkeypatch):
     manager_world(env, monkeypatch, WORKER)
     code, out = ask_manager(env)

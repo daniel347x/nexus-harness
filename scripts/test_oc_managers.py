@@ -422,6 +422,90 @@ def test_a_closed_page_still_tagged_is_never_the_inbox_and_the_status_says_so():
             "(take the tag off its page))") in oc_managers.render(s)
 
 
+def test_primary_is_the_current_primary_itself_never_the_inbox():
+    for manager in (False, True):                     # a Conductor's or a Manager's `--manager primary`
+        duty = oc_managers.current_target(duty_state(), manager=manager, primary=True)
+        assert duty["id"] == "260" and duty["conversation"]["id"] == "cc-0260" and duty["warnings"] == []
+        assert duty["how"] == "the current primary (`--manager primary`)"
+    pages = INBOX + [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board #mgr-inbox", "uuid": "u-260b"}]
+    assert oc_managers.current_target(duty_state(pages), primary=True)["warnings"] == []   # no inbox, no inbox warning
+    opening = {k: v for k, v in CONVS.items() if k != "cc-0260"}                 # no live primary: never the inbox
+    none = oc_managers.current_target(duty_state(convs=opening), primary=True)
+    assert none["id"] is None and "no conversation carries Manager-Session-260" in none["why"]
+    assert none["why"].endswith(oc_managers.UNREACHED)                          # a Conductor: its HALT table
+    none = oc_managers.current_target(duty_state(convs=opening), manager=True, primary=True)
+    assert none["why"].endswith("nothing was sent: keep the message, say it in your own chat, and send it again at "
+                                "your next wake")                               # a Manager: keep it for the next wake
+
+
+def test_a_watch_or_halt_watch_of_an_earlier_primary_steers_the_current_primary():
+    for sender in ("258-c", "258-b", "260-a"):        # open or closed, of an earlier primary or the current one
+        assert oc_managers.steer_rule(duty_state(), sender, "260")["allowed"]
+    assert oc_managers.steer_rule(duty_state(), "260", "260")["short"] == "yourself"   # the primary itself: refused
+
+
+WATCHES = [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board — watch #mgr-watch", "uuid": "u-260b"}]
+
+
+def test_the_watch_tag_is_read_off_the_page_name_and_never_makes_an_inbox():
+    pages = oc_managers.pages_of(INBOX + WATCHES)
+    assert [p["id"] for p in pages if p["watch"]] == ["260-b"] and [p["id"] for p in pages if p["inbox"]] == ["260-a"]
+    assert next(p for p in pages if p["id"] == "260-b")["topic"] == "watch"
+    assert not oc_managers.pages_of([{"name": "🟢 Sub-session 261-a · x #mgr-watches", "uuid": "u"}])[0]["watch"]
+    convs = {**CONVS, "cc-0260b": conv("cc-0260b", "260-b", active=99)}
+    assert oc_managers.current_target(duty_state(PAGES + WATCHES, convs))["id"] == "260"   # a watch takes no questions
+
+
+def test_the_watch_is_the_most_recent_open_page_carrying_mgr_watch():
+    assert oc_managers.current_watch(duty_state())["id"] is None
+    one = oc_managers.current_watch(duty_state(INBOX + WATCHES))
+    assert one["id"] == "260-b" and one["others"] == [] and one["warnings"] == [] and one["conversation"] is None
+    pages = INBOX + WATCHES + [
+        {"name": "[ap:PG258A] 🟢 Sub-session 258-a · Residue + Board — watch #mgr-watch", "uuid": "u-258a"},
+        {"name": "[ap:PG259B] 🔚 Sub-session 259-b · Residue + Board — watch #mgr-watch", "uuid": "u-259b"}]   # closed
+    several = oc_managers.current_watch(duty_state(pages))
+    assert several["id"] == "260-b" and several["others"] == ["258-a"]
+    assert several["warnings"] == ["several watches: 2 open sub-sessions carry #mgr-watch (260-b, 258-a). The most "
+                                   "recent, 260-b, runs; 258-a stands down at its next wake (no re-arm) until Dan "
+                                   "closes it"]
+    s = duty_state(pages)
+    assert ("(note: 🔚 closed 259-b still carries #mgr-watch: never the watch while closed, but reopened it would be "
+            "(take the tag off its page))") in oc_managers.render(s)
+    assert oc_managers.public(s)["watch"]["id"] == "260-b"
+
+
+def test_the_status_shows_the_watch_and_tells_an_older_one_to_stand_down():
+    pages = INBOX + WATCHES + [{"name": "[ap:PG258A] 🟢 Sub-session 258-a · Residue + Board — watch #mgr-watch",
+                                "uuid": "u-258a"}]
+    convs = {**CONVS, "cc-0260b": conv("cc-0260b", "260-b"), "cc-0258a": conv("cc-0258a", "258-a")}
+
+    def render(session=None):
+        return oc_managers.render(oc_managers.assemble(
+            oc_common.newest_session_row(DOCKS), oc_managers.pages_of(pages), convs, {"claude": True, "opencode": True},
+            {"conversation": None, "backend": None, "manager": None, "numbers": []}, session=session))
+    text = render("258-a")
+    assert "260-b  of 260 · page [ap:PG260B] · cc-0260b (Claude Code) · idle — watch · 🔭 watch (#mgr-watch)" in text
+    assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch · 📥 inbox (#mgr-inbox)\n" in text
+    assert "\nWatch: sub-session 260-b (#mgr-watch) · cc-0260b (Claude Code) · idle\n  ⚠️  several watches: 2" in text
+    assert ("You: Manager-Session-258-a, a sub-session, 🟢 open (by --session) · ⚠️ not the running watch (260-b is): "
+            "stand down, no re-arm") in text
+    assert "not the running watch" not in render("260-b") and "not the running watch" not in render("260")
+    assert ("Watch: none open (no open sub-session carries #mgr-watch; `oc.sh session sub --watch` starts one)"
+            in oc_managers.render(duty_state()))
+
+
+def test_one_page_marked_as_both_kinds_is_both_with_a_note():
+    both = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch #mgr-inbox #mgr-watch",
+             "uuid": "u-260a"}] + PAGES[1:]
+    s = duty_state(both)
+    assert oc_managers.current_target(s)["id"] == "260-a" and oc_managers.current_watch(s)["id"] == "260-a"
+    text = oc_managers.render(s)
+    assert "· 📥 inbox (#mgr-inbox) · 🔭 watch (#mgr-watch)" in text
+    assert ("(note: 260-a carries both #mgr-inbox and #mgr-watch: the inbox and the watch both, as tagged; the two are "
+            "meant to be separate sub-sessions") in text
+    assert "open the watch with `oc.sh session sub --watch`)" in text
+
+
 def test_the_status_says_whom_programs_ask():
     text = oc_managers.render(duty_state())
     assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch · 📥 inbox (#mgr-inbox)" in text
