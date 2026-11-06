@@ -3,9 +3,9 @@
 
 The legacy view keeps Leg 1's recipe: ASCII spaces / ASCII letters,
 unknown lowercase runs of >=10 letters, 2..6 common-word segments, and H1/H2/H3.
-The prose view first masks code and opaque tokens, at the same character offsets.
+The prose view masks code, YAML syntax/keys and opaque tokens at original offsets.
 A caller supplies a FROZEN vocabulary; no session history or network is read here.
-See docs/runon-safeguard.md for the deliberately unbuilt integration and limits.
+See docs/runon-safeguard.md for the optional fail-open plugin and measured limits.
 """
 from __future__ import annotations
 
@@ -15,10 +15,14 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Iterable, Mapping
 
+import yaml
+from yaml.tokens import ScalarToken, ValueToken
 
-RECIPE = "leg1-thresholds-leg2-segmentation-v1"
+
+RECIPE = "leg1-thresholds-yaml-value-density-v3"
 LOWER_RUN = re.compile(r"[A-Za-z]{10,}")
 HANDLE_JOIN = re.compile(r"[A-Za-z0-9)\]](?=\[ap:[A-Za-z0-9]+\])")
 HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]", re.IGNORECASE)
@@ -41,6 +45,38 @@ OPAQUE = re.compile(
 # These are *boundary candidates*, not arbitrary letter/digit identifiers (sha256,
 # IPv6, H264, U55, etc.). Even 'at20' can be an unmarked identifier: see the docs.
 NUMBER_JOIN = re.compile(r"\b(?:at|from|to|is)(?=\d)|\bmain(?=[0-9a-f]{7,40}\b)")
+YAML_START = re.compile(r'''^(?:[ \t]*- )?[ \t]*(?:[A-Za-z_][\w -]*|'[^'\r\n]*(?:''[^'\r\n]*)*'|"(?:[^"\\\r\n]|\\.)*"):[ \t]*.*$''')
+
+
+def yaml_value_mask(text: str) -> bytearray:
+    """Scan scalar source spans, never construct YAML objects or reserialize text.
+
+    Keys are scalars followed by a ValueToken, including quoted and flow keys.
+    A malformed YAML region stays protected: it is not executable English syntax.
+    """
+    mask = bytearray(b"\1" * len(text))
+    try:
+        tokens = list(yaml.scan(text, Loader=yaml.SafeLoader))
+    except yaml.YAMLError:
+        return mask
+    for index, token in enumerate(tokens):
+        if not isinstance(token, ScalarToken) or (index + 1 < len(tokens) and isinstance(tokens[index + 1], ValueToken)):
+            continue
+        start, end = token.start_mark.index, token.end_mark.index
+        if token.style in ("'", '"'):
+            start, end = start + 1, end - 1
+        elif token.style in ("|", ">"):
+            # The block header, indentation and every existing newline stay exact.
+            newline = text.find("\n", start, end)
+            start = end if newline < 0 else newline + 1
+        mask[start:end] = b"\0" * (end - start)
+        if token.style == '"':
+            for escape in re.finditer(r"\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|.)", text[start:end]):
+                a, b = start + escape.start(), start + escape.end()
+                mask[a:b] = b"\1" * (b - a)
+    for indentation in re.finditer(r"(?m)^[ \t]+", text):
+        mask[indentation.start():indentation.end()] = b"\1" * len(indentation.group())
+    return mask
 
 
 @dataclass(frozen=True)
@@ -74,18 +110,18 @@ class Detection:
 
     @property
     def triggered(self) -> bool:
-        # Keep Leg 1's whole-field density. Removing long identifiers can raise
-        # that ratio and hide genuine prose runs; only their eligibility is masked.
-        return (self.legacy.h1 and len(self.prose.runs) >= 2) or bool(self.joins)
+        # Retain the raw-density trigger, and also score the eligible value text:
+        # YAML indentation must not hide dense damaged prose in scalar values.
+        return ((self.legacy.h1 or self.prose.h1) and len(self.prose.runs) >= 2) or bool(self.joins)
 
 
 # @beacon[
 #   id=opc-runon@protected_mask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Marks fenced and inline code plus handles and opaque technical tokens at original offsets with a linear inline-delimiter pass; intentionally leaves all fenced YAML untouched too.,
+#   comment=Protects code and opaque tokens at original offsets while exposing only YAML scalar values; YAML keys syntax and non-YAML fences remain exact.,
 # ]
-def protected_mask(text: str) -> bytearray:
+def protected_mask(text: str, *, opaque: bool = True) -> bytearray:
     """One byte per Python character; 1 means do not classify or repair there.
 
     Conservative Markdown subset, not a CommonMark parser. An unclosed fence
@@ -97,12 +133,44 @@ def protected_mask(text: str) -> bytearray:
         mask[start:end] = b"\1" * (end - start)
 
     cursor = 0
+    fences = []
     while opening := FENCE.search(text, cursor):
         marker = opening.group(1)
         closing = re.compile(r"(?m)^ {0,3}" + re.escape(marker[0]) + "{" + str(len(marker)) + r",}[ \t]*(?:\n|$)")
         end = closing.search(text, opening.end())
         cursor = end.end() if end else len(text)
         cover(opening.start(), cursor)
+        fences.append((opening.start(), cursor))
+        language = text[opening.start():opening.end()].strip()[len(marker):].strip().lower()
+        if language in ("yaml", "yml"):
+            body_end = end.start() if end else len(text)
+            mask[opening.end():body_end] = yaml_value_mask(text[opening.end():body_end])
+
+    # Unfenced state is common in append/replacement writes. Only a YAML-looking
+    # mapping and its indented/continuation lines enter the scanner, not a whole
+    # Markdown document. Blank lines are legal within blocks and quoted scalars.
+    lines = text.splitlines(keepends=True)
+    offsets, offset = [], 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+    index = 0
+    while index < len(lines):
+        start = offsets[index]
+        if any(a <= start < b for a, b in fences) or not YAML_START.match(lines[index].rstrip("\r\n")):
+            index += 1
+            continue
+        stop = index + 1
+        while stop < len(lines):
+            line = lines[stop]
+            if any(a <= offsets[stop] < b for a, b in fences):
+                break
+            if line.strip() and not (line[0].isspace() or YAML_START.match(line.rstrip("\r\n")) or line.startswith(("- ", "---", "..."))):
+                break
+            stop += 1
+        end_offset = offsets[stop] if stop < len(lines) else len(text)
+        mask[start:end_offset] = yaml_value_mask(text[start:end_offset])
+        index = stop
 
     ticks = list(BACKTICKS.finditer(text))
     following: dict[int, int] = {}
@@ -124,17 +192,60 @@ def protected_mask(text: str) -> bytearray:
         cover(ticks[cursor].start(), ticks[closing].end())
         cursor = closing + 1
 
-    for pattern in (HANDLE, OPAQUE):
+    for pattern in ((HANDLE, OPAQUE) if opaque else ()):
         for match in pattern.finditer(text):
             cover(*match.span())
+    for match in re.finditer(r"[*_~]+|\\.", text):
+        cover(*match.span())
     return mask
+
+
+def _opaque_gaps(text: str) -> bytearray:
+    gaps = bytearray(len(text) + 1)
+    for pattern in (HANDLE, OPAQUE):
+        for match in pattern.finditer(text):
+            start, end = match.start() + 1, match.end()
+            gaps[start:end] = b"\1" * (end - start)
+    return gaps
+
+
+# @beacon[
+#   id=opc-runon@validate_spaces,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Validates ASCII-space insertions only at prose joins using the detector's same protected mask; every original character whitespace delimiter key and opaque token stays exact.,
+# ]
+def validate_spaces(original: str, repaired: str) -> bool:
+    """A linear subsequence check, NOT a strip-whitespace equality check."""
+    mask = protected_mask(original)
+    syntax = inside = None
+    i = j = 0
+    while j < len(repaired):
+        if i < len(original) and original[i] == repaired[j]:
+            i, j = i + 1, j + 1
+            continue
+        if repaired[j] != " " or not 0 < i < len(original):
+            return False
+        left, right = original[i - 1], original[i]
+        if left.isspace() or right.isspace():
+            return False
+        if mask[i - 1] and mask[i]:
+            if syntax is None:
+                syntax = protected_mask(original, opaque=False)
+                inside = _opaque_gaps(original)
+            # Adjacent opaque tokens remain exact when a space is added BETWEEN
+            # them (e.g. DECISION[ap:...]); their interiors are never editable.
+            if syntax[i - 1] or syntax[i] or inside[i]:
+                return False
+        j += 1
+    return i == len(original)
 
 
 # @beacon[
 #   id=opc-runon@RunOnDetector,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure frozen-vocabulary Leg 1 H1/H2/H3 scoring and a whole-field-density gate with protected-prose candidates plus citation/number boundaries; exposes misses separately and never rewrites or blocks a write.,
+#   comment=Frozen-vocabulary Leg 1 metrics plus protected-prose and indentation-free YAML-value density or citation/number boundaries; never rewrites or blocks a write.,
 # ]
 class RunOnDetector:
     """A cheap candidate gate with explicit vocabulary and measurable blind spots.
@@ -209,9 +320,20 @@ class RunOnDetector:
         mask = protected_mask(text)
         prose = "".join("\0" if hidden else character for character, hidden in zip(text, mask))
         joins = []
+        syntax = inside = None
+        handle_ends = set()
         for pattern, kind in ((HANDLE_JOIN, "handle-adjacency"), (NUMBER_JOIN, "number-adjacency")):
             for match in pattern.finditer(text):
-                if not any(mask[match.start():match.end()]):
+                eligible = not any(mask[match.start():match.end()])
+                if not eligible and kind == "handle-adjacency":
+                    if syntax is None:
+                        syntax = protected_mask(text, opaque=False)
+                        inside = _opaque_gaps(text)
+                        handle_ends = {item.end() for item in HANDLE.finditer(text)}
+                    gap = match.end()
+                    eligible = (not any(syntax[match.start():gap])
+                                and gap not in handle_ends and not inside[gap])
+                if eligible:
                     joins.append(Candidate(*match.span(), match.group(), kind))
         return Detection(RECIPE, self.score(text), self.score(prose),
                          tuple(sorted(joins, key=lambda item: item.start)), sum(mask),
@@ -222,17 +344,36 @@ class RunOnDetector:
 #   id=opc-runon@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only detector CLI over one UTF-8 file and an explicit frozen word-count JSON; clean checks are silent unless JSON is requested and hits are informational rather than a write gate.,
+#   comment=Read-only file CLI and one-shot JSON stdin bridge over the same detector and space validator; the optional plugin gets compact findings without a second classifier or persistent process.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("file", type=Path)
+    parser.add_argument("file", type=Path, nargs="?")
     parser.add_argument("--vocabulary", type=Path, required=True, help="frozen Leg 2 vocabulary snapshot or JSON word -> count object")
     parser.add_argument("--json", action="store_true", help="emit the complete score, including a clean result")
+    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, or pairs to validate")
     args = parser.parse_args(argv)
+    if args.bridge:
+        request = json.load(sys.stdin)
+        if "pairs" in request:
+            print(json.dumps({"valid": all(validate_spaces(a, b) for a, b in request["pairs"])}))
+            return 0
+    elif args.file is None:
+        parser.error("a file or --bridge is required")
     vocabulary = json.loads(args.vocabulary.read_text(encoding="utf-8"))
     detector = (RunOnDetector.from_snapshot(vocabulary) if "known_tokens" in vocabulary
                 else RunOnDetector.from_counts(vocabulary))
+    if args.bridge:
+        results = []
+        for text in request["texts"]:
+            result = detector.detect(text)
+            candidates = sorted((*result.prose.runs, *result.joins), key=lambda item: item.start)
+            first = candidates[0].start if candidates else 0
+            results.append({"triggered": result.triggered,
+                            "excerpt": text[max(0, first - 60):first + 220] if result.triggered else "",
+                            "candidates": [asdict(item) for item in candidates[:6]]})
+        print(json.dumps({"results": results}, ensure_ascii=False))
+        return 0
     result = detector.detect(args.file.read_text(encoding="utf-8"))
     if args.json or result.triggered:
         print(json.dumps({**asdict(result), "triggered": result.triggered}, ensure_ascii=False))

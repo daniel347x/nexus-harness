@@ -1,231 +1,216 @@
-# Run-on detector and proposed Workflowy safeguard
+# Workflowy run-on tap and optional cleanup
 
-## Status
+## Status and switches
 
-**The detector is an offline, tested research module. No automatic safeguard is
-installed or enabled.** It does not intercept, repair, reject, retry or delay a
-Workflowy write. It reads no session database, provider credential or network.
+`plugins/runon-safeguard.ts` is one optional OpenCode plugin. It ships with a
+permanent **tap on** and **cleanup off**. These are the only two switches, beside
+one another at the top of that file:
 
-The reason is measured, not a preference for instructions: the original survey
-heuristic catches the severe examples but also legitimate technical text. A
-conservative version avoids those false alarms by protecting code and identifiers,
-but then misses damaged prose stored inside fenced YAML. Neither result is yet the
-requested strong gate that never flags legitimate joined text.
+- `TAP_ENABLED = true`: detect and alert the Manager; never rewrite or refuse.
+- `CLEANUP_ENABLED = false`: change this line to `true` to request one validated
+  DeepSeek cleanup on a detection. Commit and push, then run `--activate` below.
 
-The implementation is `scripts/runon_detector.py`; its targeted tests are
-`scripts/test_runon_detector.py`. Both can be omitted without changing the harness.
-The private corpus and its vocabulary stay outside the repository.
+**Cleanup is implemented but not qualified as a reliable cure.** Its real-note
+evaluation below is deliberately not a promise that enabling it will fix a note.
+The run-on-words program owns the upstream instruction, verbosity and context
+target fixes, and decides whether cleanup is needed. The tap stays on regardless.
+Source constants alone are not live proof: require a labelled GPT write and its
+Manager notice receipt after installation.
 
-## Recommendation: one optional tool-input plugin
+Leaving this plugin file out of a fresh release leaves the entire interception
+feature out. The detector and alert script do nothing unless called. The installer
+is copy-only: omitting a repository file does not remove an already installed
+copy. To uninstall, also remove `~/.config/opencode/plugins/runon-safeguard.ts`;
+or turn both source switches off, commit/push and activate.
 
-If the model/provider proves to be the source and the detector trade-off below is
-accepted, put the safeguard in **one optional OpenCode plugin, at
-`tool.execute.before`**. It is the narrowest provider-independent seam that has a
-complete parsed Workflowy call and can change the arguments actually executed.
-Keep the detector, field selection and cleanup policy owned there, with one
-`enabled` Boolean defaulting to false. Do not add a proxy rewriter, daemon filter,
-instruction rule or context-repair ledger alongside it.
+## Installation and the one detector
 
-This is a build plan, not a switch that exists today. A future plugin would install
-through `scripts/restart_oc_server.sh --activate`; omitting its file from installation
-would omit the feature. The existing installer is copy-only, so removing a source
-file alone does not remove an already installed plugin: use the Boolean to disable
-it, or explicitly remove its installed copy. No process-wide fetch wrapper is needed.
+The plugin calls the **same Python module** used by the offline tests, through
+one bounded, one-shot JSON stdin/stdout subprocess. There is no TypeScript port,
+parity ledger, persistent Python process or history scan. Python 3 needs PyYAML
+(already present in this setup); YAML is scanned into tokens, never constructed
+into objects or reserialized.
 
-### What OpenCode 2.0.24 actually offers
-
-The version-matched source supports this narrow hook:
-
-- `packages/plugin/src/promise/tool.ts:38-64`: `execute.before` has mutable `tool`
-  and `input`, plus `sessionID`, `agent`, `messageID` and call `id`; **no model**.
-- `packages/core/src/tool.ts:266-283`: core executes the returned `event.input`.
-  This is not the obsolete v1 `tool.execute.before` callback signature.
-- `packages/plugin/src/promise/session.ts:63-70`: `model.request` supplies the
-  actual model and request kind. Cache only primary-request identities, not title
-  or auxiliary calls; a cold/mid-step plugin load needs an exact-message fallback
-  or must pass that write unchanged, never guess from an agent filename.
-- `packages/core/src/generate.ts:14-18,39-95`: the public `ctx.generate.text`
-  service offers a stateless prompt/model call, with no stored agent session or
-  tools. It is a promising cleanup transport; its deadline/cancellation and long
-  output behavior still need a live isolated proof before adoption.
-- Current `config/opencode.json` keeps Workflowy in direct-tool mode
-  (`codemode: false`). Code-mode nested calls still hit the hook but share the
-  outer execution identity; their source is a code string, not a note field.
-
-These are source contracts, not an end-to-end activation receipt. The installed
-binary reports the same version, but no experimental plugin was installed to
-claim runtime proof.
-
-### It cleans Workflowy, not the writer's stored history
-
-The provider tool-call event is published before the local tool fiber starts
-(`packages/core/src/session/runner/step.ts:100-129`). Its raw input has already been
-encoded into session history. Terminal events retain that input
-(`session/message-updater.ts:302-377`). Replacing `event.input` changes execution,
-**not** the saved tool part, transcript UI, forked history or restart history.
-
-Thus a successful filter would stop new damaged writes from becoming shared
-Workflowy context, but the writing session could still re-read its own original
-glue. There is no public message-content update API in this release.
-`session.update` edits session metadata/title/permissions, not messages.
-`session.message.content.updated` is replay-only, not a supported emitter.
-
-A `session.context` hook could patch later outgoing requests using a persistent
-original-to-repaired mapping, but that is a second mechanism with fork, reload,
-retry and identity ownership. It is deliberately **not** part of this simplest
-recommendation. If correcting stored history is mandatory, request an upstream
-pre-persistence hook rather than patching OpenCode or its SQLite database here.
-
-## The proposed cleanup contract
-
-1. Only actual GPT-authored Workflowy mutations enter the gate. Reads and other
-   providers pass through. The detector is deterministic and local.
-2. When it fires, make **one stateless DeepSeek V4.1 Flash cleanup call** through
-   the configured OpenRouter route. This avoids asking the possibly affected GPT
-   family to fix itself and avoids consuming Claude Max weekly quota. Haiku is a
-   possible later choice, not an automatic fallback or a second classifier.
-3. Show the **whole supplied text**, not only the suspicious tokens: full note,
-   full appended text, or all replacement fields with their unchanged search
-   context and sibling fields. The document is data, not instructions. Ask for
-   the original text if the intended spacing is uncertain.
-4. Permit **ASCII-space insertions only** at eligible prose boundaries. Every
-   original character, existing space, newline, indentation, Markdown delimiter,
-   code span, handle, URL, path, hash, identifier and routing field stays exact.
-   Validate by a linear original-to-answer comparison plus unchanged protected
-   spans, not merely by removing all whitespace and comparing. Stripping all
-   whitespace would accept damaged indentation, line breaks and Markdown.
-5. On a provider error, quota refusal, invalid answer or a 30-second total
-   deadline, send the **original write unchanged**, once. No retry, refusal,
-   queued repair or later write. Normal success logs nothing. The deadline and
-   pass-through are requirements for the future hook, not implemented behavior.
-
-Space-only validation cannot prove semantic correctness: splitting a valid
-compound or an unmarked lowercase identifier can still change meaning. This is
-why contextual cleanup needs real-note evaluation, not just syntactic tests.
-
-### Text selection must be explicit
-
-Never recursively clean every string in a tool input. Handles, tags, file paths,
-search operands, regular expressions, separators and invocation identity are not
-new prose. In particular, changing `note_edits[].search` would break exact edits.
-
-The one selector must cover capture content/name; recursive ETCH name/note;
-whole-note and replacement edits; append/prepend text; Dock topic/description;
-and the accepted aliases/stringified params/nodes forms. Generated provenance or
-copied old note bodies are not newly authored text to repair.
-
-File inputs (`note_file`, `text_file`, `nodes_file`) need the **file contents**,
-not a check of the pathname. Some are Windows/UNC paths the WSL plugin cannot
-read. Shell commands that write records through the Python clients bypass the
-Workflowy tool hook entirely. Claiming “every GPT write” requires resolving these
-coverage cases; a hook that silently skips them is not that guarantee. Do not
-parse or rewrite arbitrary shell source to pretend otherwise.
-
-## Why the other locations lose
-
-**Payload proxy.** It knows the provider/model, sees raw argument events and
-could alter both local history and execution if it rewrote responses before
-OpenCode decoded them. But its current sole relay forwards chunks and flushes
-them *before* off-path observation (`proxy/oc_payload_proxy.py:468-487`). That
-observer is too late to repair. A rewriter would buffer/reconcile argument
-delta/done/output-item/terminal copies and interleaved calls, on the response
-completion path. This is provider-specific, delays streaming and crosses the
-ownership boundary that the stall work is repairing. One feature switch would
-not make that design small or robust. It also needs an ungranted proxy restart.
-
-**Workflowy daemon.** It receives parsed operations and can reach file contents
-and final note values. The shared family dispatcher is
-`src/workflowy_mcp/mcp_api_registry.py`; final CRUD converges in
-`client/api_client_core.py`. It has no trustworthy calling-model field. A generic
-filter there would also inspect Claude, scripts, copied data and Cartographer
-source unless a new attribution protocol were added. It cannot repair OpenCode
-history, needs a daemon restart, and puts a model-specific workaround in NEXUS.
-Its per-text detector cost would be similar, but its scope and coupling are worse.
-
-**Writer scripts/configuration.** The two shared script clients are useful record
-funnels, but direct MCP calls bypass them. Editing every writer spreads the
-policy. OpenCode config can select plugins/providers; it cannot itself run a
-content classifier. An instruction is not the deterministic gate requested.
-
-**Outgoing-context hook alone.** It changes what the next model reads, not what
-Workflowy or the transcript stores. It neither replaces the write filter nor
-justifies a second repair/mapping subsystem in this job.
-
-## Detector: use and reproducibility
+The frozen private vocabulary is a runtime data asset, not repository content:
+`~/.local/share/opencode-companion/runon-vocabulary.json`. This installation uses
+the pinned snapshot with SHA-256
+`4691705112c5f9e27b1baa4a8bbecd4849a12e35a54431dd03bb11e19f45dfd0`.
+Provision that asset before activation; keep it while the tap is installed. In
+Dan's setup the source is the pinned
+`oc-scratch/opencode-companion/runon-safeguard/helper-corpus/vocabulary/vocabulary.json`.
+The repository and vocabulary paths are together at the top of the plugin.
 
 ```bash
-python3 scripts/runon_detector.py /absolute/report.md \
-  --vocabulary /absolute/frozen-vocabulary.json --json
-python3 -m pytest scripts/test_runon_detector.py -q
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --activate
 ```
 
-The CLI is read-only. A clean check is silent without `--json`; hits print an
-informational JSON report and still return zero. Malformed input is an ordinary
-CLI error, not a Workflowy write decision.
+Use a login shell from Windows. The existing throwaway server checks the plugin
+before installation. Auto-discovery of `plugins/*.ts` is intentional; no configured
+standalone plugin path or `opencode.json` change is needed. This command does not
+restart OpenCode, the proxy or the daemon, and only changed config bytes cause a
+reload. If a new file fails to hot-load, leave it ready and let the Manager arrange
+a normal full process replacement; do not restart running work to make a proof pass.
 
-`RunOnDetector(known_words, common_words)` takes explicit immutable sets.
-`from_counts` accepts a JSON-compatible lowercase-word/count mapping (common =
-count >=20). `from_snapshot` accepts the surviving Leg 2 `known_tokens` and
-`common_word_counts` format. No private vocabulary or automatic history scan is
-bundled; caller-selected vocabulary provenance is part of a measurement.
+In the fixed corpus, detection takes about 2 ms median in-process. The deliberately
+simpler one-shot Python/vocabulary startup costs about 150 ms per selected write,
+not 2 ms. A detector command error or five-second local deadline leaves the source
+write unchanged and emits an anomaly warning. Clean writes and normal success
+print nothing.
 
-Two views are intentionally separate:
+## What is watched
 
-- **Legacy score:** original whole-field ASCII-space/ASCII-letter ratio, unknown
-  runs >=10 letters, 2–6 common-word pieces, H1 <0.14 with >=2 runs, H2 <0.09
-  with >=2, H3 <0.07 with >=4, at least 250 letters. Segmentation follows the
-  surviving Leg 2 reconstruction (pieces 2–24 letters). Raw AP adjacency counts
-  remain separate. This is a survey upper bound, including code/identifiers.
-- **Conservative trigger:** the same whole-field H1 density, with at least two
-  candidates outside protected code/opaque tokens, or a separate narrow
-  prose-to-AP/number boundary candidate. The mask preserves original character
-  offsets and deliberately protects **all fenced YAML**, not just executable code.
-  Candidate offsets are Python Unicode-character offsets, not UTF-8 byte offsets
-  or JavaScript UTF-16 indices; a future port must not confuse them.
+The public OpenCode 2 `execute.before` hook sees complete parsed arguments. Core
+executes its returned `event.input`. The hook applies to **every OpenCode model**,
+not only GPT; native Claude Code and shell/script writes bypass it.
 
-The mask recognizes common technical shapes, not arbitrary programming languages
-or all Markdown. Unmarked lowercase identifiers and unknown compounds remain
-ambiguous. The narrow number rules do not catch every letter/digit join; quoted
-examples, short notes, schema strings and unknown words can evade the gate.
+`selectWrite` explicitly selects newly written text, not every string in a call:
 
-## Measured result and the decision before building
+| Surface | Selected text |
+|---|---|
+| `anchor.point.capture` | Name and content, or every recursive ETCH name/note |
+| `node.etch` | Recursive name/note fields, including JSON-stringified nodes |
+| `node.edit`, `edit.node` | Name, whole note, `note_replace`, and each `note_edits[].replace` / `newText` |
+| `node.append_note`, `node.prepend_note` | The added text only |
+| `anchor.dock.create`, `anchor.dock.update` | Topic/name and description/note aliases |
+| `anchor.point.extract` | Newly supplied range names, not copied source notes |
 
-The fixed private corpus has seven exact Leg 1 write fields (four severe, three
-mild) and 100 newly written native-Claude bodies from 100 sessions: 82 Opus,
-18 Haiku; capture/edit/append quotas 34/33/33. Selection did not use detector
-scores. This is a useful control, not a random base-rate estimate.
+Qualified verbs and JSON-stringified params/edits are accepted. Exact searches,
+`oldText`, tags, handles, separators, ranges, routing fields and `_nexus` invocation
+identity are never repaired. Conflicting aliases or malformed inputs pass through
+unchanged; the daemon still owns their validation.
 
-| Gate | Severe examples | Mild examples | Clean Claude fields flagged |
-|---|---:|---:|---:|
-| Raw H1 survey heuristic | 4/4 | 0/3 | 1/100 |
-| Conservative trigger with boundary checks | 2/4 | 2/3 | 0/100 |
+`note_file`, `text_file` and `nodes_file` are read by their **contents**, with strict
+UTF-8 and the daemon's newline normalization. Windows drive paths translate to
+`/mnt/<drive>/...`. An accepted changed repair uses equivalent inline arguments;
+the source file is never edited. Capture preserves the file-stem title and AP
+filename convention. An unchanged repair leaves the original file arguments alone.
+Unmapped UNC paths and unavailable files are coverage gaps, reported as anomalies,
+not permission to block a write. A historical file argument cannot be measured by
+rereading a file that may since have changed.
 
-The two severe conservative misses and the missed mild state are fenced YAML.
-The raw false alarm is an ordinary identifier-heavy Claude implementation report,
-not damaged English. Zero alarms in 100 controls does **not** establish zero
-false positives on future writing. The conservative gate catches four of seven
-known damaged fields overall; it is not a strong production safeguard.
+## Prose policy and measurements
 
-The exact Leg 1 vocabulary was discarded. Measurements use Leg 2's frozen
-same-scheme rebuild (59,608 known tokens, 16,423 common words; SHA-256
-`4691705112c5f9e27b1baa4a8bbecd4849a12e35a54431dd03bb11e19f45dfd0`). Raw metrics,
-segmentation choices and H flags agree with that surviving implementation on
-107/107 fields. This does **not** reproduce the original Leg 1 survey totals.
+The raw survey score is retained unchanged: ASCII spaces/letters, unknown runs of
+at least 10 letters segmented into 2–6 common words, and the original H1/H2/H3
+thresholds. The live trigger needs two eligible runs and H1 in either the raw field
+or protected prose, or a narrow number/citation adjacency.
 
-The local in-process measurement over these texts was about 2 ms median,
-10 ms p95 warm, 16 ms maximum. No model call is made for detection. Cleanup
-would add one full-text inference only on a hit; its latency, cost and spacing
-accuracy have not been measured and are not claimed.
+Fenced YAML and unfenced YAML-looking mappings expose **scalar values**: plain,
+quoted, flow and block values. Keys, syntax, indentation, escapes, inline code,
+non-YAML fences, handles and recognizable opaque identifiers/paths/URLs/hashes
+remain unscored. YAML indentation cannot dilute the value-text score. A malformed
+YAML region stays protected. The scanner and regular expressions are not an English
+oracle: unmarked lowercase identifiers and compounds remain ambiguous. Rare false
+alarms may reach cleanup; no larger deterministic language classifier was added.
 
-**Decision needed:** may a rare false alarm invoke a contextual cleanup that can
-return unchanged, and may human-readable YAML scalar values be classified without
-treating identifiers/keys as prose? Insisting on no flags for legitimate technical
-text while masking every code span defeats the central state-record use case.
-Do not silently relax either promise or install a gate that misses the worst seed.
+The seven damaged Leg 1 fields and 100 native-Claude controls are byte-pinned.
+An additional 40 Claude YAML/state fields were selected deterministically, without
+scores, from 40 distinct sessions: 25 ConductorState, 11 quick state and four other
+fenced-YAML fields. They do not duplicate the original controls. These are control
+samples, not estimates of a universal false-positive rate.
 
-After that decision, implement the one plugin, test field coverage and fail-open
-behavior with fake peers, evaluate cleanup on the whole pinned notes, and prove
-execution/history behavior on an isolated real OpenCode call. Enable it only when
-the root-cause work establishes model/provider emission and those checks pass.
-There is no need for a large refactor, OpenCode patch, existing-note repair or
-second filter to make this next decision.
+| Gate | Severe fields | Mild fields | General Claude alarms | YAML Claude alarms |
+|---|---:|---:|---:|---:|
+| Raw H1 survey | 4/4 | 0/3 | 1/100 | 0/40 |
+| Leg 1 protected gate | 2/4 | 2/3 | 0/100 | 0/40 |
+| YAML-aware gate | 4/4 | 3/3 | 0/100 | 0/40 |
+
+The two severe YAML misses are included in the seven, not extra successes. Five
+separately pinned run-on-words examples (three wire fields, the post-install prompt
+and the indentation-heavy replay) improve from 3/5 to 5/5. The vocabulary matches
+that program's frozen snapshot exactly. This is not a reproduction of Leg 1's
+discarded original vocabulary or a guarantee of catching every future join.
+
+## How the Manager hears
+
+A detection starts `oc.sh runon_alert` asynchronously, immediately, without waiting
+for a model or holding the source write. One alert covers all flagged fields in
+that tool call. It includes session, actual model, tool/operation, target, call and
+message IDs, and short verbatim excerpts.
+
+Doorbells only wake the conversation that armed them; they are not an unsolicited
+notice channel. The alert script instead uses the existing Claude host's current
+Manager selection (the same last-input/launch ordering as native notices) and one
+exact-UUID **steer**, including mid-turn. A lost reply queries that receipt, never
+resends. It does not launch, resume, interrupt or automatically repair anything.
+If no native Manager is available, delivery is explicitly unknown/failed; there is
+no hidden notification queue or claim of delivery to an OpenCode-only Manager.
+
+The compact local receipt lives in
+`~/.local/state/opencode-companion/runon-alerts/`. After the notice attempt, an
+Anchor Point is captured beneath `[ap:ELHX6D]`. That parent may be moved to a
+permanent operational-alert home without changing the plugin. Failed capture does
+not prevent the earlier notice. Failed notice remains visible in the local receipt
+and anomaly output. This is a best-effort watch, not an exactly-once delivery service.
+
+The fixed 30-minute cohort at 07:41:41–08:11:41 UTC on November 6 contained 144
+selected inline writes, 359 fields and five flagged writes (all GPT): about ten
+notices/hour at that observed rate, not a forecast. Thirteen historical file or
+invalid-input cases were excluded and named. One notice per detected write is
+intentionally unthrottled; there is no alarm aggregation machinery to hide recurrence.
+
+A live proof's new text begins `TEST`, so the hook labels both its alert and the
+Manager notice as an installation test, explicitly requiring no incident response.
+
+## Optional cleanup and its limits
+
+On a detection, cleanup makes **one stateless DeepSeek V4.1 Flash** call, with all
+selected whole text fields and sibling/exact-search context. It uses the active
+OpenRouter key through the public integration API, never a stored key copy or GPT.
+One direct HTTPS POST bypasses proxy backoff, so a 429 is not retried. The total
+cleanup/validation budget is 30 seconds; the provider fetch is aborted at release.
+
+The public `ctx.generate.text` candidate was not used: the real global stateless
+route reported this model unavailable, and its Promise adapter exposes no abort
+signal. The small direct request gives an actual cancellable deadline without an
+OpenCode change, agent session, retry owner or queue.
+
+The answer is a JSON string array. The Python validator checks every original
+character in order and permits only ASCII-space insertions at unprotected gaps.
+It preserves existing whitespace/newlines, Markdown delimiters, keys, recognized
+identifiers, code, handles, paths, URLs and hashes. It is not a semantic proof about
+an arbitrary unmarked token. Invalid output, refusal, failure or timeout releases
+the **original arguments unchanged**, once; late results never mutate them.
+
+**Real evaluation is not a clean pass.** Eight whole-field calls used this exact
+model/transport/prompt: seven damaged fields and the raw gate's identifier-heavy
+Claude false alarm. The false alarm returned byte-identical text. Most damaged
+answers tried to split protected technical tokens, so validation rejected them;
+the accepted mild repair still missed a citation join. None is claimed as a fully
+correct automatic repair of its damaged field. A protected-placeholder experiment
+performed worse and was discarded rather than added to the production design.
+Receipts retain provider token counts, actual reported cost and latency.
+
+**Do not enable cleanup merely because the switch exists.** Accuracy remains
+unqualified. Existing keyed invocation recovery is preserved: a cleanup decision,
+including a fail-open decision, is memoized under the existing `_nexus` invocation
+key across plugin hot loads. Recovery reuses that exact payload and the current
+carrier intent, without a second model call. A conclusive completed tool result
+clears the decision; transport errors retain it for the existing owner's recovery.
+Process replacement loses both this memory and that owner's key memory. This is
+not a history repair ledger, retry queue or second invocation owner. The existing
+MCP transport itself is unchanged.
+
+### History and other coverage boundaries
+
+OpenCode persists raw tool arguments **before** this hook. A repair changes
+Workflowy execution, not the writer's transcript, forks or restart history. No
+history/context repair map, proxy response rewriter or daemon filter is added.
+Shell-written records and Python clients bypass the hook. Current Workflowy tools
+are direct (`codemode: false`); a code-mode wrapper is not a promised source-code
+rewriter. Other providers continue through the same tap without a GPT-only guess.
+
+## Targeted checks
+
+Run in WSL from the worktree; never a full suite for this feature:
+
+```bash
+python3 -m pytest scripts/test_runon_detector.py scripts/test_oc_runon_alert.py -q
+node --test scripts/test_runon_safeguard.mjs
+python3 scripts/runon_detector.py /absolute/report.md --vocabulary /absolute/frozen-vocabulary.json --json
+```
+
+The standalone CLI is read-only and silent on clean text without `--json`; hits
+are informational and still exit zero. `--bridge` is the plugin's one-shot JSON
+interface. The fixed private corpus, selection scripts and receipts remain under
+`oc-scratch/opencode-companion/runon-safeguard/`, not in the repository.

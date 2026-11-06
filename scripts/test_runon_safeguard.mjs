@@ -1,0 +1,273 @@
+// Targeted hook tests. No live provider, host, daemon or Workflowy writes.
+// node --test scripts/test_runon_safeguard.mjs
+import assert from "node:assert/strict"
+import test from "node:test"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import Plugin, { TAP_ENABLED, CLEANUP_ENABLED, CLEANUP_MODEL, selectWrite, localPath, cleanupPrompt, cleanupText, setupSafeguard } from "../plugins/runon-safeguard.ts"
+
+const input = (verb, params) => ({ verb, params })
+const event = (value, tool = "workflowy_node") => ({ tool, input: value, sessionID: "ses_test", messageID: "msg_one", id: "call_one", agent: "quick-sol61-fast-max" })
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+const original = "The scheduleddesktop check is stilltoverify."
+const fixed = "The scheduled desktop check is still to verify."
+
+async function fixture(options = {}) {
+  const toolHooks = {}, sessionHooks = {}, alerts = [], calls = [], warnings = []
+  const ctx = {
+    session: { hook: async (name, callback) => { sessionHooks[name] = callback },
+      context: async () => ({ data: [{ id: "msg_one", model: { providerID: "openai", id: "gpt-6.1-sol-fast" } }] }) },
+    tool: { hook: async (name, callback) => { toolHooks[name] = callback } },
+  }
+  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify([fixed]) } }
+  await setupSafeguard(ctx, {
+    bridge: async (request) => request.texts ? { results: request.texts.map((text) => ({ triggered: text.includes("scheduleddesktop"), excerpt: text })) }
+      : { valid: request.pairs.every(([before, after]) => before === original && after === fixed || before === after) },
+    alert: async (payload) => { alerts.push(payload) }, warn: (message) => warnings.push(message), decisions: new Map(), ...options, generate,
+  })
+  return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, ctx }
+}
+
+test("one optional default export; tap on and cleanup off", () => {
+  assert.equal(TAP_ENABLED, true)
+  assert.equal(CLEANUP_ENABLED, false)
+  assert.equal(Plugin.id, "opencode-companion.runon-safeguard")
+  assert.equal(Plugin.setup, setupSafeguard)
+})
+
+test("selector covers capture, recursive stringified ETCH, stringified params and qualified aliases", async () => {
+  const capture = input("anchor.point.capture", JSON.stringify({ parent_uuid: "parent", content: "Body", name: "Title", tags: ["exact-tag"] }))
+  const selected = await selectWrite("workflowy_anchor", capture)
+  assert.deepEqual(selected.fields.map((x) => x.path), ["name", "content"])
+  assert.deepEqual(JSON.parse(selected.apply(["New title", "New body"]).params), { parent_uuid: "parent", name: "New title", content: "New body", tags: ["exact-tag"] })
+  assert.equal(JSON.parse(capture.params).name, "Title", "never mutate saved raw input")
+  const value = input("etch", { parent_id: "parent", nodes: JSON.stringify([{ name: "Top", note: "Body", children: [{ name: "Child", note: "Child body" }] }]) + "}" })
+  const forest = await selectWrite("workflowy_node", value)
+  assert.deepEqual(forest.fields.map((x) => x.path), ["nodes[0].name", "nodes[0].note", "nodes[0].children[0].name", "nodes[0].children[0].note"])
+  assert.equal(forest.apply(["A", "B", "C", "D"]).params.nodes[0].children[0].note, "D")
+})
+
+test("edit selector changes only replacement aliases, never searches or separators or invocation identity", async () => {
+  const value = input("edit.node", { node_id: "target", name: "Title", note: "Whole", note_search: "EXACT", note_replace: "Replacement",
+    note_edits: JSON.stringify([{ oldText: "OLD", newText: "New", replace: "New", replace_all: false }, { search: "Remove" }]), _nexus: { invocation_id: "key" } })
+  const selected = await selectWrite("workflowy_node", value)
+  assert.deepEqual(selected.fields.map((x) => x.path), ["name", "note", "note_replace", "note_edits[0].replace"])
+  const after = selected.apply(["A", "B", "C", "D"]).params
+  assert.equal(after.note_search, "EXACT")
+  assert.equal(after.note_edits[0].oldText, "OLD")
+  assert.equal(after.note_edits[0].replace, "D")
+  assert.equal(after.note_edits[0].newText, "D")
+  assert.equal(after.note_edits[1].search, "Remove")
+  assert.deepEqual(after._nexus, { invocation_id: "key" })
+  for (const verb of ["append_note", "prepend_note", "node.append_note"]) {
+    const concat = await selectWrite("workflowy_node", input(verb, { node_handle: "x", text: "Body", separator: "EXACT" }))
+    assert.equal(concat.apply(["Other"]).params.separator, "EXACT")
+  }
+})
+
+test("Dock aliases and extraction names are newly written text", async () => {
+  for (const verb of ["dock.create", "dock.update", "anchor.dock.update"]) {
+    const selected = await selectWrite("workflowy_anchor", input(verb, { name: "Title", topic: "Title", note: "Body", description: "Body", dock_handle: "dock" }))
+    assert.deepEqual(selected.fields.map((x) => x.path), ["topic", "description"])
+    assert.equal(selected.apply(["A", "B"]).params.name, "A")
+  }
+  const ranges = await selectWrite("workflowy_anchor", input("point.extract", { node_handle: "source", ranges: [{ start_line: 1, end_line: 2, name: "New title" }] }))
+  assert.deepEqual(ranges.fields.map((x) => x.path), ["ranges[0].name"])
+  assert.equal(ranges.apply(["A"]).params.ranges[0].start_line, 1)
+})
+
+test("file arguments are scanned by contents and only become inline text after an accepted repair", async () => {
+  const files = { "E:\\notes\\[ap_ABC123] report.md": "File body", "/mnt/e/note.md": "Whole", "/mnt/e/part.md": "Part",
+    "/mnt/e/nodes.json": JSON.stringify({ nodes: [{ name: "Top", note: "Body" }] }) }
+  const load = async (path) => { if (!(path in files)) throw new Error("File unavailable"); return files[path] }
+  for (const [tool, value, expected] of [
+    ["workflowy_anchor", input("point.capture", { parent_handle: "p", note_file: "E:\\notes\\[ap_ABC123] report.md" }), ["content"]],
+    ["workflowy_node", input("edit", { node_handle: "x", note_file: "/mnt/e/note.md" }), ["note"]],
+    ["workflowy_node", input("append_note", { node_handle: "x", text_file: "/mnt/e/part.md" }), ["text"]],
+    ["workflowy_node", input("etch", { parent_handle: "p", nodes_file: "/mnt/e/nodes.json" }), ["nodes[0].name", "nodes[0].note"]],
+  ]) {
+    const selection = await selectWrite(tool, value, load)
+    assert.deepEqual(selection.fields.map((x) => x.path), expected)
+    const after = selection.apply(selection.fields.map((x) => x.text + " added"))
+    assert.equal(after.params.note_file, undefined)
+    assert.equal(after.params.text_file, undefined)
+    assert.equal(after.params.nodes_file, undefined)
+    if (tool === "workflowy_anchor") assert.equal(after.params.name, "[ap:ABC123] report")
+    assert.ok(Object.keys(value.params).some((x) => x.endsWith("file")), "the caller's original file arguments stay exact")
+  }
+  assert.equal(localPath("E:\\notes\\report.md"), "/mnt/e/notes/report.md")
+  assert.throws(() => localPath("\\\\host\\share\\note.md"))
+  assert.throws(() => localPath("relative.md"))
+})
+
+test("read tools and non-prose writes are not selected", async () => {
+  for (const [tool, value] of [
+    ["workflowy_node", input("read", { node_handle: "x", query: original })],
+    ["workflowy_anchor", input("point.promote", { tags: [original] })],
+    ["workflowy_tag", input("add", { tags: [original] })], ["shell", { command: original }],
+  ]) assert.equal(await selectWrite(tool, value), undefined)
+})
+
+test("tap notifies every OpenCode model, correlates primary models only, and never mutates input", async () => {
+  const f = await fixture()
+  f.model({ kind: "primary", sessionID: "ses_test", model: { providerID: "openrouter", id: "another-model" } })
+  f.model({ kind: "title", sessionID: "ses_test", model: { providerID: "anthropic", id: "title-model" } })
+  const value = input("append_note", { node_handle: "target", text: original })
+  const e = event(value)
+  await f.before(e); await tick()
+  assert.equal(e.input, value)
+  assert.equal(f.calls.length, 0)
+  assert.equal(f.alerts.length, 1)
+  assert.equal(f.alerts[0].model.id, "another-model")
+  assert.equal(f.alerts[0].target, "target")
+  assert.equal(f.alerts[0].call, "call_one")
+  assert.equal(f.alerts[0].hits[0].excerpt, original)
+  const clean = event(input("append_note", { text: fixed }))
+  await f.before(clean); await tick()
+  assert.equal(f.alerts.length, 1)
+  assert.equal(f.warnings.length, 0)
+})
+
+test("hot-load exact-message model fallback and labelled test routing", async () => {
+  const f = await fixture()
+  const e = event(input("append_note", { text: "TEST live proof\n" + original }))
+  await f.before(e); await tick()
+  assert.equal(f.alerts[0].label, "TEST")
+  assert.equal(f.alerts[0].model.id, "gpt-6.1-sol-fast")
+})
+
+test("cleanup is one stateless exact-model call, validated before execution substitution", async () => {
+  const f = await fixture({ cleanup: true })
+  const value = input("append_note", { text: original, node_handle: "target", separator: "EXACT", _nexus: { invocation_id: "key" } })
+  const e = event(value)
+  await f.before(e); await tick()
+  assert.equal(e.input.params.text, fixed)
+  assert.equal(value.params.text, original, "the raw saved tool input is not repaired")
+  assert.equal(e.input.params.separator, "EXACT")
+  assert.deepEqual(e.input.params._nexus, { invocation_id: "key" })
+  assert.equal(f.calls.length, 1)
+  assert.ok(f.calls[0].prompt.includes(original))
+  assert.equal(f.alerts.length, 1)
+})
+
+test("false alarms returned unchanged leave original arguments and file routing byte exact", async () => {
+  const f = await fixture({ cleanup: true, generate: async () => ({ text: JSON.stringify([original]) }) })
+  const value = input("append_note", { text: original })
+  const e = event(value)
+  await f.before(e)
+  assert.equal(e.input, value)
+  assert.equal(f.calls.length, 1)
+})
+
+test("provider errors, invalid output, validator failures and a deadline all fail open once", async () => {
+  for (const generate of [async () => { throw new Error("Provider refused") }, async () => ({ text: "not JSON" }),
+    async () => ({ text: JSON.stringify(["Changed content"]) }), async () => ({ text: "[]" })]) {
+    const f = await fixture({ cleanup: true, generate })
+    const value = input("append_note", { text: original }), e = event(value)
+    await f.before(e)
+    assert.equal(e.input, value)
+    assert.equal(f.calls.length, 1)
+  }
+  let finish
+  const f = await fixture({ cleanup: true, cleanupDeadlineMs: 15, generate: () => new Promise((resolve) => { finish = resolve }) })
+  const value = input("append_note", { text: original }), e = event(value)
+  await f.before(e)
+  assert.equal(e.input, value)
+  assert.equal(f.calls[0].signal.aborted, true, "the deadline cancels the provider fetch")
+  finish({ text: JSON.stringify([fixed]) }); await tick()
+  assert.equal(e.input, value, "a late answer never mutates an already released call")
+  assert.equal(f.calls.length, 1)
+})
+
+test("notice failures or hung notices cannot delay or reject a write; detection errors also pass through", async () => {
+  const f = await fixture({ alert: () => new Promise(() => {}) })
+  const e = event(input("append_note", { text: original }))
+  await f.before(e)
+  assert.equal(f.calls.length, 0)
+  const broken = await fixture({ bridge: async () => { throw new Error("Python unavailable") } })
+  const value = input("append_note", { text: original }), failed = event(value)
+  await broken.before(failed)
+  assert.equal(failed.input, value)
+  assert.equal(broken.warnings.length, 1)
+})
+
+test("both switches off are a no-op even with unavailable dependencies", async () => {
+  const f = await fixture({ tap: false, cleanup: false, bridge: async () => { throw new Error("Must not run") } })
+  await f.before(event(input("append_note", { text: original })))
+  assert.equal(f.calls.length + f.alerts.length + f.warnings.length, 0)
+})
+
+test("existing invocation recovery keeps the same cleaned payload and current carrier with no second call", async () => {
+  const decisions = new Map()
+  const f = await fixture({ cleanup: true, decisions })
+  const value = input("append_note", { text: original, _nexus: { invocation_id: "key-one", intent: "invoke" } })
+  const first = event(value)
+  await f.before(first)
+  f.after({ ...first, status: "error" })
+  const recovery = event(input("append_note", { text: original, _nexus: { invocation_id: "key-one", intent: "recover" } }))
+  await f.before(recovery)
+  assert.equal(recovery.input.params.text, fixed)
+  assert.equal(recovery.input.params._nexus.intent, "recover")
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.alerts.length, 1)
+  const switchedOff = await fixture({ cleanup: false, decisions })
+  const offRecovery = event(input("append_note", { text: original, _nexus: { invocation_id: "key-one", intent: "recover" } }))
+  await switchedOff.before(offRecovery)
+  assert.equal(offRecovery.input.params.text, fixed, "switching off starts no cleanup but preserves an already chosen recovery payload")
+  f.after({ ...recovery, status: "completed" })
+  assert.equal(decisions.size, 0)
+})
+
+test("a fail-open decision is also retained, and hot-load reuse cannot change an uncertain payload", async () => {
+  const decisions = new Map()
+  const first = await fixture({ cleanup: true, decisions, generate: async () => { throw new Error("Provider refused") } })
+  const value = input("append_note", { text: original, _nexus: { invocation_id: "key-two", intent: "invoke" } })
+  await first.before(event(value))
+  const reloaded = await fixture({ cleanup: true, decisions })
+  const recovery = event(input("append_note", { text: original, _nexus: { invocation_id: "key-two", intent: "recover" } }))
+  await reloaded.before(recovery)
+  assert.equal(recovery.input.params.text, original)
+  assert.equal(recovery.input.params._nexus.intent, "recover")
+  assert.equal(first.calls.length, 1)
+  assert.equal(reloaded.calls.length, 0)
+})
+
+test("real cleanup transport uses the active key, one exact-model POST, no retry and the caller abort signal", async () => {
+  const ctx = { integration: { connection: { active: async (provider) => { assert.equal(provider, "openrouter"); return { id: "active" } },
+    resolve: async (connection) => { assert.equal(connection.id, "active"); return { type: "key", key: "inert-test-key" } } } } }
+  const controller = new AbortController()
+  let calls = 0
+  const send = async (url, request) => {
+    calls++
+    assert.equal(url, "https://openrouter.ai/api/v1/chat/completions")
+    assert.equal(request.signal, controller.signal)
+    assert.equal(request.headers.Authorization, "Bearer inert-test-key")
+    const body = JSON.parse(request.body)
+    assert.equal(body.model, CLEANUP_MODEL.id)
+    assert.deepEqual(body.messages, [{ role: "user", content: "Whole prompt" }])
+    assert.equal(body.reasoning.enabled, false)
+    return Response.json({ choices: [{ message: { content: "[]" } }], usage: { total_tokens: 4 } })
+  }
+  const result = await cleanupText(ctx, "Whole prompt", controller.signal, send)
+  assert.equal(result.text, "[]")
+  assert.equal(calls, 1)
+  await assert.rejects(() => cleanupText(ctx, "Whole prompt", controller.signal, async () => { calls++; return new Response("", { status: 429 }) }))
+  assert.equal(calls, 2, "one failed HTTP call is never retried")
+})
+
+test("actual Python bridge and validator, with Unicode offsets and fenced YAML", async () => {
+  const root = mkdtempSync(join(tmpdir(), "runon-test-"))
+  try {
+    const vocabulary = join(root, "words.json")
+    writeFileSync(vocabulary, JSON.stringify(Object.fromEntries("scheduled desktop old byte assertion failure".split(" ").map((word) => [word, 20]))))
+    const detector = fileURLToPath(new URL("./runon_detector.py", import.meta.url))
+    const run = (payload) => JSON.parse(execFileSync("python3", [detector, "--bridge", "--vocabulary", vocabulary], { input: JSON.stringify(payload), encoding: "utf8", timeout: 5000 }))
+    const before = '😀\n```yaml\nrecord: "' + "scheduleddesktop oldbyteassertionfailure ".repeat(20) + '"\n```'
+    assert.equal(run({ texts: [before] }).results[0].triggered, true)
+    assert.equal(run({ pairs: [[before, before.replaceAll("scheduleddesktop", "scheduled desktop")]] }).valid, true)
+    assert.equal(run({ pairs: [["[ap:ABC123]", "[ap:ABC 123]"]] }).valid, false)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

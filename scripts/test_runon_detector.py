@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from runon_detector import RunOnDetector, main, protected_mask
+from runon_detector import RunOnDetector, main, protected_mask, validate_spaces
 
 
 @pytest.fixture
@@ -71,12 +71,76 @@ def test_opaque_and_compound_tokens_do_not_trigger(detector, token):
     assert not result.prose.runs
 
 
-def test_fenced_yaml_is_deliberately_not_treated_as_prose(detector):
-    text = "```yaml\nstate: '" + "oldbyteassertionfailure scheduleddesktop " * 20 + "'\n```\n"
+@pytest.mark.parametrize("style", ["", "'", '"', "|", ">-"])
+@pytest.mark.parametrize("fenced", [False, True])
+def test_yaml_values_are_prose_but_keys_and_syntax_are_exact(detector, style, fenced):
+    value = "oldbyteassertionfailure scheduleddesktop " * 20
+    if style in ("|", ">-"):
+        text = f"oldbyteassertionfailure: {style}\n  {value}\n"
+    else:
+        text = f"oldbyteassertionfailure: {style}{value}{style}\n"
+    if fenced:
+        text = "```yaml\n" + text + "```\n"
     result = detector.detect(text)
     assert result.legacy.h1
-    assert not result.triggered
-    assert result.masked_characters == len(text)
+    assert result.triggered
+    mask = protected_mask(text)
+    key = text.index("oldbyteassertionfailure")
+    assert all(mask[key:key + len("oldbyteassertionfailure:")])
+    assert all(item.start > key for item in result.prose.runs)
+
+
+def test_flow_yaml_keys_quoted_keys_and_opaque_values(detector):
+    prose = "oldbyteassertionfailure scheduleddesktop " * 20
+    text = f'```yml\nstate: {{"oldbyteassertionfailure": "{prose}", id: oldbyteAssertionFailure, link: https://host.test/sharedfile}}\n```\n'
+    result = detector.detect(text)
+    assert result.triggered
+    assert len(result.prose.runs) == 40
+    assert all(item.start > text.index(': "') for item in result.prose.runs)
+    assert not detector.detect("```yaml\noldbyteassertionfailure: scheduledDesktop\n" * 20 + "```\n").triggered
+
+
+def test_yaml_indentation_cannot_dilute_value_density(detector):
+    text = "```yaml\nstate:\n" + "".join(f'        entry_{i}: "oldbyteassertionfailure scheduleddesktop"\n' for i in range(20)) + "```\n"
+    result = detector.detect(text)
+    assert not result.legacy.h1
+    assert result.prose.h1 and result.triggered
+
+
+@pytest.mark.parametrize("original,repaired", [
+    ("oldbyteassertionfailure", "old byte assertion failure"),
+    ("at20:51:35", "at 20:51:35"),
+    ("main2fad9b4", "main 2fad9b4"),
+    ("to-do[ap:ABC123]", "to-do [ap:ABC123]"),
+    ("DECISION[ap:ABC123]", "DECISION [ap:ABC123]"),
+    ('```yaml\nrecord: "scheduleddesktop"\n```', '```yaml\nrecord: "scheduled desktop"\n```'),
+    ("Text`code`", "Text `code`"),
+    ("😀 unchanged\ttext\r\n", "😀 unchanged\ttext\r\n"),
+])
+def test_space_validation_accepts_only_eligible_insertions(original, repaired):
+    assert validate_spaces(original, repaired)
+
+
+@pytest.mark.parametrize("original,repaired", [
+    ("old byte", "oldbyte"), ("old  byte", "old byte"), ("line\nnext", "line next"),
+    ("line\ttext", "line text"), ("oldbyte", "old\tbyte"), ("oldbyte", " oldbyte"),
+    ("oldbyte", "oldbyte "), ("oldbyte", "old\u00a0byte"),
+    ("`oldbyte`", "`old byte`"), ("**word**", "* *word**"),
+    ("oldbyte: value", "old byte: value"), ("'oldbyte': value", "'old byte': value"),
+    ("https://host.test/oldbyte", "https://host.test/old byte"),
+    ("oldByte", "old Byte"), ("old_byte", "old_ byte"),
+    ("[ap:ABC123]", "[ap:ABC 123]"), ("2fad9b4", "2fad 9b4"),
+    ("```python\noldbyte\n```", "```python\nold byte\n```"),
+])
+def test_space_validation_rejects_content_and_protected_changes(original, repaired):
+    assert not validate_spaces(original, repaired)
+
+
+def test_yaml_escapes_and_markdown_delimiters_cannot_be_split():
+    text = '```yaml\nrecord: "oldbyte\\u0020value"\n```'
+    assert not validate_spaces(text, text.replace("0020", "00 20"))
+    assert not validate_spaces("~~word~~", "~ ~word~~")
+    assert validate_spaces("one,two", "one, two")
 
 
 def test_fence_markers_and_inline_code_remain_protected():
@@ -93,6 +157,8 @@ def test_number_and_handle_boundaries_not_identifiers(detector):
     clean = "The restart was at 20:51:35 on main 2fad9b4; follow to-do [ap:MC2MWN]."
     assert not detector.detect(clean).triggered
     assert not detector.detect("`at20:51:35` https://host.test/at20 [ap:AAA111][ap:BBB222]").triggered
+    assert detector.detect("DECISION[ap:ABC123]").triggered
+    assert not detector.detect("`DECISION[ap:ABC123]` https://host.test/DECISION[ap:ABC123]").triggered
 
 
 def test_mask_does_not_add_spaces_or_change_offsets(detector):
