@@ -246,10 +246,10 @@ def _label(c) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One program's deterministic summary context: identity and live state, card, SkyView, Brief or job, recent Conductors and cited Anchor Points capped at PROMPT_BYTES; an optional JSON-encoded focus follows without displacing context or losing embedded Now lines from the cache key.,
+#   comment=One program's deterministic summary context capped at PROMPT_BYTES; an optional ASCII-escaped JSON focus follows intact without displacing context, so even Unicode line separators cannot drop hint text from the Now-filtered cache key.,
 # ]
 def build_prompt(row, chain: list[dict], notes: dict, state: str, now_text: str, *, hint=None) -> str:
-    """Keep the ordinary capped context byte-identical; append a nonempty focus separately when requested."""
+    """Keep ordinary context byte-identical; append a nonempty focus as one escaped JSON line when requested."""
     card = row.card or {}
     parts = [f"# Program {row.handle} · {row.title}", f"Now: {now_text}.", f"Live state: {state}."]
     parts.append("## 📇 Card")
@@ -305,7 +305,7 @@ def build_prompt(row, chain: list[dict], notes: dict, state: str, now_text: str,
                          + (item.get("text") or f"({item.get('error')})"))
     prompt = _cap("\n\n".join(parts), PROMPT_BYTES)
     if hint and hint.strip():
-        prompt += "\n\n## Dan's summary focus (JSON string)\n" + json.dumps(hint, ensure_ascii=False)
+        prompt += "\n\n## Dan's summary focus (JSON string)\n" + json.dumps(hint, ensure_ascii=True)
     return prompt
 
 

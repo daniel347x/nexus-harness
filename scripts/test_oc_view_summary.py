@@ -67,7 +67,7 @@ def test_focus_follows_the_same_capped_context_and_preserves_unicode_newlines(mo
     focused = S.build_prompt(row(), chain(), {}, "halted", "NOW", hint=hint)
     head, focus = focused.rsplit("\n\n## Dan's summary focus (JSON string)\n", 1)
     assert head == ordinary and "[cut at " in ordinary
-    assert json.loads(focus) == hint and "📇" in focus
+    assert json.loads(focus) == hint
     assert len(focus.splitlines()) == 1  # The cache strips Now lines, never lines inside Dan's question.
 
 
@@ -88,7 +88,8 @@ def test_no_focus_reuses_the_original_system_and_cache_key(monkeypatch, tmp_path
     assert (tmp_path / f"{key}.json").read_bytes() == original_bytes
 
 
-def test_hints_partition_the_cache_including_embedded_now_lines(monkeypatch, tmp_path):
+@pytest.mark.parametrize("separator", ["\n", "\x85", "\u2028", "\u2029"])
+def test_hints_partition_the_cache_including_embedded_now_lines(monkeypatch, tmp_path, separator):
     monkeypatch.setattr(S, "CACHE", tmp_path)
     calls = []
 
@@ -103,9 +104,9 @@ def test_hints_partition_the_cache_including_embedded_now_lines(monkeypatch, tmp
         return S.summarize_one(prompt, "claude-opus-5-5", "medium", hint=hint)
 
     ordinary = summary(None)
-    first = summary("Question\nNow: first focus")
-    second = summary("Question\nNow: second focus")
-    assert summary("Question\nNow: first focus", now="16:05")["cached"]
+    first = summary(f"Question{separator}Now: first focus")
+    second = summary(f"Question{separator}Now: second focus")
+    assert summary(f"Question{separator}Now: first focus", now="16:05")["cached"]
     assert summary(None, now="16:05")["text"] == ordinary["text"]
     assert first["text"] != second["text"] != ordinary["text"]
     assert len(calls) == 3 and len(list(tmp_path.glob("*.json"))) == 3
