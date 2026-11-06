@@ -103,6 +103,7 @@
       const last=()=>journals().at(-1)?.value;
       const id=op=>backend==='claude'?op.messageUuid:op.operationId;
       const original=op=>backend==='claude'?op.original:op.intent.original;
+      const certainNotSent=op=>backend==='claude'?(phone?op.state==='refused':op.refused&&!op.uncertain):!!op.notSent;
       const wasReleased=op=>backend==='claude'?(phone?op.state==='released':!!op.released):!!op.releasedAt;
       async function tap(node) {
         check(label+' · actual target exists and is enabled',!!node&&!node.hidden&&!node.disabled);
@@ -131,13 +132,13 @@
         }
         await api.send();fx.afterJournal=null;
         const op=last(),current=box.value,why=backend==='claude'?op.note:op.notSent?.reason;
-        check(label+' · '+fault+' happens after preparation with zero Send POSTs and reason/not-sent',!!op&&fx.posts.length===count&&!!op.notSent&&!!why&&
+        check(label+' · '+fault+' happens after preparation with zero Send POSTs and reason/not-sent',!!op&&fx.posts.length===count&&certainNotSent(op)&&!!why&&
           /not (submitted|sent)|Not posted/i.test(status().textContent)&&!sendButton().disabled);
         check(label+' · '+fault+' keeps exact original/submission and current draft',original(op)===text&&
           (backend==='claude'?op.submitted:op.intent.submitted)===text.trim()&&current===(fault==='draft-after-journal'?text+'\nnew dictation 雪':text));
         await sleep(450);await mount();await poll();
         check(label+' · '+fault+' reload retains exact words/reason without a persistent hold or POST',box.value===current&&!sendButton().disabled&&
-          !releaseButton()?.getClientRects().length&&fx.posts.length===count&&journals().some(j=>id(j.value)===id(op)&&j.value.notSent&&original(j.value)===text));
+          !releaseButton()?.getClientRects().length&&fx.posts.length===count&&journals().some(j=>id(j.value)===id(op)&&certainNotSent(j.value)&&original(j.value)===text));
         await api.send();
         check(label+' · '+fault+' later deliberate Send uses a new ID and ordinary exact ACK stays quiet',fx.posts.length===count+1&&id(last())!==id(op)&&box.value===''&&
           status().dataset.toast==='quiet'&&!d.querySelector('.pane-held-send-dialog'));
