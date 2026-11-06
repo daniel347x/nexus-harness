@@ -4445,7 +4445,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSendOpeningOpenCode,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Waits for the selected OpenCode Manager with its first message still in the launch journal, then hands it to one Send intent before marking launch handled; a refusal or changed target hands it back to a Sendable draft, never over Dan's words.,
+  //   comment=Waits for the selected OpenCode Manager with its first message in the launch journal, then hands it to one Send intent before marking launch handled. Its operation-qualified local flight retires on checked release while HTTP waits; late evidence cannot replace a later Send's progress or owner. ACK clears no main draft; refusal or changed target hands words back without overwriting.,
   // ]
   async function phoneSendOpeningOpenCode(sid, text, launchRecord=null) {
     try {
@@ -4457,18 +4457,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const t=state.target;
     if (state.selected !== sid || !ocReady(t) || t.sessionId !== sid || state.sending)
       return openingNotSent(sid,text,'the new Manager was not the free Send target');
-    state.sending=true; renderState();
+    const flight={operationId:null}; state.sending=flight; renderState();
     try {
       const preparing=ocApi.begin('send',{target:ocTarget(t),original:text,submitted:text.trim(),delivery:'steer'},{page:state.page,
         selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:sid,selectionEpoch:state.selectionEpoch,
         selectionMarker:state.selectionMarker,backend:'opencode',sessionId:sid,witness:t.witness,opening:true,handledAck:true});
       if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); // begin saved the text before its first await
       const record=await preparing;
+      flight.operationId=record.operationId;
       const result=await ocApi.execute(record);
+      if (result.releasedAt || state.sending !== flight) return; // Shared execute retained the exact late receipt, not ownership of B's UI.
       phoneApplyOcReceipt(result);
       notice('First message '+(ocApi.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · checking this operation only, never resent'));
-    } catch (e) { openingNotSent(sid,text,e.message); }
-    finally { state.sending=false; renderState(); renderJournals(); }
+    } catch (e) { if (state.sending === flight) openingNotSent(sid,text,e.message); }
+    finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
     } finally { if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); }
   }
   function closeRefineView() {

@@ -1522,8 +1522,9 @@ operation/message, why it is held, and what release means; **I checked — relea
 deliberate disposition after looking at the conversation. It removes only this browser's hold, does
 not cancel host work or resend anything, and keeps the exact original and receipts. Checked
 release also retires that operation's page-local Send/RA&S hold while its HTTP observation
-is still outstanding. A new Send owns its own in-flight state; the released request's late response,
-error or completion cannot retire it or clear the released words. A proven local
+is still outstanding, including the first message after New Manager adoption. A new ordinary Send
+or staged Reply owns its own in-flight state; the released request's late response, error or completion
+cannot retire it, replace its progress or clear the released words. A proven local
 failure before the execute transport is invoked is instead recorded as **not sent**, with its reason;
 the draft/original stay and no unresolved hold returns on reload. Preparation's `/intent` request is
 not a Send. Exact native evidence can clear only the
@@ -1723,7 +1724,9 @@ current behavior only.
 * **The first message.** Once the new Manager is the Send target, the pane sends it Dan's default
   first message (his Manager Sessions opener, `Manager-Session-{N}` filled in from the name) as one
   journaled Send, exactly as Send journals one (OpenCode: one journaled intent), never the draft; its
-  ACK clears, copies and records nothing. If the launch never appears, ends or fails, or another
+  ACK clears, copies and records nothing. An OpenCode first message uses the same checked local
+  release as ordinary Send: it opens Send/RA&S and wakes a waiting Reply before the old HTTP
+  response settles, without clearing an unrelated main draft. If the launch never appears, ends or fails, or another
   Manager is chosen first, its unsent text returns to the empty editor or a separate draft chip
   when the editor already holds words; the status says where to select it and Send. Waiting native
   launches keep their UUID and edited first message across desktop and phone reloads, through
@@ -5479,9 +5482,11 @@ production activation remain unperformed.
 movement, draft-mark and serialization failures, non-holding reload, query-only reply loss, and
 trusted desktop clicks/phone taps through the held-Send explanation and checked release (including
 a late ACK and a same-UUID release from another actual page). It observes OpenCode Send/RA&S
-availability before the released HTTP request returns, then holds a distinct deliberate Send through
-the older request's completion. Node race cases also cover late transport errors and the existing
-staged Reply's once-only wake. Its Chrome device metrics are not a native iPhone/WebKit measurement.
+availability before an adopted first message's released HTTP request returns, then holds a distinct
+deliberate Send or the real staged Reply through the older request's completion, with independent
+main and staged drafts. An independent page reload keeps the waiting Reply manual. Node race cases
+also cover late transport errors, journal-write catches and the existing staged Reply's once-only wake.
+Its Chrome device metrics are not a native iPhone/WebKit measurement.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     python_site=$(python3 -m site --user-site)              # keep installed test dependencies visible after isolating HOME

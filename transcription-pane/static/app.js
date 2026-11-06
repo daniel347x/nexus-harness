@@ -2212,18 +2212,25 @@ async function sendOpening(t, text) {
     else status('First message uncertain: '+e.message+' · querying its receipt only, never resent','err','send:'+op.messageUuid);
   } finally { state.sending = false; renderTarget(); }
 }
-// The same for a new OpenCode Manager: one journaled intent, executed once; its ACK clears nothing.
+// @beacon[
+//   id=opc-pane@sendOpeningOpenCode,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The adopted OpenCode Manager's first message owns one journaled Send and an operation-qualified local flight, never the main draft. Checked release retires its flight before HTTP settles; late evidence stays in that journal without replacing a later Send's progress or owner. Its ACK clears nothing.,
+// ]
 async function sendOpeningOpenCode(sessionId, text) {
   const api = openCodeManagerApi(), target = state.ocManagerTarget;
   if (target?.sessionId !== sessionId || state.sending || state.refineAbort) return openingNotSent(text, 'the new Manager was not the free Send target');
-  state.sending = true; renderTarget();
+  const flight={operationId:null}; state.sending=flight; renderTarget();
   try {
     const record = await api.begin('send',{target,original:text,submitted:text.trim(),delivery:'steer'},{opening:true,handledAck:true});
+    flight.operationId=record.operationId;
     const result = await api.execute(record);
+    if (result.releasedAt || state.sending !== flight) return; // execute retained A's exact evidence; A no longer owns page progress.
     status('First message '+(api.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · querying this id only, never resent'),
       api.acknowledged(result) ? 'ok' : 'info','opencode:'+result.operationId);
-  } catch (e) { openingNotSent(text, e.message); }
-  finally { state.sending = false; renderTarget(); }
+  } catch (e) { if (state.sending === flight) openingNotSent(text, e.message); }
+  finally { if (state.sending === flight) state.sending=false; renderTarget(); }
 }
 async function launchedManagerRow(uuid) {
   const seen = new Set(); let cursor = null;

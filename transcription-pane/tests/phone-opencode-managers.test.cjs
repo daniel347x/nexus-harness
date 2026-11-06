@@ -262,14 +262,14 @@ test('guarded Refine context carries whole or explicit budgeted history and exac
 });
 
 // ---- the phone's own rules, loaded from the real m.js with a null DOM and its start() never run.
-function phoneRules(server,{storage=new Storage(),dom=false}={}){
+function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,drafts=false}={}){
   const requests=[],elements=new Map(),heldDialogs=[];
-  const fetch=async(url,opts={})=>{ requests.push([String(url),opts.method || 'GET']); return server.handle(url,opts); };
+  const fetch=async(url,opts={})=>{ requests.push([String(url),opts.method || 'GET',opts.body ? JSON.parse(opts.body) : null]); return server.handle(url,opts); };
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
   const element=()=>({value:'',textContent:'',children:[],style:{setProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){}},
     append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},
-    addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},
+    addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},setSelectionRange(){},
     scrollHeight:100,clientHeight:100,getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
   const el=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
   ctx.document={getElementById:id=>dom?el(id):null,addEventListener(){},createElement:element};
@@ -281,7 +281,11 @@ function phoneRules(server,{storage=new Storage(),dom=false}={}){
   vm.runInContext('globalThis.window=globalThis; window.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});',ctx);
   vm.runInContext(SHARED,ctx);
   vm.runInContext(ORDER,ctx);
-  vm.runInContext(PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  if(drafts)vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),ctx);
+  // Boot/exposure only: return references to the existing private owners without changing any handler body.
+  let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
+  if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}
+  vm.runInContext(source+'\nglobalThis.__phone=phoneManager;',ctx);
   return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
 }
 
@@ -319,6 +323,77 @@ for(const ending of ['ACK','transport error']) test('U53 I2 actual phone adapter
   finishers.get(second.operationId).resolve();await b;
   assert.equal(f.el('draft').value,'');assert.equal(f.el('send').disabled,false);assert.equal(f.el('refine-send').disabled,false);
   assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(server.calls.send,2);assert.equal(f.heldDialogs.length,1);
+});
+for(const ending of ['ACK','transport error','journal error']) test('U53 first-message phone release opens both actions before HTTP; late '+ending+' preserves ordinary B owner and progress',async()=>{
+  const server=fakePane(),f=phoneRules(server,{dom:true,ownership:true}),target=server.targetFor(SID_A),finishers=new Map();
+  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
+  server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
+  const opening='  Phone opening A 😀\nexact paragraph Ω  ',main='  Independent phone main 雪\nkeep this β  ',bText='  Ordinary phone B λ\nexact paragraph  ';
+  f.el('draft').value=main;f.storage.setItem('pane_m_v1:draft',JSON.stringify({text:main,target:SID_A}));
+  const a=f.api.fixture.opening(SID_A,opening);await until(()=>finishers.size===1);
+  const first=[...server.ops.values()][0],key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);
+  assert.equal(JSON.parse(f.storage.getItem(key(first.operationId))).handledAck,true);
+  await f.api.pollReceipts();assert.equal(server.calls.receipt,0,'the existing phone poll skips handled opening ACKs; execute still owns its observation');
+  f.el('release').children[0].onclick();await until(()=>JSON.parse(f.storage.getItem(key(first.operationId))).releasedAt);
+  const released=JSON.parse(f.storage.getItem(key(first.operationId)));
+  assert.equal(f.el('send').disabled,false,'first-message phone release must open Send before A HTTP settles');
+  assert.equal(f.el('refine-send').disabled,false,'first-message phone release must open RA&S before A HTTP settles');
+  assert.equal(f.el('release').children.length,0);assert.equal(f.el('draft').value,main);assert.equal(JSON.parse(f.storage.getItem('pane_m_v1:draft')).text,main);
+  f.el('draft').value=bText;f.api.state.draftRevision++;const b=f.api.send();await until(()=>finishers.size===2);
+  const second=[...server.ops.values()][1],owner=f.api.state.sending;assert.equal(owner.operationId,second.operationId);
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);
+  f.el('status').textContent='Ordinary phone B owns current progress';assert.equal(f.api.state.sending,owner);
+  const set=f.storage.setItem.bind(f.storage);let denied=0;
+  if(ending==='journal error')f.storage.setItem=(name,value)=>{if(name===key(first.operationId)&&denied++<2)throw Error('Scheduled A late journal write failure');return set(name,value);};
+  if(ending==='transport error')finishers.get(first.operationId).reject(Error('Scheduled first-message A transport loss'));else finishers.get(first.operationId).resolve();
+  await a;f.storage.setItem=set;
+  assert.equal(f.api.state.sending,owner,'old first-message phone finally cannot retire ordinary B');
+  assert.equal(f.el('status').textContent,'Ordinary phone B owns current progress','old first-message response/catch cannot replace B progress');
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);assert.equal(f.el('draft').value,bText);
+  // A scheduled journal failure prevents the execute result from being stored. Recover that exact
+  // late evidence through the unchanged shared query owner after the real adapter catch has run.
+  if(ending==='journal error')await f.ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:f.storage}).poll(JSON.parse(f.storage.getItem(key(first.operationId))));
+  const saved=JSON.parse(f.storage.getItem(key(first.operationId))),pending=JSON.parse(f.storage.getItem(key(second.operationId)));
+  assert.equal(saved.releasedAt,released.releasedAt);assert.equal(saved.nativeId,first.nativeId);assert.equal(saved.receipt.acknowledged,true);
+  assert.equal(saved.intent.original,opening);assert.equal(saved.intent.submitted,opening.trim());assert.equal(saved.opening,true);assert.equal(saved.handledAck,true);
+  assert.equal(pending.intent.original,bText);assert.equal(pending.intent.submitted,bText.trim());assert.equal(pending.releasedAt,undefined);
+  const recovered=new Storage();for(const [name,value] of f.storage.map)recovered.setItem(name,value);
+  const reload=phoneRules(server,{dom:true,storage:recovered});assert.equal(reload.requests.length,0,'reload does not automatically post either operation');
+  const client=f.ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:f.storage});await client.execute(saved);assert.equal(server.calls.send,2,'released opening cannot execute again');
+  finishers.get(second.operationId).resolve();await b;assert.equal(f.el('draft').value,'');assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(f.heldDialogs.length,1);
+  assert.equal(server.calls.send,2);for(const rec of [first,second])assert.equal(f.requests.filter(([url,method,body])=>url==='/api/opencode/send'&&method==='POST'&&body.operationId===rec.operationId).length,1);
+  if(ending==='journal error')assert.equal(denied,2,'the scheduled IO failure reaches the real opening catch');
+});
+test('U53 first-message phone release wakes staged Reply once; old completion keeps main and staged words; reload is manual',async()=>{
+  const server=fakePane(),f=phoneRules(server,{dom:true,ownership:true,drafts:true}),target=server.targetFor(SID_A),finishers=new Map();
+  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
+  server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
+  const main='  Independent main phone words Ω  ',opening='  Opening phone A 😀\nexact words  ',replyText='  Staged phone Reply B 雪\nexact words  ',store=f.api.drafts();
+  f.el('draft').value=main;store.load(main);const mainId=store.activeId(),a=f.api.fixture.opening(SID_A,opening);await until(()=>finishers.size===1);
+  const first=[...server.ops.values()][0],staged=store.stage(replyText),b=f.api.fixture.send(true,staged.id,true);
+  await until(()=>/Reply waiting/.test(store.get(staged.id).note));await f.api.fixture.send(true,staged.id,true);assert.equal(server.calls.send,1);
+  const recovered=new Storage();for(const [name,value] of f.storage.map)recovered.setItem(name,value);
+  const reload=phoneRules(server,{dom:true,storage:recovered,drafts:true});reload.api.drafts().load('');
+  assert.equal(reload.api.drafts().get(staged.id).text,replyText);assert.equal(reload.api.drafts().live(staged.id),null);assert.equal(reload.requests.length,0,'restored Reply is manual, not an automatic Send');
+  f.el('release').children[0].onclick();await until(()=>finishers.size===2);
+  const second=[...server.ops.values()][1],owner=f.api.state.sending;assert.equal(owner.operationId,second.operationId);
+  const key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;assert.equal(JSON.parse(f.storage.getItem(key(second.operationId))).draftId,staged.id);
+  f.api.fixture.renderJournals();f.api.fixture.renderJournals();await turn();assert.equal(server.calls.send,2,'release/repaints wake this staged Reply once');
+  f.el('status').textContent='Staged phone Reply B owns current progress';finishers.get(first.operationId).resolve();await a;
+  assert.equal(f.api.state.sending,owner,'old first-message phone finally cannot retire staged Reply B');assert.equal(f.el('status').textContent,'Staged phone Reply B owns current progress');
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);assert.equal(f.el('draft').value,main);assert.equal(store.get(mainId).text,main);assert.equal(store.get(staged.id).text,replyText);
+  const saved=JSON.parse(f.storage.getItem(key(first.operationId)));assert.ok(saved.releasedAt);assert.equal(saved.receipt.acknowledged,true);assert.equal(saved.nativeId,first.nativeId);assert.equal(saved.intent.original,opening);
+  finishers.get(second.operationId).resolve();await b;assert.equal(store.live(staged.id).mark,'sent');assert.equal(store.get(mainId).text,main);assert.equal(f.el('draft').value,main);assert.equal(server.calls.send,2);
+  assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(f.heldDialogs.length,1);
+});
+test('U53 first-message phone ordinary ACK clears no unrelated main draft',async()=>{
+  const server=fakePane(),f=phoneRules(server,{dom:true,ownership:true}),target=server.targetFor(SID_A),main='  Unrelated phone main 雪  ',opening='  Opening phone Ω  ';
+  f.api.state.target={...target,capabilities:{send:true}};f.api.state.selected=SID_A;f.el('draft').value=main;
+  f.storage.setItem('pane_m_v1:draft',JSON.stringify({text:main,target:SID_A}));await f.api.fixture.opening(SID_A,opening);
+  const record=[...f.storage.map].filter(([key])=>key.includes(':opencode:send:')).map(([,value])=>JSON.parse(value))[0];
+  assert.equal(record.receipt.acknowledged,true);assert.equal(record.handledAck,true);assert.equal(f.el('draft').value,main);assert.equal(JSON.parse(f.storage.getItem('pane_m_v1:draft')).text,main);
+  assert.equal(server.calls.send,1);assert.equal(f.heldDialogs.length,0);
 });
 for(const ending of ['ACK','transport error']) test('U53 I1 actual native phone owner keeps another tab same-UUID release on late '+ending,async()=>{
   const uuid='11111111-1111-4111-8111-111111111111',target={schemaVersion:1,backend:'claude',source:'host',role:'Manager',uuid,

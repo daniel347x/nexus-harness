@@ -5,7 +5,7 @@
 (async()=>{
   const checks=[],sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
-  const until=async(fn,what)=>{for(let n=0;n<400;n++){if(fn())return;await sleep(10);}throw Error(what+' did not settle');};
+  const until=async(fn,what)=>{for(let n=0;n<400;n++){if(fn())return;await sleep(10);}throw Error((typeof what==='function'?what():what)+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text();
@@ -26,7 +26,7 @@
       window.deviceRequest={width:phone?390:1400,height:phone?844:1000,mobile:phone,token:label};
       await until(()=>window.deviceApplied===label,'device metrics');
       const fx=window.heldFixture={store:new Map(),requests:[],posts:[],ops:new Map(),receipts:new Map(),errors:[],trusted:[],serial:0,
-        missing:false,lose:false,defer:false,waiters:new Map(),afterJournal:null,failSerialization:false};
+        missing:false,lose:false,defer:false,waiters:new Map(),completed:new Set(),afterJournal:null,failSerialization:false};
       let w,d,api,box;
       const mock=`{
         const fx=parent.heldFixture,t=${JSON.stringify(native)},ocTarget=${JSON.stringify(target)},ocRow=${JSON.stringify(ocRow)};
@@ -63,7 +63,7 @@
           if(path==='/api/opencode/events')return json(oc({source:'opencode',sessionRef:ocTarget.sessionId,scopeRef:'main',fileEpoch:'fixture',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'}));
           if(path==='/api/opencode/activity')return json(oc({active:[],sessions:[],status:'complete',observedAt:Date.now()/1000}));
           if(path==='/api/opencode/intent'){
-            const rec={operationId:body.operationId,kind:body.kind,intent:body,nativeId:'msg_'+String(++fx.serial).padStart(12,'0')+'ABCDEFGHIJKLMN',state:'prepared',acknowledged:false};
+            const rec={operationId:body.operationId,kind:body.kind,intent:body,nativeId:body.kind==='launch'?ocTarget.sessionId:'msg_'+String(++fx.serial).padStart(12,'0')+'ABCDEFGHIJKLMN',state:'prepared',acknowledged:false};
             fx.ops.set(rec.operationId,rec);return json(oc(rec));
           }
           if(path==='/api/claude/send'||path==='/api/opencode/send'){
@@ -75,10 +75,15 @@
             }else {rec=fx.ops.get(body.operationId);Object.assign(rec,{state:fx.missing?'accepted':'delivered',acknowledged:!fx.missing});}
             if(fx.defer)await new Promise((resolve,reject)=>{fx.finishSend=resolve;fx.waiters.set(body.messageUuid||body.operationId,{resolve,reject});});
             if(fx.lose)throw Error('transport invoked; scheduled lost response');
+            fx.completed.add(body.messageUuid||body.operationId);
             return json(path==='/api/claude/send'?env({receipt:{...rec}}):oc({...rec}));
           }
           if(path==='/api/claude/receipt')return json(env({receipt:fx.missing?null:fx.receipts.get(q.get('messageUuid'))||null}));
-          if(path==='/api/opencode/receipt')return fx.missing?json(oc({error:'scheduled receipt unavailable'}),502):json(oc(fx.ops.get(q.get('operationId'))));
+          if(path==='/api/opencode/receipt'){
+            const rec=fx.ops.get(q.get('operationId'));
+            // The scheduled loss belongs to Send, not to the exact created launch used to reach its first message.
+            return fx.missing&&rec?.kind!=='launch'?json(oc({error:'scheduled receipt unavailable'}),502):json(oc(rec));
+          }
           if(path==='/api/claude/control-receipt')return json(env({controlReceipt:null}));
           if(path==='/api/usage')return json({schemaVersion:1,backend:'usage',error:'fixture only'},403);
           throw Error('No live or unmodelled transport: '+url);
@@ -87,7 +92,7 @@
       async function mount() {
         fx.finishSend=null;fx.api=null;
         const boot=phone?assets['m.js']+'\nparent.heldFixture.api=phoneManager;':assets['app.js'].replace(/main\(\);\s*$/,'')+
-          `\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify(target)+';':'state.claudeTarget='+JSON.stringify(native)+';'}wire();initializeClaudeJournal();renderTarget();parent.heldFixture.api={state,send,saveDraft,draftChanged,invalidateTarget,pollClaudeManager,pollOpenCodeManager,releaseClaudeSend,renderTarget,drafts:()=>drafts};`;
+          `\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify(target)+';':'state.claudeTarget='+JSON.stringify(native)+';'}wire();initializeClaudeJournal();renderTarget();parent.heldFixture.api={state,send,saveDraft,draftChanged,invalidateTarget,pollClaudeManager,pollOpenCodeManager,releaseClaudeSend,renderTarget,openCodeManagerApi,adoptOpenCodeLaunch,drafts:()=>drafts};`;
         const libs=names.slice(4).map(n=>assets[n]);
         const ready=new Promise(r=>frame.onload=r);
         frame.srcdoc=assets[phone?'m.html':'index.html'].replace('<head>','<head><base href="'+base.href+'">').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
@@ -111,6 +116,36 @@
       const original=op=>backend==='claude'?op.original:op.intent.original;
       const certainNotSent=op=>backend==='claude'?(phone?op.state==='refused':op.refused&&!op.uncertain):!!op.notSent;
       const wasReleased=op=>backend==='claude'?(phone?op.state==='released':!!op.released):!!op.releasedAt;
+      // Feed an inert exact created launch into the existing normal adoption owners. Neither
+      // first-message handler is replaced or exported from a rewritten production body.
+      async function startOpening(text) {
+        fx.openingStage='preparing inert launch';
+        const client=phone?w.opcOpenCodeManager.create({prefix:'pane_m_v1:manager'}):api.openCodeManagerApi(),s=api.state;
+        const local=phone?{page:s.page,selected:s.selected,selectionRevision:s.selectionRevision,selectionEpoch:s.selectionEpoch,selectionMarker:s.selectionMarker}:
+          {launchPage:s.pageEpoch,launchRevision:s.targetRevision,launchSelection:w.localStorage.getItem('pane_manager_target_v1')};
+        const record=await client.begin('launch',{name:ocRow.title,agent:'manager',model:{providerID:'openai',id:'gpt-fixture'}},{...local,opening:text});
+        fx.openingStage='prepared inert launch '+record.operationId;
+        Object.assign(fx.ops.get(record.operationId),{state:'created',acknowledged:true,target});
+        if(phone){s.launch={...local,runtime:'opencode',phase:'waiting',name:ocRow.title,operationId:record.operationId,record,opening:text};await api.loadManagers();}
+        else await api.adoptOpenCodeLaunch(record);
+        fx.openingStage='adoption invoked';
+        await until(()=>journals().some(j=>j.value.opening&&original(j.value)===text&&fx.posts.some(p=>p.body.operationId===id(j.value))),'adopted first-message POST');
+        const opening=journals().find(j=>j.value.opening&&original(j.value)===text).value;
+        check(label+' · normal adoption reaches the retained first-message owner with a handled-ACK Send and retained launch words',opening.handledAck===true&&
+          opening.intent.submitted===text.trim()&&[...fx.store.values()].some(raw=>{try{const r=JSON.parse(raw);return r.kind==='launch'&&r.opening===text&&(phone?r.handledLaunch:r.adopted);}catch(_){return false;}}));
+        await until(()=>fx.completed.has(id(opening)),'first-message HTTP completion');await sleep(40);
+      }
+      async function checkReplyReload(staged,text) {
+        const other=document.createElement('iframe');other.hidden=true;
+        const reload={...fx,store:new Map(fx.store),requests:[],posts:[],errors:[],trusted:[],waiters:new Map(),completed:new Set(),api:null,finishSend:null};
+        try {
+          window.heldFixture=reload;
+          const ready=new Promise(resolve=>other.onload=resolve);other.srcdoc=frame.srcdoc;document.body.append(other);await ready;
+          await until(()=>reload.api&&(!phone||(!reload.api.state.listBusy&&!reload.api.state.pollBusy)),'independent Reply reload');await sleep(40);
+          check(label+' · first-message wait reload keeps the exact staged Reply for MANUAL Send, with no automatic POST',reload.api.drafts().get(staged.id)?.text===text&&
+            !reload.api.drafts().live(staged.id)&&reload.posts.length===0&&reload.errors.length===0);
+        } finally {other.remove();window.heldFixture=fx;}
+      }
       async function tap(node,thumbTarget=phone) {
         check(label+' · actual target exists and is enabled',!!node&&!node.hidden&&!node.disabled);
         node.scrollIntoView({block:'center'});await sleep(80);
@@ -183,48 +218,66 @@
       await mount();await poll();
       check(label+' · checked release persists through reload, exact original and no resend',box.value===text&&!sendButton().disabled&&fx.posts.length===before+1&&original(last())===text);
       // Release is reachable even while the HTTP observation is still outstanding. Its late ACK is evidence, not a draft clear.
-      fx.defer=true;fx.missing=true;type('  Late ACK after local release '+label+' Ω  ');const sending=api.send();await until(()=>fx.finishSend,'outstanding Send');
-      const lateText=box.value,lateId=id(last()),finishA=fx.waiters.get(lateId),lateDraft=backend==='opencode'?(phone?last().draftId:last().frozen.draftId):null;
+      fx.defer=true;fx.missing=true;
+      const lateText='  Late ACK after local release '+label+' Ω  ',mainText=backend==='opencode'?'  Independent main draft during first message '+label+' 雪  ':lateText;
+      type(mainText);const sending=backend==='opencode'?startOpening(lateText):api.send();sending.catch(e=>{fx.openingError=e.stack;});
+      await until(()=>fx.finishSend,()=> 'outstanding Send '+JSON.stringify({stage:fx.openingStage,error:fx.openingError,requests:fx.requests.slice(-8),
+        records:[...fx.store].filter(([key])=>key.includes(':opencode:launch:')),sending:api.state.sending,selected:api.state.selected,target:api.state.target||api.state.ocManagerTarget,status:status().textContent}));
+      const lateId=id(last()),finishA=fx.waiters.get(lateId),lateNative=last().nativeId;
+      await until(()=>releaseButton()?.getClientRects().length&&!releaseButton().disabled,'existing receipt/release repaint');
       await tap(releaseButton());
       await tap(d.querySelector('.pane-held-send-dialog button:last-child'));
       if(backend==='opencode') {
-        check(label+' · I2 checked release opens Send AND RA&S while A HTTP is still unresolved',
-          !sendButton().disabled&&!d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&!!finishA&&wasReleased(journal(lateId))&&box.value===lateText);
+        check(label+' · I2 first-message checked release opens Send AND RA&S while A HTTP is still unresolved',
+          !sendButton().disabled&&!d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&!!finishA&&!fx.completed.has(lateId)&&
+          wasReleased(journal(lateId))&&box.value===mainText&&journal(lateId).opening===true);
         const bText='  Deliberate B while A still waits '+label+' 雪\nexact second original β  ',store=api.drafts(),bDraft=store.add(bText);
+        const mainDraft=store.list().find(x=>x.text===mainText);
         // The unchanged ordinary phone Send is 42 px; the release/dialog targets above still require 44 px.
         type(bText);await tap(sendButton(),false);
         await until(()=>fx.posts.length===before+3,'B own POST');const bId=id(last()),finishB=fx.waiters.get(bId),owner=api.state.sending;
         check(label+' · I2 B owns its own exact operation, POST and hold before old A completes',bId!==lateId&&!!finishB&&original(journal(bId))===bText&&
           sendButton().disabled&&d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled);
+        status().textContent='Ordinary B owns current progress';
         Object.assign(fx.ops.get(lateId),{acknowledged:true,state:'delivered'});fx.missing=false;finishA.resolve();await sending;
-        check(label+' · I2 late A ACK/finally keeps B held and BOTH exact drafts untouched',api.state.sending===owner&&sendButton().disabled&&
-          d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&box.value===bText&&store.get(lateDraft)?.text===lateText&&store.get(bDraft.id)?.text===bText&&
-          wasReleased(journal(lateId))&&journal(lateId).receipt?.acknowledged===true&&original(journal(lateId))===lateText);
+        check(label+' · I2 late first-message ACK/finally keeps B owner, progress and BOTH independent drafts untouched',api.state.sending===owner&&sendButton().disabled&&
+          d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&status().textContent==='Ordinary B owns current progress'&&box.value===bText&&
+          store.get(mainDraft.id)?.text===mainText&&store.get(bDraft.id)?.text===bText&&wasReleased(journal(lateId))&&journal(lateId).receipt?.acknowledged===true&&
+          original(journal(lateId))===lateText&&journal(lateId).intent.submitted===lateText.trim()&&journal(lateId).nativeId===lateNative);
         Object.assign(fx.ops.get(bId),{acknowledged:true,state:'delivered'});finishB.resolve();
         await until(()=>!api.state.sending&&box.value==='','B exact receipt');fx.defer=false;
-        check(label+' · I2 B alone clears its own draft, quietly; one POST each and no host control',status().dataset.toast==='quiet'&&store.get(lateDraft)?.text===lateText&&
+        check(label+' · I2 B alone clears its own draft, quietly; one POST each and no host control',status().dataset.toast==='quiet'&&store.get(mainDraft.id)?.text===mainText&&
           fx.posts.filter(p=>p.body.operationId===lateId).length===1&&fx.posts.filter(p=>p.body.operationId===bId).length===1&&
           !sendButton().disabled&&!fx.requests.some(r=>/interrupt|cancel|control$/.test(r.path)));
         // The real Reply module writes blocks and calls this shell's real stage/automatic Send
         // handoff. It must wake on checked release even though the earlier execute still waits.
         fx.defer=true;fx.missing=true;fx.finishSend=null;const replyStart=fx.posts.length;
-        type('  A before automatic Reply '+label+' Ω  ');const replyA=api.send();await until(()=>fx.finishSend,'Reply earlier Send');
+        const replyOpening='  First-message A before automatic Reply '+label+' Ω  ',replyMain='  Main draft beside automatic Reply '+label+' β  ';
+        type(replyMain);const replyA=startOpening(replyOpening);await until(()=>fx.finishSend,'Reply earlier first-message Send');
         const replyAId=id(last()),replyAFinish=fx.waiters.get(replyAId),key='item:opencode:'+sid+'@held-reply';
         w.opcReply.open({star:{key,ref:'offline'},who:'assistant',speaker:'Manager',title:'Manager',text:'An inert assistant message.'});
         const rb=d.querySelector('.opc-reply textarea');rb.value='Please answer this message.';rb.dispatchEvent(new w.Event('input',{bubbles:true}));
         d.querySelector('.opc-reply .opc-note-ras').click();d.querySelector('.opc-reply .opc-reply-rab-whole-short-send').click();
         await until(()=>store.list().some(x=>/Reply waiting/.test(x.note)),'actual staged Reply wait');
         const staged=store.list().find(x=>/Reply waiting/.test(x.note)),replyText=staged.text;
-        check(label+' · I2 real Reply is staged and waiting INSIDE A outstanding interval',fx.posts.length===replyStart+1&&replyText.includes('Exact staged Reply words 雪.')&&!!replyAFinish);
+        check(label+' · I2 real Reply is staged and waiting INSIDE first-message A outstanding interval',fx.posts.length===replyStart+1&&replyText.includes('Exact staged Reply words 雪.')&&!!replyAFinish&&!fx.completed.has(replyAId));
+        await checkReplyReload(staged,replyText);
         await tap(releaseButton());await tap(d.querySelector('.pane-held-send-dialog button:last-child'));
         await until(()=>fx.posts.length===replyStart+2,'release repaint wakes Reply');const replyBId=id(last()),replyBFinish=fx.waiters.get(replyBId),replyOwner=api.state.sending;
         await poll();await poll();
         check(label+' · I2 checked release wakes actual Reply once without waiting for A HTTP',fx.posts.length===replyStart+2&&original(journal(replyBId))===replyText&&!!replyBFinish);
+        status().textContent='Staged Reply B owns current progress';
         Object.assign(fx.ops.get(replyAId),{acknowledged:true,state:'delivered'});fx.missing=false;replyAFinish.resolve();await replyA;
-        check(label+' · I2 old A completion cannot retire staged Reply B or clear its exact words',api.state.sending===replyOwner&&sendButton().disabled&&store.get(staged.id)?.text===replyText);
+        check(label+' · I2 old first-message completion cannot retire staged Reply B, replace progress or clear either draft',api.state.sending===replyOwner&&sendButton().disabled&&
+          d.getElementById(phone?'m-refine-send':'refine-send-btn').disabled&&status().textContent==='Staged Reply B owns current progress'&&
+          store.get(staged.id)?.text===replyText&&box.value===replyMain);
         Object.assign(fx.ops.get(replyBId),{acknowledged:true,state:'delivered'});replyBFinish.resolve();await until(()=>!api.state.sending,'Reply B completion');fx.defer=false;
         check(label+' · I2 actual Reply B settles once and stays quiet, with A released/query-only',fx.posts.length===replyStart+2&&wasReleased(journal(replyAId))&&
           journal(replyAId).receipt?.acknowledged===true&&status().dataset.toast==='quiet'&&!sendButton().disabled);
+        const normalMain='  Main draft kept on ordinary opening ACK '+label+' 雪  ',normalOpening='  Ordinary opening ACK '+label+' Ω  ',normalPosts=fx.posts.length;
+        type(normalMain);await startOpening(normalOpening);
+        check(label+' · first-message ordinary ACK clears no unrelated main draft and asks no question',box.value===normalMain&&original(last())===normalOpening&&
+          last().receipt?.acknowledged===true&&last().handledAck===true&&fx.posts.length===normalPosts+1&&!d.querySelector('.pane-held-send-dialog'));
       } else {
       if(backend==='claude')Object.assign(fx.receipts.get(lateId),{acknowledged:true,status:'acknowledged'});
       else Object.assign(fx.ops.get(lateId),{acknowledged:true,state:'delivered'});
