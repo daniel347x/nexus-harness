@@ -1,6 +1,7 @@
 """The label grammar every steer carries (oc_steer.compose · voice · compose_manager), offline: each sender row composed,
 then parsed back through the one App regex (LABEL_HEAD at the start, LABEL_TAIL at the end) and through History's
-reader (oc_history.queued_origin), so the Manager App, History and the senders can never drift apart."""
+reader (oc_history.queued_origin), so the Manager App, History and the senders can never drift apart. Labels written
+with the older non-ruling verb `asks` still parse, as non-ruling messages from the same senders."""
 import pytest
 
 import oc_history
@@ -32,31 +33,31 @@ def program_message(sender, rules, nnn="261", under=None, to_worker=False, text=
 
 ROWS = [  # (message, sender, kind, under, dan, reply)
     (program_message(MANAGER, True), None, None, None, "rules", None),
-    (program_message(MANAGER, False), "Manager-Session-261", "asks", None, None, "oc.sh steer --manager 261"),
-    (program_message(MANAGER, False, to_worker=True), "Manager-Session-261", "asks", None, None, None),
+    (program_message(MANAGER, False), "Manager-Session-261", "writes", None, None, "oc.sh steer --manager 261"),
+    (program_message(MANAGER, False, to_worker=True), "Manager-Session-261", "writes", None, None, None),
     (program_message(MANAGER, True, nnn="261-a", under="[ap:9YT8P2]"), "Manager-Session-261-a", "rules",
      "[ap:9YT8P2]", None, "oc.sh steer --manager 261-a"),
-    (program_message(UNKNOWN, False), None, None, None, "asks", None),
+    (program_message(UNKNOWN, False), None, None, None, "writes", None),
     (program_message(FORK, True), None, None, None, "rules", None),
-    (program_message(FORK, False), "session cc-1234abcd", "asks", None, None, None),
-    (program_message(CONDUCTOR, False), "Conductor -020 of [ap:PROG01]", "asks", None, None,
+    (program_message(FORK, False), "session cc-1234abcd", "writes", None, None, None),
+    (program_message(CONDUCTOR, False), "Conductor -020 of [ap:PROG01]", "writes", None, None,
      'oc.sh steer "[ap:PROG01]"'),
     (program_message(CONDUCTOR, True, to_worker=True), "Conductor -020 of [ap:PROG01]", "rules", None, None,
      'oc.sh steer "[ap:PROG01]"'),
-    (program_message(WORKER, False), "worker on [ap:SOCK01]", "asks", None, None,
+    (program_message(WORKER, False), "worker on [ap:SOCK01]", "writes", None, None,
      'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'),
     (program_message(LEAD, True, to_worker=True), "lead seat on [ap:SOCK02]", "rules", None, None,
      'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'),
-    (program_message(HELPER, False), "helper on [ap:HELP01]", "asks", None, None,
+    (program_message(HELPER, False), "helper on [ap:HELP01]", "writes", None, None,
      'oc.sh steer "[ap:HELP01]" --sid cc-1234abcd'),
-    (oc_steer.compose_manager(TEXT, False, "260-a"), "Manager-Session-260-a", "asks", None, None,
+    (oc_steer.compose_manager(TEXT, False, "260-a"), "Manager-Session-260-a", "writes", None, None,
      "oc.sh steer --manager 260-a"),
     (oc_steer.compose_manager(TEXT, True, "260"), None, None, None, "rules", "oc.sh steer --manager 260"),
     (oc_steer.compose_manager(TEXT, True, "260-a", under="[ap:9YT8P2]"), "Manager-Session-260-a", "rules",
      "[ap:9YT8P2]", None, "oc.sh steer --manager 260-a"),
     (oc_steer.compose_manager(TEXT, False, None, label=CONDUCTOR["label"], reply=CONDUCTOR["reply"]),
-     "Conductor -020 of [ap:PROG01]", "asks", None, None, 'oc.sh steer "[ap:PROG01]"'),
-    (oc_steer.compose_manager("line one\nline two", False, None, label=FORK["label"]), "session cc-1234abcd", "asks",
+     "Conductor -020 of [ap:PROG01]", "writes", None, None, 'oc.sh steer "[ap:PROG01]"'),
+    (oc_steer.compose_manager("line one\nline two", False, None, label=FORK["label"]), "session cc-1234abcd", "writes",
      None, None, None),
 ]
 
@@ -78,7 +79,7 @@ def test_every_sender_row_round_trips_through_the_app_regex(message, sender, kin
 
 def test_the_exact_strings():
     assert program_message(MANAGER, True) == f"Dan rules: {TEXT} (relayed by Manager-Session-261)"
-    assert program_message(CONDUCTOR, False) == (f"Conductor -020 of [ap:PROG01] asks: {TEXT} (from Conductor -020 of "
+    assert program_message(CONDUCTOR, False) == (f"Conductor -020 of [ap:PROG01] writes: {TEXT} (from Conductor -020 of "
                                                  '[ap:PROG01], not Dan; reply with oc.sh steer "[ap:PROG01]")')
     assert program_message(MANAGER, True, nnn="261-a", under="[ap:9YT8P2]") == (
         f"Manager-Session-261-a rules, under [ap:9YT8P2]: {TEXT} (from Manager-Session-261-a, not Dan; reply with "
@@ -87,12 +88,35 @@ def test_the_exact_strings():
         f"Conductor -020 of [ap:PROG01] rules: {TEXT}\n\n{oc_steer.OWNER_REMINDER}\n(from Conductor -020 of "
         '[ap:PROG01], not Dan; reply with oc.sh steer "[ap:PROG01]")')
     assert program_message(MANAGER, False, to_worker=True) == (
-        f"Manager-Session-261 asks: {TEXT}\n\n{oc_steer.WORKER_REMINDER}\n(from Manager-Session-261, not Dan)")
-    assert program_message(UNKNOWN, False) == f"Dan asks: {TEXT} (relayed by Manager-Session-261)"   # as before
+        f"Manager-Session-261 writes: {TEXT}\n\n{oc_steer.WORKER_REMINDER}\n(from Manager-Session-261, not Dan)")
+    assert program_message(UNKNOWN, False) == f"Dan writes: {TEXT} (relayed by Manager-Session-261)"
+
+
+OLD = [  # labels composed before `writes`: in session histories, records and running sessions' chats
+    (f"Manager-Session-261 asks: {TEXT} (from Manager-Session-261, not Dan; reply with oc.sh steer --manager 261)",
+     "Manager-Session-261", "asks", None, "oc.sh steer --manager 261"),
+    (f'Conductor -059 of [ap:6MU3WV] asks: {TEXT} (from Conductor -059 of [ap:6MU3WV], not Dan; reply with oc.sh '
+     'steer "[ap:6MU3WV]")', "Conductor -059 of [ap:6MU3WV]", "asks", None, 'oc.sh steer "[ap:6MU3WV]"'),
+    (f"worker on [ap:SOCK01] asks: line one\nline two\n\n(from worker on [ap:SOCK01], not Dan; reply with oc.sh steer "
+     '"[ap:PROG01]" --sid cc-1234abcd)', "worker on [ap:SOCK01]", "asks", None,
+     'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'),
+    (f"session cc-1234abcd asks: {TEXT} (from session cc-1234abcd, not Dan)", "session cc-1234abcd", "asks", None, None),
+    (f"Dan asks: {TEXT} (relayed by Manager-Session-238)", None, None, "asks", None),
+]
+
+
+@pytest.mark.parametrize("message, sender, kind, dan, reply", OLD)
+def test_older_asks_labels_still_parse_as_non_ruling(message, sender, kind, dan, reply):
+    head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+    assert head and tail, message
+    assert (head["sender"], head["kind"], head["dan"]) == (sender, kind, dan), message
+    assert "rules" not in (head["kind"], head["dan"]) and tail["reply"] == reply
+    assert oc_history.queued_origin({}, message) == "steer"
 
 
 def test_history_still_reads_dan_s_own_messages_as_his():
-    for text in ("slow down, please", "Dan said: carry on", "Conductor said hi", "worker on it: asks: x"):
+    for text in ("slow down, please", "Dan said: carry on", "Conductor said hi", "worker on it: asks: x",
+                 "worker on it: writes: x", "Dan wrote: carry on"):
         assert oc_history.queued_origin({}, text) == "queued"
 
 

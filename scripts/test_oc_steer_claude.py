@@ -389,9 +389,9 @@ def test_a_sub_session_steers_the_current_manager_labelled_as_itself(steer_env, 
     ids = managers(steer_env, monkeypatch)
     code, out = steer(steer_env, program=None, manager="260", session="260-a", rules=False, asks=True, record=True)
     assert code == 0, out
-    assert steer_env.host.sent == [f"Manager-Session-260-a asks: {STEER_TEXT} (from Manager-Session-260-a, not Dan; "
+    assert steer_env.host.sent == [f"Manager-Session-260-a writes: {STEER_TEXT} (from Manager-Session-260-a, not Dan; "
                                    "reply with oc.sh steer --manager 260-a)"]
-    assert "Dan asks" not in out and "rule: Manager-Session-260 is the current Manager" in out
+    assert "Dan writes" not in out and "rule: Manager-Session-260 is the current Manager" in out
     assert "acknowledged" in out and "🛎️" not in out and not steer_env.resumed
     (args, kwargs), = steer_env.recorded
     assert args[3] == ids["260"] and kwargs["parent"] == "dock-260-0000"

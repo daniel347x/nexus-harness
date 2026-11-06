@@ -149,7 +149,7 @@ def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch):
     assert code == 0, out
     sid, message, delivery = env.sent[0]
     assert sid == mgr["id"] and delivery == "steer"
-    assert message == (f"Manager-Session-260-a asks: {TEXT} (from Manager-Session-260-a, not Dan; reply with oc.sh "
+    assert message == (f"Manager-Session-260-a writes: {TEXT} (from Manager-Session-260-a, not Dan; reply with oc.sh "
                        "steer --manager 260-a)")
     assert "taken at its next step boundary" in out and "🛎️" not in out and not env.resumed
     assert env.recorded[0][1]["parent"] == "dock-260" and "WORKER" not in out
@@ -255,7 +255,7 @@ def test_a_conductor_rules_only_its_own_program(env, monkeypatch):
     code, out = steer(env, program="[ap:OTHER1]", sid=s["id"])
     assert code == 1 and env.sent == []
     code, out = steer(env, sid=s["id"], rules=False, asks=True)                 # asking is never refused
-    assert code == 0 and env.sent[0][1].startswith(f"Conductor -003 of {PROG} asks: ")
+    assert code == 0 and env.sent[0][1].startswith(f"Conductor -003 of {PROG} writes: ")
 
 
 def test_a_worker_asks_its_conductor_as_itself_and_never_rules_it(env, monkeypatch):
@@ -263,7 +263,7 @@ def test_a_worker_asks_its_conductor_as_itself_and_never_rules_it(env, monkeypat
     conductor_session(env)
     code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True, record=True)
     assert code == 0, out
-    assert env.sent[0][1] == (f"worker on [ap:SOCK09] asks: {TEXT} (from worker on [ap:SOCK09], not Dan; reply with "
+    assert env.sent[0][1] == (f"worker on [ap:SOCK09] writes: {TEXT} (from worker on [ap:SOCK09], not Dan; reply with "
                               f'oc.sh steer "{PROG}" --sid cc-1234abcd)')
     code, out = steer(env, sid="ses_cond0000000000000001")
     assert code == 1 and "rules no one but its own helper" in out and len(env.sent) == 1
@@ -273,7 +273,7 @@ def test_a_manager_s_own_words_and_its_ruling_under_a_delegation(env, monkeypatc
     as_sender(monkeypatch, MANAGER)
     conductor_session(env)
     code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True)
-    assert env.sent[-1][1] == (f"Manager-Session-183 asks: {TEXT} (from Manager-Session-183, not Dan; reply with oc.sh "
+    assert env.sent[-1][1] == (f"Manager-Session-183 writes: {TEXT} (from Manager-Session-183, not Dan; reply with oc.sh "
                                "steer --manager 183)")
     code, out = steer(env, sid="ses_cond0000000000000001", under="[ap:9YT8P2]")
     assert code == 0 and env.sent[-1][1].startswith(f"Manager-Session-183 rules, under [ap:9YT8P2]: {TEXT} (from ")
@@ -341,7 +341,7 @@ def test_bare_manager_from_a_conductor_reaches_the_inbox_labelled_and_always_rec
     assert code == 0, out
     sid, message, _ = env.sent[0]
     assert sid == mgrs["260-a"]["id"]
-    assert message == (f"Conductor -003 of {PROG} asks: {TEXT} (from Conductor -003 of {PROG}, not Dan; reply with "
+    assert message == (f"Conductor -003 of {PROG} writes: {TEXT} (from Conductor -003 of {PROG}, not Dan; reply with "
                        f'oc.sh steer "{PROG}")')
     assert "the Manager on duty: the program inbox, sub-session 260-a (#mgr-inbox)" in out
     assert f"record: in 📁 Working notes of {PROG} (always, from a non-Manager sender)" in out
@@ -377,7 +377,7 @@ def test_several_inboxes_the_most_recent_takes_it_and_the_steer_shows_the_warnin
 def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
     manager_world(env, monkeypatch, CONDUCTOR)
     code, out = steer(env, program=None, manager="current", session=None)          # --rules
-    assert code == 1 and "only asks a Manager (--asks)" in out
+    assert code == 1 and "never rules a Manager, so send it as a message (--asks)" in out
     code, out = ask_manager(env, session="260")                                    # a borrowed stamp (probes E, F)
     assert code == 1 and "cannot borrow Manager-Session-260's stamp" in out
     env.file.write_text("x" * (oc_steer.MANAGER_CAP + 1), encoding="utf-8")
@@ -422,7 +422,7 @@ def test_manager_primary_reaches_the_current_primary_from_either_special_kind(en
     assert code == 0, out
     sid, message, _ = env.sent[0]
     assert sid == mgrs["260"]["id"]                       # never the inbox, whichever primary the sender belongs to
-    assert message == (f"Manager-Session-{sender} asks: {TEXT} (from Manager-Session-{sender}, not Dan; reply with "
+    assert message == (f"Manager-Session-{sender} writes: {TEXT} (from Manager-Session-{sender}, not Dan; reply with "
                        f"oc.sh steer --manager {sender})")
     assert "conversation: the current primary (`--manager primary`)" in out and "several" not in out
 

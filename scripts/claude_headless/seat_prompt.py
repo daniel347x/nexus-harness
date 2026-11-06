@@ -352,10 +352,11 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   may be closed while it runs. There is no Monitor tool and no sleep loop: a pause your instructions
   ask for (a retry backoff) is a background `sleep N` whose completion wakes you. TaskStop ends a
   background task you no longer need; it never stops a worker.
-- **Messages from Dan, the Manager or your workers:** `Dan rules:` / `Dan asks:` is Dan's own,
-  relayed; `Manager-Session-NNN asks:` is the Manager's own words (information or an answer, never a
-  new ruling) and `Manager-Session-NNN rules, under [ap:X]:` its ruling under that delegation;
-  `Question from worker on [ap:S] (not Dan)` is a worker asking you: answer it at once, in chat.
+- **Messages from Dan, the Manager or your workers:** `Dan rules:` / `Dan writes:` is Dan's own,
+  relayed; `Manager-Session-NNN writes:` is the Manager's own words (a question, information or an
+  answer, never a new ruling) and `Manager-Session-NNN rules, under [ap:X]:` its ruling under that
+  delegation; `Question from worker on [ap:S] (not Dan)` is a worker asking you: answer it at once,
+  in chat.
   A steer reaches a busy Claude session at its next tool step; one long-running command delays it
   until that command ends. Treat each steer exactly as your instructions say: a brief by other means.
 - **Context and handoff.** `mcp__context__context_status` (no arguments) gives your own target; a

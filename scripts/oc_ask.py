@@ -82,7 +82,7 @@ def asker() -> dict:
 
 
 def compose(question: str, who: dict | None = None) -> str:
-    """The fixed wording (never the `Dan asks:` prefix), then the question. A Manager asker, or one with no session id
+    """The fixed wording (never a steer's label), then the question. A Manager asker, or one with no session id
     (who None, unknown): Dan's question, relayed by the configured Manager-Session number where known; any other known
     asker: `Question from ‹its label› (not Dan).`"""
     import oc_managers

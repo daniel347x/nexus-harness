@@ -131,7 +131,7 @@ class Steer(unittest.TestCase):
 
     def test_multi_line_puts_suffix_on_own_line(self):
         s = oc_steer.compose("a\nb", False, "029")
-        self.assertTrue(s.startswith("Dan asks: a\nb"))
+        self.assertTrue(s.startswith("Dan writes: a\nb"))
         self.assertTrue(s.endswith("\n\n(relayed by Manager-Session-029)"))
 
 

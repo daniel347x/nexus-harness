@@ -15,17 +15,19 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
      prefix is accepted)
   3. prints its status: busy → 'read at the worker's return' · idle → 'read now'
   4. composes the message in the label grammar (LABEL_HEAD … LABEL_TAIL; the sender from the caller's own session,
-     oc_managers.caller_identity, never from a flag):
+     oc_managers.caller_identity, never from a flag). `rules` carries authority; `writes` (--asks) is any other
+     message, assuming nothing about it (a question, information, an answer, an acknowledgement):
        a Manager --rules             `Dan rules: ‹text› (relayed by Manager-Session-NNN)`  (an actual ruling of Dan's)
        a Manager --rules --under X   `Manager-Session-NNN rules, under [ap:X]: ‹text› (from Manager-Session-NNN, not
                                      Dan; reply with oc.sh steer --manager NNN)`  (its own, under that delegation)
-       a Manager --asks              `Manager-Session-NNN asks: ‹text› (from Manager-Session-NNN, not Dan; reply with …)`
-       a Conductor                   `Conductor -NNN of [ap:P] asks|rules: ‹text› (from Conductor -NNN of [ap:P], not
+       a Manager --asks              `Manager-Session-NNN writes: ‹text› (from Manager-Session-NNN, not Dan; reply …)`
+       a Conductor                   `Conductor -NNN of [ap:P] writes|rules: ‹text› (from Conductor -NNN of [ap:P], not
                                      Dan; reply with oc.sh steer "[ap:P]")`  (--rules: its own program's sessions only)
-       a worker, lead seat, helper   `worker on [ap:S] asks: … (from worker on [ap:S], not Dan; reply with oc.sh steer
-                                     "[ap:P]" --sid cc-…)`  (--rules: only into its own helper)
-       a Manager's fork, other       `session ‹id› asks: …`; its --rules relays Dan's ruling as its Manager does
-       no session id (a terminal)    `Dan rules|asks: … (relayed by Manager-Session-NNN)`, as before
+       a worker, lead seat, helper   `worker on [ap:S] writes: … (from worker on [ap:S], not Dan; reply with oc.sh
+                                     steer "[ap:P]" --sid cc-…)`  (--rules: only into its own helper)
+       a Manager's fork, other       `session ‹id› writes: …`; its --rules relays Dan's ruling as its Manager does
+       no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
+     The parse also reads the older non-ruling verb `asks` (histories and records written before `writes`).
      NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess). A worker
      target's message gets no reply clause from a Manager (a worker reaches no Manager). A conversation known not to
      be a Manager never borrows a Manager's stamp: --session is ignored (a program target) or refused (a Manager).
@@ -77,8 +79,8 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     · the current primary may steer any open sub-session, and a CLOSED one: the message tells it to reopen first
     · the only lockout: one primary steering another (an older primary is still a primary)
     · a Conductor, or a known non-Manager with no program (a Manager's fork, a Manager-direct quick worker), has a
-      sub-session's rights and only asks (--asks, at most MANAGER_CAP characters: put detail in a node, pass its
-      handle); workers, lead seats and helpers of a program are refused with the line that asks their Conductor
+      sub-session's rights and never rules (--asks only, at most MANAGER_CAP characters: put detail in a node, pass
+      its handle); workers, lead seats and helpers of a program are refused with the line that asks their Conductor
     · refused, nothing sent: a closed sub-session or an older primary steered by anyone else (a sub-session or
       Conductor is shown the exact command to steer the current Manager instead), a folded page, yourself, an unknown
       sender or target, a --session from a conversation known not to be a Manager (a borrowed stamp)
@@ -88,8 +90,8 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     is the current primary itself, never the inbox, from any sender (the halt watch's and the watch's escalation,
     whichever primary they belong to; none reachable → refused, the sender keeps the message). A Manager
     sender is the --session stamp (else .oc_config.json, which a sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
-    `Manager-Session-X asks: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
-    `Conductor -NNN of [ap:P] asks: … (from Conductor -NNN of [ap:P], not Dan; reply with oc.sh steer "[ap:P]")`;
+    `Manager-Session-X writes: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
+    `Conductor -NNN of [ap:P] writes: … (from Conductor -NNN of [ap:P], not Dan; reply with oc.sh steer "[ap:P]")`;
     --rules only relays an actual ruling of Dan's (`Dan rules: … (relayed by Manager-Session-X; …)`), --rules --under
     is the sender's own under that delegation. A number takes its most recently active conversation. Delivery and
     confirmation as above; --record lands in the target session's Dock (a sub-session: its sub-Dock); a non-Manager's
@@ -160,11 +162,14 @@ OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Cond
 )
 
 # The label grammar, one parse for every reader (the Manager App, oc_history.queued_origin): a message opens with
-# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels.
+# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels. The verb is
+# `rules` (authority) or WRITES (any other message: it assumes nothing about what the message is); the parse also
+# reads `asks`, the older spelling of the same non-ruling verb, so earlier histories and records still read.
+WRITES = "writes"
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+")
-LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>asks|rules)(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?"
-                        r"|Dan (?P<dan>asks|rules)): ")
+LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
+                        r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
 LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?), not Dan|relayed by (?P<relay>Manager-Session-\d{3,4}(?:-[a-z])?))"
                         r"(?:; reply with (?P<reply>[^)]*))?\)\s*$")
 WORKING_NOTES_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
@@ -217,13 +222,14 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
 #   id=oc_steer@compose,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one composer of the label grammar (LABEL_HEAD … LABEL_TAIL): sender None → a relay of Dan's, `Dan rules|asks: ‹text› (relayed by Manager-Session-NNN[; reply with …])`; else the sender speaking for itself, `SENDER asks|rules[, under [ap:X]]: ‹text› (from SENDER, not Dan[; reply with …])`. One space before the suffix for a one-line body, a blank line for a multi-line one; a worker target's reminder line sits just before the suffix.,
+#   comment=The one composer of the label grammar (LABEL_HEAD … LABEL_TAIL): sender None → a relay of Dan's, `Dan rules|writes: ‹text› (relayed by Manager-Session-NNN[; reply with …])`; else the sender speaking for itself, `SENDER writes|rules[, under [ap:X]]: ‹text› (from SENDER, not Dan[; reply with …])`. `rules` is a ruling; `writes` is any other message and assumes nothing about it. One space before the suffix for a one-line body, a blank line for a multi-line one; a worker target's reminder line sits just before the suffix.,
 # ]
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
             under: str | None = None, reply: str | None = None, reminder: str | None = None) -> str:
     """One message in the label grammar. `sender` None: Dan's word relayed by Manager-Session-`nnn`; else that sender's
-    own (`under`: the delegation a Manager rules under). `reply`: the oc.sh line that reaches the sender."""
-    verb = "rules" if rules else "asks"
+    own (`under`: the delegation a Manager rules under). `rules` False: WRITES, a message of any kind (a question,
+    information, an answer), never a ruling. `reply`: the oc.sh line that reaches the sender."""
+    verb = "rules" if rules else WRITES
     route = f"; reply with {reply}" if reply else ""
     if sender is None:
         prefix, suffix = f"Dan {verb}: ", f"(relayed by Manager-Session-{nnn}{route})"
@@ -243,7 +249,7 @@ def compose_manager(text: str, rules: bool, sender: str | None, reopen: str | No
                     reply: str | None = None, under: str | None = None) -> str:
     """A steer to a Manager session, labelled as the sender's and never as Dan's; a Manager's --rules relays an actual
     ruling of Dan's (--under: its own, under that delegation). A closed target's reopen instruction comes first; the
-    suffix says how to reply. `label`/`reply`: a non-Manager sender's (oc_managers.identity_of), which only asks."""
+    suffix says how to reply. `label`/`reply`: a non-Manager sender's (oc_managers.identity_of), which never rules."""
     body = f"{reopen}\n\n{text}" if reopen else text
     if label:
         return compose(body, False, None, sender=label, reply=reply)
@@ -266,16 +272,16 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
     kind = oc_managers.kind_of(who)
     if (kind in ("manager", "unknown", "session") and rules and not under) or (kind == "unknown"):
         return {"sender": None, "under": None, "reply": None, "reminder": WORKER_REMINDER,
-                "kind": f"Dan {'rules' if rules else 'asks'} · relayed by Manager-Session-{nnn}"}
+                "kind": f"Dan {'rules' if rules else WRITES} · relayed by Manager-Session-{nnn}"}
     if kind == "manager":
         sender = f"Manager-Session-{nnn}"
         return {"sender": sender, "under": under, "reply": None if to_worker else f"oc.sh steer --manager {nnn}",
                 "reminder": WORKER_REMINDER,
-                "kind": f"{sender} {'rules, under ' + under if under else 'asks'} · its own, not Dan's"}
+                "kind": f"{sender} {'rules, under ' + under if under else WRITES} · its own, not Dan's"}
     owner = kind in ("conductor", "worker", "lead seat")
     return {"sender": who["label"], "under": None, "reply": who.get("reply"),
             "reminder": OWNER_REMINDER if owner else WORKER_REMINDER,
-            "kind": f"{who['label']} {'rules' if rules else 'asks'} · its own, not Dan's"}
+            "kind": f"{who['label']} {'rules' if rules else WRITES} · its own, not Dan's"}
 
 
 def rules_refusal(who: dict | None, program: str | None, *, target_program: str | None = None,
@@ -289,15 +295,15 @@ def rules_refusal(who: dict | None, program: str | None, *, target_program: str 
         for other in (program, target_program):
             if other and oc_backend.ap_core(other) != mine:
                 return (f"{who['label']} rules only its own program's sessions, and this one belongs to {other}: "
-                        "ask instead (--asks)")
+                        "send it as a message instead (--asks)")
         return None
     if kind in ("worker", "lead seat"):
         if target_parent and target_parent == who.get("conversation"):
             return None
-        return (f"a {kind} rules no one but its own helper: ask instead (--asks), or ask your Conductor with "
-                f"`oc.sh ask \"{who.get('program') or '[ap:PROG]'}\" --max 540`")
+        return (f"a {kind} rules no one but its own helper: send it as a message instead (--asks), or ask your "
+                f"Conductor with `oc.sh ask \"{who.get('program') or '[ap:PROG]'}\" --max 540`")
     if kind == "helper":
-        return "a helper rules no one: ask instead (--asks)"
+        return "a helper rules no one: send it as a message instead (--asks)"
     return None
 
 
@@ -1022,7 +1028,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, `primary` = the current primary itself, never the inbox, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, asks only, at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, its warnings (several inboxes) in the header, `primary` = the current primary itself, never the inbox, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, never rules (`SENDER writes:`), at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
@@ -1074,7 +1080,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         return refused(why if not tid else note if rule is None else rule["why"], tid,
                        rule and rule["instead"], sender)
     if non and args.rules:
-        return refused(f"{who['label']} only asks a Manager (--asks): rulings come from Dan, through a Manager", tid)
+        return refused(f"{who['label']} never rules a Manager, so send it as a message (--asks): rulings come from "
+                       "Dan, through a Manager", tid)
     if non and len(text) > MANAGER_CAP:
         return refused(f"the message is {len(text):,} characters, and one from {who['label']} to a Manager is at most "
                        f"{MANAGER_CAP:,}: put the detail in a node and pass its handle", tid)
@@ -1105,11 +1112,11 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
     if non:
         message = compose_manager(text, False, None, label=who["label"], reply=who.get("reply"))
-        kind, record_name = (f"{who['label']} asks · its own, not Dan's",
+        kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
     else:
         message = compose_manager(text, args.rules, sender, reopen, under=under)
-        kind = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else 'asks'}"
+        kind = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
                 f" · from Manager-Session-{sender}")
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
     ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
@@ -1275,9 +1282,10 @@ def main() -> None:
     kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager, relays Dan's as "
                                                            "'Dan rules:' (with --under, its own); from a Conductor, its "
                                                            "own, to its program's sessions only")
-    kind.add_argument("--asks", action="store_true", help="a question or information (not authority), labelled as "
-                                                          "the sender's: 'Manager-Session-‹yours› asks:', 'Conductor "
-                                                          "-NNN of [ap:P] asks:', 'worker on [ap:S] asks:'")
+    kind.add_argument("--asks", "--writes", action="store_true",
+                      help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
+                           "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
+                           "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
     ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
                                                       "delegation X names, 'Manager-Session-‹yours› rules, under "
                                                       "[ap:X]:' (never Dan's)")
