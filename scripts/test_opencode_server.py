@@ -127,6 +127,15 @@ class ProxyTests(unittest.TestCase):
             s.restart_proxy(routed)
             self.assertEqual(run.call_args.args[0][-1], 'restart')
 
+    def test_warm_proxy_handoff_failure_is_propagated_without_a_native_service_action(self):
+        routed = {'providers': {'openai': {'settings': {'baseURL': 'http://127.0.0.1:29991/openai/v1'}}}}
+        with patch.object(s.subprocess, 'run') as run:
+            run.return_value.returncode, run.return_value.stdout, run.return_value.stderr = 75, 'FAILED handoff; existing proxy unchanged', ''
+            with self.assertRaisesRegex(RuntimeError, 'payload proxy failed to start'):
+                s.restart_proxy(routed)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][-1], 'restart')
+
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self):

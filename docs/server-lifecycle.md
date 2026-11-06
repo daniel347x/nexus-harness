@@ -74,23 +74,103 @@ worker invokes the warm script once after a short launch delay; it does not wait
 refuses only running OpenCode Managers; `--check` also verifies the native boot-resume path, ten-attempt limit and
 restart notice in the candidate source. No binary upgrade or restart is done by `--check`.
 
-**The proxy is left running by `--warm`.** Binary changes do not need a proxy change, and restarting it would
-needlessly interrupt streams and 429 backoffs. To activate **proxy code alone** with OpenCode sessions running:
+**The proxy is left running by OpenCode `--warm`.** Binary changes do not need a proxy change. To activate
+**proxy code alone** with OpenCode sessions running, after this revision is installed:
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh restart
 ```
 
-This independent restart has no fleet-idle check. It can cut an in-flight stream or 429 backoff; OpenCode continues
-an interrupted model response on its next step. It does not replace OpenCode or its sessions. There is no proxy
-overlap/drain protocol: proxy code activation is interruption-and-resume, not a seamless handoff.
+This independent restart has no fleet-idle/quiet check and does not replace OpenCode or its sessions. The successor
+receives a reference to the **same SO_REUSEPORT-enabled kernel listener/accept queue** over a local Unix FD handoff
+before the old acceptor retires. Queued connections, incomplete HTTP headers, streams and pre-byte retry/backoff
+remain admitted; the old process finishes them **without a drain deadline**. Main keeps serving until its watcher
+requests listener shutdown, then drains accepted calls and FIFO-flushes its observer. An aborted queued accept or
+another request's failed handler dispatch does not end unrelated admitted work or bypass that flush. No model timeout is changed.
 
-For response observation, the Manager chooses a quiet moment with no model streams or proxy backoffs in flight:
-install the metadata-only tap with `--activate` first (unchanged config: no reload), then restart the proxy
-separately. No OpenCode process replacement or `--warm` is needed. Verify plugin/proxy hashes and the new native
-generation, one fresh call and a later prepared call of a settled existing session, usage and `/_proxy/status`.
+**The one installing transition is different:** an already-running legacy listener has no handoff capability and
+was not bound with SO_REUSEPORT. The script explicitly prints `legacy stop/start`; that one transition can interrupt
+existing calls as the old implementation did. After Manager activation, later restarts print `handoff`. Do not claim
+that the currently running proxy has the new behavior before that installation. A bind/capability failure constructs
+no observer and leaves the healthy old instance untouched; a modern listener without its FD broker is not silently
+replaced by a distinct competing accept queue. `start` remains idempotent; `stop` drains every tracked generation
+without escalation/deadline. `status` lists current/draining PIDs and real listeners; `/_proxy/status` reports the
+answering `pid` and `listener_inode` (unchanged across a warm handoff).
+
+Observation snapshots are independent: `opencode-payload-proxy/stream-epochs/<proxy_epoch>.json` contains that
+writer's own unresolved rows, native checkpoint and positive foreign-resolution proofs. The old
+`stream-unresolved.json` remains readable. Foreign rows are not re-owned by successors, so a stale adoption cannot
+resurrect a positively resolved original. Short snapshot I/O transactions give coherent acknowledgement/proof
+release; no lifetime persistence lock waits for an old drain. Checkpoint v3 binds exact needed exchange keys to
+their retained native witnesses. Birth-time immutable descriptors and conservative per-need cursor selection include
+current live-only open/unresolved rows, avoiding somebody else's advanced EOF. Newly discovered durable or live needs
+may rewind, never advance, a cursor before certification, recovering witnesses previously skipped or pruned.
+Legacy uncertified needs require a qualified off-path read once; subsequent certified restarts skip unchanged bytes.
+Each living original epoch separately serves its current immutable physical/retry cells on a process-local Unix
+observation socket until its admitted calls finish. The answering successor polls these endpoints off-path, outside
+snapshot transactions, and publishes all drainers' exact current upstream attempts/backoffs through ordinary status
+and the shared info/boom/wait formatter. This observation-only channel reads no model socket, performs no native
+scan or disk transaction, and remains available when semantic/native enrichment blocks or its worker dies. It owns
+no foreign durable rows. The original worker publishes its endpoint identity before semantic/native startup, using
+no native cursor progress; neither listener startup nor status/relay paths wait for this original-authority write.
+Known duplicate typed provider witnesses participate in one ambiguity decision across
+original epochs, including reload; distinct witnesses and independent positive execution ends still resolve exactly.
+Checkpointed typed wire-competition dependencies outlive a resolved competitor's display row/final endpoint while
+an unresolved or pending decision needs them; they never re-own or resurrect that competitor's original stream.
+Proofs for live-discovered endings require an exact original-source acknowledgement, including through two-phase
+dead-owner compaction: an empty older snapshot may predate the admitted work and cannot release its positive proof.
+
+Immediately before that replacement starts, this lifecycle alone runs native-observation retention. It keeps seven
+days and the evidence-night epochs overlapping **2026-11-05T00:00Z–2026-11-07T00:00Z** (the whole epoch, permanently
+for this evidence review). An eligible epoch has only completed, durably checkpointed native files and every native
+writer PID is absent; a retired plugin generation, old mtime or “restart began” is not proof its process finished.
+Native read/checkpoint cycles hold shared cleanup leases; collection requires exclusive read exclusion and matching
+durable EOF coverage from **every live consuming proxy epoch**, including drainers. Unknown/legacy active readers
+keep evidence. A living proxy alone does not finish a native epoch or license collection. Unrelated byte EOF predating
+a newly final need is not its witness certificate. That candidate stays recoverable until off-path rewind/reduction
+durably carries the exact need/witness or positive proof; the same otherwise eligible raw epoch can then be deleted.
+Dead snapshot compaction
+applies positive exact-identity resolutions to source files durably before releasing their proof carriers; empty
+acknowledgement authorities remain, and no active epoch's snapshot is rewritten by another process.
+No retention runs on ordinary start/stop or while an observer ticks. A missing/lagging checkpoint or uncertain
+owner leaves evidence alone and prints one fixed-code observation warning; restart still proceeds. Successful
+collection adds no output beyond the lifecycle's one path line. Never clear native directories by hand while the
+proxy runs. Unresolved relay facts and needed scalar witnesses are not aged out; retention is not a hard disk cap
+or a policy for usage/request logs.
+
+This staged U2 also changes the metadata-only tap. After integration, the Manager installs it with
+`bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --activate`
+(unchanged config: no config reload), then separately performs the installing proxy restart shown above.
+The tap shares one process observer across locations. Its subscription transfers before an owning plugin scope is
+released; shared session/step/gap state and the actual generation/hash continue until the last attachment retires.
+Intake selects and admits scalars without waiting for off-path session identity lookup. Before scope return, an
+event-only private RPC marker crosses the same volatile bus and fences the old subscription's received backlog into
+scalar admission. Cleanup waits for that positive boundary, not a count, quiet interval, lookup, writer or native work;
+the marker is ephemeral and never retained as a native fact. The survivor was subscribed before this boundary.
+Next prepared-call headers name that actual observer, not necessarily the newest attaching module's file hash.
+A new global owner cannot remove pre-fix subscriptions already loaded without that owner. Normal plugin source
+hot-load must dispose those old scopes; `--activate` alone is not evidence that this happened at every loaded location.
+Offline scoped-disposal/module tests establish the new ownership behavior, not installed-binary hot-load success.
+Confirm the actual loaded generation/hash/state after installation; a real OpenCode process replacement under the
+existing Manager procedure is an alternative when old loaded ownership cannot be established, not a new unconditional
+`--warm` requirement or automatic restart. No worker installs, reloads or replaces the live process.
+Verify the answering PID/listener, plugin/proxy hashes, a fresh call and
+a later prepared call of a settled existing session, usage and `/_proxy/status`; a later warm restart keeps the
+same listener inode while its old calls finish.
 The proxy's relay alone reads responses; its off-path observer writes usage and exact relay-ending facts.
 Unbound exchanges say `native step binding unavailable`; observation never interrupts, retries or replays work.
+After activation, verify `observation.worker_state` is `observing`; normal post-restart success should add no
+observation line to info/boom/wait, while old unresolved endings retain their restart qualification. If the worker
+fails, `observation.worker_failure` and one proxy-log line give only exception type, fixed location and clock. The
+relay continues and stops feeding that failed consumer. Its live observation endpoint still exposes later exact
+physical endings through the successor while unrelated calls remain admitted; `observation.sources` and each
+affected row's `observer` attribute retain the failed source epoch/PID/type/location/clock. Unavailable observation
+IPC qualifies last facts rather than declaring healthy emptiness. A final failed-worker snapshot retains physical endings
+using only its last committed native cursor/witness bundle, never uncommitted native progress. Persistence marked
+`written` describes the last successful write, not continued parsing/native coverage. A legacy failure may have no
+recoverable cause/time. Do not count quiet after failure
+as a healthy no-failures window: begin a fresh evidence clock at the Manager's next chosen proxy activation after
+confirming the observer is running, and retain the earlier qualified evidence rather than claiming a stall cure.
 The historical stall's cause remains unproved until real post-activation evidence is reviewed. Rollback, if the
 Manager chooses it, restores known plugin/proxy file versions and uses these same separate installation boundaries;
 there is no automatic rollback or work replay.

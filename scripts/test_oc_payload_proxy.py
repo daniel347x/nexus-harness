@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import socket
 import threading
 import time
@@ -403,3 +404,256 @@ def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_in
     assert usage["status"] == 200 and usage["time"].endswith("Z") and usage["reasoning"] == {"effort": "medium"}
     assert records[0]["effort_after"] == "xhigh" and records[0]["effort_before"] == "medium"
     assert "usage" not in usage and "cancelled_before_end" not in usage and "body_head" not in usage
+
+
+def test_real_worker_death_discards_offers_without_changing_relay_bytes_or_end(monkeypatch, tmp_path, capsys):
+    """OS-15: kill the actual _run loop, not just a synchronous drain helper."""
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    entered, release = threading.Event(), threading.Event()
+    def fatal_tick():
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("SENTINEL_SECRET arbitrary exception/body/native-event text")
+    monkeypatch.setattr(store, "_tail_native", fatal_tick)
+    store.start()
+    try:
+        assert entered.wait(5)
+        store.offer("request", ("pending", b"ephemeral request", {}, "/openai/v1/responses"))
+        store.offer("chunk", (("pending", 1), b"ephemeral forwarded bytes"))
+        assert store.jobs.qsize() == 2
+        release.set(); store.worker.join(5)
+        assert not store.worker.is_alive() and store.health["worker_state"] == "failed"
+        chunks = [b'data: {"type":"response.in_progress"}\n\n'] * 4096 + [b'data: {"type":"response.completed"}\n\n']
+        relay, upstream, records = memory_relay(monkeypatch, store, chunks=chunks)
+        relay._forward()
+        assert relay.wfile.writes == [f"{len(b):X}\r\n".encode() + b + b"\r\n" for b in chunks] + [b"0\r\n\r\n"]
+        assert relay.wfile.flushes == len(chunks) + 1 and upstream.closed
+        assert store.jobs.qsize() == 0 and not store.parsers
+        state = store.snapshot("ses_memory")
+        fact = state["streams"][0]
+        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"] and fact["terminator_flushed"]
+        assert fact["upstream_bytes"] == fact["downstream_bytes"] == sum(map(len, chunks))
+        assert fact["exchange_id"] == records[0]["exchange_id"] and fact["unresolved"]
+        assert "observer_worker_error" in fact["coverage"] and state["observation"]["worker_state"] == "failed"
+        failure = store.health["worker_failure"]
+        assert failure["exception_type"] == "RuntimeError" and failure["location"] == "_run.native_read"
+        assert isinstance(failure["failed_at_ms"], int)
+        logged = json.loads(capsys.readouterr().err)
+        assert logged["coverage_code"] == "observer_worker_error" and logged["proxy_epoch"] == store.epoch
+        assert logged["exception_type"] == "RuntimeError" and logged["location"] == "_run.native_read"
+        assert "SENTINEL_SECRET" not in json.dumps(logged) and "traceback" not in logged
+        assert state["observation"]["worker_failure"] == failure
+        # A later invocation is accepted normally too; only enrichment offers stop.
+        later, _, _ = memory_relay(monkeypatch, store)
+        later._forward()
+        assert len(store.snapshot()["streams"]) == 2 and store.jobs.qsize() == 0
+    finally:
+        release.set(); store.stop(); store.worker.join(5)
+
+
+def test_pre_failure_offer_cannot_repopulate_the_replacement_dead_queue(monkeypatch, tmp_path, capsys):
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    in_tick, fail, saw_health, resume = (threading.Event() for _ in range(4))
+    def fatal():
+        in_tick.set(); assert fail.wait(5)
+        raise RuntimeError("SENTINEL_SECRET")
+    monkeypatch.setattr(store, "_tail_native", fatal)
+    class PausedHealth(dict):
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if key == "worker_state" and threading.current_thread().name == "offer-producer":
+                saw_health.set(); assert resume.wait(5)
+            return value
+    store.start(); assert in_tick.wait(5)
+    store.health = PausedHealth(store.health)
+    producer = threading.Thread(target=lambda: store.offer("chunk", (("owned", 1), b"ephemeral")), name="offer-producer")
+    producer.start(); assert saw_health.wait(5)
+    try:
+        fail.set(); store.worker.join(5)
+        assert not store.worker.is_alive() and store.health["worker_state"] == "failed"
+        resume.set(); producer.join(5)
+        assert not producer.is_alive() and store.jobs.qsize() == 0
+        assert "SENTINEL_SECRET" not in capsys.readouterr().err
+    finally:
+        fail.set(); resume.set(); producer.join(5); store.finish()
+
+
+@pytest.mark.parametrize("method,location", [("_load", "_run.load"), ("_reduce", "_run.native_reduce"),
+    ("_persist", "_run.persist"), ("_prune", "_run.prune")])
+def test_worker_failure_reports_content_free_type_location_and_clock(monkeypatch, tmp_path, capsys, method, location):
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    def fatal(*args):
+        raise TypeError("SENTINEL_SECRET body/event/exception text must not be logged")
+    monkeypatch.setattr(store, method, fatal)
+    store.start(); store.worker.join(5)
+    assert not store.worker.is_alive() and store.health["worker_state"] == "failed"
+    failure = store.snapshot()["observation"]["worker_failure"]
+    assert failure["exception_type"] == "TypeError" and failure["location"] == location
+    assert isinstance(failure["failed_at_ms"], int)
+    captured = capsys.readouterr()
+    assert captured.out == "" and "SENTINEL_SECRET" not in captured.err
+    logged = json.loads(captured.err)
+    assert set(logged) == {"schema", "source", "proxy_epoch", "proxy_pid", "coverage_code",
+                           "exception_type", "location", "failed_at_ms"}
+    for _ in range(100):
+        store.offer("chunk", (("failed", 1), b"ephemeral"))
+    assert store.jobs.qsize() == 0
+
+
+def test_retention_reader_lease_never_holds_up_relay_or_physical_status(monkeypatch, tmp_path):
+    import fcntl
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    store.native_root.mkdir(parents=True)
+    lease = (store.native_root / ".observation-readers.lock").open("a+b")
+    original = fcntl.flock
+    original(lease, fcntl.LOCK_EX)
+    entered, returned = threading.Event(), threading.Event()
+    def observed_lock(file, operation):
+        if operation == fcntl.LOCK_SH:
+            entered.set()
+        return original(file, operation)
+    monkeypatch.setattr(fcntl, "flock", observed_lock)
+    store.start()
+    assert entered.wait(5), "hold the actual worker at the collector's exclusion lease"
+    relay, upstream, _ = memory_relay(monkeypatch, store)
+    writer = relay.wfile
+    def forward():
+        relay._forward(); returned.set()
+    thread = threading.Thread(target=forward)
+    thread.start()
+    try:
+        assert returned.wait(5), "neither completion nor status may join a cleanup/reader lease"
+        fact = store.snapshot("ses_memory")["streams"][0]
+        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"] and fact["terminator_flushed"]
+        assert fact["unresolved"] and store.health["worker_state"] == "starting"
+        assert writer.writes[-1] == b"0\r\n\r\n" and upstream.closed
+    finally:
+        store.stop(); lease.close(); thread.join(5); store.worker.join(5)
+    assert not thread.is_alive() and not store.worker.is_alive()
+
+
+def test_normal_observer_start_tick_and_stop_print_nothing(monkeypatch, tmp_path, capsys):
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    ticked = threading.Event()
+    original = store._tail_native
+    def tick():
+        original(); ticked.set()
+    monkeypatch.setattr(store, "_tail_native", tick)
+    store.start()
+    try:
+        assert ticked.wait(5)
+    finally:
+        store.stop(); store.worker.join(5)
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == "" and store.health["worker_state"] == "retired"
+
+
+def test_fd_handoff_keeps_accept_queue_alive_across_eagain_to_old_close(monkeypatch, tmp_path):
+    """Deterministically put a fresh connection in the original prototype's close race."""
+    from test_proxy_handoff import free_port
+    address = ("127.0.0.1", free_port())
+    old = proxy.HandoffServer(address, proxy.Relay)
+    old.observation_store = proxy.ObservationStore(tmp_path / "old")
+    shared = socket.socket(fileno=os.dup(old.socket.fileno()))
+    new = proxy.HandoffServer(address, proxy.Relay, listener=shared)
+    new.observation_store = proxy.ObservationStore(tmp_path / "new")
+    assert os.fstat(old.socket.fileno()).st_ino == os.fstat(new.socket.fileno()).st_ino
+    empty, release = threading.Event(), threading.Event()
+    original = old.get_request
+    def after_empty():
+        try:
+            return original()
+        except BlockingIOError:
+            empty.set(); assert release.wait(5)
+            raise
+    monkeypatch.setattr(old, "get_request", after_empty)
+    drainer = threading.Thread(target=old.drain)
+    drainer.start(); assert empty.wait(5)
+    client = socket.create_connection(address, timeout=5)
+    client.sendall(b"GET /_proxy/status HTTP/1.1\r\nHost: private\r\nConnection: close\r\n\r\n")
+    server_thread = None
+    try:
+        # No acceptor is running. The connection is now queued AFTER old EAGAIN.
+        # Old close must leave it alive, because B holds the same kernel socket.
+        release.set()
+        until = time.monotonic() + 5
+        while old.socket.fileno() != -1 and time.monotonic() < until:
+            time.sleep(.01)
+        assert old.socket.fileno() == -1
+        server_thread = threading.Thread(target=lambda: new.serve_forever(poll_interval=.01))
+        server_thread.start()
+        from http.client import HTTPResponse
+        response = HTTPResponse(client); response.begin()
+        assert response.status == 200
+        assert json.loads(response.read())["observation"]["proxy_epoch"] == new.observation_store.epoch
+        response.close()
+    finally:
+        release.set(); client.close(); drainer.join(5)
+        if server_thread is not None:
+            new.shutdown(); server_thread.join(5)
+        new.server_close()
+        old.observation_store.finish(); new.observation_store.finish()
+    assert not drainer.is_alive()
+
+
+def test_accepted_socket_is_counted_before_delayed_handler_dispatch(monkeypatch, tmp_path):
+    from test_proxy_handoff import free_port
+    server = proxy.HandoffServer(("127.0.0.1", free_port()), proxy.Relay)
+    server.observation_store = proxy.ObservationStore(tmp_path / "state")
+    client = socket.create_connection(server.server_address, timeout=5)
+    client.sendall(b"GET /_proxy/status HTTP/1.1\r\nHost: private\r\nConnection: close\r\n\r\n")
+    request, address = server.get_request()
+    entered, release, drained = threading.Event(), threading.Event(), threading.Event()
+    original = server.process_request_thread
+    def delayed(request, address):
+        entered.set(); assert release.wait(5)
+        original(request, address)
+    monkeypatch.setattr(server, "process_request_thread", delayed)
+    server.process_request(request, address)
+    assert entered.wait(5) and server.active_connections == 1
+    def drain():
+        server.drain(); drained.set()
+    thread = threading.Thread(target=drain)
+    thread.start()
+    try:
+        assert not drained.wait(.35), "neither an empty accept queue nor the quiet glance can erase an admitted socket"
+        release.set()
+        from http.client import HTTPResponse
+        response = HTTPResponse(client); response.begin()
+        assert response.status == 200; response.read(); response.close()
+        assert drained.wait(5)
+    finally:
+        release.set(); client.close(); thread.join(5); server.server_close(); server.observation_store.finish()
+    assert server.active_connections == 0
+
+
+def test_dispatch_start_failure_releases_the_accepted_connection_count(monkeypatch):
+    from test_proxy_handoff import free_port
+    server = proxy.HandoffServer(("127.0.0.1", free_port()), proxy.Relay)
+    client = socket.create_connection(server.server_address, timeout=5)
+    request, address = server.get_request()
+    def cannot_start(self):
+        raise RuntimeError("injected dispatch failure")
+    monkeypatch.setattr(threading.Thread, "start", cannot_start)
+    try:
+        with pytest.raises(RuntimeError):
+            server.process_request(request, address)
+        assert server.active_connections == 0
+    finally:
+        request.close(); client.close(); server.server_close()
+
+
+def test_listener_broker_transfers_the_exact_live_kernel_socket(monkeypatch, tmp_path):
+    from test_proxy_handoff import free_port
+    monkeypatch.setattr(proxy, "STATE_DIR", tmp_path / "state")
+    server = proxy.HandoffServer(("127.0.0.1", free_port()), proxy.Relay)
+    broker = proxy.ListenerBroker(server).start()
+    received = None
+    try:
+        received = proxy.receive_listener(os.getpid(), *server.server_address)
+        assert os.fstat(received.fileno()).st_ino == os.fstat(server.socket.fileno()).st_ino
+        assert received.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT)
+    finally:
+        if received is not None:
+            received.close()
+        broker.stop(); server.server_close()

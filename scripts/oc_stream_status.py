@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 #   id=opc-stream@read_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One short read of the authoritative proxy status with explicit unavailable coverage; seat and boom share its exact-identity phase formatting without histories or work control.,
+#   comment=One short authoritative proxy status read with explicit unavailable coverage; shared formatting attributes failed local and draining observers by epoch type location and clock without histories or work control.,
 # ]
 def read_status(session=None, *, timeout=3):
     """One request, honoring OC_PROXY_URL for private probes; unavailable is not an empty/healthy inventory."""
@@ -120,13 +120,16 @@ def format_stream(stream):
     else:
         parts.append("native step binding unavailable")
     parts += ["relay end " + clock_text(stream.get("relay_end_at_ms")), "as of " + clock_text(stream.get("as_of_ms"))]
+    observer = stream.get("observer") or {}
+    if observer.get("worker_state") == "failed" or observer.get("coverage"):
+        parts.append(f"source epoch {observer.get('proxy_epoch', '?')} / pid {observer.get('proxy_pid', '?')} / observer {observer.get('worker_state', 'unknown')}")
     coverage = stream.get("coverage") or []
     parts += ["coverage " + (", ".join(coverage) if coverage else "observed"), "observation only"]
     return " · ".join(parts)
 
 
 def observation_lines(payload, session):
-    """Only unresolved endings reach info/boom/wait; old ones have no age filter."""
+    """Unresolved endings and source-attributed observer failures, never routine success."""
     payload = payload or {}
     result = [format_stream(s) for s in payload.get("streams", []) if isinstance(s, dict) and
               s.get("session_id") == session and s.get("unresolved") and s.get("relay_end_at_ms") is not None]
@@ -136,7 +139,24 @@ def observation_lines(payload, session):
     elif coverage.get("worker_state") not in ("observing", "starting") or coverage.get("coverage"):
         codes = coverage.get("coverage") or ["observer_" + str(coverage.get("worker_state") or "unavailable")]
         result.append("proxy observation unavailable/incomplete · coverage " + ", ".join(codes)
-                      + " · as of " + clock_text(coverage.get("as_of_ms")) + " · observation only")
+                       + " · as of " + clock_text(coverage.get("as_of_ms")) + " · observation only")
+        failure = coverage.get("worker_failure")
+        if isinstance(failure, dict):
+            result[-1] += (" · cause " + str(failure.get("exception_type", "unknown")) + " at " + str(failure.get("location", "unknown"))
+                           + " · failed " + clock_text(failure.get("failed_at_ms")))
+    if isinstance(coverage, dict):
+        for source in coverage.get("sources", []):
+            if source.get("session_ids") and session not in source["session_ids"]:
+                continue
+            if source.get("worker_state") != "failed" and not source.get("coverage"):
+                continue
+            result.append(f"proxy observer source epoch {source.get('proxy_epoch', '?')} / pid {source.get('proxy_pid', '?')}"
+                          + " unavailable/incomplete · coverage " + ", ".join(source.get("coverage") or ["observer_failed"])
+                          + " · as of " + clock_text(source.get("as_of_ms")) + " · observation only")
+            failure = source.get("worker_failure")
+            if isinstance(failure, dict):
+                result[-1] += (" · cause " + str(failure.get("exception_type", "unknown")) + " at " + str(failure.get("location", "unknown"))
+                               + " · failed " + clock_text(failure.get("failed_at_ms")))
     return result
 
 

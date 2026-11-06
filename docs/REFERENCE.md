@@ -60,7 +60,61 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `sha256-python-json-sort-keys-utf8-v1` (sorted compact Python JSON, UTF-8, full SHA-256), not comparable to legacy
   JS JSON.stringify/SHA-1 digests. The existing `per-tool` switch stays in that folder. Direct/bypassing provider
   calls still work without proxy accounting. Native scalar files live under `stream-native/<epoch>/<generation>.jsonl`;
-  the proxy persists qualified unresolved facts in `opencode-payload-proxy/stream-unresolved.json`, never replaying work.
+  each proxy epoch persists its original unresolved facts in `opencode-payload-proxy/stream-epochs/<proxy_epoch>.json`;
+  the legacy `stream-unresolved.json` remains readable. Foreign rows stay with their original authority; exact typed
+  resolution proofs survive until acknowledgement, never re-owning stale rows or replaying work. Snapshots use
+  epoch-unique temporary files and short off-path I/O transactions, not a lifetime handoff lock. Shutdown drains the
+  FIFO before its final native tail/reduce/persist, with no arbitrary worker-join cutoff.
+  The staged tap shares one process-native observer across plugin locations/module instances. Each location keeps
+  its own metadata hook; headers identify the actual shared observer generation/hash/state. Disposing its subscriber
+  context transfers the scoped subscription with shared session/step/gap state, not a second writer. Scalar intake
+  continues while off-path identity lookups wait; cleanup consumes an exact private ephemeral bus marker after the
+  old subscription's received backlog before returning its iterator. It waits for neither lookup nor writer. Only the last
+  attachment retires that generation. A new module can still attach to an older active observer; installing the file
+  alone does not prove old loaded subscriptions disappeared (see the lifecycle installation boundary).
+  During overlap, each original process also serves its current immutable relay/retry cells on a separate local
+  observation socket. Successors poll all living original epochs off-path, outside snapshot transactions; ordinary
+  status/formatters keep every drainer's exact current upstream attempt and backoff. This channel is not a second
+  durable authority and never reads a model response. The original worker publishes its endpoint identity before
+  semantic/native startup, without advancing a native cursor or making the listener/status wait for that write.
+  Known competing typed provider witnesses across the complete
+  authority union remain explicitly ambiguous, just as within one epoch; distinct witnesses still bind exactly and
+  an independent positive execution end can resolve ambiguous endings without resurrecting them on reload.
+  Checkpoints retain sufficient typed wire-competition scalars for pending/unresolved decisions even after a
+  competitor's resolved display row is pruned or its original retires; these dependencies own no foreign stream.
+  A positive resolution of a live-discovered ending stays durable until its original source explicitly acknowledges
+  that exact proof (or dead-owner compaction does so); an older empty snapshot may predate the admission, not resolve it.
+  A failed observer stops accepting enrichment offers and releases its queued request/response bytes; relay writes,
+  endings and status publication remain independent, including an ending after actual worker death while unrelated
+  old calls still drain. Failure status (`observation.worker_failure`, or source-attributed `observation.sources`
+  through a successor) and one proxy-log
+  JSON line name only the exception type, fixed worker location and failure clock, never an exception message,
+  traceback, body or event. A legacy failure without these facts has an unknown cause, not a recoverable traceback.
+  An unavailable live observation channel retains qualified last facts, not a healthy-empty view; durable final
+  original authorities and positive acknowledgements supersede cached live projections. Quiet after a failed
+  observer is not healthy-observer evidence. Healthy new work after a proxy restart prints no
+  observation line; retained unresolved rows keep their restart/evidence qualification, and genuine unavailability
+  still prints. Native file anomalies qualify their source generation, not every new session. Vanished source
+  cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v3 carries source qualifications
+  plus exact needed-key/witness certificates. Birth-time snapshot descriptors and conservative certified cursors
+   prevent another consumer's EOF from skipping needed closed steps; current live-only needs participate before
+   certification too. New durable/live foreign needs can rewind, never advance, a cursor. Legacy uncertified needs/
+   unscoped byte codes get a qualified off-path read, not global sticky coverage.
+  Native retention runs **only immediately before `oc_payload_proxy.sh restart` starts its replacement**, never on
+  an observer tick, ordinary start or stop: whole epochs older than seven days need dead native process owners,
+  matching durable EOF coverage for every live consuming proxy epoch, and exclusive native-read exclusion. Unknown
+  legacy readers/PID ownership retain evidence; a restart beginning does not prove a process/epoch finished.
+  Epochs overlapping **2026-11-05T00:00Z through 2026-11-07T00:00Z** are pinned for the unresolved evidence night,
+  even after seven days; long-lived epochs spanning it are kept whole. Unresolved relay facts and needed scalar
+  witnesses survive eligible native-file collection. Collection requires matching need/witness certificates for the
+  current coherent original needs, not an unrelated EOF predating their discovery. An uncertified newly final need
+  retains the raw candidate until off-path recovery/certification permits eligible deletion. Dead snapshot compaction
+  durably applies positive resolutions before releasing proof carriers and releases obsolete wire dependencies when
+  no current original need requires their scope. Active snapshot files are untouched and missing files are not resolution. Normal collection is silent;
+  unproved eligibility reports fixed observation-only codes without refusing restart. This is not a hard disk cap or
+  retention for usage/request logs. After one explicit installing `legacy stop/start`, proxy-only `restart` hands the
+  same kernel listener/accept queue to the successor and drains old streams/backoffs without a deadline; status adds
+  answering `pid` and stable `listener_inode`. Until Manager installation, old live behavior is unchanged.
 - `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
   Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
   For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of

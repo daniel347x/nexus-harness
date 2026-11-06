@@ -30,6 +30,16 @@ Exact exchange/attempt retry state and relay-ending facts are served at GET /_pr
 legacy sessions retry projection. The sole relay hands already-forwarded bytes off to stream_observation.py for
 Responses accounting and exact native-event observation. Observation never owns or controls a model connection.
 
+Proxy-code restart, after the one installing legacy stop/start, shares the SAME
+SO_REUSEPORT-enabled listening socket with its successor through a local Unix FD
+handoff. Keeping that socket alive preserves its accept queue even in the
+accept-EAGAIN/old-close race; two separately bound reuse-port queues do not.
+The retired process finishes every accepted stream/backoff without a deadline,
+then FIFO-flushes its independent observation epoch. Its separate content-free
+observation endpoint keeps current retry/physical facts visible through the
+successor even if enrichment blocks or dies; status never joins that reader.
+No model timeout changes.
+
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
   cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
                       /v1/messages bodies gets that explicit "ttl" (uniform, so Anthropic's mixed-TTL ordering rule never
@@ -69,7 +79,7 @@ Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.a
 """
 from __future__ import annotations
 
-import argparse, email.utils, hashlib, json, os, select, socket, ssl, sys, threading, time
+import argparse, array, email.utils, errno, hashlib, json, os, select, signal, socket, ssl, struct, sys, threading, time
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -77,7 +87,7 @@ from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from stream_observation import ObservationStore, observation_header
+from stream_observation import ObservationStore, observation_header, process_start_ticks
 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "opencode-payload-proxy"
 LOG_PATH = STATE_DIR / "requests.jsonl"
@@ -169,6 +179,7 @@ def parse_retry_after(headers) -> float | None:
 # ------------------------------------------------------------------------------------ retry state (for oc_seat wait)
 
 OBSERVATION: ObservationStore | None = None   # main owns startup; imports never start a worker or touch state files
+LISTENER_INODE = None
 
 
 def set_state(witness, **fields) -> None:
@@ -177,11 +188,11 @@ def set_state(witness, **fields) -> None:
 
 
 def status_payload(session: str | None, store=None) -> dict:
-    """Cheap joined snapshot; even a blocked observer cannot hide the relay's physical ending."""
+    """Cheap process/listener identity and published facts, never a disk read or observer join."""
     store = store or OBSERVATION
     state = store.snapshot(session) if store else {"schema": 2, "streams": [], "sessions": {},
                                                   "observation": {"worker_state": "unavailable", "coverage": ["observation_unavailable"]}}
-    return {"now": time.time(), "retry": FEATURES["retry"], **state}
+    return {"now": time.time(), "pid": os.getpid(), "listener_inode": LISTENER_INODE, "retry": FEATURES["retry"], **state}
 
 # ------------------------------------------------------------------------------------ transforms
 
@@ -519,33 +530,231 @@ class Relay(BaseHTTPRequestHandler):
     do_PUT = _forward
 
 # @beacon[
+#   id=opc-proxy@HandoffServer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Counts accepted sockets before dispatch and contains connection-local retirement faults while unrelated handlers drain without a deadline; shared listener FD ownership preserves the kernel accept queue.,
+# ]
+class HandoffServer(ThreadingHTTPServer):
+    """Accepted sockets outlive listener retirement and other connections' accept/dispatch faults."""
+    allow_reuse_port = True
+    daemon_threads = True
+
+    def __init__(self, address, handler, *, listener=None):
+        self.drain_condition = threading.Condition()
+        self.active_connections = 0
+        if listener is None:
+            super().__init__(address, handler)
+        else:
+            super().__init__(address, handler, bind_and_activate=False)
+            self.socket.close()
+            self.socket = listener
+            self.server_address = listener.getsockname()
+            self.server_name, self.server_port = self.server_address[:2]
+        # SCM_RIGHTS shares the file description, including O_NONBLOCK. Use it
+        # consistently in every accepting process; accepted model sockets remain
+        # blocking, with the relay's established upstream timeout unchanged.
+        self.socket.setblocking(False)
+
+    def get_request(self):
+        request, address = self.socket.accept()
+        request.setblocking(True)
+        return request, address
+
+    def process_request(self, request, client_address):
+        with self.drain_condition:
+            self.active_connections += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_done()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_done()
+
+    def _connection_done(self):
+        with self.drain_condition:
+            self.active_connections -= 1
+            self.drain_condition.notify_all()
+
+    def drain(self):
+        """Contain aborted accepts/failed dispatch, then finish every admitted handler.
+
+        As in the serving loop, a failed dispatch cleans only that request. Its
+        admission count was already released by process_request; unrelated work
+        still belongs here until its actual handler returns and main can flush
+        the observer FIFO. An aborted connection does not exhaust the queue.
+        """
+        while True:
+            try:
+                request, address = self.get_request()
+            except (InterruptedError, ConnectionAbortedError):
+                continue
+            except BlockingIOError:
+                break
+            try:
+                self.process_request(request, address)
+            except Exception:
+                self.shutdown_request(request)
+        # During handoff the successor owns this SAME socket. A connection that
+        # arrives after EAGAIN but before close stays queued for the successor,
+        # rather than being reset by closing a distinct reuse-port accept queue.
+        self.server_close()
+        while True:
+            with self.drain_condition:
+                while self.active_connections:
+                    self.drain_condition.wait()
+            time.sleep(.25)  # quiet glance, never a stream/backoff drain deadline
+            with self.drain_condition:
+                if not self.active_connections:
+                    return
+
+
+def listener_address(pid, port):
+    identity = hashlib.sha256((str(STATE_DIR.resolve()) + ":" + str(port)).encode()).hexdigest()
+    return "\0oc-proxy/" + identity + "/" + str(pid) + "/" + str(process_start_ticks(pid))
+
+
+# @beacon[
+#   id=opc-proxy@ListenerBroker,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Local same-user FD transfer keeps one kernel listener and accept queue alive across proxy generations; no model socket is read closed replayed or timed out by this control thread.,
+# ]
+class ListenerBroker:
+    """One process-local AF_UNIX control endpoint; no HTTP/admin or model-work path."""
+    def __init__(self, server):
+        self.listener = server.socket
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socket.bind(listener_address(os.getpid(), server.server_port))
+        self.socket.listen()
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="proxy-listener-fd", daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def _run(self):
+        while not self.stopped.is_set():
+            try:
+                if not select.select([self.socket], [], [], .05)[0]:
+                    continue
+                connection, _ = self.socket.accept()
+                with connection:
+                    _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    if uid == os.getuid():
+                        connection.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [self.listener.fileno()]))])
+            except OSError:
+                if self.stopped.is_set():
+                    break
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join()  # only a tiny local control sender/poll, never a model/observer join
+        self.socket.close()
+
+
+# @beacon[
+#   id=opc-proxy@receive_listener,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Before observer construction a successor verifies the exact old peer and receives its live listening FD; failed or legacy capability probes leave the old owner and observation state untouched.,
+# ]
+def receive_listener(pid, bind, port):
+    fds = array.array("i")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.connect(listener_address(pid, port))
+            peer, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if peer != pid or uid != os.getuid():
+                raise OSError("listener_peer_identity")
+            message, controls, _, _ = channel.recvmsg(1, socket.CMSG_SPACE(fds.itemsize))
+            for level, kind, data in controls:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+            if message != b"L" or len(fds) != 1:
+                raise OSError("listener_descriptor_unavailable")
+        os.set_inheritable(fds[0], False)
+        listener = socket.socket(fileno=fds.pop())
+        if listener.getsockname() != (bind, port) or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+            listener.close()
+            raise OSError("listener_address")
+        return listener
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+# @beacon[
 #   id=auto-beacon@main-8x8g,
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Starts the existing proxy and its one off-path observer with boot/code provenance and optional bounded raw-argument evidence; no observer join participates in relay finalization.,
+#   comment=Obtains a cold or shared listener before its one off-path observer with code provenance and optional bounded evidence; TERM drains admitted calls indefinitely before the FIFO final observation flush.,
 # ]
 def main() -> int:
-    """Serve the relay and its one observer, with optional evidence; never control native work."""
+    """Bind/receive first, then one observer with optional evidence; drain work without a deadline."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("OC_PROXY_PORT", "4097")))
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--upstream", default=os.environ.get("OC_PROXY_UPSTREAM", "https://api.anthropic.com"))
+    ap.add_argument("--handoff-pid", type=int)
     a = ap.parse_args()
-    global DEFAULT_UPSTREAM, OBSERVATION
+    global DEFAULT_UPSTREAM, OBSERVATION, LISTENER_INODE
     DEFAULT_UPSTREAM = a.upstream.rstrip("/")
+    listener = None
+    if a.handoff_pid is not None:
+        try:
+            listener = receive_listener(a.handoff_pid, a.bind, a.port)
+        except OSError:
+            # Capability, not tool/version, detection for the one installing
+            # transition. A modern listener without its FD broker is NOT silently
+            # replaced by a second independent reuse-port queue.
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                try:
+                    probe.bind((a.bind, a.port))
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        return errno.EADDRINUSE
+                    raise
+            print("[proxy] listener handoff unavailable; existing listener unchanged", file=sys.stderr, flush=True)
+            return 75
+    try:
+        srv = HandoffServer((a.bind, a.port), Relay, listener=listener)
+    except OSError as exc:
+        if listener is not None:
+            listener.close()
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        print("[proxy] address already in use", file=sys.stderr, flush=True)
+        return errno.EADDRINUSE
+    LISTENER_INODE = os.fstat(srv.socket.fileno()).st_ino
+    broker = ListenerBroker(srv).start()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    def watch_stop():
+        stop.wait(); srv.shutdown()
+    threading.Thread(target=watch_stop, name="proxy-shutdown", daemon=True).start()
     code_hash = hashlib.sha256(Path(__file__).read_bytes() + (HERE / "stream_observation.py").read_bytes()
                                + (HERE / "raw_argument_recorder.py").read_bytes()).hexdigest()
     OBSERVATION = ObservationStore(STATE_DIR, proxy_hash=code_hash, raw_arguments=FEATURES.get("raw_arguments")).start()
-    srv = ThreadingHTTPServer((a.bind, a.port), Relay)
     srv.observation_store = OBSERVATION
-    srv.daemon_threads = True
-    print(f"[proxy] oc_payload_proxy listening on http://{a.bind}:{a.port} → default {DEFAULT_UPSTREAM} + routes "
+    print(f"[proxy] oc_payload_proxy pid={os.getpid()} listening on http://{a.bind}:{a.port} → default {DEFAULT_UPSTREAM} + routes "
           f"{sorted(ROUTES)}  features={FEATURES}  log={LOG_PATH}", flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    if ready := os.environ.get("OC_PROXY_READY_FILE"):
+        Path(ready).write_text(str(os.getpid()), encoding="ascii")
+    srv.serve_forever(poll_interval=.05)  # main thread must remain responsive to process-directed TERM
+    broker.stop()
+    srv.drain()
+    OBSERVATION.finish()  # only process retirement, after every accepted relay returned; no cutoff
     return 0
 
 if __name__ == "__main__":

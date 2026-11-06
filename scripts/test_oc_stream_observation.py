@@ -515,13 +515,15 @@ def test_load_excludes_known_outside_projection_but_retains_unstamped_openai_res
             r["semantic"] = {"coverage": "outside_route_coverage"}
         if legacy_without_path:
             r.pop("path", None)
-    store.persist_path.write_text(json.dumps({"schema": 2, "streams": rows}))
+    store.legacy_path.write_text(json.dumps({"schema": 2, "streams": rows}))
     fresh = ObservationStore(tmp_path / "proxy"); fresh._load()
     kept = fresh.snapshot()["streams"]
     assert len(kept) == 1 and kept[0]["exchange_id"] == supported.base["exchange_id"]
     assert kept[0]["unresolved"] and kept[0]["native_step"] is None and kept[0]["provider_phase"] == "unknown"
     fresh._persist()
-    assert len(json.loads(fresh.persist_path.read_text())["streams"]) == 1
+    assert json.loads(fresh.persist_path.read_text())["streams"] == [], "a new epoch must not re-own the old unresolved row"
+    again = ObservationStore(tmp_path / "proxy"); again._load()
+    assert len(again.snapshot()["streams"]) == 1 and again.snapshot()["streams"][0]["exchange_id"] == supported.base["exchange_id"]
 
 
 def native_file(store, epoch, generation, facts, *, append=False):
@@ -584,7 +586,7 @@ def test_native_checkpoint_reads_only_appended_or_new_bytes_and_matches_full_rea
     full = ObservationStore(tmp_path / "full", native_root=store.native_root, clock=lambda: now)
     # A full-read control starts with the same retained projection, no cursors.
     projection = json.loads(store.persist_path.read_text()); projection.pop("native_checkpoint", None)
-    full.state_dir.mkdir(); full.persist_path.write_text(json.dumps(projection))
+    full.state_dir.mkdir(); full.legacy_path.write_text(json.dumps(projection))
     full._load(); full._tail_native(); full._reduce()
     opened, reads = count_native_reads(monkeypatch, store.native_root)
     resumed = ObservationStore(tmp_path / "proxy", clock=lambda: now)
@@ -602,7 +604,7 @@ def test_native_checkpoint_reads_only_appended_or_new_bytes_and_matches_full_rea
         [{**native(still_open, "step.streamed", 3), "observation_seq": 3}], append=True)
     resumed._tail_native(); resumed._reduce(); resumed._persist()
     assert opened == [bound_file] and sum(n for _, n in reads) == len(later)
-    assert not resumed.snapshot()["streams"] and resumed.health["coverage"] == ["proxy_restart_coverage_gap"]
+    assert not resumed.snapshot()["streams"] and resumed.health["coverage"] == []
 
 
 @pytest.mark.parametrize("rewrite", ["replace", "truncate", "same_size"])
@@ -627,8 +629,33 @@ def test_native_checkpoint_keeps_replacement_and_sequence_witnesses(monkeypatch,
         import os
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
     resumed._tail_native(); resumed._reduce()
-    assert "native_file_replaced" in resumed.health["coverage"]
-    if rewrite == "same_size": assert "native_file_gap" in resumed.health["coverage"]
+    assert resumed.health["coverage"] == [], "a source replacement is not a global observer failure"
+    assert "native_file_replaced" in resumed.native_files[path]["coverage"]
+    if rewrite == "same_size": assert "native_file_gap" in resumed.native_files[path]["coverage"]
+
+
+@pytest.mark.parametrize("rewrite", ["replace", "same_size"])
+def test_current_file_witness_avoids_replaying_obsolete_snapshot_versions(monkeypatch, tmp_path, rewrite):
+    """A known replacement is reread once, not once per surviving old authority."""
+    store = ObservationStore(tmp_path / "proxy")
+    epoch, generation = str(uuid.uuid4()), str(uuid.uuid4())
+    path, payload = native_file(store, epoch, generation, [{"type": "observation.generation.started", "observation_seq": 1}])
+    store._tail_native(); store._persist()
+    if rewrite == "replace":
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(payload); replacement.replace(path)
+    else:
+        before = path.stat()
+        path.write_bytes(payload.replace(b'"observation_seq": 1', b'"observation_seq": 9'))
+        import os
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+    current = ObservationStore(store.state_dir); current._load(); current._tail_native(); current._persist()
+    assert "native_file_replaced" in current.native_files[path]["coverage"]
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    fresh = ObservationStore(store.state_dir); fresh._load(); fresh._tail_native(); fresh._reduce()
+    assert fresh.native_files[path]["offset"] == path.stat().st_size and not opened and not reads
+    assert fresh.native_generations[(epoch, generation)]["evidence_gap"] is True, "cache recovery is not evidence healing"
+    assert fresh.health["coverage"] == []
 
 
 def test_checkpoint_preserves_inflight_native_attempt_even_before_exchange_arrives(monkeypatch, tmp_path):
@@ -647,7 +674,7 @@ def test_checkpoint_preserves_inflight_native_attempt_even_before_exchange_arriv
     w = exchange(resumed, headers, data=frame("response.output_item.added", item={
         "id": "fc_inflight", "type": "function_call", "call_id": "call_inflight"}))
     assert row(resumed, w)["native_attempt"] == {"start_event_id": "evt_1", "start_seq": 1}
-    assert row(resumed, w)["provider_phase"] == "open" and resumed.health["coverage"] == ["proxy_restart_coverage_gap"]
+    assert row(resumed, w)["provider_phase"] == "open" and resumed.health["coverage"] == []
 
 
 def test_native_checkpoint_partial_line_and_failed_atomic_write_resume_from_last_commit(monkeypatch, tmp_path):
@@ -720,12 +747,19 @@ def test_restart_drops_prior_io_qualifications_and_missing_cursors_across_two_re
         store._tail_native(); store._reduce()
         old_code = "native_reader_error"
     if old_code:
-        assert old_code in store.health["coverage"], "OS-06 in-store stickiness is deliberately unchanged"
+        assert old_code not in store.health["coverage"], "OS-06/17 replace global, in-store stickiness with source scope"
+        if prior_failure == "removed_while_running":
+            assert old_file not in store.native_files and store.native_generations[(old_epoch, old_gen)]["evidence_gap"]
+        elif prior_failure == "reader_error":
+            assert old_code not in store.native_files[current_file]["coverage"], "the successful retry consumed every byte"
+        elif prior_failure == "replaced":
+            assert old_code in store.native_files[old_file]["coverage"]
     store._persist()
     saved = json.loads(store.persist_path.read_text())
     # Load even a checkpoint produced by the earlier implementation, not only new writes.
     if old_code:
-        saved["native_checkpoint"]["coverage"].append(old_code)
+        saved["native_checkpoint"]["version"] = 1
+        saved["native_checkpoint"]["coverage"] = [old_code]
         store.persist_path.write_text(json.dumps(saved))
     native_file(store, epoch, generation, [{**native(retained, "step.streamed", 3), "observation_seq": seq}], append=True)
     seq += 1
@@ -738,7 +772,7 @@ def test_restart_drops_prior_io_qualifications_and_missing_cursors_across_two_re
     # A projection-only full-read control uses the same exact native facts.
     full = ObservationStore(tmp_path / "full", native_root=root, clock=lambda: now)
     projection = json.loads(store.persist_path.read_text()); projection.pop("native_checkpoint")
-    full.state_dir.mkdir(); full.persist_path.write_text(json.dumps(projection))
+    full.state_dir.mkdir(); full.legacy_path.write_text(json.dumps(projection))
     full._load(); full._tail_native(); full._reduce()
     assert full.snapshot()["streams"] == resumed.snapshot()["streams"]
     for round_number, active in enumerate((resumed, None), 1):
@@ -765,18 +799,108 @@ def test_restart_drops_prior_io_qualifications_and_missing_cursors_across_two_re
             assert not any(old_epoch in cursor["path"] for cursor in checkpoint["files"])
 
 
-def test_checkpoint_carries_only_byte_derived_native_file_codes_even_from_old_state(tmp_path):
-    """WO-R2-1 allowlist is enforced both when writing and when loading old checkpoints."""
+@pytest.mark.parametrize("code", ["native_file_gap", "native_file_invalid"])
+def test_checkpoint_recovers_legacy_global_byte_codes_as_file_scoped_evidence(monkeypatch, tmp_path, code):
+    """OS-17: legacy global codes require one full read, not indefinite global poisoning."""
     store = ObservationStore(tmp_path / "proxy")
-    byte_codes = {"native_file_gap", "native_file_invalid"}
-    transient_codes = {"native_file_missing", "native_file_replaced", "native_reader_error"}
-    for code in byte_codes | transient_codes:
-        store._health_error(code)
-    store._persist()
+    epoch, generation, healthy_gen = (str(uuid.uuid4()) for _ in range(3))
+    path, _ = native_file(store, epoch, generation, [{"type": "observation.generation.started", "observation_seq": 1}])
+    with path.open("ab") as file:
+        file.write(b'{invalid\n' if code.endswith("invalid") else (json.dumps({"schema": 2, "native_epoch": epoch,
+            "plugin_generation": generation, "type": "observation.generation.started", "observation_seq": 3}) + "\n").encode())
+    healthy, _ = native_file(store, epoch, healthy_gen, [{"type": "observation.generation.started", "observation_seq": 1}])
+    store._tail_native(); store._persist()
     data = json.loads(store.persist_path.read_text())
-    assert set(data["native_checkpoint"]["coverage"]) == byte_codes
-    data["native_checkpoint"]["coverage"] = sorted(byte_codes | transient_codes)
+    data["native_checkpoint"]["version"] = 1
+    data["native_checkpoint"]["coverage"] = [code, "native_reader_error"]
+    for cursor in data["native_checkpoint"]["files"]:
+        cursor.pop("coverage", None)
     store.persist_path.write_text(json.dumps(data))
-    fresh = ObservationStore(tmp_path / "proxy"); fresh._load(); fresh._persist()
-    assert set(fresh.health["coverage"]) & (byte_codes | transient_codes) == byte_codes
-    assert set(json.loads(fresh.persist_path.read_text())["native_checkpoint"]["coverage"]) == byte_codes
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    fresh = ObservationStore(tmp_path / "proxy"); fresh._load(); fresh._tail_native(); fresh._persist()
+    assert set(opened) == {path, healthy} and sum(n for _, n in reads) == path.stat().st_size + healthy.stat().st_size
+    assert fresh.health["coverage"] == [] and fresh.native_files[path]["coverage"] == [code]
+    assert fresh.native_files[healthy]["coverage"] == []
+    checkpoint = json.loads(fresh.persist_path.read_text())["native_checkpoint"]
+    assert checkpoint["version"] == 3 and "coverage" not in checkpoint
+    opened.clear(); reads.clear()
+    again = ObservationStore(tmp_path / "proxy"); again._load(); again._tail_native()
+    assert not opened and not reads and again.native_files[path]["coverage"] == [code]
+
+
+@pytest.mark.parametrize("anomaly", ["gap", "invalid", "missing", "read_error", "replace"])
+@pytest.mark.parametrize("same_epoch", [False, True])
+def test_file_anomaly_qualifies_its_evidence_without_blinding_new_work(monkeypatch, tmp_path, anomaly, same_epoch):
+    store = ObservationStore(tmp_path / "proxy")
+    old = exchange(store, data=frame("response.output_item.added", item={"type": "function_call", "id": "fc_old", "call_id": "call_old"}))
+    path, payload = native_file(store, old.base["native_epoch"], old.base["plugin_generation"], [
+        {**native(old, "step.started", 1), "observation_seq": 1},
+        {**native(old, "tool.input.started", 2, provider_call_id="call_old"), "observation_seq": 2}])
+    store._tail_native(); store._reduce()
+    assert row(store, old)["native_step"] and row(store, old)["provider_phase"] == "open"
+    healthy = exchange(store, metadata(epoch=old.base["native_epoch"] if same_epoch else None), session="ses_new",
+        data=frame("response.completed", response={"id": "resp_new"}))
+    healthy_path, _ = native_file(store, healthy.base["native_epoch"], healthy.base["plugin_generation"], [
+        {**native(healthy, "step.started", 1, mid="msg_new", event_id="evt_new_start"), "observation_seq": 1},
+        {**native(healthy, "step.ended", 2, mid="msg_new", event_id="evt_new_end", response_id="resp_new"), "observation_seq": 2}])
+    if anomaly == "missing":
+        path.unlink()
+    elif anomaly == "replace":
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(payload); replacement.replace(path)
+    else:
+        with path.open("ab") as file:
+            file.write(b'not-json\n' if anomaly == "invalid" else (json.dumps({**native(old, "step.streamed", 3),
+                "observation_seq": 4 if anomaly == "gap" else 3}) + "\n").encode())
+    original = Path.open
+    def fail_old(path_, *args, **kwargs):
+        if anomaly == "read_error" and path_ == path and args and args[0] == "rb":
+            raise PermissionError("injected unreadable old source")
+        return original(path_, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_old)
+        store._tail_native(); store._reduce()
+    bad = row(store, old)
+    code = {"gap": "native_file_gap", "invalid": "native_file_invalid", "missing": "native_evidence_unavailable",
+            "read_error": "native_reader_error", "replace": "native_file_replaced"}[anomaly]
+    good = row(store, healthy)
+    assert good["native_step"]["assistant_message_id"] == "msg_new" and good["resolved_by"] == "native_provider_return"
+    assert not good["unresolved"] and good["provider_phase"] == "returned" and good["coverage"] == []
+    assert bad["unresolved"] and bad["provider_phase"] == "unknown" and code in bad["coverage"]
+    assert "native_binding_coverage_gap" in bad["coverage"]
+    assert store.health["coverage"] == [] and store.native_files[healthy_path]["coverage"] == []
+    if anomaly == "read_error":
+        store._tail_native(); store._reduce()
+        assert not row(store, old)["unresolved"] and "native_reader_error" not in row(store, old)["coverage"]
+
+
+@pytest.mark.parametrize("code", ["native_file_gap", "native_file_invalid"])
+@pytest.mark.parametrize("remove_while_running", [False, True])
+def test_vanished_file_codes_clear_without_healing_affected_retained_facts(tmp_path, code, remove_while_running):
+    store = ObservationStore(tmp_path / "proxy")
+    old = exchange(store, data=frame("response.output_item.added", item={"type": "function_call", "id": "fc", "call_id": "call"}))
+    path, _ = native_file(store, old.base["native_epoch"], old.base["plugin_generation"], [
+        {**native(old, "step.started", 1), "observation_seq": 1},
+        {**native(old, "tool.input.started", 2, provider_call_id="call"), "observation_seq": 2}])
+    store._tail_native(); store._reduce()
+    with path.open("ab") as file:
+        file.write(b'invalid\n' if code.endswith("invalid") else (json.dumps({**native(old, "step.streamed", 3), "observation_seq": 4}) + "\n").encode())
+    store._tail_native(); store._reduce(); store._persist()
+    before = ObservationStore(tmp_path / "proxy"); before._load(); before._tail_native(); before._reduce()
+    assert before.snapshot()["streams"][0]["unresolved"]
+    path.unlink()
+    if remove_while_running:
+        before._tail_native(); before._reduce(); before._persist()
+    after = ObservationStore(tmp_path / "proxy"); after._load(); after._tail_native(); after._reduce(); after._persist()
+    assert after.health["coverage"] == [], "a vanished file's byte-derived code must not cross another restart globally"
+    affected = after.snapshot()["streams"][0]
+    assert affected["unresolved"] and affected["provider_phase"] == "unknown" and code in affected["coverage"]
+    assert "native_evidence_unavailable" in affected["coverage"] and path not in after.native_files
+    saved = json.loads(after.persist_path.read_text())
+    assert not saved["native_checkpoint"]["files"] and "coverage" not in saved["native_checkpoint"]
+    fresh = exchange(after, session="ses_new", data=frame("response.completed", response={"id": "resp_new"}))
+    for event in (native(fresh, "step.started", 1, event_id="evt_fresh_start"),
+                  native(fresh, "step.ended", 2, event_id="evt_fresh_end", response_id="resp_new")):
+        after.native_fact(event)
+    after._reduce()
+    assert not row(after, fresh)["unresolved"] and row(after, fresh)["coverage"] == []
