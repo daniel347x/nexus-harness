@@ -6,12 +6,14 @@ from unittest.mock import patch
 import pytest
 
 import run_browser_checks as runner
+import run_browser_suite as named_runner
 
 
 PHONE_NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers')
 
 
-def run_phone_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true', failed=0, exit_code=0):
+def run_phone_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true', failed=0, exit_code=0,
+                      entry_point=runner):
     """Supply the existing driver's JSON/DOM artifacts at the subprocess boundary."""
     receipt = tmp_path / 'receipts'
     receipt.mkdir()
@@ -27,19 +29,20 @@ def run_phone_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true
         (receipt / (suite + '.dom')).write_text(dom)
         return subprocess.CompletedProcess(command, exit_code, stdout=dom.encode(), stderr=b'')
 
-    args = ['run_browser_checks.py', '--receipt-dir', str(receipt), '--suite', suite]
+    args = (['run_browser_checks.py', '--receipt-dir', str(receipt), '--suite', suite]
+            if entry_point is runner else ['run_browser_suite.py', '--receipt-dir', str(receipt), suite])
     if real_time_markdown:
         args.append('--real-time-markdown')
     with patch('sys.argv', args), \
-            patch.object(runner, 'receipt_dir', return_value=receipt), \
-            patch.object(runner, 'chrome_profile') as chrome_profile, \
-            patch.object(runner, 'sweep_profiles'), patch.object(runner, 'check_nexus_md'), \
-            patch.object(runner.http.server, 'ThreadingHTTPServer') as server, \
-            patch.object(runner.threading, 'Thread'), patch.object(runner.time, 'sleep'), \
-            patch.object(runner.subprocess, 'run', side_effect=observe) as process:
+            patch.object(entry_point, 'receipt_dir', return_value=receipt), \
+            patch.object(entry_point, 'chrome_profile') as chrome_profile, \
+            patch.object(entry_point, 'sweep_profiles'), patch.object(entry_point, 'check_nexus_md'), \
+            patch.object(entry_point.http.server, 'ThreadingHTTPServer') as server, \
+            patch.object(entry_point.threading, 'Thread'), patch.object(entry_point.time, 'sleep'), \
+            patch.object(entry_point.subprocess, 'run', side_effect=observe) as process:
         server.return_value.server_port = 12345
         chrome_profile.return_value.__enter__.return_value = profile
-        outcome = runner.main()
+        outcome = entry_point.main()
         server.return_value.shutdown.assert_called_once()
         server.return_value.server_close.assert_called_once()
         chrome_profile.return_value.__exit__.assert_called_once()
@@ -64,15 +67,34 @@ def test_native_dialog_fixtures_use_real_frames(tmp_path, suite, real_time_markd
 
 
 @pytest.mark.parametrize('suite', PHONE_NATIVE_DIALOG_SUITES)
+@pytest.mark.parametrize('entry_point', [runner, named_runner], ids=['policy', 'named'])
 @pytest.mark.parametrize('marker,failed,exit_code', [
     ('false', 0, 0),  # OpenCode's caught wait exception has zero false assertions.
     ('', 0, 0),       # A positive prefix is not a completed fixture.
     ('true', 1, 0),
     ('true', 0, 1),
 ])
-def test_native_dialog_fixtures_keep_completion_and_failure_reporting(tmp_path, suite, marker, failed, exit_code):
-    outcome, _, results = run_phone_fixture(tmp_path, suite, marker=marker, failed=failed, exit_code=exit_code)
+def test_native_dialog_fixtures_keep_completion_and_failure_reporting(tmp_path, suite, entry_point,
+                                                                    marker, failed, exit_code):
+    outcome, _, results = run_phone_fixture(tmp_path, suite, marker=marker, failed=failed, exit_code=exit_code,
+                                          entry_point=entry_point)
     assert outcome == 1
     assert results[0]['passed'] is False
     assert results[0]['checks'] == 14
     assert results[0]['failures'] == failed
+
+
+@pytest.mark.parametrize('suite', PHONE_NATIVE_DIALOG_SUITES)
+def test_named_native_dialog_fixtures_accept_true_completion(tmp_path, suite):
+    outcome, call, results = run_phone_fixture(tmp_path, suite, entry_point=named_runner)
+    command = call.args[0]
+    assert command[0] == '/mnt/c/Program Files/nodejs/node.exe'
+    assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
+    assert command[2] == f'http://127.0.0.1:12345/transcription-pane/tests/{suite}.html'
+    assert command[-1] == suite  # The driver retains its existing default observation horizon.
+    assert call.kwargs['timeout'] == 45
+    assert not any('--virtual-time-budget' in arg for arg in command)
+    assert outcome == 0
+    assert results[0]['suite'] == suite
+    assert results[0]['passed'] is True
+    assert results[0]['checks'] == 14
