@@ -137,13 +137,13 @@ function createSendCue(box, win=box.ownerDocument?.defaultView || globalThis) {
 //   id=opc-pane@confirmHeldSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Presentation-only held-Send explanation shared by desktop and phone: exact identity and reason, local-release consequences, then Dan's I checked disposition or Keep waiting. Native modal focus/Escape and thumb-sized buttons; no timer, transport, receipt mutation or ordinary-Send confirmation.,
+//   comment=Presentation-only held-Send explanation shared by desktop and phone: exact identity, plain-language unconfirmed-delivery reason plus receipt detail, local-release consequences, then Dan's I checked disposition or Keep waiting. Native modal focus/Escape and thumb-sized buttons; no timer, transport, receipt mutation or ordinary-Send confirmation.,
 // ]
 function confirmHeldSend({identity,reason}, doc=document) {
   const dialog=doc.createElement('dialog'); dialog.className='pane-held-send-dialog';
   const title=doc.createElement('h2'), who=doc.createElement('p'), why=doc.createElement('p'), consequence=doc.createElement('p'), actions=doc.createElement('div');
   title.id='pane-held-send-title'; title.textContent='Release held Send?';
-  who.textContent=identity; why.textContent='Why it is held: '+reason;
+  who.textContent=identity; why.textContent='Why it is held: delivery of this exact message is not yet confirmed. '+reason;
   consequence.id='pane-held-send-consequence';
   consequence.textContent='Check the conversation to see whether this message arrived. Release removes only this browser’s hold: it does not cancel host work or resend this message. The exact original and any receipts stay retained. Your next deliberate Send is a new message.';
   const keep=doc.createElement('button'), release=doc.createElement('button');

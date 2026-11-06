@@ -156,7 +156,7 @@
       await tap(button);
       let dialog=d.querySelector('.pane-held-send-dialog');
       check(label+' · trusted click/tap opens full identity, reason and honest local-release explanation '+JSON.stringify({open:dialog?.open,text:dialog?.textContent,focus:d.activeElement?.outerHTML?.slice(0,200),trusted:fx.trusted.slice(-2),errors:fx.errors}),dialog?.open&&dialog.textContent.includes(operationId)&&
-        dialog.textContent.includes(backend==='claude'?native.executionId:sid)&&dialog.textContent.includes('Why it is held:')&&
+        dialog.textContent.includes(backend==='claude'?native.executionId:sid)&&dialog.textContent.includes('Why it is held: delivery of this exact message is not yet confirmed.')&&
         dialog.textContent.includes('does not cancel host work or resend')&&dialog.textContent.includes('exact original')&&dialog.contains(d.activeElement));
       await tap(dialog.querySelector('button'));
       check(label+' · Keep waiting changes no journal/POST/draft',sendButton().disabled&&fx.posts.length===before+1&&box.value===text&&
