@@ -464,6 +464,12 @@ const opcViewHistory = (() => {
       const area = $('roots-list')?.querySelector?.('textarea');
       area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
     }
+    // @beacon[
+    //   id=opc-pane@viewRootNoteSave,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Saves a Recent-root note's captured key and full submitted text through the existing ordered writer. A successful ACK settles only that same unchanged inline edit; newer input or a different edit keeps its textarea and focus. The separate saved-view branch remains independent.,
+    // ]
     async function saveNote(editing = outer.editing) {
       if (!editing) return false;
       if (editing.saved) {
@@ -472,10 +478,16 @@ const opcViewHistory = (() => {
         if (ok && outer.editing === editing) outer.editing = null;
         paintPanel(!!ok); return !!ok;
       }
+      // Capture this Save before any await; the inline input listener can keep changing the edit object meanwhile.
+      const {key, text} = editing;
       // A note on the root on screen before its visit was answered: listed first, then noted.
-      if (!outer.list.some(c => c.key === editing.key)) { const snap = snapshot(); if (snap?.key === editing.key) await writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
-      const reply = await writeOuter({op: 'note', key: editing.key, note: editing.text});
-      if (reply?.ok !== false && reply?.data?.schemaVersion === 1) { if (outer.editing === editing) outer.editing = null; paintPanel(true); return true; }
+      if (!outer.list.some(c => c.key === key)) { const snap = snapshot(); if (snap?.key === key) await writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
+      const reply = await writeOuter({op: 'note', key, note: text});
+      if (reply?.ok !== false && reply?.data?.schemaVersion === 1) {
+        const settled = outer.editing === editing && editing.text === text;
+        if (settled) outer.editing = null;
+        paintPanel(settled); return true;
+      }
       paintPanel(); return false;
     }
     function cancelNote() { outer.editing = null; paintPanel(true); }
@@ -733,7 +745,7 @@ const opcViewHistory = (() => {
       area.rows = 3; area.maxLength = NOTE_MAX; area.value = outer.editing.text;
       area.setAttribute('aria-label', outer.editing.saved ? 'Your note on this saved view' : 'Your note on this root');
       area.placeholder = 'Why this root matters (the grouped screenshots, the bake-off, …)';
-      area.addEventListener('input', () => { if (outer.editing) outer.editing.text = area.value; });
+      area.addEventListener('input', () => { if (outer.editing) { outer.editing.text = area.value; paintPanel(); } });
       const save = el('button', 'g-go', 'Save note'), cancel = el('button', null, 'Cancel');
       save.type = cancel.type = 'button'; save.dataset.act = 'save'; cancel.dataset.act = 'cancel';
       row.append(save, cancel); box.append(area, row);
@@ -793,8 +805,8 @@ const opcViewHistory = (() => {
       return box;
     }
     const cardWords = c => { const t = rootText(c.root, false); return [c.root.name, c.root.description, t.title, t.sub, t.source, digText(c), c.note].join('\n').toLowerCase(); };
-    // force: rebuild the cards even while a note is being typed (only Save, Cancel or the filter do that); otherwise a
-    // note in progress keeps its box, and only the head, status and limit change under the finger.
+    // force: rebuild the cards on an unchanged Save settling, Cancel or an explicit list change; otherwise a note in
+    // progress keeps its box/focus/caret. Input and ACKs update status against the stored note, not the unsaved buffer.
     function paintPanel(force = false) {
       const list = $('roots-list'); if (!list) return;
       const only = savedMode(), all = only ? savedCards() : cards(), q = outer.filter.trim().toLowerCase(), shown = q ? all.filter(c => cardWords(c).includes(q)) : all;
@@ -813,9 +825,10 @@ const opcViewHistory = (() => {
           : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.' : '';
         return;
       }
+      const unsaved = outer.editing && !outer.editing.saved && outer.editing.text !== (outer.list.find(c => c.key === outer.editing.key)?.note || '');
       $('roots-status').textContent = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart). Until then View keeps only the inner history, as before.'
         : outer.status === 'loading' && !all.length ? 'Reading Recent roots…' : outer.error ? '⚠ ' + outer.error
-        : outer.note ? outer.note : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.' : !all.length ? 'No roots yet: whatever you open in View lands here.' : '';
+        : outer.note ? outer.note : unsaved ? 'Unsaved note edits.' : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.' : !all.length ? 'No roots yet: whatever you open in View lands here.' : '';
       const select = $('roots-limit');
       if (select && select.dataset.limits !== outer.limits.join()) {
         select.replaceChildren(...outer.limits.map(n => { const o = el('option', null, String(n)); o.value = String(n); return o; }));

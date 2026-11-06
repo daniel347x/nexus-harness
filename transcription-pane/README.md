@@ -3506,7 +3506,9 @@ The **inner history**, browser-style:
   with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
   Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
-  Save sends the whole text, and the card and reopened editor keep it whole. **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
+  Save sends the whole text, and the card and reopened editor keep it whole. On desktop you can keep typing while Save
+  waits: its success closes only the unchanged submitted edit. Newer words stay in the same focused box, labelled
+  **Unsaved note edits**, for an ordinary next Save (button or Ctrl/Cmd+Enter). **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
   sources and notes, including the stored text omitted by the display cut (stored names remain 2,048 characters and
   description metadata 320; no migration). Inner-history sheet cards share the caps, wrapping names and one-line
   description/source; strip rows stay their old height, name first, with description/source secondary and details on hover.
