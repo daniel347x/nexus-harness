@@ -199,18 +199,18 @@ def test_an_unreadable_opencode_with_no_host_match_is_4(world, monkeypatch, caps
 def test_max_in_either_phase_is_2_with_the_exact_re_arm(world, monkeypatch, capsys):
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="launch")
     assert code == 2
-    assert f"`oc.sh seat wait --forklift {FORK} --max 60`" in capsys.readouterr().out
+    assert f"oc_seat.sh wait --forklift {FORK} --max 60`" in capsys.readouterr().out
     row, st = conductor(14)
     add(world, (row, st))
     cid = row["execution_id"]
     for phase2_code in (2, 5):
         code, _ = run(world, monkeypatch, {FORK: 0, cid: phase2_code}, max_s=60, doorbell="program")
         assert code == phase2_code
-        assert f"🚜 re-arm its doorbell (in the background) with oc.sh seat wait {cid} --max 60, not the plain wait above" \
-               in capsys.readouterr().out
+        assert f"🛎️ No doorbell: nothing will wake you when {cid} stops" in (out := capsys.readouterr().out)
+        assert f"oc_seat.sh wait {cid} --max 60`" in out
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="program")
     assert code == 2
-    assert f"`oc.sh seat wait --forklift {FORK} --doorbell program --max 60`" in capsys.readouterr().out
+    assert f"oc_seat.sh wait --forklift {FORK} --doorbell program --max 60`" in capsys.readouterr().out
 
 
 def test_a_forklift_still_running_after_its_launch_names_its_program(world, monkeypatch, capsys):
@@ -221,7 +221,7 @@ def test_a_forklift_still_running_after_its_launch_names_its_program(world, monk
     for code in (2, 5):
         assert run(world, monkeypatch, {FORK: code}, max_s=60)[0] == code
         out = capsys.readouterr().out
-        assert f"`oc.sh seat wait --forklift {FORK} --max 60`" in out
+        assert f"oc_seat.sh wait --forklift {FORK} --max 60`" in out
         assert f"its program is already running: {cid} · [ap:ROOT15] · quick; its own re-arm: " \
                f"`oc.sh seat wait {cid} --max 60`" in out
 

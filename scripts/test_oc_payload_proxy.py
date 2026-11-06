@@ -293,7 +293,7 @@ def memory_relay(monkeypatch, store, *, chunks=None, write_fail=None, flush_fail
     return relay, upstream, records
 
 
-@pytest.mark.parametrize("block", ["parser", "native_read", "usage_write", "persistence", "cleanup"])
+@pytest.mark.parametrize("block", ["parser", "native_read", "usage_write", "persistence", "cleanup", "argument_capture"])
 def test_relay_end_and_return_visible_while_observer_is_blocked(monkeypatch, tmp_path, block):
     """T07: explicit interleaving barriers, including the actual first/next/final writes and return."""
     from stream_observation import ObservationStore, ResponseObserver
@@ -313,6 +313,9 @@ def test_relay_end_and_return_visible_while_observer_is_blocked(monkeypatch, tmp
         monkeypatch.setattr(store, "_write_usage", hold)
     elif block == "persistence":
         monkeypatch.setattr(store, "_persist", hold)
+    elif block == "argument_capture":
+        # Even a blocked diagnostic writer is strictly off the relay/return path.
+        monkeypatch.setattr(store.raw_arguments, "finish", hold)
     else:
         # Cleanup is independently held by its own caller. The relay never calls/joins it.
         monkeypatch.setattr(store, "stop", hold)

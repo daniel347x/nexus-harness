@@ -25,6 +25,8 @@ ROOT_BYTES = 16 * 1024
 ROOT_TOTAL_BYTES = 48 * 1024
 WORKFLOWY_SECONDS = 2.5
 VERIFY_PROCESS_SECONDS = 3.5
+ACTIVE_SECONDS = 30         # the active list: a loaded OpenCode answers slowly (6-7 s seen), not never; UNKNOWN past this
+INVENTORY_SECONDS = 30      # the API session listing's deadline when OpenCode's database cannot be read
 CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
 SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
 MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
@@ -363,7 +365,8 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
     """The shared running/recent row: sid · status · role/agent · model#variant · title + socket + active child/helper.
 
     Running passes the active API's own status values; recent passes oc_status, where absence is idle.
-    Both append the same authoritative exact relay facts, without a history read.
+    From the supplied proxy batch a row adds at most a short live-backoff note and, for a session that is not
+    idle, the one relay marker (oc_relay_marker); the exact relay list is `seat info SID --relay`. No history read.
     """
     owners = inventory.owners
     s = session if isinstance(session, dict) else {}
@@ -382,10 +385,11 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
         parts.append("socket " + brief(md["socket"], 48))
     if children.get(sid):
         parts.append(f"+{len(children[sid])} active child/helper")
-    if not sid.startswith("cc-"):
-        from oc_stream_status import observation_lines, retry_lines
-        parts.extend(retry_lines(proxy, sid, only_backoff=True))
-        parts.extend(observation_lines(proxy, sid))
+    if not sid.startswith("cc-") and proxy is not None:
+        from oc_relay_marker import backoff_note, relay_marker
+        note = backoff_note(proxy, sid)
+        marker = relay_marker(proxy, sid) if st not in ("idle", "idle?") else None
+        parts.extend(text for text in (note, marker) if text)
     from oc_claude_view import phase_note
     if phase_note(s):
         parts.append(brief(phase_note(s), 100))
@@ -399,7 +403,7 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
 #   id=oc-running@render_lean_entry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared lean running/recent rows include exact unresolved relay facts from one proxy status batch; live sessions or newest conductor/lead plus two workers, never histories.,
+#   comment=Shared lean running/recent rows, one line per session with at most one relay marker from one proxy status batch; live sessions or newest conductor/lead plus two workers, never histories.,
 # ]
 def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_only=False):
     """The entry's header followed by its session rows, shared by running and recent.
@@ -465,6 +469,8 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
     if not status:
         lines.append("No jobs running (Manager conversations omitted)." if omitted else "No sessions running.")
     else:
+        from oc_relay_marker import relay_footer
+        lines.extend(relay_footer(lines, proxy))
         lines.append("Peek a session: oc.sh peek --sid <sid> --turns 3")
     return "\n".join(lines)
 
@@ -473,11 +479,11 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
 #   id=oc-running@run_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; bounded optional ownership verification, no histories or modal push.,
+#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; patient reads (30 s active list; sessions from OpenCode's database, the API within 30 s as fallback) so a loaded server answers, UNKNOWN only when it does not; bounded optional ownership verification, no histories or modal push. Anything running ends with the one wake line.,
 # ]
 async def run_running(no_workflowy=False, verify_programs=False):
     try:
-        active = oc_get("/api/session/active", timeout=3)
+        active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
         if not isinstance(active, dict):
             raise ValueError("invalid active-session response")
     except Exception as error:
@@ -493,12 +499,15 @@ async def run_running(no_workflowy=False, verify_programs=False):
         return 0
     active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
     result = 0
-    try:
-        sessions = oc_list("/api/session", timeout=4, deadline=time.monotonic() + 4)
-    except Exception as error:
-        sessions = []
-        notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
-        result = 2
+    from oc_view_now import db_sessions
+    sessions = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
+    if sessions is None:
+        try:
+            sessions = oc_list("/api/session", timeout=INVENTORY_SECONDS, deadline=time.monotonic() + INVENTORY_SECONDS)
+        except Exception as error:
+            sessions = []
+            notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
+            result = 2
     sessions = sessions + claude["sessions"]
     owners = RunningOwners(sessions)
     roots = {}
@@ -506,4 +515,6 @@ async def run_running(no_workflowy=False, verify_programs=False):
         roots, extra = await verify_running_roots(owners.candidates(active))
         notes.extend(extra)
     print(render_running(active, sessions, roots, proxy_states(), notes))
+    from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
+    print(wake_line("one of these stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return result

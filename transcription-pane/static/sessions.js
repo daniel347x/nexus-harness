@@ -2856,7 +2856,7 @@
     //   id=opc-pane@pollOpenCodeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Two-second independent busy foreground-call and owned-shell observations: separate source clocks retain idle-owner waits through selected-history reads, shell-only changes redraw the shared tree, failures/staleness stay unknown, and a Refresh during an in-flight read is replayed once.,
+    //   comment=Two-second independent busy foreground-call and owned-shell observations while Programs is visible: separate source clocks retain idle-owner waits through selected-history reads, shell-only changes redraw the shared tree, failures/staleness stay unknown, and explicit Refresh remains available with an in-flight click replayed once.,
     // ]
     async function pollOpenCodeActivity(force=false) {
       if(state.ocActivityBusy){if(force)state.ocActivityAgain=true;return;}
@@ -6640,7 +6640,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer; the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer; the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). OpenCode activity is scheduled only while Programs is visible. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -6656,7 +6656,9 @@
         if(live && !state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
          if(live && !state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
-         if(live && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
+         // The selected conversation and Send authority retain their own reads while Programs is hidden.
+         // Showing Programs resumes activity on the next existing tick; explicit Refresh keeps its force path.
+         if(live && state.programsVisible!==false && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
          // The selected Manager's model/context/busy readback: its own GET lane, never a Claude read.
          if(live && state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
         // Open glances on their own modest cadence, only while open: never part of the reads above.

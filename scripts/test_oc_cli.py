@@ -665,9 +665,10 @@ class SeatBaseIdentity(unittest.TestCase):
     def setUp(self):
         import oc_seat
         self.S = oc_seat
-        # never touch the live server from these tests: no seat busy on any socket; ids resolve to themselves
+        # Never touch live servers: fork titles now read the program header, not only socket_name.
         for name, fake in (("busy_seats_on_socket", lambda socket: (True, [])), ("resolve_sid", lambda h, *a, **k: h),
                            ("SocketRunNumber", lambda socket: None),
+                           ("program_title_source", lambda socket: ("Implementer · fixture task", "", "")),
                            ("socket_name", lambda socket: "Implementer · fixture task")):
             p = patch.object(oc_seat, name, side_effect=fake, create=True)
             p.start()

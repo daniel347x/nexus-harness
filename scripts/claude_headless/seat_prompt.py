@@ -84,6 +84,8 @@ _SEAT_TOOLS_BASH_WAIT = """\
 - **Waiting on a script:** one `oc_seat.sh wait … --max 540` fits a foreground Bash call with
   `timeout: 600000`. To wait on several sessions at once, run each `wait` with Bash
   `run_in_background: true`; its completion notification wakes you, with the path of its output.
+  A session you start sends you no completion notice of its own, so never end your turn while one
+  runs with no wait of yours running (the scripts' 🛎️ line names the exact background command).
   There is no Monitor tool and no sleep loop: `oc_seat.sh wait` is the way to wait.
   **Never `cmd &`, `nohup`, `setsid` or any other detached process:** the host cannot see it, and
   your session may be closed while it runs.
@@ -174,13 +176,18 @@ QUICK_OVERRIDES = (
     ),
     (
         'native-helper-wait',
-        "3. **Collect it:** `bash …/oc_seat.sh wait ‹helper session id› --max 540` (exit 2 = still "
-        "running: call it again), then read its socket's `## Result`.",
-        "3. **Collect it:** `bash …/oc_seat.sh wait ‹helper session id› --max 540` in Bash with "
-        "`timeout: 600000` (exit 2 = still running: call it again; for a `cc-…` helper, 4 = needs "
-        "attention and 5 = UNKNOWN: read what it printed, and never treat either as done), then read "
-        "its socket's `## Result`. Several helpers at once: start each `wait` with Bash "
-        "`run_in_background: true` and collect each when its completion notification arrives.",
+        "3. **Collect it:** a helper sends you no completion notice; only a wait you started wakes you. "
+        "`bash …/oc_seat.sh wait ‹helper session id› --max 540` (exit 2 = still running: call it again), or, "
+        "to keep working or end your turn meanwhile, the same `wait` with `--max 3000` run with the shell "
+        "tool's `background: true` (its end wakes you; exit 2: start it again). Never end your turn while a "
+        "helper runs with no wait of yours running. Then read its socket's `## Result`.",
+        "3. **Collect it:** a helper sends you no completion notice; only a wait you started wakes you. "
+        "`bash …/oc_seat.sh wait ‹helper session id› --max 540` in Bash with `timeout: 600000` (exit 2 = "
+        "still running: call it again; for a `cc-…` helper, 4 = needs attention and 5 = UNKNOWN: read what it "
+        "printed, and never treat either as done), or, to keep working or end your turn meanwhile, the same "
+        "`wait` with `--max 3000` in Bash with `run_in_background: true` (its completion notification wakes "
+        "you; exit 2: start it again). Never end your turn while a helper runs with no wait of yours running. "
+        "Then read its socket's `## Result`.",
     ),
     (
         'native-context',
@@ -365,8 +372,18 @@ CONDUCTOR_OVERRIDES = (
         "Watch your fill with `mcp__context__context_status` (no arguments) and hand off per that page "
         "before you run dry.",
     ),
+    (
+        'native-conductor-wait',
+        "So before you end a turn with work in flight, start `bash "
+        "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh wait ‹id› --max 3000` for "
+        "each in-flight worker with the shell tool's `background: true` (exit 2: start it again; the scripts' 🛎️ "
+        "line names the exact command); a turn that ends \"waiting\" with no such wait running is never woken.",
+        "So before you end a turn with work in flight, a background waiter must be running for each in-flight "
+        "worker, exactly as the runtime section's *Waiting* says; a turn that ends \"waiting\" with no such wait "
+        "running is never woken.",
+    ),
 )
-"""The exact OpenCode-only passage of the ``conductor`` agent body replaced for Claude Code."""
+"""The exact OpenCode-only passages of the ``conductor`` agent body replaced for Claude Code."""
 
 CONDUCTOR_RESIDUAL_MARKERS = RESIDUAL_OPENCODE_MARKERS + (
     ('OpenCode subagent tool', re.compile(r'`subagent`|\bsubagent tool\b', re.IGNORECASE)),

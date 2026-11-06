@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_backend  # noqa: E402
 import oc_claude  # noqa: E402
 import oc_claude_view  # noqa: E402
+import oc_doorbell  # noqa: E402
 import oc_steer  # noqa: E402
 from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatError  # noqa: E402
 from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_type,  # noqa: E402
@@ -326,7 +327,7 @@ def record_qa(socket: str, sid: str, question: str, answer: str, state: str, too
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh ask`: one question to any agent and its answer printed whole. Resolves an id / socket / program root; sends ONCE (Claude through the steer path's host gate: follow-up · background Send · mid-turn steer; OpenCode a steer prompt); waits by the waiter rule; prints a header and footer around the whole answer (a file past 40 KB); records a 💬 Q&A under the socket. Exit 0 · 2 (re-wait line with --wait-on) · 4 · 5.,
+#   comment=`oc.sh ask`: one question to any agent and its answer printed whole. Resolves an id / socket / program root; sends ONCE (Claude through the steer path's host gate: follow-up · background Send · mid-turn steer; OpenCode a steer prompt); waits by the waiter rule; prints a header and footer around the whole answer (a file past 40 KB); records a 💬 Q&A under the socket. Exit 0 · 2 (re-wait line with --wait-on, then the one wake line) · 4 · 5 (re-wait and wake line).,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -392,12 +393,17 @@ def ask(a: argparse.Namespace) -> int:
         return 0
     for note in notes:
         print(note)
+    wake = oc_doorbell.wake_line(f"{sid} answers", oc_doorbell.WAIT_ENDED, f"`{rewait}`",
+                                 codes="exit 0 answered · 2 not yet: start it again · 4 needs attention · "
+                                       "5 UNKNOWN: never done")
     if verdict == "not yet":
         print(f"⏳ NOT YET after {took}: {who} · {text}. The question was sent once and is not resent.")
         print(f"   re-wait: {rewait}")
+        print(wake)
         return 2
     if verdict == "unknown":
         print(f"❓ UNKNOWN after {took}: {who} · {text}. Nothing was resent; re-wait: {rewait}")
+        print(wake)
         return EXIT_UNKNOWN
     print(f"⚠️ NEEDS ATTENTION after {took}: {who} · {text}. Nothing was resent; its history: "
           f"`oc.sh peek --sid {sid} --index`")

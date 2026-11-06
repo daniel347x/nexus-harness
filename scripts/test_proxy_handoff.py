@@ -78,7 +78,7 @@ class Rig:
         self.gates = {}
         self.pids = set()
         self.children = []
-        for name in ("oc_payload_proxy.sh", "stream_observation.py"):
+        for name in ("oc_payload_proxy.sh", "stream_observation.py", "raw_argument_recorder.py"):
             shutil.copyfile(ROOT / "proxy" / name, self.code / name)
         shutil.copyfile(ROOT / "proxy" / "oc_payload_proxy.py", self.code / "implementation.py")
         # Use the exact worktree bytes; only fake-provider routing and test retry durations differ.

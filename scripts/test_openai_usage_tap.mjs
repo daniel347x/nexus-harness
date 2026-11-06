@@ -5,7 +5,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { join } from "node:path"
 
 async function fixture(t, root) {
-  const home = root || await mkdtemp("/tmp/opencode/stall-plugin-test.")
+  const home = root || await mkdtemp(join(process.env.TMPDIR || "/tmp/opencode", "stall-plugin-test."))
   process.env.OC_STREAM_NATIVE_ROOT = join(home, "native")
   process.env.OPENCODE_PROBE_PROXY_URL = "http://127.0.0.1:49991"
   const { default: Plugin } = await import(`../plugins/openai-usage-tap.ts?test=${Math.random()}`)

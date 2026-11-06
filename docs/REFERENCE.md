@@ -11,7 +11,7 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 |---|---|
 | `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer`, `oc_ask` (`oc.sh ask ‹id | socket | program›`: one question to any agent, its answer printed whole), `oc_launch`, `oc_preflight`, `oc_peek`, `oc_seal`, `oc_session`, `oc_sessions`, `oc_shelves`, `oc_card` (the one Purpose/Result/Owed door), `oc_starred` (the favorite-card groups and Keep/Clear), and `oc_quick` (a QUICK PROGRAM in one command: root, card, job, worker and Conductor; no Board row). The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). Live checks: `oc_cache_check.py` (the ChatGPT plan's prompt cache hits through OpenCode, in a session and on a fork's first turn) and `oc_mcp_silence_test.py` (a long, silent MCP call survives). The tests (`test_*.py`). |
 | `proxy/` | The **payload proxy** in front of API-key providers (Anthropic, OpenRouter, xAI, Moonshot) and the ChatGPT plan's installed OpenAI route: unchanged cache/effort handling, pre-byte 429/5xx backoff and request log. Its sole response relay publishes exact ending facts immediately; `stream_observation.py` parses already-forwarded bytes and writes Responses usage off-path. |
-| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout and [Workflowy invocation identity](workflowy-invocation.md) (`mcp-fetch-timeout.ts`: per-call keys, retained-receipt recovery), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), and the metadata-only OpenAI observer (`openai-usage-tap.ts`: same filename/ID, request stamps and scoped public-native scalar events, no HTTP-body hook). |
+| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout and [Workflowy invocation identity](workflowy-invocation.md) (`mcp-fetch-timeout.ts`: per-call keys, retained-receipt recovery), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), the metadata-only OpenAI observer (`openai-usage-tap.ts`: request stamps and scoped public-native scalar events, no HTTP-body hook), and the optional [Workflowy run-on safeguard](runon-safeguard.md) (`runon-safeguard.ts`: Manager alerts and live-qualified sparse DeepSeek cleanup on; repairs commit to the existing invocation payload, spaces only and fail open). |
 | `agents/` | **The cast** (`agents/agent/*.md`, each with `model: provider/model#variant`; the workers are `mode: subagent` and deny only native dispatch, code mode, questions and skills), **the Manager** (`agents/agent/manager.md`, `mode: primary`: its body is the whole Manager system prompt, the default agent in the `manager-sessions` project), and `AGENTS.md`, the worker instructions, installed to `~/AGENTS.md` so it reaches every session in the home folder and never the Manager. File editing and web search/fetch are allowed for every role. |
 | `config/` | `opencode.json`, the master config. |
 | `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
@@ -42,8 +42,13 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
   `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
 - **Response observation:** `/_proxy/status[?session=ses_…]` adds exact `streams` and qualified `observation`
-  coverage beside the legacy `sessions` retry projection. `seat info` prints unresolved relay endings before slow
-  native/history reads; every ordinary `seat wait` return prints them too, even hours-old ones. Exit codes and
+  coverage beside the legacy `sessions` retry projection. A busy session holds one unresolved relay ending per
+  model call of its open turn, so the lean surfaces condense them (`scripts/oc_relay_marker.py`): the boom's
+  running/recent rows, every `seat wait` return but done, and `seat info` by default show at most one marker per
+  session, `⚠ final reply reached proxy 3m ago, turn still open`, only when the newest reply reached the proxy,
+  nothing streams since and the turn stayed open past its kind's threshold (final text 2 min, unparsed 5 min,
+  tool call 15 min, a bad relay end 1 min). `seat info SID --relay` prints the exact list (every unresolved
+  ending and coverage line) before slow native/history reads. Exit codes and
   polling remain unchanged: 0 needs native run-ended proof, 2 still running at `--max`, 5 UNKNOWN, 1 gone,
   9 superseded (and existing Manager-fork outcomes). Relay/provider/tool/step phases are independent facts,
   never a hang verdict or an early wake. Missing shared provider IDs say `native step binding unavailable`;
@@ -180,7 +185,27 @@ until the normal idle-only restart, then need post-activation certification.
 
 ## The boom
 
-`oc.sh view` (or `oc.sh view --running`) lists server-wide active jobs/sessions once, omitting only
+`oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`): every program and Manager job with activity in
+the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs come first, then the programs
+that need Dan (their 📇 card says halted, stuck or kept), then the ten newest finished, each with its card's
+first Owed item; idle Manager jobs collapse into one count line (`--all` lists everything), and starred programs
+halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
+API when it cannot be read); cards, seals and stars from their local stores; no Workflowy call. `--records`
+adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
+`oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
+the current Conductor's newest five assistant messages and latest tool call, the previous Conductor's last
+three ending with its handoff-turn final, the busy sessions, and an LLM summary (`scripts/oc_view_summary.py`:
+FOR and STATUS, written by one sealed Claude Code call per program on the Max subscription through the pane's
+`note_writer`, from the card, SkyView, Brief or job, the last ten Conductors' newest messages and the Anchor
+Points cited in the previous three finals, read from the node cache; an unchanged context reuses a local cache
+in `~/.local/state/opencode-companion/view-summaries/`; overage or exhaustion sends nothing). `--no-summary`
+skips it; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` picks the model (default
+`claude-opus-5-5:medium`). A running or expanded program's Conductors are read whatever their age, as a named
+program's are, so `-v` and `oc.sh view "[ap:PROG]" -v` build the same context and share one cached summary. A
+recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
+the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
+
+`oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
 program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
 and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
@@ -201,7 +226,8 @@ Running and recent share a lean entry header and one line per selected session: 
 role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
 up to two newest workers when none are active. It fetches no histories. Program headers use the
 same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
-the same exact unresolved relay/phase line from one proxy status batch, without acquiring history reads.
+at most one relay marker per busy session from one proxy status batch (a footer line explains it), without
+acquiring history reads; `seat info SID --relay` has the exact relay list.
 `oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
 the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
@@ -282,13 +308,37 @@ to this process tree and its `shellID` to the exact history tool call (title and
 It waits for that background call's assistant step to settle, then uses OpenCode's own exclusive `before`
 boundary at the next message: no lost current-turn reads, no copied later Manager step, no source-history edits.
 An accidental foreground call copies the completed current-turn history before its still-running step and returns
-the ordinary manual re-arm warning; use background for the through-call snapshot and automatic bell.
+the wake line with the manual re-arm (*The wake line*, below); use background for the through-call snapshot and
+automatic bell.
 The Manager-only test, 65% context limit (`--allow-high-context` forks past it in an emergency, with one line naming
 the context) and 12-live-fork cap apply; a per-call receipt under
 `~/.local/state/opencode-companion/manager-forks/` prevents replay even if the native fork reply is lost.
 Claude's Max quota/seat guard stays on Claude launches; an OpenCode fork never requires a working Claude host.
 The older `--fork-from ses_… --socket "[ap:JOB]"` route remains for quick programs and manual boundary forks.
 Scripts and Workflowy instructions apply immediately; edited agent prompts activate at the next idle OpenCode restart.
+
+## The wake line: nothing wakes whoever started a session but its own wait
+
+A top-level session (every seat, quick worker, helper, fork and Conductor) never notifies whoever started it; only
+a background wait the caller started itself wakes it. So every script that leaves a session running prints one line
+(`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
+`oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
+`oc.sh claude wait`, `ask`), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
+`claude info|socket`, `view`, `view --running`, `doorbells` with an unwatched start):
+
+```
+🛎️ No doorbell: nothing will wake you when ses_… stops (a top-level session sends no completion notice of its own). If you need to know, start `bash …/oc_seat.sh wait ses_… --max 3000` before you end your turn, with Bash run_in_background: true and timeout: 3600000 · exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · 9 handed over: stop
+```
+
+The bracket says why nothing will wake the caller; the command is exact (the id, socket or forklift form, with the
+caller's `--tail`, `--keep-others` and `--force`); the background form is the caller's own runtime's, told by its
+nearest process ancestor (OpenCode: the shell tool's `background: true`, which has no timeout), and both forms when
+neither (a terminal). A self-resume prints the handoff form instead: no doorbell on the successor. A done prints none.
+
+An idle OpenCode session that still owns a running background shell (its end resumes the session) is still running
+for `seat wait` and `seat info`, as a Claude session's `bg-wait` is: the wait names the shell once and takes one settle
+lap after it ends, to catch the resumed turn. Shells are read only in a folder OpenCode has loaded
+(`/api/debug/location` never boots an evicted one); an unreadable list leaves the idle marker to decide, with a note.
 
 ## Manager doorbells
 
@@ -500,6 +550,24 @@ seat waits require matching generation/task/run and successful exit receipts; ti
 Transcript-only history explicitly says `phases unavailable · no host stream recording`; no starts are invented.
 Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
 Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
+
+## Stall telemetry
+
+Tools for watching the OpenCode response-completion stall beside the proxy's built-in stall detector
+(*Response observation*, above), all read-only except the watchdog, in `scripts/stallwatch/` (each header is its
+usage; outputs in `~/stallwatch/`, override with `STALLWATCH_DIR`). The full guide, including the overnight
+stall-watch routine, is [ap:BQ5UWS] in Workflowy.
+
+- `load_recorder.sh`: OpenCode's main-thread CPU (from `/proc`, never its API), RSS, `/global/health` latency and
+  loaded-location count (`GET /api/debug/location`), every 60 s for 48 h by default; `--once` for one sample.
+  100% main thread means OpenCode is saturated. Stop: `kill "$(cat ~/stallwatch/load_minute.pid)"`.
+- `wake.sh`: the 15-minute stall-watch check (step-open markers, observer state, latest load line, and each running
+  OpenCode GPT session flagged `<<< STALL SIGNATURE` when its last step's tools are complete and 10+ minutes passed).
+- `observer_check.py`: the detector's newest record per session from `/_proxy/status`, flagging
+  `<<< RELAY ENDED, STEP OPEN`.
+- `proxy_watchdog.sh`: every 10 minutes, restarts the proxy only if its stall observer has failed or it passes 3 GB;
+  `--check` reports without restarting. Probably unnecessary once the stall program's Unit 2 (an observer that
+  survives proxy restarts) is installed.
 
 ## Quick-run model selection
 

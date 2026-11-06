@@ -25,8 +25,17 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
       - message histories from each session's native Claude Code transcript
 
 Usage:
-    oc.sh view                                  # server-wide running sessions, one line each; no histories or modal
-    oc.sh view --running                        # same; --verify-programs optionally verifies small program roots
+    oc.sh view                                  # NOW: every program and Manager job active in the last 48 h, one line
+                                                #   each: running, then halted/stuck (needs you), then the newest finished
+    oc.sh view --since 6h                       # NOW over another window (90m, 6h, 2d)
+    oc.sh view -v                               # NOW, rich: per running/needs-you program the 📇 card, the current
+                                                #   Conductor's newest five messages + latest tool call, the previous
+                                                #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
+                                                #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --all)
+    oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
+    oc.sh view --records                        # NOW + one cache-only records pointer line under each program
+    oc.sh view --running                        # server-wide running sessions, one line each; no histories or modal
+                                                #   (--verify-programs optionally verifies small program roots)
     oc.sh view --running --records              # + one cache-only records line under each program header
     oc.sh view --recent 30 --records            # same, under each recent program header
     oc.sh view "[ap:PROG]"                      # state + last three conductors/reports + newest finished/live workers + modal
@@ -1095,12 +1104,13 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One inventory and selector pass; lean recent shares one exact proxy-observation batch without histories, named programs retain reports/telemetry, and exact SID/detail/full/modal and cache-only records semantics stay intact.,
+#   comment=One inventory and selector pass; lean recent rows carry at most one relay marker each from one proxy batch, never histories; named programs retain reports/telemetry, and exact SID/detail/full/modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
 
-    Lean recent consumes one shared proxy observation batch, never conversation histories.
+    Lean recent reads one shared proxy batch for its rows' relay markers (one footer line explains them), never
+    conversation histories.
 
     `--records` (recent only here; running has its own entry point) reads each candidate program root once,
     cache-only, and puts its `records:` line directly under that program's header. On that path it REPLACES
@@ -1332,6 +1342,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     print(RULE)
 
     proxy = None
+    lean_lines: list[str] = []
     if any(why == "recent activity" for why in selected.values()) and not args.full and not getattr(args, "detail", False):
         from oc_running import proxy_states
         proxy = proxy_states()
@@ -1341,6 +1352,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
             from oc_running import render_lean_entry
             lines = render_lean_entry(inventory, e, status_ok, status, proxy=proxy)
+            lean_lines.extend(lines)
             print(lines[0])
             record = record_for(records, key[1]) if key[0] == "program" else ""
             if record:
@@ -1421,6 +1433,10 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             emit_session(sid, by_id[sid], "explicit --sid")
         else:
             print(f"explicit --sid {sid}: already shown above")
+    if proxy is not None:
+        from oc_relay_marker import relay_footer
+        for line in relay_footer(lean_lines, proxy):
+            print(line)
     if not selected and not explicit_sids:
         print("No sessions selected. Give a program handle, or --title / --sid / --recent.")
         return 0 if status_ok else 2
@@ -1429,8 +1445,19 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    ap = argparse.ArgumentParser(description="one boom: lean running/recent jobs; named-program conductors and reports + unchanged modal push")
-    ap.add_argument("--running", action="store_true", help="server-wide one-line active-job inventory (also the bare-command default); identified Manager conversations omitted; no histories or modal")
+    ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
+                                             "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
+    ap.add_argument("--since", metavar="SPAN", help="NOW view: the activity window, e.g. 6h, 2d, 90m (default 48h)")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
+                         "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
+                         "messages and latest tool call, the previous Conductor's last three, busy sessions, and an "
+                         "LLM summary (about 2-3K tokens per program)")
+    ap.add_argument("--all", action="store_true", help="NOW view: every finished program and idle Manager job too; with -v, a block for each program")
+    ap.add_argument("--no-summary", dest="summary", action="store_false", help="-v without the LLM summary")
+    ap.add_argument("--summary-model", metavar="MODEL", default=None,
+                    help="-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else the built-in default; see oc_view_summary)")
+    ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
                     help="running / --recent N only: one cache-only records line under each program header — SkyView · "
@@ -1468,6 +1495,23 @@ def main(argv: list[str] | None = None) -> None:
         ap.error("--workers expects current | all | nonnegative N")
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
+    now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
+                                         ("--no-summary", not args.summary), ("--summary-model", args.summary_model)) if given]
+    now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
+        and not args.verify_programs
+    if now:
+        classic = [arg for arg in argv if arg.split("=", 1)[0] in (
+            "--full", "--detail", "--bytes", "--conductors", "--finished", "--lines", "--tab", "--modal", "--tags",
+            "--workers", "--show-tools")]
+        if classic:
+            ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
+                     "--records, --no-summary, --summary-model and --no-workflowy")
+        if args.records and args.no_workflowy:
+            ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
+        from oc_view_now import run_now
+        sys.exit(asyncio.run(run_now(args)))
+    if now_flags:
+        ap.error(f"{now_flags[0]} belongs to the NOW view (bare oc.sh view, or a named program with -v)")
     selected = bool(args.program or args.title or args.sid or args.recent)
     if args.running and selected:
         ap.error("--running cannot be combined with program / --title / --sid / --recent selectors")

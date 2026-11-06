@@ -476,7 +476,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend; Claude admission checks weekly quota and the existing cap. Before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/one-active/ignition rules stay unchanged.,
+#   comment=Seat either Conductor backend; Claude admission checks weekly quota and the existing cap. Before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/one-active/ignition rules stay unchanged. LAUNCHED ends with the one wake line on the Conductor; a self-resume's is the handoff line (no doorbell on its successor).,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
@@ -1041,8 +1041,10 @@ async def run(args: argparse.Namespace) -> int:
     print(f"  ignition: {ignition}")
     print(f"  ignition {mid}: {delivery}" + ("" if landed else " ⚠️ NOT confirmed") + f" · status: {st}")
     if backend == "claude":
-        print(f"  backend: Claude Code on Max · id {sid} · watch: oc.sh seat wait {sid} --max 540 · oc.sh seat info {sid}")
+        print(f"  backend: Claude Code on Max · id {sid} · look: oc.sh seat info {sid}")
     print(f"  bound: {bind_field} written {today()}")
+    from oc_doorbell import NO_NOTICE, handoff_line, seat_wake_line
+    print(handoff_line(f"-{n:03d} ({sid})") if args.self_resume else seat_wake_line(sid, NO_NOTICE))
     print(RULE)
     return 0
 

@@ -1,0 +1,218 @@
+"""The NOW view: window, grouping by live status and 📇 card, compact lines, verbose blocks and the CLI routing."""
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_view
+import oc_view_now as N
+
+NOW = 1_800_000_000_000
+HOUR = 3_600_000
+
+
+def session(sid, title, updated, parent=None, **md):
+    return {"id": sid, "title": title, "parentID": parent, "agent": "conductor" if not parent else "worker",
+            "metadata": md or None, "time": {"created": updated - HOUR, "updated": updated}}
+
+
+def card(result_state=None, owed=(), title="T"):
+    c = {"title": title, "kind": "full", "purpose": {"at": 1, "by": "M", "text": "Purpose text."}}
+    if result_state:
+        c["result"] = {"at": 2, "by": "C", "state": result_state, "text": "Result text."}
+    c["owed"] = {"at": 2, "by": "C", "items": list(owed)}
+    return c
+
+
+class Cards:
+    def __init__(self, cards):
+        self.cards = cards
+
+    def load(self, core):
+        return self.cards.get(core)
+
+
+@pytest.fixture
+def stores(monkeypatch):
+    import oc_pins
+    import oc_seal_ledger
+    monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: {})
+    monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
+
+
+def window(sessions, status):
+    return N.Window(sessions, status, True, [], "database")
+
+
+def test_window_spans():
+    assert N.window_seconds("48h") == 172800 and N.window_seconds("2d") == 172800
+    assert N.window_seconds("90m") == 5400 and N.window_seconds("6") == 21600
+    with pytest.raises(ValueError):
+        N.window_seconds("soon")
+
+
+def test_rows_group_running_halted_and_finished_with_owed(stores):
+    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR),
+                session("ses_a2", "[ap:AAAAAA]-003 ▸ worker", NOW - HOUR, parent="ses_a1"),
+                session("ses_b1", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 10 * HOUR),
+                session("ses_c1", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 20 * HOUR)]
+    cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"),
+                   "CCCCCC": card("done", ["Dan: reload and try Y"], "Gamma")})
+    rows = N.program_rows(window(sessions, {"ses_a2": "busy"}), cards=cards, now_ms=NOW)
+    groups = {r.handle: r.group for r in rows}
+    assert groups == {"[ap:AAAAAA]": "running", "[ap:BBBBBB]": "needs_you", "[ap:CCCCCC]": "finished"}
+    lines = N.render_compact(rows, window(sessions, {"ses_a2": "busy"}), "48h", now_ms=NOW)
+    assert lines[0].startswith("NOW · active in the last 48h · 1 running · 1 need you · 1 finished")
+    alpha, beta, gamma = (next(l for l in lines if h in l) for h in ("AAAAAA", "BBBBBB", "CCCCCC"))
+    assert alpha.startswith("▶") and "C-003 idle" in alpha and "+1 busy" in alpha
+    assert beta.startswith("⏸") and "halted" in beta and "C-007 idle 10h" in beta and "Dan: rule on X" in beta
+    assert gamma.startswith("✓") and "done" in gamma and "owed: Dan: reload and try Y" in gamma
+    assert all("\n" not in line for line in lines)
+
+
+def test_compact_caps_finished_counts_idle_jobs_and_expands_blocks(stores, monkeypatch):
+    monkeypatch.setattr(N, "FINISHED_SHOWN", 2)
+    sessions = [session(f"ses_p{i}", f"[ap:P{i}AAAA]-001 · PROGRAM · P{i}", NOW - (i + 1) * HOUR) for i in range(4)]
+    sessions.append(session("ses_m", "Manager-Session-300 ▸ ⚡ quick fork worker · thing", NOW - HOUR,
+                            quick=True, kind="seat"))
+    cards = Cards({f"P{i}AAAA": card("done") for i in range(4)})
+    w = window(sessions, {})
+    rows = N.program_rows(w, cards=cards, now_ms=NOW)
+    lines = N.render_compact(rows, w, "48h", now_ms=NOW)
+    assert sum(line.startswith("✓") for line in lines) == 2
+    assert any("+2 more finished programs" in line for line in lines)
+    expanded = N.render_compact(rows, w, "48h", now_ms=NOW, expanded={"[ap:P0AAAA]": ["BLOCK"]})
+    assert "BLOCK" in expanded and not any(line.startswith("✓ [ap:P0AAAA]") for line in expanded)
+
+
+def assistant(created, text="", tool=None):
+    content = ([{"type": "text", "text": text}] if text else [])
+    if tool:
+        content.append({"type": "tool", "name": tool, "state": {"status": "completed", "input": {"command": "ls"}}})
+    return {"type": "assistant", "time": {"created": created}, "content": content}
+
+
+def test_block_shows_current_texts_tool_and_previous_three(stores, monkeypatch):
+    sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 5 * HOUR),
+                session("ses_new", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR)]
+    created_new = sessions[1]["time"]["created"]
+    histories = {
+        "ses_new": [assistant(NOW - HOUR + i * 1000, f"current {i}") for i in range(7)]
+                   + [assistant(NOW - HOUR + 9000, tool="bash")],
+        "ses_old": [assistant(created_new - 50_000 + i * 1000, f"old {i}") for i in range(5)],
+    }
+
+    def newest(sid, *, types=("assistant",), limit=N.SCAN):
+        return list(reversed(histories[sid]))
+    monkeypatch.setattr(N, "newest_messages", newest)
+    w = window(sessions, {"ses_new": "busy"})
+    row = next(r for r in N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW))
+    text = "\n".join(N.program_block(row, w, now_ms=NOW))
+    assert "Conductor -002 · ses_new · busy · its newest 5 assistant messages" in text
+    assert "current 2" in text and "current 6" in text and "current 1" not in text
+    assert "latest tool call" in text and "bash · completed · ls" in text
+    assert "Conductor -001 (previous)" in text and "old 2" in text and "old 4" in text and "old 1" not in text
+    assert "📇 Purpose" in text
+
+
+def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypatch):
+    """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
+    Conductor is older than it, are rebuilt over their sessions of any age; a finished row is left alone."""
+    older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR),
+             session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR),
+             session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR)]
+    asked = []
+
+    def db(where, params):
+        asked.append(set(params))
+        return [s for s in older if any(h in s["title"] for h in params)]
+    monkeypatch.setattr(N, "db_sessions", db)
+    in_window = [session("ses_w", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR // 6, parent="ses_c2", program="[ap:AAAAAA]"),
+                 session("ses_h2", "[ap:BBBBBB]-005 · PROGRAM · Beta", NOW - 20 * HOUR),
+                 session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR)]
+    cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"), "CCCCCC": card("done")})
+    w = window(list(in_window), {"ses_w": "busy"})
+    first = N.program_rows(w, cards=cards, now_ms=NOW)
+    alpha = next(r for r in first if r.handle == "[ap:AAAAAA]")
+    assert N.lead_text(alpha, w.status, NOW) == "Conductor busy"      # the window alone: a worker stands in
+
+    lean = N.complete_rows(first, window(list(in_window), {"ses_w": "busy"}), cards=cards, now_ms=NOW)
+    assert asked == [{"[ap:AAAAAA]"}]                                  # compact: only the running program
+    assert "C-002 idle 3h +1 busy" in N.row_line(next(r for r in lean if r.handle == "[ap:AAAAAA]"), w.status, NOW)
+
+    asked.clear()
+    rows = N.complete_rows(first, w, verbose=True, cards=cards, now_ms=NOW)
+    assert asked == [{"[ap:AAAAAA]", "[ap:BBBBBB]"}]                  # -v: the running and the halted program
+    assert [r.handle for r in rows] == [r.handle for r in first] and rows[-1] is first[-1]
+    beta = next(r for r in rows if r.handle == "[ap:BBBBBB]")
+    created = in_window[1]["time"]["created"]
+    histories = {"ses_h2": [assistant(created + 1000, "paused for Dan")],
+                 "ses_h1": [assistant(created - 50_000 + i * 1000, f"older {i}") for i in range(3)]}
+    monkeypatch.setattr(N, "newest_messages", lambda sid, *, types=("assistant",), limit=N.SCAN: list(reversed(histories[sid])))
+    text = "\n".join(N.program_block(beta, w, now_ms=NOW))
+    assert "Conductor -005 · ses_h2" in text and "Conductor -004 (previous) · ses_h1" in text and "older 2" in text
+
+
+def test_named_and_window_views_read_program_sessions_the_same_way(monkeypatch):
+    seen = []
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: seen.append((where.count("instr(title"), params)) or [])
+    claude = [{"id": "cc-1", "title": "[ap:AAAAAA]-001 · PROGRAM · Alpha"}, {"id": "cc-2", "title": "Other"}]
+    assert N.program_sessions(["[ap:AAAAAA]", "[ap:AAAAAA]"], claude) == [claude[0]]
+    assert seen == [(1, ("[ap:AAAAAA]", "[ap:AAAAAA]"))]
+    seen.clear()
+    assert N.program_sessions([], claude) == [] and seen == []
+    N.program_sessions([f"[ap:P{i:05d}]" for i in range(150)])
+    assert [count for count, _ in seen] == [100, 50]
+
+
+def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
+    monkeypatch.setattr(N, "DB", tmp_path / "missing.db")
+    import oc_client
+    import oc_claude_view
+    monkeypatch.setattr(N, "api_window", lambda cut, deadline: [session("ses_x", "[ap:XXXXXX]-001 · P", NOW)])
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "sessions": [], "status": {}, "note": ""})
+    w = N.window_inventory(NOW - HOUR)
+    assert w.source == "api" and [s["id"] for s in w.sessions] == ["ses_x"]
+
+
+@pytest.mark.parametrize("argv,now", [([], True), (["--since", "6h"], True), (["-v"], True), (["[ap:AAAAAA]", "-v"], True),
+                                      (["--records"], True), (["--running"], False), (["[ap:AAAAAA]"], False),
+                                      (["--recent", "5"], False), (["--verify-programs"], False)])
+def test_routing(monkeypatch, argv, now):
+    calls = []
+
+    async def fake_now(args):
+        calls.append("now")
+        return 0
+
+    async def fake_run(args):
+        calls.append("classic")
+        return 0
+    import oc_view_now
+    monkeypatch.setattr(oc_view_now, "run_now", fake_now)
+    monkeypatch.setattr(oc_view, "run", fake_run)
+    with pytest.raises(SystemExit):
+        oc_view.main(argv)
+    assert calls == (["now"] if now else ["classic"])
+
+
+@pytest.mark.parametrize("argv", [["--recent", "5", "-v"], ["--running", "--since", "6h"], ["--full"], ["-v", "--detail"]])
+def test_now_and_classic_flags_do_not_mix(argv, capsys):
+    with pytest.raises(SystemExit) as raised:
+        oc_view.main(argv)
+    assert raised.value.code == 2
+
+
+def test_running_line_carries_the_first_relay_marker(stores):
+    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR)]
+    w = window(sessions, {"ses_a1": "busy"})
+    row = N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW)[0]
+    row.markers = ["⚠ final reply reached proxy 3m ago, turn still open", "⚠ other"]
+    line = N.row_line(row, w.status, NOW)
+    assert line.endswith("⚠ final reply reached proxy 3m ago, turn still open (+1 more sessions)")

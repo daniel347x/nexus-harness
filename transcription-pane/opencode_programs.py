@@ -512,7 +512,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.activity,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: independent busy facts plus owned running shells from every known session location even when the owner is idle. Location-shell and foreground-call reads share one fanout/deadline; failures remain unknown by source. One-second single-flight cache retains real observation timestamps and stale disclosure; no outputs or execution changes.,
+    #   comment=GET /api/opencode/activity: independent busy facts plus owned running shells from currently loaded OpenCode locations, including idle owners absent from inventory. The debug location list never boots an evicted directory; no inventory/default fallback. Location-shell and foreground-call reads share one fanout/deadline; failures remain unknown by source. One-second single-flight cache retains real observation timestamps and stale disclosure; no outputs or execution changes.,
     # ]
     def activity(self) -> dict:
         """Busy turns and owned running shells (idle owners included), single-flight cached ~1 s."""
@@ -660,14 +660,21 @@ class OpenCodePrograms:
     def _activity_sessions(self, ids: list, deadline: float) -> dict:
         """Fan out foreground details AND location shell lists within the same observer budget.
 
-        Locations come from the already-read inventory, never a new inventory wait.
-        Always read the server default too, so the cold activity lane works before
-        the inventory arrives. The next cycle picks up newly discovered locations.
+        List currently loaded locations without acquiring their services. Stored
+        session directories (and an unconditional default) can boot evicted locations.
+        Idle shell owners are still observed in loaded locations, even before inventory.
         """
         outcome, tasks, done = {}, queue.Queue(), queue.Queue()
-        locations = {directory for session in self.sessions_by_id.values()
-                     if (directory := _directory(session)) is not None}
-        jobs = [('shells', directory) for directory in [None, *sorted(locations)]] + [('calls', sid) for sid in ids]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unavailable('OpenCode loaded locations were not read within the activity deadline')
+        parsed = self.request('/api/debug/location', min(ACTIVITY_CALL_TIMEOUT, remaining))
+        loaded = parsed.get('data') if isinstance(parsed, dict) and 'data' in parsed else parsed
+        if not isinstance(loaded, list) or not all(isinstance(ref, dict) and
+                isinstance(ref.get('directory'), str) and ref['directory'] for ref in loaded):
+            raise Unavailable('OpenCode loaded-location list has an unexpected shape')
+        locations = {ref['directory'] for ref in loaded}
+        jobs = [('shells', directory) for directory in sorted(locations)] + [('calls', sid) for sid in ids]
         for job in jobs:
             tasks.put(job)
 

@@ -545,7 +545,7 @@ waiting, asking Dan, refused or blocked), it ends by filling in its receipt `üö
 other APs it created, its choices, minor issues and any question for Dan. Its final message is the
 receipt's AP-ID, then that same report; the Manager reads the receipt as it reads a `üç¥ Result`.
 Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation:
-fresh `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and the git overview, never conversation copies.
+fresh `oc.sh view --records` (every program and Manager job active in the last 48 hours, each program with its records line) and the git overview, never conversation copies.
 The opt-in cached-root records line points to SkyView, current Briefs, StageConfiguration, quick job
 and seal; doubtful routing/conflict calls for reading the related SkyView/Brief and job/config as
 needed, spending the throwaway fork's context rather than guessing.

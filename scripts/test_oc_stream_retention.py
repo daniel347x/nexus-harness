@@ -238,7 +238,8 @@ def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet
     # No real listener/proxy, PID signal or live-port census can occur here.
     code = tmp_path / "code"
     code.mkdir()
-    (code / "stream_observation.py").write_bytes((root / "proxy/stream_observation.py").read_bytes())
+    for name in ("stream_observation.py", "raw_argument_recorder.py"):
+        (code / name).write_bytes((root / "proxy" / name).read_bytes())
     source = (root / "proxy/oc_payload_proxy.sh").read_text()
     source, count = re.subn(r"(?ms)^launch\(\) \{.*?^\}", lambda _: 'launch() {\n  printf "start\\n" >> "$U2_ORDER"\n  NEW=$$\n  return 0\n}', source)
     assert count == 1

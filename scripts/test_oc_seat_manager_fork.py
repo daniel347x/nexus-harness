@@ -114,7 +114,7 @@ PINNED_FORKLIFT = '''You are a FORK (session {sid}) of {manager}, the Claude Man
 # Independently pinned routing addition; the old full-note fixtures above also pin every unchanged byte.
 PINNED_ROUTING = (
     "Before you launch or edit code/shared documentation, read 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] and route by it. "
-    "Before deciding, run `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and the git overview yourself, fresh; "
+    "Before deciding, run `oc.sh view --records` (every program and Manager job active in the last 48 hours, running first, each program with its records line) and the git overview yourself, fresh; "
     "never reuse copies from the conversation, which are as old as the Manager's last look and blind to other "
     "sessions. Each program's records line gives its SkyView, current Briefs, StageConfiguration, quick job and "
     "seal state from the cached root note. Whenever routing or a conflict is doubtful, read the related "
@@ -288,7 +288,7 @@ def test_overlap_routing_reads_live_and_has_only_the_recorded_request_exception(
     text = note(forklift=forklift)
     assert text.count(PINNED_ROUTING) == 1
     assert "reusing what the conversation holds" not in text
-    for words in ("[ap:8TRTVQ]", "oc.sh view --running --records", "oc.sh view --recent 30 --records", "git overview yourself, fresh",
+    for words in ("[ap:8TRTVQ]", "oc.sh view --records", "active in the last 48 hours", "git overview yourself, fresh",
                   "records line gives its SkyView", "current Briefs, StageConfiguration, quick job", "seal state from the cached root note",
                   "Whenever routing or a conflict is doubtful", "SkyView and/or current Brief", "throwaway fork is intended",
                   "blind to other sessions", "Lean hard to PROCEED", "Prefer STEER for a small request",
@@ -1157,7 +1157,7 @@ def test_a_foreground_one_call_forks_and_returns_with_the_doorbell_line(forking,
     assert oc_seat.main() == 0
     kw = forking["started"][-1]
     out = capsys.readouterr().out
-    assert "⚠️ this call ran in the foreground: no automatic doorbell; ring it with oc.sh seat wait " in out
+    assert "🛎️ No doorbell: nothing will wake you when" in out and "this call ran in the foreground" in out
     assert ("--tail 20000" in out) is not forklift
     assert ("--forklift" in out) is forklift
     assert ("--doorbell program" in out) is ("program" in extra)
@@ -1191,7 +1191,7 @@ def test_the_background_call_is_its_quick_fork_workers_doorbell(forking, monkeyp
     eid = forking["started"][-1]["execution_id"]
     assert log == [("arm", eid), ("disarm", eid)]
     assert waits[0][:2] == (eid, 60) and waits[0][2] is not None and waits[0][3] == oc_seat.FORK_RESULT_TAIL == 20000
-    assert f"re-arm its doorbell (in the background): `oc.sh seat wait {eid} --max 60 --tail 20000`" in capsys.readouterr().out
+    assert f"oc_seat.sh wait {eid} --max 60 --tail 20000` before you end your turn" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("doorbell", [None, "program"])

@@ -92,10 +92,12 @@ from oc_common import (
 )
 import oc_backend
 import oc_claude
+import oc_doorbell
 from oc_backend import is_claude_handle
 from oc_card import resume_card
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
+STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a delivered steer (oc_doorbell)
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
 CLAUDE_POLL = 3.0           # seconds between host observations while --queue waits
 CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery is watched (observation only)
@@ -531,7 +533,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure.,
+#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
     """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
@@ -692,6 +694,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             detail = (f"accepted and durable on the host (message {mid}) but not yet acknowledged by Claude; it was "
                       "NOT resent")
             print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
+    print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
 
     if (role == 'conductor' and not is_worker
             and any(receipt.get(k) for k in ('delivered', 'acknowledged', 'completed'))):
@@ -760,7 +763,7 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and relay a Dan steer on either backend; record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor.,
+#   comment=Resolve and relay a Dan steer on either backend; record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
@@ -855,6 +858,7 @@ async def run(args: argparse.Namespace) -> int:
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
+    print(oc_doorbell.seat_wake_line(sid, STEER_ARMS_NOTHING))
     if not is_worker and state == 'delivered' and (row is not None or session.get('_program_conductor') or session.get('agent') == 'conductor'
                                                 or md.get('kind') == 'conductor'):
         resume_card(args.program, halted_only=True)

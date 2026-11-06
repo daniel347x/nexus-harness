@@ -27,6 +27,11 @@ Registry: one JSON file per target under ~/.local/state/opencode-companion/doorb
 read-modify-written under an flock: the claim (the newest Manager conversation that armed it), the live Manager waiters
 (pid plus the kernel's process start time, so a reused pid is never mistaken for a live waiter) and the handovers
 (which closed waiter was handed to whom). Waiters check their own handover on every poll lap (a file read, no signal).
+
+THE WAKE LINE (wake_line): every script that starts a session, returns from a wait while it still runs, or shows a live
+one prints the same one line, `🛎️ No doorbell: nothing will wake you when … stops (why) …`, with the exact background
+`oc_seat.sh wait` for the caller's own runtime and what each exit means. A top-level session never notifies whoever
+started it; only a background wait the caller started itself wakes it.
 """
 from __future__ import annotations
 
@@ -118,6 +123,56 @@ def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
         if _comm(pid).startswith("opencode"):
             return "opencode"
     return None
+
+
+# ------------------------------------------------------------------------------------ the wake line
+
+SEAT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
+"""The doorbell command a wake line names: `oc_seat.sh wait` in the merged main checkout (oc_seat.SEAT_HINT)."""
+WAKE_MAX = 3000   # a background doorbell's --max: inside Claude's one-hour Bash ceiling; OpenCode's has no timeout
+WAIT_CODES = ("exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · "
+              "9 handed over: stop")
+
+NO_NOTICE = "a top-level session sends no completion notice of its own"
+WAIT_ENDED = "this wait has ended"
+ONLY_LOOKS = "this call only looks"
+
+
+def background_how(runtime: str | None) -> str:
+    """How the caller's own runtime runs a command so that its end wakes the caller; both forms when unknown."""
+    if runtime == "claude":
+        return "with Bash run_in_background: true and timeout: 3600000"
+    if runtime == "opencode":
+        return "with the shell tool's background: true"
+    return ("in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell "
+            "tool's background: true)")
+
+
+# @beacon[
+#   id=oc-doorbell@wake_line,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The ONE 🛎️ No doorbell line, printed wherever a start, a wait's return or a status read leaves a session running: nothing will wake the caller (and why), the exact command to start in the background for the caller's own runtime (nearest ancestor; both forms when unknown) and what each exit means. Informational, one line; never a refusal or a wait.,
+# ]
+def wake_line(when: str, why: str, run: str, *, codes: str = WAIT_CODES, runtime: str | None = "auto",
+              env: dict | None = None) -> str:
+    """`when` completes "nothing will wake you when …" ("ses_… stops"); `run` is what to start, already quoted.
+    runtime 'auto' asks nearest_runtime; None (a human at a terminal) names both runtimes' forms."""
+    rt = nearest_runtime(os.environ if env is None else env) if runtime == "auto" else runtime
+    return (f"🛎️ No doorbell: nothing will wake you when {when} ({why}). If you need to know, start {run} before you "
+            f"end your turn, {background_how(rt)} · {codes}")
+
+
+def seat_wake_line(target: str, why: str, *, wait: str | None = None, **kw) -> str:
+    """wake_line for one `oc_seat.sh wait` doorbell; `wait` is what follows `wait` (default: target --max 3000)."""
+    return wake_line(f"{target} stops", why, f"`{SEAT} wait {wait or f'{target} --max {WAKE_MAX}'}`", **kw)
+
+
+def handoff_line(successor: str) -> str:
+    """The self-resume form: the caller has handed off, so it needs no doorbell on its successor."""
+    return (f"🛎️ No doorbell on your successor {successor}, and you need none: it owns the program now. Write your "
+            f"final message and stop. A wait of yours that rings later wakes you once: say in one line that "
+            f"{successor} owns it, and stop.")
 
 
 # ------------------------------------------------------------------------------------ who is calling
