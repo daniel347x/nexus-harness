@@ -4712,8 +4712,8 @@ on its own; named screenshots accompany its CDP receipt.
 frames, which virtual time does not give) with a real mouse: Show in a squeezed conversation with ★ Starred then closed, and
 reopened, a divider drag at every step, the window resized, the top row wrapping in a narrow column, a row taller than the view, a tool bar deep in its row, a row
 repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
-a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width, and
-Show with the column hidden.
+a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width,
+Show with the column hidden, and First in the same frame as a pending width change, keeping its first prompt and loaded rows.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every

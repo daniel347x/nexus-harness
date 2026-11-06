@@ -29,7 +29,7 @@
     const events=Array.from({length:60},(_,n)=>({seq:FIRST_SEQ+n,recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text:n===40?'row 40\n\n'+tall:prose(n),
       calls:n===44?Array.from({length:30},(_,i)=>call(i)):[],star:{key:starKey(n),ref:'ref'+n}}));
     for(let n=0;n<60;n++)inert.stars[starKey(n)]={session:SK,seq:FIRST_SEQ+n,pinned_at:1761869000-n,time:1761860000+n,kind:'message',role:'assistant',excerpt:('Saved entry '+n+'. ').repeat(8),label:{title:'Fixture Manager',role:'Manager',program:'ABC123'}};
-    const page=env({...t,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready',owner:'live'}});
+    let page=env({...t,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready',owner:'live'}});
     inert.transport=async(url,opts)=>{
       inert.requests.push(url);let d;
       if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
@@ -219,6 +219,25 @@
     he('history-events').lastElementChild.append(hd.createElement('div'));he('history-events').lastElementChild.lastElementChild.style.height='400px';await frames();
     record('rows growing below move nothing, with no width change',viewport.scrollTop===scrolled&&Math.abs(offCentre(grown))<=2);
     he('history-events').lastElementChild.lastElementChild.remove();await frames();
+
+    // First is an explicit new reading place, not another width restore. Use a real position-zero window, remember a
+    // paused line well below it, then change width and press First before the observer's next frame. The browser's own
+    // ResizeObserver must not return to that old line. Keep all preceding waits, assertions and frame scheduling intact.
+    page={...page,events:events.map((event,n)=>({...event,seq:n,kind:n===0?'user':event.kind}))};
+    await api.browse(session);await until(()=>state.rows.size===60&&state.rows.get(state.order[0])?.seq===0,'the position-zero window');await frames();
+    await pause(35);
+    const first=state.rows.get(state.order[0]),loaded=[...state.rows.values()],generation=state.generation;
+    const eventReads=()=>inert.requests.filter(url=>url.startsWith('/api/claude/events')).length,readCount=eventReads();
+    frame.style.width='1000px';void viewport.clientWidth; // layout changed, observer still pending in this same task
+    await api.navigate(api.toFirst);
+    const noRead=eventReads()===readCount;
+    await frames(4);
+    const firstOffset=first.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top;
+    record('First before a pending real resize callback stays on the first loaded prompt ('+Math.round(firstOffset)+'px from the top), paused',
+      first.node.classList.contains('turn-user')&&Math.abs(firstOffset)<40&&!state.follow&&state.followPaused);
+    record('in-place First during resize keeps every loaded row and node, with no reset or history read',
+      noRead&&state.generation===generation&&state.rows.size===loaded.length&&loaded.every(row=>state.rows.get(row.key)===row&&row.node.isConnected));
+    frame.style.width='1400px';await frames();
     record('the page initialized and ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
     if(hw.fixture.errors.length)record('errors: '+hw.fixture.errors.join(' | '),false);
   }catch(e){checks.push({name:e.message,passed:false});}
