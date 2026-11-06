@@ -384,7 +384,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Original epochs publish live physical facts independently of enrichment; durable and live needs recover native coverage before certification while exact proofs acknowledgements and original ownership survive lifecycle retention.,
+#   comment=Original epochs publish live physical facts independently of enrichment; checkpointed wire competitors and current-need native certificates preserve evidence through retirement and collection without re-owning foreign rows.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -408,9 +408,11 @@ class ObservationStore:
     rewind, never advance, a consumer's cursors before certifying a new need.
     Short snapshot I/O transactions give coherent foreign reads/resolution acks,
     not a lifetime handoff lock. Native read/checkpoint cycles exclude cleanup.
-    A process-local observation socket serves only this owner's immutable cells,
+     A process-local observation socket serves only this owner's immutable cells,
     even after its enrichment worker dies. Successors poll it off-path; it is not
-    a second durable authority or a reader/controller of any model connection.
+     a second durable authority or a reader/controller of any model connection.
+    Checkpoints carry only typed wire identities needed by pending/unresolved
+    decisions, independently of a resolved competitor's display-row lifetime.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
@@ -441,6 +443,7 @@ class ObservationStore:
         self.native_generations = {}
         self.last_persisted = None
         self.semantic = {}
+        self.wire_witnesses = {}
         self.dirty = set()
         self.native_revision = 0
         self.reduced_native_revision = -1
@@ -890,9 +893,15 @@ class ObservationStore:
         wire_rows.update((key, (r, r.get("semantic", {}))) for key, r in {**self.retained, **self.foreign_live}.items()
                          if key not in wire_rows)
         for key, (cell, s) in wire_rows.items():
+            witness = wire_identity_witness(cell, s, self.wire_witnesses.get(key))
+            if witness:
+                self.wire_witnesses[key] = witness
+        # A resolved original's live row is not the lifetime of its competing
+        # typed identity. These dependency-only scalars own no foreign stream.
+        for key, witness in self.wire_witnesses.items():
             for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")):
-                for value in s.get(plural, []):
-                    wire_index.setdefault((cell["native_epoch"], cell["session_id"], cell["route"], field, value), set()).add(key)
+                for value in witness.get(plural, []):
+                    wire_index.setdefault((witness["native_epoch"], witness["session_id"], witness["route"], field, value), set()).add(key)
         result = {}
         for key, cell in list(self.transport.items()):
             sem = semantic.get(key, {"coverage": "outside_route_coverage"})
@@ -1025,6 +1034,12 @@ class ObservationStore:
             return
         if checkpoint.get("version") == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}:
             return  # unscoped legacy facts need our own qualified full read
+        for item in checkpoint.get("wire_witnesses", []):
+            key = need_key(item)
+            witness = wire_identity_witness(item, item, self.wire_witnesses.get(key))
+            if key and witness and self.wire_witnesses.get(key) != witness:
+                self.wire_witnesses[key] = witness
+                self.native_revision += 1
         for fact in checkpoint.get("events", []):
             if (fact.get("native_epoch"), fact.get("event_id")) not in self.native_events:
                 self.native_fact(fact)
@@ -1382,8 +1397,11 @@ class ObservationStore:
         needs = {(r["exchange_id"], r["proxy_attempt"]): {"exchange_id": r["exchange_id"], "proxy_attempt": r["proxy_attempt"],
                  "native_epoch": r.get("native_epoch"), "session_id": r["session_id"], "pending": r.get("relay_end_at_ms") is None} for r in needed}
         needs.update(self.pending_native_needs)
+        self.wire_witnesses = {key: witness for key, witness in self.wire_witnesses.items()
+            if (witness["native_epoch"], witness["session_id"]) in native_sessions}
         self.native_obligations = set(needs)
         return {"version": 3, "root": str(self.native_root), "needs": list(needs.values()),
+                        "wire_witnesses": list(self.wire_witnesses.values()),
                        "files": [{"path": str(path.relative_to(self.native_root)), **cursor}
                                  for path, cursor in self.native_files.items() if cursor["identity"] is not None and "mtime_ns" in cursor],
                        "events": list(events.values()),
@@ -1470,7 +1488,7 @@ class ObservationStore:
     #   id=opc-stream@collect_before_restart,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Lifecycle-only collection compacts positively resolved dead snapshots and clears seven-day finished native epochs only with consuming checkpoints and exclusive read exclusion; active and evidence-night data stay intact.,
+    #   comment=Lifecycle-only collection requires EOF plus current original-need certificates before clearing seven-day finished native epochs; exact proofs and exclusive read exclusion preserve evidence without blocking restart.,
     # ]
     def collect_before_restart(self, *, proxy_pids=(), process_alive=None):
         """Collect finished epochs, not generations, immediately before a proxy restart.
@@ -1478,7 +1496,9 @@ class ObservationStore:
         The lifecycle calls this before launching the replacement. Legacy/unknown
         readers keep all evidence. Known epoch readers exclude collection during
         native/checkpoint cycles; every consuming live epoch must have a matching
-        durable EOF. Dead snapshot compaction applies positive exact-key proofs,
+        durable EOF, and the coherent current original needs must have a matching
+        need/witness certificate, not an unrelated reader's older byte EOF.
+        Dead snapshot compaction applies positive exact-key proofs,
         never age. Unproved eligibility keeps evidence and never blocks restart.
         """
         alive = process_alive or process_is_alive
@@ -1534,6 +1554,7 @@ class ObservationStore:
                 consumers = [data for data in snapshots.values() if data.get("persistence") == 3 and
                     not data.get("final") and snapshot_owner_alive(data, alive) is not False]
                 durable = list(snapshots.values())
+                needs = current_native_needs(durable, alive)
             cutoff_ns = (self.clock() - NATIVE_RETENTION_DAYS * 24 * 3600_000) * 1_000_000
             for directory in self.native_root.iterdir():
                 if not uuid_id(directory.name):
@@ -1585,7 +1606,10 @@ class ObservationStore:
                     # or restart-began claim can substitute for that evidence.
                     if not durable or any(not any(cursor_matches(snapshot_cursor(data, self.native_root, path), stat)
                             for data in durable) or any(not cursor_matches(snapshot_cursor(data, self.native_root, path), stat)
-                            for data in consumers) for path, stat in stats.items()):
+                            for data in consumers) or any(not any(
+                                cursor_matches(snapshot_cursor(data, self.native_root, path), stat) and
+                                any(need_key(need) == key for need in data.get("native_checkpoint", {}).get("needs", []))
+                                for data in durable) for key in needs) for path, stat in stats.items()):
                         warnings.add("native_retention_checkpoint_incomplete")
                         result["kept_epochs"] += 1
                         continue
@@ -1622,6 +1646,8 @@ class ObservationStore:
         Caller holds the snapshot EX transaction. Active files are never rewritten;
         they acknowledge proofs in their own next complete snapshot. Empty source
         files remain explicit acknowledgements, not missing-file/age guesses.
+        Obsolete wire-competition dependencies release only after the coherent
+        original need/proof union no longer needs their native/session scope.
         """
         proofs = {}
         for data in snapshots.values():
@@ -1652,14 +1678,18 @@ class ObservationStore:
                 # the only resolution before its stale source is corrected.
                 commit(path, {**data, "streams": rows, "acknowledgements": acknowledged})
         remaining = {(row.get("exchange_id"), row.get("proxy_attempt")) for data in snapshots.values()
-                     for row in data.get("streams", []) if row.get("unresolved")}
+                      for row in data.get("streams", []) if row.get("unresolved")}
+        scopes = {(need.get("native_epoch"), need["session_id"])
+                  for need in current_native_needs(snapshots.values(), alive).values()}
         for path, data in snapshots.items():
             if snapshot_owner_alive(data, alive) is not False:
                 continue
             retained = [proof for proof in data.get("resolutions", []) if resolution_key(proof) in remaining or
                         proof.get("requires_source_ack") is True and not resolution_acknowledged(proof, snapshots.values())]
-            if retained != data.get("resolutions", []):
-                commit(path, {**data, "resolutions": retained})
+            checkpoint = data.get("native_checkpoint", {})
+            wire = [w for w in checkpoint.get("wire_witnesses", []) if (w.get("native_epoch"), w.get("session_id")) in scopes]
+            if retained != data.get("resolutions", []) or wire != checkpoint.get("wire_witnesses", []):
+                commit(path, {**data, "resolutions": retained, "native_checkpoint": {**checkpoint, "wire_witnesses": wire}})
         return len(changed)
 
     def _run(self):
@@ -1807,6 +1837,49 @@ def need_key(need):
             (need.get("native_epoch") is None or scalar_id(need.get("native_epoch")))):
         return need["exchange_id"], need["proxy_attempt"]
     return None
+
+
+def wire_identity_witness(row, semantic, previous=None):
+    """Content-free competition dependency, never a retained/re-owned display row."""
+    key = need_key(row)
+    if not key or not scalar_id(row.get("native_epoch")) or not scalar_id(row.get("route")):
+        return None
+    witness = {"exchange_id": key[0], "proxy_attempt": key[1], "native_epoch": row["native_epoch"],
+               "session_id": row["session_id"], "route": row["route"]}
+    previous = previous if previous and all(previous.get(k) == v for k, v in witness.items()) else {}
+    for field in ("provider_call_ids", "item_ids", "response_ids"):
+        values = semantic.get(field, [])
+        witness[field] = sorted(set(previous.get(field, [])) | ({v for v in values if scalar_id(v)} if isinstance(values, list) else set()))
+    return witness if any(witness[field] for field in ("provider_call_ids", "item_ids", "response_ids")) else None
+
+
+# @beacon[
+#   id=opc-stream@current_native_needs,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Selects coherent original unresolved and live pending native obligations minus exact positive proofs for collection certificates and competition-dependency release; unrelated routes and foreign adoptions cannot create needs.,
+# ]
+def current_native_needs(snapshots, alive):
+    """Coherent original needs minus actual exact proofs; byte EOF alone says nothing."""
+    snapshots = list(snapshots)
+    proofs = [p for data in snapshots for p in data.get("resolutions", []) if resolution_key(p)]
+    needs = {}
+    for data in snapshots:
+        for row in data.get("streams", []):
+            path = row.get("path", "" if row.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
+            if not responses_route(row.get("route"), path):
+                continue
+            key = need_key(row)
+            if (key and row.get("unresolved") and
+                    (data.get("persistence") != 3 or row.get("proxy_epoch") == data.get("proxy_epoch")) and
+                    not any(resolution_applies(p, row) for p in proofs)):
+                needs[key] = row
+        if not data.get("final") and snapshot_owner_alive(data, alive) is not False:
+            for need in data.get("native_checkpoint", {}).get("needs", []):
+                key = need_key(need)
+                if key and need.get("pending") is True and key[0].startswith(str(data.get("proxy_epoch")) + ":"):
+                    needs.setdefault(key, need)
+    return needs
 
 
 def checkpoint_files(checkpoint, root):

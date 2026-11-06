@@ -115,6 +115,8 @@ no foreign durable rows. The original worker publishes its endpoint identity bef
 no native cursor progress; neither listener startup nor status/relay paths wait for this original-authority write.
 Known duplicate typed provider witnesses participate in one ambiguity decision across
 original epochs, including reload; distinct witnesses and independent positive execution ends still resolve exactly.
+Checkpointed typed wire-competition dependencies outlive a resolved competitor's display row/final endpoint while
+an unresolved or pending decision needs them; they never re-own or resurrect that competitor's original stream.
 Proofs for live-discovered endings require an exact original-source acknowledgement, including through two-phase
 dead-owner compaction: an empty older snapshot may predate the admitted work and cannot release its positive proof.
 
@@ -124,7 +126,10 @@ for this evidence review). An eligible epoch has only completed, durably checkpo
 writer PID is absent; a retired plugin generation, old mtime or “restart began” is not proof its process finished.
 Native read/checkpoint cycles hold shared cleanup leases; collection requires exclusive read exclusion and matching
 durable EOF coverage from **every live consuming proxy epoch**, including drainers. Unknown/legacy active readers
-keep evidence. A living proxy alone does not finish a native epoch or license collection. Dead snapshot compaction
+keep evidence. A living proxy alone does not finish a native epoch or license collection. Unrelated byte EOF predating
+a newly final need is not its witness certificate. That candidate stays recoverable until off-path rewind/reduction
+durably carries the exact need/witness or positive proof; the same otherwise eligible raw epoch can then be deleted.
+Dead snapshot compaction
 applies positive exact-identity resolutions to source files durably before releasing their proof carriers; empty
 acknowledgement authorities remain, and no active epoch's snapshot is rewritten by another process.
 No retention runs on ordinary start/stop or while an observer ticks. A missing/lagging checkpoint or uncertain
@@ -133,10 +138,19 @@ collection adds no output beyond the lifecycle's one path line. Never clear nati
 proxy runs. Unresolved relay facts and needed scalar witnesses are not aged out; retention is not a hard disk cap
 or a policy for usage/request logs.
 
-For a plugin change, install the metadata-only tap with `--activate` first (unchanged config: no reload), then
-restart the proxy separately if its code changed. This proxy-only retention/handoff unit does not change the tap
-or require a plugin install, OpenCode process replacement or OpenCode `--warm`. The Manager performs its one
-installing proxy restart after integration. Verify the answering PID/listener, plugin/proxy hashes, a fresh call and
+This staged U2 also changes the metadata-only tap. After integration, the Manager installs it with
+`bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --activate`
+(unchanged config: no config reload), then separately performs the installing proxy restart shown above.
+The tap shares one process observer across locations. Its subscription transfers before an owning plugin scope is
+released; shared session/step/gap state and the actual generation/hash continue until the last attachment retires.
+Next prepared-call headers name that actual observer, not necessarily the newest attaching module's file hash.
+A new global owner cannot remove pre-fix subscriptions already loaded without that owner. Normal plugin source
+hot-load must dispose those old scopes; `--activate` alone is not evidence that this happened at every loaded location.
+Offline scoped-disposal/module tests establish the new ownership behavior, not installed-binary hot-load success.
+Confirm the actual loaded generation/hash/state after installation; a real OpenCode process replacement under the
+existing Manager procedure is an alternative when old loaded ownership cannot be established, not a new unconditional
+`--warm` requirement or automatic restart. No worker installs, reloads or replaces the live process.
+Verify the answering PID/listener, plugin/proxy hashes, a fresh call and
 a later prepared call of a settled existing session, usage and `/_proxy/status`; a later warm restart keeps the
 same listener inode while its old calls finish.
 The proxy's relay alone reads responses; its off-path observer writes usage and exact relay-ending facts.

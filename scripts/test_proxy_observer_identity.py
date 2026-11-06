@@ -20,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 from stream_observation import ObservationStore
+from oc_stream_status import observation_lines
 from test_oc_stream_observation import exchange, frame, metadata, native, native_file
 
 
@@ -273,5 +274,123 @@ def test_independent_execution_end_resolves_the_ambiguous_pair_without_resurrect
         d._load()
         assert visible(d) == {}
         assert read_snapshot(a)["resolutions"] == [] and read_snapshot(b)["resolutions"] == []
+    finally:
+        finish_all(stores)
+
+
+@pytest.mark.parametrize("prune_original", [False, True], ids=["final_retirement", "prune_then_retire"])
+@pytest.mark.parametrize("shared", [True, False], ids=["delayed_shared_id", "distinct_id_control"])
+def test_delayed_wire_competitor_survives_complete_final_cycle(tmp_path, shared, prune_original):
+    """WO-F1: B reveals its typed ID only AFTER A's genuine exact return.
+
+    Both are admitted before that return. A's final sync sees B's competition;
+    neither row pruning nor final endpoint retirement makes A's wire ID exclusive
+    to B. A later independent execution end still resolves/acknowledges B exactly.
+    """
+    when = [1_800_000_000_000]
+    state, root = tmp_path / "state", tmp_path / "native"
+    a = serving(ObservationStore(state, native_root=root, clock=lambda: when[0]))
+    a._start_live()
+    stores = [a]
+    try:
+        headers = metadata()
+        first = exchange(a, headers, session=SESSION,
+                         data=frame("response.completed", response={"id": FIRST_WITNESS}))
+        a._persist()
+        b = serving(ObservationStore(state, native_root=root, clock=lambda: when[0]))
+        stores.append(b)
+        b._load()
+        b._start_live()
+        second = exchange(b, headers, session=SESSION, end=False)
+        assert second.cell["relay_end_at_ms"] is None
+        first_key = (first.base["exchange_id"], 1)
+        second_key = (second.base["exchange_id"], 1)
+        path, _ = native_file(a, first.base["native_epoch"], first.base["plugin_generation"], [
+            {**native(first, "step.started", 1, mid="msg_first"), "observation_seq": 1},
+            {**native(first, "reasoning.started", 2, mid="msg_first", response_id=FIRST_WITNESS), "observation_seq": 2},
+            {**native(first, "step.streamed", 3, mid="msg_first"), "observation_seq": 3},
+        ])
+        a._tail_native(); a._reduce(); a._persist()
+        owner = visible(a)[first_key[0]]
+        assert not owner["unresolved"] and owner["resolved_by"] == "native_provider_return"
+        assert owner["native_attempt"] == {"start_event_id": "evt_1", "start_seq": 1}
+        b._sync_epochs(); b._tail_native(); b._reduce()
+        second.chunk(frame("response.completed", response={"id": FIRST_WITNESS if shared else SECOND_WITNESS}), True)
+        second.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+        while not b.jobs.empty():
+            b._consume(*b.jobs.get())
+        if not shared:
+            native_file(b, first.base["native_epoch"], first.base["plugin_generation"], [
+                {**native(second, "step.started", 4, mid="msg_second"), "observation_seq": 4},
+                {**native(second, "reasoning.started", 5, mid="msg_second", response_id=SECOND_WITNESS), "observation_seq": 5},
+                {**native(second, "step.streamed", 6, mid="msg_second"), "observation_seq": 6},
+            ], append=True)
+            b._tail_native(); b._reduce()
+        b._persist()
+        if shared:
+            assert_unbound_ambiguous(visible(b), second_key)
+            assert len(observation_lines(b.snapshot(SESSION), SESSION)) == 1
+        else:
+            row = visible(b)[second_key[0]]
+            assert not row["unresolved"] and row["native_step"]["assistant_message_id"] == "msg_second"
+            assert row["native_attempt"] == {"start_event_id": "evt_4", "start_seq": 4}
+        a._sync_epochs(); a._tail_native(); a._reduce(); a._persist()
+        assert not visible(a)[first_key[0]]["unresolved"], "late competition cannot resurrect A"
+        if prune_original:
+            when[0] += 2 * 3600_000
+            a._prune()
+            assert first_key not in a.transport
+        # Exact production final-cycle order, then actual endpoint retirement.
+        a._sync_epochs(); a._tail_native(); a._reduce(); a._persist(final=True)
+        assert read_snapshot(a)["final"] and read_snapshot(a)["streams"] == []
+        a.finish()
+        b._sync_epochs(); b._tail_native(); b._reduce(); b._persist()
+        fresh = serving(ObservationStore(state, native_root=root, clock=lambda: when[0]))
+        stores.append(fresh)
+        fresh._load(); fresh._tail_native(); fresh._reduce(); fresh._persist()
+        if not shared:
+            assert not visible(fresh)[second_key[0]]["unresolved"], "resolved live history is not an unresolved ending"
+            assert visible(fresh)[second_key[0]]["native_attempt"] == {"start_event_id": "evt_4", "start_seq": 4}
+            assert not visible(b)[second_key[0]]["unresolved"]
+            b._persist(final=True); b.finish()
+            fresh._sync_epochs(); fresh._reduce()
+            assert visible(fresh) == {}
+            return
+        assert_unbound_ambiguous(visible(b), second_key)
+        assert_unbound_ambiguous(visible(fresh), second_key)
+        assert len(observation_lines(fresh.snapshot(SESSION), SESSION)) == 1
+        assert {r["exchange_id"] for r in read_snapshot(b)["streams"]} == {second_key[0]}
+        assert read_snapshot(fresh)["streams"] == [], "no foreign durable adoption"
+        witnesses = read_snapshot(b)["native_checkpoint"]["wire_witnesses"]
+        assert {w["exchange_id"] for w in witnesses} == {first_key[0], second_key[0]}
+        assert all(set(w) == {"exchange_id", "proxy_attempt", "native_epoch", "session_id", "route",
+                               "provider_call_ids", "item_ids", "response_ids"} for w in witnesses)
+        # Real independent positive end, not A's native return or a binding guess.
+        later = second.base["started_at_ms"] + 1000
+        epoch, generation = str(uuid.uuid4()), str(uuid.uuid4())
+        native_file(fresh, epoch, generation, [{"type": "session.execution.succeeded", "event_id": "evt_later_end",
+            "session_id": SESSION, "created": later, "observed_at_ms": later, "observation_seq": 1}])
+        fresh._tail_native(); fresh._reduce(); fresh._persist()
+        proof = next(p for p in read_snapshot(fresh)["resolutions"] if p["exchange_id"] == second_key[0])
+        assert proof["resolved_by"] == "native_execution_end" and proof["event_id"] == "evt_later_end"
+        assert proof["native_epoch"] == epoch and proof["plugin_generation"] == generation
+        assert proof["session_id"] == SESSION and proof["created"] == later
+        assert proof["requires_source_ack"] is True
+        assert first_key[0] not in {p["exchange_id"] for p in read_snapshot(fresh)["resolutions"]}
+        b._sync_epochs(); b._reduce(); b._persist(final=True)
+        assert read_snapshot(b)["streams"] == [] and not visible(b)[second_key[0]]["unresolved"]
+        assert proof in read_snapshot(b)["acknowledgements"]
+        fresh._sync_epochs(); fresh._persist()
+        assert read_snapshot(fresh)["resolutions"] == []
+        # Dead-owner compaction may release obsolete dependency-only identities,
+        # never the still-unresolved original or its sole positive proof.
+        with fresh._state_transaction(exclusive=True):
+            snapshots = {p: json.loads(p.read_text()) for p in fresh._snapshot_paths()}
+            fresh._compact_dead_snapshots(snapshots, lambda pid: False)
+        assert read_snapshot(a)["native_checkpoint"]["wire_witnesses"] == []
+        again = ObservationStore(state, native_root=root, clock=lambda: when[0])
+        stores.append(again)
+        again._load(); again._tail_native(); again._reduce()
+        assert visible(again) == {}, "neither original resurrects after proof/dependency release"
     finally:
         finish_all(stores)

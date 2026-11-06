@@ -60,6 +60,11 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   resolution proofs survive until acknowledgement, never re-owning stale rows or replaying work. Snapshots use
   epoch-unique temporary files and short off-path I/O transactions, not a lifetime handoff lock. Shutdown drains the
   FIFO before its final native tail/reduce/persist, with no arbitrary worker-join cutoff.
+  The staged tap shares one process-native observer across plugin locations/module instances. Each location keeps
+  its own metadata hook; headers identify the actual shared observer generation/hash/state. Disposing its subscriber
+  context transfers the scoped subscription with shared session/step/gap state, not a second writer. Only the last
+  attachment retires that generation. A new module can still attach to an older active observer; installing the file
+  alone does not prove old loaded subscriptions disappeared (see the lifecycle installation boundary).
   During overlap, each original process also serves its current immutable relay/retry cells on a separate local
   observation socket. Successors poll all living original epochs off-path, outside snapshot transactions; ordinary
   status/formatters keep every drainer's exact current upstream attempt and backoff. This channel is not a second
@@ -68,6 +73,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   Known competing typed provider witnesses across the complete
   authority union remain explicitly ambiguous, just as within one epoch; distinct witnesses still bind exactly and
   an independent positive execution end can resolve ambiguous endings without resurrecting them on reload.
+  Checkpoints retain sufficient typed wire-competition scalars for pending/unresolved decisions even after a
+  competitor's resolved display row is pruned or its original retires; these dependencies own no foreign stream.
   A positive resolution of a live-discovered ending stays durable until its original source explicitly acknowledges
   that exact proof (or dead-owner compaction does so); an older empty snapshot may predate the admission, not resolve it.
   A failed observer stops accepting enrichment offers and releases its queued request/response bytes; relay writes,
@@ -92,8 +99,11 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   legacy readers/PID ownership retain evidence; a restart beginning does not prove a process/epoch finished.
   Epochs overlapping **2026-11-05T00:00Z through 2026-11-07T00:00Z** are pinned for the unresolved evidence night,
   even after seven days; long-lived epochs spanning it are kept whole. Unresolved relay facts and needed scalar
-  witnesses survive eligible native-file collection. Dead snapshot compaction durably applies positive resolutions
-  before releasing proof carriers; active snapshot files are untouched and missing files are not resolution. Normal collection is silent;
+  witnesses survive eligible native-file collection. Collection requires matching need/witness certificates for the
+  current coherent original needs, not an unrelated EOF predating their discovery. An uncertified newly final need
+  retains the raw candidate until off-path recovery/certification permits eligible deletion. Dead snapshot compaction
+  durably applies positive resolutions before releasing proof carriers and releases obsolete wire dependencies when
+  no current original need requires their scope. Active snapshot files are untouched and missing files are not resolution. Normal collection is silent;
   unproved eligibility reports fixed observation-only codes without refusing restart. This is not a hard disk cap or
   retention for usage/request logs. After one explicit installing `legacy stop/start`, proxy-only `restart` hands the
   same kernel listener/accept queue to the successor and drains old streams/backoffs without a deadline; status adds

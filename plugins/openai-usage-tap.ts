@@ -7,9 +7,9 @@
  * No HTTP-body hook or adapter is installed here. Direct provider calls still
  * work, without a proxy usage witness. Missing usage is unknown, never zero.
  *
- * One UUID per prepared model.request and process/setup provenance travel in
- * private headers consumed by that local proxy. The hook has no I/O. A scoped
- * public-event subscriber selects IDs, enums and clocks BEFORE serialization;
+ * One UUID per prepared model.request and the actual process observer provenance
+ * travel in private headers consumed by that local proxy. The hook has no I/O.
+ * One reference-owned global subscriber selects IDs, enums and clocks BEFORE serialization;
  * its generation-owned serialized writer never holds up a model or publisher.
  * Native item/call/response IDs permit exact joins; no latest-step/time guess.
  * Activation reaches the next prepared call, not an already wrapped old body.
@@ -20,6 +20,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 const EPOCH = Symbol.for("opencode-companion.stream-native.epoch")
+const OBSERVER = Symbol.for("opencode-companion.stream-native.observer")
 const globalState = globalThis as any
 const nativeEpoch: string = globalState[EPOCH] ?? (globalState[EPOCH] = randomUUID())
 const NATIVE_ROOT = process.env.OC_STREAM_NATIVE_ROOT || join(
@@ -87,13 +88,12 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
 //   id=opc-stream@subscribeNative,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Selects content-free public OpenAI event witnesses into one setup-owned asynchronous writer and returns only scoped observer cleanup; never reads a model body or controls a session.,
+//   comment=One process observer shares scalar identity and writer state across locations/modules; scoped subscriber handoff preserves admitted events and exact overlap dedup while only last release retires the generation.,
 // ]
-function subscribeNative(ctx: any, generation: string, pluginHash: string) {
+function subscribeNative(generation: string, pluginHash: string) {
   const directory = join(NATIVE_ROOT, nativeEpoch)
   const file = join(directory, generation + ".jsonl")
-  const controller = new AbortController()
-  const iterator = ctx.event.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
+  const owners = new Map<object, any>()
   const knownSessions = new Set<string>()
   const steps = new Map<string, boolean>()
   const aggregateSeqs = new Map<string, number>()
@@ -103,6 +103,12 @@ function subscribeNative(ctx: any, generation: string, pluginHash: string) {
   let stopped = false
   let state = "observing"
   let writerFailed = false
+  let feed: any
+  let processing = Promise.resolve()
+  let processingID: string | undefined
+  let overlap: Set<string> | undefined
+  const retiring = new Set<object>()
+  const feeds = new Set<any>()
 
   const emit = (fact: Record<string, unknown>) => {
     if (writerFailed) return
@@ -130,15 +136,19 @@ function subscribeNative(ctx: any, generation: string, pluginHash: string) {
     }
   }
 
-  emit({ type: "observation.generation.started" })
-  const loop = (async () => {
-    while (!stopped) {
-      const item = await iterator.next()
-      if (item.done || stopped) break
-      const event: any = item.value
+  const observe = async (event: any, admittedContext: any) => {
+      const id = scalarID(event?.id)
+      if (id && overlap?.has(id)) return
+      // Retain the handoff fence until the successor crosses the retired
+      // stream's delivered IDs. A slow replacement must not lose its dedup
+      // merely because the old iterator finished first. Bus order is preserved.
+      if (!retiring.size) overlap = undefined
+      if (id) overlap?.add(id)
+      processingID = id
+      try {
       const data = event?.data
       const sid = scalarID(data?.sessionID)
-      if (!sid) continue
+      if (!sid) return
       const key = `${sid}/${scalarID(data?.assistantMessageID) || "?"}`
       if (event.type === "session.step.started") {
         const openai = data.model?.providerID === "openai"
@@ -158,43 +168,110 @@ function subscribeNative(ctx: any, generation: string, pluginHash: string) {
       // Only scalar session identity/model is consulted, off the publisher path.
       if (EXECUTION_ENDS.has(event.type) && !knownSessions.has(sid)) {
         try {
-          const result = await ctx.session.get({ sessionID: sid })
+          // Use a currently attached context, preferring exact structural
+          // location identity. No path/string normalization or time affinity.
+          const contexts = [...owners.values()]
+          const selected = contexts.find(c => event.location && c.location?.directory === event.location.directory &&
+            c.location?.workspaceID === event.location.workspaceID) ?? contexts[0] ?? admittedContext
+          const result = await selected.session.get({ sessionID: sid })
           const session = result?.data ?? result
           if (session?.model?.providerID === "openai") knownSessions.add(sid)
         } catch {
           emit({ type: "observation.generation.gap", coverage_code: "native_session_identity_unavailable" })
         }
       }
-      if (stopped) break
-      if (EXECUTION_ENDS.has(event.type) ? !knownSessions.has(sid) : steps.get(key) !== true) continue
+      if (EXECUTION_ENDS.has(event.type) ? !knownSessions.has(sid) : steps.get(key) !== true) return
       const fact = nativeScalars(event)
       if (fact) emit(fact)
-    }
-    if (!stopped) {
-      state = "subscriber_error"
-      emit({ type: "observation.generation.error", coverage_code: "native_subscriber_ended" })
-    }
-  })().catch(() => {
-    if (!stopped) {
-      state = "subscriber_error"
-      emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
-    }
-  })
-
-  return {
+      } finally {
+        processingID = undefined
+      }
+  }
+  const subscribe = (token: object, context: any) => {
+    const controller = new AbortController()
+    const iterator = context.event.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
+    const current = { token, controller, iterator, retired: false, done: Promise.resolve() }
+    feeds.add(current)
+    const loop = (async () => {
+      while (!stopped && !current.retired) {
+        const item = await iterator.next()
+        if (item.done) break
+        // Already delivered events remain admitted through a context disposal;
+        // the replacement cannot overtake an in-flight scalar identity lookup.
+        const event = item.value
+        processing = processing.then(() => observe(event, context))
+        await processing
+      }
+      if (!stopped && !current.retired) {
+        state = "subscriber_error"
+        emit({ type: "observation.generation.error", coverage_code: "native_subscriber_ended" })
+      }
+    })().catch(() => {
+      if (!stopped && !current.retired) {
+        state = "subscriber_error"
+        emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+      }
+    }).finally(() => {
+      retiring.delete(current)
+      feeds.delete(current)
+    })
+    current.done = loop
+    void loop
+    return current
+  }
+  const close = async (current: any) => {
+    current.retired = true
+    current.controller.abort()
+    try { await current.iterator.return?.() } catch { /* observer resources only */ }
+  }
+  const observer = {
+    generation, pluginHash,
     state: () => state,
     known: (sid: string) => { if (scalarID(sid)) knownSessions.add(sid) },
-    async cleanup() {
-      if (stopped) return
-      stopped = true
-      state = writerFailed ? "writer_error" : "retired"
-      controller.abort()
-      try { await iterator.return?.() } catch { /* observer resources only */ }
-      emit({ type: "observation.generation.retired" })
-      // No writer join, body/finalizer wait, or native-work cancellation.
-      void loop
-    },
+    attach(context: any) {
+      const token = {}
+      owners.set(token, context)
+      if (!feed) {
+        try {
+          feed = subscribe(token, context)
+          emit({ type: "observation.generation.started" })
+        } catch {
+          owners.delete(token)
+          if (globalState[OBSERVER] === observer) delete globalState[OBSERVER]
+          throw new Error("openai observation native subscription failed")
+        }
+      }
+      return async () => {
+        if (!owners.delete(token)) return
+        if (owners.size) {
+          if (feed.token !== token) return
+          // Promise-plugin scopes close their own iterators on unload. Attach
+          // the successor BEFORE releasing this scope, carrying one writer and
+          // exact shared step/session/sequence state, not a second observer.
+          const old = feed
+          retiring.add(old)
+          overlap ??= new Set<string>()
+          if (processingID) overlap.add(processingID)
+          const [next, context] = owners.entries().next().value!
+          try { feed = subscribe(next, context) } catch {
+            state = "subscriber_error"
+            emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+          }
+          await close(old)
+          return
+        }
+        stopped = true
+        state = writerFailed ? "writer_error" : "retired"
+        if (globalState[OBSERVER] === observer) delete globalState[OBSERVER]
+        await close(feed)
+        // Final observer retirement follows admitted scalar processing without
+        // making setup disposal (or any model callback) join the writer/lookup.
+        void Promise.all([...feeds].map(f => f.done)).then(() => emit({ type: "observation.generation.retired" }))
+        // No writer join, body/finalizer wait, or native-work cancellation.
+      }
+    }
   }
+  return observer
 }
 
 // @beacon[
@@ -202,15 +279,15 @@ function subscribeNative(ctx: any, generation: string, pluginHash: string) {
 //   role=OpenAIUsageTapPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Metadata-only model.request stamps on the local proxy route plus a scoped public-native scalar subscriber; the proxy alone reads responses and writes usage accounting.,
+//   comment=Each location registers only its metadata hook and a reference to the process native observer; stamps name that actual shared generation/hash/state while proxy response/accounting ownership stays unchanged.,
 // ]
 const OpenAIUsageTapPlugin = {
   id: "opencode-companion.openai-usage-tap",
   async setup(ctx: any) {
-    const generation = randomUUID()
     let pluginHash = "unknown"
     try { pluginHash = createHash("sha256").update(await readFile(new URL(import.meta.url))).digest("hex") } catch { /* coverage stays unknown */ }
-    const native = subscribeNative(ctx, generation, pluginHash)
+    const native = globalState[OBSERVER] ?? (globalState[OBSERVER] = subscribeNative(randomUUID(), pluginHash))
+    const cleanup = native.attach(ctx)
     try {
       await ctx.session.hook("model.request", (event: any) => {
         try {
@@ -218,8 +295,8 @@ const OpenAIUsageTapPlugin = {
           const headers = event.headers ?? (event.headers = {})
           Object.assign(headers, {
             "x-oc-observe-schema": "2", "x-oc-observe-call-id": randomUUID(),
-            "x-oc-observe-native-epoch": nativeEpoch, "x-oc-observe-plugin-generation": generation,
-            "x-oc-observe-plugin-hash": pluginHash, "x-oc-observe-kind": event.kind,
+            "x-oc-observe-native-epoch": nativeEpoch, "x-oc-observe-plugin-generation": native.generation,
+            "x-oc-observe-plugin-hash": native.pluginHash, "x-oc-observe-kind": event.kind,
             "x-oc-observe-agent": event.agent, "x-oc-observe-model": modelRef(event.model),
             "x-oc-observe-native-state": native.state(),
           })
@@ -227,10 +304,10 @@ const OpenAIUsageTapPlugin = {
         } catch { /* request remains usable even when metadata is unavailable */ }
       }, { providerID: "openai" })
     } catch {
-      await native.cleanup()
+      await cleanup()
       throw new Error("openai observation model.request registration failed")
     }
-    return () => native.cleanup()
+    return cleanup
   },
 }
 

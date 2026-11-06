@@ -170,3 +170,93 @@ def test_recovered_live_need_survives_prune_certification_collection_and_reload(
             collector.finish()
         if successor is not None:
             successor.finish()
+
+
+@pytest.mark.parametrize("discover_first", [False, True], ids=["collect_before_discovery", "discover_first_control"])
+def test_collection_certifies_newly_final_original_need_not_unrelated_eof(tmp_path, monkeypatch, discover_first):
+    """WO-F2: failed A finalizes AFTER B consumed/pruned an unrelated EOF.
+
+    Collection first must defer until that same raw file's needed end is recovered
+    and certified. The control changes only discovery order. Both eventually
+    delete the eligible raw epoch and preserve the exact positive result/authority.
+    """
+    when = [NOW - 20 * DAY - 1000]
+    state, root = tmp_path / "state", tmp_path / "native"
+    source = ObservationStore(state, native_root=root, clock=lambda: when[0])
+
+    def fail_reader():
+        raise RuntimeError()
+
+    monkeypatch.setattr(source, "_tail_native", fail_reader)
+    source.start(); source.worker.join(5)
+    assert not source.worker.is_alive() and source.health["worker_state"] == "failed"
+    reader = ObservationStore(state, native_root=root, clock=lambda: when[0])
+    reader.health = {**reader.health, "worker_state": "observing"}
+    stores = [source, reader]
+    try:
+        reader._load()
+        witness = queue_exchange(source, session="ses_collect_final_need")
+        key = (witness.base["exchange_id"], 1)
+        header = {"type": "observation.generation.started", "observation_seq": 1,
+                  "pid": 9_999_999, "observed_at_ms": NOW - 20 * DAY - 2000}
+        end = {**native(witness, "execution.succeeded", 10), "observation_seq": 2,
+               "created": witness.base["started_at_ms"] + 1000, "observed_at_ms": NOW - 20 * DAY}
+        path, raw = native_file(source, witness.base["native_epoch"], witness.base["plugin_generation"], [header, end])
+        os.utime(path, ns=((NOW - 20 * DAY) * 1_000_000,) * 2)
+        address = observation.live_observation_address
+        with monkeypatch.context() as outage:
+            outage.setattr(observation, "live_observation_address", lambda directory, epoch: address(directory, epoch) + "/absent")
+            reader._sync_epochs()
+            assert "live_observation_unavailable" in reader.health["coverage"]
+            assert live_row(reader, witness) is None
+            reader._tail_native(); reader._reduce(); reader._persist()
+            assert reader.execution_witnesses
+            when[0] += 2 * 3600_000
+            reader._prune(); reader._persist()
+            checkpoint = read_snapshot(reader)["native_checkpoint"]
+            assert reader.native_events == {} and checkpoint["events"] == [] and checkpoint["needs"] == []
+            assert checkpoint["files"][0]["offset"] == len(raw)
+        source.finish()
+        assert read_snapshot(source)["final"] and read_snapshot(source)["streams"][0]["unresolved"]
+        assert read_snapshot(source)["native_checkpoint"]["files"] == [], "failed finish cannot invent native progress"
+        if discover_first:
+            reader._sync_epochs(); reader._tail_native(); reader._reduce(); reader._persist()
+        when[0] = NOW
+        collector = ObservationStore(state, native_root=root, clock=lambda: when[0])
+        stores.append(collector)
+        result = collector.collect_before_restart(process_alive=lambda pid: pid == os.getpid())
+        if not discover_first:
+            assert result["deleted_epochs"] == 0 and path.exists(), "an unrelated EOF cannot discard the sole needed execution end"
+            assert result["warnings"] == ["native_retention_checkpoint_incomplete"]
+        else:
+            assert result["deleted_epochs"] == 1 and not path.exists()
+        reader._sync_epochs(); reader._tail_native(); reader._reduce(); reader._persist()
+        proof = next(p for p in read_snapshot(reader)["resolutions"] if (p["exchange_id"], p["proxy_attempt"]) == key)
+        assert proof["resolved_by"] == "native_execution_end" and proof["event_id"] == end["event_id"]
+        assert proof["native_epoch"] == end["native_epoch"] and proof["plugin_generation"] == end["plugin_generation"]
+        assert proof["session_id"] == end["session_id"] and proof["created"] == end["created"]
+        assert observation.resolution_applies(proof, read_snapshot(source)["streams"][0])
+        assert not observation.resolution_applies({**proof, "created": witness.base["started_at_ms"]}, read_snapshot(source)["streams"][0])
+        assert not observation.resolution_applies({**proof, "session_id": "ses_other"}, read_snapshot(source)["streams"][0])
+        assert read_snapshot(reader)["streams"] == [], "reader never owns A's original row"
+        before = ObservationStore(state, native_root=root, clock=lambda: when[0])
+        stores.append(before)
+        before._load(); before._tail_native(); before._reduce()
+        assert live_row(before, witness) is None
+        assert read_snapshot(reader)["resolutions"] == [proof], "sole exact proof stays until its original authority applies it"
+        if not discover_first:
+            second = collector.collect_before_restart(process_alive=lambda pid: pid == os.getpid())
+            assert second["deleted_epochs"] == second["deleted_files"] == 1 and second["warnings"] == []
+            assert not path.exists(), "the same candidate must become collectable after recovery, not permanent raw retention"
+        # Model the now absent original process only through the collector's
+        # ownership injection; do not signal a real process or edit its snapshot.
+        collector.collect_before_restart(process_alive=lambda pid: False)
+        assert read_snapshot(source)["streams"] == [], "exact proof durably corrects the original authority before carrier release"
+        assert read_snapshot(reader)["resolutions"] == []
+        again = ObservationStore(state, native_root=root, clock=lambda: when[0])
+        stores.append(again)
+        again._load(); again._tail_native(); again._reduce()
+        assert live_row(again, witness) is None and not path.exists()
+    finally:
+        for store in stores:
+            store.finish()

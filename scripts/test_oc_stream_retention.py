@@ -160,6 +160,31 @@ def test_evidence_epoch_spanning_night_is_pinned_even_after_it_is_old_and_finish
     assert first.exists() and last.exists() and result["deleted_epochs"] == 0 and not result["warnings"]
 
 
+@pytest.mark.parametrize("route,path", [("openrouter", "/openrouter/v1/responses"), ("openai", "/openai/v1/chat/completions")])
+def test_legacy_outside_route_row_is_not_a_native_collection_need(tmp_path, route, path):
+    """Expected-green F2 control: reuse the reducer's native-coverage predicate.
+
+    Legacy snapshots can contain unrelated route rows. They must not turn this
+    newly added current-need check into permanent retention of all native bytes.
+    """
+    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
+    witness = exchange(store, route=route, path=path, at=NOW - 25 * DAY)
+    raw = finished_epoch(store)
+    checkpoint(store)
+    legacy = {"schema": 2, "streams": [{**store.snapshot()["streams"][0], "unresolved": True, "resolved_by": None}]}
+    store.legacy_path.write_text(json.dumps(legacy))
+    before = store.legacy_path.read_bytes()
+    result = collector(store, process_alive=lambda _: False)
+    assert result["deleted_epochs"] == 1 and result["warnings"] == [] and not raw.exists()
+    assert store.legacy_path.read_bytes() == before
+    fresh = ObservationStore(store.state_dir, native_root=store.native_root, clock=store.clock)
+    try:
+        fresh._load()
+        assert fresh.snapshot()["streams"] == []
+    finally:
+        fresh.finish()
+
+
 @pytest.mark.parametrize("fault", ["unknown_child", "symlink", "bad_owner", "unlink_error"])
 def test_uncertain_epoch_is_explicit_without_touching_unresolved_checkpoint(tmp_path, monkeypatch, fault):
     store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)

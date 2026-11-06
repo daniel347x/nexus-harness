@@ -129,6 +129,7 @@ test("gap, reused assistant generations and execution-end after a hot-load gap s
   const rows = await f.rows(rows => rows.filter(r => r.type === "session.step.started").length === 2)
   assert.equal(rows.filter(r => r.type === "observation.generation.gap").length, 1)
   assert.deepEqual(rows.filter(r => r.type === "session.step.started").map(r => r.event_id), ["evt_1", "evt_4"])
+  await f.cleanup() // end this independent fixture's process-observer lifetime
   const g = await fixture(t)
   g.push(event(7, "session.execution.succeeded", {}))
   await g.rows(rows => rows.some(r => r.type === "session.execution.succeeded"))
