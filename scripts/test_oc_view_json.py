@@ -1,0 +1,497 @@
+"""Boom v1: fixture-only production routing, one shared observation, text parity and honest provenance."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_view as V
+import oc_view_now as N
+import oc_view_summary as S
+from test_oc_view_now import Cards, assistant, card, session
+
+NOW = 1_800_000_000_000
+HOUR = 3_600_000
+REAL_INVENTORY = N.window_inventory
+
+
+def args(**values):
+    defaults = dict(json=True, since=None, program=[], verbose=False, all=False, records=False,
+                    no_workflowy=False, summary=True, summary_model=None)
+    return SimpleNamespace(**(defaults | values))
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    """Every production IO seam is inert; tests opt into fixture reads, never the user's stores or services."""
+    import oc_client
+    import oc_claude_view
+    import oc_pins
+    import oc_relay_marker
+    import oc_seal_ledger
+    import program_cards
+
+    data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
+                           cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[])
+
+    def db(where, params):
+        data.reads.append((where, params))
+        if where.startswith("time_updated"):
+            return [copy.deepcopy(s) for s in data.sessions if s["time"]["updated"] >= params[0]]
+        return [copy.deepcopy(s) for s in data.sessions if any(h in s["title"] or h == (s.get("metadata") or {}).get("program")
+                                                             for h in params)]
+
+    def newest(sid, *, types=("assistant",), limit=N.SCAN):
+        found = data.histories.get(sid, [])
+        if isinstance(found, Exception):
+            raise found
+        return list(reversed([m for m in found if not types or m["type"] in types]))[:limit]
+
+    async def records(handles):
+        data.records.append(list(handles))
+        return {h: "records: SkyView [ap:SKYVW1] · Briefs none · StageConfiguration none · seal none" for h in handles}, []
+
+    def write(system, user, model, effort, limit):
+        data.writer_calls.append((system, user, model, effort, limit))
+        return {"text": "FOR: Fixture purpose.\nSTATUS:\n- Waiting for Dan.", "model": model, "effort": effort,
+                "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(NOW / 1000, tz)
+
+    monkeypatch.setattr(N.time, "time", lambda: NOW / 1000)
+    monkeypatch.setattr(N, "datetime", FrozenDateTime)
+    monkeypatch.setattr(N, "db_sessions", db)
+    monkeypatch.setattr(N, "api_window", lambda *a: (_ for _ in ()).throw(AssertionError("No live API listing")))
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (data.status_ok, dict(data.status)))
+    monkeypatch.setattr(oc_client, "oc_session", lambda sid: next(copy.deepcopy(s) for s in data.sessions if s["id"] == sid))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": data.claude_ok, "sessions": copy.deepcopy(data.claude),
+                                                           "status": dict(data.claude_status),
+                                                           "note": "" if data.claude_ok else "Claude sessions UNKNOWN: fixture host unavailable"})
+    monkeypatch.setattr(program_cards, "ProgramCards", lambda: Cards(data.cards))
+    monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: data.pins)
+    monkeypatch.setattr(oc_seal_ledger, "read", lambda: data.seals)
+    monkeypatch.setattr(N, "newest_messages", newest)
+    monkeypatch.setattr(N, "mark_relays", lambda rows: None)
+    monkeypatch.setattr(oc_relay_marker, "relay_footer", lambda *a: [])
+    monkeypatch.setattr(V, "read_program_records_bounded", records)
+    monkeypatch.setattr(S, "CACHE", tmp_path / "summaries")
+    monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture Max quota"))
+    monkeypatch.setattr(S, "read_notes_bounded", lambda programs: ({}, []))
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+    return data
+
+
+def populated(world):
+    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR),
+                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 60 * HOUR),
+                      session("ses_worker", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR, parent="ses_current", program="[ap:AAAAAA]"),
+                      session("ses_beta", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 2 * HOUR),
+                      session("ses_job", "Manager-Session-300 ▸ ⚡ quick fork worker · Job", NOW - HOUR - 1000, quick=True, kind="seat", manager_session="300"),
+                      session("ses_fork", "Manager-Session-300 ▸ ⚡ quick fork worker · Fork", NOW - 3 * HOUR, quick=True, kind="seat", manager_session="300"),
+                      session("ses_fork_helper", "Fork helper", NOW - 4 * HOUR, parent="ses_fork", kind="helper"),
+                      session("ses_stray", "Unclassified fixture session", NOW - 4 * HOUR)]
+    world.sessions += [session(f"ses_finished{i}", f"[ap:F{i:05d}]-001 · PROGRAM · Finished {i}", NOW - (i + 1) * HOUR)
+                       for i in range(12)]
+    world.cards = {"AAAAAA": card("halted", ["Dan: choose Alpha"], "Alpha"),
+                   "BBBBBB": card("halted", ["Dan: choose Beta"], "Beta")}
+    world.cards.update({f"F{i:05d}": card("done", title=f"Finished {i}") for i in range(12)})
+    world.status = {"ses_worker": "busy", "ses_job": "busy"}
+    created = world.sessions[1]["time"]["created"]
+    world.histories = {"ses_old": [assistant(created - 1000, "The previous handoff.")],
+                       "ses_current": [assistant(NOW - 60 * HOUR, "Current words.")],
+                       "ses_worker": [assistant(NOW - HOUR, "Working on the fixture.")]}
+    return world
+
+
+def build(**options):
+    return asyncio.run(N.build_now(args(**options)))
+
+
+def test_compact_default_all_and_pre_omission_counts(world):
+    populated(world)
+    compact = build()
+    wire = N.snapshot_wire(compact)
+    assert wire["schemaVersion"] == 1 and wire["mode"] == "list" and wire["since"] == "48h"
+    assert wire["asOf"] == NOW and wire["all"] is False and wire["status"] == "ok" and wire["error"] is None
+    assert wire["sourceStatus"] == {"opencode": "ok", "claude": "ok"}
+    assert wire["counts"] == {"running": 1, "needs_you": 1, "finished": 12, "jobs": 3, "runningJobs": 1}
+    assert wire["omitted"] == {"finishedPrograms": 2, "idleJobs": 1, "otherSessions": 1}
+    assert [e["handle"] for e in wire["entries"]][:2] == ["[ap:AAAAAA]", "ses_job"]
+    assert len(wire["entries"]) == 13 and all(e["detail"] is None for e in wire["entries"])
+    assert wire["entries"][0]["lead"] == {"sid": "ses_current", "number": 2, "status": "idle", "updatedAt": NOW - 60 * HOUR}
+    assert not world.writer_calls and not world.records
+    full = N.snapshot_wire(build(all=True))
+    assert full["counts"] == wire["counts"] and full["all"] is True and len(full["entries"]) == 17
+    assert full["omitted"] == {"finishedPrograms": 0, "idleJobs": 0, "otherSessions": 0}
+    assert not world.writer_calls
+
+
+def test_program_detail_and_text_are_read_free_projections_of_one_snapshot(world, monkeypatch):
+    populated(world)
+    snapshot = build(verbose=True, summary=False)
+    assert len(world.records) == 1 and world.records[0] == ["[ap:AAAAAA]", "[ap:BBBBBB]"]
+    assert snapshot.details["[ap:AAAAAA]"].conductors[0].sid == "ses_old"
+    assert snapshot.details["[ap:AAAAAA]"].conductors[1].sid == "ses_current"
+
+    def no_collection(*a, **kw):
+        raise AssertionError("A projection must not collect or independently classify anything")
+    for name in ("window_inventory", "program_sessions", "program_rows", "complete_rows", "program_detail", "newest_messages"):
+        monkeypatch.setattr(N, name, no_collection)
+    monkeypatch.setattr(S, "summarize_rows", no_collection)
+    text = "\n".join(N.render_now(snapshot))
+    wire = N.snapshot_wire(snapshot)
+    alpha = wire["entries"][0]
+    detail = alpha["detail"]
+    assert [c["role"] for c in detail["conductors"]] == ["previous", "current"]
+    assert detail["conductors"][0]["messages"][0]["text"] == "The previous handoff."
+    assert detail["conductors"][1]["messages"][0]["text"] == "Current words."
+    assert "Conductor -002 · ses_current · idle" in text and "Conductor -001 (previous) · ses_old" in text
+    assert "The previous handoff." in text and "Current words." in text
+    assert detail["records"] in text and detail["busy"][0]["sid"] == "ses_worker"
+    assert detail["busy"][0]["latestText"] == "Working on the fixture."
+    assert detail["summary"]["status"] == "disabled" and "🧭" not in text
+    assert not world.writer_calls
+
+
+def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
+    """An exact old-owner fixture covers text body order, card stamps, messages, tool and command hints."""
+    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 5 * HOUR),
+                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR)]
+    world.cards = {"AAAAAA": card("halted", ["Dan: choose"], "Alpha")}
+    created = world.sessions[1]["time"]["created"]
+    world.histories = {"ses_old": [assistant(created - 1000, "The handoff.")],
+                       "ses_current": [assistant(NOW - HOUR, "Current words."), assistant(NOW - HOUR + 1, tool="bash")]}
+    code = asyncio.run(N.run_now(args(json=False, program=["AAAAAA"], verbose=True, summary=False, no_workflowy=True)))
+    expected = [
+        "PROGRAM VIEW · [ap:AAAAAA] · 0 running · 1 need you · 0 finished · 0 Manager jobs/sessions (0 running) · 2027-01-15 03:00 EST",
+        "", "═" * 96,
+        "⏸ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · Dan: choose",
+        "📇 Purpose · 12-31 19:00 · M", "   Purpose text.",
+        "📇 Result · 12-31 19:00 · C · halted", "   Result text.",
+        "📇 Owed · 12-31 19:00 · C", "   - Dan: choose",
+        "Conductor -002 · ses_current · idle · its newest 1 assistant messages, oldest first:",
+        "   [01-15 02:00] Current words.", "   latest tool call [01-15 02:00]: bash · completed · ls",
+        "Conductor -001 (previous) · ses_old · idle · its last 1 assistant messages, ending with its handoff-turn final:",
+        "   [01-15 00:59] The handoff.",
+        'More: oc.sh view -v (card, Conductors\' latest words and a summary per running/needs-you program) · '
+        'oc.sh view "[ap:X]" -v (one program) · --since 6h · --records (pointer line per program)',
+    ]
+    assert code == 0 and capsys.readouterr().out == "\n".join(expected) + "\n"
+
+
+def test_named_any_age_multiple_input_order_and_normalized_since(world):
+    populated(world)
+    world.sessions.append(session("ses_ancient", "[ap:ZZZZZZ]-009 · PROGRAM · Ancient", NOW - 1000 * HOUR))
+    world.cards["ZZZZZZ"] = card("done", title="Ancient")
+    result = N.snapshot_wire(build(program=["zzzzzz", "[ap:BBBBBB]", "[ap:AAAAAA]"], verbose=True, since=" 6 H ", summary=False))
+    assert result["mode"] == "program" and result["since"] == "6h" and result["all"] is False
+    assert [e["handle"] for e in result["entries"]] == ["[ap:ZZZZZZ]", "[ap:BBBBBB]", "[ap:AAAAAA]"]
+    assert result["entries"][0]["lead"]["sid"] == "ses_ancient"
+    assert result["entries"][2]["lead"]["sid"] == "ses_current"
+    assert all(e["detail"] is not None for e in result["entries"])
+    assert result["omitted"] == {"finishedPrograms": 0, "idleJobs": 0, "otherSessions": 0}
+
+
+def test_verbose_all_expands_finished_programs_not_jobs(world):
+    populated(world)
+    result = N.snapshot_wire(build(verbose=True, all=True, summary=False))
+    assert all(e["detail"] is not None for e in result["entries"] if e["kind"] == "program")
+    assert all(e["detail"] is None for e in result["entries"] if e["kind"] != "program")
+
+
+def test_jobs_helpers_managers_and_parked_bases_keep_existing_identity(world):
+    populated(world)
+    manager = session("ses_manager", "Manager-Session-300", NOW)
+    manager["agent"] = "manager"
+    world.sessions.extend([manager, session("ses_parked", "Parked fixture base", NOW, kind="warm")])
+    wire = N.snapshot_wire(build(all=True))
+    entries = {entry["handle"]: entry for entry in wire["entries"]}
+    assert entries["ses_job"]["kind"] == "job" and entries["ses_fork"]["kind"] == "job"
+    assert entries["ses_stray"]["kind"] == "session"
+    assert not {"ses_manager", "ses_parked", "ses_fork_helper"} & set(entries)
+    assert wire["counts"] == {"running": 1, "needs_you": 1, "finished": 12, "jobs": 3, "runningJobs": 1}
+
+
+def test_since_changes_membership_not_named_age(world):
+    populated(world)
+    wire = N.snapshot_wire(build(since="90m"))
+    assert wire["since"] == "90m" and wire["counts"]["needs_you"] == 0
+    assert all(e["handle"] != "[ap:BBBBBB]" for e in wire["entries"])
+    assert wire["entries"][0]["lead"]["sid"] == "ses_current"
+
+
+def test_compact_records_use_owner_lines_without_expanding_detail(world):
+    populated(world)
+    snapshot = build(records=True)
+    wire = N.snapshot_wire(snapshot)
+    assert len(world.records) == 1 and len(world.records[0]) == 12
+    assert all(e["detail"] is None for e in wire["entries"])
+    assert f"[ap:AAAAAA] {snapshot.records['[ap:AAAAAA]']}" in wire["notes"]
+    assert snapshot.records["[ap:AAAAAA]"] in "\n".join(N.render_now(snapshot))
+    assert not world.writer_calls
+
+
+def test_backend_status_failure_preserves_observed_claude_busy(world):
+    """Behavioral old-byte cut: OpenCode failure must not erase an observed busy Claude program."""
+    s = session("cc-fixture", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)
+    window = N.Window([s], {s["id"]: "busy"}, False, ["OpenCode states UNKNOWN"], "database", [s])
+    rows = N.program_rows(window, cards=Cards({"AAAAAA": card("done")}), now_ms=NOW)
+    assert rows[0].group == "running", "Observed Claude busy activity was incorrectly classified as finished"
+    assert len(rows[0].busy) == 1
+
+
+def test_missing_status_is_not_reported_as_idle(world, capsys):
+    """Behavioral old-byte cut through production text routing, not a missing-API or parse failure."""
+    world.sessions = [session("ses_halted", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)]
+    world.cards = {"AAAAAA": card("halted")}
+    world.status_ok = False
+    code = asyncio.run(N.run_now(args(json=False, summary=False)))
+    output = capsys.readouterr().out
+    row = next(line for line in output.splitlines() if line.startswith("⏸"))
+    assert "UNKNOWN" in row and " idle " not in row, "Unavailable status was falsely printed as known idle"
+    assert code == 2
+
+
+@pytest.mark.parametrize("missing", ["opencode", "claude", "both", "inventory", "busy row", "all age"])
+def test_missing_sources_return_useful_qualified_partial_json(world, monkeypatch, missing):
+    populated(world)
+    if missing in ("opencode", "both"):
+        world.status_ok = False
+    if missing in ("claude", "both"):
+        world.claude_ok = False
+    if missing == "inventory":
+        world.claude = [session("cc-fixture", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR)]
+        monkeypatch.setattr(N, "db_sessions", lambda *a: None)
+    if missing == "busy row":
+        world.status["ses_unreadable"] = "busy"
+    if missing == "all age":
+        db = N.db_sessions
+        monkeypatch.setattr(N, "db_sessions", lambda where, params: db(where, params) if where.startswith("time_updated") else None)
+    wire = N.snapshot_wire(build(all=True))
+    assert wire["status"] == "partial" and wire["entries"] and wire["error"]
+    assert any("UNKNOWN" in note for note in wire["notes"])
+    source = "claude" if missing == "claude" else "opencode"
+    assert wire["sourceStatus"][source] == "unavailable"
+    assert all(e["lead"]["status"] is None for e in wire["entries"] if e["lead"] and
+               ("claude" if e["lead"]["sid"].startswith("cc-") else "opencode") == source)
+
+
+def test_no_usable_observation_is_error_not_successful_empty_list(world, monkeypatch):
+    world.status_ok = world.claude_ok = False
+    monkeypatch.setattr(N, "db_sessions", lambda *a: None)
+    wire = N.snapshot_wire(build())
+    assert wire["status"] == "error" and wire["entries"] == [] and wire["error"]
+
+
+def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
+    world.sessions = [session("ses_fixture", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)]
+    world.cards = {"AAAAAA": card()}
+    world.status_ok = False
+    wire = N.snapshot_wire(build())
+    assert wire["status"] == "partial" and wire["entries"][0]["lead"]["status"] is None
+    assert wire["entries"][0]["reason"] == "no result yet", "Unknown liveness must not assert a stuck program"
+
+
+def test_missing_history_is_per_conductor_data_and_retains_card(world):
+    populated(world)
+    world.histories["ses_current"] = RuntimeError("Fixture history missing")
+    wire = N.snapshot_wire(build(program=["AAAAAA"], verbose=True, summary=False))
+    assert wire["status"] == "partial" and wire["sourceStatus"] == {"opencode": "ok", "claude": "ok"}
+    entry = wire["entries"][0]
+    assert entry["card"]["purpose"]["text"] == "Purpose text."
+    current = entry["detail"]["conductors"][-1]
+    assert current["error"] == "Fixture history missing" and current["messages"] == []
+
+
+def test_card_clocks_and_stale_result_wording_survive_resume(world):
+    populated(world)
+    world.cards["AAAAAA"]["resumed_at"] = 3.25
+    world.cards["AAAAAA"]["purpose"]["at"] = 0
+    snapshot = build(program=["AAAAAA"], verbose=True, summary=False)
+    c = N.snapshot_wire(snapshot)["entries"][0]["card"]
+    assert c["purpose"]["at"] is None and c["result"]["at"] == 2000 and c["resumedAt"] == 3250
+    assert c["result"]["text"] == "Result text." and c["result"]["by"] == "C"
+    assert "this Result is older than the resume" in "\n".join(N.render_now(snapshot))
+
+
+def test_existing_crop_tool_wakes_and_busy_selection_are_shared(world):
+    populated(world)
+    created = world.sessions[1]["time"]["created"]
+    world.histories["ses_current"] = [assistant(NOW - HOUR, "x" * 1200), assistant(NOW - HOUR + 1, tool="bash")]
+    world.histories["ses_old"] = [assistant(created - 1000, "p" * 2000),
+                                  {"type": "user", "time": {"created": created + 1000}, "content": "Wake"},
+                                  assistant(created + 2000, "Later wake text")]
+    for i in range(10):
+        sid = f"ses_extra{i}"
+        world.sessions.append(session(sid, f"[ap:AAAAAA]-002 ▸ worker {i}", NOW - i * 1000, parent="ses_current", program="[ap:AAAAAA]"))
+        world.status[sid] = "busy"
+        world.histories[sid] = [assistant(NOW, f"Worker {i}\nSecond line")]
+    snapshot = build(program=["AAAAAA"], verbose=True, summary=False)
+    detail = N.snapshot_wire(snapshot)["entries"][0]["detail"]
+    previous, current = detail["conductors"]
+    assert previous["wakeTexts"] == 1 and previous["messages"][0]["cropped"] is True
+    assert current["messages"][0]["cropped"] is True and current["messages"][0]["text"] == N.crop("x" * 1200, *N.TEXT_CROP)
+    assert previous["messages"][0]["text"] == N.crop("p" * 2000, *N.FINAL_CROP)
+    assert current["latestTool"] == {"at": NOW - HOUR + 1, "text": "bash · completed · ls"}
+    assert [s["sid"] for s in detail["busy"]] == [f"ses_extra{i}" for i in range(N.WORKER_LINES)]
+    assert detail["omittedBusy"] == 3 and all(s["latestText"].startswith("Worker ") for s in detail["busy"])
+    text = "\n".join(N.render_now(snapshot))
+    assert "+1 later wake-up texts" in text and "… 3 more busy" in text
+    assert current["messages"][0]["text"] in text.replace("\n      ", "\n")
+
+
+def test_json_stdout_is_one_object_without_progress_relay_or_wake_pollution(world, monkeypatch, capsys):
+    populated(world)
+
+    def mark(rows):
+        print("Fixture provider diagnostic, not JSON")
+        rows[0].markers = ["Fixture relay marker"]
+        return None
+    monkeypatch.setattr(N, "mark_relays", mark)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json"])
+    out = capsys.readouterr()
+    wire = json.loads(out.out)
+    assert raised.value.code == 0 and out.out.count("\n") == 1 and wire["entries"][0]["markers"] == ["Fixture relay marker"]
+    assert "Fixture provider diagnostic" in out.err and "wake" not in out.out.lower()
+    assert not world.writer_calls
+
+
+def test_json_core_exception_has_one_error_envelope(world, monkeypatch, capsys):
+    monkeypatch.setattr(N, "window_inventory", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Fixture core unavailable")))
+    assert asyncio.run(N.run_now(args())) == 2
+    wire = json.loads(capsys.readouterr().out)
+    assert wire["status"] == "error" and wire["entries"] == [] and "Fixture core unavailable" in wire["error"]
+
+
+@pytest.mark.parametrize("argv", [["--json", "AAAAAA"], ["--json", "--running"], ["--json", "--recent", "0"],
+                                  ["--json", "--r", "2"], ["--json", "--sid", "ses_fixture"], ["--json", "--title", "Fixture"],
+                                  ["--json", "--verify-programs"], ["--json", "--detail"], ["--json", "--modal", "all"],
+                                  ["--json", "--since", "soon"], ["--json", "--records", "--no-workflowy"]])
+def test_invalid_json_arguments_keep_argparse_stderr_and_exit_two(world, argv, capsys):
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    output = capsys.readouterr()
+    assert raised.value.code == 2 and output.out == "" and "error:" in output.err
+    assert not world.reads and not world.writer_calls
+
+
+def test_json_named_production_route_uses_shared_builder_not_classic_or_modal(world, monkeypatch, capsys):
+    populated(world)
+
+    async def not_classic(*a, **kw):
+        raise AssertionError("Machine requests cannot enter the classic/modal route")
+    monkeypatch.setattr(V, "run", not_classic)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "BBBBBB", "AAAAAA", "--no-summary"])
+    assert raised.value.code == 0
+    assert [e["handle"] for e in json.loads(capsys.readouterr().out)["entries"]] == ["[ap:BBBBBB]", "[ap:AAAAAA]"]
+
+
+def test_summary_snapshot_age_cache_provenance_and_changed_context(world, monkeypatch):
+    populated(world)
+    first = N.snapshot_wire(build(program=["AAAAAA"], verbose=True))
+    s1 = first["entries"][0]["detail"]["summary"]
+    monkeypatch.setattr(N.time, "time", lambda: NOW / 1000 + 600)
+    again = N.snapshot_wire(build(program=["AAAAAA"], verbose=True))
+    s2 = again["entries"][0]["detail"]["summary"]
+    assert first["asOf"] == NOW and again["asOf"] == NOW + 600_000
+    assert s1["at"] == s2["at"] == NOW and not s1["cached"] and s2["cached"]
+    assert s2["model"] == "claude-opus-5-5" and s2["effort"] == "medium" and s2["seconds"] == 3.2
+    assert s2["usage"] == {"input_tokens": 10, "output_tokens": 5} and len(world.writer_calls) == 1
+    world.histories["ses_current"].append(assistant(NOW + 1000, "A changed current context."))
+    changed = N.snapshot_wire(build(program=["AAAAAA"], verbose=True))["entries"][0]["detail"]["summary"]
+    assert len(world.writer_calls) == 2 and not changed["cached"] and changed["at"] == NOW + 600_000
+    assert all(call[-1] == S.CALL_SECONDS == 180 for call in world.writer_calls)
+
+
+def test_summary_wire_retains_actual_writer_model_effort_and_cache_partitions(world, monkeypatch):
+    calls = []
+
+    def write(system, prompt, model, effort, **kw):
+        calls.append((model, effort))
+        return {"text": "FOR: Fixture.\nSTATUS:\n- Waiting.", "model": "fixture-writer-model", "effort": "high",
+                "seconds": 4.5, "usage": {"cache_read_input_tokens": 42}}
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+    first = S.summarize_one("Now: first\nStable context", "claude-opus-5-5", "medium")
+    cached = S.summarize_one("Now: later\nStable context", "claude-opus-5-5", "medium")
+    S.summarize_one("Now: later\nStable context", "claude-opus-5-5", "high")
+    S.summarize_one("Now: later\nStable context", "claude-sonnet-5-5", "medium")
+    wire = S.summary_wire(cached)
+    assert len(calls) == 3 and first["at"] == cached["at"] and cached["cached"] is True
+    assert wire["model"] == "fixture-writer-model" and wire["effort"] == "high" and wire["at"] == NOW
+    assert wire["seconds"] == 4.5 and wire["usage"] == {"cache_read_input_tokens": 42}
+
+
+def test_summary_note_probe_warning_survives_machine_projection(world, monkeypatch):
+    populated(world)
+    warning = "Fixture summary notes unavailable; using card and messages"
+    monkeypatch.setattr(S, "read_notes_bounded", lambda programs: ({}, [warning]))
+    snapshot = build(program=["AAAAAA"], verbose=True)
+    assert warning in N.snapshot_wire(snapshot)["notes"]
+    assert "(" + warning + ")" in "\n".join(N.render_now(snapshot))
+
+
+def test_frozen_v1_field_sets_are_exact_and_no_rendered_blocks_are_data(world):
+    populated(world)
+    wire = N.snapshot_wire(build(program=["AAAAAA"], verbose=True, summary=False))
+    assert set(wire) == {"schemaVersion", "mode", "asOf", "since", "all", "status", "sourceStatus", "notes", "counts",
+                         "omitted", "starredBeyond", "entries", "error"}
+    entry = wire["entries"][0]
+    assert set(entry) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers", "busyCount",
+                          "lead", "card", "detail"}
+    assert set(entry["detail"]) == {"records", "conductors", "busy", "omittedBusy", "summary"}
+    assert set(entry["detail"]["conductors"][0]) == {"sid", "number", "role", "status", "messages", "latestTool", "wakeTexts", "error"}
+    assert set(entry["detail"]["summary"]) == {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error"}
+    assert json.loads(json.dumps(wire, ensure_ascii=False)) == wire
+
+
+@pytest.mark.parametrize("state", ["disabled", "skipped", "unavailable", "context unavailable"])
+def test_nonready_summary_is_explicit_without_destroying_usable_core(world, monkeypatch, state):
+    populated(world)
+    options = {"summary": state != "disabled"}
+    if state == "skipped":
+        monkeypatch.setattr(S, "quota_check", lambda: ("Fixture exhausted quota", "Fixture quota"))
+        monkeypatch.setattr(S, "conductor_context", lambda *a: (_ for _ in ()).throw(AssertionError("Quota must precede context and cache")))
+    if state == "unavailable":
+        monkeypatch.setattr(S, "_writer", lambda: (_ for _ in ()).throw(RuntimeError("Fixture writer unavailable")))
+    if state == "context unavailable":
+        monkeypatch.setattr(S, "conductor_context", lambda *a: (_ for _ in ()).throw(RuntimeError("Fixture context unavailable")))
+    wire = N.snapshot_wire(build(program=["AAAAAA"], verbose=True, **options))
+    summary = wire["entries"][0]["detail"]["summary"]
+    assert wire["status"] == "ok" and wire["error"] is None and wire["entries"][0]["card"]
+    assert summary["status"] == ("unavailable" if state == "context unavailable" else state)
+    assert summary["text"] is None and summary["at"] is None and summary["cached"] is False
+    assert summary["model"] == "claude-opus-5-5" and summary["effort"] == "medium"
+    assert (summary["error"] is not None) == (state != "disabled") and not world.writer_calls
+
+
+def test_empty_writer_answer_is_unavailable_not_blank_success(world, monkeypatch):
+    """Behavioral old-byte cut: empty model output must carry a failure, not an empty ready/cache entry."""
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, **kw: {"text": "  ", "seconds": 1, "usage": {}}))
+    result = S.summarize_one("Fixture prompt", "claude-opus-5-5", "medium")
+    assert result.get("error"), "An empty writer answer was incorrectly accepted as successful summary data"
+    assert not list(S.CACHE.glob("*.json"))
+
+
+def test_starred_beyond_order_is_preserved_and_not_promoted_into_entries(world):
+    import oc_pins
+    world.cards = {"OLDER1": card("halted"), "OLDER2": card("halted")}
+    world.pins = {"program:OLDER2": {"pinned_at": 2}, "program:OLDER1": {"pinned_at": 1}}
+    wire = N.snapshot_wire(build())
+    assert wire["starredBeyond"] == ["[ap:OLDER1]", "[ap:OLDER2]"] and wire["entries"] == []
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, float("nan"), float("inf"), True])
+def test_unknown_wire_clocks_are_null(world, value):
+    assert N.wire_time(value) is None and N.wire_time(value, seconds=True) is None
