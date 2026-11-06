@@ -1,7 +1,8 @@
 # Readable GPT prose
 
 `plugins/readable-prose.ts` adds one writer instruction to GPT primary requests
-on OpenAI through OpenCode's public `session.context` hook. Dan reads the
+on OpenAI and selects `textVerbosity: "medium"` through OpenCode's public
+`session.context` hook. Dan reads the
 technical record too: YAML/JSON prose values, status, evidence and handoffs need
 normal word spacing, not compressed strings of labels. Brevity means fewer words.
 
@@ -11,6 +12,12 @@ damaged spacing when carrying facts forward: all prose in a full replacement not
 is new output, including unchanged facts. This does not authorize a repair pass
 over other records. The plugin never changes history, tool arguments or responses; it has no
 HTTP, execution or completion hook, formatter, validator, refusal or logging.
+The separate verbosity callback replaces the options object, changing only
+`textVerbosity`. This is the GPT primary-request policy, overriding OpenCode's
+built-in `low` default (and any other value on that prepared primary request), not
+a global provider/config reload. Auxiliary title/generate/compaction calls and
+other providers keep their own verbosity. Reasoning effort and tool definitions
+are unchanged.
 It appends a new system part without mutating the existing parts and is
 idempotent if preparation sees the same list again. Changing the rule changes the
 provider's instruction prefix and can cause one prompt-cache miss; the new prefix
