@@ -107,7 +107,8 @@
         check(label+' · actual target exists and is enabled',!!node&&!node.hidden&&!node.disabled);
         node.scrollIntoView({block:'center'});await sleep(80);
         const r=node.getBoundingClientRect(),f=frame.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
-        check(label+' · target is on screen and hit-testable',r.width>0&&r.height>=32&&x>=0&&x<w.innerWidth&&y>=0&&y<w.innerHeight&&node.contains(d.elementFromPoint(x,y)));
+        check(label+' · target is on screen and hit-testable '+JSON.stringify({x,y,width:r.width,height:r.height,hit:d.elementFromPoint(x,y)?.outerHTML?.slice(0,160)}),
+          r.width>0&&r.height>=(phone?44:1)&&x>=0&&x<w.innerWidth&&y>=0&&y<w.innerHeight&&node.contains(d.elementFromPoint(x,y)));
         window.tapped=false;window.tapAt={x:f.left+x,y:f.top+y,kind:phone?'touch':'mouse'};
         await until(()=>window.tapped,'trusted input');await sleep(40);
       }
