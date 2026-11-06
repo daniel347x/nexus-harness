@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from runon_detector import RunOnDetector, main, protected_mask, validate_spaces
+from runon_detector import RunOnDetector, apply_replacements, main, protected_mask, validate_spaces
 
 
 @pytest.fixture
@@ -141,6 +141,53 @@ def test_yaml_escapes_and_markdown_delimiters_cannot_be_split():
     assert not validate_spaces(text, text.replace("0020", "00 20"))
     assert not validate_spaces("~~word~~", "~ ~word~~")
     assert validate_spaces("one,two", "one, two")
+
+
+def test_sparse_replacements_use_original_offsets_and_leave_protected_occurrences_exact():
+    text = '😀 scheduleddesktop `scheduleddesktop`\n```yaml\nscheduleddesktop: "scheduleddesktop"\n```'
+    result = apply_replacements([text], [{"field": 0, "run": "scheduleddesktop", "spaced": "scheduled desktop"}])
+    assert result["valid"]
+    assert result["texts"] == ['😀 scheduled desktop `scheduleddesktop`\n```yaml\nscheduleddesktop: "scheduled desktop"\n```']
+    assert validate_spaces(text, result["texts"][0])
+
+
+def test_sparse_replacements_preserve_opaque_context_at_existing_eligible_boundaries():
+    texts = ["at20:51:35 on main2fad9b4; DECISION[ap:ABC123].", "oldbyteassertionfailure"]
+    replacements = [{"field": 0, "run": before, "spaced": after} for before, after in
+                    [("at20:51:35", "at 20:51:35"), ("main2fad9b4", "main 2fad9b4"),
+                     ("DECISION[ap:ABC123]", "DECISION [ap:ABC123]")]]
+    replacements.append({"field": 1, "run": "oldbyteassertionfailure", "spaced": "old byte assertion failure"})
+    assert apply_replacements(texts, replacements) == {"valid": True, "texts":
+        ["at 20:51:35 on main 2fad9b4; DECISION [ap:ABC123].", "old byte assertion failure"]}
+    assert apply_replacements(texts, []) == {"valid": True, "texts": texts}
+    assert apply_replacements(texts, [{"field": 0, "run": "unchanged", "spaced": "unchanged"}]) == {"valid": True, "texts": texts}
+
+
+@pytest.mark.parametrize("replacement", [
+    "whole rewritten field", {}, {"field": True, "run": "oldbyte", "spaced": "old byte"},
+    {"field": 1, "run": "oldbyte", "spaced": "old byte"},
+    {"field": 0, "run": "oldbyte", "spaced": "new byte"},
+    {"field": 0, "run": "oldbyte", "spaced": "old\tbyte"},
+    {"field": 0, "run": "old byte", "spaced": "old byte"},
+    {"field": 0, "run": "absent", "spaced": "ab sent"},
+    {"field": 0, "run": "https://host.test/oldbyte", "spaced": "https://host.test/old byte"},
+    {"field": 0, "run": "oldByte", "spaced": "old Byte"},
+    {"field": 0, "run": "[ap:ABC123]", "spaced": "[ap:ABC 123]"},
+])
+def test_invalid_sparse_proposal_fails_open_the_whole_answer(replacement):
+    text = "oldbyte oldByte [ap:ABC123] https://host.test/oldbyte"
+    answer = [{"field": 0, "run": "oldbyte", "spaced": "old byte"}, replacement]
+    result = apply_replacements([text], answer)
+    assert result["valid"] is False
+    assert result["texts"] == [text]
+    assert result["reason"]
+
+
+def test_sparse_replacements_cannot_enter_code_or_yaml_keys():
+    for text in ('`oldbyte`', '```python\noldbyte\n```', 'oldbyte: unchanged'):
+        assert not apply_replacements([text], [{"field": 0, "run": "oldbyte", "spaced": "old byte"}])["valid"]
+    assert not apply_replacements(["oldbyte"], ["old byte"])["valid"]
+    assert not apply_replacements(["oldbyte"], {"field": 0, "run": "oldbyte", "spaced": "old byte"})["valid"]
 
 
 def test_fence_markers_and_inline_code_remain_protected():

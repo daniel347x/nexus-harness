@@ -7,13 +7,15 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import Plugin, { TAP_ENABLED, CLEANUP_ENABLED, CLEANUP_MODEL, selectWrite, localPath, cleanupPrompt, cleanupText, setupSafeguard } from "../plugins/runon-safeguard.ts"
+import Plugin, { TAP_ENABLED, CLEANUP_ENABLED, CLEANUP_MODEL, CLEANUP_INSTRUCTION, selectWrite, localPath, cleanupPrompt, cleanupText, setupSafeguard } from "../plugins/runon-safeguard.ts"
 
 const input = (verb, params) => ({ verb, params })
 const event = (value, tool = "workflowy_node") => ({ tool, input: value, sessionID: "ses_test", messageID: "msg_one", id: "call_one", agent: "quick-sol61-fast-max" })
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const original = "The scheduleddesktop check is stilltoverify."
 const fixed = "The scheduled desktop check is still to verify."
+const replacements = [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" },
+  { field: 0, run: "stilltoverify", spaced: "still to verify" }]
 
 async function fixture(options = {}) {
   const toolHooks = {}, sessionHooks = {}, alerts = [], calls = [], warnings = []
@@ -22,10 +24,12 @@ async function fixture(options = {}) {
       context: async () => ({ data: [{ id: "msg_one", model: { providerID: "openai", id: "gpt-6.1-sol-fast" } }] }) },
     tool: { hook: async (name, callback) => { toolHooks[name] = callback } },
   }
-  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify([fixed]) } }
+  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify(replacements) } }
   await setupSafeguard(ctx, {
-    bridge: async (request) => request.texts ? { results: request.texts.map((text) => ({ triggered: text.includes("scheduleddesktop"), excerpt: text })) }
-      : { valid: request.pairs.every(([before, after]) => before === original && after === fixed || before === after) },
+    bridge: async (request) => "replacements" in request
+      ? { valid: Array.isArray(request.replacements) && (!request.replacements.length || JSON.stringify(request.replacements) === JSON.stringify(replacements)),
+          texts: request.replacements.length ? [fixed] : request.texts }
+      : { results: request.texts.map((text) => ({ triggered: text.includes("scheduleddesktop"), excerpt: text })) },
     alert: async (payload) => { alerts.push(payload) }, warn: (message) => warnings.push(message), decisions: new Map(), ...options, generate,
   })
   return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, ctx }
@@ -150,11 +154,13 @@ test("cleanup is one stateless exact-model call, validated before execution subs
   assert.deepEqual(e.input.params._nexus, { invocation_id: "key" })
   assert.equal(f.calls.length, 1)
   assert.ok(f.calls[0].prompt.includes(original))
+  assert.ok(f.calls[0].prompt.includes('"field":0'))
+  assert.ok(CLEANUP_INSTRUCTION.includes("never rewritten fields"))
   assert.equal(f.alerts.length, 1)
 })
 
-test("false alarms returned unchanged leave original arguments and file routing byte exact", async () => {
-  const f = await fixture({ cleanup: true, generate: async () => ({ text: JSON.stringify([original]) }) })
+test("false alarms return an empty replacement list and leave original arguments byte exact", async () => {
+  const f = await fixture({ cleanup: true, generate: async () => ({ text: "[]" }) })
   const value = input("append_note", { text: original })
   const e = event(value)
   await f.before(e)
@@ -164,7 +170,7 @@ test("false alarms returned unchanged leave original arguments and file routing 
 
 test("provider errors, invalid output, validator failures and a deadline all fail open once", async () => {
   for (const generate of [async () => { throw new Error("Provider refused") }, async () => ({ text: "not JSON" }),
-    async () => ({ text: JSON.stringify(["Changed content"]) }), async () => ({ text: "[]" })]) {
+    async () => ({ text: JSON.stringify(["Changed content"]) }), async () => ({ text: JSON.stringify([{ field: 0, run: "absent", spaced: "ab sent" }]) })]) {
     const f = await fixture({ cleanup: true, generate })
     const value = input("append_note", { text: original }), e = event(value)
     await f.before(e)
@@ -177,7 +183,7 @@ test("provider errors, invalid output, validator failures and a deadline all fai
   await f.before(e)
   assert.equal(e.input, value)
   assert.equal(f.calls[0].signal.aborted, true, "the deadline cancels the provider fetch")
-  finish({ text: JSON.stringify([fixed]) }); await tick()
+  finish({ text: JSON.stringify(replacements) }); await tick()
   assert.equal(e.input, value, "a late answer never mutates an already released call")
   assert.equal(f.calls.length, 1)
 })
@@ -247,7 +253,8 @@ test("real cleanup transport uses the active key, one exact-model POST, no retry
     assert.equal(request.headers.Authorization, "Bearer inert-test-key")
     const body = JSON.parse(request.body)
     assert.equal(body.model, CLEANUP_MODEL.id)
-    assert.deepEqual(body.messages, [{ role: "user", content: "Whole prompt" }])
+    assert.deepEqual(body.messages, [{ role: "system", content: CLEANUP_INSTRUCTION }, { role: "user", content: "Whole prompt" }])
+    assert.equal(body.response_format, undefined, "no optional schema-routing feature is required")
     assert.equal(body.reasoning.enabled, false)
     return Response.json({ choices: [{ message: { content: "[]" } }], usage: { total_tokens: 4 } })
   }
@@ -269,5 +276,9 @@ test("actual Python bridge and validator, with Unicode offsets and fenced YAML",
     assert.equal(run({ texts: [before] }).results[0].triggered, true)
     assert.equal(run({ pairs: [[before, before.replaceAll("scheduleddesktop", "scheduled desktop")]] }).valid, true)
     assert.equal(run({ pairs: [["[ap:ABC123]", "[ap:ABC 123]"]] }).valid, false)
+    const result = run({ texts: [before], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] })
+    assert.equal(result.valid, true)
+    assert.equal(result.texts[0], before.replaceAll("scheduleddesktop", "scheduled desktop"))
+    assert.equal(run({ texts: ["`scheduleddesktop`"], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] }).valid, false)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

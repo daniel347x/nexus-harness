@@ -102,9 +102,16 @@ remain unscored. YAML indentation cannot dilute the value-text score. A malforme
 YAML region stays protected. The scanner and regular expressions are not an English
 oracle: unmarked lowercase identifiers and compounds remain ambiguous. Rare false
 alarms may reach cleanup; no larger deterministic language classifier was added.
-The frozen known-word set can itself contain historical glued tokens, which are
-then ignored as known words. An initial live proof using those familiar tokens
-missed; the successful labelled proof used locally verified unseen glued runs.
+The frozen known-word set contains historical glue, which is then ignored as a
+known word. The Leg 3 audit found 19,639 of its 20,788 long entries traversable
+into 2–6 common words when the whole-token path is excluded, but this includes
+ordinary words and lowercased identifiers: it is not a count of actual glue.
+Dropping the 15,198 splittable non-common entries caught the missed live-proof
+field but added one alarm among the 140 clean controls, on legitimate
+`representativeness` and `transcribers`. It still trusted the common historical
+glue `oldbyteassertionfailure` and `scheduleddesktop`. That candidate was not
+installed; the runtime vocabulary and its SHA-256 above are unchanged. An initial
+live proof missed familiar glue; the successful proof used verified unseen runs.
 
 The seven damaged Leg 1 fields and 100 native-Claude controls are byte-pinned.
 An additional 40 Claude YAML/state fields were selected deterministically, without
@@ -158,7 +165,8 @@ Manager notice as an installation test, explicitly requiring no incident respons
 ## Optional cleanup and its limits
 
 On a detection, cleanup makes **one stateless DeepSeek V4.1 Flash** call, with all
-selected whole text fields and sibling/exact-search context. It uses the active
+selected whole text fields and sibling/exact-search context. Its system instruction
+is separate from those data fields. It uses the active
 OpenRouter key through the public integration API, never a stored key copy or GPT.
 One direct HTTPS POST bypasses proxy backoff, so a 429 is not retried. The total
 cleanup/validation budget is 30 seconds; the provider fetch is aborted at release.
@@ -168,21 +176,50 @@ route reported this model unavailable, and its Promise adapter exposes no abort
 signal. The small direct request gives an actual cancellable deadline without an
 OpenCode change, agent session, retry owner or queue.
 
-The answer is a JSON string array. The Python validator checks every original
-character in order and permits only ASCII-space insertions at unprotected gaps.
-It preserves existing whitespace/newlines, Markdown delimiters, keys, recognized
-identifiers, code, handles, paths, URLs and hashes. It is not a semantic proof about
-an arbitrary unmarked token. Invalid output, refusal, failure or timeout releases
-the **original arguments unchanged**, once; late results never mutate them.
+The answer is a short list of `{field, run, spaced}` replacements, not rewritten
+fields. `field` is a zero-based field index; `run` is exact original text;
+`spaced`, with its ASCII spaces removed, must equal that run. Unchanged suggestions
+are harmless no-ops. Python inserts the spaces itself at eligible original gaps,
+applying a repeated run only to eligible occurrences and leaving protected copies
+untouched. Intact opaque tokens may supply matching context around an external
+boundary, never an editable interior. All matches use the original fields, not
+earlier replacement output.
 
-**Real evaluation is not a clean pass.** Eight whole-field calls used this exact
-model/transport/prompt: seven damaged fields and the raw gate's identifier-heavy
-Claude false alarm. The false alarm returned byte-identical text. Most damaged
-answers tried to split protected technical tokens, so validation rejected them;
-the accepted mild repair still missed a citation join. None is claimed as a fully
-correct automatic repair of its damaged field. A protected-placeholder experiment
-performed worse and was discarded rather than added to the production design.
-Receipts retain provider token counts, actual reported cost and latency.
+The existing final validator still checks every original character in order and
+permits only ASCII-space insertions at the same eligible gaps. Existing whitespace,
+newlines, Markdown delimiters, keys, recognized identifiers, code, handles, paths,
+URLs and hashes stay exact. This is preservation by construction, not a semantic
+proof that the model chose every word boundary correctly. An invalid proposal,
+malformed answer, refusal, failure or timeout releases the **original arguments
+unchanged**, once; there is no partial application of a rejected answer. Late
+results never mutate a released call.
+
+**The sparse answer still does not qualify as a reliable safety net.** Final real
+calls used the seven Leg 1 damaged fields, five extra pinned incidents and the raw
+gate's one Claude false alarm. DeepSeek produced **one valid, fully correct repair
+out of 12 damaged fields**: the mild timestamp/commit/citation note. Ten answers
+were rejected, chiefly for protected-span proposals, and one reached the deadline.
+The false alarm stayed byte-identical because its proposed hyphen deletions were
+rejected, not because the model correctly returned an empty list. Median latency
+was 5.82 seconds; the deadline case returned in 30.22 seconds including the offline
+process harness. Provider-reported cost was $0.02148 for the completed requests;
+the aborted request's usage and possible charge are unknown.
+
+One stronger cheap non-GPT comparison, **Claude Haiku 5.5**, made the same 13 calls:
+seven valid damaged answers but **zero fully correct repairs**. Most valid answers
+were empty lists on damaged text. The false alarm correctly returned `[]`. Median
+latency was 1.56 seconds, maximum 15.45 seconds, total reported cost $0.00991. It was
+not selected. Neither model qualifies; DeepSeek remains the single dormant model,
+not a recommended cure. No fallback or retry was added.
+
+The earlier whole-field design had zero fully correct repairs among seven damaged
+fields. Scored-run-list and structured-answer experiments did not qualify either
+and were discarded rather than added to the shipped path. Per-field inspection,
+original answers, cost/latency receipts and the full experiment accounting are
+retained under `runon-safeguard/leg3/` in the evidence root. Detector silence is
+not a correctness proof. Some genuine glue has identifier/path-like shape and is
+protected by the fixed policy; changing only the answer shape cannot repair that
+text without violating the current contract.
 
 **Do not enable cleanup merely because the switch exists.** Accuracy remains
 unqualified. Existing keyed invocation recovery is preserved: a cleanup decision,

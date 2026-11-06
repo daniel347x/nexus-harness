@@ -209,36 +209,102 @@ def _opaque_gaps(text: str) -> bytearray:
     return gaps
 
 
+def space_insertion_mask(text: str) -> bytearray:
+    """The validator's existing eligible gaps, shared with sparse replacements."""
+    mask = protected_mask(text)
+    allowed = bytearray(len(text) + 1)
+    syntax = inside = None
+    for gap in range(1, len(text)):
+        if text[gap - 1].isspace() or text[gap].isspace():
+            continue
+        if mask[gap - 1] and mask[gap]:
+            if syntax is None:
+                syntax = protected_mask(text, opaque=False)
+                inside = _opaque_gaps(text)
+            # Unchanged opaque tokens may supply context around an eligible
+            # boundary, but no space may enter their interiors or code/syntax.
+            if syntax[gap - 1] or syntax[gap] or inside[gap]:
+                continue
+        allowed[gap] = 1
+    return allowed
+
+
 # @beacon[
 #   id=opc-runon@validate_spaces,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validates ASCII-space insertions only at prose joins using the detector's same protected mask; every original character whitespace delimiter key and opaque token stays exact.,
+#   comment=Final ASCII-space-only subsequence check using the same eligible gaps as sparse replacements; every original character whitespace delimiter key and opaque token stays exact.,
 # ]
 def validate_spaces(original: str, repaired: str) -> bool:
     """A linear subsequence check, NOT a strip-whitespace equality check."""
-    mask = protected_mask(original)
-    syntax = inside = None
+    allowed = space_insertion_mask(original)
     i = j = 0
     while j < len(repaired):
         if i < len(original) and original[i] == repaired[j]:
             i, j = i + 1, j + 1
             continue
-        if repaired[j] != " " or not 0 < i < len(original):
+        if repaired[j] != " " or not allowed[i]:
             return False
-        left, right = original[i - 1], original[i]
-        if left.isspace() or right.isspace():
-            return False
-        if mask[i - 1] and mask[i]:
-            if syntax is None:
-                syntax = protected_mask(original, opaque=False)
-                inside = _opaque_gaps(original)
-            # Adjacent opaque tokens remain exact when a space is added BETWEEN
-            # them (e.g. DECISION[ap:...]); their interiors are never editable.
-            if syntax[i - 1] or syntax[i] or inside[i]:
-                return False
         j += 1
     return i == len(original)
+
+
+# @beacon[
+#   id=opc-runon@apply_replacements,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Applies exact glued-run to spaced-form proposals simultaneously at eligible original gaps only; protected occurrences stay untouched and any invalid proposal fails open before the final unchanged space validator.,
+# ]
+def apply_replacements(texts: list[str], replacements: object) -> dict:
+    """Insert spaces ourselves; a model never supplies a rewritten field.
+
+    Each proposal is {field: zero-based index, run: exact text, spaced: text}.
+    Repeated eligible occurrences share the same repair. All matching and masks
+    use the original fields, never a previous replacement's output.
+    """
+    def rejected(reason: str) -> dict:
+        return {"valid": False, "texts": texts, "reason": reason}
+
+    if not isinstance(replacements, list):
+        return rejected("The answer is not a replacement list")
+    allowed: dict[int, bytearray] = {}
+    insertions: dict[int, set[int]] = {}
+    for index, replacement in enumerate(replacements):
+        if not isinstance(replacement, dict) or set(replacement) != {"field", "run", "spaced"}:
+            return rejected(f"Replacement {index} has an invalid shape")
+        field, run, spaced = (replacement[key] for key in ("field", "run", "spaced"))
+        if type(field) is not int or not 0 <= field < len(texts):
+            return rejected(f"Replacement {index} has an invalid field index")
+        if not isinstance(run, str) or not isinstance(spaced, str):
+            return rejected(f"Replacement {index} is not a string pair")
+        if not run or any(character.isspace() for character in run):
+            return rejected(f"Replacement {index} is not a whitespace-free glued run")
+        if spaced == run:
+            continue  # An unchanged suggestion has no effect, just like an empty list.
+        if spaced.replace(" ", "") != run:
+            return rejected(f"Replacement {index} is not a spaces-only glued-run repair")
+        gaps, offset = set(), 0
+        for character in spaced:
+            if character == " ":
+                gaps.add(offset)
+            else:
+                offset += 1
+        if field not in allowed:
+            allowed[field] = space_insertion_mask(texts[field])
+        found = False
+        for match in re.finditer(re.escape(run), texts[field]):
+            positions = {match.start() + gap for gap in gaps}
+            if all(allowed[field][position] for position in positions):
+                insertions.setdefault(field, set()).update(positions)
+                found = True
+        if not found:
+            return rejected(f"Replacement {index} has no exact occurrence with eligible insertion gaps")
+    repaired = ["".join((" " if offset in insertions.get(field, ()) else "") + character
+                        for offset, character in enumerate(text))
+                for field, text in enumerate(texts)]
+    if not all(validate_spaces(original, result) for original, result in zip(texts, repaired)):
+        return rejected("The final spaces-only validator rejected the repair")
+    return {"valid": True, "texts": repaired}
 
 
 # @beacon[
@@ -344,17 +410,20 @@ class RunOnDetector:
 #   id=opc-runon@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only file CLI and one-shot JSON stdin bridge over the same detector and space validator; the optional plugin gets compact findings without a second classifier or persistent process.,
+#   comment=Read-only file CLI and one-shot JSON bridge over the same detector sparse replacement application and final space validator; no second classifier or persistent process.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, nargs="?")
     parser.add_argument("--vocabulary", type=Path, required=True, help="frozen Leg 2 vocabulary snapshot or JSON word -> count object")
     parser.add_argument("--json", action="store_true", help="emit the complete score, including a clean result")
-    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, or pairs to validate")
+    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, texts plus replacements to apply, or pairs to validate")
     args = parser.parse_args(argv)
     if args.bridge:
         request = json.load(sys.stdin)
+        if "replacements" in request:
+            print(json.dumps(apply_replacements(request["texts"], request["replacements"]), ensure_ascii=False))
+            return 0
         if "pairs" in request:
             print(json.dumps({"valid": all(validate_spaces(a, b) for a, b in request["pairs"])}))
             return 0
