@@ -59,6 +59,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_steer, "identify", lambda: dict(UNKNOWN))   # never this test run's own session
     monkeypatch.setattr(oc_steer, "record_steer", record)
     monkeypatch.setattr(oc_steer, "Workflowy", _NoWorkflowy)
+    monkeypatch.setattr(oc_steer, "WorkflowyHTTP", _NoWorkflowy)   # the record home's cache read: never the daemon
     e.file = tmp_path / "steer.md"
     e.file.write_text(TEXT, encoding="utf-8")
     return e
@@ -295,7 +296,7 @@ def test_a_conductor_steer_is_recorded_in_working_notes(env, monkeypatch):
         assert handle == PROG
         return PROG, [{"name": "[ap:C0NSTA] ⚙️ ConductorState", "uuid": "u-cs"},
                       {"name": "📁 Working notes · the program", "uuid": "wn000001-0000-4000-8000-000000000000"}]
-    monkeypatch.setattr(oc_steer, "Workflowy", WF)
+    monkeypatch.setattr(oc_steer, "WorkflowyHTTP", WF)
     monkeypatch.setattr(oc_steer, "cached_children", kids)
     code, out = steer(env, sid="ses_cond0000000000000001", dry_run=True)
     assert code == 0 and f"record: in 📁 Working notes wn000001 of {PROG}" in out and env.recorded == []

@@ -32,6 +32,7 @@ def steer_env(env, tmp_path, monkeypatch):
     """U2a's Claude-program fixture plus what oc_steer reads: the root through oc_steer's Workflowy, OpenCode's session
     list, an unchecked stamp, instant host polls, and a captured --record."""
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: env.wf)
+    monkeypatch.setattr(oc_steer, "WorkflowyHTTP", lambda: env.wf)   # the record home's cache read: never the daemon
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: env.sessions)
     monkeypatch.setattr(oc_steer, "verify_manager_session", _verified)
     monkeypatch.setattr(oc_steer, "identify", lambda: dict(UNKNOWN))   # never this test run's own session

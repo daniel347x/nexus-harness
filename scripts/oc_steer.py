@@ -110,6 +110,7 @@ import time
 from oc_common import (
     CONFIG_SOURCE,
     Workflowy,
+    WorkflowyHTTP,
     cached_children,
     claude_live_checker,
     find_yaml_key,
@@ -300,9 +301,9 @@ def rules_refusal(who: dict | None, program: str | None, *, target_program: str 
 
 async def program_record_home(program: str) -> tuple[str, str]:
     """Where a program's Conductor-level steer record goes → (parent, where): the root's first child whose title starts
-    `📁 Working notes` (cache-only), else the root itself (also when the cache cannot be read)."""
+    `📁 Working notes` (cache-only, the light HTTP client), else the root itself (also when the cache cannot be read)."""
     try:
-        async with Workflowy() as wf:
+        async with WorkflowyHTTP() as wf:
             _, kids = await cached_children(wf, program)
     except Exception:  # noqa: BLE001 — a record home is never the reason a steer fails
         return program, program
