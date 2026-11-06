@@ -40,8 +40,9 @@ sweep child) first rebuilds it from the images in `export_dir` (`seed_missing`,
 the same path as `rebuild`); a bad image stops the writer instead. Republishing a
 month never drops a conversation that is in the old image but has no archive row
 at all: it is carried over verbatim (the header's `carried` count). Two archive runs may overlap: SQLite
-serializes their transactions. There is no lock file, source cache, retry loop,
-retention cap or TTL. Telemetry uses `oc_telemetry`'s own existing read-only
+serializes their transactions. There is no extra lock file, source cache, retry
+loop or TTL. Conversation history and backups have no retention cap; the trim-plan
+count rule below is separate. Telemetry uses `oc_telemetry`'s own existing read-only
 sources and incremental cache.
 
 ## Reading and marking History
