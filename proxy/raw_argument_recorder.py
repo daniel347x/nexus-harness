@@ -14,7 +14,7 @@ from pathlib import Path
 #   id=opc-proxy@RawArgumentRecorder,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opt-in raw function-argument evidence in a buffered two-file byte-bounded ring; the existing off-path observer alone writes and flushes it without changing model bytes or completion.,
+#   comment=Opt-in buffered raw function-argument evidence and explicitly selected bounded request witnesses; the existing off-path observer alone writes without changing model bytes or completion.,
 # ]
 class RawArgumentRecorder:
     """Retain exact UTF-8 SSE data payloads, not reserialized provider objects.
@@ -24,6 +24,8 @@ class RawArgumentRecorder:
     Disabled capture performs no filesystem operations. Failures qualify evidence
     through the existing observation health, never affect delivery, and print nothing.
     Buffer writes across token events; only completed-call/end evidence flushes.
+    Optional request witnesses preserve exact production inputs for unexecuted
+    replays when reconstructed requests do not reproduce the response.
     """
 
     def __init__(self, config, state_dir, clock, on_error):
@@ -36,6 +38,7 @@ class RawArgumentRecorder:
         self.max_bytes = self.config.get("max_bytes", 16 * 1024 * 1024)
         self.output = None
         self.size = 0
+        self.request_count = 0
         if not isinstance(self.max_bytes, int) or isinstance(self.max_bytes, bool) or self.max_bytes <= 0:
             self.enabled = False
             self.on_error("raw_argument_capture_invalid_config")
@@ -81,6 +84,38 @@ class RawArgumentRecorder:
                 output.close()
             except Exception:
                 self.on_error("raw_argument_capture_writer_error")
+
+    def request(self, base, body):
+        """Optional finite request sample, on the worker, never on the relay.
+
+        No headers are retained. A slot is at most max_bytes including its JSON
+        envelope; max_records is explicit, zero by default. Slots are replaced on
+        a later enabled boot, rather than growing by epoch or timestamp.
+        """
+        config = self.config.get("requests")
+        if not self.selected(base) or not isinstance(config, dict):
+            return
+        limit = config.get("max_records", 0)
+        agents = config.get("agents", [])
+        sessions = config.get("sessions", [])
+        if (not isinstance(limit, int) or isinstance(limit, bool) or self.request_count >= limit or
+                not isinstance(agents, list) or not isinstance(sessions, list) or
+                (agents and base.get("agent") not in agents) or
+                ("*" not in sessions and base.get("session_id") not in sessions)):
+            return
+        self.request_count += 1
+        try:
+            row = {"schema": 1, "source": "original-request-entity-utf8", "observed_at_ms": self.clock(),
+                   "identity": base, "raw_request": body.decode("utf-8"), "request_bytes": len(body),
+                   "request_sha256": hashlib.sha256(body).hexdigest()}
+            encoded = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if len(encoded) > self.max_bytes:
+                self.on_error("raw_argument_capture_request_too_large")
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            (self.path.parent / f"request-{self.request_count:04d}.json").write_bytes(encoded)
+        except Exception:
+            self.on_error("raw_argument_capture_request_writer_error")
 
     def sink(self, cell):
         """One parser-local identity map; never coalesce or trim argument deltas."""

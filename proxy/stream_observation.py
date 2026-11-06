@@ -382,7 +382,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Off-path Responses observation resumes exact native witnesses and optionally records bounded raw argument evidence through its existing parser; neither parsing nor capture owns relay completion.,
+#   comment=Off-path Responses observation resumes exact native witnesses and optionally records bounded argument/request evidence through its existing hand-off and parser; capture never owns relay completion.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -466,7 +466,7 @@ class ObservationStore:
         base["model"] = metadata["model"] or scalar_id(model)
         witness = RelayWitness(self, base)
         selected = {k.lower(): v for k, v in headers.items() if k.lower() == "session-id"}
-        self.offer("request", (base["exchange_id"], original_body, selected, path))
+        self.offer("request", (base["exchange_id"], original_body, selected, path, base))
         return witness
 
     def legacy_sessions(self, session=None):
@@ -537,7 +537,8 @@ class ObservationStore:
         if kind == "native":
             self.native_fact(value)
         elif kind == "request":
-            eid, body, headers, path = value
+            eid, body, headers, path, base = value
+            self.raw_arguments.request(base, body)
             self.requests[eid] = {**request_facts(body, headers, (self.usage_dir / "per-tool").exists()), "path": path}
         elif kind == "response":
             key, headers, selected = value

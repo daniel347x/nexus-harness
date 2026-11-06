@@ -139,6 +139,37 @@ def test_token_burst_uses_one_open_not_per_event_metadata_io(tmp_path, monkeypat
     assert len(opened) == 1 and len(stats) < 10
 
 
+def test_finite_selected_request_witness_is_exact_and_bounded(tmp_path):
+    errors = []
+    config = {"enabled": True, "sessions": ["*"], "directory": str(tmp_path), "max_bytes": 4096,
+              "requests": {"sessions": ["ses_selected"], "agents": ["conductor"], "max_records": 2}}
+    recorder = RawArgumentRecorder(config, tmp_path, lambda: 0, errors.append)
+    body = b'{ "instructions": "old byte", "input":[], "reasoning":{"effort":"medium"}}'
+    recorder.request(cell(agent="worker"), body)
+    recorder.request(cell(agent="conductor", session_id="ses_other"), body)
+    assert not list(tmp_path.iterdir())
+    for i in range(5):
+        recorder.request(cell(agent="conductor", exchange_id=f"epoch:{i}"), body)
+    paths = sorted(tmp_path.glob("request-*.json"))
+    assert len(paths) == 2
+    for path in paths:
+        row = json.loads(path.read_text())
+        assert row["raw_request"].encode() == body
+        assert row["request_sha256"] == hashlib.sha256(body).hexdigest()
+        assert row["request_bytes"] == len(body) and path.stat().st_size <= 4096
+        assert "headers" not in row
+    assert not errors
+    recorder = RawArgumentRecorder(config, tmp_path, lambda: 0, errors.append)
+    recorder.request(cell(agent="conductor"), b"x" * 5000)
+    assert errors == ["raw_argument_capture_request_too_large"]
+
+
+def test_request_capture_is_separate_opt_in_even_when_arguments_are_selected(tmp_path):
+    recorder = RawArgumentRecorder({"enabled": True, "sessions": ["*"]}, tmp_path, lambda: 0, lambda _: None)
+    recorder.request(cell(agent="conductor"), b"private original body")
+    assert not list(tmp_path.iterdir())
+
+
 def test_store_uses_existing_parser_and_keeps_capture_out_of_status_and_usage(tmp_path):
     capture = tmp_path / "capture"
     store = ObservationStore(tmp_path / "proxy", raw_arguments={"enabled": True, "sessions": ["*"], "directory": str(capture)})

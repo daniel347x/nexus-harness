@@ -51,3 +51,24 @@ response text are recorded. Non-streaming responses have no argument delta event
 Once the question is settled, turn capture off, restart, and retain only the
 call-specific evidence the report cites. No automatic note rewrite or space
 insertion is part of this diagnostic.
+
+## Finite production-request witnesses
+
+When a reconstruction fails to reproduce a production response, an additional
+explicit option retains original request entity bytes for an unexecuted replay:
+
+```json
+{"raw_arguments":{"enabled":true,"sessions":["*"],"max_bytes":33554432,"directory":"/absolute/evidence/path","requests":{"sessions":["*"],"agents":["conductor"],"max_records":4}}}
+```
+
+This uses the existing original-body hand-off to the same worker, never a new
+reader or a relay-side disk write. It is disabled unless the request selection
+and positive `max_records` are supplied. Each `request-0001.json` etc. contains
+an exact reversible UTF-8 request body, size/hash and exchange identity, **no
+headers**. It can contain the full private conversation and tool definitions.
+Each envelope is bounded by `max_bytes`, in addition to the two event-ring files;
+at these settings this boot writes at most four 32 MiB request slots. Later
+enabled boots replace the same slots. Lowering the configured slot count does
+not delete retained evidence in higher old slots: remove those explicitly when
+the investigation releases them. Turn this option off as soon as the sample is
+collected. These original bytes precede the existing effort-update transform.
