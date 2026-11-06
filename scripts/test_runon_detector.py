@@ -48,6 +48,26 @@ def test_vocabulary_is_frozen_and_rare_compounds_are_known():
         RunOnDetector.from_snapshot({"known_tokens": ["word"], "common_word_counts": {"word": 19}})
 
 
+def test_two_letter_scraps_cannot_segment_an_ordinary_word():
+    detector = RunOnDetector.from_counts(dict.fromkeys("th ea tr ic al".split(), 20))
+    assert not detector._segment("theatrical")
+    assert not detector.detect("The theatrical review is readable.").prose.runs
+
+
+@pytest.mark.parametrize("word", "am an as at be by do go he if in is it me my no of on or so to up us we".split())
+def test_real_two_letter_words_still_segment(word):
+    detector = RunOnDetector.from_counts({"readable": 20, word: 20, "prose": 20})
+    assert detector._segment("readable" + word + "prose") == ("readable", word, "prose")
+
+
+def test_discarding_scrap_candidates_keeps_real_prose_hash_joins():
+    detector = RunOnDetector.from_counts(dict.fromkeys("th ea tr ic al".split(), 20))
+    result = detector.detect("The theatrical review uses unchanged bytes from481c27e.")
+    assert result.triggered
+    assert not result.prose.runs
+    assert [item.text for item in result.joins] == ["from"]
+
+
 def test_legacy_ascii_case_and_non_ascii_offsets(detector):
     text = "İ " + "Oldbyteassertionfailure Scheduleddesktop " * 20
     result = detector.detect(text)

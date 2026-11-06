@@ -2,22 +2,21 @@
 
 ## Status and switches
 
-`plugins/runon-safeguard.ts` is one optional OpenCode plugin. It ships with a
-permanent **tap on** and **cleanup off** after an unsuccessful live qualification. These are the only two switches, beside
-one another at the top of that file:
+`plugins/runon-safeguard.ts` is one optional OpenCode plugin. The permanent
+**tap is on** and the live-qualified **DeepSeek cleanup is on**. These are the
+only two switches, beside one another at the top of that file:
 
 - `TAP_ENABLED = true`: detect and alert the Manager; never rewrite or refuse.
-- `CLEANUP_ENABLED = false`: set it to `true` to request one validated DeepSeek
-  cleanup on a detection, or back to `false` to disable it. Commit and push, then
-  run `--activate` below.
+- `CLEANUP_ENABLED = true`: request one validated DeepSeek cleanup on a detection;
+  set it to `false` to disable cleanup. Commit and push, then run `--activate` below.
 
-**Cleanup materially improved the offline short-join sample, but is not live-qualified.**
-Its real-note evaluation below is deliberately not a promise that it will fix a note.
+**The live proof inserted exactly the three intended spaces and no other change.**
+The real-note evaluation below is deliberately not a promise of complete repair.
 The run-on-words program owns the upstream instruction, verbosity and context
 target fixes. Cleanup activation requires measured reduction of real short joins,
 near-zero clean alarms with no wrong clean-text spaces, and modest load. The tap stays on regardless.
-Source constants alone are not live proof: require a labelled GPT write and its
-Manager notice receipt after installation.
+Source constants alone are not live proof: the qualification includes a labelled
+GPT write, exact readback and its Manager TEST notice receipt after installation.
 
 Leaving this plugin file out of a fresh release leaves the entire interception
 feature out. The detector and alert script do nothing unless called. The installer
@@ -92,10 +91,24 @@ rereading a file that may since have changed.
 
 ## Prose policy and measurements
 
-The raw survey score is retained unchanged: ASCII spaces/letters, unknown runs of
-at least 10 letters segmented into 2–6 common words, and the original H1/H2/H3
-thresholds. The live trigger needs two eligible runs and H1 in either the raw field
-or protected prose, or a narrow number/citation adjacency.
+The raw survey retains the original ASCII spaces/letters and H1/H2/H3 thresholds,
+with unknown runs of at least 10 letters segmented into 2–6 common words. Two-letter
+pieces must also be one of the fixed English words `am an as at be by do go he if
+in is it me my no of on or so to up us we`, not arbitrary vocabulary scraps. The
+live trigger still needs two eligible runs and H1 in either the raw field or
+protected prose, or a narrow number/citation adjacency. The frozen vocabulary,
+protection masks and density/boundary gates are unchanged.
+
+This narrow segment rule removes the false `th`/`ea`/`tr`/`ic`/`al` candidate for
+the ordinary word `theatrical`. The reported note was not wholly clean: it also
+contained real prose-to-hash joins, so it correctly still alerts, now pointing at
+the real join rather than that word. On the 174-field before/after inventory,
+no live trigger changed: all 12 original damaged fields and all four incident
+fields still fire, and the 140 clean controls stay silent. One extra pre-fix
+value loses a raw H1 flag without changing its already-silent live outcome.
+Backticked-only versions of both noisy evidence reports stay silent; inline-code
+masking needed no change. Intentionally quoted damaged samples belong in code
+spans, but real damaged prose must not be hidden there.
 
 Fenced YAML and unfenced YAML-looking mappings expose **scalar values**: plain,
 quoted, flow and block values. Keys, syntax, indentation, escapes, inline code,
@@ -258,14 +271,23 @@ under `runon-safeguard/leg4/`; they did not establish a better qualified product
 route. No fallback or retry was added. Per-field answers, applied/dropped ledgers,
 remaining-join inventories, costs and latency receipts are retained there.
 
-The single labelled post-install live TEST did **not** repair its three short joins.
-The tap fired and the Manager received its TEST alert; source/installed hashes and
-the plugin hot-load event were verified, but readback stayed byte-identical to the
-damaged input. That observation does not distinguish a skipped cleanup from a
-rejected/empty/failed answer. Cleanup was therefore restored to **off** rather than
-claiming end-to-end qualification. No second TEST, retry, new diagnostic transport
-or full process restart was used to force a pass. A bounded live trace is needed
-before activation can be accepted.
+The live-path qualification exposed a payload handoff bug, not a model or validator
+failure. A bounded TEST trace showed one DeepSeek response with all three correct
+replacements and a valid Python check, but the note still landed unchanged. The
+existing Workflowy invocation transport sends its retained `invocation.input`, not
+the later core hook argument; that retained payload was still the original. The
+cleanup now commits its chosen payload to that same invocation record before
+execution, while preserving the original adoption signature, key and transport's
+ownership of the current carrier. It adds no wrapper, second send or repair owner.
+An integrated test exercises the actual invocation wrapper and Python bridge,
+including 404 replay, compatibility-unkeyed calls and hot-load recovery.
+
+After installation with `--activate`, TEST `[ap:RLT1Z3]` landed with `at 20:51:35`,
+`main 2fad9b4` and `to-do [ap:MC2MWN]`: exactly three ASCII-space insertions and
+every original character unchanged. Cleanup remains **on**. The temporary trace
+instrumentation and raw trace were removed after the cause was established;
+bounded diagnostic and readback receipts remain under `runon-safeguard/leg5/`.
+No OpenCode, proxy or daemon restart was needed.
 
 The immediate tap alert describes the detected original write, not the later
 cleanup outcome. Adding that outcome would need delayed or additional notification;
@@ -274,7 +296,8 @@ the Manager still receives the detection and the original write proceeds once.
 
 Existing keyed invocation recovery is preserved: a cleanup decision,
 including a fail-open decision, is memoized under the existing `_nexus` invocation
-key across plugin hot loads. Recovery reuses that exact payload and the current
+key across plugin hot loads. The chosen payload is also committed to the existing
+transport record, without its carrier. Recovery reuses that exact payload and the current
 carrier intent, without a second model call. A conclusive completed tool result
 clears the decision; transport errors retain it for the existing owner's recovery.
 Process replacement loses both this memory and that owner's key memory. This is

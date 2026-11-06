@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only run-on candidates, not an English oracle or an automatic repair.
 
-The legacy view keeps Leg 1's recipe: ASCII spaces / ASCII letters,
+The legacy view keeps Leg 1's thresholds: ASCII spaces / ASCII letters,
 unknown lowercase runs of >=10 letters, 2..6 common-word segments, and H1/H2/H3.
+Two-letter segments must also be common English words, not vocabulary scraps.
 The prose view masks code, YAML syntax/keys and opaque tokens at original offsets.
 A caller supplies a FROZEN vocabulary; no session history or network is read here.
 See docs/runon-safeguard.md for the optional fail-open plugin and measured limits.
@@ -22,8 +23,9 @@ import yaml
 from yaml.tokens import ScalarToken, ValueToken
 
 
-RECIPE = "leg1-thresholds-yaml-value-density-v3"
+RECIPE = "leg1-thresholds-yaml-value-density-v4-english2"
 LOWER_RUN = re.compile(r"[A-Za-z]{10,}")
+TWO_LETTER_WORDS = frozenset("am an as at be by do go he if in is it me my no of on or so to up us we".split())
 HANDLE_JOIN = re.compile(r"[A-Za-z0-9)\]](?=\[ap:[A-Za-z0-9]+\])")
 HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]", re.IGNORECASE)
 FENCE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n|$)")
@@ -367,13 +369,14 @@ def apply_replacements(texts: list[str], replacements: object) -> dict:
 #   id=opc-runon@RunOnDetector,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Frozen-vocabulary Leg 1 metrics plus protected-prose and indentation-free YAML-value density or citation/number boundaries; never rewrites or blocks a write.,
+#   comment=Frozen-vocabulary Leg 1 thresholds with English-only two-letter segments plus protected-prose and indentation-free YAML-value density or citation/number boundaries; never rewrites or blocks a write.,
 # ]
 class RunOnDetector:
     """A cheap candidate gate with explicit vocabulary and measurable blind spots.
 
     `known_words` protects ordinary compounds too, including rare ones.
     `common_words` supplies segmentation words (Leg 1 used count >=20).
+    Two-letter pieces also need membership in the fixed English-word list.
     Two vocabularies and the recipe must match before comparing historical H totals.
     """
 
@@ -404,16 +407,18 @@ class RunOnDetector:
     def _segment_run(self, token: str) -> tuple[str, ...]:
         if token in self.known:
             return ()
-        # Same minimum-piece-count DP and tie order as Leg 2's reconstruction
-        # of the Leg 1 method. Pieces are 2..24 characters, at most six per run.
+        # Keep the minimum-piece-count DP and tie order. Pieces are 2..24
+        # characters, at most six per run; two-letter scraps are not words.
         best: list[tuple[str, ...] | None] = [None] * (len(token) + 1)
         best[0] = ()
         for end in range(2, len(token) + 1):
             for start in range(max(0, end - 24), end - 1):
                 parts = best[start]
-                if parts is None or len(parts) >= 6 or token[start:end] not in self.common:
+                piece = token[start:end]
+                if (parts is None or len(parts) >= 6 or piece not in self.common
+                        or (len(piece) == 2 and piece not in TWO_LETTER_WORDS)):
                     continue
-                proposed = parts + (token[start:end],)
+                proposed = parts + (piece,)
                 if best[end] is None or len(proposed) < len(best[end]):
                     best[end] = proposed
         return best[-1] if best[-1] is not None and 2 <= len(best[-1]) <= 6 else ()
