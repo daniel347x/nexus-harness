@@ -1,9 +1,11 @@
-"""Content-free stream observation, never a connection or native-work owner.
+"""Normally content-free stream observation, never a connection or native-work owner.
 
 Relay owns immutable physical cells. One off-path worker consumes already-forwarded
 bytes and native scalar files, then publishes immutable enrichment. Neither status
 nor relay publication takes a parser/writer/native-reader lock. Schema: §6 of
 [ap:USO4Q5] rev 2; fingerprints deliberately differ from legacy JS SHA-1.
+An explicitly enabled raw-argument recorder uses this same off-path parser only;
+its bounded evidence ring is separate from all content-free status/accounting.
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ import uuid
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+
+from raw_argument_recorder import RawArgumentRecorder
 
 SCHEMA = 2
 OBSERVE_HEADERS = {"x-oc-observe-" + name for name in (
@@ -162,10 +166,12 @@ def request_facts(body: bytes, selected: dict, per_tool: bool) -> dict:
 class ResponseObserver:
     """Incremental SSE/JSON and optional decoding over bytes the relay already read.
 
-    Buffers are ephemeral. Only typed scalar selections leave this object.
+    Buffers are ephemeral. Only typed scalar selections leave the normal observer;
+    an opt-in event sink can retain raw argument events on this same off-path worker.
     """
-    def __init__(self, content_type="", encoding="identity", clock=None):
+    def __init__(self, content_type="", encoding="identity", clock=None, *, event_sink=None):
         self.clock = clock or (lambda: int(time.time() * 1000))
+        self.event_sink = event_sink
         self.encoding = encoding.lower().strip() or "identity"
         self.mode = "sse" if "event-stream" in content_type else "json" if "json" in content_type else None
         self.coverage = "observing" if self.encoding in ("identity", "gzip", "deflate") else "unsupported_encoding"
@@ -237,6 +243,11 @@ class ResponseObserver:
         if not isinstance(data, dict):
             self.found["parse_error"] = "event_not_object"
             return
+        if self.event_sink is not None:
+            try:
+                self.event_sink(data, value)
+            except Exception:
+                self.found["argument_capture_error"] = True
         typ = data.get("type")
         typ = typ if typ in WIRE_TYPES else "other"
         self.event_counts[typ] = self.event_counts.get(typ, 0) + 1
@@ -371,7 +382,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Off-path Responses observation resumes every epoch from atomic cursors and needed witnesses; only byte-derived file gap/invalid codes cross restart and absent cursors are dropped; outside-route/session-end resolution never controls work.,
+#   comment=Off-path Responses observation resumes exact native witnesses and optionally records bounded raw argument evidence through its existing parser; neither parsing nor capture owns relay completion.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -390,7 +401,7 @@ class ObservationStore:
     Missing/replaced/read-error qualifications belong to the store that observes
     them; vanished files' cursors are not restored in a fresh store.
     """
-    def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
+    def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None, raw_arguments=None):
         self.state_dir = Path(state_dir)
         self.usage_dir = Path(usage_dir) if usage_dir else self.state_dir.parent / "opencode-companion"
         self.native_root = Path(native_root or os.environ.get("OC_STREAM_NATIVE_ROOT", self.usage_dir / "stream-native"))
@@ -405,6 +416,7 @@ class ObservationStore:
         self.enrichment = {}
         self.retained = {}
         self.health = {"worker_state": "not_started", "native_state": "unavailable", "persistence_state": "not_loaded", "coverage": []}
+        self.raw_arguments = RawArgumentRecorder(raw_arguments, self.state_dir, self.clock, self._health_error)
         self.jobs = queue.SimpleQueue()
         self.stop_event = threading.Event()
         self.worker = None
@@ -532,7 +544,8 @@ class ObservationStore:
             cell = self.transport[key]
             self.response_headers[key] = selected
             if responses_route(cell["route"], cell["path"]):
-                self.parsers[key] = ResponseObserver(headers.get("content-type", ""), headers.get("content-encoding", "identity"), self.clock)
+                self.parsers[key] = ResponseObserver(headers.get("content-type", ""), headers.get("content-encoding", "identity"), self.clock,
+                                                    event_sink=self.raw_arguments.sink(cell))
                 self.dirty.add(key)
         elif kind == "chunk":
             key, chunk = value
@@ -545,6 +558,9 @@ class ObservationStore:
                 self.parsers[key].finish()
                 self.dirty.add(key)
             self._reduce()
+            if key in self.parsers:
+                self.raw_arguments.finish(self.transport[key], self.parsers[key].snapshot(),
+                                          self.enrichment.get(key, {}).get("native_step"))
             self._persist()
             self._write_usage(key)
 

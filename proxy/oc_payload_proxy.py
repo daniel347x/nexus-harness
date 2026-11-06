@@ -52,6 +52,8 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
+  raw_arguments       (off) opt-in session-selected raw function-argument event ring, off-path only;
+                      docs/raw-argument-capture.md documents configuration, exact bytes and the disk bound.
   fold_effort_updates (on) OpenAI /v1/responses: remove OpenCode V2's `configuration_update` input items (a mid-session
                       thinking-level change, which the ChatGPT plan rejects with a 400 that breaks the session for good)
                       and set the top-level reasoning.effort to the last one's level (transform_responses_body).
@@ -87,7 +89,8 @@ RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor"
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
             "conductor_cache_ttl": "1h",
             "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
-            "log_summary": True, "dump_bodies": False, "fold_effort_updates": True, "retry": dict(RETRY_DEFAULTS)}
+            "log_summary": True, "dump_bodies": False, "raw_arguments": False,
+            "fold_effort_updates": True, "retry": dict(RETRY_DEFAULTS)}
 try:
     _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
     if "cache_ttl_1h" in _loaded and "cache_ttl" not in _loaded:      # legacy switch
@@ -520,10 +523,10 @@ class Relay(BaseHTTPRequestHandler):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Starts the existing proxy with one off-path observation owner and boot/code provenance; no observer join participates in relay finalization.,
+#   comment=Starts the existing proxy and its one off-path observer with boot/code provenance and optional bounded raw-argument evidence; no observer join participates in relay finalization.,
 # ]
 def main() -> int:
-    """Serve the existing relay and its one observation store; never restart or control native work."""
+    """Serve the relay and its one observer, with optional evidence; never control native work."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("OC_PROXY_PORT", "4097")))
     ap.add_argument("--bind", default="127.0.0.1")
@@ -531,8 +534,9 @@ def main() -> int:
     a = ap.parse_args()
     global DEFAULT_UPSTREAM, OBSERVATION
     DEFAULT_UPSTREAM = a.upstream.rstrip("/")
-    code_hash = hashlib.sha256(Path(__file__).read_bytes() + (HERE / "stream_observation.py").read_bytes()).hexdigest()
-    OBSERVATION = ObservationStore(STATE_DIR, proxy_hash=code_hash).start()
+    code_hash = hashlib.sha256(Path(__file__).read_bytes() + (HERE / "stream_observation.py").read_bytes()
+                               + (HERE / "raw_argument_recorder.py").read_bytes()).hexdigest()
+    OBSERVATION = ObservationStore(STATE_DIR, proxy_hash=code_hash, raw_arguments=FEATURES.get("raw_arguments")).start()
     srv = ThreadingHTTPServer((a.bind, a.port), Relay)
     srv.observation_store = OBSERVATION
     srv.daemon_threads = True
