@@ -1450,10 +1450,11 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The CLI router preserves NOW text and v1 JSON versus classic routes; --hint optionally focuses verbose summaries without enabling a model call in compact mode, and existing selector and modal compatibility rules remain in force.,
+#   comment=The CLI router preserves NOW and classic routes, optional hint focus and compatibility rules; summary-model help reads the same default constant as summary generation rather than duplicating its value.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route existing views unchanged; --json projects NOW and --hint focuses only its verbose summaries."""
+    """Route existing views unchanged and advertise the summary owner's default in --help."""
+    from oc_view_summary import DEFAULT_MODEL
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
                                              "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
@@ -1467,7 +1468,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--all", action="store_true", help="NOW view: every finished program and idle Manager job too; with -v, a block for each program")
     ap.add_argument("--no-summary", dest="summary", action="store_false", help="-v without the LLM summary")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
-                    help="-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else the built-in default; see oc_view_summary)")
+                    help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
     ap.add_argument("--hint", metavar="TEXT", default=None,
                     help="focus the -v summary on a question or instructions, using the same context; also --json -v; "
                          "no effect without a summary")

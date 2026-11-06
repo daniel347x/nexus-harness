@@ -157,10 +157,13 @@ def test_quota_refusal_sends_nothing(monkeypatch):
 
 def test_model_choice(monkeypatch):
     monkeypatch.delenv("OC_VIEW_SUMMARY_MODEL", raising=False)
-    assert S.model_choice() == ("claude-opus-5-5", "medium")
+    assert S.model_choice() == ("claude-opus-5-5", "high")
     assert S.model_choice("claude-sonnet-5-5:high") == ("claude-sonnet-5-5", "high")
+    assert S.model_choice("claude-opus-5-5:medium") == ("claude-opus-5-5", "medium")
+    assert S.model_choice("claude-opus-5-5") == ("claude-opus-5-5", "medium")
     monkeypatch.setenv("OC_VIEW_SUMMARY_MODEL", "claude-haiku-5-5")
     assert S.model_choice() == ("claude-haiku-5-5", "medium")
+    assert S.model_choice("claude-sonnet-5-5:low") == ("claude-sonnet-5-5", "low")
 
 
 def test_the_pane_writer_is_importable_read_only():

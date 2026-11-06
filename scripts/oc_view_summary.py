@@ -34,7 +34,7 @@ from pathlib import Path
 from oc_client import msg_created, msg_text, msg_type
 from oc_running import brief
 
-DEFAULT_MODEL = "claude-opus-5-5:medium"
+DEFAULT_MODEL = "claude-opus-5-5:high"
 CONDUCTORS = 10              # Conductors whose newest messages are passed
 NEWEST_FULL = 5              # newest assistant texts of the current and previous Conductor
 NEWEST_OLDER = 3             # of each older one

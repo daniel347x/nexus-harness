@@ -407,7 +407,7 @@ def test_summary_snapshot_age_cache_provenance_and_changed_context(world, monkey
     s2 = again["entries"][0]["detail"]["summary"]
     assert first["asOf"] == NOW and again["asOf"] == NOW + 600_000
     assert s1["at"] == s2["at"] == NOW and not s1["cached"] and s2["cached"]
-    assert s2["model"] == "claude-opus-5-5" and s2["effort"] == "medium" and s2["seconds"] == 3.2
+    assert s2["model"] == "claude-opus-5-5" and s2["effort"] == "high" and s2["seconds"] == 3.2
     assert s2["usage"] == {"input_tokens": 10, "output_tokens": 5} and len(world.writer_calls) == 1
     world.histories["ses_current"].append(assistant(NOW + 1000, "A changed current context."))
     changed = N.snapshot_wire(build(program=["AAAAAA"], verbose=True))["entries"][0]["detail"]["summary"]
@@ -427,7 +427,7 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
     for system, prompt, model, effort, limit in world.writer_calls:
         assert system == S.SYSTEM + S.FOCUS_SYSTEM
         assert '## Dan\'s summary focus (JSON string)\n"What needs my decision?"' in prompt
-        assert model == "claude-opus-5-5" and effort == "medium" and limit == 180
+        assert model == "claude-opus-5-5" and effort == "high" and limit == 180
     if machine:
         wire = json.loads(output.out)
         assert wire["schemaVersion"] == 1 and output.out.count("\n") == 1
@@ -522,7 +522,7 @@ def test_nonready_summary_is_explicit_without_destroying_usable_core(world, monk
     assert wire["status"] == "ok" and wire["error"] is None and wire["entries"][0]["card"]
     assert summary["status"] == ("unavailable" if state == "context unavailable" else state)
     assert summary["text"] is None and summary["at"] is None and summary["cached"] is False
-    assert summary["model"] == "claude-opus-5-5" and summary["effort"] == "medium"
+    assert summary["model"] == "claude-opus-5-5" and summary["effort"] == "high"
     assert (summary["error"] is not None) == (state != "disabled") and not world.writer_calls
 
 
@@ -532,6 +532,27 @@ def test_empty_writer_answer_is_unavailable_not_blank_success(world, monkeypatch
     result = S.summarize_one("Fixture prompt", "claude-opus-5-5", "medium")
     assert result.get("error"), "An empty writer answer was incorrectly accepted as successful summary data"
     assert not list(S.CACHE.glob("*.json"))
+
+
+def test_help_advertises_the_summary_default(capsys):
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--help"])
+    output = capsys.readouterr()
+    assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
+    assert S.DEFAULT_MODEL in output.out and not output.err
+
+
+def test_default_high_does_not_reuse_medium_and_explicit_override_still_wins(world):
+    populated(world)
+    options = dict(program=["AAAAAA"], verbose=True)
+    medium = build(**options, summary_model="claude-opus-5-5:medium")
+    high = build(**options)
+    assert len(world.writer_calls) == 2
+    assert medium.details["[ap:AAAAAA]"].summary["effort"] == "medium"
+    assert high.details["[ap:AAAAAA]"].summary["effort"] == "high"
+    assert build(**options).details["[ap:AAAAAA]"].summary["cached"]
+    assert build(**options, summary_model="claude-opus-5-5:medium").details["[ap:AAAAAA]"].summary["cached"]
+    assert len(world.writer_calls) == 2
 
 
 def test_starred_beyond_order_is_preserved_and_not_promoted_into_entries(world):

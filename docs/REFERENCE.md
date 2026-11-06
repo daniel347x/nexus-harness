@@ -200,7 +200,7 @@ FOR and STATUS, written by one sealed Claude Code call per program on the Max su
 Points cited in the previous three finals, read from the node cache; an unchanged context reuses a local cache
 in `~/.local/state/opencode-companion/view-summaries/`; overage or exhaustion sends nothing). `--no-summary`
 skips it; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` picks the model (default
-`claude-opus-5-5:medium`). A running or expanded program's Conductors are read whatever their age, as a named
+`claude-opus-5-5:high`). A running or expanded program's Conductors are read whatever their age, as a named
 program's are, so `-v` and `oc.sh view "[ap:PROG]" -v` build the same context and share one cached summary. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
@@ -233,7 +233,7 @@ Every wire timestamp is Unix milliseconds, unknown is null. `asOf` dates the cor
 summary or a source event. `summary.status` is `ready`, `disabled`, `skipped` or `unavailable`; ready data retains
 the original generation `at`, `cached`, actual `model`, `effort`, `seconds` and `usage`. Refreshing/recollecting
 unchanged context reuses the context-keyed cache, excluding only the prompt's Now line, rather than forcing a
-new model call. The default remains `claude-opus-5-5:medium`, and quota checks still precede context/cache lookup.
+new model call. The default is `claude-opus-5-5:high`, and quota checks still precede context/cache lookup.
 A summary failure remains data and does not discard a usable card/core snapshot.
 
 `sourceStatus` names actual OpenCode and Claude availability. `status: ok` exits 0; a usable but incomplete
