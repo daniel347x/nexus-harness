@@ -473,6 +473,24 @@ Transcript-only history explicitly says `phases unavailable · no host stream re
 Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
 Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
 
+## Stall telemetry
+
+Tools for watching the OpenCode response-completion stall beside the proxy's built-in stall detector
+(*Response observation*, above), all read-only except the watchdog, in `scripts/stallwatch/` (each header is its
+usage; outputs in `~/stallwatch/`, override with `STALLWATCH_DIR`). The full guide, including the overnight
+stall-watch routine, is [ap:BQ5UWS] in Workflowy.
+
+- `load_recorder.sh`: OpenCode's main-thread CPU (from `/proc`, never its API), RSS, `/global/health` latency and
+  loaded-location count (`GET /api/debug/location`), every 60 s for 48 h by default; `--once` for one sample.
+  100% main thread means OpenCode is saturated. Stop: `kill "$(cat ~/stallwatch/load_minute.pid)"`.
+- `wake.sh`: the 15-minute stall-watch check (step-open markers, observer state, latest load line, and each running
+  OpenCode GPT session flagged `<<< STALL SIGNATURE` when its last step's tools are complete and 10+ minutes passed).
+- `observer_check.py`: the detector's newest record per session from `/_proxy/status`, flagging
+  `<<< RELAY ENDED, STEP OPEN`.
+- `proxy_watchdog.sh`: every 10 minutes, restarts the proxy only if its stall observer has failed or it passes 3 GB;
+  `--check` reports without restarting. Probably unnecessary once the stall program's Unit 2 (an observer that
+  survives proxy restarts) is installed.
+
 ## Quick-run model selection
 
 `oc.sh quick` defaults to Sol Fast/xhigh workers and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
