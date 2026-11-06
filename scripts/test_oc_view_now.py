@@ -120,6 +120,56 @@ def test_block_shows_current_texts_tool_and_previous_three(stores, monkeypatch):
     assert "📇 Purpose" in text
 
 
+def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypatch):
+    """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
+    Conductor is older than it, are rebuilt over their sessions of any age; a finished row is left alone."""
+    older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR),
+             session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR),
+             session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR)]
+    asked = []
+
+    def db(where, params):
+        asked.append(set(params))
+        return [s for s in older if any(h in s["title"] for h in params)]
+    monkeypatch.setattr(N, "db_sessions", db)
+    in_window = [session("ses_w", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR // 6, parent="ses_c2", program="[ap:AAAAAA]"),
+                 session("ses_h2", "[ap:BBBBBB]-005 · PROGRAM · Beta", NOW - 20 * HOUR),
+                 session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR)]
+    cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"), "CCCCCC": card("done")})
+    w = window(list(in_window), {"ses_w": "busy"})
+    first = N.program_rows(w, cards=cards, now_ms=NOW)
+    alpha = next(r for r in first if r.handle == "[ap:AAAAAA]")
+    assert N.lead_text(alpha, w.status, NOW) == "Conductor busy"      # the window alone: a worker stands in
+
+    lean = N.complete_rows(first, window(list(in_window), {"ses_w": "busy"}), cards=cards, now_ms=NOW)
+    assert asked == [{"[ap:AAAAAA]"}]                                  # compact: only the running program
+    assert "C-002 idle 3h +1 busy" in N.row_line(next(r for r in lean if r.handle == "[ap:AAAAAA]"), w.status, NOW)
+
+    asked.clear()
+    rows = N.complete_rows(first, w, verbose=True, cards=cards, now_ms=NOW)
+    assert asked == [{"[ap:AAAAAA]", "[ap:BBBBBB]"}]                  # -v: the running and the halted program
+    assert [r.handle for r in rows] == [r.handle for r in first] and rows[-1] is first[-1]
+    beta = next(r for r in rows if r.handle == "[ap:BBBBBB]")
+    created = in_window[1]["time"]["created"]
+    histories = {"ses_h2": [assistant(created + 1000, "paused for Dan")],
+                 "ses_h1": [assistant(created - 50_000 + i * 1000, f"older {i}") for i in range(3)]}
+    monkeypatch.setattr(N, "newest_messages", lambda sid, *, types=("assistant",), limit=N.SCAN: list(reversed(histories[sid])))
+    text = "\n".join(N.program_block(beta, w, now_ms=NOW))
+    assert "Conductor -005 · ses_h2" in text and "Conductor -004 (previous) · ses_h1" in text and "older 2" in text
+
+
+def test_named_and_window_views_read_program_sessions_the_same_way(monkeypatch):
+    seen = []
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: seen.append((where.count("instr(title"), params)) or [])
+    claude = [{"id": "cc-1", "title": "[ap:AAAAAA]-001 · PROGRAM · Alpha"}, {"id": "cc-2", "title": "Other"}]
+    assert N.program_sessions(["[ap:AAAAAA]", "[ap:AAAAAA]"], claude) == [claude[0]]
+    assert seen == [(1, ("[ap:AAAAAA]", "[ap:AAAAAA]"))]
+    seen.clear()
+    assert N.program_sessions([], claude) == [] and seen == []
+    N.program_sessions([f"[ap:P{i:05d}]" for i in range(150)])
+    assert [count for count, _ in seen] == [100, 50]
+
+
 def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
     monkeypatch.setattr(N, "DB", tmp_path / "missing.db")
     import oc_client

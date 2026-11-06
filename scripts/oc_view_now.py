@@ -9,8 +9,10 @@ the same block for one program, whatever its age.
 
 Sources, all read-only: OpenCode's own database for the session window and the messages (the API when the
 database cannot be read), the Claude host's inventory and transcripts, the local 📇 card store (ProgramCards),
-the seal ledger and the star store. The compact view makes no Workflowy call; verbose and `--records` read
-each program root note once, cache-only (oc_view.read_program_records_bounded).
+the seal ledger and the star store. A program whose Conductors are shown (running, or expanded by `-v`) also
+gets its sessions of any age, as a named program does, so an idle Conductor older than the window and its
+predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
+root note once, cache-only (oc_view.read_program_records_bounded).
 """
 from __future__ import annotations
 
@@ -138,13 +140,26 @@ class Window:
     status_ok: bool
     notes: list = field(default_factory=list)
     source: str = "database"
+    claude: list = field(default_factory=list)   # every Claude session the host listed, any age (program_sessions)
+
+
+def program_sessions(handles, claude=()) -> list[dict]:
+    """Every session of these programs, any age: OpenCode database rows whose title or metadata names a handle (one
+    read per hundred handles) and the given Claude sessions whose title names one."""
+    handles = [h for h in dict.fromkeys(handles) if h]
+    found = []
+    for start in range(0, len(handles), 100):
+        part = handles[start:start + 100]
+        where = " or ".join(["instr(title, ?) > 0 or instr(coalesce(metadata, ''), ?) > 0"] * len(part))
+        found += db_sessions(where, tuple(x for h in part for x in (h, h))) or []
+    return found + [s for s in claude if handles and any(h in str(s.get("title") or "") for h in handles)]
 
 
 # @beacon[
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The NOW view's session window: OpenCode sessions updated since the cut from its own database read-only (the API's newest-first pages when unreadable), the Claude host's inventory filtered alike, live status of both, and any busy session the window missed; honest notes, never a guess.,
+#   comment=The NOW view's session window: OpenCode sessions updated since the cut from its own database read-only (the API's newest-first pages when unreadable), the Claude host's inventory filtered alike (the whole list kept for program_sessions), named programs' sessions of any age, live status of both, and any busy session the window missed; honest notes, never a guess.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
     """Every session updated since cut_ms on both backends, plus anything busy now, plus (for named programs) the
@@ -160,9 +175,6 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
         except Exception as error:  # noqa: BLE001 — an unreadable inventory is said, never an empty one
             sessions = []
             notes.append(f"OpenCode session inventory unavailable ({brief(error, 120)}); OpenCode rows missing")
-    for handle in programs:
-        older = db_sessions("instr(title, ?) > 0 or instr(coalesce(metadata, ''), ?) > 0", (handle, handle)) or []
-        sessions += older
     status_ok, status = oc_status()
     if not status_ok:
         notes.append("OpenCode busy list unreadable: OpenCode states UNKNOWN")
@@ -171,9 +183,9 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
         notes.append(claude["note"])
     for s in claude["sessions"]:
         updated = (s.get("time") or {}).get("updated") or 0
-        title = str(s.get("title") or "")
-        if updated >= cut_ms or s["id"] in claude["status"] or any(h in title for h in programs):
+        if updated >= cut_ms or s["id"] in claude["status"]:
             sessions.append(s)
+    sessions += program_sessions(programs, claude["sessions"])
     status = {**status, **claude["status"]}
     known = {s.get("id") for s in sessions}
     for sid in [sid for sid in status if sid not in known and not sid.startswith("cc-")]:
@@ -185,7 +197,7 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
     for s in sessions:
         if isinstance(s, dict) and s.get("id"):
             unique[s["id"]] = s
-    return Window(list(unique.values()), status, status_ok, notes, source)
+    return Window(list(unique.values()), status, status_ok, notes, source, claude["sessions"])
 
 
 # ----------------------------------------------------------------------------- program rows
@@ -275,6 +287,22 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     order = {"running": 0, "needs_you": 1, "finished": 2}
     rows.sort(key=lambda r: (order[r.group], -r.updated))
     return rows
+
+
+def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=False, cards=None, now_ms=None) -> list[Row]:
+    """The program rows whose Conductors are shown (every running program's lead; with -v, each expanded program's
+    current and earlier Conductors) rebuilt over their sessions of any age, the entry `oc.sh view "[ap:PROG]" -v`
+    reads: an idle Conductor older than the window, or a previous one, is still found. Other rows are unchanged."""
+    chained = [r.handle for r in rows if r.kind == "program" and (r.busy or (verbose and (r.group != "finished" or show_all)))]
+    known = {s.get("id") for s in window.sessions}
+    extra = {s["id"]: s for s in program_sessions(chained, window.claude)
+             if isinstance(s, dict) and s.get("id") and s["id"] not in known}
+    if not extra:
+        return rows
+    window.sessions.extend(extra.values())
+    better = {r.handle: r for r in program_rows(window, cards=cards, now_ms=now_ms)
+              if r.kind == "program" and r.handle in chained}
+    return [better.get(r.handle, r) if r.kind == "program" else r for r in rows]
 
 
 def lead_text(row: Row, status: dict, now_ms: float) -> str:
@@ -602,7 +630,7 @@ def _named_row(handle: str, cards) -> Row:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), records pointers when asked or verbose, one proxy read for running rows' relay markers, LLM summaries in verbose unless --no-summary; exit 2 when status is unknown.,
+#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), running and expanded programs' Conductors read past the window (complete_rows), records pointers when asked or verbose, one proxy read for running rows' relay markers, LLM summaries in verbose unless --no-summary; exit 2 when status is unknown.,
 # ]
 async def run_now(args) -> int:
     from program_cards import ProgramCards
@@ -617,6 +645,8 @@ async def run_now(args) -> int:
     window = window_inventory(now_ms - seconds * 1000, programs=programs)
     cards = ProgramCards()
     rows = program_rows(window, cards=cards, now_ms=now_ms)
+    if not programs:
+        rows = complete_rows(rows, window, verbose=args.verbose, show_all=args.all, cards=cards, now_ms=now_ms)
     proxy = mark_relays(rows)
     if programs:
         found = {r.handle: r for r in rows if r.kind == "program"}

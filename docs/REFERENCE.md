@@ -146,7 +146,10 @@ FOR and STATUS, written by one sealed Claude Code call per program on the Max su
 Points cited in the previous three finals, read from the node cache; an unchanged context reuses a local cache
 in `~/.local/state/opencode-companion/view-summaries/`; overage or exhaustion sends nothing). `--no-summary`
 skips it; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` picks the model (default
-`claude-opus-5-5:medium`).
+`claude-opus-5-5:medium`). A running or expanded program's Conductors are read whatever their age, as a named
+program's are, so `-v` and `oc.sh view "[ap:PROG]" -v` build the same context and share one cached summary. A
+recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
+the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
 
 `oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
