@@ -101,10 +101,11 @@ test('U53 I2 desktop checked release wakes actual staged Reply once while A exec
   const a=f.api.send();await tick();const finishA=server.release,drafts=f.ctx.fixtureDrafts,reply='  Staged Reply B 雪  ',staged=drafts.stage(reply);
   const b=f.api.send(staged.id,true);await tick();assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,1);
   assert.match(drafts.get(staged.id).note,/Reply waiting/);
-  await vm.runInContext('releaseOpenCodeSend()',f.ctx);await tick();const finishB=server.release;
+  await vm.runInContext('releaseOpenCodeSend()',f.ctx);await tick();const finishB=server.release,owner=f.api.state.sending;
   assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,2,'release repaint wakes Reply without resolving A');
   f.api.renderTarget();f.api.renderTarget();await tick();assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,2);
-  finishA();await a;assert.equal(drafts.get(staged.id).text,reply);assert.equal(f.el('send-btn').disabled,true);
+  finishA();await a;assert.equal(f.api.state.sending,owner,'old A cannot retire the staged Reply in-flight owner');
+  assert.equal(drafts.get(staged.id).text,reply);assert.equal(f.el('send-btn').disabled,true);
   finishB();await b;assert.equal(drafts.live(staged.id).mark,'sent');assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,2);
 });
 test('lost reply and reload only query the saved operation; desktop reload never clears its draft',async()=>{

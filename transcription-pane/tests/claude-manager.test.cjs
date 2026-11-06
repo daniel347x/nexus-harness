@@ -66,7 +66,7 @@ test('U53 I1 an explanation for A cannot replace uncertain staged Reply B after 
   assert.equal(posts(f).length,2);assert.notEqual(next.messageUuid,first.messageUuid);
   assert.equal(next.original,reply);assert.equal(next.submitted,reply.trim());assert.equal(drafts.get(staged.id).text,reply);
   assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);
-  choose(true);await release;await f.api.pollClaudeManager();
+  choose(true);await release;
   const saved=JSON.parse(f.storage.get(slot));
   assert.equal(saved.messageUuid,next.messageUuid,'A confirmation must not overwrite B in the generation slot');
   assert.equal(saved.original,reply);assert.equal(saved.submitted,reply.trim());assert.equal(saved.released,undefined);
