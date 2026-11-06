@@ -2267,7 +2267,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. The row it centres becomes the conversation's remembered reading position at once (readingPoint), so a column shown or resized in the same frame keeps Show's place, not the one from before it. Send targeting and drafts stay untouched.,
+    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. Its landing replaces the width anchor through rememberReading like First and ribbon jumps, so a column shown or resized in the same frame keeps the new place. Send targeting and drafts stay untouched.,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -2302,7 +2302,7 @@
       if(state.follow)setFollow(false,{byScroll:true});
       const viewport=$('history-viewport'),r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect();
       viewport.scrollTop+=r.top-v.top-Math.max(8,(viewport.clientHeight-Math.min(r.height,viewport.clientHeight))/2);
-      state.readingWidth=viewport.clientWidth;rememberReading(); // what is being read now, at whatever width it landed (a column revealed above)
+      rememberReading({landed:true});
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
       return true;
@@ -4538,6 +4538,7 @@
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
+      state.reading=null;state.readingWidth=0;state.readingOwnTop=null; // the old window no longer owns a reading position, even while its replacement is loading
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     // @beacon[
@@ -5014,7 +5015,7 @@
     //   id=opc-pane@readingPoint,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The conversation's reading position for a change of width, which arrives unannounced (a pane closed or opened, a divider dragged, the window resized): the Programs list's rule (listAnchor, rememberList, restoreList), remembered on every scroll and content change, put back before paint by the ResizeObserver only when the column's width changed (readingResized). The point is the middle of the view, the one place held in both directions and the place Show centres: going wider everything on screen still fits around it, going narrower it is what stays. It is the innermost block there and the row around it (a repainted row's block is gone), each with how far down it the middle falls, so a row taller than the view holds its line. The two ends hold themselves: the very top keeps nothing, the very end stays the end. Not used while Following, which stays pinned.,
+    //   comment=The conversation's reading position for an unannounced width change: remembered on scroll and content changes, restored before paint by readingResized only for a new width. Explicit First, window and ribbon/Show landings replace the memory and width immediately through rememberReading; reset discards the old window's anchor. The middle's innermost block and row fallback each hold a fraction, so tall rows keep their line and repeated divider steps do not creep. The very top keeps nothing, the very end stays the end. Following stays pinned.,
     // ]
     function readingPoint() {
       const v=$('history-viewport');
@@ -5032,7 +5033,13 @@
       return {holds:[at(block),at(row)]};
     }
     // Remembered while the conversation is on screen (a hidden one keeps the last for when it shows again).
-    function rememberReading() { if($('history-viewport').clientHeight)state.reading=readingPoint(); }
+    // A deliberate landing owns the current layout now, before a queued scroll event or resize callback can restore
+    // the previous place. As with restoreReading, its scroll is ours, not an invitation to follow or load an edge page.
+    function rememberReading({landed=false}={}) {
+      const v=$('history-viewport');
+      if(landed){state.reading=null;state.readingWidth=v.clientHeight?v.clientWidth:0;state.readingOwnTop=v.scrollTop;}
+      if(v.clientHeight)state.reading=readingPoint();
+    }
     // The first hold still drawn goes back to the middle, in whole pixels (WebKit drops a scroll position's fraction).
     // The memory itself stays until Dan next scrolls, so a drag's many steps start from what he read, never from a rounding.
     function restoreReading() {
@@ -5438,6 +5445,7 @@
       if(state.follow)setFollow(false,{byScroll:true});
       viewport.scrollTop+=target.node.getBoundingClientRect().top-top-LAND;
       state.lastJump={kind,direction,key:target.key,y:target.node.getBoundingClientRect().top-top};
+      rememberReading({landed:true});
       return true;
     }
     function contains(node,child) { for(let at=child;at;at=at.parentNode)if(at===node)return true;return false; }
@@ -6437,7 +6445,7 @@
       state.follow=false;state.followPaused=true;state.selectionPause=false;
       reset();state.session=session;state.scope=scope;disclosure();ribbon();
       state.leaf=leaf;const added=await pageWhenIdle(seq>0 || state.session.source==='host' || isOpenCode(state.session) || archived(state.session)?{fromSeq:seq}:null,'initial');
-      $('history-viewport').scrollTop=0;return added;
+      $('history-viewport').scrollTop=0;rememberReading({landed:true});return added;
     }
     // @beacon[
     //   id=opc-pane@navigateHistory,
@@ -6461,6 +6469,12 @@
       }
       return false;
     }
+    // @beacon[
+    //   id=opc-pane@toFirst,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=First lands paused on the first loaded prompt, reopening from position zero only when needed. Its landing immediately replaces the resize reading anchor through rememberReading, so a pending observer cannot return to the old tail; resident rows and the shared navigation queue stay intact.,
+    // ]
     async function toFirst() {
       if(!atStart())await fromStart();
       // Land on the conversation's first message (Dan's, or a subagent's prompt), else the very top.
@@ -6469,6 +6483,7 @@
       if(state.follow)setFollow(false,{byScroll:true});
       viewport.scrollTop=first?viewport.scrollTop+first.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-LAND:0;
       state.lastJump=first?{kind:'turn-user',direction:-1,key:first.key,y:LAND}:null;
+      rememberReading({landed:true});
     }
     // Scrolling near either end loads the next batch that way (one at a time).
     async function edgeLoad(direction) {

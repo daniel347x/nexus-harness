@@ -119,7 +119,9 @@ between your messages and between final answers, a thinking open/close switch, T
 position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
 the same holds forward (scrolling to the bottom, ↓, **Load later messages**). ↑/↓ clicks queue:
 five quick clicks are five moves, in order. ⤒ First lands on the conversation's first message (paused): in place when
-its first row is still loaded, nothing read again, else it reopens the conversation at its first page; Following resumes only at the true newest turn. **Following lit always means pinned to
+its first row is still loaded, nothing read again, else it reopens the conversation at its first page. First and the
+other deliberate jumps replace the remembered width-reading position immediately, so a pending resize cannot return
+to the place before the jump; reopening a window discards its old anchor. Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
 **A change of the conversation column's width keeps what was being read:** a pane closed or opened, a divider dragged, the window
 resized and the column shown again are one event. Not Following, the line in the middle of the view stays in the middle
