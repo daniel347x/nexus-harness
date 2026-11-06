@@ -312,8 +312,9 @@
     // A first admission with a different body is a visible conflict, never a clear; the release link is the way out.
     fx.conflictNext=true;edit('Conflict text');await api.send();await waitSend();
     check('a native conflict is shown, not acknowledged, and holds the same Send',el('status').dataset.error==='true'&&/different|conflict/i.test(el('status').textContent)&&box.value==='Conflict text'&&el('send').disabled);
-    fx.now+=31000;await api.pollReceipts();await until(()=>el('release').querySelector('a'),'release link');
-    el('release').querySelector('a').click();await until(()=>!el('send').disabled,'released send');
+    await api.pollReceipts();await until(()=>el('release').querySelector('button'),'held-Send explanation button');
+    el('release').querySelector('button').click();await until(()=>d.querySelector('.pane-held-send-dialog')?.open,'held-Send explanation');
+    d.querySelector('.pane-held-send-dialog button:last-child').click();await until(()=>!el('send').disabled,'released send');
     check('I checked — release it clears only the hold and retains the original',!el('send').disabled&&recs().find(r=>r.intent.original==='Conflict text').releasedAt>0);
 
     // ＋ New Manager on OpenCode: real catalog + variant, one persisted launch intent, no opening turn.

@@ -47,7 +47,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   storage ||= new Map();
   storage.set('refine_provider', provider);
   storage.set(`refine_${provider}_api_key`, 'offline-fixture-not-a-key');
-  const elements = new Map(), requests = [], copies = [];
+  const elements = new Map(), requests = [], copies = [], heldDialogs = [];
   const pendingTimers = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, {
@@ -67,6 +67,8 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     }, removeItem: k => storage.delete(k) },
     navigator: { clipboard: { writeText: async t => { copies.push(t); if (clipboardFails) throw new Error('denied'); } } },
     confirm: () => true, prompt: () => { throw new Error('no live keys'); },
+    // UI reachability is exercised on the actual pages; VM release tests record the same explanation payload.
+    opcStatusToast: {confirmHeldSend: async details => { heldDialogs.push(details); return true; }},
     Option: function(text, value) { this.text = text; this.value = value; },
     setInterval: () => 1, clearInterval() {},
     setTimeout: manualTimers ? ((fn) => { pendingTimers.push(fn); return pendingTimers.length; }) : (() => 1),
@@ -87,7 +89,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   if (coreHook) coreHook(ctx);
   vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
   vm.runInContext('Object.assign(this.api,{openCodeManagerApi,acceptOpenCodeManager,sendOpenCodeManager,controlOpenCodeManager,pollOpenCodeManager,applyOpenCodeSendReceipt,launchOpenCodeManager,adoptOpenCodeLaunch,newManagerRuntime,selectedOpenCodeModel,fillOpenCodeModels,loadOpenCodeManagerCatalog})',ctx);
-  return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage,
+  return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, heldDialogs, storage,
     failWrites: () => { failWrite = true; },
     // Manual-timer mode: reconnect readiness sleeps are driven explicitly by the test.
     fireTimers: async () => { for (const fn of pendingTimers.splice(0)) fn(); await new Promise((resolve) => setImmediate(resolve)); },
