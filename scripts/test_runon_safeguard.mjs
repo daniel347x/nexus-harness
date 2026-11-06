@@ -26,6 +26,7 @@ async function fixture(options = {}) {
   }
   const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify(replacements) } }
   await setupSafeguard(ctx, {
+    cleanup: false, // Tap-only fixtures stay explicit; cleanup cases opt in below.
     bridge: async (request) => "replacements" in request
       ? { valid: Array.isArray(request.replacements) && (!request.replacements.length || JSON.stringify(request.replacements) === JSON.stringify(replacements)),
           texts: request.replacements.length ? [fixed] : request.texts }
@@ -35,9 +36,9 @@ async function fixture(options = {}) {
   return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, ctx }
 }
 
-test("one optional default export; tap on and cleanup off", () => {
+test("one optional default export; permanent tap and qualified cleanup on", () => {
   assert.equal(TAP_ENABLED, true)
-  assert.equal(CLEANUP_ENABLED, false)
+  assert.equal(CLEANUP_ENABLED, true)
   assert.equal(Plugin.id, "opencode-companion.runon-safeguard")
   assert.equal(Plugin.setup, setupSafeguard)
 })

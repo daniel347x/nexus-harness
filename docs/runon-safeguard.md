@@ -3,15 +3,15 @@
 ## Status and switches
 
 `plugins/runon-safeguard.ts` is one optional OpenCode plugin. It ships with a
-permanent **tap on** and **cleanup off**. These are the only two switches, beside
+permanent **tap on** and qualified incremental **cleanup on**. These are the only two switches, beside
 one another at the top of that file:
 
 - `TAP_ENABLED = true`: detect and alert the Manager; never rewrite or refuse.
-- `CLEANUP_ENABLED = false`: change this line to `true` to request one validated
-  DeepSeek cleanup on a detection. Commit and push, then run `--activate` below.
+- `CLEANUP_ENABLED = true`: one validated DeepSeek cleanup on a detection. Set it
+  to `false` to disable cleanup. Commit and push, then run `--activate` below.
 
-**Cleanup is implemented but not qualified as a reliable cure.** Its real-note
-evaluation below is deliberately not a promise that enabling it will fix a note.
+**Cleanup is enabled as a measured improvement, not a reliable complete cure.**
+Its real-note evaluation below is deliberately not a promise that it will fix a note.
 The run-on-words program owns the upstream instruction, verbosity and context
 target fixes. Cleanup activation requires measured reduction of real short joins,
 near-zero clean alarms with no wrong clean-text spaces, and modest load. The tap stays on regardless.
@@ -203,7 +203,9 @@ two external label/hash gaps, not arbitrary slash-separated path segments.
 Matching must start outside an existing path/URL and consume the complete atom;
 YAML keys and code remain masked. Numeric interiors and `sha256`, `utf8`, `v2`,
 `ipv4` and `H1` stay indivisible; snake_case, camelCase and filenames are not
-opened up. Other ambiguous protected joins are deliberately still ineligible.
+opened up. Embedded Pascal/camel names such as `F1WorkOrder` keep the `WorkOrder`
+atom intact, and spaces cannot enter the opening/closing flanks of emphasis.
+Other ambiguous protected joins are deliberately still ineligible.
 The model decides whether a proposed space belongs; this grammar only admits
 locations and cannot prove English semantics.
 
@@ -217,35 +219,50 @@ arguments unchanged**, once. Valid list entries still apply when siblings fail;
 an empty list or a list with no accepted change is a no-op. Late
 results never mutate a released call.
 
-**The sparse answer still does not qualify as a reliable safety net.** Final real
-calls used the seven Leg 1 damaged fields, five extra pinned incidents and the raw
-gate's one Claude false alarm. DeepSeek produced **one valid, fully correct repair
-out of 12 damaged fields**: the mild timestamp/commit/citation note. Ten answers
-were rejected, chiefly for protected-span proposals, and one reached the deadline.
-The false alarm stayed byte-identical because its proposed hyphen deletions were
-rejected, not because the model correctly returned an empty list. Median latency
-was 5.82 seconds; the deadline case returned in 30.22 seconds including the offline
-process harness. Provider-reported cost was $0.02148 for the completed requests;
-the aborted request's usage and possible charge are unknown.
+The final production-shape qualification used **39 single-field requests**, no
+retries: the same 12 damaged fields, three additional distinct real alert fields,
+two clean references, two census identifier false positives, and a fixed score-blind
+sample of 20 identifier-heavy Claude controls (12 general, eight YAML).
+DeepSeek fully repaired **1 of 15 damaged fields**, improved **12 but left them
+incomplete**, and hit the deadline on **two**, forwarding those originals.
+No wrong space remained in the final inspected repairs. All **24 clean fields
+were byte-identical**, including every forced clean control: zero wrong fields
+and zero wrong spaces. Answers were rechecked after the embedded-name/emphasis
+protection corrections without making new requests.
 
-One stronger cheap non-GPT comparison, **Claude Haiku 5.5**, made the same 13 calls:
-seven valid damaged answers but **zero fully correct repairs**. Most valid answers
-were empty lists on damaged text. The false alarm correctly returned `[]`. Median
-latency was 1.56 seconds, maximum 15.45 seconds, total reported cost $0.00991. It was
-not selected. Neither model qualifies; DeepSeek remains the single dormant model,
-not a recommended cure. No fallback or retry was added.
+The newest real alert, a mostly readable post-mitigation state note, had **43 of
+64 review-queue separator points repaired** (the queue includes two ambiguous
+technical labels kept intact). The two short-join-heavy alert fields together
+had 50 of 82 queue points repaired. The four real incident fields collectively
+had 56 of 200 reviewed short-gap points repaired; the older severely glued
+Sample Swarm prompt timed out and contributes 101 of the unrepaired points.
+These are explicit inspection inventories, not detector counts or a universal
+repair rate. Protected path-like glue and missed proposals still remain.
 
-The earlier whole-field design had zero fully correct repairs among seven damaged
-fields. Scored-run-list and structured-answer experiments did not qualify either
-and were discarded rather than added to the shipped path. Per-field inspection,
-original answers, cost/latency receipts and the full experiment accounting are
-retained under `runon-safeguard/leg3/` in the evidence root. Detector silence is
-not a correctness proof. Some genuine glue has identifier/path-like shape and is
-protected by the fixed policy; changing only the answer shape cannot repair that
-text without violating the current contract.
+On the 15 damaged requests, median added latency was **9.56 seconds**, maximum
+**30 seconds**. Reported cost for the 37 completed qualification calls was
+**$0.02741**; possible charges for the two aborted calls are unknown. The fixed
+08:53:40–09:53:40 UTC production cohort on November 6 had 203 natural selected
+write calls, one flagged write and five unavailable/invalid-input gaps, after
+excluding one labelled test: **one expected cleanup call/hour** at that observed
+workload, not a future ceiling. The current real short-join note's call cost
+$0.00122 and took 12.97 seconds offline. Clean unflagged writes make no model call.
 
-**Do not enable cleanup merely because the switch exists.** Accuracy remains
-unqualified. Existing keyed invocation recovery is preserved: a cleanup decision,
+Dan authorized activation on significant real short-join reduction, near-zero
+clean alarms with no wrong clean-text spaces, and modest load. This version meets
+that incremental bar, **not a zero-junk guarantee**. The 140 frozen Claude controls
+still produce zero detector alarms; no scoring, vocabulary, field-selection or
+alert-path change was made. Fuller-context stronger-model comparisons are retained
+under `runon-safeguard/leg4/`; they did not establish a better qualified production
+route. No fallback or retry was added. Per-field answers, applied/dropped ledgers,
+remaining-join inventories, costs and latency receipts are retained there.
+
+The immediate tap alert describes the detected original write, not the later
+cleanup outcome. Adding that outcome would need delayed or additional notification;
+the existing immediate alert is deliberately unchanged. Even when cleanup fails,
+the Manager still receives the detection and the original write proceeds once.
+
+Existing keyed invocation recovery is preserved: a cleanup decision,
 including a fail-open decision, is memoized under the existing `_nexus` invocation
 key across plugin hot loads. Recovery reuses that exact payload and the current
 carrier intent, without a second model call. A conclusive completed tool result

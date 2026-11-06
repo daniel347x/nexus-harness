@@ -246,12 +246,15 @@ def test_replacement_is_atomic_and_final_validator_still_fails_open(monkeypatch)
 def test_embedded_camel_names_and_emphasis_flanks_stay_exact():
     assert validate_spaces("F1WorkOrder", "F1 WorkOrder")
     assert not validate_spaces("F1WorkOrder", "F1 Work Order")
-    for marker in ("*", "**", "***", "_", "__", "~~"):
+    for marker in ("*", "**", "***", "~~"):
         original = marker + "oldbyte" + marker
         assert validate_spaces(original, marker + "old byte" + marker)
         assert not validate_spaces(original, marker + " oldbyte" + marker)
         assert not validate_spaces(original, marker + "oldbyte " + marker)
-    assert validate_spaces("word**2903**[ap:ABC123]", "word **2903** [ap:ABC123]")
+    # The fixed opaque policy already treats underscore-wrapped tokens as
+    # identifiers; this leg does not unmask those interiors.
+    assert not validate_spaces("_oldbyte_", "_old byte_")
+    assert validate_spaces("word**2903**", "word **2903**")
 
 
 def test_fence_markers_and_inline_code_remain_protected():

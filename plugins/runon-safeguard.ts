@@ -1,4 +1,4 @@
-/** One optional Workflowy write hook: a permanent tap and an independent, default-off cleanup. */
+/** One optional Workflowy write hook: a permanent tap and an independently switchable cleanup. */
 import { spawn } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -6,7 +6,7 @@ import { basename, join, parse } from "node:path"
 
 // The only two switches. Omit this file from a release to omit the entire feature.
 export const TAP_ENABLED = true       // Permanent watch: detect and notify, never rewrite or refuse.
-export const CLEANUP_ENABLED = false  // Change only this line to true, commit/push, then --activate.
+export const CLEANUP_ENABLED = true   // Qualified incremental repair. Set false, commit/push, then --activate to disable.
 
 const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const VOCABULARY = join(homedir(), ".local/share/opencode-companion/runon-vocabulary.json")
@@ -254,7 +254,7 @@ async function alert(payload: any): Promise<any> {
 //   id=opc-runon@setupSafeguard,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Fail-open Workflowy tap plus default-off sparse space replacements applied and validated by the same Python owner; existing keyed decisions survive hot loads and recovery without another model call or payload change.,
+//   comment=Permanent Workflowy tap plus switchable independently checked sparse space repairs under one deadline; existing keyed decisions survive hot loads and recovery without another model call or payload change.,
 // ]
 export async function setupSafeguard(ctx: any, options: any = {}): Promise<void> {
   const tap = options.tap ?? TAP_ENABLED, cleanup = options.cleanup ?? CLEANUP_ENABLED
