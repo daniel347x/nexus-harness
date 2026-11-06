@@ -20,6 +20,9 @@ added/done and argument delta/done events to the recorder. No second response
 reader, response wrapper, worker or completion owner is installed. Normal success
 prints nothing. The normal usage/status files remain content-free. Capture errors
 appear as `raw_argument_capture_*` observation coverage, never a delivery policy.
+Token events share a buffered file handle, rather than doing filesystem metadata
+operations per token. Argument/item done and capture-end flush on the observer,
+not on the relay. An interrupted capture can lack its buffered tail.
 
 `events.jsonl` and `events.jsonl.1` are a two-file ring, each at most `max_bytes`
 (default 16 MiB): the total bound is twice that setting. Rotation may split a

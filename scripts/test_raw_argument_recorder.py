@@ -92,6 +92,7 @@ def test_rotation_total_bound_and_oversized_record_qualified_not_truncated(tmp_p
     recorder = RawArgumentRecorder({"enabled": True, "sessions": ["*"], "directory": str(tmp_path), "max_bytes": 1100}, tmp_path, lambda: 0, errors.append)
     for n in range(20):
         recorder._write(cell(), event_type="fixture", n=n, text="x" * 400)
+    recorder.close()
     files = list(tmp_path.iterdir())
     assert len(files) == 2 and sum(p.stat().st_size for p in files) <= 2200
     assert all(p.stat().st_size <= 1100 for p in files)
@@ -103,6 +104,7 @@ def test_rotation_total_bound_and_oversized_record_qualified_not_truncated(tmp_p
     # Deliberate reconfiguration to a smaller bound doesn't retain oversized old files.
     recorder.max_bytes = 500
     recorder._write(cell(), event_type="small")
+    recorder.close()
     assert all(p.stat().st_size <= 500 for p in tmp_path.iterdir())
 
 
@@ -117,6 +119,24 @@ def test_writer_error_does_not_affect_parser_or_completion(tmp_path, capsys):
     assert parser.finish()["terminal_type"] == "response.completed"
     assert errors and set(errors) == {"raw_argument_capture_writer_error"}
     assert capsys.readouterr().out == ""
+
+
+def test_token_burst_uses_one_open_not_per_event_metadata_io(tmp_path, monkeypatch):
+    recorder = RawArgumentRecorder({"enabled": True, "sessions": ["*"], "directory": str(tmp_path)}, tmp_path, lambda: 0, lambda _: None)
+    opened, stats = [], []
+    original_open, original_stat = Path.open, Path.stat
+    def counted_open(path, *args, **kwargs):
+        opened.append(path)
+        return original_open(path, *args, **kwargs)
+    def counted_stat(path, *args, **kwargs):
+        stats.append(path)
+        return original_stat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", counted_open)
+    monkeypatch.setattr(Path, "stat", counted_stat)
+    for n in range(2000):
+        recorder._write(cell(), event_type="response.function_call_arguments.delta", n=n, raw_event='{"delta":" "}')
+    recorder.close()
+    assert len(opened) == 1 and len(stats) < 10
 
 
 def test_store_uses_existing_parser_and_keeps_capture_out_of_status_and_usage(tmp_path):
