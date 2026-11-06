@@ -62,7 +62,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   FIFO before its final native tail/reduce/persist, with no arbitrary worker-join cutoff.
   The staged tap shares one process-native observer across plugin locations/module instances. Each location keeps
   its own metadata hook; headers identify the actual shared observer generation/hash/state. Disposing its subscriber
-  context transfers the scoped subscription with shared session/step/gap state, not a second writer. Only the last
+  context transfers the scoped subscription with shared session/step/gap state, not a second writer. Scalar intake
+  continues while off-path identity lookups wait, preserving other endings already received before disposal. Only the last
   attachment retires that generation. A new module can still attach to an older active observer; installing the file
   alone does not prove old loaded subscriptions disappeared (see the lifecycle installation boundary).
   During overlap, each original process also serves its current immutable relay/retry cells on a separate local

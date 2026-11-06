@@ -16,11 +16,12 @@ async function tapLocationsEventually(check) {
 }
 
 function tapBroadcastBus() {
-  const active = new Set()
+  const active = new Set(), received = [], closedQueued = []
   let subscriptions = 0
   return {
     get active() { return active.size },
     get subscriptions() { return subscriptions },
+    received, closedQueued,
     publish(event) { for (const sub of active) sub.push(event) },
     end() { for (const sub of [...active]) sub.close() },
     subscribe(signal, scoped) {
@@ -28,11 +29,15 @@ function tapBroadcastBus() {
       const queue = [], waiting = []
       const sub = {
         closed: false,
-        push(event) { if (waiting.length) waiting.shift()({ done: false, value: event }); else queue.push(event) },
+        push(event) {
+          received.push({ subscription: sub, eventID: event.id })
+          if (waiting.length) waiting.shift()({ done: false, value: event }); else queue.push(event)
+        },
         close() {
           if (sub.closed) return
           sub.closed = true
           active.delete(sub)
+          closedQueued.push(...queue.map(event => event.id))
           queue.length = 0
           while (waiting.length) waiting.shift()({ done: true })
         },
@@ -186,6 +191,80 @@ async function testTapHandoffPreservesAdmittedEnding(t) {
   assert.equal(rows.find(r => r.event_id === ending.id).plugin_generation, b.request()["x-oc-observe-plugin-generation"])
 }
 test("handoff keeps an admitted ending and deduplicates the same event during a pending location lookup", testTapHandoffPreservesAdmittedEnding)
+
+async function testTapQueuedDistinctEndingAcrossOwnerDisposal(t, disposeOwner) {
+  const f = await tapLocationsFixture(t)
+  let release, entered = false
+  const gate = new Promise(resolve => { release = resolve })
+  // Release a failed fixture before its normal disposal/readback cleanup.
+  t.after(() => release())
+  const a = await f.setup(A), b = await f.setup(B, { get: async ({ sessionID }) => {
+    if (sessionID === "ses_queued_lookup") { entered = true; await gate }
+    return { data: { model: { providerID: "openai" } } }
+  } })
+  const headers = b.request("ses_metadata_only")
+  const ending = (id, sessionID) => ({
+    id, type: "session.execution.succeeded", created: 1001, location: { ...B },
+    durable: { aggregateID: sessionID, seq: 1 }, data: { sessionID },
+  })
+  const lookup = ending("evt_queued_lookup", "ses_queued_lookup")
+  const needed = ending("evt_queued_needed_end", "ses_queued_needed")
+  const marker = ending("evt_queued_marker", "ses_queued_marker")
+  f.bus.publish(lookup)
+  await tapLocationsEventually(() => entered)
+  assert.equal(a.lookups.length, 0, "exact directory and workspace still attribute B's lookup")
+  assert.equal(f.bus.active, 1)
+  f.bus.publish(needed)
+  const firstAdmission = f.bus.received.find(r => r.eventID === lookup.id)
+  const queuedAdmission = f.bus.received.find(r => r.eventID === needed.id)
+  assert.ok(firstAdmission && queuedAdmission)
+  assert.equal(queuedAdmission.subscription, firstAdmission.subscription,
+    "the distinct ending reached the existing subscription before any cleanup, not a replacement replay")
+  assert.equal(f.bus.closedQueued.length, 0)
+  assert.deepEqual(b.lookups.map(r => r.sessionID), [lookup.data.sessionID], "the second ending waits behind the genuine lookup")
+  // Dispose immediately after witnessed bus receipt, without redelivering the
+  // needed ending or giving the replacement a chance to observe its publication.
+  if (disposeOwner) await a.dispose()
+  assert.equal(f.bus.active, 1, "B remains attached after the subscriber owner's scope closes")
+  release()
+  f.bus.publish(marker)
+  const final = await f.until(rows => rows.some(r => r.event_id === marker.id))
+  const ids = [lookup.id, needed.id, marker.id]
+  assert.deepEqual(final.filter(r => r.event_id).map(r => r.event_id), ids,
+    "durable later marker must follow both the in-flight ending and the distinct previously received ending exactly once")
+  for (const id of ids) assert.equal(final.filter(r => r.event_id === id).length, 1)
+  assert.deepEqual(f.bus.closedQueued, [], "the old iterator must not discard the queued ending")
+  assert.deepEqual(final.map(r => r.observation_seq), final.map((_, i) => i + 1), "one serialized generation sequence")
+  assert.equal(final.filter(r => r.type === "observation.generation.started").length, 1)
+  assert.equal(final.filter(r => r.type === "observation.generation.retired").length, 0)
+  assert.equal(final.filter(r => r.coverage_code).length, 0, "available valid evidence is retained, not replaced by a gap warning")
+  for (const row of final) {
+    assert.equal(row.native_epoch, headers["x-oc-observe-native-epoch"])
+    assert.equal(row.plugin_generation, headers["x-oc-observe-plugin-generation"])
+    assert.equal(row.plugin_hash, headers["x-oc-observe-plugin-hash"])
+    assert.ok(Number.isFinite(row.observed_at_ms))
+  }
+  for (const row of final.filter(r => r.event_id)) {
+    assert.equal(row.type, "session.execution.succeeded")
+    assert.equal(row.created, 1001)
+    assert.equal(row.aggregate_id, row.session_id)
+    assert.equal(row.aggregate_seq, 1)
+  }
+  const after = b.request("ses_metadata_only")
+  assert.equal(after["x-oc-observe-native-state"], "observing")
+  assert.equal(after["x-oc-observe-plugin-generation"], headers["x-oc-observe-plugin-generation"])
+  assert.equal(after["x-oc-observe-plugin-hash"], headers["x-oc-observe-plugin-hash"])
+}
+
+async function testTapQueuedEndingNoDisposal(t) {
+  await testTapQueuedDistinctEndingAcrossOwnerDisposal(t, false)
+}
+test("distinct native ending received behind a lookup survives without disposal", testTapQueuedEndingNoDisposal)
+
+async function testTapQueuedEndingOwnerDisposal(t) {
+  await testTapQueuedDistinctEndingAcrossOwnerDisposal(t, true)
+}
+test("distinct native ending received behind a lookup survives subscriber-owner disposal", testTapQueuedEndingOwnerDisposal)
 
 async function testTapModuleReloadReportsActualObserver(t) {
   const f = await tapLocationsFixture(t)

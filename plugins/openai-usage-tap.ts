@@ -11,6 +11,8 @@
  * travel in private headers consumed by that local proxy. The hook has no I/O.
  * One reference-owned global subscriber selects IDs, enums and clocks BEFORE serialization;
  * its generation-owned serialized writer never holds up a model or publisher.
+ * Intake admits selected scalars independently of pending identity lookups, so
+ * disposing a subscriber scope cannot strand another ending behind that lookup.
  * Native item/call/response IDs permit exact joins; no latest-step/time guess.
  * Activation reaches the next prepared call, not an already wrapped old body.
  */
@@ -85,10 +87,35 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
 }
 
 // @beacon[
+//   id=opc-stream@nativeAdmission,
+//   slice_labels=opc-basic,
+//   kind=ast,
+//   comment=Selects only scalar identity sequence attribution and native facts before asynchronous observation; no raw event body is carried behind a pending session lookup.,
+// ]
+function nativeAdmission(event: any) {
+  const sessionID = scalarID(event?.data?.sessionID)
+  if (!sessionID) return
+  const stepStarted = event.type === "session.step.started"
+  const location = event.location
+  return {
+    eventID: scalarID(event.id), sessionID,
+    assistantMessageID: scalarID(event.data?.assistantMessageID),
+    aggregateID: scalarID(event.durable?.aggregateID),
+    aggregateSeq: Number.isInteger(event.durable?.seq) ? event.durable.seq : undefined,
+    stepStarted, openai: stepStarted && event.data?.model?.providerID === "openai",
+    executionEnd: EXECUTION_ENDS.has(event.type),
+    location: typeof location?.directory === "string" &&
+      (location.workspaceID === undefined || typeof location.workspaceID === "string")
+      ? { directory: location.directory, workspaceID: location.workspaceID } : undefined,
+    fact: nativeScalars(event),
+  }
+}
+
+// @beacon[
 //   id=opc-stream@subscribeNative,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=One process observer shares scalar identity and writer state across locations/modules; scoped subscriber handoff preserves admitted events and exact overlap dedup while only last release retires the generation.,
+//   comment=One process observer drains scalar intake independently of serialized identity lookup; scoped handoff preserves queued endings and exact overlap dedup while shared writer provenance survives until final release.,
 // ]
 function subscribeNative(generation: string, pluginHash: string) {
   const directory = join(NATIVE_ROOT, nativeEpoch)
@@ -136,28 +163,25 @@ function subscribeNative(generation: string, pluginHash: string) {
     }
   }
 
-  const observe = async (event: any, admittedContext: any) => {
-      const id = scalarID(event?.id)
-      if (id && overlap?.has(id)) return
-      // Retain the handoff fence until the successor crosses the retired
-      // stream's delivered IDs. A slow replacement must not lose its dedup
-      // merely because the old iterator finished first. Bus order is preserved.
-      if (!retiring.size) overlap = undefined
-      if (id) overlap?.add(id)
-      processingID = id
-      try {
-      const data = event?.data
-      const sid = scalarID(data?.sessionID)
-      if (!sid) return
-      const key = `${sid}/${scalarID(data?.assistantMessageID) || "?"}`
-      if (event.type === "session.step.started") {
-        const openai = data.model?.providerID === "openai"
-        steps.set(key, openai)
-        if (openai) knownSessions.add(sid)
+  const observe = async (admission: NonNullable<ReturnType<typeof nativeAdmission>>, admittedContext: any) => {
+    const id = admission.eventID
+    if (id && overlap?.has(id)) return
+    // Retain the handoff fence until the successor crosses the retired
+    // stream's delivered IDs. A slow replacement must not lose its dedup
+    // merely because the old iterator finished first. Bus order is preserved.
+    if (!retiring.size) overlap = undefined
+    if (id) overlap?.add(id)
+    processingID = id
+    try {
+      const sid = admission.sessionID
+      const key = `${sid}/${admission.assistantMessageID || "?"}`
+      if (admission.stepStarted) {
+        steps.set(key, admission.openai)
+        if (admission.openai) knownSessions.add(sid)
       }
-      const aggregate = scalarID(event.durable?.aggregateID)
-      const seq = event.durable?.seq
-      if (aggregate && Number.isInteger(seq)) {
+      const aggregate = admission.aggregateID
+      const seq = admission.aggregateSeq
+      if (aggregate && seq !== undefined) {
         const previous = aggregateSeqs.get(aggregate)
         if (knownSessions.has(sid) && previous !== undefined && seq !== previous + 1)
           emit({ type: "observation.generation.gap", coverage_code: "native_event_gap",
@@ -166,13 +190,13 @@ function subscribeNative(generation: string, pluginHash: string) {
       }
       // After a hot-load gap, an execution end can still resolve earlier facts.
       // Only scalar session identity/model is consulted, off the publisher path.
-      if (EXECUTION_ENDS.has(event.type) && !knownSessions.has(sid)) {
+      if (admission.executionEnd && !knownSessions.has(sid)) {
         try {
           // Use a currently attached context, preferring exact structural
           // location identity. No path/string normalization or time affinity.
           const contexts = [...owners.values()]
-          const selected = contexts.find(c => event.location && c.location?.directory === event.location.directory &&
-            c.location?.workspaceID === event.location.workspaceID) ?? contexts[0] ?? admittedContext
+          const selected = contexts.find(c => admission.location && c.location?.directory === admission.location.directory &&
+            c.location?.workspaceID === admission.location.workspaceID) ?? contexts[0] ?? admittedContext
           const result = await selected.session.get({ sessionID: sid })
           const session = result?.data ?? result
           if (session?.model?.providerID === "openai") knownSessions.add(sid)
@@ -180,12 +204,11 @@ function subscribeNative(generation: string, pluginHash: string) {
           emit({ type: "observation.generation.gap", coverage_code: "native_session_identity_unavailable" })
         }
       }
-      if (EXECUTION_ENDS.has(event.type) ? !knownSessions.has(sid) : steps.get(key) !== true) return
-      const fact = nativeScalars(event)
-      if (fact) emit(fact)
-      } finally {
-        processingID = undefined
-      }
+      if (admission.executionEnd ? !knownSessions.has(sid) : steps.get(key) !== true) return
+      if (admission.fact) emit(admission.fact)
+    } finally {
+      processingID = undefined
+    }
   }
   const subscribe = (token: object, context: any) => {
     const controller = new AbortController()
@@ -193,25 +216,40 @@ function subscribeNative(generation: string, pluginHash: string) {
     const current = { token, controller, iterator, retired: false, done: Promise.resolve() }
     feeds.add(current)
     const loop = (async () => {
-      while (!stopped && !current.retired) {
-        const item = await iterator.next()
-        if (item.done) break
-        // Already delivered events remain admitted through a context disposal;
-        // the replacement cannot overtake an in-flight scalar identity lookup.
-        const event = item.value
-        processing = processing.then(() => observe(event, context))
-        await processing
+      let admitted = Promise.resolve()
+      try {
+        while (!stopped && !current.retired) {
+          const item = await iterator.next()
+          if (item.done) break
+          // Keep taking the volatile subscription while identity enrichment waits.
+          // Only selected scalars enter the existing shared processing chain; a
+          // scope transfer cannot discard a distinct ending behind an old lookup.
+          const admission = nativeAdmission(item.value)
+          if (!admission) continue
+          processing = processing.then(() => observe(admission, context)).catch(() => {
+            if (!stopped) {
+              state = "subscriber_error"
+              emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+            }
+          })
+          admitted = processing
+        }
+        if (!stopped && !current.retired) {
+          state = "subscriber_error"
+          emit({ type: "observation.generation.error", coverage_code: "native_subscriber_ended" })
+        }
+      } catch {
+        if (!stopped && !current.retired) {
+          state = "subscriber_error"
+          emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+        }
+      } finally {
+        // This feed's admitted scalars, not its iterator, own their lifetime now.
+        // Keep its overlap fence until they cross serialized processing, even if
+        // intake fails; setup cleanup joins neither this lookup nor the writer.
+        await admitted
       }
-      if (!stopped && !current.retired) {
-        state = "subscriber_error"
-        emit({ type: "observation.generation.error", coverage_code: "native_subscriber_ended" })
-      }
-    })().catch(() => {
-      if (!stopped && !current.retired) {
-        state = "subscriber_error"
-        emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
-      }
-    }).finally(() => {
+    })().finally(() => {
       retiring.delete(current)
       feeds.delete(current)
     })

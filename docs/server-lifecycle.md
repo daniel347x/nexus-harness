@@ -143,6 +143,8 @@ This staged U2 also changes the metadata-only tap. After integration, the Manage
 (unchanged config: no config reload), then separately performs the installing proxy restart shown above.
 The tap shares one process observer across locations. Its subscription transfers before an owning plugin scope is
 released; shared session/step/gap state and the actual generation/hash continue until the last attachment retires.
+Intake selects and admits scalars without waiting for off-path session identity lookup. An already received ending
+for another session remains in serialized observation across scope transfer, rather than being lost with the old queue.
 Next prepared-call headers name that actual observer, not necessarily the newest attaching module's file hash.
 A new global owner cannot remove pre-fix subscriptions already loaded without that owner. Normal plugin source
 hot-load must dispose those old scopes; `--activate` alone is not evidence that this happened at every loaded location.
