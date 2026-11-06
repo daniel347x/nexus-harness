@@ -7,13 +7,16 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import Plugin, { TAP_ENABLED, CLEANUP_ENABLED, CLEANUP_MODEL, selectWrite, localPath, cleanupPrompt, cleanupText, setupSafeguard } from "../plugins/runon-safeguard.ts"
+import Plugin, { TAP_ENABLED, CLEANUP_ENABLED, CLEANUP_MODEL, CLEANUP_INSTRUCTION, selectWrite, localPath, cleanupPrompt, cleanupText, setupSafeguard } from "../plugins/runon-safeguard.ts"
+import InvocationPlugin from "../plugins/mcp-fetch-timeout.ts"
 
 const input = (verb, params) => ({ verb, params })
 const event = (value, tool = "workflowy_node") => ({ tool, input: value, sessionID: "ses_test", messageID: "msg_one", id: "call_one", agent: "quick-sol61-fast-max" })
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const original = "The scheduleddesktop check is stilltoverify."
 const fixed = "The scheduled desktop check is still to verify."
+const replacements = [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" },
+  { field: 0, run: "stilltoverify", spaced: "still to verify" }]
 
 async function fixture(options = {}) {
   const toolHooks = {}, sessionHooks = {}, alerts = [], calls = [], warnings = []
@@ -22,18 +25,21 @@ async function fixture(options = {}) {
       context: async () => ({ data: [{ id: "msg_one", model: { providerID: "openai", id: "gpt-6.1-sol-fast" } }] }) },
     tool: { hook: async (name, callback) => { toolHooks[name] = callback } },
   }
-  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify([fixed]) } }
+  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify(replacements) } }
   await setupSafeguard(ctx, {
-    bridge: async (request) => request.texts ? { results: request.texts.map((text) => ({ triggered: text.includes("scheduleddesktop"), excerpt: text })) }
-      : { valid: request.pairs.every(([before, after]) => before === original && after === fixed || before === after) },
+    cleanup: false, // Tap-only fixtures stay explicit; cleanup cases opt in below.
+    bridge: async (request) => "replacements" in request
+      ? { valid: Array.isArray(request.replacements) && (!request.replacements.length || JSON.stringify(request.replacements) === JSON.stringify(replacements)),
+          texts: request.replacements.length ? [fixed] : request.texts }
+      : { results: request.texts.map((text) => ({ triggered: text.includes("scheduleddesktop"), excerpt: text })) },
     alert: async (payload) => { alerts.push(payload) }, warn: (message) => warnings.push(message), decisions: new Map(), ...options, generate,
   })
   return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, ctx }
 }
 
-test("one optional default export; tap on and cleanup off", () => {
+test("one optional default export; permanent tap and live-qualified cleanup on", () => {
   assert.equal(TAP_ENABLED, true)
-  assert.equal(CLEANUP_ENABLED, false)
+  assert.equal(CLEANUP_ENABLED, true)
   assert.equal(Plugin.id, "opencode-companion.runon-safeguard")
   assert.equal(Plugin.setup, setupSafeguard)
 })
@@ -150,11 +156,14 @@ test("cleanup is one stateless exact-model call, validated before execution subs
   assert.deepEqual(e.input.params._nexus, { invocation_id: "key" })
   assert.equal(f.calls.length, 1)
   assert.ok(f.calls[0].prompt.includes(original))
+  assert.ok(f.calls[0].prompt.includes('"field":0'))
+    assert.ok(CLEANUP_INSTRUCTION.includes("never rewritten fields"))
+    assert.ok(CLEANUP_INSTRUCTION.includes("one rejected entry does not discard valid entries"))
   assert.equal(f.alerts.length, 1)
 })
 
-test("false alarms returned unchanged leave original arguments and file routing byte exact", async () => {
-  const f = await fixture({ cleanup: true, generate: async () => ({ text: JSON.stringify([original]) }) })
+test("false alarms return an empty replacement list and leave original arguments byte exact", async () => {
+  const f = await fixture({ cleanup: true, generate: async () => ({ text: "[]" }) })
   const value = input("append_note", { text: original })
   const e = event(value)
   await f.before(e)
@@ -164,7 +173,7 @@ test("false alarms returned unchanged leave original arguments and file routing 
 
 test("provider errors, invalid output, validator failures and a deadline all fail open once", async () => {
   for (const generate of [async () => { throw new Error("Provider refused") }, async () => ({ text: "not JSON" }),
-    async () => ({ text: JSON.stringify(["Changed content"]) }), async () => ({ text: "[]" })]) {
+    async () => ({ text: JSON.stringify(["Changed content"]) }), async () => ({ text: JSON.stringify([{ field: 0, run: "absent", spaced: "ab sent" }]) })]) {
     const f = await fixture({ cleanup: true, generate })
     const value = input("append_note", { text: original }), e = event(value)
     await f.before(e)
@@ -177,7 +186,7 @@ test("provider errors, invalid output, validator failures and a deadline all fai
   await f.before(e)
   assert.equal(e.input, value)
   assert.equal(f.calls[0].signal.aborted, true, "the deadline cancels the provider fetch")
-  finish({ text: JSON.stringify([fixed]) }); await tick()
+  finish({ text: JSON.stringify(replacements) }); await tick()
   assert.equal(e.input, value, "a late answer never mutates an already released call")
   assert.equal(f.calls.length, 1)
 })
@@ -247,7 +256,8 @@ test("real cleanup transport uses the active key, one exact-model POST, no retry
     assert.equal(request.headers.Authorization, "Bearer inert-test-key")
     const body = JSON.parse(request.body)
     assert.equal(body.model, CLEANUP_MODEL.id)
-    assert.deepEqual(body.messages, [{ role: "user", content: "Whole prompt" }])
+    assert.deepEqual(body.messages, [{ role: "system", content: CLEANUP_INSTRUCTION }, { role: "user", content: "Whole prompt" }])
+    assert.equal(body.response_format, undefined, "no optional schema-routing feature is required")
     assert.equal(body.reasoning.enabled, false)
     return Response.json({ choices: [{ message: { content: "[]" } }], usage: { total_tokens: 4 } })
   }
@@ -269,5 +279,113 @@ test("actual Python bridge and validator, with Unicode offsets and fenced YAML",
     assert.equal(run({ texts: [before] }).results[0].triggered, true)
     assert.equal(run({ pairs: [[before, before.replaceAll("scheduleddesktop", "scheduled desktop")]] }).valid, true)
     assert.equal(run({ pairs: [["[ap:ABC123]", "[ap:ABC 123]"]] }).valid, false)
+    const result = run({ texts: [before], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] })
+    assert.equal(result.valid, true)
+    assert.equal(result.texts[0], before.replaceAll("scheduleddesktop", "scheduled desktop"))
+    const mixed = run({ texts: [before], replacements: [
+      { field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" },
+      { field: 0, run: "absent", spaced: "ab sent" },
+      { field: 0, run: "[ap:ABC123]", spaced: "[ap:ABC 123]" },
+    ] })
+    assert.equal(mixed.valid, true)
+    assert.deepEqual(mixed.applied, [0])
+    assert.deepEqual(mixed.dropped.map((x) => x.index), [1, 2])
+    assert.equal(mixed.texts[0], before.replaceAll("scheduleddesktop", "scheduled desktop"))
+    const protectedOnly = run({ texts: ["`scheduleddesktop`"], replacements: [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" }] })
+    assert.equal(protectedOnly.valid, true)
+    assert.equal(protectedOnly.texts[0], "`scheduleddesktop`")
+    assert.equal(protectedOnly.dropped.length, 1)
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test("the real invocation transport sends the validated payload and keeps it across 404 and hot-load recovery", async () => {
+  const stateKey = Symbol.for("opencode-companion.mcp-fetch-timeout")
+  const originalFetch = globalThis.fetch, previousState = globalThis[stateKey]
+  const root = mkdtempSync(join(tmpdir(), "runon-owner-test-"))
+  try {
+    const vocabulary = join(root, "words.json")
+    writeFileSync(vocabulary, JSON.stringify({ the: 20, check: 20, ran: 20, on: 20, follow: 20 }))
+    const detector = fileURLToPath(new URL("./runon_detector.py", import.meta.url))
+    const bridge = async (payload) => JSON.parse(execFileSync("python3", [detector, "--bridge", "--vocabulary", vocabulary],
+      { input: JSON.stringify(payload), encoding: "utf8", timeout: 5000 }))
+    const bad = "The check ran at20:51:35 on main2fad9b4; follow to-do[ap:MC2MWN]."
+    const good = "The check ran at 20:51:35 on main 2fad9b4; follow to-do [ap:MC2MWN]."
+    const answer = [{ field: 0, run: "at20:51:35", spaced: "at 20:51:35" },
+      { field: 0, run: "main2fad9b4", spaced: "main 2fad9b4" },
+      { field: 0, run: "to-do[ap:MC2MWN]", spaced: "to-do [ap:MC2MWN]" }]
+    for (const capable of [true, false]) for (const stringParams of [false, true]) {
+      delete globalThis[stateKey]
+      const sent = [], hooks = { "execute.before": [], "execute.after": [] }, decisions = new Map()
+      const url = "http://127.0.0.1:18987/mcp", warnings = []
+      let calls = 0
+      globalThis.fetch = async (_url, init) => {
+        const frame = JSON.parse(init.body)
+        if (frame.method === "initialize") return Response.json({ jsonrpc: "2.0", id: frame.id, result: {
+          ...(capable ? { _meta: { "workflowy-nexus/invocation": { protocol: 1 } } } : {}),
+        } }, { headers: { "mcp-session-id": "test-session" } })
+        sent.push(frame.params.arguments)
+        if (sent.length === 1) return new Response("Session not found", { status: 404 })
+        return Response.json({ jsonrpc: "2.0", id: frame.id, result: { content: [{ type: "text", text: "one effect" }] } })
+      }
+      const ctx = {
+        tool: { hook: async (name, callback) => { hooks[name].push(callback) } },
+        session: { hook: async () => {}, context: async () => ({ data: [] }) },
+        mcp: { transform: async (callback) => callback({ list: () => [["workflowy", { type: "remote", url }]] }) },
+      }
+      await InvocationPlugin.setup(ctx)
+      const capturedFetch = globalThis.fetch
+      await capturedFetch(url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize" }) })
+      const options = { cleanup: true, bridge, decisions, alert: async () => {}, warn: (message) => warnings.push(message),
+        generate: async () => { calls++; return { text: JSON.stringify(answer) } } }
+      await setupSafeguard(ctx, options)
+      const params = { node_handle: "target", text: bad, separator: "EXACT" }
+      const raw = input("append_note", stringParams ? JSON.stringify(params) : params)
+      const first = event(raw)
+      for (const before of hooks["execute.before"]) await before(first)
+      const readParams = (value) => typeof value.params === "string" ? JSON.parse(value.params) : value.params
+      const key = readParams(first.input)._nexus.invocation_id
+      const owner = globalThis[stateKey].invocations.get(key)
+      assert.equal(readParams(first.input).text, good)
+      assert.equal(readParams(raw).text, bad, "do not mutate the model's saved input")
+      assert.equal(readParams(owner.input).text, good, "the fetch owner must retain the chosen payload, not its old snapshot")
+      assert.equal(readParams(owner.input)._nexus, undefined, "the transport alone supplies the current carrier")
+      assert.equal(owner.match, JSON.stringify([first.sessionID, first.tool, raw]), "adoption still matches the model's original call")
+      const send = (e, id) => capturedFetch(url, { method: "POST",
+        headers: { "mcp-protocol-version": "2025-11-25", "mcp-session-id": "test-session" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: e.tool, arguments: e.input } }) })
+      assert.equal((await send(first, 1)).status, 404)
+      assert.equal((await send(first, 2)).status, 200)
+      assert.equal(calls, 1)
+      for (const value of sent) {
+        assert.equal(readParams(value).text, good)
+        assert.equal(readParams(value).separator, "EXACT")
+        assert.equal(readParams(value)._nexus?.invocation_id, capable ? key : undefined)
+      }
+      if (capable) {
+        for (const after of hooks["execute.after"]) await after({ ...first, status: "error", error: { message: "SDK lost the answer" } })
+        hooks["execute.before"].splice(1)
+        hooks["execute.after"].splice(1)
+        await setupSafeguard(ctx, { ...options, cleanup: false })
+        const recovery = { ...event(raw), messageID: "msg_reissue", id: "call_reissue" }
+        for (const before of hooks["execute.before"]) await before(recovery)
+        assert.equal(readParams(recovery.input)._nexus.invocation_id, key)
+        assert.equal(readParams(recovery.input)._nexus.intent, "recover")
+        assert.equal((await send(recovery, 3)).status, 200)
+        assert.equal(readParams(sent.at(-1)).text, good)
+        assert.equal(readParams(sent.at(-1))._nexus.intent, "recover")
+        assert.equal(calls, 1, "recovery and a hot load never run cleanup again")
+        for (const after of hooks["execute.after"]) await after({ ...recovery, status: "completed" })
+        assert.equal(decisions.size, 0)
+      } else {
+        for (const after of hooks["execute.after"]) await after({ ...first, status: "completed" })
+      }
+      assert.equal(globalThis[stateKey].invocations.size, 0)
+      assert.equal(warnings.length, 0)
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    if (previousState === undefined) delete globalThis[stateKey]
+    else globalThis[stateKey] = previousState
+    rmSync(root, { recursive: true, force: true })
+  }
 })

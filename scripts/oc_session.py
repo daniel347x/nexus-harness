@@ -34,6 +34,8 @@ How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
     visible at every session start, and ANY session can rescue an orphan (tail → checkpoint → close → fold).
   * The stamp: a sub-session is `NNN-x` (e.g. 084-b). It never writes scripts/.oc_config.json (the primary
     owns it); it passes `--session NNN-x` to oc_steer / oc_seal / oc_seat.
+  * Sessions steer each other with `oc.sh steer --manager NNN[-x]`; `oc.sh managers` shows the current primary, the
+    open and closed sub-sessions with their conversations, and the rules (oc_managers.py).
 
 Test overrides (point every command at a miniature Manager Sessions): --root, --primary-family, --sub-family,
 --group, --container; `sub` also takes --parent-dock. Run through the launcher, `oc.sh session …`.

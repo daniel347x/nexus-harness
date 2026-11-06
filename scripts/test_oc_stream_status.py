@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 import oc_stream_status as status
 import oc_seat as seat
 import oc_running as running
@@ -234,3 +235,39 @@ def test_relay_status_and_info_do_not_wait_for_parser_or_native_enrichment_barri
         store.stop(); store.worker.join(5)
     assert relay_returned.is_set() and info_returned.is_set()
     assert store.parsers[next(iter(store.parsers))].snapshot()["terminal_type"] == "response.completed"
+
+
+def test_restart_is_silent_for_new_work_not_for_retained_facts_or_failed_observer(tmp_path):
+    """OS-19: restart qualification stays with the old row, never every session."""
+    from test_oc_stream_observation import exchange, frame
+    from stream_observation import ObservationStore
+    original = ObservationStore(tmp_path / "proxy")
+    old = exchange(original, session="ses_old", data=frame("response.completed"))
+    original._persist()
+    restarted = ObservationStore(tmp_path / "proxy")
+    restarted._load(); restarted._tail_native(); restarted._reduce()
+    restarted.health = {**restarted.health, "worker_state": "observing"}
+    assert status.observation_lines(restarted.snapshot("ses_new"), "ses_new") == []
+    lines = status.observation_lines(restarted.snapshot("ses_old"), "ses_old")
+    assert len(lines) == 1 and old.base["exchange_id"] in lines[0]
+    assert "proxy_restart" in lines[0] and "native_generation_gap" in lines[0]
+    restarted._persist()
+    again = ObservationStore(tmp_path / "proxy"); again._load(); again._tail_native(); again._reduce()
+    again.health = {**again.health, "worker_state": "observing"}
+    assert status.observation_lines(again.snapshot("ses_new"), "ses_new") == []
+    again.health = {**again.health, "worker_state": "failed", "coverage": ["observer_worker_error"],
+        "worker_failure": {"exception_type": "RuntimeError", "location": "_run.native_read", "failed_at_ms": 1000}}
+    failed_line = status.observation_lines(again.snapshot("ses_new"), "ses_new")[0]
+    assert "observer_worker_error" in failed_line and "cause RuntimeError at _run.native_read" in failed_line
+    assert "failed 1970-01-01T00:00:01.000Z" in failed_line
+
+
+def test_restart_with_unreadable_checkpoint_is_explicit_even_without_retained_rows(tmp_path):
+    from stream_observation import ObservationStore
+    store = ObservationStore(tmp_path / "proxy")
+    store.state_dir.mkdir()
+    store.legacy_path.write_text("{truncated")
+    restarted = ObservationStore(store.state_dir)
+    restarted._load()
+    restarted.health = {**restarted.health, "worker_state": "observing"}
+    assert "persistence_read_error" in status.observation_lines(restarted.snapshot("ses_new"), "ses_new")[0]

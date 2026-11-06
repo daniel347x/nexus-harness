@@ -85,7 +85,8 @@ __all__ = [
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
-    "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "judge_manager_session",
+    "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "newest_session_row", "judge_manager_session",
+    "SUB_SESSIONS_CONTAINER", "sub_session_pages",
     "newest_manager_session", "verify_manager_session", "current_conductor",
     "parse_session_id", "format_session_id", "normalize_session_id",
 ]
@@ -530,6 +531,13 @@ def newest_session_index(names: Any) -> int | None:
     return max(nums) if nums else None
 
 
+def newest_session_row(rows: Any) -> tuple[int, dict] | None:
+    """Pure. (NNN, row) of the newest `Manager-Session-NNN` Dock among child rows (newest_session_index's rule)."""
+    found = [(int(m.group(1)), r) for r in rows or [] if isinstance(r, dict)
+             for m in [_SESSION_DOCK_RE.match(r.get("name") or "")] if m]
+    return max(found, key=lambda pair: pair[0]) if found else None
+
+
 def judge_manager_session(nnn: str, source: str, newest: int | None) -> tuple[str, str]:
     """Pure. → (verdict, message); verdict ∈ ok · override · stale · unchecked.
 
@@ -620,19 +628,31 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
 # Used by oc_steer and oc_seal (Manager-only). NOT by oc_seat, which conductors and lead seats run too.
 
 SUB_SESSIONS_CONTAINER = "1a58a7e3-7783-412d-a275-3a794527ed72"   # 🧩 SUB-SESSIONS (local Dock at the root)
-_LIVE_PAGE_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?🟢\s*Sub-session\s+(\d{3,4})-([a-z])\b")
+_SUB_PAGE_RE = re.compile(r"^\s*(?:\[ap:([A-Z0-9]+)\]\s*)?(🟢|🔚)\s*Sub-session\s+(\d{3,4})-([a-z])\b")
 
 
-def live_page_ids(rows: Any) -> list[str]:
-    """Pure. Container rows → ['086-a', …] for every 🟢 page not completed (folded)."""
+def sub_session_pages(rows: Any) -> list[dict]:
+    """Pure. Container rows → one {id, state: open|closed, parent, page, uuid, topic} per 🟢 or 🔚 page not completed
+    (a completed page is folded), sorted by id. The one page reader of the guard below and of oc_managers."""
     out = []
     for r in rows or []:
         if not isinstance(r, dict) or r.get("completed"):
             continue
-        m = _LIVE_PAGE_RE.match(r.get("name") or "")
+        name = r.get("name") or ""
+        m = _SUB_PAGE_RE.match(name)
         if m:
-            out.append(f"{int(m.group(1)):03d}-{m.group(2)}")
-    return sorted(out)
+            ap, emoji, nnn, letter = m.groups()
+            parent = f"{int(nnn):03d}"
+            topic = name.split(" — ", 1)[1] if " — " in name else ""
+            out.append({"id": f"{parent}-{letter}", "state": "open" if emoji == "🟢" else "closed", "parent": parent,
+                        "page": f"[ap:{ap}]" if ap else r.get("uuid"), "uuid": r.get("uuid"),
+                        "topic": re.sub(r"\s+#\S+", "", topic).strip()})
+    return sorted(out, key=lambda p: p["id"])
+
+
+def live_page_ids(rows: Any) -> list[str]:
+    """Pure. Container rows → ['086-a', …] for every 🟢 page not completed (folded)."""
+    return [p["id"] for p in sub_session_pages(rows) if p["state"] == "open"]
 
 
 async def live_sub_sessions(wf: Workflowy | None = None) -> list[str]:

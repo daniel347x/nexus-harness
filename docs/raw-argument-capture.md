@@ -10,9 +10,12 @@ The payload proxy normally retains no provider text. For a specific investigatio
 Merge that key into any existing feature settings. `sessions: ["*"]` selects all
 GPT sessions on the proxy's OpenAI Responses route. Omitted/false `raw_arguments`
 is off; an empty session list selects nothing. Restart with
-`bash proxy/oc_payload_proxy.sh restart` to enable or disable it. This ordinary
-restart can cut in-flight responses; OpenCode continues on its next step. It does
-not restart OpenCode. See [server-lifecycle.md](server-lifecycle.md).
+`bash proxy/oc_payload_proxy.sh restart` to enable or disable it. The staged U2
+lifecycle hands the same kernel listener to its successor and drains admitted
+responses/backoffs without a deadline. Until Manager installation, the live legacy
+restart can still cut in-flight responses; its one installing transition is
+explicitly `legacy stop/start`. Neither path restarts OpenCode. See
+[server-lifecycle.md](server-lifecycle.md).
 
 The existing relay remains the sole response reader and forwards unchanged bytes.
 Its existing off-path observation worker/parser sends only function-call item

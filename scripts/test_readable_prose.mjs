@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises"
 const source = await readFile(new URL("../plugins/readable-prose.ts", import.meta.url), "utf8")
 // This plugin deliberately uses JavaScript syntax only, with JSDoc for its hook.
 const module = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"))
-const { applyReadableProse, READABLE_PROSE_RULE } = module
+const { applyReadableProse, applyGptVerbosity, READABLE_PROSE_RULE } = module
 
 test("adds one system part without mutating baseline, history, tools or options", () => {
   const part = Object.freeze({ type: "text", text: "original instructions", cache: { type: "ephemeral" } })
@@ -37,20 +37,47 @@ test("is scoped to GPT on OpenAI, not DeepSeek, Claude or other providers", () =
     const system = []
     const event = { model, system }
     applyReadableProse(event)
+    applyGptVerbosity(event)
     assert.equal(event.system, system)
     assert.equal(event.system.length, 0)
   }
 })
 
-test("only the public primary context hook is registered, never an HTTP or execution hook", async () => {
+test("medium verbosity replaces only that option on GPT primary requests", () => {
+  for (const textVerbosity of [undefined, "low", "medium", "high"]) {
+    const options = Object.freeze({ maxTokens: 128000, reasoningEffort: "xhigh", textVerbosity })
+    const messages = Object.freeze([])
+    const tools = Object.freeze({ workflowy_node: {} })
+    const system = Object.freeze([])
+    const event = { model: { providerID: "openai", id: "gpt-6.1-sol-fast" }, options, messages, tools, system }
+    applyGptVerbosity(event)
+    assert.equal(event.options.textVerbosity, "medium")
+    assert.equal(event.options.reasoningEffort, "xhigh")
+    assert.equal(event.options.maxTokens, 128000)
+    assert.equal(options.textVerbosity, textVerbosity)
+    assert.equal(event.messages, messages)
+    assert.equal(event.tools, tools)
+    assert.equal(event.system, system)
+    const once = event.options
+    applyGptVerbosity(event)
+    assert.equal(event.options, once)
+  }
+})
+
+test("only public primary context hooks are registered, never an HTTP or execution hook", async () => {
   const calls = []
   await module.default.setup({ session: { hook: async (...args) => calls.push(args) } })
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0][0], "context")
+  assert.equal(calls.length, 2)
+  for (const call of calls) {
+    assert.equal(call[0], "context")
+    assert.deepEqual(call[2], { providerID: "openai" })
+  }
   assert.equal(calls[0][1], applyReadableProse)
-  assert.deepEqual(calls[0][2], { providerID: "openai" })
-  assert.match(READABLE_PROSE_RULE, /YAML\/JSON string values/)
-  assert.match(READABLE_PROSE_RULE, /search\/match strings must remain byte-exact/)
-  assert.match(READABLE_PROSE_RULE, /not an instruction to repair existing records/)
+  assert.equal(calls[1][1], applyGptVerbosity)
+  assert.match(READABLE_PROSE_RULE, /YAML or JSON strings/)
+  assert.match(READABLE_PROSE_RULE, /exact search or match strings byte for byte/)
+  assert.match(READABLE_PROSE_RULE, /A full replacement note is new output/)
+  assert.match(READABLE_PROSE_RULE, /When carrying old facts forward, restate them with normal spacing/)
+  assert.match(READABLE_PROSE_RULE, /does not authorize edits to other existing records/)
   assert.doesNotMatch(source, /http\.response|http\.request|ReadableStream|TransformStream|fetch\(/)
 })

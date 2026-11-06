@@ -236,16 +236,11 @@ def test_fable_runs_on_max_and_the_switch_refuses_claude_only_files(host, openco
 def test_quota_cap_and_drift_refuse_before_any_launch(host, monkeypatch):
     def drift(agent):
         raise ValueError("worker doctrine drift: the native-context override anchor must match exactly once")
-    monkeypatch.setattr(seat_prompt, "compose_cast_worker_prompt", drift)
-    with pytest.raises(SeatError, match="doctrine drift"):
-        oc_seat.start_dispatch(agent="opus55", socket="[ap:S]", program="[ap:P]")
-    monkeypatch.undo()
+    with monkeypatch.context() as drift_patch:
+        drift_patch.setattr(seat_prompt, "compose_cast_worker_prompt", drift)
+        with pytest.raises(SeatError, match="doctrine drift"):
+            oc_seat.start_dispatch(agent="opus55", socket="[ap:S]", program="[ap:P]")
     monkeypatch.setenv("OC_CLAUDE_MAX_SEATS", "5")  # the cap under test, never the live .oc_config.json
-    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
-    for name, value in (("oc_status", lambda: (True, {})), ("oc_sessions", lambda: []),
-                        ("manager_session", lambda: "183"), ("conductor_of", lambda p: None),
-                        ("socket_name", lambda socket: "Implementer · fixture task")):
-        monkeypatch.setattr(oc_seat, name, value, raising=False)
     for i in range(1, 6):
         host.records[eid_of(i)] = live(i, socket=f"[ap:S{i}]", pending_message_uuids=["m"])
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:NEW]", "--program", "[ap:P]",

@@ -5,7 +5,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { join } from "node:path"
 
 async function fixture(t, root) {
-  const home = root || await mkdtemp("/tmp/opencode/stall-plugin-test.")
+  const home = root || await mkdtemp(join(process.env.TMPDIR || "/tmp/opencode", "stall-plugin-test."))
   process.env.OC_STREAM_NATIVE_ROOT = join(home, "native")
   process.env.OPENCODE_PROBE_PROXY_URL = "http://127.0.0.1:49991"
   const { default: Plugin } = await import(`../plugins/openai-usage-tap.ts?test=${Math.random()}`)
@@ -17,6 +17,14 @@ async function fixture(t, root) {
   }
   const inventory = []
   const cleanup = await Plugin.setup({
+    rpc: { async register(definition, handlers) {
+      assert.deepEqual(definition.methods, {})
+      assert.deepEqual(handlers, {})
+      return { events: { async emit(name, data) {
+        const event = { id: "rpc_single_boundary", type: `rpc.${definition.id}.${name}`, created: 1001, data }
+        if (waiting.length) waiting.shift()({ done: false, value: event }); else queued.push(event)
+      } }, async dispose() {} }
+    } },
     session: {
       hook: async (name, fn, filter) => { inventory.push({ name, fn, filter }) },
       get: async () => { lookup++; return { data: { model: { providerID: "openai" } } } },
@@ -129,6 +137,7 @@ test("gap, reused assistant generations and execution-end after a hot-load gap s
   const rows = await f.rows(rows => rows.filter(r => r.type === "session.step.started").length === 2)
   assert.equal(rows.filter(r => r.type === "observation.generation.gap").length, 1)
   assert.deepEqual(rows.filter(r => r.type === "session.step.started").map(r => r.event_id), ["evt_1", "evt_4"])
+  await f.cleanup() // end this independent fixture's process-observer lifetime
   const g = await fixture(t)
   g.push(event(7, "session.execution.succeeded", {}))
   await g.rows(rows => rows.some(r => r.type === "session.execution.succeeded"))

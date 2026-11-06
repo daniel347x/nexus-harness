@@ -348,11 +348,97 @@ def test_a_claude_worker_waiting_on_its_helper_in_background_takes_the_steer(ste
     assert code == 0 and steer_env.host.sent == [MESSAGE] and "WORKER" in out
 
 
-def test_a_manager_conversation_is_never_steered(steer_env):
-    rec = live(5, role="Manager", primary_turn_open=False, last_input_uuid="m1")
-    steer_env.host.records[rec["execution_id"]] = rec
-    code, out = steer(steer_env, sid=rec["execution_id"], force=True)
-    assert code == 1 and "Manager conversation" in out and steer_env.host.sent == []
+# ------------------------------------------------------------------------------------ steering a Manager conversation
+
+def managers(env, monkeypatch) -> dict[str, str]:
+    """Claude Manager conversations on the fake host for 260 (the current primary), 260-a (open), 258-b (closed) and
+    259 (an older primary), and oc_managers' state over them (pages and Docks faked) → {number: execution id}."""
+    import oc_managers
+    ids, convs = {}, {}
+    for n, num in ((21, "260"), (22, "260-a"), (23, "258-b"), (24, "259")):
+        rec = live(n, role="Manager", primary_turn_open=False, last_input_uuid="m1", socket=None,
+                   labels={"title": f"Manager-Session-{num}"})
+        env.host.records[rec["execution_id"]] = rec
+        ids[num] = rec["execution_id"]
+        convs[rec["execution_id"]] = {"id": rec["execution_id"], "backend": "claude", "numbers": [num], "title": "",
+                                      "status": "idle", "busy": False, "active_at": n}
+    pages = oc_common.sub_session_pages([
+        {"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board", "uuid": "u-260a"},
+        {"name": "[ap:PG258B] 🔚 Sub-session 258-b · Residue + Board", "uuid": "u-258b"},
+        {"name": "[ap:PG259A] 🔚 Sub-session 259-a · Residue + Board", "uuid": "u-259a"}])
+    state = oc_managers.assemble((260, {"uuid": "dock-260-0000"}), pages, convs, {"claude": True, "opencode": True},
+                                 {"conversation": None, "backend": None, "manager": None, "numbers": []})
+
+    async def fixed():
+        return state
+    monkeypatch.setattr(oc_managers, "manager_state", fixed)
+    real_read = env.wf.read_note
+
+    async def read_note(handle):
+        if handle == "u-258b":
+            return "page", "- **Sub-Dock:** `5ab0d0c0-0000-4000-8000-000000000258` (Manager-Session-258-b)"
+        return await real_read(handle)
+    monkeypatch.setattr(env.wf, "read_note", read_note)
+    return ids
+
+
+def test_a_sub_session_steers_the_current_manager_labelled_as_itself(steer_env, monkeypatch):
+    ids = managers(steer_env, monkeypatch)
+    code, out = steer(steer_env, program=None, manager="260", session="260-a", rules=False, asks=True, record=True)
+    assert code == 0, out
+    assert steer_env.host.sent == [f"Manager-Session-260-a asks: {STEER_TEXT} (from Manager-Session-260-a, not Dan; "
+                                   "reply with oc.sh steer --manager 260-a)"]
+    assert "Dan asks" not in out and "rule: Manager-Session-260 is the current Manager" in out
+    assert "acknowledged" in out and "🛎️" not in out and not steer_env.resumed
+    (args, kwargs), = steer_env.recorded
+    assert args[3] == ids["260"] and kwargs["parent"] == "dock-260-0000"
+    assert kwargs["name"].startswith("📨 Steer · for Manager-Session-260 · from Manager-Session-260-a")
+    assert "📨 recorded under Manager-Session-260's Dock dock-260" in out
+
+
+def test_the_current_manager_tells_a_closed_sub_session_to_reopen(steer_env, monkeypatch):
+    managers(steer_env, monkeypatch)
+    code, out = steer(steer_env, program=None, manager="258-b", session="260", record=True)
+    assert code == 0, out
+    message, = steer_env.host.sent
+    assert message.startswith("Dan rules: You are sub-session 258-b, and your page [ap:PG258B] is 🔚 closed. Reopen")
+    assert message.endswith(f"{STEER_TEXT}\n\n(relayed by Manager-Session-260; reply with oc.sh steer --manager 260)")
+    assert steer_env.recorded[0][1]["parent"] == "5ab0d0c0-0000-4000-8000-000000000258"   # its sub-Dock
+
+
+@pytest.mark.parametrize("sender, target, words", [
+    ("258-b", "259-a", "could not steer sub-session 259-a: it is closed (🔚)"),
+    ("260-a", "259", "could not steer Manager-Session-259: it is no longer the current Manager (260 is)"),
+])
+def test_a_refused_sub_session_is_shown_the_command_to_steer_the_current_manager(steer_env, monkeypatch, sender,
+                                                                                    target, words):
+    managers(steer_env, monkeypatch)
+    code, out = steer(steer_env, program=None, manager=target, session=sender)
+    assert code == 1 and f"REFUSED: {words}. Nothing sent." in out
+    assert f"oc.sh steer --manager 260 --session {sender} --file {steer_env.steer_file} --rules" in out
+    assert steer_env.host.sent == [] and steer_env.host.steered == []
+
+
+def test_one_primary_never_steers_another_and_a_manager_sid_meets_the_same_rules(steer_env, monkeypatch):
+    ids = managers(steer_env, monkeypatch)
+    code, out = steer(steer_env, program=None, manager="260", session="259")
+    assert code == 1 and "that is the only lockout" in out and "instead" not in out
+    code, out = steer(steer_env, sid=ids["260"], session="260")              # --sid on a Manager: the same rules
+    assert code == 1 and "Manager-Session-260 is you" in out
+    code, out = steer(steer_env, sid=ids["260"], session="258-b")
+    assert code == 0 and steer_env.host.sent[0].endswith("(relayed by Manager-Session-258-b; reply with oc.sh steer "
+                                                         "--manager 258-b)")
+
+
+def test_a_manager_mid_turn_is_steered_at_its_next_tool_step_and_a_dry_run_sends_nothing(steer_env, monkeypatch):
+    ids = managers(steer_env, monkeypatch)
+    steer_env.host.records[ids["260-a"]].update(native_session_state="running", primary_turn_open=True)
+    code, out = steer(steer_env, program=None, manager="260-a", session="260", dry_run=True, record=True)
+    assert code == 0 and "DRY RUN" in out and "record: in sub-session 260-a's page [ap:PG260A]" in out
+    assert steer_env.host.steered == [] and steer_env.recorded == []
+    code, out = steer(steer_env, program=None, manager="260-a", session="260")
+    assert code == 0 and "✅ delivered" in out and len(steer_env.host.steered) == 1 and steer_env.host.sent == []
+    assert oc_steer.claude_gate(steer_env.host.records[ids["260-a"]])[0] == "refuse"   # only the --manager path
 
 
 # ------------------------------------------------------------------------------------ the seal, both backends

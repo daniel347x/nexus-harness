@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only run-on candidates, not an English oracle or an automatic repair.
 
-The legacy view keeps Leg 1's recipe: ASCII spaces / ASCII letters,
+The legacy view keeps Leg 1's thresholds: ASCII spaces / ASCII letters,
 unknown lowercase runs of >=10 letters, 2..6 common-word segments, and H1/H2/H3.
+Two-letter segments must also be common English words, not vocabulary scraps.
 The prose view masks code, YAML syntax/keys and opaque tokens at original offsets.
 A caller supplies a FROZEN vocabulary; no session history or network is read here.
 See docs/runon-safeguard.md for the optional fail-open plugin and measured limits.
@@ -22,8 +23,9 @@ import yaml
 from yaml.tokens import ScalarToken, ValueToken
 
 
-RECIPE = "leg1-thresholds-yaml-value-density-v3"
+RECIPE = "leg1-thresholds-yaml-value-density-v4-english2"
 LOWER_RUN = re.compile(r"[A-Za-z]{10,}")
+TWO_LETTER_WORDS = frozenset("am an as at be by do go he if in is it me my no of on or so to up us we".split())
 HANDLE_JOIN = re.compile(r"[A-Za-z0-9)\]](?=\[ap:[A-Za-z0-9]+\])")
 HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]", re.IGNORECASE)
 FENCE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n|$)")
@@ -210,48 +212,171 @@ def _opaque_gaps(text: str) -> bytearray:
 
 
 # @beacon[
+#   id=opc-runon@space_insertion_mask,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Shared cleanup eligibility for prose plus narrow external introducer/number hash version or unit boundaries; syntax paths and intact technical atoms remain protected without changing detector coverage.,
+# ]
+def space_insertion_mask(text: str) -> bytearray:
+    """Prose gaps plus external word/atom boundaries, never opaque interiors.
+
+    A small closed set of prose introducers and record labels may precede an
+    intact number, version, hash or digit-bearing unit/AP name, including a
+    slash-separated count/unit list or commit/tree pair. This is eligibility,
+    not a repair rule: the model must still judge whether a space belongs.
+    Arbitrary path segments and camelCase names are not opened up.
+    """
+    mask = protected_mask(text)
+    allowed = bytearray(len(text) + 1)
+    syntax = inside = None
+    for gap in range(1, len(text)):
+        if text[gap - 1].isspace() or text[gap].isspace():
+            continue
+        if mask[gap - 1] and mask[gap]:
+            if syntax is None:
+                syntax = protected_mask(text, opaque=False)
+                inside = _opaque_gaps(text)
+            # Unchanged opaque tokens may supply context around an eligible
+            # boundary, but no space may enter their interiors or code/syntax.
+            if syntax[gap - 1] or syntax[gap] or inside[gap]:
+                continue
+        allowed[gap] = 1
+    # Only this cleanup mask changes; protected_mask and detector scoring stay
+    # unchanged. Matching the whole atom prevents a filename/path prefix from
+    # masquerading as an external boundary. No dictionary or English classifier.
+    introducer = r"(?i:at|from|to|is|on|by|in|of|for|with|after|before|then|main|HEAD|tree|commit|version|unit|contract|decision|result|rev|revision)"
+    atom = (r"[0-9a-fA-F]{7,64}(?:/tree[0-9a-fA-F]{7,64})?"
+            r"|[0-9]+(?:[.:][0-9]+)*(?:[/–-][0-9]+(?:[.:][0-9]+)*)*"
+            r"|v[0-9]+(?:\.[0-9]+)*"
+            r"|[A-Z]{1,8}[0-9][A-Z0-9]*(?:/[A-Z]{1,8}[0-9][A-Z0-9]*)*")
+    boundary = re.compile(r"(?<![\w./\\@+-])(" + introducer + r")(" + atom
+                          + r")(?=$|[\s,;:!?)\]}'\"]|\.(?=$|\s))")
+    for match in boundary.finditer(text):
+        if syntax is None:
+            syntax = protected_mask(text, opaque=False)
+        # A YAML key, inline/fenced code, URL or actual path cannot authorize
+        # an exception just because its contents contain one of these labels.
+        if any(syntax[match.start():match.end()]):
+            continue
+        if any(item.start() < match.start() < item.end() for item in OPAQUE.finditer(text)):
+            continue
+        allowed[match.end(1) + 1:match.end()] = b"\0" * (match.end() - match.end(1) - 1)
+        allowed[match.end(1)] = 1
+        if "/tree" in match.group(2):
+            allowed[match.start(2) + match.group(2).index("/tree") + len("/tree")] = 1
+    # Numeric atoms and standard joined technical forms remain indivisible,
+    # including where the older prose mask did not recognize them as opaque.
+    for match in re.finditer(r"\b(?i:sha[0-9]+|utf[0-9]+|ipv[0-9]+|v[0-9]+|H[0-9]+)\b|[0-9]+(?:[.:][0-9]+)*", text):
+        allowed[match.start() + 1:match.end()] = b"\0" * (match.end() - match.start() - 1)
+    # An atom can be embedded after a label/count, e.g. F1WorkOrder. Keep the
+    # camel/Pascal name intact even when the whole run evades OPAQUE's \b.
+    for match in re.finditer(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+", text):
+        allowed[match.start() + 1:match.end()] = b"\0" * (match.end() - match.start() - 1)
+    # Prose inside emphasis is editable; its opening/closing flanks are not.
+    # Inserting after ** in **2903** would break Markdown rather than fix a join.
+    for match in re.finditer(r"(?<!\\)(\*{1,3}|_{1,3}|~~)(?=\S)(.+?)(?<=\S)\1", text):
+        allowed[match.start() + len(match.group(1))] = 0
+        allowed[match.end() - len(match.group(1))] = 0
+    return allowed
+
+
+# @beacon[
 #   id=opc-runon@validate_spaces,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validates ASCII-space insertions only at prose joins using the detector's same protected mask; every original character whitespace delimiter key and opaque token stays exact.,
+#   comment=Final ASCII-space-only subsequence check over shared prose and external word/atom gaps; original characters whitespace syntax and intact technical atoms stay exact.,
 # ]
 def validate_spaces(original: str, repaired: str) -> bool:
-    """A linear subsequence check, NOT a strip-whitespace equality check."""
-    mask = protected_mask(original)
-    syntax = inside = None
+    """Check original characters and shared eligible gaps, not stripped equality."""
+    allowed = space_insertion_mask(original)
     i = j = 0
     while j < len(repaired):
         if i < len(original) and original[i] == repaired[j]:
             i, j = i + 1, j + 1
             continue
-        if repaired[j] != " " or not 0 < i < len(original):
+        if repaired[j] != " " or not allowed[i]:
             return False
-        left, right = original[i - 1], original[i]
-        if left.isspace() or right.isspace():
-            return False
-        if mask[i - 1] and mask[i]:
-            if syntax is None:
-                syntax = protected_mask(original, opaque=False)
-                inside = _opaque_gaps(original)
-            # Adjacent opaque tokens remain exact when a space is added BETWEEN
-            # them (e.g. DECISION[ap:...]); their interiors are never editable.
-            if syntax[i - 1] or syntax[i] or inside[i]:
-                return False
         j += 1
     return i == len(original)
+
+
+# @beacon[
+#   id=opc-runon@apply_replacements,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Independently checks sparse proposals and drops bad entries while applying valid spaces at original offsets; records applied/dropped entries and runs the final shared validator.,
+# ]
+def apply_replacements(texts: list[str], replacements: object) -> dict:
+    """Insert spaces ourselves; a model never supplies a rewritten field.
+
+    Each proposal is {field: zero-based index, run: exact text, spaced: text}.
+    Each valid proposal survives independently of invalid siblings. Repeated
+    eligible occurrences share the same repair. All matching and masks use the
+    original fields, never a previous replacement's output.
+    """
+    def rejected(reason: str) -> dict:
+        return {"valid": False, "texts": texts, "reason": reason}
+
+    if not isinstance(replacements, list):
+        return rejected("The answer is not a replacement list")
+    allowed: dict[int, bytearray] = {}
+    insertions: dict[int, set[int]] = {}
+    applied, dropped, unchanged = [], [], []
+    for index, replacement in enumerate(replacements):
+        try:
+            if not isinstance(replacement, dict) or set(replacement) != {"field", "run", "spaced"}:
+                raise ValueError("Invalid shape")
+            field, run, spaced = (replacement[key] for key in ("field", "run", "spaced"))
+            if type(field) is not int or not 0 <= field < len(texts):
+                raise ValueError("Invalid field index")
+            if not isinstance(run, str) or not isinstance(spaced, str):
+                raise ValueError("Not a string pair")
+            if not run or any(character.isspace() for character in run):
+                raise ValueError("Not a whitespace-free glued run")
+            if spaced == run:
+                unchanged.append(index)
+                continue
+            if spaced.replace(" ", "") != run:
+                raise ValueError("Not a spaces-only glued-run repair")
+            gaps, offset = set(), 0
+            for character in spaced:
+                if character == " ":
+                    gaps.add(offset)
+                else:
+                    offset += 1
+            if field not in allowed:
+                allowed[field] = space_insertion_mask(texts[field])
+            positions = set()
+            for match in re.finditer(re.escape(run), texts[field]):
+                proposed = {match.start() + gap for gap in gaps}
+                if all(allowed[field][position] for position in proposed):
+                    positions.update(proposed)
+            if not positions:
+                raise ValueError("No exact occurrence with eligible insertion gaps")
+            insertions.setdefault(field, set()).update(positions)
+            applied.append(index)
+        except ValueError as error:
+            dropped.append({"index": index, "reason": str(error)})
+    repaired = ["".join((" " if offset in insertions.get(field, ()) else "") + character
+                        for offset, character in enumerate(text))
+                for field, text in enumerate(texts)]
+    if not all(validate_spaces(original, result) for original, result in zip(texts, repaired)):
+        return rejected("The final spaces-only validator rejected the repair")
+    return {"valid": True, "texts": repaired, "applied": applied, "dropped": dropped, "unchanged": unchanged}
 
 
 # @beacon[
 #   id=opc-runon@RunOnDetector,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Frozen-vocabulary Leg 1 metrics plus protected-prose and indentation-free YAML-value density or citation/number boundaries; never rewrites or blocks a write.,
+#   comment=Frozen-vocabulary Leg 1 thresholds with English-only two-letter segments plus protected-prose and indentation-free YAML-value density or citation/number boundaries; never rewrites or blocks a write.,
 # ]
 class RunOnDetector:
     """A cheap candidate gate with explicit vocabulary and measurable blind spots.
 
     `known_words` protects ordinary compounds too, including rare ones.
     `common_words` supplies segmentation words (Leg 1 used count >=20).
+    Two-letter pieces also need membership in the fixed English-word list.
     Two vocabularies and the recipe must match before comparing historical H totals.
     """
 
@@ -282,16 +407,18 @@ class RunOnDetector:
     def _segment_run(self, token: str) -> tuple[str, ...]:
         if token in self.known:
             return ()
-        # Same minimum-piece-count DP and tie order as Leg 2's reconstruction
-        # of the Leg 1 method. Pieces are 2..24 characters, at most six per run.
+        # Keep the minimum-piece-count DP and tie order. Pieces are 2..24
+        # characters, at most six per run; two-letter scraps are not words.
         best: list[tuple[str, ...] | None] = [None] * (len(token) + 1)
         best[0] = ()
         for end in range(2, len(token) + 1):
             for start in range(max(0, end - 24), end - 1):
                 parts = best[start]
-                if parts is None or len(parts) >= 6 or token[start:end] not in self.common:
+                piece = token[start:end]
+                if (parts is None or len(parts) >= 6 or piece not in self.common
+                        or (len(piece) == 2 and piece not in TWO_LETTER_WORDS)):
                     continue
-                proposed = parts + (token[start:end],)
+                proposed = parts + (piece,)
                 if best[end] is None or len(proposed) < len(best[end]):
                     best[end] = proposed
         return best[-1] if best[-1] is not None and 2 <= len(best[-1]) <= 6 else ()
@@ -344,17 +471,20 @@ class RunOnDetector:
 #   id=opc-runon@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only file CLI and one-shot JSON stdin bridge over the same detector and space validator; the optional plugin gets compact findings without a second classifier or persistent process.,
+#   comment=Read-only file CLI and one-shot JSON bridge over the same detector sparse replacement application and final space validator; no second classifier or persistent process.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, nargs="?")
     parser.add_argument("--vocabulary", type=Path, required=True, help="frozen Leg 2 vocabulary snapshot or JSON word -> count object")
     parser.add_argument("--json", action="store_true", help="emit the complete score, including a clean result")
-    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, or pairs to validate")
+    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, texts plus replacements to apply, or pairs to validate")
     args = parser.parse_args(argv)
     if args.bridge:
         request = json.load(sys.stdin)
+        if "replacements" in request:
+            print(json.dumps(apply_replacements(request["texts"], request["replacements"]), ensure_ascii=False))
+            return 0
         if "pairs" in request:
             print(json.dumps({"valid": all(validate_spaces(a, b) for a, b in request["pairs"])}))
             return 0

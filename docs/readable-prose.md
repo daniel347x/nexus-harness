@@ -1,17 +1,27 @@
 # Readable GPT prose
 
 `plugins/readable-prose.ts` adds one writer instruction to GPT primary requests
-on OpenAI through OpenCode's public `session.context` hook. Dan reads the
+on OpenAI and selects `textVerbosity: "medium"` through OpenCode's public
+`session.context` hook. Dan reads the
 technical record too: YAML/JSON prose values, status, evidence and handoffs need
 normal word spacing, not compressed strings of labels. Brevity means fewer words.
 
 The rule explicitly keeps opaque identifiers, code, paths, schema keys, required
 verbatim quotations and search/match strings exact. It tells writers not to copy
-damaged spacing when restating facts. It does not instruct a repair pass over old
-records. The plugin never changes history, tool arguments or responses; it has no
+damaged spacing when carrying facts forward: all prose in a full replacement note
+is new output, including unchanged facts. This does not authorize a repair pass
+over other records. The plugin never changes history, tool arguments or responses; it has no
 HTTP, execution or completion hook, formatter, validator, refusal or logging.
-It appends a new system part without modifying the cached baseline and is
-idempotent if preparation sees the same list again. Other providers are unchanged.
+The separate verbosity callback replaces the options object, changing only
+`textVerbosity`. This is the GPT primary-request policy, overriding OpenCode's
+built-in `low` default (and any other value on that prepared primary request), not
+a global provider/config reload. Auxiliary title/generate/compaction calls and
+other providers keep their own verbosity. Reasoning effort and tool definitions
+are unchanged.
+It appends a new system part without mutating the existing parts and is
+idempotent if preparation sees the same list again. Changing the rule changes the
+provider's instruction prefix and can cause one prompt-cache miss; the new prefix
+is stable afterwards. Other providers are unchanged.
 
 Install with `bash scripts/restart_oc_server.sh --activate`: the normal throwaway
 server check precedes installation. No OpenCode process restart is needed. The
@@ -28,3 +38,24 @@ that limitation visible rather than calling every new note perfect. Optional
 diagnostic capture is documented in [raw-argument-capture.md](raw-argument-capture.md).
 
 Targeted offline check: `node --test scripts/test_readable_prose.mjs`.
+
+## GPT context targets
+
+The single GPT row in `plugins/context-status.ts` advises primary sessions to
+hand off at 45% and workers to land by 50% of their real window (392,400 and
+436,000 tokens on the 872K plan window). `oc_common.context_profile`, seat resume
+and the Claude host read that same table; there is no second GPT target constant.
+Other model profiles and explicit argument/launch target overrides are unchanged.
+These are advisory targets: finish the coherent piece in hand, not a new refusal,
+context truncation or forced compaction.
+
+Lower context alone did not cure the frozen writing task, even at 45%. With the
+prose instruction and medium verbosity it reduces exposure to the long-history
+failure, but residual number/citation joins remain possible. This is not a hard
+safe boundary or a claim that a provider/model emission bug is eliminated.
+
+Install through the same `--activate` command. The tool's profile table hot-loads
+for existing sessions; script callers read it from disk. A session already given
+an explicit launch target keeps that override. Existing history is never trimmed.
+Targeted check: `python3 -m pytest scripts/test_context_profiles.py -q` (also
+executes the actual TypeScript tool tests).

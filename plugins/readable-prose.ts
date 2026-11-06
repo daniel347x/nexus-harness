@@ -1,5 +1,5 @@
-/** Writer-side instruction only: no HTTP hook, response reader, formatter or gate. */
-export const READABLE_PROSE_RULE = "Dan reads the technical record itself, not only its human summary. Write every newly authored natural-language value as readable prose with ordinary word spacing, including tool arguments, YAML/JSON string values, status, evidence, handoff and next-step fields. These values are prose, not compact code. When restating facts from glued records, rewrite the wording into normally spaced phrases rather than copying their compressed spelling. Keep a separating space before numbers, commit references and citations in prose (for example, 'at 20:51:35' and 'commit 2b2b633'). Shorten by selecting fewer words, never by joining words or labels. Before emitting a prose write, check the draft for fused words and word/number/citation joins and correct that draft. Preserve opaque identifiers, paths, code, schema keys and required verbatim quotations exactly; search/match strings must remain byte-exact even when the source has bad spacing. This is a rule for new writing, not an instruction to repair existing records."
+/** Writer-side request controls only: no HTTP hook, response reader, formatter or gate. */
+export const READABLE_PROSE_RULE = "Dan reads the actual technical notes. Write normal readable prose with ordinary spaces in every emitted natural-language value, including tool arguments, technical status, evidence, handoffs and YAML or JSON strings. Put a space between words and before numbers, commit references and citations. Be brief by choosing fewer words, never by removing spaces. When carrying old facts forward, restate them with normal spacing instead of copying fused words. A full replacement note is new output: its prose must be readable too, even where the facts are unchanged. Before sending a prose write, inspect the draft and separate any joined words or word-number or word-citation joins. Preserve opaque identifiers, paths, code, schema keys, required verbatim quotations and exact search or match strings byte for byte. This governs the write already being made; it does not authorize edits to other existing records."
 
 /** @param {any} event */
 export function applyReadableProse(event) {
@@ -10,16 +10,24 @@ export function applyReadableProse(event) {
   event.system = [...event.system, { type: "text", text: READABLE_PROSE_RULE }]
 }
 
+/** Set GPT primary prose verbosity without mutating the shared option baseline. @param {any} event */
+export function applyGptVerbosity(event) {
+  if (event.model?.providerID !== "openai" || !event.model?.id?.startsWith("gpt-")) return
+  if (event.options?.textVerbosity === "medium") return
+  event.options = { ...event.options, textVerbosity: "medium" }
+}
+
 // @beacon[
 //   id=opc-prose@ReadableProsePlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Adds one idempotent readable-prose instruction to GPT primary requests through the public context hook; leaves history/tool bytes/options and response ownership untouched and never repairs existing records.,
+//   comment=Adds one idempotent GPT prose instruction and selects medium text verbosity on each primary context request; preserves history/tool bytes and response ownership and authorizes no other record edits.,
 // ]
 const ReadableProsePlugin = {
   id: "opencode-companion.readable-prose",
   async setup(ctx) {
     await ctx.session.hook("context", applyReadableProse, { providerID: "openai" })
+    await ctx.session.hook("context", applyGptVerbosity, { providerID: "openai" })
   },
 }
 

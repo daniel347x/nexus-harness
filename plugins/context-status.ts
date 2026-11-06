@@ -35,15 +35,16 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  *            now); the fraction is then worked out at run time against the window.
  *   window:  the real ceiling in tokens, when the catalog's is wrong (optional; prefer the config limit).
  *   note:    shown to the agent in the output, to explain an unusual target (optional).
- * Why they differ: 0.60 / 0.65 is a DEGRADATION line, a share of each model's REAL window (quality slips a
- * little near 60%; be out by 65%). xAI caps Grok 4.x at 500K where it is still reliable, so Grok runs close
- * to its window. First match wins (regex on the model id, case-insensitive); the last row is the fallback
+ * GPT uses earlier 0.45 / 0.50 targets to reduce long-context prose degradation; these are advice,
+ * not a hard limit or a guarantee of readable output. Other models retain 0.60 / 0.65. xAI caps
+ * Grok 4.x at 500K where it is still reliable, so Grok runs close to its window.
+ * First match wins (regex on the model id, case-insensitive); the last row is the fallback
  * for a model with no row of its own.
  * The block between the markers must stay plain JSON: oc_seat.py parses it.
  */
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
-  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "handoff": 0.45, "land_by": 0.50 },
   { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "handoff": 0.9, "land_by": 0.9 },
   { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.60, "land_by": 0.65 },
   { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.60, "land_by": 0.65 },
@@ -114,7 +115,7 @@ const n = (value: number) => value.toLocaleString("en-US")
 //   role=ContextStatusPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Reports measured occupancy and the role's target (handoff 60% / land by 65% of the real window; Grok 90%).,
+//   comment=Reports measured occupancy and advisory role targets from one shared profile table: GPT handoff 45% and land by 50%; other models 60% and 65%; Grok 90%; explicit launch/argument overrides remain authoritative.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",

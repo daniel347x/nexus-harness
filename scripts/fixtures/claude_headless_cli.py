@@ -81,7 +81,10 @@ for line in sys.stdin.buffer:
                         'user_message_uuid': held_mid, 'result_index': 0})
                 held_mid = None
     elif event['type'] == 'control_response':
-        if event['response']['response']['behavior'] != 'allow':
+        response = event['response']['response']
+        if 'behavior' not in response and (not response or 'hookSpecificOutput' in response):
+            continue  # Hook replies are not tool approvals and do not advance permission_count.
+        if response['behavior'] != 'allow':
             raise RuntimeError('fixture expects allow-default')
         if event['response']['request_id'] == 'context-drain-permission':
             emit(pending_context)
