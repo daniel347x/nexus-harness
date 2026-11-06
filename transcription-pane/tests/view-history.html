@@ -63,7 +63,7 @@
     const page=(search='')=>{let out=html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJs.replace("globalThis.location?.search || ''",()=>JSON.stringify('?'+search));if(js===glimpseJs)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
+      return out.replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     // Check every rendered descendant, not just scrollWidth: a shrunken grid row can overlap the next card vertically.
@@ -333,7 +333,7 @@
     check('maximized: ⋯ on the header row, just left of the restore button, a thumb\'s size',!gone('#g-menu-open')&&g('menu-open').getBoundingClientRect().height>=44&&
       g('menu-open').getBoundingClientRect().width>=44&&g('menu-open').getBoundingClientRect().right<=g('max').getBoundingClientRect().left+1);
     g('menu-open').click();await sleep(20);
-    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find the conversation that wrote this','Find','Source','Copy MD','Refresh','Options…'];
+    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Boom','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find the conversation that wrote this','Find','Source','Copy MD','Refresh','Options…'];
     check('⋯ drops its menu under the row, inside the frame: where to go, a line, then this view, in that order, every item a thumb\'s height ('+menuItems().map(label).join(', ')+')',!g('menu').hidden&&
       g('menu-open').getAttribute('aria-expanded')==='true'&&JSON.stringify(menuItems().map(label))===JSON.stringify(ORDER)&&!!api.nodeHandle()&&
       g('menu').querySelector('.g-menu-sep').previousElementSibling===g('menu-paste')&&!d.querySelector('#g-menu-controls')&&

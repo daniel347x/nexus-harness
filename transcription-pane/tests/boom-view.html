@@ -1,0 +1,287 @@
+<!doctype html><meta charset="utf-8"><title>💥 Boom: actual boom.js in a plain host and in View's actual sheet (phone 375/390, short frames, desktop), inert transport</title>
+<style>body{margin:0}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="plain" title="A plain host: boom.js alone" style="width:390px;height:700px"></iframe>
+<iframe id="m-glimpse-frame" title="View as /m frames it" style="width:390px;height:700px"></iframe>
+<iframe id="desktop-view-frame" title="View as the desktop pane frames it" style="width:1100px;height:760px"></iframe>
+<pre id="results">running…</pre>
+<script>
+// boom.js is loaded as it is served (transcription-pane/static), twice: alone in a plain page (an injected transport,
+// opener and clock; no View, history, handle links or Markdown renderer), and inside the actual View page
+// (static/glimpse.html with its actual scripts and styles) in /m's frame and the desktop pane's frame, where View's own
+// ⋯, empty View, sheet, opener and handle links drive it. Only fetch is replaced in View (an inert transport: every
+// /api/boom body is recorded and held until this page answers it with a U56-Boom-v1 envelope from
+// fixtures/boom/envelopes.json). No real CLI, child, Workflowy, provider or model.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});return !!ok;},must=(name,ok)=>{if(!check(name,ok))throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const E=await (await fetch('fixtures/boom/envelopes.json')).json();
+  const NOW=1800000060000;  // one minute after the fixtures' snapshots
+  const env=(name,change={})=>({...JSON.parse(JSON.stringify(E[name])),...change,servedAt:NOW,cacheHit:false});
+  // ---- View's /api/boom, held: each body recorded, each reply given when the test says
+  const fx=window.boomFixture={asked:[],replies:[],errors:[],position:[],reveal:[],showTurn:[],max:[],immersive:[],renders:[]};
+  fx.reply=body=>new Promise(resolve=>{fx.asked.push(body);fx.replies.push(resolve);});
+  const answerView=async(status,data,i=fx.replies.length-1)=>{fx.replies[i]({status,data});await sleep(30);};
+  // The page around View's frames (/m's and the desktop sidebar's role): spies showing Boom never reaches them.
+  window.opcProgramPosition=h=>{fx.position.push(h);return null;};
+  window.opcRevealSession=(...a)=>{fx.reveal.push(a);return false;};
+  window.opcShowTurn=t=>{fx.showTurn.push(t);return Promise.resolve(false);};
+  window.opcViewMaximized=on=>fx.max.push(on);
+  window.opcViewImmersive=on=>fx.immersive.push(on);
+  window.opcGlare=Object.freeze({on:()=>false});
+  const S='/transcription-pane/static/';
+  const rect=n=>n.getBoundingClientRect();
+  // Each part runs on its own (a failure is recorded and the next part still runs), so old bytes without Boom still get
+  // ⋯'s geometry measured: the controls that tell a working fixture from missing code.
+  const part=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+': '+e.message,passed:false});}};
+  let pw=null;
+  await part('plain host',async()=>{
+    // ================================================================ a plain host: boom.js alone, injected everything
+    const plainFrame=document.getElementById('plain');
+    await new Promise(r=>{plainFrame.onload=r;plainFrame.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="'+S+'boom.css">'+
+      '<body style="margin:0;background:#151922;color:#e4e8ef;font:16px system-ui"><div id="host" style="height:680px;padding:6px;box-sizing:border-box"></div><script src="'+S+'boom.js"><\/script>';});
+    pw=plainFrame.contentWindow;const pd=pw.document,P=sel=>pd.querySelector(sel),PA=sel=>[...pd.querySelectorAll(sel)];
+    await until(()=>pw.opcBoom,'boom.js in the plain host');
+    must('the plain host has boom.js alone: no View, history, handle links, Markdown renderer or GlimpseMd',!!pw.opcBoom.mount&&!pw.opcGlimpseView&&!pw.opcViewHistory&&
+      !pw.opcHandleLinks&&!pw.opcMessageMarkdown&&!pw.GlimpseMd&&!pw.opcOpenInView);
+    const pend=[],opened=[],closed=[];
+    const plain=pw.opcBoom.mount(pd.getElementById('host'),{transport:body=>new Promise(resolve=>pend.push({body,resolve})),
+      open:(h,info)=>opened.push([h,info]),close:()=>closed.push(true),clock:()=>NOW});
+    const answer=async(i,status,data)=>{pend[i].resolve({status,data});await sleep(20);};
+    const view=()=>P('.boom').dataset.boomView,shown=n=>n&&pw.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;
+    check('mounted, nothing asked until shown',pend.length===0&&!!P('.boom .boom-list')&&!!P('.boom .boom-detail'));
+    plain.show();
+    check('shown: one list body, exactly U56-Boom-v1\'s ['+JSON.stringify(pend[0]?.body)+']',pend.length===1&&same(pend[0].body,{schemaVersion:1,mode:'list',since:'48h',all:false,refresh:false})&&
+      P('.boom-list .boom-snap').textContent==='Reading…');
+    await answer(0,200,env('list'));
+    const rows=()=>PA('.boom-list .boom-row'),rowOf=h=>rows().find(r=>r.dataset.handle===h);
+    check('the list: Running, Needs you, Finished in the CLI\'s order inside each group ('+PA('.boom-group-head').map(n=>n.textContent).join(' | ')+')',
+      same(PA('.boom-group').map(g=>g.dataset.group),['running','needs_you','finished'])&&same(PA('.boom-group-head').map(n=>n.textContent),['▶ Running · 2','⏸ Needs you · 1','✓ Finished · 2'])&&
+      same(rows().map(r=>r.dataset.handle),['[ap:RUN001]','ses_job0000000001','[ap:ABC123]','[ap:DONE01]','ses_stray00000001']));
+    check('rows are whole targets, never handle links (data-opc-no-handles, role button, focusable)',rows().every(r=>r.hasAttribute('data-opc-no-handles')&&r.getAttribute('role')==='button'&&r.tabIndex===0));
+    const need=rowOf('[ap:ABC123]'),run=rowOf('[ap:RUN001]');
+    check('a needs-you row: its handle, the reason\'s head, its Conductor and age, its Owed ['+need.querySelector('.boom-row-meta').textContent+' / '+need.querySelector('.boom-row-owed')?.textContent+']',
+      need.querySelector('.boom-row-meta').textContent==='[ap:ABC123] · halted · C-002 idle 2 min'&&need.querySelector('.boom-row-owed').textContent==='Owed: Dan: choose A or B (+1)'&&
+      need.querySelector('.boom-age').textContent==='2 min ago');
+    check('a running row: C-012 busy, 3 busy, its relay marker; a finished one says it was sealed; a job names its lead session',run.querySelector('.boom-row-meta').textContent==='[ap:RUN001] · busy · C-012 busy · 3 busy'&&
+      run.querySelector('.boom-row-marker').textContent==='⏳ relay waiting 2 min (rate limit)'&&/sealed completed/.test(rowOf('[ap:DONE01]').textContent)&&
+      rowOf('ses_job0000000001').querySelector('.boom-row-meta').textContent==='job · ses_job00000 busy · 1 busy');
+    check('snapshot age, counts, the CLI\'s notes, what is not listed (All shows it) and starred programs beyond the window',/^Snapshot .+ · 1 min ago$/.test(P('.boom-list .boom-snap').textContent)&&
+      P('.boom-counts').textContent==='▶ 1 running⏸ 1 need you✓ 1 finished2 jobs (1 running)'&&P('.boom-note').textContent==='OpenCode sessions read through its API (the database was busy)'&&
+      /^Not listed: 7 finished programs · 3 idle jobs · 2 other sessions/.test(P('.boom-foot').textContent)&&P('.boom-chip').textContent==='[ap:OLD001]');
+    const title=run.querySelector('.boom-row-title');
+    check('a long title wraps inside its row (at most three lines), nothing sideways ('+Math.round(rect(title).height)+' px)',rect(title).height>30&&rect(title).bottom<=rect(run).bottom+0.5&&
+      rect(run).right<=pw.innerWidth+0.5&&pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
+    rowOf('ses_job0000000001').click();await sleep(10);
+    check('a job row opens in place (its lead session, last active), no request',pend.length===1&&/Lead session ses_job0000000001 · busy/.test(rowOf('ses_job0000000001').textContent));
+    rowOf('[ap:ABC123]').click();await sleep(10);
+    check('a program row selects it: one program body, refresh false; the program pane takes the narrow page ['+JSON.stringify(pend[1]?.body)+']',
+      pend.length===2&&same(pend[1].body,{schemaVersion:1,mode:'program',handle:'[ap:ABC123]',refresh:false})&&view()==='program'&&!shown(P('.boom-list'))&&shown(P('.boom-detail'))&&
+      P('.boom-dname').textContent==='Example'&&/arrive with its snapshot/.test(P('.boom-detail .boom-scroll').textContent));
+    await answer(1,200,env('programReady'));
+    const keys=()=>PA('.boom-detail .boom-block').map(b=>b.dataset.key);
+    check('one program\'s blocks: summary, card, the previous then the current Conductor, busy sessions, records ('+keys().join(', ')+')',
+      same(keys(),['summary','card','conductor:ses_prev000000001','conductor:cc-0000aaaa-1111-2222-3333-444455556666','busy','records']));
+    const block=k=>P('.boom-detail .boom-block[data-key="'+k+'"]');
+    check('two ages, told apart: the snapshot 1 min ago, the summary written 6 min ago from the cache, with its model, effort and time',
+      /^Snapshot .+ · 1 min ago$/.test(P('.boom-detail .boom-snap').textContent)&&/^written .+ · 6 min ago$/.test(block('summary').querySelector('.boom-block-meta').textContent)&&
+      block('summary').querySelector('.boom-summary').textContent.includes('STATUS:')&&block('summary').querySelector('.boom-prov').textContent==='from the summary cache · claude-opus-5-5 · medium · 3.2 s');
+    check('the card: Owed first, the Result with its state and the stale-after-resume note, the Purpose',/^Owed · /.test(block('card').querySelector('.boom-owed .boom-card-head').textContent)&&
+      block('card').querySelector('.boom-owed-list').textContent==='Dan: choose A or B'&&/^Result · halted · /.test(block('card').querySelectorAll('.boom-card-head')[1].textContent)&&
+      /\(resumed .+: this Result is older than the resume\)/.test(block('card').textContent)&&/Ship the Boom view/.test(block('card').textContent));
+    const cur=block('conductor:cc-0000aaaa-1111-2222-3333-444455556666'),prev=block('conductor:ses_prev000000001');
+    check('Conductors: the current open with its two latest messages (the cropped one says so) and latest tool; the previous folded with its later wake-ups',
+      cur.open&&!prev.open&&cur.querySelectorAll('.boom-msg').length===2&&/cropped: its middle is left out/.test(cur.querySelectorAll('.boom-msg-head')[1].textContent)&&
+      /🔧 latest tool call .+ · Edit transcription-pane\/server\.py/.test(cur.querySelector('.boom-tool').textContent)&&/\+2 later wake-up texts, collapsed/.test(prev.textContent)&&
+      /^C-002$/.test(cur.querySelector('.boom-block-title').textContent)&&/current · idle · cc-0000aaaa/.test(cur.querySelector('.boom-block-meta').textContent));
+    check('busy sessions: one listed, two more counted; the records line kept whole',block('busy').querySelector('.boom-block-title').textContent==='Busy sessions · 3'&&
+      /… 2 more busy/.test(block('busy').textContent)&&block('records').textContent.includes('records: [ap:REC001] Ledger · [ap:SKY001] SkyView'));
+    P('.boom-open').click();P('.boom-detail .boom-close').click();
+    check('📄 asks the host\'s opener for the program, Close asks the host to close; the component owns neither',same(opened,[['[ap:ABC123]',{from:'boom'}]])&&closed.length===1);
+    P('.boom-back').click();await sleep(10);
+    check('‹ back to the list on a narrow page; the selected row is marked',view()==='list'&&shown(P('.boom-list'))&&rowOf('[ap:ABC123]').getAttribute('aria-current')==='true');
+    // ---- A then B with A late; overlapping refreshes; a failed refresh
+    rowOf('[ap:ABC123]').click();
+    check('switching back is instant: the held summary is on screen before any reply',!!P('.boom-detail .boom-summary')&&pend.length===3&&pend[2].body.refresh===false);
+    P('.boom-back').click();rowOf('[ap:RUN001]').click();await sleep(10);
+    await answer(3,200,env('programOther'));
+    await answer(2,200,env('programReady',{asOf:1800000050000}));
+    check('A then B, A answering late: B stays on screen; A\'s newer answer waits in A\'s own place',P('.boom-dname').textContent.startsWith('Mutation Coherence')&&
+      /Dispatching unit 7\./.test(P('.boom-detail').textContent)&&!/Waiting for/.test(P('.boom-detail').textContent)&&plain.model.program('[ap:ABC123]').payload.asOf===1800000050000);
+    P('.boom-detail .boom-refresh').click();
+    check('↻ on a program: refresh true',same(pend[4].body,{schemaVersion:1,mode:'program',handle:'[ap:RUN001]',refresh:true})&&P('.boom-detail .boom-refresh').dataset.busy==='true');
+    await answer(4,502,{schemaVersion:1,mode:'program',status:'error',error:'oc.sh view --json gave no output (exit 2): boom',servedAt:NOW,cacheHit:false});
+    check('a failed refresh keeps the last good snapshot and its clocks, and says so',/^⚠ No new snapshot: oc\.sh view --json gave no output \(exit 2\): boom\. Still showing the one from .+ \(1 min ago\)\.$/.test(P('.boom-detail .boom-error')?.textContent||'')&&
+      /Dispatching unit 7\./.test(P('.boom-detail').textContent)&&/Summary skipped\./.test(P('.boom-detail').textContent));
+    P('.boom-detail .boom-refresh').click();P('.boom-detail .boom-refresh').click();
+    await answer(6,200,env('programOther',{asOf:1800000040000}));await answer(5,200,env('programOther',{asOf:1800000020000}));
+    check('two refreshes answered out of order: the newer snapshot stays (20 s old: just now), the error cleared',plain.model.program('[ap:RUN001]').payload.asOf===1800000040000&&
+      /^Snapshot .+ · just now$/.test(P('.boom-detail .boom-snap').textContent)&&!P('.boom-detail .boom-error'));
+    // ---- a partial list, All, the contract's minimal fixture
+    P('.boom-back').click();P('.boom-list .boom-refresh').click();
+    check('↻ on the list: a list body with refresh true, never a program',same(pend[7].body,{schemaVersion:1,mode:'list',since:'48h',all:false,refresh:true}));
+    await answer(7,200,env('listPartial'));
+    check('a partial view stays visibly unknown: the banner names the missing source, counts carry ?, a lead with no state says unknown',
+      /^⚠ Partial view: Claude Code not observed, so its sessions' state is unknown \(not idle\) and counts may be low\.$/.test(P('.boom-list .boom-warn').textContent)&&
+      P('.boom-counts').textContent.startsWith('▶ 0? running')&&/C-002 · state unknown/.test(rowOf('[ap:ABC123]').textContent));
+    P('.boom-all').click();
+    check('All: a list body with all true, the button pressed',same(pend[8].body,{schemaVersion:1,mode:'list',since:'48h',all:true,refresh:false})&&P('.boom-all').getAttribute('aria-pressed')==='true');
+    await answer(8,200,env('listAll'));
+    check('All lists every program, idle job and session, with nothing left "not listed"',rows().length===4&&!P('.boom-foot')&&P('.boom-sub').textContent==='everything in the last 48h');
+    rowOf('[ap:ABC123]').click();await answer(9,200,env('programUnavailable'));
+    check('an unavailable summary says so plainly; no card says so; a Conductor whose history is unreadable says why; the core snapshot stays',
+      /Summary unavailable: usage limit reached until 14:00/.test(P('.boom-detail').textContent)&&/📇 No card yet\./.test(P('.boom-detail').textContent)&&
+      /⚠ history unreadable: transcript moved/.test(P('.boom-detail').textContent)&&P('.boom-dname').textContent==='Example');
+    P('.boom-back').click();P('.boom-all').click();await answer(10,200,{...E.minimal,asOf:1800000070000,servedAt:NOW,cacheHit:false});
+    check('the contract\'s minimal fixture (its asOf after the held list\'s) renders: one needs-you row with its Owed',rows().length===1&&rows()[0].querySelector('.boom-row-owed').textContent==='Owed: Dan: choose');
+    plainFrame.style.width='1000px';await sleep(60);
+    check('wide: the list and one program side by side, no ‹, one Close',shown(P('.boom-list'))&&shown(P('.boom-detail'))&&rect(P('.boom-list')).right<=rect(P('.boom-detail')).left+1&&
+      !shown(P('.boom-back'))&&PA('.boom-close').filter(shown).length===1);
+    plain.hide();
+  });
+
+  // ================================================================ View's actual page in /m's frame and the desktop's
+  let vw,vd,api,g,phoneFrame,page,loadView,vshown,VB,VBA;
+  await part('View page',async()=>{
+    const base=new URL('../static/',location.href),html=await (await fetch(new URL('glimpse.html',base))).text();
+    check('View loads boom.css before glimpse.css and boom.js before glimpse.js, once each',(html.match(/\/boom\.js"/g)||[]).length===1&&(html.match(/\/boom\.css"/g)||[]).length===1&&
+      html.indexOf('/boom.css')<html.indexOf('/glimpse.css')&&html.indexOf('/boom.js')<html.indexOf('/glimpse.js'));
+    const mock=`
+      const fx=parent.boomFixture,realFetch=window.fetch.bind(window);
+      addEventListener('error',e=>fx.errors.push(String(e.message||'error')));
+      addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const mem=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return mem.size;},key:i=>[...mem.keys()][i]??null,
+        getItem:k=>mem.has(k)?mem.get(k):null,setItem:(k,v)=>mem.set(k,String(v)),removeItem:k=>mem.delete(k)}});
+      const json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+      window.fetch=async(url,options={})=>{
+        const u=new URL(String(url),parent.location.href);
+        if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
+        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[],readAt:'2026-11-06T07:00:00Z'});
+        if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown='# Node '+JSON.stringify(body.value)+'\\n\\nA document.';
+          return json(200,{schemaVersion:1,markdown,bytes:markdown.length,renderedAt:'2026-11-06T07:00:00Z',request:body});}
+        if(u.pathname==='/api/view/roots')return json(404,{error:'not found'});
+        if(u.pathname==='/api/boom'){const r=await fx.reply(JSON.parse(options.body));return json(r.status,r.data);}
+        throw new Error('No real transport permitted: '+url);
+      };`;
+    page=html.replace('<script>',()=>'<script>'+mock.replace(/<\/script/gi,'<\\/script')+'<\/script>\n  <script>')
+      .replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="'+S+f+'"');
+    loadView=async frame=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page;await loaded;const w=frame.contentWindow;await until(()=>w.opcGlimpseView?.state,'View started');return w;};
+    phoneFrame=document.getElementById('m-glimpse-frame');vw=await loadView(phoneFrame);vd=vw.document;api=vw.opcGlimpseView;g=id=>vd.getElementById('g-'+id);
+    vshown=n=>n&&vw.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;VB=sel=>vd.querySelector('#g-boom '+sel);VBA=sel=>[...vd.querySelectorAll('#g-boom '+sel)];
+  });
+  await part('Boom in View on the phone',async()=>{
+    must('View started in /m\'s frame',!!api);
+    check('/m\'s frame: a phone View with the empty View offering Boom right after Saved views, before Docks; no request yet',vd.documentElement.dataset.viewEmbed==='phone'&&
+      !g('empty').hidden&&g('empty-saved').nextElementSibling===g('empty-boom')&&g('empty-boom').nextElementSibling===g('empty-docks')&&g('boom').hidden&&fx.asked.length===0);
+    g('empty-boom').querySelector('.g-menu-label').click();await sleep(20);
+    check('the empty View\'s Boom (its label): the full-frame sheet with boom.js\'s component in it, one list body asked',!g('boom').hidden&&!!VB('#g-boom-host > .boom')&&
+      fx.asked.length===1&&same(fx.asked[0],{schemaVersion:1,mode:'list',since:'48h',all:false,refresh:false}));
+    check('the same component in both hosts: one boom.js, its mount the same code',!!vw.opcBoom&&!!pw?.opcBoom&&vw.opcBoom.mount.toString()===pw.opcBoom.mount.toString()&&
+      [...vd.scripts].filter(s=>/boom\.js$/.test(s.src)).length===1&&[...pw.document.scripts].filter(s=>/boom\.js$/.test(s.src)).length===1);
+    await answerView(200,env('list'));
+    const sheet=rect(g('boom'));
+    check('the sheet covers the whole frame; the list shows its rows; nothing sideways',VBA('.boom-row').length===5&&sheet.top<=1&&sheet.left<=1&&
+      Math.abs(sheet.height-vw.innerHeight)<=1&&vd.documentElement.scrollWidth<=vd.documentElement.clientWidth+1);
+    vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('Escape closes it; nothing was rendered and View\'s history is untouched',g('boom').hidden&&fx.renders.length===0&&!api.history().root()&&!g('empty').hidden);
+    await api.openHandle('[ap:ROOT01]','node',{from:'outside'});await until(()=>!api.state.busy&&api.state.held,'a root rendered');
+    const before=JSON.stringify(api.history().state.entries);
+    g('menu-open').click();await sleep(10);
+    check('⋯ lists Boom right after Saved views and before Docks, labelled with what it is',g('menu-saved').nextElementSibling===g('menu-boom')&&g('menu-boom').nextElementSibling===g('menu-docks')&&
+      g('menu-boom').querySelector('.g-menu-label').textContent==='Boom'&&g('menu-boom').querySelector('small').textContent==='what is running and what waits on you'&&g('menu-boom').getAttribute('role')==='menuitem');
+    g('menu-boom').querySelector('small').click();await sleep(10);
+    check('⋯ → Boom (its small print): the menu closes, the sheet opens on the held list at once and the list is asked again',g('menu').hidden&&!g('boom').hidden&&
+      VBA('.boom-row').length===5&&fx.asked.length===2&&fx.asked[1].mode==='list');
+    await answerView(200,env('list'));
+    VBA('.boom-row').find(r=>r.dataset.handle==='[ap:ABC123]').click();await sleep(10);
+    check('a program row: one program body through View\'s own fetch',same(fx.asked[2],{schemaVersion:1,mode:'program',handle:'[ap:ABC123]',refresh:false}));
+    await answerView(200,env('programReady'));
+    check('the program in View\'s sheet: the same blocks, dense off on a phone',VBA('.boom-block').length===6&&VB('.boom').dataset.dense===undefined&&
+      JSON.stringify(api.history().state.entries)===before);
+    VB('.boom-open').click();await until(()=>fx.renders.length===2&&!api.state.busy,'the program rendered in View');
+    const root=api.history().root();
+    check('📄 closes the sheet and roots View at the program as a fresh root, "tapped in Boom" (one entry); the conversation and its pages are never asked',
+      g('boom').hidden&&same(fx.renders.at(-1).value,{node:'[ap:ABC123]'})&&root.handle==='[ap:ABC123]'&&root.from==='outside'&&root.where==='Boom'&&
+      api.history().state.entries.length===1&&fx.showTurn.length===0&&fx.reveal.length===0);
+    g('menu-open').click();g('menu-boom').click();await sleep(10);
+    check('Boom again: its program still selected and shown, the list asked again',!g('boom').hidden&&VB('.boom').dataset.boomView==='program'&&VB('.boom-dname').textContent==='Example'&&fx.asked.at(-1).mode==='list');
+    await answerView(200,env('list'));
+    // A handle in a Conductor's message, tapped (handle-links.js on View's page → opcOpenInView → View's opener).
+    const msg=VBA('.boom-msg .boom-md').find(n=>n.textContent.includes('[ap:DEC001]'));
+    msg.scrollIntoView({block:'center'});await sleep(20);
+    const walker=vd.createTreeWalker(msg,vw.NodeFilter.SHOW_TEXT);let at=null;
+    for(let n=walker.nextNode();n&&!at;n=walker.nextNode()){const i=n.data.indexOf('[ap:DEC001]');if(i<0)continue;const r=vd.createRange();r.setStart(n,i);r.setEnd(n,i+11);const b=r.getClientRects()[0];at={x:b.left+b.width/2,y:b.top+b.height/2};}
+    must('the decision handle is on screen in the current Conductor\'s message',!!at&&!!vw.opcHandleLinks);
+    for(const type of ['pointerdown','pointerup','click']){const init={bubbles:true,cancelable:true,composed:true,clientX:at.x,clientY:at.y,pointerId:7,isPrimary:true,pointerType:'touch',button:0,buttons:type==='pointerdown'?1:0};
+      vd.elementFromPoint(at.x,at.y).dispatchEvent(type==='click'?new vw.MouseEvent(type,init):new vw.PointerEvent(type,init));}
+    await until(()=>fx.renders.length===3&&!api.state.busy,'the tapped handle rendered');
+    check('a handle tapped in a program\'s text: the sheet closes and View roots there, "tapped in Boom"; still no conversation call',g('boom').hidden&&
+      same(fx.renders.at(-1).value,{node:'[ap:DEC001]'})&&api.history().root().handle==='[ap:DEC001]'&&api.history().root().where==='Boom'&&fx.showTurn.length===0);
+    // Maximized: Boom over it, and closing Boom leaves View maximized as it was.
+    api.toggleMaximized(true);await sleep(10);const maxCalls=fx.max.length;
+    g('menu-open').click();g('menu-boom').click();await sleep(10);await answerView(200,env('list'));
+    check('Maximized: ⋯ still reaches Boom, over the whole frame',!g('boom').hidden&&rect(g('boom')).height>=vw.innerHeight-1);
+    VB('.boom-list .boom-close')?.click();VB('.boom-detail .boom-close')?.click();await sleep(10);
+    check('Close (the component\'s) closes the sheet; View stays maximized; Boom never asked the page around for the screen',g('boom').hidden&&api.maximized()&&
+      vd.documentElement.dataset.viewMax==='true'&&fx.max.length===maxCalls&&fx.immersive.length===0);
+    api.toggleMaximized(false);await sleep(10);
+  });
+  await part('⋯ geometry',async()=>{
+    must('View started in /m\'s frame',!!api);
+    api.closeBoom?.();if(api.maximized())api.toggleMaximized(false);if(api.menuOpen())api.toggleMenu(false);
+    if(!api.state.held){await api.openHandle('[ap:ROOT01]','node',{from:'outside'});await until(()=>!api.state.busy&&api.state.held,'a root rendered');}
+    // ---- ⋯'s wrapped items at 375 and 390 px, in a tall and a short frame: every item holds its own lines, none overlaps
+    const menuGeometry=()=>{const panel=g('menu').querySelector('.g-sheet-panel'),items=[...panel.children].filter(n=>n.getClientRects().length);
+      let spills=0,overlaps=0,wrapped=0,clipped=0;
+      items.forEach((item,i)=>{const r=rect(item);for(const part of item.children){const p=rect(part);if(p.height&&(p.bottom>r.bottom+0.5||p.top<r.top-0.5))spills++;}
+        const label=item.querySelector('.g-menu-label');if(label){if(rect(label).height>1.8*parseFloat(vw.getComputedStyle(label).lineHeight||'20'))wrapped++;if(label.scrollHeight>label.clientHeight+1)clipped++;}
+        const next=items[i+1];if(next&&rect(next).top<r.bottom-0.5)overlaps++;});
+      return {items:items.length,spills,overlaps,wrapped,clipped,scrolls:panel.scrollHeight>panel.clientHeight+1,panelBottom:rect(panel).bottom,frame:vw.innerHeight};};
+    const geometry={};
+    for(const [width,height] of [[390,700],[390,480],[375,480],[375,360]]){
+      phoneFrame.style.width=width+'px';phoneFrame.style.height=height+'px';await sleep(60);
+      g('menu-open').click();await sleep(20);
+      const m=menuGeometry();geometry[width+'x'+height]=m;
+      const panel=g('menu').querySelector('.g-sheet-panel');panel.scrollTop=panel.scrollHeight;await sleep(10);
+      const last=[...panel.children].filter(n=>n.getClientRects().length).at(-1);
+      check('⋯ at '+width+'×'+height+': '+m.items+' items, '+m.wrapped+' wrapped, none spilling ('+m.spills+') or overlapping ('+m.overlaps+'), no label clipped ('+m.clipped+')'+
+        (m.scrolls?', the menu scrolls inside itself to its last item':''),m.spills===0&&m.overlaps===0&&m.clipped===0&&m.wrapped>0&&m.panelBottom<=m.frame+1&&
+        rect(last).bottom<=rect(panel).bottom+1&&(height>480||m.scrolls));
+      api.toggleMenu(false);await sleep(10);
+    }
+    window.boomGeometry=geometry;
+  });
+  await part('Boom in a short frame',async()=>{
+    must('Boom is in View',!!api?.openBoom);
+    phoneFrame.style.width='390px';phoneFrame.style.height='300px';await sleep(60);
+    const hasRow=vshown(g('hist-nav'));
+    api.openBoom();await sleep(10);await answerView(200,env('list'));
+    VB('.boom-detail .boom-back').click();await sleep(10);
+    const closeBtn=VBA('.boom-close').find(vshown),first=VBA('.boom-row')[0];
+    check('a short frame (the keyboard up, 300 px): View folds its header row'+(hasRow?' (still shown?)':'')+'; Boom still fits: its Close and its first row are on screen',!hasRow&&!!closeBtn&&
+      rect(closeBtn).bottom<=vw.innerHeight&&vshown(first)&&rect(first).top<vw.innerHeight&&rect(first).bottom>0);
+    api.closeBoom();phoneFrame.style.height='700px';
+  });
+  await part('Boom in View on the desktop',async()=>{
+    // ================================================================ the desktop pane's frame: mouse-sized and side by side
+    const deskFrame=document.getElementById('desktop-view-frame'),dw=await loadView(deskFrame),dd=dw.document,dapi=dw.opcGlimpseView,dg=id=>dd.getElementById('g-'+id);
+    const D=sel=>dd.querySelector('#g-boom '+sel),DA=sel=>[...dd.querySelectorAll('#g-boom '+sel)],dshown=n=>n&&dw.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;
+    await dapi.openHandle('[ap:ROOT02]','node',{from:'outside'});await until(()=>!dapi.state.busy&&dapi.state.held,'desktop root');
+    dg('menu-open').click();dg('menu-boom').click();await sleep(10);await answerView(200,env('list'));
+    DA('.boom-row').find(r=>r.dataset.handle==='[ap:ABC123]').click();await sleep(10);await answerView(200,env('programReady'));
+    check('desktop: dense, the list and the program side by side, no ‹, mouse-sized buttons (min '+dw.getComputedStyle(D('.boom-refresh')).minHeight+')',dd.documentElement.dataset.viewEmbed==='desktop'&&
+      D('.boom').dataset.dense==='true'&&dshown(D('.boom-list'))&&dshown(D('.boom-detail'))&&rect(D('.boom-list')).right<=rect(D('.boom-detail')).left+1&&!dshown(D('.boom-back'))&&
+      dw.getComputedStyle(D('.boom-refresh')).minHeight==='32px'&&DA('.boom-block').length===6);
+    dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('desktop Escape closes Boom; the document under it is the same root',dg('boom').hidden&&dapi.history().root().handle==='[ap:ROOT02]');
+  });
+  {
+    const bad=fx.errors.filter(e=>!/resource error|^error$/.test(e));
+    check('no page error in any frame ['+bad.join('; ')+']',!bad.length);
+  }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,geometry:window.boomGeometry||null,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

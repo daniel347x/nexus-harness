@@ -353,7 +353,7 @@
         if(p==='/api/marks/view-roots'||p==='/api/marks/view-saved')return json({error:'older fixture store'},404);
         throw new Error('No real writer transport permitted: '+url);};`;
     const writerHTML=(await read('glimpse.html')).replace('<script>',()=>'<script>'+safe(writerMock)+'<\/script><script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const writerLoaded=new Promise(r=>frameG.onload=r);frameG.srcdoc=writerHTML;await writerLoaded;
     const writerView=frameG.contentWindow.opcGlimpseView,writerDoc=frameG.contentDocument;
     await until(()=>writerView?.history()&&writerView.state.catalog,'actual phone View');

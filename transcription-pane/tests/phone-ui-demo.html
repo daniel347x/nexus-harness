@@ -410,7 +410,7 @@
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:new Date().toISOString(),request:body,...rowList});}
         throw new Error('offline fixture: '+url);};`;
     const viewPage=viewHtml.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|view-history|view-pickers|handle-links|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|boom|glare|view-history|view-pickers|handle-links|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     let view=el('glimpse-frame');
     // &embed=desktop: the same View page as the desktop's View pane loads it (its frame id makes it the denser desktop
     // embed), alone at w x h (a desktop column), instead of inside /m.

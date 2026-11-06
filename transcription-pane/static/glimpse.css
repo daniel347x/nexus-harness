@@ -210,6 +210,10 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-menu-icon { grid-row: 1 / span 2; display: grid; place-items: center; font-size: 19px; font-weight: 400; line-height: 1; }
 .g-menu-icon svg { width: 20px; height: 20px; }
 #g-menu small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
+/* Every item keeps its whole wrapped height (a two-line name, its small print): a menu taller than the frame scrolls
+   inside its panel instead. Shrinking column items stopped at their explicit min-height, so on a short iPhone frame
+   their wrapped lines ran over the next item. */
+#g-menu .g-sheet-panel > * { flex: 0 0 auto; }
 /* Between where to go and this view's own items. */
 .g-menu-sep { flex: 0 0 auto; height: 1px; margin: 3px 8px; background: var(--line); }
 /* Recent roots, Paste and Options dropped down: a sheet whose panel starts just under the header row (--g-drop-top) and runs
@@ -305,6 +309,11 @@ html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]), > #g-not
 #g-psheet-list .g-plist { width: auto; }
 #g-psheet-list .g-prow { min-height: 46px; padding-top: 7px; padding-bottom: 7px; font-size: 16px; white-space: normal; border-bottom: 1px solid rgba(57,66,84,.45); }
 #g-psheet-list .g-pname { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; min-width: 0; }
+/* 💥 Boom's sheet (⋯ → Boom): the whole frame like a picker, but as wide as View's page, with the component (boom.css)
+   filling the panel; its two panes go side by side once the component itself is wide. */
+#g-boom .g-sheet-panel { width: min(1100px, 100%); }
+#g-boom-host { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+#g-boom-host > .boom { flex: 1 1 auto; height: auto; }
 /* The ancestors pop-up: the daemon's chain in the shared renderer, scrolling inside the panel. */
 #g-anc-status { font-size: 13px; color: var(--running-text); overflow-wrap: anywhere; }
 #g-anc-status:empty { display: none; }

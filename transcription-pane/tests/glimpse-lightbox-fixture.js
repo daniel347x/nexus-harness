@@ -94,7 +94,7 @@
     const base=new URL('../static/',location.href),html=await (await fetch(new URL('glimpse.html',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const page=()=>html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.querySelector('iframe');
     const load=async()=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page();await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&api.state.catalog,'catalog');};
