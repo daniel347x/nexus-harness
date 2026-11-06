@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {pane} = require('./pane-fixture.cjs');
 const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
 const ref = c=>c.repeat(32);
 const uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
@@ -41,6 +43,100 @@ function setup({storage}={}) {
 const posts=f=>f.server.calls.filter(c=>c.url==='/api/claude/send');
 const controlPosts=f=>f.server.calls.filter(c=>c.url==='/api/claude/control');
 const ack=f=>{f.server.receipts.get(f.api.state.claudeSend.messageUuid).acknowledged=true;};
+const turn=()=>new Promise(resolve=>setImmediate(resolve));
+async function until(fn) { for (let i=0;i<100;i++) { if (fn()) return; await turn(); } throw Error('Named native race event was not reached'); }
+function withDrafts(f) {
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
+  const get=f.ctx.document.getElementById;
+  f.ctx.document.getElementById=id=>id==='cancel-btn'?null:get(id);
+  f.box.style.setProperty=()=>{};
+  vm.runInContext("drafts=opcDrafts.create({prefix:'pane_drafts_v1',page:state.pageEpoch}); drafts.load(document.getElementById('transcript').value); shownDraft=drafts.activeId(); this.fixtureDrafts=drafts;",f.ctx);
+  return f.ctx.fixtureDrafts;
+}
+test('U53 I1 an explanation for A cannot replace uncertain staged Reply B after A ACK wakes it once',async()=>{
+  const f=setup(),original='  A exact original 😀\nfirst paragraph Ω  ',reply='  B automatic Reply 雪\nkeep exact next words  ';
+  f.box.value=original;f.api.draftChanged();f.api.saveDraft();const drafts=withDrafts(f);
+  await f.api.send();const first=f.api.state.claudeSend;
+  const staged=drafts.stage(reply),automatic=f.api.send(staged.id,true);
+  await turn();assert.equal(posts(f).length,1);assert.match(drafts.get(staged.id).note,/Reply waiting/);
+  let choose;f.ctx.opcStatusToast.confirmHeldSend=()=>new Promise(resolve=>{choose=resolve;});
+  const release=f.api.releaseClaudeSend();assert.ok(choose);
+  f.server.losePost=true;ack(f);await f.api.pollClaudeManager();await automatic;
+  const next=f.api.state.claudeSend,slot=f.api.K.claudeSend+':'+f.t.executionId+'/1';
+  assert.equal(posts(f).length,2);assert.notEqual(next.messageUuid,first.messageUuid);
+  assert.equal(next.original,reply);assert.equal(next.submitted,reply.trim());assert.equal(drafts.get(staged.id).text,reply);
+  assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);
+  choose(true);await release;await f.api.pollClaudeManager();
+  const saved=JSON.parse(f.storage.get(slot));
+  assert.equal(saved.messageUuid,next.messageUuid,'A confirmation must not overwrite B in the generation slot');
+  assert.equal(saved.original,reply);assert.equal(saved.submitted,reply.trim());assert.equal(saved.released,undefined);
+  assert.equal(f.api.state.claudeSends.get(f.t.executionId+'/1').messageUuid,next.messageUuid);
+  assert.equal(f.api.state.claudeSend.messageUuid,next.messageUuid);assert.equal(drafts.get(staged.id).text,reply);
+  assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(posts(f).length,2);
+  const reload=setup({storage:f.storage});reload.box.value=f.box.value;const restoredDrafts=withDrafts(reload);
+  reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.api.pendingConversationSend().messageUuid,next.messageUuid);
+  assert.equal(reload.api.pendingConversationSend().original,reply);assert.equal(restoredDrafts.get(staged.id).text,reply);
+  assert.equal(posts(reload).length,0,'reload is query-only, never the automatic Reply again');
+  assert.ok(reload.server.calls.some(c=>c.url.includes('messageUuid='+next.messageUuid)));
+  assert.equal(posts(f).filter(c=>c.body.messageUuid===first.messageUuid).length,1);
+  assert.equal(posts(f).filter(c=>c.body.messageUuid===next.messageUuid).length,1);
+});
+test('U53 I1 a receipt read for A already in flight cannot replace newer uncertain Reply B',async()=>{
+  const f=setup();f.box.value='  Exact A before old receipt Ω  ';f.api.draftChanged();f.api.saveDraft();const drafts=withDrafts(f);
+  let finishPost;f.server.afterPost=()=>new Promise(resolve=>{finishPost=resolve;});
+  const sending=f.api.send();await until(()=>finishPost);const first=f.api.state.claudeSend;
+  const originalReceipt={...f.server.receipts.get(first.messageUuid)},transport=f.ctx.fetch;let finishRead;
+  f.ctx.fetch=(url,opts)=>url.includes('/api/claude/receipt?')&&url.includes(first.messageUuid)
+    ?new Promise(resolve=>{finishRead=()=>resolve(f.server.response(f.server.env({receipt:originalReceipt})));}):transport(url,opts);
+  const staged=drafts.stage('  New uncertain Reply B 雪\nexact remaining words  '),automatic=f.api.send(staged.id,true),poll=f.api.pollClaudeManager();
+  await until(()=>finishRead);f.server.afterPost=()=>{throw Error('Scheduled B response loss');};ack(f);finishPost();await sending;await automatic;
+  assert.equal(posts(f).length,2);const next=f.api.state.claudeSend;assert.notEqual(next.messageUuid,first.messageUuid);
+  assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);finishRead();await poll;
+  const saved=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+f.t.executionId+'/1'));
+  assert.equal(saved.messageUuid,next.messageUuid,'a stale receipt writer must not replace B');assert.equal(saved.original,staged.text);
+  assert.equal(f.api.state.claudeSend.messageUuid,next.messageUuid);assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);
+  assert.equal(drafts.get(staged.id).text,staged.text);assert.equal(saved.released,undefined);
+  const reload=setup({storage:f.storage});reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(posts(reload).length,0);assert.equal(posts(f).length,2);
+});
+for (const ending of ['ACK','transport error']) test('U53 I1 another desktop tab release survives late '+ending+' for the same UUID',async()=>{
+  const a=setup(),original='  Exact released original 😀\nsecond paragraph Ω  ';
+  a.box.value=original;a.api.draftChanged();a.api.saveDraft();let finish;
+  a.server.afterPost=()=>new Promise(resolve=>{finish=resolve;});a.server.losePost=ending==='transport error';
+  const sending=a.api.send();await until(()=>finish);const first=a.api.state.claudeSend;
+  const b=setup({storage:a.storage});b.api.initializeClaudeJournal();await b.api.releaseClaudeSend();
+  const slot=a.api.K.claudeSend+':'+a.t.executionId+'/1',released=JSON.parse(a.storage.get(slot)).released;
+  assert.ok(released);assert.equal(b.api.pendingConversationSend(),null);
+  if (ending==='ACK') ack(a);finish();await sending;
+  const saved=JSON.parse(a.storage.get(slot));assert.deepEqual(saved.released,released);
+  assert.equal(saved.messageUuid,first.messageUuid);assert.equal(saved.original,original);assert.equal(saved.submitted,original.trim());
+  if (ending==='ACK') assert.equal(saved.receipt.acknowledged,true,'late exact receipt is retained');
+  assert.equal(a.box.value,original,'stale in-memory disposition cannot authorize clearing released words');
+  assert.equal(a.api.pendingConversationSend(),null);assert.ok(a.api.state.claudeSend.released);
+  const reload=setup({storage:a.storage});reload.box.value=original;reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.box.value,original);assert.equal(reload.api.pendingConversationSend(),null);assert.equal(posts(reload).length,0);
+  assert.equal(posts(a).length,1);assert.equal(posts(b).length,0);
+});
+for (const ending of ['ACK','transport error']) test('U53 I1 stale desktop '+ending+' adopts another tab newer uncertain UUID in storage AND local selection',async()=>{
+  const a=setup(),aText='  Originating A words 😀\nparagraph Ω  ',bText='  Other tab B exact words 雪\nparagraph β  ';
+  a.box.value=aText;a.api.draftChanged();a.api.saveDraft();let finish;
+  a.server.afterPost=()=>new Promise(resolve=>{finish=resolve;});a.server.losePost=ending==='transport error';
+  const sending=a.api.send();await until(()=>finish);const first=a.api.state.claudeSend;
+  const b=setup({storage:a.storage});b.api.initializeClaudeJournal();await b.api.releaseClaudeSend();
+  b.box.value=bText;b.api.draftChanged();b.api.saveDraft();b.server.losePost=true;await b.api.send();const next=b.api.state.claudeSend;
+  assert.notEqual(next.messageUuid,first.messageUuid);assert.equal(b.api.pendingConversationSend().messageUuid,next.messageUuid);
+  if(ending==='ACK')ack(a);finish();await sending;
+  const saved=JSON.parse(a.storage.get(a.api.K.claudeSend+':'+a.t.executionId+'/1'));
+  assert.equal(saved.messageUuid,next.messageUuid,'an older tab cannot overwrite the newer stored UUID');
+  assert.equal(a.api.state.claudeSends.get(a.t.executionId+'/1').messageUuid,next.messageUuid,'the local map adopts the current stored UUID');
+  assert.equal(a.api.state.claudeSend.messageUuid,next.messageUuid,'the selected record adopts it too');
+  assert.equal(a.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(saved.original,bText);assert.equal(saved.submitted,bText.trim());
+  assert.equal(saved.released,undefined);assert.equal(a.box.value,aText);assert.equal(a.storage.get(a.api.K.draft),bText);
+  const reload=setup({storage:a.storage});reload.box.value=bText;reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(reload.box.value,bText);assert.equal(posts(reload).length,0);
+  assert.equal(posts(a).length,1);assert.equal(posts(b).length,1);
+});
 test('native model/thinking badge uses verified effective readback, never requested controls as applied',async()=>{
   const f=setup();f.server.live.setting_control_state='applied';await f.api.pollClaudeManager();
   assert.equal(f.el('claude-effective').textContent,'claude-sonnet-5-5 · thinking high · applied');

@@ -1703,14 +1703,18 @@ function renderOpenCodeManager(fresh=false) {
 //   id=opc-pane@releaseOpenCodeSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing OpenCode checked-release callback moved into one named owner: its beside-Send button explains exact operation/native identity and reason before the shared journal records only a local release, retaining originals/receipts without host cancellation or resend.,
+//   comment=Explains the exact held OpenCode operation and durably releases it, retiring only its matching page-local in-flight Send owner before repaint wakes Reply. The HTTP observation may remain outstanding; originals/receipts remain without cancellation or resend.,
 // ]
 async function releaseOpenCodeSend() {
   const api=openCodeManagerApi(), op=api.pending(state.ocManagerTarget); if (!op) return;
   if (!await opcStatusToast.confirmHeldSend({identity:'OpenCode · '+(state.ocManager?.title || op.intent.target.sessionId)+
       ' · '+op.intent.target.sessionId+' · operation '+op.operationId+(op.nativeId ? ' · message '+op.nativeId : ''),
       reason:op.error || op.receipt?.detail || op.receipt?.state || 'Delivery receipt unresolved.'})) return;
-  try { api.release(op); status('OpenCode local Send hold released after your check · original and receipts retained; never resent; host work is not cancelled','info'); renderTarget(); }
+  try {
+    api.release(op);
+    if (state.sending?.operationId === op.operationId) state.sending=false;
+    status('OpenCode local Send hold released after your check · original and receipts retained; never resent; host work is not cancelled','info'); renderTarget();
+  }
   catch (e) { status('Release not recorded: '+e.message+' · original retained','err'); }
 }
 // @beacon[
@@ -1745,7 +1749,7 @@ function applyOpenCodeSendReceipt(record) {
 //   id=opc-pane@sendOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop direct OpenCode Manager Send journals complete original/submitted/target/native id before one steer POST; local failures after preparation use the shared journal's notSent disposition, while execute owns the actual transport witness and query-only uncertainty. Busy/unknown context never refuse. Exact receipt plus unchanged draft alone clears; checked release keeps late evidence without clearing.,
+//   comment=Desktop OpenCode Send journals full words/target/native id before one execute, whose transport witness owns non-send versus uncertainty. Its page-local in-flight identity retires on checked release; late response/error/finally retain A evidence without clearing released words or retiring a newer Send B. Normal exact ACK clears only its unchanged draft.,
 // ]
 async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null) {
   const api=openCodeManagerApi(), original=draftText(id) ?? '';
@@ -1758,31 +1762,34 @@ async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null) {
   if (prior) { prior=await api.poll(prior); applyOpenCodeSendReceipt(prior); if (api.pending(target)) return status(draftWho(id)+'This OpenCode Send is uncertain; query its receipt or use I checked — release it. Nothing resent.','info'); }
   // The page's saved draft is the box's; a draft sent from the background is already stored as itself.
   let draftSaved=true; if (!drafts || id === drafts.activeId()) { clearTimeout(draftTimer); draftSaved=saveDraft(); }
-  state.sending=true; renderTarget();
+  const flight={operationId:null}; state.sending=flight; renderTarget();
   let executing=false, record;
   try {
     const observed=await api.validate(target.sessionId);
     if (!api.same(observed.target,target) || !sameRefineTarget(frozen,true) || draftText(id) !== original) throw new Error('Manager or draft changed; nothing sent');
     record=await api.begin('send',{target,original,submitted:original.trim(),delivery:'steer'},
       {frozen,savedTarget:ls.get(K.managerTarget),savedDraft:ls.get(K.managerDraft),draftSaveFailed:!draftSaved});
+    flight.operationId=record.operationId;
     if (!sameRefineTarget(frozen,true) || draftText(id) !== original) throw new Error('Manager or draft changed before POST; not sent');
     drafts?.mark(id,'sending'); renderTarget();
     executing=true;
     const result=await api.execute(record);
-    if (result.notSent) { drafts?.mark(id,'failed','Not sent: '+result.notSent.reason); return status(draftWho(id)+'OpenCode not sent: '+result.notSent.reason+' · draft and original retained','err'); }
     if (result.releasedAt) return;
+    if (result.notSent) { drafts?.mark(id,'failed','Not sent: '+result.notSent.reason); return status(draftWho(id)+'OpenCode not sent: '+result.notSent.reason+' · draft and original retained','err'); }
     if (api.acknowledged(result)) applyOpenCodeSendReceipt(result);
     // Accepted or prepared is waiting for its evidence (the box shows it on its way); anything else is Dan's to see.
     else status(draftWho(id)+'OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId,
       ['accepted','prepared'].includes(result.receipt?.state));
   } catch (e) {
     if (!executing) {
-      if (record) try { api.notSent(record,e.message); } catch (_) { /* keep the original journal and visible words */ }
+      if (record) try { record=api.notSent(record,e.message); } catch (_) { /* keep the original journal and visible words */ }
+      if (record?.releasedAt || state.sending !== flight) return;
       drafts?.mark(id,'failed','OpenCode not sent: '+e.message);
     }
+    if (state.sending !== flight) return;
     status(draftWho(id)+'OpenCode '+(!executing ? 'not sent: ' : 'Send: ')+e.message+' · draft retained; original kept in any saved intent','err');
   }
-  finally { state.sending=false; renderTarget(); }
+  finally { if (state.sending === flight) state.sending=false; renderTarget(); }
 }
 // @beacon[
 //   id=opc-pane@controlOpenCodeManager,
@@ -2180,7 +2187,7 @@ function openingNotSent(text, why, kind='err', label='First message not sent') {
 //   id=opc-pane@sendOpening,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The first message of a ＋ New Manager / ↳ launch: one journaled host Send of the given text (never the draft) to the adopted Claude Manager; its replay ACK clears nothing, an uncertain reply is query-only and a refusal returns a Sendable draft, using a separate chip when Dan's draft is nonempty.,
+//   comment=The first message of a ＋ New Manager / ↳ launch explicitly begins a new UUID in the native journal slot before one host Send of the given text, never the draft. Its ACK clears nothing; uncertainty is query-only and refusal returns Sendable words on a separate chip when needed.,
 // ]
 async function sendOpening(t, text) {
   if (!isClaudeManager(t) || state.sending || state.refineAbort || state.claudeControlSending || state.claudeJournalError || pendingConversationSend(t))
@@ -2190,7 +2197,7 @@ async function sendOpening(t, text) {
   try {
     op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:text,submitted:text.trim(),at:Date.now(),
       frozen:freezeRefineTarget(),acknowledged:false,uncertain:true,opening:true,handledAck:true};
-    saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
+    saveClaudeJournal(K.claudeSend,op,true); state.claudeSend = op;
     const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:op.original,submitted:op.submitted});
     applyClaudeSendReceipt(op,result);
     status('First message sent to '+t.title+' · '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ? 'durably accepted' :
@@ -2284,7 +2291,12 @@ async function adoptLaunchedManager() {
 function claudeOperationKey(t) { return t?.executionId+'/'+t?.generation; }
 function journalMap(key) { return key === K.claudeSend ? state.claudeSends : state.claudeControls; }
 function rememberClaudeJournals() {
-  if (state.claudeSend?.target) state.claudeSends.set(claudeOperationKey(state.claudeSend.target),state.claudeSend);
+  if (state.claudeSend?.target) {
+    const slot=claudeOperationKey(state.claudeSend.target);
+    // The map owns the current UUID in this slot; an older continuation cannot reselect itself.
+    if (!state.claudeSends.has(slot)) state.claudeSends.set(slot,state.claudeSend);
+    state.claudeSend=state.claudeSends.get(slot);
+  }
   if (state.claudeControl?.target) state.claudeControls.set(claudeOperationKey(state.claudeControl.target),state.claudeControl);
 }
 function selectClaudeJournals(t) {
@@ -2320,17 +2332,24 @@ function stuckClaudeSend(t = state.claudeTarget) { return pendingConversationSen
 //   id=opc-pane@releaseClaudeSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The held-Send button beside Send opens the shared identity/reason/consequence explanation, then records Dan's I checked release on this exact journal entry; originals and receipt evidence stay, no host cancellation or resend. No age threshold or dependency on the outstanding HTTP request finishing.,
+//   comment=Explains the exact held UUID and records its checked local release against the latest stored entry; an ACK or newer Send during the explanation stays current. Originals and receipt evidence remain, without host cancellation or resend.,
 // ]
 async function releaseClaudeSend() {
-  const op = stuckClaudeSend();
+  let op = stuckClaudeSend();
   if (!op) return status('No unresolved Send holds this conversation','info');
   if (!await opcStatusToast.confirmHeldSend({identity:'Claude · '+op.target.title+' · '+op.target.executionId+
       ' / g'+op.target.generation+' · message '+op.messageUuid,reason:op.note || 'Delivery receipt unresolved.'})) return;
-  op.released = {at:new Date().toISOString(), by:'operator', note:op.note || null};
-  op.note = (op.note ? op.note+' · ' : '')+'released by Dan after checking (never resent)';
-  try { saveClaudeJournal(K.claudeSend, op); }
-  catch (e) { delete op.released; return status('Release not recorded: '+e.message+' · the Send still holds; save the original externally','err'); }
+  // The explanation names A, not its reusable execution/generation slot. If A settled and
+  // Reply B now owns that slot, A needs no further disposition and B must remain untouched.
+  try {
+    const latest=readClaudeJournals(K.claudeSend).get(claudeOperationKey(op.target));
+    if (latest && latest.messageUuid !== op.messageUuid) { saveClaudeJournal(K.claudeSend,op); renderTarget(); return; }
+    op={...op,...latest};
+    op.released = {at:new Date().toISOString(), by:'operator', note:op.note || null};
+    op.note = (op.note ? op.note+' · ' : '')+'released by Dan after checking (never resent)';
+    if (!saveClaudeJournal(K.claudeSend, op)) { renderTarget(); return; }
+  }
+  catch (e) { return status('Release not recorded: '+e.message+' · the Send still holds; save the original externally','err'); }
   status('Released the local hold for message '+op.messageUuid.slice(0,8)+' · original and receipts retained; never resent; host work is not cancelled','ok');
   renderTarget();
 }
@@ -2444,13 +2463,23 @@ function readClaudeJournals(key) {
 //   id=opc-pane@saveClaudeJournal,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Saves and reads back a bounded execution/generation journal; validates and merges the latest stored references with local/legacy slots so alternating tabs retain each other's recovery; corrupt references still refuse before Send.,
+//   comment=Saves/readbacks bounded execution/generation journals and merged reference inventories. Only a new Send may replace a slot's UUID; stale updates adopt the current slot instead. Same-UUID checked release and handled ACK survive later writers in storage and the selected local map.,
 // ]
-function saveClaudeJournal(key, value) {
+function saveClaudeJournal(key, value, newSend=false) {
   const slot = claudeOperationKey(value.target), storageKey = key+':'+slot;
+  const map = journalMap(key), stored = readClaudeJournals(key);
+  if (key === K.claudeSend) {
+    const prior=stored.get(slot) || map.get(slot);
+    if (prior && prior.messageUuid !== value.messageUuid && !newSend) {
+      map.set(slot,prior);
+      if (claudeOperationKey(state.claudeSend?.target) === slot) state.claudeSend=prior;
+      return null; // An already-settled older UUID need not displace the newer recovery entry.
+    }
+    if (prior?.messageUuid === value.messageUuid) Object.assign(value,
+      prior.released ? {released:prior.released} : {}, prior.handledAck ? {handledAck:true} : {});
+  }
   const encoded = JSON.stringify(value);
   if (encoded.length*2 + (!value.receipt ? 16384 : 0) > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
-  const map = journalMap(key), stored = readClaudeJournals(key);
   const merged = new Map([...stored,...map]);
   const slots = [...new Set([...merged.keys(),slot])];
   const index = JSON.stringify({schemaVersion:2,slots});
@@ -2465,6 +2494,8 @@ function saveClaudeJournal(key, value) {
   if (ls.get(storageKey) !== encoded) throw new Error('native operation journal readback failed');
   ls.set(key,index); if (ls.get(key) !== index) throw new Error('native journal index readback failed');
   map.set(slot,value);
+  if (key === K.claudeSend && claudeOperationKey(state.claudeSend?.target) === slot) state.claudeSend=value;
+  return value;
 }
 function initializeClaudeJournal() {
   try {
@@ -2691,8 +2722,8 @@ function applyClaudeSendReceipt(op, data) {
     queued ? 'queued: Claude Code hands it to the Manager at its next tool step' : 'durably accepted; awaiting exact replay ACK';
   // A response already in flight may finish after Dan released the local hold. Keep its exact
   // evidence, but release is never permission for that old response to clear the draft.
+  if (!saveClaudeJournal(K.claudeSend, op)) return;
   if (op.released) { op.note += ' · local hold released by Dan; original retained, never resent'; saveClaudeJournal(K.claudeSend,op); return; }
-  saveClaudeJournal(K.claudeSend, op);
   // Durable acceptance is confirming evidence: an "uncertain" line about this Send gives way. Waiting and queued are routine
   // (quiet: Status messages, no toast; the box shows the Send on its way).
   if (!op.acknowledged) resolveStatus('send:'+op.messageUuid, queued ?
@@ -2732,7 +2763,7 @@ function applyClaudeSendReceipt(op, data) {
 //   id=opc-pane@pollClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Reconciles durable caller IDs and pending launches without semantic retries, dispatching selected OpenCode Managers to their own observation adapter; native settings and exact-generation journals retain their original behavior.,
+//   comment=Reconciles durable caller IDs query-only and dispatches OpenCode observation to its adapter. Native receipt/error continuations retain the current slot UUID and stored checked disposition; ordinary receipt repaint still wakes staged Reply.,
 // ]
 async function pollClaudeManager() {
   await adoptOpenCodeLaunch();
@@ -2766,7 +2797,8 @@ async function pollClaudeManager() {
     for (const op of state.claudeSends.values()) {
     if (op && !op.refused && !op.released && !op.receipt?.cancelled && (!op.receipt?.completed || !op.acknowledged)) {
       try { applyClaudeSendReceipt(op,await claudeRequest('/api/claude/receipt?'+claudeQuery(op.target,{messageUuid:op.messageUuid}))); }
-      catch (e) { op.uncertain = true; op.note = 'receipt observation failed: '+e.message+'; query only, never resend'; }
+      catch (e) { op.uncertain = true; op.note = 'receipt observation failed: '+e.message+'; query only, never resend';
+        try { saveClaudeJournal(K.claudeSend,op); } catch (_) { /* Preserve existing recovery and visible words. */ } }
     }
     }
     for (const control of state.claudeControls.values()) {
@@ -2826,7 +2858,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send flushes and journals the full original/UUID before one POST; sleeping targets reconnect and busy turns take a steer. A witness immediately at fetch invocation distinguishes proven local not-sent failures (durably non-holding through reload) from possibly-posted query-only outcomes. Frozen/rebound revisions and exact ACK guard the clear; released operations retain late evidence without clearing. Ordinary progress/success stays quiet, failures and uncertainty toast; no POST is repeated.,
+//   comment=Manager Send flushes/journals full original and a new UUID before one POST; sleeping targets reconnect and busy turns steer. Fetch invocation separates local non-send from query-only uncertainty. Receipt/error updates cannot replace a newer slot UUID or forget a stored release before draft handling; normal exact ACK stays quiet and no POST repeats.,
 // ]
 async function sendClaude(id = drafts ? drafts.activeId() : null) {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
@@ -2925,7 +2957,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null) {
     op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,at:Date.now(),
       frozen:rebound ? freezeRefineTarget(id) : frozen,acknowledged:false,uncertain:true,
       ...(!draftSaved ? {draftSaveFailed:true} : {}),...(steer ? {steer:true} : {})};
-    saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
+    saveClaudeJournal(K.claudeSend,op,true); state.claudeSend = op;
     // No awaits between the final revision check, journal readback and single semantic POST.
     (rebound ? reboundExact : original)();
     drafts?.mark(id, 'sending');
@@ -2952,7 +2984,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null) {
       op.refused = !posted || [400,403,404,405,409,413].includes(e.status); op.uncertain = !op.refused; op.error = e.message;
       op.note = !posted ? 'Not sent before transport: '+e.message+' · draft and original retained' :
         op.refused ? 'server refused; draft retained' : 'response uncertain; querying same UUID only, never resend';
-      try { saveClaudeJournal(K.claudeSend,op); } catch (_) {}
+      try { if (!saveClaudeJournal(K.claudeSend,op) || op.released) return; } catch (_) {}
     }
     if (!op || op.refused) drafts?.mark(id, 'failed', 'Not sent: ' + e.message);  // an uncertain reply stays → until its receipt
     if (e.reconnectRefused) status('Not sent — Claude would not reconnect '+(selected?.title || 'this Manager')+': '+e.message+

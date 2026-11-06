@@ -1,5 +1,6 @@
 const test=require('node:test'), assert=require('node:assert/strict');
 const {pane}=require('./pane-fixture.cjs');
+const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const A='ses_managerAAAA',B='ses_managerBBBB',W='ses_workerCCCCC';
 const model={providerID:'openai',id:'gpt-fixture',variant:'high'};
 const tick=async()=>{for(let i=0;i<8;i++)await new Promise(r=>setImmediate(r))};
@@ -61,6 +62,50 @@ test('delayed A receipt neither clears nor holds B; away/back target revisions r
 });
 test('edited-away-and-back text cannot clear on delayed native ACK',async()=>{
   const {f,server,draft,select}=setup({defer:true});await select();draft('same');const p=f.api.send();await tick();draft('other');draft('same');server.release();await p;assert.equal(f.box.value,'same');
+});
+for (const ending of ['ACK','transport error']) test('U53 I2 desktop release opens Send and RA&S before A HTTP finishes; late '+ending+' cannot retire B',async()=>{
+  const {f,server,draft,select}=setup({defer:true});await select();
+  const aText='  Released A exact words 😀\nparagraph Ω  ',bText='  New B exact words 雪\nparagraph β  ';
+  draft(aText);const a=f.api.send();await tick();const finishA=server.release,api=f.api.openCodeManagerApi(),target=f.api.state.ocManagerTarget;
+  const first=api.entries('send',target)[0];assert.ok(finishA);assert.equal(f.el('send-btn').disabled,true);
+  let finishPoll;server.receiptReply=(operationId,response)=>new Promise(resolve=>{finishPoll=()=>resolve(response(server.records.get(operationId)));});
+  const polling=f.api.pollOpenCodeManager();await tick();assert.ok(finishPoll);server.receiptReply=null;
+  await vm.runInContext('releaseOpenCodeSend()',f.ctx);
+  assert.ok(api.entries('send',target)[0].releasedAt);assert.equal(api.pending(target),null);
+  assert.equal(f.el('send-btn').disabled,false,'release must open Send while the HTTP promise still waits');
+  assert.equal(f.el('refine-send-btn').disabled,false);assert.equal(f.box.value,aText);
+  draft(bText);const b=f.api.send();await tick();const finishB=server.release,second=api.entries('send',target).find(r=>r.operationId!==first.operationId);
+  assert.ok(second);assert.notEqual(finishB,finishA);assert.equal(f.el('send-btn').disabled,true);assert.equal(f.el('refine-send-btn').disabled,true);
+  const owner=f.api.state.sending;
+  f.api.status('B owns current progress','info');finishPoll();await polling;
+  assert.equal(f.el('status').textContent,'B owns current progress');assert.equal(f.api.state.sending,owner);assert.equal(f.box.value,bText);
+  // Both old response and old error/poll/finally paths run while B's actual execute is still unresolved.
+  server.lose=ending==='transport error';finishA();await a;server.lose=false;
+  assert.equal(f.api.state.sending,owner,'A finally cannot retire the newer in-flight identity');
+  assert.equal(api.pending(target).operationId,second.operationId);assert.equal(f.el('send-btn').disabled,true);assert.equal(f.el('refine-send-btn').disabled,true);
+  assert.equal(f.box.value,bText);const retained=api.entries('send',target).find(r=>r.operationId===first.operationId);
+  assert.ok(retained.releasedAt);assert.equal(retained.receipt.acknowledged,true);assert.equal(retained.intent.original,aText);assert.equal(retained.intent.submitted,aText.trim());
+  assert.equal(api.entries('send',target).find(r=>r.operationId===second.operationId).intent.original,bText);
+  const reload=setup({storage:f.storage});reload.f.api.state.backend='claude';reload.f.api.state.ocManagerTarget=target;reload.f.box.value=bText;
+  assert.equal(reload.f.api.openCodeManagerApi().pending(target).operationId,second.operationId);
+  assert.equal(reload.server.calls.filter(c=>c.path==='/api/opencode/send').length,0);
+  finishB();await b;assert.equal(f.box.value,'');assert.equal(f.el('send-btn').disabled,false);
+  assert.equal(f.heldDialogs.length,1,'ordinary A and B Send ask no question');
+  for (const rec of [first,second]) assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send'&&c.body.operationId===rec.operationId).length,1);
+});
+test('U53 I2 desktop checked release wakes actual staged Reply once while A execute remains outstanding',async()=>{
+  const {f,server,draft,select}=setup({defer:true});await select();draft('  A stays released Ω  ');
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
+  const get=f.ctx.document.getElementById;f.ctx.document.getElementById=id=>id==='cancel-btn'?null:get(id);f.box.style.setProperty=()=>{};
+  vm.runInContext("drafts=opcDrafts.create({prefix:'pane_drafts_v1',page:state.pageEpoch});drafts.load(document.getElementById('transcript').value);shownDraft=drafts.activeId();this.fixtureDrafts=drafts;",f.ctx);
+  const a=f.api.send();await tick();const finishA=server.release,drafts=f.ctx.fixtureDrafts,reply='  Staged Reply B 雪  ',staged=drafts.stage(reply);
+  const b=f.api.send(staged.id,true);await tick();assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,1);
+  assert.match(drafts.get(staged.id).note,/Reply waiting/);
+  await vm.runInContext('releaseOpenCodeSend()',f.ctx);await tick();const finishB=server.release;
+  assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,2,'release repaint wakes Reply without resolving A');
+  f.api.renderTarget();f.api.renderTarget();await tick();assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,2);
+  finishA();await a;assert.equal(drafts.get(staged.id).text,reply);assert.equal(f.el('send-btn').disabled,true);
+  finishB();await b;assert.equal(drafts.live(staged.id).mark,'sent');assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,2);
 });
 test('lost reply and reload only query the saved operation; desktop reload never clears its draft',async()=>{
   const {f,server,draft,select}=setup({lose:true,missing:true});await select();draft('reload draft');await f.api.send();

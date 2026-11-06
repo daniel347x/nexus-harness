@@ -1520,7 +1520,10 @@ While a Send is held, **Release held Send…** is immediately clickable beside S
 directly below its action row), including after reload. It opens an explanation naming the exact
 operation/message, why it is held, and what release means; **I checked — release it** records your
 deliberate disposition after looking at the conversation. It removes only this browser's hold, does
-not cancel host work or resend anything, and keeps the exact original and receipts. A proven local
+not cancel host work or resend anything, and keeps the exact original and receipts. Checked
+release also retires that operation's page-local Send/RA&S hold while its HTTP observation
+is still outstanding. A new Send owns its own in-flight state; the released request's late response,
+error or completion cannot retire it or clear the released words. A proven local
 failure before the execute transport is invoked is instead recorded as **not sent**, with its reason;
 the draft/original stay and no unresolved hold returns on reload. Preparation's `/intent` request is
 not a Send. Exact native evidence can clear only the
@@ -1659,8 +1662,11 @@ outstanding request to finish. Its pop-up names the exact message/Manager, reaso
 then offers **I checked — release it**: your deliberate disposition after looking at the conversation,
 recorded on the journal entry (`released`). It removes only the local hold, never cancels host work
 or resends; the original stays in ↩ originals and its receipt line, and the next deliberate Send is a
-new message. Late receipt evidence stays retained without clearing a released draft. Old-target receipts
-remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
+new message. Late receipt evidence stays retained without clearing a released draft; receipt handlers
+reconcile the stored same-UUID disposition before draft handling, including a release from another tab.
+An explanation or receipt for an older UUID cannot replace a newer Send in the generation slot;
+staged Reply continues through the ordinary receipt/release repaint, without waiting for the explanation.
+Old-target receipts remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
 Use the host receipt/incident/raw log review in
 `docs/claude-headless-manager.md`. Preserve browser keys; no blanket storage clear or blind resend.
 
@@ -4568,8 +4574,11 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   no hold. While held, **Release held Send…** is immediately available as a thumb-sized button just
   below the action row. It opens the exact identity/reason and explains the consequence, then offers
   **I checked — release it** after you look at the conversation. This records only your local
-  disposition, preserving the original and receipts without cancelling host work or making a POST; any
-  later press of Send is a genuinely new message. Unreadable journal records are shown as
+disposition, preserving the original and receipts without cancelling host work or making a POST; any
+OpenCode Send/RA&S in-flight hold for that operation ends immediately, even if its HTTP reply still
+waits. A later Send keeps its own hold when the released request finishes. Another tab's native
+same-UUID release also survives late evidence without clearing the released draft. Any
+later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
 - **RA&S** (Refine or After ---, then Send) is for when you will send as soon as Refine returns: tap it,
   pick one of its two choices in the small menu that opens above the row (like ⋯'s; a tap elsewhere
@@ -5469,7 +5478,10 @@ production activation remain unperformed.
 `held-send` exercises both actual shells and both Manager backends: post-preparation draft/target
 movement, draft-mark and serialization failures, non-holding reload, query-only reply loss, and
 trusted desktop clicks/phone taps through the held-Send explanation and checked release (including
-a late ACK). Its Chrome device metrics are not a native iPhone/WebKit measurement.
+a late ACK and a same-UUID release from another actual page). It observes OpenCode Send/RA&S
+availability before the released HTTP request returns, then holds a distinct deliberate Send through
+the older request's completion. Node race cases also cover late transport errors and the existing
+staged Reply's once-only wake. Its Chrome device metrics are not a native iPhone/WebKit measurement.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     python_site=$(python3 -m site --user-site)              # keep installed test dependencies visible after isolating HOME

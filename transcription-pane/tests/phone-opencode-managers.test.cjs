@@ -94,6 +94,7 @@ function fakePane(){
       control.conflictNext=false;
       prompt(prior.intent.target.sessionId,{id:prior.nativeId,sessionID:prior.intent.target.sessionId,type:'user',
         delivery:prior.intent.delivery,text,payload:{text}});
+      if(control.afterSend) await control.afterSend(prior);
       if(control.lossSend){ control.lossSend=false; return reply(503,envelope({error:'lost reply'})); }
       return reply(200,envelope(enrich(prior)));
     }
@@ -116,6 +117,7 @@ function fakePane(){
     if(route==='/receipt'){
       calls.receipt++;
       const rec=ops.get(q.operationId);
+      if(control.afterReceipt) await control.afterReceipt(rec);
       return rec ? reply(200,envelope(enrich(rec))) : reply(404,envelope({error:'missing'}));
     }
     if(route==='/manager'){
@@ -260,12 +262,18 @@ test('guarded Refine context carries whole or explicit budgeted history and exac
 });
 
 // ---- the phone's own rules, loaded from the real m.js with a null DOM and its start() never run.
-function phoneRules(server){
-  const storage=new Storage(), requests=[];
+function phoneRules(server,{storage=new Storage(),dom=false}={}){
+  const requests=[],elements=new Map(),heldDialogs=[];
   const fetch=async(url,opts={})=>{ requests.push([String(url),opts.method || 'GET']); return server.handle(url,opts); };
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
-  ctx.document={getElementById:()=>null,addEventListener(){},createElement:()=>({style:{},dataset:{},classList:{toggle(){},add(){},remove(){}},append(){},replaceChildren(){},setAttribute(){},addEventListener(){}})};
+  const element=()=>({value:'',textContent:'',children:[],style:{setProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){}},
+    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},
+    addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},
+    scrollHeight:100,clientHeight:100,getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
+  const el=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
+  ctx.document={getElementById:id=>dom?el(id):null,addEventListener(){},createElement:element};
+  ctx.opcStatusToast={confirmHeldSend:async details=>{heldDialogs.push(details);return true;}};
   ctx.navigator={clipboard:{writeText:async()=>{}}};
   ctx.location={href:'http://pane.test/m',search:'',origin:'http://pane.test'};
   ctx.performance={now:()=>Date.now()};
@@ -274,8 +282,73 @@ function phoneRules(server){
   vm.runInContext(SHARED,ctx);
   vm.runInContext(ORDER,ctx);
   vm.runInContext(PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
-  return {ctx,api:ctx.__phone,storage,requests};
+  return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
 }
+
+const turn=()=>new Promise(resolve=>setImmediate(resolve));
+async function until(fn) { for(let i=0;i<100;i++){if(fn())return;await turn();}throw Error('Named phone ownership event was not reached'); }
+for(const ending of ['ACK','transport error']) test('U53 I2 actual phone adapter release opens Send and RA&S before A HTTP finishes; late '+ending+' cannot retire B',async()=>{
+  const server=fakePane(),f=phoneRules(server,{dom:true}),target=server.targetFor(SID_A),finishers=new Map();
+  f.api.state.target={...target,title:'Offline phone Manager'};f.api.state.selected=SID_A;
+  server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
+  const aText='  Released phone A 😀\nparagraph Ω  ',bText='  Phone B exact words 雪\nparagraph β  ';
+  f.el('draft').value=aText;const a=f.api.send();await until(()=>finishers.size===1);
+  const first=[...server.ops.values()][0],key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('release').children.length,1);
+  let finishPoll;server.control.afterReceipt=()=>{server.control.afterReceipt=null;return new Promise(resolve=>{finishPoll=resolve;});};
+  const polling=f.api.pollReceipts();await until(()=>finishPoll);
+  f.el('release').children[0].onclick();await until(()=>JSON.parse(f.storage.getItem(key(first.operationId))).releasedAt);
+  assert.equal(f.el('send').disabled,false,'the actual phone adapter must retire A before its HTTP observation returns');
+  assert.equal(f.el('refine-send').disabled,false);assert.equal(f.el('draft').value,aText);
+  f.el('draft').value=bText;f.api.state.draftRevision++;const b=f.api.send();await until(()=>finishers.size===2);
+  const second=[...server.ops.values()][1],owner=f.api.state.sending;
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);
+  f.el('status').textContent='B owns current progress';finishPoll();await polling;
+  assert.equal(f.el('status').textContent,'B owns current progress','late released A poll cannot replace B progress');
+  assert.equal(f.api.state.sending,owner);assert.equal(f.el('draft').value,bText);
+  if(ending==='ACK')finishers.get(first.operationId).resolve();else finishers.get(first.operationId).reject(Error('Scheduled old A transport loss'));
+  await a;
+  assert.equal(f.api.state.sending,owner,'A finally cannot retire B');
+  assert.equal(f.el('send').disabled,true);assert.equal(f.el('refine-send').disabled,true);assert.equal(f.el('draft').value,bText);
+  const saved=JSON.parse(f.storage.getItem(key(first.operationId)));
+  assert.ok(saved.releasedAt);assert.equal(saved.receipt.acknowledged,true);assert.equal(saved.intent.original,aText);assert.equal(saved.intent.submitted,aText.trim());
+  const pending=JSON.parse(f.storage.getItem(key(second.operationId)));assert.equal(pending.intent.original,bText);assert.equal(pending.releasedAt,undefined);
+  const recovered=new Storage();for(const [key,value] of f.storage.map)recovered.setItem(key,value);
+  const reload=phoneRules(server,{dom:true,storage:recovered});reload.api.state.target=target;reload.api.state.selected=SID_A;
+  reload.el('draft').value=bText;await reload.api.send();assert.equal(server.calls.send,2,'recovered B only queries; no duplicate POST');
+  finishers.get(second.operationId).resolve();await b;
+  assert.equal(f.el('draft').value,'');assert.equal(f.el('send').disabled,false);assert.equal(f.el('refine-send').disabled,false);
+  assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(server.calls.send,2);assert.equal(f.heldDialogs.length,1);
+});
+for(const ending of ['ACK','transport error']) test('U53 I1 actual native phone owner keeps another tab same-UUID release on late '+ending,async()=>{
+  const uuid='11111111-1111-4111-8111-111111111111',target={schemaVersion:1,backend:'claude',source:'host',role:'Manager',uuid,
+    executionId:'cc-'+uuid,generation:1,targetRef:'T'.repeat(32),title:'Offline native phone Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true}};
+  let finish;const posts=[],receipts=new Map(),env=x=>({schemaVersion:1,backend:'claude',...target,...x});
+  const response=x=>({ok:true,status:200,text:async()=>JSON.stringify(x)});
+  const server={handle:async(url,opts={})=>{
+    const body=opts.body?JSON.parse(opts.body):null;
+    if(url.startsWith('/api/claude/state?'))return response(env({liveState:{native_session_state:'idle',primary_turn_open:false}}));
+    if(url.startsWith('/api/claude/receipt?'))return response(env({receipt:receipts.get(new URLSearchParams(url.split('?')[1]).get('messageUuid'))||null}));
+    if(url==='/api/claude/send'){
+      posts.push(body);const receipt={execution_id:target.executionId,generation:1,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:false,status:'accepted'};
+      receipts.set(body.messageUuid,receipt);await new Promise((resolve,reject)=>{finish={resolve,reject};});return response(env({receipt}));
+    }
+    throw Error('No unmodelled native phone transport: '+url);
+  }};
+  const a=phoneRules(server,{dom:true}),text='  Same UUID phone original 😀\nparagraph Ω  ';
+  a.api.state.target=target;a.api.state.selected=target.executionId;a.el('draft').value=text;
+  const sending=a.api.send();await until(()=>finish);const first=posts[0],key='pane_m_v1:send:'+first.messageUuid;
+  const b=phoneRules(server,{dom:true,storage:a.storage});b.api.state.target=target;b.api.state.selected=target.executionId;b.el('draft').value=text;
+  await b.api.send();assert.equal(posts.length,1,'the second tab restores A and only queries its UUID');
+  await b.api.releaseSend(first.messageUuid);const released=JSON.parse(a.storage.getItem(key));assert.equal(released.state,'released');
+  if(ending==='ACK'){Object.assign(receipts.get(first.messageUuid),{acknowledged:true,status:'acknowledged'});finish.resolve();}else finish.reject(Error('Scheduled originating phone response loss'));
+  await sending;const saved=JSON.parse(a.storage.getItem(key));
+  assert.equal(saved.state,'released','late native evidence/catch cannot forget the durable checked disposition');assert.equal(saved.releasedAt,released.releasedAt);
+  assert.match(saved.note,/released/i);
+  assert.equal(saved.messageUuid,first.messageUuid);assert.equal(saved.original,text);assert.equal(saved.submitted,text.trim());
+  if(ending==='ACK')assert.equal(saved.receipt.acknowledged,true);
+  assert.equal(a.el('draft').value,text);assert.equal(a.api.state.journals.get(first.messageUuid).state,'released');assert.equal(posts.length,1);
+});
 
 test('the phone keys a target by backend + native id and never forges Claude execution/generation fields', ()=>{
   const server=fakePane(), {api}=phoneRules(server);
