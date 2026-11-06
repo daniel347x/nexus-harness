@@ -85,7 +85,8 @@ def test_live_need_birth_recovers_execution_end_before_certification(tmp_path, m
         if schedule == "known_to_checkpoint_carrier":
             assert birth_cursor == len(raw) and opened == [] and reads == [], "a carried positive proof needs no native reread"
         else:
-            assert birth_cursor == 0 and opened == [path] and sum(n for _, n in reads) == len(raw)
+            assert birth_cursor == len(raw) and opened == [path] and sum(n for _, n in reads) == len(raw)
+            assert not first_snapshot["native_checkpoint"].get("recovering"), "actual scoped recovery, not an unrelated EOF, completed the need"
     finally:
         source.finish(); carrier.finish()
         if reader is not None:
@@ -152,7 +153,8 @@ def test_recovered_live_need_survives_prune_certification_collection_and_reload(
         successor._load(); successor._tail_native(); successor._reduce()
         after_reload = live_row(successor, witness)
         assert recovered is not None and not recovered["unresolved"], "IPC recovery must recover the pruned positive end before EOF certification"
-        assert recovered_cursor == 0 and recovery_opened == [path] and recovery_bytes == len(raw)
+        assert recovered_cursor == len(raw) and recovery_opened == [path]
+        assert recovery_bytes == len(raw.splitlines(keepends=True)[1]), "the existing byte index rereads only the exact session witness"
         assert opened == [path, path], "one recovery read plus the real collector's ownership-header read"
         proof = proof_snapshot["resolutions"][0]
         assert proof["requires_source_ack"] and proof["event_id"] == end["event_id"]

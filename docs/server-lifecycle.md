@@ -85,13 +85,19 @@ This independent restart has no fleet-idle/quiet check and does not replace Open
 receives a reference to the **same SO_REUSEPORT-enabled kernel listener/accept queue** over a local Unix FD handoff
 before the old acceptor retires. Queued connections, incomplete HTTP headers, streams and pre-byte retry/backoff
 remain admitted; the old process finishes them **without a drain deadline**. Main keeps serving until its watcher
-requests listener shutdown, then drains accepted calls and FIFO-flushes its observer. An aborted queued accept or
+requests listener shutdown, freezes new foreign observation completion obligations, then drains accepted calls and
+the finite own observer FIFO. It persists an honest final snapshot and exits while the successor keeps accepting work;
+earlier unresolved/recovering needs and their witnesses transfer without inventing resolution or coverage. An aborted queued accept or
 another request's failed handler dispatch does not end unrelated admitted work or bypass that flush. No model timeout is changed.
 
 **The one installing transition is different:** an already-running legacy listener has no handoff capability and
 was not bound with SO_REUSEPORT. The script explicitly prints `legacy stop/start`; that one transition can interrupt
 existing calls as the old implementation did. After Manager activation, later restarts print `handoff`. Do not claim
-that the currently running proxy has the new behavior before that installation. A bind/capability failure constructs
+that the currently running proxy has the new behavior before that installation. Before a legacy replacement starts,
+the shell waits for the exact old task group and captured listener to release: a zombie leader or empty cmdline is
+not whole-incarnation exit. Newcomer readiness positively names its PID and listening socket; modern handoff keeps
+the incumbent's exact socket inode. A failed second launch after a real legacy stop reports **DOWN after stopping
+the old PID**, never “existing processes were not replaced.” An initial bind/capability failure constructs
 no observer and leaves the healthy old instance untouched; a modern listener without its FD broker is not silently
 replaced by a distinct competing accept queue. `start` remains idempotent; `stop` drains every tracked generation
 without escalation/deadline. `status` lists current/draining PIDs and real listeners; `/_proxy/status` reports the
@@ -102,10 +108,15 @@ writer's own unresolved rows, native checkpoint and positive foreign-resolution 
 `stream-unresolved.json` remains readable. Foreign rows are not re-owned by successors, so a stale adoption cannot
 resurrect a positively resolved original. Short snapshot I/O transactions give coherent acknowledgement/proof
 release; no lifetime persistence lock waits for an old drain. Checkpoint v3 binds exact needed exchange keys to
-their retained native witnesses. Birth-time immutable descriptors and conservative per-need cursor selection include
-current live-only open/unresolved rows, avoiding somebody else's advanced EOF. Newly discovered durable or live needs
-may rewind, never advance, a cursor before certification, recovering witnesses previously skipped or pruned.
-Legacy uncertified needs require a qualified off-path read once; subsequent certified restarts skip unchanged bytes.
+their retained native witnesses. Immutable birth descriptors freeze the primary tail before local forwarding;
+new foreign needs never rewind it. Exact usable certificates seed scoped recovery. Uncertified v1/v2/v3 or stalled
+old living peers require actual durable recovery, not their next checkpoint: cooperative native/recovery slices
+alternate with FIFO consumption. An ephemeral packed session-byte index scans an uncertified skipped prefix once,
+then rereads only needed session records (including cross-epoch execution ends); it retains offsets, not raw bytes.
+The separate `native_checkpoint.recovering` entries transfer unfinished bounds and explicit unavailability. They
+are not `needs` certificates, and a primary EOF cannot certify skipped/pruned witnesses. Subsequent certified
+restarts skip unchanged bytes. Reduction uses changed exchange/native scope indexes; unchanged authorities skip
+fact merges/proof scans, and unchanged durable state skips checkpoint construction and serialization.
 Each living original epoch separately serves its current immutable physical/retry cells on a process-local Unix
 observation socket until its admitted calls finish. The answering successor polls these endpoints off-path, outside
 snapshot transactions, and publishes all drainers' exact current upstream attempts/backoffs through ordinary status
@@ -127,7 +138,7 @@ writer PID is absent; a retired plugin generation, old mtime or “restart began
 Native read/checkpoint cycles hold shared cleanup leases; collection requires exclusive read exclusion and matching
 durable EOF coverage from **every live consuming proxy epoch**, including drainers. Unknown/legacy active readers
 keep evidence. A living proxy alone does not finish a native epoch or license collection. Unrelated byte EOF predating
-a newly final need is not its witness certificate. That candidate stays recoverable until off-path rewind/reduction
+a newly final need is not its witness certificate. That candidate stays recoverable until scoped off-path recovery/reduction
 durably carries the exact need/witness or positive proof; the same otherwise eligible raw epoch can then be deleted.
 Dead snapshot compaction
 applies positive exact-identity resolutions to source files durably before releasing their proof carriers; empty
@@ -159,9 +170,16 @@ a later prepared call of a settled existing session, usage and `/_proxy/status`;
 same listener inode while its old calls finish.
 The proxy's relay alone reads responses; its off-path observer writes usage and exact relay-ending facts.
 Unbound exchanges say `native step binding unavailable`; observation never interrupts, retries or replays work.
-After activation, verify `observation.worker_state` is `observing`; normal post-restart success should add no
+After activation, verify `observation.worker_state` is `observing` **and inspect progress**, not just liveness:
+`observation.progress` reports queued jobs/entity bytes, in-flight kind, oldest pending clock/age, offered/consumed
+counts and last-consumed clock. `native_catchup` and `recovering_needs` distinguish outstanding native/recovery
+work; an unparsed Responses row says semantic `pending`, not outside-route coverage. These are observation-only
+scalars with no automatic action or latency threshold. Normal post-restart success should add no
 observation line to info/boom/wait, while old unresolved endings retain their restart qualification. If the worker
-fails, `observation.worker_failure` and one proxy-log line give only exception type, fixed location and clock. The
+fails, `observation.worker_failure` and one proxy-log line give only exception type, fixed location and clock.
+A recoverable per-job exception instead leaves the worker running and publishes `observation.job_failure`
+(type, fixed job location, clock and cumulative count), also attributed through a source's live/durable writer.
+Neither retains an exception message, traceback or model content. The
 relay continues and stops feeding that failed consumer. Its live observation endpoint still exposes later exact
 physical endings through the successor while unrelated calls remain admitted; `observation.sources` and each
 affected row's `observer` attribute retain the failed source epoch/PID/type/location/clock. Unavailable observation

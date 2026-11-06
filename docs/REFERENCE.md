@@ -64,7 +64,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   the legacy `stream-unresolved.json` remains readable. Foreign rows stay with their original authority; exact typed
   resolution proofs survive until acknowledgement, never re-owning stale rows or replaying work. Snapshots use
   epoch-unique temporary files and short off-path I/O transactions, not a lifetime handoff lock. Shutdown drains the
-  FIFO before its final native tail/reduce/persist, with no arbitrary worker-join cutoff.
+  finite own FIFO before an honest final snapshot, with no arbitrary worker-join cutoff. Retirement stops adding
+  foreign completion obligations; unfinished earlier recovery transfers without holding exit behind successor traffic.
   The staged tap shares one process-native observer across plugin locations/module instances. Each location keeps
   its own metadata hook; headers identify the actual shared observer generation/hash/state. Disposing its subscriber
   context transfers the scoped subscription with shared session/step/gap state, not a second writer. Scalar intake
@@ -90,16 +91,26 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   through a successor) and one proxy-log
   JSON line name only the exception type, fixed worker location and failure clock, never an exception message,
   traceback, body or event. A legacy failure without these facts has an unknown cause, not a recoverable traceback.
+  Recoverable per-job errors instead publish `observation.job_failure` (type, fixed job location, clock and cumulative
+  count), without killing the worker or controlling work. `observation.progress` reports queued jobs/entity bytes,
+  in-flight kind, oldest pending clock/age, offered/consumed counts and the last-consumed clock; `native_catchup` and
+  `recovering_needs` distinguish native/recovery backlog from caught-up operation. Unparsed Responses say semantic
+  `pending`, never outside-route coverage. These scalars drive no automatic action or latency threshold.
   An unavailable live observation channel retains qualified last facts, not a healthy-empty view; durable final
   original authorities and positive acknowledgements supersede cached live projections. Quiet after a failed
   observer is not healthy-observer evidence. Healthy new work after a proxy restart prints no
   observation line; retained unresolved rows keep their restart/evidence qualification, and genuine unavailability
   still prints. Native file anomalies qualify their source generation, not every new session. Vanished source
   cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v3 carries source qualifications
-  plus exact needed-key/witness certificates. Birth-time snapshot descriptors and conservative certified cursors
-   prevent another consumer's EOF from skipping needed closed steps; current live-only needs participate before
-   certification too. New durable/live foreign needs can rewind, never advance, a cursor. Legacy uncertified needs/
-   unscoped byte codes get a qualified off-path read, not global sticky coverage.
+  plus exact needed-key/witness certificates. Immutable birth descriptors freeze the local primary tail before
+  forwarding; new foreign needs never rewind it. Exact usable certificates seed scoped recovery, while uncertified
+  old living peers recover actual durable evidence without waiting for their next checkpoint. Cooperative native/
+  recovery slices alternate with FIFO consumption; a packed ephemeral session-byte index scans skipped uncertified
+  prefixes once and rereads only needed session evidence, not unrelated history. `native_checkpoint.recovering`
+  carries unfinished bounds and explicit unavailability separately from certified `needs`; a primary EOF alone is
+  not their witness certificate. Changed-key/native-scope reduction and change-aware reconciliation avoid per-job
+  whole-history work; unchanged durable state skips checkpoint construction and serialization. Legacy unscoped byte
+  codes still require a qualified read, not global sticky coverage.
   Native retention runs **only immediately before `oc_payload_proxy.sh restart` starts its replacement**, never on
   an observer tick, ordinary start or stop: whole epochs older than seven days need dead native process owners,
   matching durable EOF coverage for every live consuming proxy epoch, and exclusive native-read exclusion. Unknown
@@ -114,7 +125,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   unproved eligibility reports fixed observation-only codes without refusing restart. This is not a hard disk cap or
   retention for usage/request logs. After one explicit installing `legacy stop/start`, proxy-only `restart` hands the
   same kernel listener/accept queue to the successor and drains old streams/backoffs without a deadline; status adds
-  answering `pid` and stable `listener_inode`. Until Manager installation, old live behavior is unchanged.
+  answering `pid` and stable `listener_inode`. Legacy replacement waits for the whole exact old task group and its
+  captured listener, not leader cmdline disappearance, then verifies positive newcomer readiness. If replacement
+  fails after that stop, the shell reports DOWN after stopping the old PID, not “existing processes were not replaced”;
+  an initial failed bind/capability leaves the healthy old owner untouched. Until Manager installation, old live behavior is unchanged.
 - `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
   Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
   For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of

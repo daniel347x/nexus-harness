@@ -163,7 +163,10 @@ def test_birth_cursor_requires_witness_coverage_for_every_inherited_obligation(t
     opened, reads = count_native_reads(monkeypatch, a.native_root)
     c = ObservationStore(a.state_dir, native_root=a.native_root, clock=a.clock)
     c._load()
-    assert c.native_files[path]["seq"] == 2, "A's unrelated seq-4 EOF does not certify B's seq-2 needed row"
+    assert c.native_files[path]["seq"] == 4, "foreign recovery does not rewind the primary tail"
+    c._persist()
+    assert not read_snapshot(c)["native_checkpoint"]["needs"]
+    assert read_snapshot(c)["native_checkpoint"]["recovering"], "unrelated EOF is not a needed-witness certificate"
     c._tail_native(); c._reduce(); c._persist()
     assert opened == [path] and sum(size for _, size in reads) == len(suffix)
     assert c.snapshot()["streams"] == []
@@ -172,12 +175,12 @@ def test_birth_cursor_requires_witness_coverage_for_every_inherited_obligation(t
     assert fresh.snapshot()["streams"] == []
 
 
-def test_late_foreign_obligation_rewinds_only_its_uncovered_suffix_after_memory_prune(tmp_path, monkeypatch):
+def test_late_foreign_obligation_recovers_only_its_uncovered_suffix_without_primary_rewind(tmp_path, monkeypatch):
     a, b, _, path, suffix = foreign_closed_schedule(tmp_path)
     opened, reads = count_native_reads(monkeypatch, a.native_root)
     assert a.native_files[path]["seq"] == 4 and a.native_events == {}
     a._sync_epochs()
-    assert a.native_files[path]["seq"] == 2, "a newly discovered source may rewind but never donate an advanced cursor"
+    assert a.native_files[path]["seq"] == 4, "a new obligation does not rewind the primary tail"
     a._tail_native(); a._reduce(); a._persist()
     assert opened == [path] and sum(size for _, size in reads) == len(suffix)
     assert a.snapshot()["streams"] == [] and read_snapshot(a)["resolutions"]

@@ -34,11 +34,14 @@ Proxy-code restart, after the one installing legacy stop/start, shares the SAME
 SO_REUSEPORT-enabled listening socket with its successor through a local Unix FD
 handoff. Keeping that socket alive preserves its accept queue even in the
 accept-EAGAIN/old-close race; two separately bound reuse-port queues do not.
-The retired process finishes every accepted stream/backoff without a deadline,
-then FIFO-flushes its independent observation epoch. Its separate content-free
+Retirement freezes new foreign observation obligations, but the original process
+finishes every accepted stream/backoff without a deadline, then its finite FIFO
+and an honest final snapshot. Unfinished foreign recovery can transfer without
+certifying it or waiting for a successor to stop admitting work. Its content-free
 observation endpoint keeps current retry/physical facts visible through the
 successor even if enrichment blocks or dies; status never joins that reader.
-No model timeout changes.
+Queue/progress/lag and fixed-location job errors qualify enrichment, independently
+of physical ending publication. No model timeout changes.
 
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
   cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
@@ -695,10 +698,10 @@ def receive_listener(pid, bind, port):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Obtains a cold or shared listener before its one off-path observer with code provenance and optional bounded evidence; TERM drains admitted calls indefinitely before the FIFO final observation flush.,
+#   comment=Obtains the cold or shared listener before its one observer; retirement freezes foreign completion obligations then drains admitted calls and backoffs indefinitely before the finite FIFO final snapshot and process exit.,
 # ]
 def main() -> int:
-    """Bind/receive first, then one observer with optional evidence; drain work without a deadline."""
+    """Bind first; freeze foreign obligations on retirement, drain admitted work and finish its FIFO."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("OC_PROXY_PORT", "4097")))
     ap.add_argument("--bind", default="127.0.0.1")
@@ -752,6 +755,7 @@ def main() -> int:
     if ready := os.environ.get("OC_PROXY_READY_FILE"):
         Path(ready).write_text(str(os.getpid()), encoding="ascii")
     srv.serve_forever(poll_interval=.05)  # main thread must remain responsive to process-directed TERM
+    OBSERVATION.retire()
     broker.stop()
     srv.drain()
     OBSERVATION.finish()  # only process retirement, after every accepted relay returned; no cutoff

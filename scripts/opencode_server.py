@@ -435,7 +435,8 @@ def ensure_service_settings() -> None:
 def restart_proxy(cfg: dict) -> None:
     """The payload proxy ([ap:NN279Q]) must be up before the first model call of any provider routed through it.
     Restart activates current proxy code via the shell's warm handoff and unbounded accepted-call drain.
-    The one installing transition from a legacy listener is explicitly stop/start; no native session action here."""
+    Legacy stop/start waits for whole-incarnation release and exact newcomer readiness.
+    Preserve the shell's actual unchanged-or-DOWN outcome on failure; no native session action here."""
     bases = [((p or {}).get('settings') or {}).get('baseURL', '') for p in (cfg.get('providers') or {}).values()]
     proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
     if not proxied:
@@ -445,7 +446,7 @@ def restart_proxy(cfg: dict) -> None:
     last = (r.stdout or r.stderr).strip().splitlines()
     print(f"Payload proxy ({len(proxied)} provider(s) routed): {last[-1] if last else 'no output'}", flush=True)
     if r.returncode != 0:
-        raise RuntimeError(f'payload proxy failed to start; every proxied provider would fail. See {proxy_sh}')
+        raise RuntimeError(f'payload proxy restart failed; see the lifecycle outcome above and {proxy_sh}')
 
 
 # @beacon[
