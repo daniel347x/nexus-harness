@@ -1489,7 +1489,7 @@ still-scheduled recovery is superseded. `--queue` instead watches in the script 
 own turn ends (`--max`, default 3000 s; exit 2 = still mid-turn, nothing sent; a worker also needs
 `--force`). Starting, closing, a settings readback or a recovery's `continue` in flight still
 withhold every message (a native retry inside the open turn does not: the steer is queued through it); an idle Claude worker is refused unless `--force`; a Manager conversation is reached only through
-`oc_steer --manager`, under the steering rules (`oc.sh managers --help`; a Conductor through bare `--manager`, the Manager on duty); a host
+`oc_steer --manager`, under the steering rules (`oc.sh managers --help`; any other session through bare `--manager`, the Manager on duty); a host
 started before the steer keeps the between-turns rule until its guarded restart. `oc_seal` counts every Claude session of the program on the host (its
 program label, or started by one of its sessions): running, background waits, a scheduled recovery,
 unknown ownership or a silent host block the seal. `oc_preflight` checks the host and the quota guard
