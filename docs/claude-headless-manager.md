@@ -413,10 +413,22 @@ receipt. Real checks above remain operator work; build/test workers never run th
 ### One weekly watch, Claude and ChatGPT
 
 The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
-and [ap:PMY39V] (ChatGPT). One background timer, judged cadence and remaining-room/burn check;
-recommendations are not hard thresholds. A Claude default switch uses
-`bash scripts/oc.sh claude_accounts use LABEL --json` in the same turn; keep timers, doorbells
-and healthy programs running and watch every account still in use.
+and [ap:PMY39V] (ChatGPT). First read `oc.sh managers`: the primary runs its own check-in and
+self-started quota loop only while **no selected watch has confirmed current coverage**.
+`Watch:` / JSON distinguishes the selected page from starting, covering, overdue, stopped or
+unknown health. A covering watch checks liveness and both providers; the primary keeps judgment
+and action. On the bridge's factual notice, re-read coverage, stop only your own timers (Claude
+`TaskStop`, OpenCode your own background shell), then acknowledge the current revision with
+`oc.sh timer --coverage-ack REV`. Fallback means check at once and restore your own cadence,
+not a fresh 45-minute delay; never revive `quota50.py`. Keep deliberately requested reminders
+and a faster stall loop under its own owner. A quiet healthy watch costs no primary turn.
+Timer/registration commands: [Watch coverage](REFERENCE.md#watch-coverage-and-the-primarys-check-in).
+
+Without confirmed watch coverage, use one background timer, judged cadence and remaining-room/burn
+check; recommendations are not hard thresholds. A Claude default switch uses
+`bash scripts/oc.sh claude_accounts use LABEL --json` in the same turn; keep doorbells and
+healthy programs running, keep your own quota timer only while no selected watch covers,
+and observe every account still in use.
 A GPT switch is `bash scripts/oc.sh chatgpt_accounts use LABEL`: it resolves the label through
 `~/.config/opencode-companion/chatgpt-accounts.json`, activates that saved login once, waits for the
 public available catalog to report `openai/gpt-6.1-sol-fast` in the service default Location, the

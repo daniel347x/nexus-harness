@@ -102,11 +102,12 @@ def test_idle_with_witnessed_timer_not_just_open_page_or_idle_process(tmp_path):
         await lab.arm()
         await lab.owner.advance()
         assert lab.owner.status()['covering'] and [c[0] for c in lab.calls] == ['cc-primary']
-        assert 'not a continuation' in lab.calls[0][2] and 'quota50.py' in lab.calls[0][2]
+        assert 'not a continuation' in lab.calls[0][2]
         lab.processes.clear()
         await lab.owner.advance()
         assert lab.owner.status()['health'] == 'unknown' and not lab.owner.status()['covering']
         assert len(lab.calls) == 2 and 'check programs' in lab.calls[-1][2]
+        assert 'quota50.py' in lab.calls[-1][2]
     run(scenario())
 
 
@@ -272,6 +273,43 @@ def test_opencode_primary_uses_existing_exact_id_transport(tmp_path):
     run(scenario())
 
 
+def test_busy_primary_admission_does_not_block_coverage_observation(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.page()
+        await lab.arm()
+        lock = lab.host.sessions['primary'].command_lock
+        await lock.acquire()
+        await lab.owner.advance()
+        assert not lab.calls
+        # While ready notice waits on this primary's private Send admission, the watch dies.
+        lab.records['cc-watch']['owner'] = 'gone'
+        await lab.owner.advance()
+        assert lab.owner.status()['health'] == 'stopped'
+        lock.release()
+        await asyncio.gather(*lab.owner.deliveries.values())
+        assert len(lab.calls) == 1 and 'check programs' in lab.calls[0][2]
+    run(scenario())
+
+
+def test_real_opencode_transport_retains_exact_id_and_body(monkeypatch, tmp_path):
+    import oc_client
+    lab = Lab(tmp_path)
+    calls = []
+    note = {'recipient': 'ses_primary', 'message_uuid': 'msg_exact', 'submitted': 'factual notice'}
+    def prompt(sid, text, **kw):
+        calls.append((sid, text, kw))
+        return 200, {'id': kw['id'], 'payload': {'text': text}}
+    monkeypatch.setattr(oc_client, 'oc_prompt', prompt)
+    monkeypatch.setattr(oc_client, 'prompt_evidence', lambda sid, mid: ('delivered',
+                        {'id': mid, 'type': 'user', 'content': [{'type': 'text', 'text': note['submitted']}]}))
+    async def scenario():
+        assert (await lab.owner.open_code('send', note))['submitted'] == note['submitted']
+        assert (await lab.owner.open_code('receipt', note))['delivered']
+    run(scenario())
+    assert calls == [('ses_primary', 'factual notice', {'delivery': 'steer', 'id': 'msg_exact'})]
+
+
 def test_corrupt_state_and_stale_observation_never_cover(tmp_path):
     lab = Lab(tmp_path)
     async def scenario():
@@ -307,7 +345,7 @@ def test_real_native_send_rechecks_coordination_after_command_lock(tmp_path):
         lock = asyncio.Lock()
         await lock.acquire()
         session = SimpleNamespace(command_lock=lock, store=store, sid='watch-target', generation=1,
-            record={'state': 'ready'}, process=SimpleNamespace(returncode=None), host=SimpleNamespace(),
+            record={'state': 'ready', 'execution_id': 'cc-watch-target'}, process=SimpleNamespace(returncode=None), host=SimpleNamespace(),
             pending=set(), infrastructure_error=None)
         checks = []
         async def check():

@@ -560,6 +560,14 @@ class Store:
             sql, args = sql + ' WHERE sid=?', (sid,)
         return [json.loads(row[0]) for row in self.db.execute(sql, args)]
 
+    def next_watch_revision(self):
+        """Monotonic ownership revisions survive a damaged projection; gaps are harmless, reuse is not."""
+        row = self.db.execute("SELECT value FROM meta WHERE key='watch_revision'").fetchone()
+        revision = int(row[0]) + 1 if row else 1
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('watch_revision', ?)", (str(revision),))
+        self.commit()
+        return revision
+
     def incidents(self, cursor=None, sid=None, limit=100):
         # The ONE feed uses ordinary durable cursors and therefore composes with replay/raw.
         seq = self.parse_cursor(cursor)

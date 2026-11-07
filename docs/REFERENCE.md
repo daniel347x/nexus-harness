@@ -417,6 +417,55 @@ exact creating-conversation id; the output says so. Unknown task targets/livenes
 inbox work and unavailable backend reads are explicit. A launch-only forklift bell does not watch its running program,
 and a program bell does not follow a successor Conductor. No restart required.
 
+## Watch coverage and the primary's check-in
+
+`oc.sh managers` keeps **page election** separate from **coverage**. The newest open
+`#mgr-watch` page is selected, even if it has no working conversation. Its `Watch:` / JSON
+`watch` projection reports `starting`, `covering`, `overdue`, `stopped` or `unknown`, plus
+`covering`, `owner`, `revision`, `last_check_at`, `next_wake_at`, `obligation` and exact notice
+receipts. Only **covering** transfers the primary's recurring check-in and self-started quota
+loop. An unreadable/stale bridge, a live process alone or an open page proves no coverage.
+
+- `oc.sh session sub --watch` publishes **starting**, never ready; the kind flags, page tags
+  and opening templates are unchanged. After its first completed liveness/quota sweep, the
+  watch starts **its own background shell**:
+  `oc.sh timer 50m --watch --session NNN-x --page "[ap:PAGE]" --label "watch"`.
+  The actual timer registers its process witness, conversation/generation, page, completed
+  check time and actual next wake deadline before sleeping. `--completed-at UNIX_SECONDS`
+  can supply the check time explicitly; otherwise invocation asserts the check just finished.
+- Each wake publishes checking progress; after the sweep, re-arm with the same explicit
+  mode and the cadence quota requires (for example `10m`). A long investigation can publish
+  `oc.sh timer --watch-progress --session NNN-x --page "[ap:PAGE]"` to extend progress by
+  10 minutes without claiming a completed sweep. Do not leave it indefinitely without progress.
+- A primary starts its own check-in only while programs need it and **no selected watch has
+  confirmed current coverage**: `oc.sh timer 45m --check-in --label "program check-in"`
+  in its own background shell. On completion this prints a truthful coverage instruction,
+  not hidden policy based on a label. Plain `oc.sh timer 45m --label "…"` and all other
+  ordinary timers retain their one-shot sleep/print behavior exactly. A completion still
+  wakes its owner; silence on stdout would not save a model turn.
+- The host's existing supervision observes at most once a minute, with 10 minutes beyond
+  a registered wake/progress deadline. It sends the **true current primary**, never the
+  inbox, a factual notice on takeover or fallback (close, proved loss, missing timer or
+  overdue wake). No current primary: retain the obligation for the next one. Quiet healthy
+  watching adds **no primary model turn**. This is not a general scheduler or automatic
+  Manager continuation; host/provider outages and a busy primary can delay checking.
+- On a notice or an old timer ring, re-read `oc.sh managers --json`. While covering, stop
+  **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your
+  own task; OpenCode: your own background shell). Let an active sweep finish. On fallback,
+  check programs and both providers' quota **at once**, using the retained last check, then
+  restore your own cadence under [ap:XLM018], not a fresh blind 45-minute delay. Never
+  revive `quota50.py`. Keep Dan's separately requested reminders and any deliberately
+  requested faster stall loop; that loop stays under its own owner.
+- After acting, the current primary runs `oc.sh timer --coverage-ack REV` with the current
+  revision from `managers --json`. The visible obligation persists until this action
+  acknowledgment: an exact transport receipt proves admission/delivery, not timer retirement
+  or a completed fallback check. Stale acknowledgments do nothing and tell you to re-read.
+- A watch that stands down or reaches its context limit stops **its own** task, then publishes
+  `oc.sh timer --watch-stop --session NNN-x --page "[ap:PAGE]"`. `session close NNN-x`
+  publishes closure after closing the page; it stops no process. Superseded registrations
+  cannot silently cover again when a newer page closes; a selected older watch needs a new
+  completed check and actual timer registration. Dan still closes the pages.
+
 ## Archive cut at a wave boundary
 
 `bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.

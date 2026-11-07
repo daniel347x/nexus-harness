@@ -42,6 +42,7 @@ class WatchCoordination:
         self.opencode = opencode or self.open_code
         self.task, self.next_observation, self.error = None, 0, None
         self.notice_error = None
+        self.deliveries = {}  # transient notice admissions, never per-session observation loops
         self.directory = None
 
     def load(self):
@@ -171,11 +172,11 @@ class WatchCoordination:
             if bound and bound != conversation:
                 raise ValueError('watch page belongs to a different conversation')
             if action == 'arm':
-                if (not finite(last_check_at) or not 0 <= now - last_check_at <= GRACE
+                if (not finite(last_check_at) or last_check_at > now
                         or not finite(next_wake_at) or not 0 < next_wake_at - now <= 7200
                         or not timer_id or not isinstance(timer, dict) or not timer.get('witness')
                         or self.witness(timer.get('pid')) != timer['witness']):
-                    raise ValueError('arm needs a recent completed check, actual timer process and future wake (at most 2 hours)')
+                    raise ValueError('arm needs a completed check, actual timer process and future wake (at most 2 hours)')
                 r = {'session': session, 'page': row['page_uuid'], 'phase': 'armed', 'conversation': conversation,
                      'generation': generation, 'last_check_at': last_check_at, 'next_wake_at': next_wake_at,
                      'timer_id': timer_id, 'timer': timer, 'updated_at': now}
@@ -236,7 +237,7 @@ class WatchCoordination:
             previous = unknown()
         signature = [chosen, health == 'covering', (r or {}).get('conversation'), (r or {}).get('generation')]
         changed = signature != previous.get('signature')
-        revision = previous.get('revision', 0) + int(changed)
+        revision = self.store.next_watch_revision() if changed else previous.get('revision', 0)
         target = managers.current_target(directory, primary=True)
         primary = (target.get('conversation') or {}).get('id')
         obligation = previous.get('obligation') if not changed else None
@@ -264,8 +265,9 @@ class WatchCoordination:
                 value = {**previous, 'health': 'unknown', 'covering': False, 'owner': 'primary',
                          'reason': self.error, 'observed_at': self.clock()}
                 if previous.get('covering'):
-                    value.update(revision=previous.get('revision', 0) + 1, signature=None,
-                                 obligation={'revision': previous.get('revision', 0) + 1,
+                    revision = self.store.next_watch_revision()
+                    value.update(revision=revision, signature=None,
+                                 obligation={'revision': revision,
                                              'action': 'check_now_restore_loop', 'primary': None})
                 self.save('watch_coverage', 'state', value)
             except Exception:
@@ -273,7 +275,8 @@ class WatchCoordination:
         # Retain old admitted receipts, but create only the current obligation for the current primary.
         try:
             for notice in self.store.records('watch_notices'):
-                await self.reconcile(notice)
+                if notice['status'] not in ('sent', 'uncertain'):
+                    await self.reconcile(notice)
             value = self.load()
             if not value.get('had_watch'):
                 return
@@ -291,8 +294,13 @@ class WatchCoordination:
                           'message_uuid': mid, 'status': 'pending', 'created_at': self.clock(),
                           'submitted': self.message(value)}
                 self.save('watch_notices', key, notice)
-            if notice['status'] not in ('sent', 'admitted', 'uncertain', 'superseded'):
-                await self.deliver(notice)
+            if notice['status'] not in ('sent', 'admitted', 'uncertain'):
+                running = self.deliveries.get(key)
+                if running is None or running.done():
+                    self.deliveries[key] = asyncio.create_task(self.deliver(notice))
+                    # Admission may await a busy primary's command lock or Workflowy readiness.
+                    # Never hold coverage observation behind that wait.
+                    await asyncio.sleep(0)
         except Exception as error:
             self.notice_error = type(error).__name__ + ': coverage notice pending'
 
@@ -317,7 +325,13 @@ class WatchCoordination:
         import oc_managers as managers
         directory = await self.reader()
         target = managers.current_target(directory, primary=True)
-        await self.observe(directory)
+        try:
+            await self.observe(directory)
+        except Exception:
+            # Unreadable coverage must not prevent its factual fallback notice. Never admit
+            # a positive takeover notice unless fresh observation still proves coverage.
+            if self.load().get('covering'):
+                return False
         value = self.load()
         return (not self.host.stopping and value['revision'] == notice['revision']
                 and (target.get('conversation') or {}).get('id') == notice['recipient'])
@@ -334,8 +348,9 @@ class WatchCoordination:
             if receipt.get('submitted') != notice['submitted']:
                 notice.update(status='uncertain', failure='exact notice body differs; never replay')
             else:
-                notice.update(status='sent' if receipt.get('acknowledged') or receipt.get('delivered') else 'admitted',
-                              receipt=receipt)
+                uncertain = receipt.get('status') in ('uncertain', 'cancelled', 'withheld')
+                delivered = any(receipt.get(k) for k in ('acknowledged', 'delivered', 'started', 'completed'))
+                notice.update(status='sent' if delivered else 'uncertain' if uncertain else 'admitted', receipt=receipt)
             self.save('watch_notices', notice['notice_id'], notice)
             return True
         return False
@@ -395,9 +410,10 @@ class WatchCoordination:
                 return None
             text = ((item.get('payload') or {}).get('text') if state == 'pending' else msg_text(item))
             return {'message_uuid': mid, 'submitted': text, 'delivered': state == 'delivered', 'native': item}
-        return await asyncio.to_thread(run)
+        return await asyncio.wait_for(asyncio.to_thread(run), 35)
 
     async def shutdown(self):
-        if self.task and not self.task.done():
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        tasks = [task for task in (self.task, *self.deliveries.values()) if task and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
