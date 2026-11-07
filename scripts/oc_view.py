@@ -35,6 +35,10 @@ Usage:
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
     oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
     oc.sh view "[ap:PROG]" -v --hint-file hint.txt  # same focus from UTF-8 text; - reads stdin
+                                                #   A Manager's FORK BOOM runs this from a fork of its conversation:
+                                                #   the hint is Dan's or implied by the discussion, inline or a file,
+                                                #   one boom or several, each with --no-modal > file, appended
+                                                #   byte-exact to the fork's 🍴 Result AP (node.append_note text_file)
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -1475,7 +1479,8 @@ def main(argv: list[str] | None = None) -> None:
                        help="focus the -v summary on a question or instructions, using the same context; also --json -v; "
                             "no effect without a summary; alternatively --hint-file PATH")
     hints.add_argument("--hint-file", metavar="PATH",
-                       help="same as --hint, read from a UTF-8 file (- for stdin); strips trailing newlines like shell substitution")
+                       help="same as --hint, read from a UTF-8 file (- for stdin); strips trailing newlines like shell substitution; "
+                            "how a Manager's fork boom passes a long hint")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",

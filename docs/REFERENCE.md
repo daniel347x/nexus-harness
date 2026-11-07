@@ -229,6 +229,9 @@ Alternatively, `--hint-file PATH` reads the same hint from a UTF-8 file (`-` rea
 newlines like `--hint "$(cat file)"`; the two flags are mutually exclusive. Empty or whitespace-only hints add no focus.
 Each hint has its own context/model/effort-keyed cache entry, separate from ordinary summaries. With no hint,
 the prompt, output and cache stay unchanged. The hint has no effect without a summary; `--no-summary` still wins.
+A Manager's **fork boom** (*Manager forks and forklifts*, below) runs the same command from a fork of its
+conversation: the hint is Dan's or implied by the discussion, inline or by `--hint-file`, one boom or several, each
+with `--no-modal` redirected to a file and appended byte-exact to the fork's result AP.
 
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
