@@ -601,6 +601,34 @@ def test_metadata_keeps_outside_domain_without_claiming_its_body_was_incorporate
     assert uid(90) in missing["uncertainSources"] and missing["changed"] is None
 
 
+@pytest.mark.parametrize("kind", ["registry-report", "actual-job"])
+def test_primary_record_ownership_is_distinct_from_discovery_and_metadata_incorporation(kind):
+    if kind == "registry-report":
+        rows, interface = program(1)
+        record = rows.pop()
+    else:
+        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
+        interface = {}
+        record = node(90, "JOB001", "Actual external job", "Assignment.\n\n## Result\nWork.\n", parent=999)
+    record.update(parent_id=uid(999), in_program=False)
+    before = S.select_sources([*rows, record], interface)
+    assert before["cut"]["nodes"][record["id"]]["inProgram"] is False
+    assert before["cut"]["nodes"][record["id"]]["programRecord"] is True
+    record["note"] += "A program continuation, not a new assignment.\n"
+    record["modified_at"] = NOW
+    observed = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, record]),
+                                          previous_cut=before["cut"], purpose_sources=before))
+    assert observed["changed"] is True and record["id"] in observed["changedSources"]
+    version = observed["cut"]["nodes"][record["id"]]
+    assert version["programRecord"] is True and version["inProgram"] is False
+    assert version["pending"] and not version["incorporated"] and version["fingerprint"] is None
+    missing = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows),
+                                         previous_cut=before["cut"], purpose_sources=before))
+    locator = next(item for item in missing["inventory"] if item["id"] == record["id"])
+    assert locator["programRecord"] is True and locator["inProgram"] is False
+    assert locator["pending"] and not locator["observed"] and record["id"] not in missing["cut"]["nodes"]
+
+
 def test_gather_injects_current_unreported_material_and_cut_message_ids():
     rows, interface = program(1)
     wf = FakeWF(rows)

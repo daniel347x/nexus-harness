@@ -523,6 +523,104 @@ def test_external_purpose_change_does_not_bypass_failed_attempt_hour(tmp_path, m
     assert refreshed["state"] == "ready" and refreshed["regather"] and len(case.calls["writer"]) == 1
 
 
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("record_kind", ["registry-report", "actual-quick-job-result", "actual-quick-job-partial"])
+def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypatch, mode, packet, record_kind):
+    continuation = "The implementation is integrated and ready for Dan to try."
+    if record_kind == "registry-report":
+        rows, _ = program(2)
+        rows[4]["note"] += "Older unchanged historical evidence.\n" * 5000
+        record, external = rows[-1], []
+    else:
+        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
+        record = node(90, "JOB001", "Actual quick job", "Assignment contract.\n\n## Result\nEarlier work.\n",
+                      parent=999, tags=["prog-result"])
+        external = [record]
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=external, age=100)
+    heading = "PARTIAL" if record_kind.endswith("partial") else "Result" if record_kind.endswith("result") else "Dated continuation"
+    # Meaningful work happens after the successful cut, while the report is
+    # live. Archival follows it; no immutable archive is edited by this fixture.
+    record["note"] += f"\n## {heading}\n{continuation}\n"
+    record["modified_at"] = NOW - 50
+    if record_kind == "registry-report":
+        case.rows = [source for source in case.rows if source["id"] != record["id"]]
+        record.update(parent_id=uid(888), archived=True, archive_file="fixture-only.json")
+        case.external.append(record)
+    shown, early, _ = observe_trigger(case)
+    assert shown["at"] == NOW - 100 and early.get("noGeneration")
+    assert case.calls == {"writer": [], "research": [], "quota": []}
+    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+
+    due_at = NOW + 3500  # exactly one hour after the prior successful generation
+    _, normal, wf = observe_trigger(case, now=due_at)
+    normal_entry = case.cache.load_entry(case.key)
+    normal_counts = {name: len(calls) for name, calls in case.calls.items()}
+    # The explicit-refresh control sees precisely the same source arrangement.
+    _, refreshed, _ = observe_trigger(case, now=due_at + 1, refresh=True)
+    assert refreshed["state"] == "ready" and refreshed["localPublished"]
+    assert len(case.calls["writer"]) == normal_counts["writer"] + 1
+    assert continuation in case.calls["writer"][-1]
+    print("DIRECT_PRIMARY_WITNESS " + json.dumps({
+        "record_kind": record_kind, "mode": mode, "packet": packet,
+        "normal_counts": normal_counts, "normal_no_generation": normal.get("noGeneration", False),
+        "normal_cut_preserved": normal_entry["cut"] == case.before["cut"],
+        "explicit_refresh_includes_record": continuation in case.calls["writer"][-1]}, sort_keys=True))
+    assert normal_counts["writer"] == normal_counts["quota"] == 1
+    assert normal_counts["research"] == int(mode == "research")
+    assert normal["state"] == "ready" and normal["localPublished"]
+    assert continuation in case.calls["writer"][0]
+    assert normal_entry["purposeFingerprint"] == case.before["purposeFingerprint"]
+    assert normal_entry["account"]["at"] == due_at
+    version = normal_entry["cut"]["nodes"][record["id"]]
+    assert version["inProgram"] is False and version["programRecord"] is True
+    assert version["incorporated"] and version["fingerprint"] != case.before["cut"]["nodes"][record["id"]]["fingerprint"]
+    assert version["modifiedAt"] == NOW - 50
+    assert any(verb == "read" and params["node_handle"] == record["name"].split()[0] for _, verb, params in wf.calls)
+    if record_kind == "registry-report":
+        assert normal["kind"] == "delta" and normal_entry["deltaCount"] == 2
+        assert normal_entry["lastFullAt"] == case.before["lastFullAt"]
+        assert "(archived)" in case.calls["writer"][0]
+    else:
+        assert normal["kind"] == "full" and not normal["regather"]
+        assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_path, monkeypatch, mode, packet):
+    rows, _ = program(2)
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows)
+    record = case.rows.pop()
+    record.update(parent_id=uid(888), archived=True, archive_file="fixture-only.json", modified_at=NOW)
+    case.external.append(record)
+    _, result, wf = observe_trigger(case)
+    assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
+    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    recovered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
+                                            delta=True, current=case.current))
+    assert recovered["changed"] is False
+    assert recovered["cut"]["nodes"][record["id"]]["programRecord"] is True
+    assert recovered["cut"]["nodes"][record["id"]]["inProgram"] is False
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("tag", ["prog-report", "prog-result"])
+def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_path, monkeypatch, mode, packet, tag):
+    rows, _ = program(1)
+    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
+    external = node(90, "EXTERN", "Another program's record", "Useful outside context, not this program's work.",
+                    parent=999, tags=[tag])
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=[external])
+    external.update(note="Changed unrelated record, still useful outside context.", modified_at=NOW)
+    _, result, wf = observe_trigger(case)
+    assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
+    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    gathered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
+                                           delta=True, current=case.current))
+    assert gathered["changed"] is False and external["note"] in gathered["text"]
+    assert gathered["cut"]["nodes"][uid(90)]["programRecord"] is False
+    assert gathered["cut"]["nodes"][uid(90)]["inProgram"] is False
+
+
 def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
     seed(cache, at=1000)
     run = requested(cache, json_mode=True)
