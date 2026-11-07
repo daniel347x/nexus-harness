@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
+import zlib
 
 import pytest
 
@@ -297,7 +298,7 @@ def test_t9_original_copies_are_complete_verified_and_never_extracted(copies, mo
 
 def test_filters_precede_body_reads_and_tool_counts_name_copies(copies, monkeypatch, capsys):
     reads, old = [], h.stored_turns
-    monkeypatch.setattr(h, 'stored_turns', lambda con, key: reads.append(key) or old(con, key))
+    monkeypatch.setattr(h, 'stored_turns', lambda con, key, **kwargs: reads.append(key) or old(con, key, **kwargs))
     assert run_search(monkeypatch, '--tools', '--agent', 'conductor', '--title', 'OC fixture') == 0
     out = capsys.readouterr().out
     assert reads == [OC] and 'Tool calls across 1 session(s) (0 live, 1 History, 0 full original):' in out
@@ -321,7 +322,7 @@ def test_one_readonly_history_connection_and_one_body_per_admitted_session(copie
         opened.append(path)
         return old_open(path, readonly=readonly)
     monkeypatch.setattr(h, 'open_archive', opening)
-    monkeypatch.setattr(h, 'stored_turns', lambda con, key: reads.append(key) or old_read(con, key))
+    monkeypatch.setattr(h, 'stored_turns', lambda con, key, **kwargs: reads.append(key) or old_read(con, key, **kwargs))
     assert run_search(monkeypatch, '--grep', 'phrase not in any copy') == 0
     assert len(opened) == 1 and sorted(reads) == sorted([CC, OC])
 
@@ -344,6 +345,77 @@ def test_readonly_archive_maps_existing_pages_without_losing_wal_or_snapshot(cop
         with pytest.raises(sqlite3.OperationalError, match='readonly'):
             con.execute('UPDATE sessions SET title=? WHERE key=?', ('must not write', OC))
         assert con.execute('PRAGMA table_info(sessions)').fetchall()
+    finally:
+        con.close()
+
+
+def test_literal_history_miss_skips_only_unrendered_work_after_validation(copies, monkeypatch, capsys):
+    validated, mapped, paths = [], [], []
+    valid, mapping, path = h.valid_turns, C.history_messages, h.original_path
+    monkeypatch.setattr(h, 'valid_turns', lambda turns: validated.append(len(turns)) or valid(turns))
+    monkeypatch.setattr(C, 'history_messages', lambda turns: mapped.append(len(turns)) or mapping(turns))
+    monkeypatch.setattr(h, 'original_path', lambda *args: paths.append(args[1]['key']) or path(*args))
+    copies.con.execute('UPDATE sessions SET archive_version=2 WHERE key=?', (OC,))
+    assert run_search(monkeypatch, '--grep', 'literal absent from this body', '--sid', OC) == 0
+    out = capsys.readouterr().out
+    assert len(validated) == 1 and not mapped and not paths
+    assert '0 hit(s)' in out and '0 live, 1 History, 0 full original' in out
+    assert '1 History cop(ies) predate archive version 3' in out and 'no thinking and no tool outputs' in out
+
+
+@pytest.mark.parametrize('fault', ['hash', 'shape', 'count', 'json', 'version', 'missing'])
+def test_literal_history_miss_still_reports_every_body_validation_error(copies, monkeypatch, capsys, fault):
+    put_original(copies, 'opencode')
+    if fault in ('shape', 'json'):
+        raw = b'[{"not":"turns"}]' if fault == 'shape' else b'not valid JSON'
+        copies.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), OC))
+        copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), OC))
+    elif fault == 'missing':
+        copies.con.execute('DELETE FROM bodies WHERE key=?', (OC,))
+    elif fault == 'version':
+        copies.con.execute('UPDATE sessions SET archive_version=99 WHERE key=?', (OC,))
+    else:
+        copies.con.execute('UPDATE sessions SET ' + ('body_sha256=?' if fault == 'hash' else 'turns=?') + ' WHERE key=?',
+                           ('wrong hash' if fault == 'hash' else 999, OC))
+    assert run_search(monkeypatch, '--grep', 'literal absent from this body', '--sid', OC) == 0
+    out = capsys.readouterr().out
+    reason = {'missing': 'body-missing', 'version': 'version-unknown'}.get(fault, 'body-corrupt')
+    assert 'out of 0 session(s) searched' in out and '1 conversation(s) could not be read' in out
+    assert OC + ': ' in out and reason in out and 'full original: on disk (--original)' in out
+
+
+@pytest.mark.parametrize('query,flags,index', [
+    ('mixed case', [], 1), ('mixed case', ['--case'], None), ('"quoted"', [], 2),
+    ('line\nbreak', [], 3), ('raw\\path', [], 4), ('雪', [], 5), ('kelvin', [], 6),
+    ('special', [], 7), ('istanbul', [], 8), ('mi.ed.*case', ['--regex'], 1)])
+def test_history_prefilter_preserves_escaped_unicode_case_regex_and_indexes(copies, monkeypatch, capsys,
+                                                                         query, flags, index):
+    texts = ['intro', 'PLAIN mixed Case', '"quoted"', 'line\nbreak', 'raw\\path', '雪', 'Kelvin', 'ſpecial', 'ıSTANBUL']
+    copies.sources.messages[SID] = [{'id': f'm-{n}', 'type': 'user', 'text': text, 'time': {'created': MS + n}}
+                                    for n, text in enumerate(texts)]
+    copies.sources.infos[0]['time']['updated'] += 1
+    copies.con.execute('UPDATE sessions SET pruned_at=NULL WHERE key=?', (OC,))
+    assert h.archive(copies.con, h.Selection(sessions={OC}), sources=copies.sources,
+                     telemetry=copies.telemetry)['archived'] == 1
+    copies.con.execute('UPDATE sessions SET pruned_at=? WHERE key=?', (MS, OC))
+    assert run_search(monkeypatch, '--grep', query, '--sid', OC, *flags) == 0
+    out = capsys.readouterr().out
+    assert '0 live, 1 History, 0 full original' in out
+    if index is None:
+        assert '0 hit(s)' in out
+    else:
+        assert f'#{index} ' in out and '· History\n' in out and "copy: History's reduced copy · trimmed" in out
+        assert len(C.conversation(SID)['messages']) == len(texts)
+
+
+def test_history_conversation_reads_its_session_row_only_once(copies):
+    queries = []
+    con = h.open_archive(h.oc_history_settings.load().archive_path, readonly=True)
+    try:
+        con.set_trace_callback(queries.append)
+        assert C.conversation(SID, _history=con, _live=False)['copy'] == 'History'
+        assert len([q for q in queries if q.startswith('SELECT * FROM sessions WHERE key=')]) == 1
+        assert len([q for q in queries if q.startswith('SELECT codec,body FROM bodies WHERE key=')]) == 1
     finally:
         con.close()
 

@@ -1548,9 +1548,14 @@ class BodyUnreadable(ValueError):
         super().__init__(reason)
 
 
-def stored_turns(con, key):
-    """Return the row and validated turns; the one agent-reader decoder, extracted from verified."""
-    row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
+def stored_turns(con, key, *, _row=None, _inspect_text=None):
+    """Return the row and validated turns through the one decoder, with every verifier check intact.
+
+    The router may reuse its row from the same read transaction and inspect the hash-checked JSON text
+    before parsing to narrow later search work. Neither private seam skips parsing, shape or count checks,
+    and the returned row/turns are unchanged, including on a literal miss.
+    """
+    row = _row if _row is not None else con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
     if row is None:
         raise BodyUnreadable('not-archived')
     stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
@@ -1564,6 +1569,8 @@ def stored_turns(con, key):
         raw = zlib.decompress(stored['body'])
         if hashlib.sha256(raw).hexdigest() != row['body_sha256']:
             raise BodyUnreadable('body-corrupt')
+        if _inspect_text is not None:
+            _inspect_text(raw)
         turns = json.loads(raw)
         if not valid_turns(turns) or len(turns) != row['turns']:
             raise BodyUnreadable('body-corrupt')

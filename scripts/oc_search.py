@@ -199,7 +199,8 @@ def _accounting():
 def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *, admitted=None, original=False,
              _history=_UNSET, accounting=None):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
-    A literal search narrows rows in SQL first (instr on the raw JSON); the position is still the true one."""
+    Literal searches prefilter JSON text before parsing searchable rows, without changing positions.
+    History still validates each whole admitted body once; proven misses skip only unrendered work."""
     import oc_history as history
     import oc_history_settings
     from oc_claude_view import conversation, CopyUnavailable
@@ -220,9 +221,11 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
             session = (admitted or {}).get(sid, {})
             try:
                 if sid.startswith('cc-'):
-                    read, rows = claude_rows(sid, original=original, _history=archive, _settings=settings)
+                    read, rows = claude_rows(sid, original=original, _history=archive, _settings=settings,
+                                             _prefilter=prefilter)
                 elif session.get('history'):
-                    read = conversation(sid, original=original, _history=archive, _settings=settings, _live=False)
+                    read = conversation(sid, original=original, _history=archive, _settings=settings, _live=False,
+                                        _prefilter=prefilter)
                     rows = [(m['type'], (m.get('time') or {}).get('created') or 0,
                              json.dumps(m, separators=(',', ':'))) for m in read['messages']]
                 else:
@@ -239,7 +242,7 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
             if read['copy'] == 'History' and read['row']['archive_version'] < 3:
                 accounting['older'] += 1
             for pos, (mtype, created, data) in enumerate(rows):
-                if prefilter is None or prefilter in data.lower():
+                if prefilter is None or '\\u' in data or re.search(re.escape(prefilter), data, re.IGNORECASE):
                     yield sid, pos, mtype, created, data
     finally:
         if owned and archive is not None:
@@ -281,7 +284,7 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
         if prefilter is not None and json.dumps(args.grep)[1:-1].lower() != prefilter:
             prefilter = None   # characters JSON escapes (quotes, newlines, non-ASCII) would not match the raw row
     if tool and prefilter is None and rx is None:
-        prefilter = f'"name":"{tool.lower()}"'
+        prefilter = '"name":' + json.dumps(tool).lower()
     order = sorted(admitted, key=lambda s: admitted[s]["created"] or 0)
     total, shown_sessions, per = 0, 0, collections.Counter()
     current = None

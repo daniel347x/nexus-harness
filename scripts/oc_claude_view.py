@@ -430,13 +430,15 @@ _UNSET = object()
 #   id=oc-claude-view@conversation,
 #   slice_labels=opc-basic,opc-claude-seats,opc-history,
 #   kind=ast,
-#   comment=The one read-only conversation router: live first then verified History turns, or live then in-memory verified full original then History with --original; every result names its copy, omissions and skipped-copy reasons. Internal search seams share one History connection without an index or cache.,
+#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Search shares one connection and row; a proven literal miss still validates the whole body but skips unrendered mapping and label stats. Ordinary reads and every emitted label retain copy limits and skipped-copy reasons; no index or cache.,
 # ]
-def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True):
+def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True, _prefilter=None):
     """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
 
     Search supplies its one read-only History connection and skips OpenCode's API for SQL-live sessions.
     Ordinary callers use only sid and original. A failed partial live read is discarded, never merged.
+    Its private literal-miss path returns no matches, but only after full body validation; no block can
+    use that path's unrendered label. Regex, case-sensitive, original and ordinary reads keep the full path.
     """
     sid = sid.split(':', 1)[1] if sid.startswith(('claude:', 'opencode:')) else sid
     key = ('claude:' if is_claude_id(sid) else 'opencode:') + sid
@@ -472,6 +474,23 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
         row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
         if row is None:
             raise CopyUnavailable('; '.join(notes + [f'History: {key}: not-archived', 'full original: no History row']))
+        turns, body_error, misses = None, None, []
+        def inspect_text(raw):
+            # A JSON Unicode escape can hide a literal character; let the parsed-message path decide.
+            # IGNORECASE is the actual matcher's rule, including Kelvin K, long s and dotted/dotless i.
+            try:
+                misses.append(b'\\u' not in raw and re.search(re.escape(_prefilter), raw.decode('utf-8'), re.IGNORECASE) is None)
+            except UnicodeError:
+                misses.append(False)
+        if not original:
+            try:
+                row, turns = history.stored_turns(con, key, _row=row,
+                    _inspect_text=inspect_text if _prefilter is not None else None)
+            except history.BodyUnreadable as error:
+                body_error = error
+            if body_error is None and misses and misses[0]:
+                return {'sid': sid, 'key': key, 'copy': 'History', 'messages': [],
+                        'label': 'History', 'notes': notes, 'row': dict(row)}
         path = history.original_path(settings, row)
         exists = path.is_file()
         unavailable = None
@@ -497,7 +516,10 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
                 unavailable = 'none on disk'
             notes.append('full original unavailable: ' + unavailable)
         try:
-            row, turns = history.stored_turns(con, key)
+            if body_error is not None:
+                raise body_error
+            if original:
+                row, turns = history.stored_turns(con, key, _row=row)
         except history.BodyUnreadable as error:
             raise CopyUnavailable('; '.join(notes + [f'History: {key}: {error.reason}',
                                   'full original: ' + ('on disk (--original)' if exists else 'none')])) from None
