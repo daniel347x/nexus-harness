@@ -59,3 +59,10 @@ def _no_live_account_selection(monkeypatch):
     monkeypatch.setattr(oc_backend, "selected_account", lambda: dict(oc_backend.DEFAULT_ACCOUNT))
     monkeypatch.setattr(oc_backend, "credentials_path", lambda account=None: Path(
         (account or oc_backend.DEFAULT_ACCOUNT).get("config_dir") or Path.home() / ".claude") / ".credentials.json")
+
+
+@pytest.fixture(autouse=True)
+def _no_live_quota_usage(monkeypatch):
+    """Admission tests inject entitlement, never read a real account's OAuth endpoint/cache."""
+    import oc_backend
+    monkeypatch.setattr(oc_backend, "_quota_usage", lambda account, now: {"ok": False})

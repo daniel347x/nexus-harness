@@ -12,6 +12,8 @@ Spends no model quota on either side:
     Code's own OAuth token from the SELECTED account's login folder (~/.claude for the default account, or the
     account's own CLAUDE_CONFIG_DIR) → weekly (all models) and every model-scoped weekly limit (Fable today). Every
     reading names the account it belongs to (label, epoch and a stable login identity, never the token).
+    Extra usage keeps its enabled/disabled state, provider minor-unit monthly limit and spend, and cap headroom.
+    The monthly spending allowance is NOT a prepaid balance; an unreported balance stays unknown ([ap:6932VR]).
     `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
     never touching ChatGPT — so the Manager can compare enrolled accounts' room before a deliberate switch.
     All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
@@ -621,7 +623,7 @@ def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Claude Max quota from the shared per-identity snapshot/backoff; only explicit renew asks Claude Code's account-scoped zero-turn /context to renew a due token. Ordinary/programmatic force reads never spawn Claude, local failures keep their real age and renewal cannot replay a gated old expiry error.,
+#   comment=Claude Max windows and structured extra-usage monthly spend-cap headroom from the shared identity snapshot/backoff; prepaid balance stays unknown when absent. Only explicit renew invokes native zero-turn /context; passive quota admission never starts Claude.,
 # ]
 def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: float | None = None,
                  cli_version: str | None = None, account: dict | None = None, *,
@@ -648,6 +650,43 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: 
     now = time.time() if now is None else now
     oauth, failure, _ = claude_login(path, selected, now, renew=renew)
     return failure if failure is not None else _read_claude_usage(fetch, path, now, cli_version, selected, _oauth=oauth)
+
+
+# @beacon[
+#   id=oc-usage@claude_extra_usage,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Normalize public subscription usage-credit fields and minor-unit monthly cap headroom; preserve unknown prepaid balance instead of confusing it with the spend limit.,
+# ]
+def _claude_extra_usage(data: dict) -> dict:
+    """Subscription usage credits, in provider minor currency units, not a prepaid balance.
+
+    Keep only known public fields. A null monthly limit can be unlimited; an absent balance
+    stays unknown rather than being replaced with the monthly spending allowance.
+    """
+    raw = data.get("extra_usage")
+    raw = raw if isinstance(raw, dict) else {}
+    extra = {k: raw.get(k) for k in ("is_enabled", "monthly_limit", "used_credits", "utilization", "currency",
+             "decimal_places", "disabled_reason", "user_disabled", "spend_limit_reached", "credits_ever_enabled",
+             "daily", "weekly")}
+    spend = data.get("spend")
+    spend = spend if isinstance(spend, dict) else {}
+    limit, used = spend.get("limit"), spend.get("used")
+    limit = limit if isinstance(limit, dict) else {}
+    used = used if isinstance(used, dict) else {}
+    for key, value in (("is_enabled", spend.get("enabled")), ("monthly_limit", limit.get("amount_minor")),
+                       ("used_credits", used.get("amount_minor")), ("currency", limit.get("currency") or used.get("currency")),
+                       ("decimal_places", limit.get("exponent") if limit else used.get("exponent")),
+                       ("disabled_reason", spend.get("disabled_reason"))):
+        if extra[key] is None:
+            extra[key] = value
+    cap, consumed = extra["monthly_limit"], extra["used_credits"]
+    numeric = lambda x: type(x) in (int, float) and math.isfinite(x) and x >= 0
+    extra["monthly_remaining"] = max(0, cap - consumed) if numeric(cap) and numeric(consumed) else None
+    balance = spend.get("balance")
+    extra["prepaid_balance"] = ({k: balance.get(k) for k in ("amount_minor", "currency", "exponent")}
+                                if isinstance(balance, dict) and numeric(balance.get("amount_minor")) else None)
+    return extra
 
 
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
@@ -715,9 +754,10 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     if not windows:
         return {"ok": False, "error": "usage endpoint returned no quota windows", "account": summary, **banked}
+    extra = _claude_extra_usage(data)
     return {"ok": True, "plan": oauth.get("rateLimitTier") or oauth.get("subscriptionType"), "windows": windows,
             "opus_separate": bool(data.get("seven_day_opus")) or opus_scoped,
-            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), "account": summary,
+            "extra_usage_enabled": extra.get("is_enabled") is True, "extra_usage": extra, "account": summary,
             **banked}
 
 
@@ -1123,6 +1163,7 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None) ->
                              + ("recorded reset " if claude.get("stale") else "resets ") + when(w['resets_at']) + tail)
             if not claude.get("opus_separate"):
                 lines.append("   Opus: no separate limit (it draws on the weekly total)")
+            lines.append("   " + oc_backend.extra_usage_line(claude.get("extra_usage")))
         else:
             lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
             if frame_line:

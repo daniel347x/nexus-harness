@@ -353,8 +353,7 @@ def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
         guard(frame(.3, status="rejected"))
     assert e.value.exit_code == B.EXIT_QUOTA and "exhausted" in str(e.value)
     guard(frame(.3, status="rejected", resets=NOW - 10))                    # exhausted window already reset
-    with pytest.raises(SeatError, match="overage"):
-        guard(frame(.1, overage=True))
+    guard(frame(.1, overage=True))  # paid subscription overage is not itself a refusal
     guard(None)                                                              # unknown quota admits, and says so
 
 

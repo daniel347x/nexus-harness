@@ -761,7 +761,7 @@ def test_follow_up_supersedes_a_scheduled_recovery(tmp_path):
 
 def test_follow_up_goes_through_an_open_escalation_and_quota_only_warns(tmp_path):
     """Finding #8 and Dan's ruling (Manager-Session-185): a follow-up to a running seat is never refused for an open
-    escalation (the receipt records it) or for the quota lines (they warn); overage still refuses (billing)."""
+    escalation (the receipt records it) or for the quota lines (they warn); paid subscription overage is permitted."""
     eid = eid_of()
     frame = {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": NOW + 3600,
              "unifiedWindows": {"seven_day": {"utilization": 0.99, "resetsAt": NOW + 3600}}}
@@ -775,9 +775,8 @@ def test_follow_up_goes_through_an_open_escalation_and_quota_only_warns(tmp_path
     assert any("never refused for quota" in line for line in lines)
     host = FakeHost(tmp_path, live(last_input_uuid="m", last_rate_limit_info={**frame, "isUsingOverage": True},
                                    last_rate_limit_cursor="x:9"))
-    with pytest.raises(SeatError, match="overage") as e:
-        oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep)
-    assert e.value.exit_code == oc_backend.EXIT_QUOTA and host.sent == []
+    oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep)
+    assert host.sent == ["next"]
 
 
 def test_follow_up_context_target_then_live_send_and_resume_of_a_gone_seat(tmp_path):

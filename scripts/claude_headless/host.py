@@ -1007,7 +1007,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-#   comment=Projects primary lifecycles while isolating Agent scopes; keeps fresh tool-less owners initializing and observes Workflowy outcomes for same-key recovery without changing model-facing results; retains task receipts and checks root-search and fork-notice witnesses.,
+    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes; retains task/root-search/fork witnesses. Subscription extra usage is a normal rate-limit observation, never a financial-route block; API-key route checks remain.,
     # ]
     def project(self, event, text, cursor):
         typ = event.get('type')
@@ -1304,11 +1304,8 @@ class NativeSession:
             info = event.get('rate_limit_info', {})
             self.update(last_rate_limit_info=info, last_rate_limit_cursor=cursor,
                         last_rate_limit_at=time.time(), last_rate_limit_account=self.record.get('account'))
-            if info.get('isUsingOverage'):
-                self.update(state='launch_blocked', financial_route_attention=True)
-                self.event('financial_route_attention', {'frame_cursor': cursor, 'reason': 'native overage observed'})
-                self.host.supervisor.incident(self.record, 'financial_entitlement', 'alert_no_retry', cursor,
-                                              detail={'reason': 'native overage observed'}, attention=True)
+            # Paid usage credits are part of the subscription route, not API-key billing.
+            # The provider's actual exhaustion errors and usage_lockout still stop unavailable work.
             if self.record.get('native_retry_active'):
                 # Either order: a rejected usage window during a 429 retry is a lockout, never a sleep to the reset.
                 self.host.supervisor.quota_lockout(self, cursor)

@@ -12,8 +12,9 @@ The context of one program is gathered deterministically and read-only:
 
 One model call per program, in parallel, through the Manager App's sealed one-shot Claude Code call on Dan's Max
 subscription (transcription-pane/note_writer.write: no API key, no tools, no MCP, no saved session). A summary of
-an unchanged context is reused from a local cache, so a repeated `-v` spends nothing. Nothing is sent when the Max
-quota reports overage in use or exhaustion. Model: --summary-model, else OC_VIEW_SUMMARY_MODEL, else DEFAULT_MODEL
+an unchanged context is reused from a local cache, so a repeated `-v` spends nothing. Enabled subscription extra
+usage admits paid work past weekly exhaustion; current disabled/exhausted paid entitlement stops it.
+Model: --summary-model, else OC_VIEW_SUMMARY_MODEL, else DEFAULT_MODEL
 (`model` or `model:effort`). Structured results retain generation time and cache/model/effort/usage provenance;
 the established summary text is a projection of those same results, not a second call or cache policy.
 An optional hint follows the same capped context, with focus instructions and its own cache identity; without
@@ -320,18 +321,22 @@ def _writer():
 
 
 def quota_check() -> tuple[str | None, str]:
-    """(why no summary may be sent now, the Max quota line): overage in use or the quota exhausted refuses; an
-    unreadable quota passes with a plain line."""
+    """Shared subscription extra-usage entitlement, without imposing a seat cap or weekly warning threshold.
+    An unreadable quota passes with a plain line; paid overage itself is not a refusal.
+    """
     try:
         import oc_backend
         from claude_headless.client import list_all
         host = oc_backend.connect(require_seats=False, wait=False)
-        snap = oc_backend.quota_snapshot(list_all(lambda method, **params: host.call(method, wait=False, **params)))
+        snap = oc_backend.quota_snapshot(list_all(lambda method, **params: host.call(method, wait=False, **params)),
+                                         include_extra_usage=True)
         line = oc_backend.quota_line(snap)
     except Exception as error:  # noqa: BLE001 — an unreadable quota never blocks
         return None, f"Max quota unreadable ({brief(error, 80)})"
-    if snap.get("using_overage"):
-        return "the Max quota reports overage in use (extra billing); no summary sent", line
+    if snap.get("extra_usage_covers_limit"):
+        return None, line
+    if snap.get("using_overage") and snap.get("extra_usage_state") in ("disabled", "exhausted"):
+        return "extra usage unavailable (" + str(snap.get("extra_usage_reason")) + "); no summary sent", line
     if snap.get("exhausted"):
         return "the Max quota is exhausted; no summary sent", line
     return None, line

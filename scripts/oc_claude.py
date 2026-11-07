@@ -1655,11 +1655,11 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "quota":
             host = connect(require_seats=False, wait=False)
             rows = list_all(lambda method, **params: host.call(method, wait=False, **params))
-            print(quota_line(quota_snapshot(rows)))
+            print(quota_line(quota_snapshot(rows, include_extra_usage=True)))
             busy = [r for r in rows if r.get("role") != "Manager" and seat_busy(r)]
             settings = load_settings()
             print(f"   busy Claude sessions (non-Manager): {len(busy)} · seat cap {settings['claude_max_seats']} · "
-                  f"refuse at seven-day ≥ {settings['claude_quota_seven_day']:.0%}")
+                  f"weekly threshold {settings['claude_quota_seven_day']:.0%} (usable extra usage admits beyond it)")
             for row in busy:
                 print(f"   {row.get('execution_id')} · {row.get('role')} · {row.get('socket') or '—'}")
             return EXIT_DONE
