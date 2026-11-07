@@ -137,7 +137,7 @@ To start one:
 7. **Long commands and large outputs:** an explicit `timeout` on anything that may run long; big files and notes written in parts.
 8. **Never edit a mapped source node in Workflowy.** Disk is truth: edit the file.
 9. **Never run the full test suite unless your prompt asks for it, and never sit in the foreground on a long test run** (§11).
-10. **Never open a visible browser window or tab on Dan's machine** (no URL handed to Windows, no `chrome.exe` launch, no Chrome profile chosen): it lands in front of Dan, possibly in his work account. A headless browser your own test runner manages is fine. If a check needs a Workflowy tab that isn't connected (`unknown_target_tab`), skip that check and report it; never open one to make it pass.
+10. **Workers and helpers never open a visible browser window or tab on Dan's machine** (no URL handed to Windows, no `chrome.exe` launch, no Chrome profile chosen): it lands in front of Dan, possibly in his work account. A headless browser your own test runner manages is fine. If a check needs a Workflowy tab that isn't connected (`unknown_target_tab`), skip that check and report it; never open one to make it pass. **Only a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints:** that command resolves the unique enabled NEXUS, non-work Chrome profile and opens at most one tab there; never improvise a browser launch or use the `sample.example` profile.
 
 ## 10 · Practicalities
 

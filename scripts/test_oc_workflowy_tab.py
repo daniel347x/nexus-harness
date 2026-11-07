@@ -1,0 +1,219 @@
+"""Workflowy recovery tests use invented Chrome files and a fake broker; never launch a browser."""
+import asyncio
+import base64
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import oc_workflowy_tab as tab
+
+EXTENSION_ID = "nexus-extension"
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def profile(root, directory="Default", *, email="dan@example.net", name="Personal", extension=True,
+            disabled=False, secure=True, hosted_domain="", accounts=None, legacy_state=None):
+    state_path = root / "Local State"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"profile": {"info_cache": {}}}
+    state["profile"]["info_cache"][directory] = {"name": name, "user_name": email, "hosted_domain": hosted_domain}
+    write_json(state_path, state)
+    settings = {}
+    if extension:
+        extension_path = root / directory / "Extensions" / EXTENSION_ID / "1.0"
+        write_json(extension_path / "manifest.json", {"name": "NEXUS for Workflowy", "version": "1.0"})
+        entry = {"path": f"{EXTENSION_ID}\\1.0"}
+        if disabled:
+            entry["disable_reasons"] = [1]
+        if legacy_state is not None:
+            entry["state"] = legacy_state
+        settings[EXTENSION_ID] = entry
+    write_json(root / directory / "Preferences", {"account_info": accounts or [],
+               "extensions": {"settings": {} if secure else settings}})
+    write_json(root / directory / "Secure Preferences", {"extensions": {"settings": settings if secure else {}}})
+
+
+def test_resolves_only_enabled_personal_profile_without_writing_chrome(tmp_path):
+    profile(tmp_path)
+    profile(tmp_path, "Profile 1", extension=False, email="", name="Work")
+    profile(tmp_path, "Profile 3", email="dan@sample.example", name="sample.example")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    result = tab.resolve_profile([tmp_path])
+    assert result.directory == "Default" and result.email == "dan@example.net"
+    assert before == {p: p.read_bytes() for p in before}
+
+
+@pytest.mark.parametrize("secure", [False, True])
+def test_current_secure_and_old_preferences_registrations(tmp_path, secure):
+    profile(tmp_path, secure=secure)
+    assert tab.resolve_profile([tmp_path]).directory == "Default"
+
+
+def test_unpacked_windows_extension_path(tmp_path, monkeypatch):
+    profile(tmp_path)
+    secure = tmp_path / "Default/Secure Preferences"
+    data = json.loads(secure.read_text())
+    data["extensions"]["settings"][EXTENSION_ID]["path"] = r"E:\repos\nexus\workflowy-glimpse-cache"
+    write_json(secure, data)
+    real_disk_path = tab.disk_path
+    extension = tmp_path / "Default/Extensions" / EXTENSION_ID / "1.0"
+    monkeypatch.setattr(tab, "disk_path", lambda path, root: extension if path.startswith("E:") else real_disk_path(path, root))
+    assert tab.resolve_profile([tmp_path]).directory == "Default"
+    assert str(real_disk_path(r"E:\repos\nexus", tmp_path)) == "/mnt/e/repos/nexus"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"email": "dan@sample.example"},
+    {"name": "sample.example"},
+    {"hosted_domain": "SAMPLE.EXAMPLE"},
+    {"accounts": [{"email": "dan@sample.example"}]},
+    {"disabled": True},
+    {"legacy_state": 0},
+    {"extension": False},
+])
+def test_work_or_disabled_or_missing_nexus_is_never_a_candidate(tmp_path, kwargs):
+    profile(tmp_path, **kwargs)
+    with pytest.raises(ValueError, match="found 0"):
+        tab.resolve_profile([tmp_path])
+
+
+def test_ambiguous_profiles_and_roots_do_not_choose_first(tmp_path):
+    first, second = tmp_path / "user-a", tmp_path / "user-b"
+    profile(first)
+    profile(first, "Profile 2", email="another@example.net")
+    with pytest.raises(ValueError, match="found 2"):
+        tab.resolve_profile([first])
+    profile(second)
+    with pytest.raises(ValueError, match="found 3"):
+        tab.resolve_profile([first, second])
+
+
+def test_unclear_identity_or_unreadable_preferences_stops(tmp_path):
+    profile(tmp_path, email="")
+    with pytest.raises(ValueError, match="identity unclear"):
+        tab.resolve_profile([tmp_path])
+    (tmp_path / "Default/Preferences").write_text("broken JSON")
+    with pytest.raises(ValueError):
+        tab.resolve_profile([tmp_path])
+
+
+def status(*, endpoints=False, count=None, connection="chrome-personal", connected=True):
+    return {"success": True,
+            "browser_connections": [{"connection_id": connection, "ws_open": connected,
+                                     "endpoint_count": int(endpoints) if count is None else count}],
+            "endpoints": [{"endpoint_id": "new-tab", "connection_id": connection}] if endpoints else []}
+
+
+class Broker:
+    def __init__(self, *statuses):
+        self.statuses = iter(statuses)
+        self.calls = []
+
+    async def call(self, family, verb, params):
+        self.calls.append((family, verb, params))
+        item = next(self.statuses)
+        if isinstance(item, Exception):
+            raise item
+        return json.dumps(item)
+
+
+@pytest.fixture
+def recovery(monkeypatch, tmp_path):
+    profile(tmp_path)
+    launches = []
+    monkeypatch.setattr(tab, "chrome_roots", lambda: [tmp_path])
+    monkeypatch.setattr(tab, "open_tab", launches.append)
+    return launches
+
+
+@pytest.mark.parametrize("reply", [status(endpoints=True), status(count=1)])
+def test_existing_endpoint_is_noop_before_any_profile_reads(monkeypatch, reply):
+    monkeypatch.setattr(tab, "chrome_roots", lambda: pytest.fail("must not inspect profiles"))
+    monkeypatch.setattr(tab, "open_tab", lambda p: pytest.fail("must not launch"))
+    assert "opened nothing" in asyncio.run(tab.recover(Broker(reply)))
+
+
+def test_check_mode_reads_but_never_opens(recovery):
+    result = asyncio.run(tab.recover(Broker(status()), check=True))
+    assert "Default" in result and "check only" in result and not recovery
+
+
+def test_endpoint_reappearing_during_discovery_is_noop(recovery):
+    result = asyncio.run(tab.recover(Broker(status(), status(endpoints=True))))
+    assert "reconnected" in result and not recovery
+
+
+def test_one_launch_and_matching_endpoint_is_success(recovery):
+    broker = Broker(status(), status(), status(endpoints=True))
+    result = asyncio.run(tab.recover(broker))
+    assert "endpoint registered" in result and len(recovery) == 1
+    assert all(call == ("system", "broker.status", {}) for call in broker.calls)
+
+
+def test_previously_disconnected_extension_can_register(recovery):
+    result = asyncio.run(tab.recover(Broker(status(connected=False), status(connected=False), status(endpoints=True))))
+    assert "registered" in result and len(recovery) == 1
+
+
+@pytest.mark.parametrize("after", [status(), status(endpoints=True, connection="chrome-other")])
+def test_no_matching_registration_stops_after_one_attempt(recovery, after):
+    with pytest.raises(RuntimeError, match="no retry"):
+        asyncio.run(tab.recover(Broker(status(), status(), after), wait_seconds=0))
+    assert len(recovery) == 1
+
+
+def test_lost_registration_reply_does_not_relaunch(recovery):
+    with pytest.raises(RuntimeError, match="do not retry blindly"):
+        asyncio.run(tab.recover(Broker(status(), status(), OSError("offline"))))
+    assert len(recovery) == 1
+
+
+@pytest.mark.parametrize("reply", [{"success": False}, {"success": True, "endpoints": []},
+                                   {"success": True, "endpoints": [], "browser_connections": [{}]}])
+def test_unknown_broker_state_never_launches(recovery, reply):
+    with pytest.raises(ValueError, match="unavailable"):
+        asyncio.run(tab.recover(Broker(reply)))
+    assert not recovery
+
+
+def test_launch_pins_executable_user_data_and_profile_with_one_url(monkeypatch):
+    calls = []
+    monkeypatch.setattr(Path, "is_file", lambda p: str(p) == "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe")
+    monkeypatch.setattr(tab.subprocess, "run", lambda argv, **kwargs: calls.append((argv, kwargs)))
+    tab.open_tab(tab.Profile(Path("/mnt/c/Users/test user/AppData/Local/Google/Chrome/User Data"),
+                             "Profile 2", "Personal", "personal@example.net"))
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    command = base64.b64decode(argv[-1]).decode("utf-16-le")
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert "-FilePath 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'" in command
+    assert '"--profile-directory=Profile 2"' in command
+    assert '"--user-data-dir=C:\\Users\\test user\\AppData\\Local\\Google\\Chrome\\User Data"' in command
+    assert command.count(tab.WORKFLOWY_URL) == command.count("--new-tab") == 1
+    assert "--new-window" not in command and kwargs["check"] is True and kwargs["timeout"] == 30
+
+
+def test_main_success_prints_one_line(monkeypatch, capsys):
+    class Client:
+        async def __aenter__(self):
+            self._http = SimpleNamespace(timeout=3600, sock=None)
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    async def recover(wf, **kwargs):
+        assert kwargs == {"check": True}
+        return "Read-only check completed; opened nothing."
+
+    monkeypatch.setattr(tab, "TabClient", Client)
+    monkeypatch.setattr(tab, "recover", recover)
+    monkeypatch.setattr(tab.sys, "argv", ["oc_workflowy_tab.py", "--check"])
+    assert tab.main() == 0
+    output = capsys.readouterr()
+    assert len(output.out.splitlines()) == 1 and not output.err

@@ -33,6 +33,12 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `--timeout 30` bounds each catalog pass, `--probe-timeout 180` each probe; rollback has its own budgets.
   `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
   fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
+- **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
+  It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
+  `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.
+  It rechecks for existing endpoints before launch and waits up to three minutes for registration; a failed attempt is
+  never retried automatically. `oc.sh workflowy_tab --check` is read-only. Workers and helpers never launch it without
+  `--check`, and nobody substitutes a bare URL or a guessed Chrome profile. No daemon restart is needed.
 - **Workflowy daemon restarts:** the SDK and stdlib script clients negotiate invocation receipts during initialize.
   Refused requests retry automatically; a lost keyed reply is recovered under the same key, not executed again.
   Safe reads and job polls reopen their sessions. Older daemons remain usable without keys, including a fallback
