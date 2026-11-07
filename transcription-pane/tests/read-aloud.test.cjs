@@ -1110,6 +1110,26 @@ test('U58 S8: closing detaches without cancelling; reopening attaches to the sam
   } finally { f.api.close(); }
 });
 
+test('U58 S8: cancelling a held save keeps the last-good published prefix and cannot turn a playing hold into genuine completion', async () => {
+  const p = pipeline(), release = p.holdSave(1), page = fakePage(), f = bootWith(p.fetch, page);
+  const view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => p.posts.length === 2 && view.player);
+    const job = view.job, prefix = view.item.text;
+    let playedEnd = 0; view.ended = () => playedEnd++;
+    view.audio.onended(); // the first saved part played out while the next save is still in flight
+    assert.equal(view.player.playing, true);
+    job.controller.abort(); release();
+    await assert.rejects(job.promise, /Cancelled/); await settle();
+    assert.equal(job.reply.item.text, prefix);
+    assert.equal(view.item.text, prefix);
+    assert.equal(copiedText(page, view), prefix);
+    assert.equal(view.player.more, false);
+    assert.equal(playedEnd, 0);
+    assert.deepEqual(p.posts.map(post => post.segment), [0, 1]); // no additional rewrite/save after cancellation
+  } finally { release(); f.api.close(); }
+});
+
 test('U58 S8: a newer open fences an older held save; regeneration replaces the same sheet without late old audio', async () => {
   const p = pipeline(), release = p.holdSave(1), page = fakePage();
   const fetch = (url, init) => String(url).startsWith('/api/read-aloud/item?') && String(url).includes('conversation=different-conversation') ?
