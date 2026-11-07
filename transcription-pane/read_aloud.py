@@ -747,15 +747,34 @@ class ReadAloudStore:
                 self._prune(keep=ident)
         return self.audio(ident, 0)
 
-    def audio(self, ident, index):
-        """One requested part now, independently of earlier parts; new items voice speech, legacy items their old text."""
+    # @beacon[
+    #   id=opc-pane@ReadAloudStore.audio,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=One independently deduplicated MP3 part: optional captured createdAt/sourceHash is checked before acquisition and cached return; replacement across synthesis is rejected too. Matching generations synthesize/refetch normally; old unpinned and cue callers keep their interface and stored formats.,
+    # ]
+    def audio(self, ident, index, generation=None):
+        """One part, optionally pinned to captured createdAt/sourceHash, never a replacement's cached or fresh speech.
+
+        Matching generations use the existing per-part flight/cache; unpinned callers (including cue) are unchanged.
+        New items voice saved speech, legacy items their original text. No old-generation MP3 retention is promised.
+        """
         if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident) or type(index) is not int or index < 0:
             raise ReadAloudError(400, "schema", "audio needs an item id and a chunk number")
+        if generation is not None and (not isinstance(generation, dict) or set(generation) != {"createdAt", "sourceHash"}
+                or type(generation["createdAt"]) not in (int, float)
+                or not -float("inf") < generation["createdAt"] < float("inf")
+                or not isinstance(generation["sourceHash"], str) or not re.fullmatch(r"[0-9a-f]{64}", generation["sourceHash"])):
+            raise ReadAloudError(400, "schema", "audio generation needs createdAt (finite number) and sourceHash (64 hex)")
+        requested = (generation["createdAt"], generation["sourceHash"]) if generation is not None else None
         with self.lock:
             self._ensure_index()
             item = self._read(ident)
             if item is None:
                 raise ReadAloudError(404, "missing", "this read-aloud result is no longer saved; regenerate it")
+            captured = (item["createdAt"], item["sourceHash"])
+            if requested is not None and requested != captured:
+                raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; what was already loaded stays in this player")
             if index >= len(item["chunks"]):
                 raise ReadAloudError(400, "schema", "no such part")
             flight = self.flights.setdefault((ident, index), threading.Lock())
@@ -763,7 +782,7 @@ class ReadAloudStore:
         with flight:  # the player's fetch and its prefetch of the same part never pay twice
             with self.lock:
                 current = self._read(ident)
-                if current is None or current["createdAt"] != item["createdAt"]:
+                if current is None or (current["createdAt"], current["sourceHash"]) != captured:
                     raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; play it again")
                 if path.is_file():
                     data = path.read_bytes()
@@ -780,7 +799,7 @@ class ReadAloudStore:
             data, cost = self.voice.synthesize(config, voice, chunks[index], previous, following)
             with self.lock:
                 current = self._read(ident)
-                if current is None or current["createdAt"] != item["createdAt"]:
+                if current is None or (current["createdAt"], current["sourceHash"]) != captured:
                     # Regenerated or evicted while this part was synthesized: never mix voices or texts.
                     raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; play it again")
                 if current.get("voice") not in (None, voice):

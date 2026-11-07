@@ -199,6 +199,21 @@ test('the generated request carries the new defaults and both part wrappers unch
   assert.equal(one.system, f.readAloudSystem);
 });
 
+test('U58 S1: bounded frames recover active headings from the full prefix, including ancestor closures, without changing defaults', () => {
+  const f = boot();
+  const prefix = '## Closed section\n\n### Closed subsection\n\nOld prose.\n\n# A new root\n\n## Active section\n\n### Active subsection\n\n' +
+    'Earlier prose stays saved but is outside the recent tail. '.repeat(100);
+  const request = f.api.request({ text: 'Current prose.', sourceChars: 16001, spokenBefore: prefix, messageAfter: 'Raw future. '.repeat(400) });
+  const frame = block(request.user, 'spoken-before');
+  assert.match(frame, /^Active headings \(already read\):\n## Active section\n### Active subsection\n/);
+  assert.doesNotMatch(frame, /Closed section|Closed subsection|# A new root/);
+  assert.equal(frame.split('Recent spoken text (tail only):\n')[1], prefix.slice(-3000));
+  assert.equal(block(request.user, 'message-after').length, 2000);
+  assert.equal(f.api.continueHeadings('## Active section\n\n### Active subsection\n\nMore prose.', prefix), 'More prose.');
+  assert.equal(request.system, f.readAloudSystem);
+  assert.deepEqual(f.store.writes, []);
+});
+
 test('a saved pre-heading override still wins, with no migration write', () => {
   const old = 'CUSTOM SPOKEN-WORD SYSTEM PROMPT\nNo headings; plain speech only.';
   const f = boot({ refine_read_aloud_system_prompt: old,
