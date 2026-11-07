@@ -208,6 +208,7 @@ def _history_executor():
 
 _HISTORY_BATCH_SIZE = 16
 _HISTORY_PENDING = 64
+_HISTORY_PIPELINE_MIN = 4096
 
 
 def _history_batch(reads):
@@ -228,7 +229,9 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
     History still validates each whole admitted body once; proven misses skip only unrendered work.
     Private literal renderers batch bounded snapshot-acquired bodies through the same router continuation.
     SQLite stays on this thread; results/errors are consumed in admission order and workers always drain.
-    Default JSON rows, original reads and nonliteral callers keep their synchronous behavior."""
+    Smaller admitted History workloads avoid process startup and keep the synchronous route. This is an
+    execution cutover only: every admitted copy is still read and validated. Default JSON rows, original
+    reads and nonliteral callers also keep their synchronous behavior."""
     from concurrent.futures import Future
     import oc_history as history
     import oc_history_settings
@@ -239,7 +242,8 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
     pool = None
     pending = collections.deque()
     queued = []
-    parallel = _decoded and prefilter is not None and not original
+    parallel = (_decoded and prefilter is not None and not original
+                and sum(bool((admitted or {}).get(sid, {}).get('history')) for sid in sids) >= _HISTORY_PIPELINE_MIN)
     accounting = accounting if accounting is not None else _accounting()
     def flush():
         nonlocal pool
@@ -452,7 +456,7 @@ def footer(sid: str, hits: int, args: argparse.Namespace, copy='live') -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search live and History-only main conversations with id-prefix metadata narrowing and one read snapshot per SQLite store. Literal History reads batch bounded transport to transient workers through the shared router and decoder; SQLite acquisition stays on the reader and outputs/failures stay ordered. Every body is fully validated; text/tools name copies and omissions and --original stays synchronous. No restore or persistent store index or cache.,
+#   comment=Search live and History-only main conversations with id-prefix metadata narrowing and one read snapshot per SQLite store. Large literal History workloads batch bounded transport to transient workers through the shared router and decoder; smaller workloads avoid process startup without skipping reads. SQLite stays on the reader and outputs/failures stay ordered. Every body is fully validated and --original stays synchronous. No restore or persistent store index or cache.,
 # ]
 def main() -> int:
     """Search admitted sessions in one read snapshot per SQLite store, with complete copy accounting."""

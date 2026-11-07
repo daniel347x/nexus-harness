@@ -35,6 +35,7 @@ def copies(archive_env, monkeypatch):
     monkeypatch.setattr(search, '_history_executor', lambda: ThreadPoolExecutor(
         max_workers=4, thread_name_prefix='oc-history-read'), raising=False)
     monkeypatch.setattr(search, '_HISTORY_BATCH_SIZE', 1, raising=False)
+    monkeypatch.setattr(search, '_HISTORY_PIPELINE_MIN', 0, raising=False)
     e = archive_env
     jsonl(e.path, queued_transcript())
     e.sources.records[0].update(agent='conductor', native_transcript_path_expected=str(e.path))
@@ -652,6 +653,21 @@ def test_history_pipeline_transfers_only_needed_columns_but_returns_complete_row
     assert dict(h.stored_turns(copies.con, OC)[0]) == expected[OC]
 
 
+def test_history_pipeline_keeps_small_workloads_synchronous_without_skipping_reads(copies, monkeypatch, capsys):
+    started, reads, old_factory, old_read = [], [], search._history_executor, h.stored_turns
+    def executor():
+        started.append(True)
+        return old_factory()
+    monkeypatch.setattr(search, '_history_executor', executor)
+    monkeypatch.setattr(search, '_HISTORY_PIPELINE_MIN', 4096, raising=False)
+    monkeypatch.setattr(h, 'stored_turns', lambda con, key, **kw: reads.append(key) or old_read(con, key, **kw))
+    assert run_search(monkeypatch, '--grep', 'uniquely') == 0
+    out = capsys.readouterr().out
+    assert '0 live, 2 History, 0 full original' in out and 'user (queued)' in out
+    assert sorted(reads) == sorted([CC, OC])
+    assert not started
+
+
 def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_cleanup(copies):
     home = copies.tmp / 'spawn-home'
     home.mkdir()
@@ -667,7 +683,15 @@ def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_clea
         "import atexit, json, multiprocessing, os, sys\nfrom pathlib import Path\n"
         "if sys.argv[0].endswith('oc_search.py'):\n"
         "    atexit.register(lambda: Path(os.environ['OC_U5_TEST_DRAIN']).write_text("
-        "json.dumps({'active_workers': len(multiprocessing.active_children())})))\n")
+        "json.dumps({'active_workers': len(multiprocessing.active_children())})))\n"
+        "    def entry(frame, event, arg):\n"
+        "        if event == 'call' and frame.f_code.co_name == 'main' and frame.f_code.co_filename.endswith('oc_search.py'):\n"
+        "            frame.f_globals['_HISTORY_PIPELINE_MIN'] = 0\n"
+        "            sys.settrace(None)\n"
+        "            return None\n"
+        "        frame.f_trace_lines = False\n"
+        "        return entry\n"
+        "    sys.settrace(entry)\n")
     env = {**os.environ, 'HOME': str(home), 'PYTHONPATH': str(hooks),
            'OC_TELEMETRY_DIR': str(home / 'telemetry'), 'OC_STREAM_NATIVE_ROOT': str(home / 'native'),
            'OC_CLAUDE_HOST_SOCKET': str(home / 'absent.sock'), 'OC_SCRATCH': str(home / 'scratch'),
