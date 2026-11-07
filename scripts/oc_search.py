@@ -345,7 +345,7 @@ def footer(sid: str, hits: int, args: argparse.Namespace, copy='live') -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search live and History-only main conversations with one metadata filter, one read-only History connection and the shared verified-copy router; text and tools modes name their copies and omissions. --original opens one verified original per admitted non-live conversation; no restore, index or cache.,
+#   comment=Search live and History-only main conversations with id-prefix metadata narrowing, one read-only connection and the shared validated-copy router; proven literal misses skip only unrendered work, never validation or accounting. Text/tools name copies and omissions; --original reads one verified original per admitted non-live conversation. No restore, index or cache.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database) and Claude Code (the host's transcripts); read-only.")
@@ -396,7 +396,8 @@ def main() -> int:
                 raise RuntimeError(f"History's database is missing at {settings.archive_path}")
             archive.execute('BEGIN')
             since = since_ms(args.since) if args.since else None
-            for session in archived_sessions(live_ids, _history=archive, _settings=settings):
+            for session in archived_sessions(live_ids, _history=archive, _settings=settings,
+                                             _sid=args.sid or None, _prefix=True):
                 sid = session['id']
                 if (args.claude_only or (args.sid or '').startswith('cc-')) and not sid.startswith('cc-'):
                     continue

@@ -4,8 +4,11 @@ import asyncio
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
+import shlex
 import sqlite3
+import subprocess
 import sys
 import threading
 import zlib
@@ -418,6 +421,69 @@ def test_history_conversation_reads_its_session_row_only_once(copies):
         assert len([q for q in queries if q.startswith('SELECT codec,body FROM bodies WHERE key=')]) == 1
     finally:
         con.close()
+
+
+def test_exact_history_peek_hydrates_only_its_selected_metadata(copies, monkeypatch):
+    parsed, old = [], C._object_json
+    monkeypatch.setattr(C, '_object_json', lambda raw: parsed.append(raw) or old(raw))
+    selected = asyncio.run(peek.select_sessions(peek_args(SID), [], {}))
+    assert [s['id'] for s in selected] == [SID]
+    assert len(parsed) == 1 and selected[0]['agent'] == 'conductor'
+
+
+@pytest.mark.parametrize('prefix,expected', [('ses_test', [SID]), ('SES_', []), ('ses_%', []), ('ses_[t]', [])])
+def test_history_metadata_prefix_is_literal_case_sensitive_and_live_excluding(copies, prefix, expected):
+    assert [s['id'] for s in C.archived_sessions(set(), _sid=prefix, _prefix=True)] == expected
+    assert C.archived_sessions({SID}, _sid=prefix, _prefix=True) == []
+
+
+def test_search_sid_prefix_still_admits_a_longer_matching_id(copies, monkeypatch, capsys):
+    longer = SID + '_child'
+    copies.sources.infos.append({**copies.sources.infos[0], 'id': longer})
+    copies.sources.messages[longer] = copies.sources.messages[SID]
+    assert h.archive(copies.con, h.Selection(sessions={'opencode:' + longer}), sources=copies.sources,
+                     telemetry=copies.telemetry)['archived'] == 1
+    assert run_search(monkeypatch, '--grep', 'uniquely archived steer', '--sid', SID) == 0
+    out = capsys.readouterr().out
+    assert '2 hit(s)' in out and '0 live, 2 History, 0 full original' in out
+    assert '▶ ' + SID + ' ·' in out and '▶ ' + longer + ' ·' in out
+
+
+@pytest.mark.parametrize('name,args,setup', [
+    ('search', ['--grep', 'needle'], False),
+    ('peek', ['--sid', EID, '--index'], False),
+    ('peek', ['--index', '--sid=' + EID, '--original'], False),
+    ('peek', ['--grep=--sid', '--sid=' + EID], False),
+    ('peek', ['[ap:ABC123]', '--worker', 'all'], True),
+    ('peek', ['--sid', EID, '[ap:ABC123]'], True),
+    ('peek', ['--grep', '--sid', '--index'], True),
+    ('peek', ['--grep=--sid', '--index'], True),
+    ('peek', ['--sid', EID, '--sid', EID], True),
+    ('peek', ['--sid=', '--index'], True),
+    ('peek', ['--unknown', '--sid', EID], True)])
+def test_reader_launcher_fast_path_preserves_args_cwd_exit_and_program_setup(tmp_path, name, args, setup):
+    """Run exact launcher bytes on synthetic siblings/interpreters, never a host or real Python script."""
+    root, caller = tmp_path / 'launcher', tmp_path / 'caller'
+    root.mkdir()
+    caller.mkdir()
+    launcher = root / 'oc.sh'
+    launcher.write_bytes(Path(peek.__file__).with_name('oc.sh').read_bytes())
+    (root / ('oc_' + name + '.py')).write_text('synthetic script placeholder\n')
+    fake = root / 'python'
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$U5_ARGV"\n'
+                    'printf "%s" "$PWD" > "$U5_CWD"\n'
+                    'printf "%s" "${U5_SETUP_RAN:-no}" > "$U5_SETUP"\nexit 23\n')
+    fake.chmod(0o700)
+    (root / '_oc_wsl_env.sh').write_text('export PY=' + shlex.quote(str(fake)) + '\n'
+        'export U5_SETUP_RAN=yes\ncd ' + shlex.quote(str(root)) + '\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('WORKFLOWY_')}
+    env.update(OC_PY=str(fake), U5_ARGV=str(tmp_path / 'argv'), U5_CWD=str(tmp_path / 'cwd'),
+               U5_SETUP=str(tmp_path / 'setup'))
+    run = subprocess.run(['bash', str(launcher), name, *args], cwd=caller, env=env, capture_output=True, timeout=10)
+    assert run.returncode == 23 and not run.stdout and not run.stderr
+    assert (tmp_path / 'argv').read_text().splitlines() == ['-X', 'utf8', str(root / ('oc_' + name + '.py')), *args]
+    assert (tmp_path / 'cwd').read_text() == str(caller)
+    assert (tmp_path / 'setup').read_text() == ('yes' if setup else 'no')
 
 
 def test_peek_continues_after_one_unreadable_selected_conversation(copies, monkeypatch, capsys):

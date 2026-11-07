@@ -1584,11 +1584,24 @@ def original_path(settings, row):
     return Path(settings.originals_dir) / period_for(row['created_at']) / (row['key'].replace(':', '-') + '.tar.gz')
 
 
-def conversation_rows(con):
-    """Main-conversation metadata only; Claude subagent transcripts remain outside the CLI reader."""
-    return con.execute('''SELECT key,backend,id,kind,parent_key,title,created_at,last_at,archived_at,pruned_at,
+def conversation_rows(con, *, sid=None, prefix=False):
+    """Main-conversation metadata, optionally narrowed before source records are fetched.
+
+    Exact ids use the existing backend/id index; search prefixes keep Python's case-sensitive startswith
+    rule without SQL wildcard interpretation. No body is read; Claude subagents remain outside the reader.
+    """
+    sql = '''SELECT key,backend,id,kind,parent_key,title,created_at,last_at,archived_at,pruned_at,
         archive_version,notes_json,source_json FROM sessions
-        WHERE NOT (backend='claude' AND instr(key,'/agent-') > 0) ORDER BY key''')
+        WHERE NOT (backend='claude' AND instr(key,'/agent-') > 0)'''
+    params = ()
+    if sid is not None:
+        if prefix:
+            sql += ' AND substr(id,1,?)=?'
+            params = (len(sid), sid)
+        else:
+            sql += ' AND backend=? AND id=?'
+            params = ('claude' if sid.startswith('cc-') else 'opencode', sid)
+    return con.execute(sql + ' ORDER BY key', params)
 
 
 # @beacon[

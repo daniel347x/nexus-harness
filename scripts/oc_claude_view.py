@@ -543,8 +543,12 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
             con.close()
 
 
-def archived_sessions(live_ids, *, _history=_UNSET, _settings=None):
-    """History-only main conversations in existing session shapes; metadata only, no body decoding."""
+def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _prefix=False):
+    """History-only main conversations in existing shapes; narrow ids before source-record hydration.
+
+    Peek may try an exact id before its unchanged full-inventory resolver fallback. Search may push its
+    literal id-prefix filter into the metadata query. Both remain metadata only, with no body decoding.
+    """
     import oc_history as history
     import oc_history_settings
     settings = _settings or oc_history_settings.load()
@@ -554,7 +558,9 @@ def archived_sessions(live_ids, *, _history=_UNSET, _settings=None):
         raise CopyUnavailable(_history_missing(settings))
     try:
         out = []
-        for row in history.conversation_rows(con):
+        if _sid is not None and not _prefix and is_claude_id(_sid) and not _CANONICAL.fullmatch(_sid[3:]):
+            return out  # Noncanonical Claude handles still need the ordinary prefix/ambiguity resolver.
+        for row in history.conversation_rows(con, sid=_sid, prefix=_prefix):
             if row['id'] in live_ids:
                 continue
             source = _object_json(row['source_json'])

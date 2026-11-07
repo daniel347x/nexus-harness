@@ -76,9 +76,15 @@ WS = re.compile(r"\s+")
 
 
 async def select_sessions(args: argparse.Namespace, sessions: list[dict], status: dict[str, str]) -> list[dict]:
+    """Keep live resolution first; an exact History id hydrates one row before the full resolver fallback."""
     def history_only():
         try:
-            return archived_sessions({s['id'] for s in sessions})
+            live_ids = {s['id'] for s in sessions}
+            if args.sid:
+                exact = archived_sessions(live_ids, _sid=args.sid)
+                if exact:
+                    return exact
+            return archived_sessions(live_ids)
         except Exception as error:
             print(f"  (note: History is unavailable ({error}))")
             return []
@@ -314,7 +320,7 @@ def parse_since(spec: str) -> float:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations through conversation, labelling every copy and reduced-copy limits; unavailable OpenCode no longer prevents Claude or History reads, and one unreadable selection does not hide the next.,
+#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. Unavailable OpenCode and unreadable selections do not hide readable copies.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
