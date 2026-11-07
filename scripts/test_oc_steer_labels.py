@@ -21,6 +21,8 @@ WORKER = who({"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]
 LEAD = who({"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK02]", "labels": {"seat_role": "lead"}})
 HELPER = who({"role": "helper", "socket": "[ap:HELP01]", "parent": "cc-lead0001"})
 FORK = who({"role": "worker", "labels": {"kind": "fork", "manager_session": "261"}})
+ADHOC = oc_managers.identity_of({"conversation": "ses_adhoc00000000000001", "backend": "opencode", "manager": False,
+                                 "numbers": []}, {"id": "ses_adhoc00000000000001", "agent": "build"})
 MANAGER = {"conversation": "cc-mgr", "backend": "claude", "manager": True, "numbers": ["261"], "kind": "manager"}
 UNKNOWN = {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"}
 
@@ -123,7 +125,10 @@ def test_history_still_reads_dan_s_own_messages_as_his():
 def test_who_may_rule_whom():
     refuse = oc_steer.rules_refusal
     assert refuse(MANAGER, "[ap:OTHER1]") is None and refuse(UNKNOWN, "[ap:OTHER1]") is None
-    assert refuse(FORK, "[ap:OTHER1]") is None                                  # relays Dan's ruling, as before
+    assert refuse(FORK, "[ap:OTHER1]") is None                                  # relays Dan's ruling, as its Manager
+    assert refuse(ADHOC, "[ap:PROG01]") == ("only a Manager may relay a ruling of Dan's, and session "
+                                            "ses_adhoc00000000000001 is not a Manager: send it as a message instead "
+                                            "(--asks)")
     assert refuse(CONDUCTOR, "[ap:PROG01]") is None
     assert "its own program's sessions" in refuse(CONDUCTOR, "[ap:OTHER1]")
     assert "its own program's sessions" in refuse(CONDUCTOR, "[ap:PROG01]", target_program="[ap:OTHER1]")
@@ -131,3 +136,11 @@ def test_who_may_rule_whom():
     assert "rules no one but its own helper" in refuse(WORKER, "[ap:PROG01]", target_parent="cc-someone")
     assert 'ask "[ap:PROG01]" --max 540' in refuse(LEAD, "[ap:PROG01]")
     assert "a helper rules no one" in refuse(HELPER, "[ap:PROG01]")
+
+
+def test_only_a_manager_its_fork_or_dan_s_own_terminal_relays_dan_s_ruling():
+    assert (FORK["kind"], FORK["fork"], ADHOC["kind"], ADHOC["fork"]) == ("session", True, "session", False)
+    for relays in (MANAGER, FORK, UNKNOWN):
+        assert oc_steer.voice(relays, True, "261")["sender"] is None            # `Dan rules: … (relayed by …)`
+    assert oc_steer.voice(ADHOC, True, "261")["sender"] == ADHOC["label"]      # never Dan's (and refused: above)
+    assert oc_steer.voice(ADHOC, False, "261")["sender"] == ADHOC["label"]

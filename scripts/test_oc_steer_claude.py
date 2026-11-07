@@ -17,6 +17,7 @@ import oc_backend
 import oc_binding
 import oc_claude
 import oc_common
+import oc_managers
 import oc_preflight
 import oc_seal
 import oc_steer
@@ -142,6 +143,22 @@ def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer
     assert args[3] == eid and args[4] == MESSAGE and args[5] == "waiting in background"
     assert kwargs == {"worker_socket": None, "is_worker": False, "parent": PROG}   # no 📁 Working notes: the root
     assert steer_env.resumed == [(PROG, {'halted_only': True})]
+
+
+def test_only_a_manager_relays_dans_ruling_into_a_claude_conductor(steer_env, monkeypatch):
+    conductor(steer_env)
+    caller = {"conversation": "ses_adhoc00000000000001", "backend": "opencode", "manager": False, "numbers": []}
+    adhoc = oc_managers.identity_of(caller, {"id": caller["conversation"], "agent": "build"})   # an ad-hoc session
+    fork = oc_managers.identity_of({**caller, "conversation": "cc-fork0001-0000", "backend": "claude"},
+                                   {"role": "worker", "labels": {"kind": "fork", "manager_session": "183"}})
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(adhoc))
+    code, out = steer(steer_env)
+    assert code == 1 and steer_env.host.sent == [] and steer_env.recorded == []
+    assert (f"REFUSED: only a Manager may relay a ruling of Dan's, and {adhoc['label']} is not a Manager: send it as "
+            "a message instead (--asks). Nothing sent.") in out
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(fork))                 # a Manager's fork: as its Manager
+    code, out = steer(steer_env, session=None)
+    assert code == 0 and steer_env.host.sent == [MESSAGE], out
 
 
 def test_an_older_live_opencode_row_is_never_steered_instead(steer_env):

@@ -250,7 +250,9 @@ def test_identity_from_a_claude_host_record():
     helper = ident(c, {"role": "helper", "program": None, "socket": "[ap:HELP01]", "parent": "cc-lead0001-x"})
     assert (helper["kind"], helper["label"], helper["lead"]) == ("helper", "helper on [ap:HELP01]", "cc-lead0001-x")
     fork = ident(c, {"role": "worker", "labels": {"kind": "fork", "fork_source": "manager", "manager_session": "261"}})
-    assert (fork["kind"], fork["label"], fork["stamp"], fork["reply"]) == ("session", "session cc-1234abcd", "261", None)
+    assert (fork["kind"], fork["label"], fork["stamp"], fork["fork"], fork["reply"]) == (
+        "session", "session cc-1234abcd", "261", True, None)
+    assert ident(c, {"role": "worker", "labels": {"kind": "fork"}})["fork"]      # no manager_session label: still a fork
     assert ident(c, {"role": "Manager"})["kind"] == "manager"
     for caller, record in ((c, None), ({**c, "manager": None}, None), ({**c, "manager": None}, {}),
                            ({**c, "manager": None}, {"labels": {"kind": "conductor", "registry_n": 3}})):
@@ -294,7 +296,10 @@ def test_identity_from_an_opencode_session():
     child = ident(c, {"id": "ses_abc123", "parentID": "ses_parent", "title": "Implement U7 (@qwen3-max subagent)"})
     assert (child["kind"], child["label"]) == ("worker", "session ses_abc123")   # no socket: its id
     assert ident(c, {"id": "ses_abc123", "agent": "manager"})["kind"] == "manager"
-    assert ident(c, {"id": "ses_abc123", "agent": "build"})["kind"] == "session"
+    adhoc = ident(c, {"id": "ses_abc123", "agent": "build"})
+    assert (adhoc["kind"], adhoc["fork"]) == ("session", False)                 # an ad-hoc session: never a relay
+    fork = ident(c, {"id": "ses_abc123", "metadata": {"kind": "fork", "fork_source": "manager", "manager_session": "261"}})
+    assert (fork["kind"], fork["fork"], fork["stamp"]) == ("session", True, "261")
 
 
 def test_caller_identity_reads_only_its_own_record_and_never_for_a_known_manager():

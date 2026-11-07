@@ -1,7 +1,7 @@
 """oc_steer --sid on a seat the scripts started (`oc_seat dispatch`, fork, quick), offline.
 
 Such a seat is a TOP-LEVEL session (no parentID) whose metadata says `kind: seat|helper`; it must be steered as a WORKER:
-an idle one refused unless --force, the steers_received reminder added, --record placed beside its socket (taken from
+an idle one refused unless --force, the steers_received reminder added, --record placed under its socket (taken from
 its metadata). A Conductor (`kind: conductor`) stays a Conductor steer. OpenCode, Workflowy and the record are faked."""
 import asyncio
 import io
@@ -98,7 +98,7 @@ def test_an_idle_dispatched_seat_is_refused_unless_force(env):
     assert oc_steer.WORKER_REMINDER in env.sent[0][1]
 
 
-def test_a_busy_dispatched_seat_gets_the_reminder_and_the_record_lands_beside_its_socket(env):
+def test_a_busy_dispatched_seat_gets_the_reminder_and_the_record_lands_under_its_socket(env):
     s = dispatched()
     env.sessions, env.status = [s], {s["id"]: "busy"}
     code, out = steer(env, sid=s["id"], record=True)
@@ -481,3 +481,27 @@ def test_a_session_whose_record_is_unread_is_labelled_by_its_id_never_as_a_manag
     code, out = steer(env, sid="ses_cond0000000000000001", session="261")          # --rules: no Dan relay, refused
     assert code == 1 and "known only by its id" in out and len(env.sent) == 2
     assert all("Manager-Session" not in m and not m.startswith("Dan ") for _, m, _ in env.sent)
+
+
+ADHOC = oc_managers.identity_of({"conversation": "ses_adhoc00000000000001", "backend": "opencode", "manager": False,
+                                 "numbers": []}, {"id": "ses_adhoc00000000000001", "agent": "build"})
+FORK = identity({"role": "worker", "labels": {"kind": "fork", "fork_source": "manager", "manager_session": "261"}})
+
+
+def test_only_a_manager_relays_dans_ruling_its_fork_as_it_and_dans_own_terminal(env, monkeypatch):
+    conductor_session(env)
+    as_sender(monkeypatch, ADHOC)                                                  # a readable non-fork session
+    code, out = steer(env, sid="ses_cond0000000000000001", session="261")
+    assert code == 1 and env.sent == []
+    assert ("REFUSED: only a Manager may relay a ruling of Dan's, and session ses_adhoc00000000000001 is not a "
+            "Manager: send it as a message instead (--asks). Nothing sent.") in out
+    code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True)  # its message goes, as its own
+    assert code == 0 and env.sent[-1][1].startswith("session ses_adhoc00000000000001 writes: ")
+    as_sender(monkeypatch, FORK)                                                   # a Manager's fork: as its Manager
+    code, out = steer(env, sid="ses_cond0000000000000001", session=None)
+    assert code == 0 and env.sent[-1][1] == f"Dan rules: {TEXT} (relayed by Manager-Session-261)", out
+    for sender in (UNKNOWN, MANAGER):                                              # Dan's own terminal; a Manager
+        as_sender(monkeypatch, sender)
+        code, out = steer(env, sid="ses_cond0000000000000001", session="183")
+        assert code == 0 and env.sent[-1][1] == f"Dan rules: {TEXT} (relayed by Manager-Session-183)", out
+    assert len(env.sent) == 4

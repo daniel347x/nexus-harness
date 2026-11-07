@@ -25,7 +25,8 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
                                      Dan; reply with oc.sh steer "[ap:P]")`  (--rules: its own program's sessions only)
        a worker, lead seat, helper   `worker on [ap:S] writes: … (from worker on [ap:S], not Dan; reply with oc.sh
                                      steer "[ap:P]" --sid cc-…)`  (--rules: only into its own helper)
-       a Manager's fork, other       `session ‹id› writes: …`; its --rules relays Dan's ruling as its Manager does
+       a Manager's fork              `session ‹id› writes: …`; its --rules relays Dan's ruling as its Manager does
+       any other session             `session ‹id› writes: …`; its --rules is refused (only a Manager relays Dan's)
        no session id (a terminal)    `Dan rules|writes: … (relayed by Manager-Session-NNN)`
      The parse also reads the older non-ruling verb `asks` (histories and records written before `writes`).
      NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess). A worker
@@ -46,7 +47,7 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
   session (it has a parentID):
     · an IDLE worker is refused unless --force — nobody is awaiting it, so the message would go nowhere
     · the message gains one reminder line ("list this under steers_received …") unless --no-reminder
-    · --record titles the AP `📨 Steer · ‹program› · for worker ‹socket› · ‹date›` and places it BESIDE the
+    · --record titles the AP `📨 Steer · ‹program› · for worker ‹socket› · ‹date›` and places it UNDER the
       worker's socket: --socket "[ap:X]" names it; else the seat's own metadata `socket`; else the program's
       ConductorState `in_flight` rows are matched to the worker's @agent; else the program root, with a printed warning
 
@@ -268,10 +269,11 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
     """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind} for compose. A Manager
     (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's --asks and
     --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply route to a
-    Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. A session known
-    only by its id (its own record unread) speaks for itself and never relays Dan's ruling."""
+    Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. Any other session
+    (one known only by its id included) speaks for itself and never relays Dan's ruling."""
     kind = oc_managers.kind_of(who)
-    relays = kind in ("manager", "unknown", "session") and rules and not under and not (who or {}).get("unread")
+    fork = kind == "session" and bool((who or {}).get("fork"))   # a Manager's fork acts as its Manager
+    relays = (kind in ("manager", "unknown") or fork) and rules and not under
     if relays or kind == "unknown":
         return {"sender": None, "under": None, "reply": None, "reminder": WORKER_REMINDER,
                 "kind": f"Dan {'rules' if rules else WRITES} · relayed by Manager-Session-{nnn}"}
@@ -290,12 +292,16 @@ def rules_refusal(who: dict | None, program: str | None, *, target_program: str 
                   target_parent: str | None = None) -> str | None:
     """Why this caller's --rules may not go to this program target (None: it may). A Conductor rules only its own
     program's sessions; a worker or lead seat only its own helper; a helper no one; a session known only by its id
-    (its own record unread) no one. A Manager, a caller with no session id and a Manager's fork relay Dan's ruling."""
+    (its own record unread) no one. Only a Manager relays Dan's ruling (its fork as it, and a caller with no session id
+    is Dan's own terminal): any other session's is refused."""
     kind = oc_managers.kind_of(who)
     if (who or {}).get("unread"):
         return (f"{who['label']}'s own session record could not be read, so it is known only by its id and its ruling "
                 "can be labelled neither as Dan's nor as a Manager's: send it as a message instead (--asks), or again "
                 "once its record reads")
+    if kind == "session" and not who.get("fork"):
+        return (f"only a Manager may relay a ruling of Dan's, and {who.get('label') or 'this session'} is not a "
+                "Manager: send it as a message instead (--asks)")
     if kind == "conductor":
         mine = oc_backend.ap_core(who.get("program"))
         for other in (program, target_program):
@@ -332,7 +338,7 @@ SEAT_KINDS = ("seat", "helper")   # session metadata `kind` of every seat the sc
 #   id=oc_steer@is_worker_session,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Who gets a direct (worker) steer on OpenCode: a child session, or a top-level seat the scripts started (oc_seat dispatch/fork/quick: metadata kind seat|helper). Idle → refused unless --force; reminder line; --record beside its socket.,
+#   comment=Who gets a direct (worker) steer on OpenCode: a child session, or a top-level seat the scripts started (oc_seat dispatch/fork/quick: metadata kind seat|helper). Idle → refused unless --force; reminder line; --record under its socket.,
 # ]
 def is_worker_session(session: dict) -> bool:
     """A direct-steer target: a child session (parentID), or a seat the scripts started as a TOP-LEVEL session
@@ -748,7 +754,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         print(f"  target: {role.upper()} (@{record.get('agent') or '?'}) — a Claude Code seat; its Conductor "
               f"{record.get('owning_conductor') or record.get('parent') or '?'}  [direct steer, doctrine [ap:UP7YVO]]")
         if args.record or args.dry_run:
-            print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
+            print(f"  record: under socket {worker_socket} ({socket_note})" if worker_socket
                   else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
     home = None
     if not manager and not is_worker and (args.record or args.dry_run):
@@ -948,7 +954,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
                        kind: str | None = None) -> str:
     """Capture the steer as an AP. Conductor steer → `parent` (its caller passes the program's 📁 Working notes,
     program_record_home), else the program root, `for -NNN`.
-    Worker steer → beside the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
+    Worker steer → under the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
     `name`/`body` replace the composed title and note (oc_ask's `💬 Q&A · …`, question and answer); `parent`/`kind`
     replace the placement and the kind line (a Manager target).
     Returns the tool's reply text (JSON). Delivery is outside this record-only recovery path."""
@@ -978,7 +984,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and send a steer on either backend, labelled with the caller's true sender (identify): a Manager or a caller with no session id is stamped as before (--session, else the config, verified); any other known session speaks for itself, its --session ignored, its --rules checked (rules_refusal; a session whose own record is unread never relays Dan's ruling). A Manager target (--manager, bare = the Manager on duty, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
+#   comment=Resolve and send a steer on either backend, labelled with the caller's true sender (identify): a Manager or a caller with no session id is stamped as before (--session, else the config, verified); any other known session speaks for itself, its --session ignored, its --rules checked (rules_refusal: only a Manager, its fork or a caller with no session id relays Dan's ruling; any other session's --rules is refused). A Manager target (--manager, bare = the Manager on duty, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
@@ -996,12 +1002,12 @@ async def run(args: argparse.Namespace) -> int:
         print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
               f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
         return 1
-    if args.rules and (kind in ("conductor", "helper") or who.get("unread")):
+    if args.rules and kind in ("conductor", "helper", "session"):
         refusal = rules_refusal(who, args.program)
         if refusal:
             print(f"REFUSED: {refusal}. Nothing sent.")
             return 1
-    if kind in ("manager", "unknown") or (kind == "session" and args.rules and not who.get("unread")):
+    if kind in ("manager", "unknown") or (kind == "session" and args.rules and who.get("fork")):
         if kind == "session" and args.session is None and who.get("stamp"):
             args.session = who["stamp"]   # a Manager's fork relays Dan's ruling as its own Manager
         nnn, source = manager_session_and_source(args)
@@ -1168,7 +1174,7 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery: status and when it will be read, the message labelled by voice (a --rules the caller may not give here refused), worker rules (idle refused unless --force, reminder, record beside its socket; a Conductor steer's record in 📁 Working notes), POST prompt (steer, or --queue) confirmed by its msg_ id; a delivered Conductor steer stamps a halted card. `manager` as in run_claude.,
+#   comment=One OpenCode delivery: status and when it will be read, the message labelled by voice (a --rules the caller may not give here refused), worker rules (idle refused unless --force, reminder, record under its socket; a Conductor steer's record in 📁 Working notes), POST prompt (steer, or --queue) confirmed by its msg_ id; a delivered Conductor steer stamps a halted card. `manager` as in run_claude.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
@@ -1226,7 +1232,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         print(f"  target: {'HELPER' if md.get('kind') == 'helper' else 'WORKER'} (@{worker_agent(session) or '?'}) — "
               f"{origin}  [direct steer, doctrine [ap:UP7YVO]]")
         if args.record or args.dry_run:
-            print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
+            print(f"  record: under socket {worker_socket} ({socket_note})" if worker_socket
                   else f"  record: ⚠️ at the program root — socket unknown ({socket_note}); pass --socket \"[ap:X]\" to place it")
     home = None
     if not manager and not is_worker and (args.record or args.dry_run):
@@ -1289,9 +1295,9 @@ def main() -> None:
                          "watch's and the watch's escalation); Dan's steering rules decide (`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
     kind = ap.add_mutually_exclusive_group(required=True)
-    kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager, relays Dan's as "
-                                                           "'Dan rules:' (with --under, its own); from a Conductor, its "
-                                                           "own, to its program's sessions only")
+    kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager (or its fork), "
+                                                           "relays Dan's as 'Dan rules:' (with --under, its own); from "
+                                                           "a Conductor, its own, to its program's sessions only")
     kind.add_argument("--asks", "--writes", action="store_true",
                       help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
                            "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
@@ -1303,7 +1309,7 @@ def main() -> None:
                                   "(exact, or cc- plus 8+ hex); overrides the registry lookup")
     ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: beside the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root)")
+    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: under the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root)")
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
