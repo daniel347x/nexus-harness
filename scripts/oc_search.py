@@ -165,11 +165,12 @@ def matcher(args: argparse.Namespace):
     return rx
 
 
-def claude_rows(sid: str, *, original=False, **kwargs):
-    """One Claude read, live first then the shared archived half, with its copy metadata and rows."""
+def claude_rows(sid: str, *, original=False, _decoded=False, **kwargs):
+    """One shared copy read; renderers may retain existing message dicts, while default rows stay JSON text."""
     from oc_claude_view import conversation
     read = conversation(sid, original=original, **kwargs)
-    return read, [(m['type'], (m.get('time') or {}).get('created') or 0, json.dumps(m, separators=(',', ':')))
+    return read, [(m['type'], (m.get('time') or {}).get('created') or 0,
+                   m if _decoded else json.dumps(m, separators=(',', ':')))
                   for m in read['messages']]
 
 
@@ -197,10 +198,11 @@ def _accounting():
 
 
 def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *, admitted=None, original=False,
-             _history=_UNSET, accounting=None):
+             _history=_UNSET, accounting=None, _decoded=False):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
     Literal searches prefilter JSON text before parsing searchable rows, without changing positions.
-    History still validates each whole admitted body once; proven misses skip only unrendered work."""
+    History still validates each whole admitted body once; proven misses skip only unrendered work.
+    Private renderers keep already-shaped dicts and match their fields directly; default JSON rows stay compatible."""
     import oc_history as history
     import oc_history_settings
     from oc_claude_view import conversation, CopyUnavailable
@@ -222,12 +224,12 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
             try:
                 if sid.startswith('cc-'):
                     read, rows = claude_rows(sid, original=original, _history=archive, _settings=settings,
-                                             _prefilter=prefilter)
+                                             _prefilter=prefilter, _decoded=_decoded)
                 elif session.get('history'):
                     read = conversation(sid, original=original, _history=archive, _settings=settings, _live=False,
                                         _prefilter=prefilter)
                     rows = [(m['type'], (m.get('time') or {}).get('created') or 0,
-                             json.dumps(m, separators=(',', ':'))) for m in read['messages']]
+                             m if _decoded else json.dumps(m, separators=(',', ':'))) for m in read['messages']]
                 else:
                     rows = con.execute('SELECT type,time_created,data FROM session_message WHERE session_id=? '
                                        'ORDER BY seq,time_created,id', (sid,)).fetchall()
@@ -242,7 +244,7 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
             if read['copy'] == 'History' and read['row']['archive_version'] < 3:
                 accounting['older'] += 1
             for pos, (mtype, created, data) in enumerate(rows):
-                if prefilter is None or '\\u' in data or re.search(re.escape(prefilter), data, re.IGNORECASE):
+                if isinstance(data, dict) or prefilter is None or '\\u' in data or re.search(re.escape(prefilter), data, re.IGNORECASE):
                     yield sid, pos, mtype, created, data
     finally:
         if owned and archive is not None:
@@ -251,13 +253,15 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
 
 def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool, *, original=False, _history=_UNSET,
               accounting=None) -> None:
+    """Count tools from SQL JSON or existing copy-message dicts without encoding dicts just to parse them."""
     counts, where, agents = collections.Counter(), collections.defaultdict(set), collections.defaultdict(collections.Counter)
     accounting = accounting if accounting is not None else _accounting()
     for sid, _, mtype, _, data in messages(con, list(admitted), None, admitted=admitted, original=original,
-                                          _history=_history, accounting=accounting):
+                                          _history=_history, accounting=accounting, _decoded=True):
         if mtype != 'assistant':
             continue
-        for c in json.loads(data).get("content") or []:
+        decoded = data if isinstance(data, dict) else json.loads(data)
+        for c in decoded.get("content") or []:
             if c.get("type") == "tool":
                 n = c.get("name") or "?"
                 counts[n] += 1; where[n].add(sid); agents[n][admitted[sid]["agent"]] += 1
@@ -276,7 +280,7 @@ def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool
 
 def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argparse.Namespace, *, _history=_UNSET,
                accounting=None) -> None:
-    """Render matching fields and stable indexes; JSON-text narrowing never hides escaped tool names."""
+    """Render fields and stable indexes from existing dicts or narrowed SQL JSON, retaining escaped tool names."""
     rx = matcher(args)
     tool = args.tool
     prefilter = None
@@ -294,8 +298,8 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
     stopped = False
     accounting = accounting if accounting is not None else _accounting()
     for sid, pos, mtype, created, raw in messages(con, order, prefilter, admitted=admitted,
-            original=getattr(args, 'original', False), _history=_history, accounting=accounting):
-        data = json.loads(raw)
+            original=getattr(args, 'original', False), _history=_history, accounting=accounting, _decoded=True):
+        data = raw if isinstance(raw, dict) else json.loads(raw)
         for label, text in fields(mtype, data):
             if tool and not label.startswith(f"tool:{tool} "):
                 continue

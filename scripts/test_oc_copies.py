@@ -436,6 +436,24 @@ def test_history_tool_prefilter_keeps_escaped_and_unicode_names(copies, monkeypa
     assert '#0 ' in out and f'tool:{tool} input' in out and '0 live, 1 History, 0 full original' in out
 
 
+@pytest.mark.parametrize('args', [['--tools'], ['--grep', 'uniquely.*steer', '--regex']])
+def test_search_renderers_do_not_json_round_trip_already_shaped_messages(copies, monkeypatch, capsys, args):
+    encoded, original = [], search.json.dumps
+    def dumping(value, *a, **kw):
+        if isinstance(value, dict) and 'type' in value and 'time' in value:
+            encoded.append(value['type'])
+        return original(value, *a, **kw)
+    monkeypatch.setattr(search.json, 'dumps', dumping)
+    assert run_search(monkeypatch, *args) == 0
+    out = capsys.readouterr().out
+    assert '0 live, 2 History, 0 full original' in out
+    assert not encoded
+    if '--tools' in args:
+        assert 'shell' in out
+    else:
+        assert '#0 ' in out and '· History\n' in out
+
+
 def test_history_conversation_reads_its_session_row_only_once(copies):
     queries = []
     con = h.open_archive(h.oc_history_settings.load().archive_path, readonly=True)
