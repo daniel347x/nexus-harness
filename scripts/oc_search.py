@@ -345,9 +345,10 @@ def footer(sid: str, hits: int, args: argparse.Namespace, copy='live') -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search live and History-only main conversations with id-prefix metadata narrowing, one read-only connection and the shared validated-copy router; proven literal misses skip only unrendered work, never validation or accounting. Text/tools name copies and omissions; --original reads one verified original per admitted non-live conversation. No restore, index or cache.,
+#   comment=Search live and History-only main conversations with id-prefix metadata narrowing, one read snapshot per SQLite store and the shared validated-copy router; proven literal misses skip only unrendered work, never validation or accounting. Text/tools name copies and omissions; --original reads one verified original per admitted non-live conversation. No restore, index or cache.,
 # ]
 def main() -> int:
+    """Search admitted sessions in one read snapshot per SQLite store, with complete copy accounting."""
     ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database) and Claude Code (the host's transcripts); read-only.")
     ap.add_argument("--grep", help="text to find in messages: text, reasoning, tool inputs and outputs, user/system")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")
@@ -382,6 +383,7 @@ def main() -> int:
     try:
         if not args.claude_only:
             con = connect()
+            con.execute('BEGIN')  # One snapshot avoids per-session lock/pager reopening as well as admission/body drift.
         live_ids = {r[0] for r in con.execute('SELECT id FROM session_v2')} if con else set()
         admitted = {} if args.claude_only or (args.sid or '').startswith('cc-') else sessions(con, args)
         if not args.opencode_only and not (args.sid or '').startswith('ses_'):

@@ -449,6 +449,27 @@ def test_search_sid_prefix_still_admits_a_longer_matching_id(copies, monkeypatch
     assert '▶ ' + SID + ' ·' in out and '▶ ' + longer + ' ·' in out
 
 
+def test_live_opencode_search_keeps_one_read_snapshot_through_admission_and_bodies(copies, monkeypatch, capsys):
+    """A concurrent WAL commit cannot replace the body after this command admitted its session."""
+    copies.live.execute('PRAGMA journal_mode=WAL')
+    copies.live.execute('INSERT INTO session_v2 VALUES (?,?,?,?,?,?)', ('ses_live', 'live', 'conductor', None, MS, MS))
+    copies.live.execute('INSERT INTO session_message VALUES (?,?,?,?,?,?)',
+                        ('m', 'ses_live', 'user', 0, MS, '{"text":"snapshot old"}'))
+    copies.live.commit()
+    original = search.sessions
+    def admitted(con, args):
+        found = original(con, args)
+        copies.live.execute('UPDATE session_message SET data=?', ('{"text":"snapshot new"}',))
+        copies.live.commit()
+        return found
+    monkeypatch.setattr(search, 'sessions', admitted)
+    assert run_search(monkeypatch, '--grep', 'snapshot (old|new)', '--regex', '--sid', 'ses_live') == 0
+    out = capsys.readouterr().out
+    assert '»snapshot old«' in out and 'snapshot new' not in out
+    assert '1 live, 0 History, 0 full original' in out
+    assert copies.live.execute('SELECT data FROM session_message').fetchone()[0] == '{"text":"snapshot new"}'
+
+
 @pytest.mark.parametrize('name,args,setup', [
     ('search', ['--grep', 'needle'], False),
     ('peek', ['--sid', EID, '--index'], False),
