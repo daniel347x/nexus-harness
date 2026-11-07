@@ -662,6 +662,24 @@
     await scenario('desktop cue',async()=>{const C=build();await spoken('desktop',deskOpen,C);});
     await scenario('phone ahead, new round',async()=>{const C=build();await aheadNew('phone',phoneOpen,C);});
     await scenario('desktop ahead, new round',async()=>{const C=build();await aheadNew('desktop',deskOpen,C);});
+    const speechSwitch=async(dev,open,C)=>{
+      const P=await open(),pl=player(P.w);P.speak('Alpha');
+      await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state')?.textContent||''),dev+' body before speech switch');
+      P.w.document.querySelector('.ra-auto').click();const element=audioOf(P.w);
+      await playOut(P.w,dev+' speech switch');await until(()=>!!countdown(P.w)&&!element.paused,dev+' speaking countdown');
+      P.w.document.querySelector('.ra-gear').click();
+      const lead=()=>P.w.document.querySelector('.ra-settings-host .ra-set-lead-ins');
+      check(dev+': the same settings surface offers Spoken lead-ins while the countdown speaks',!!lead()&&lead().getAttribute('aria-pressed')==='true');
+      lead().click();await sleep(40);
+      check(dev+': Spoken lead-ins off stops speech only, leaving the visual countdown, rate and Auto-play mark opt-in intact',
+        !!countdown(P.w)&&element.paused&&P.w.document.querySelector('.ra-auto').getAttribute('aria-pressed')==='true'&&
+        P.w.document.querySelector('.ra-rate').value==='1.35'&&RR.posts.length===0);
+      await until(()=>pl.spec()?.message===reply(C,'Bravo').uuid,dev+' countdown still advances with speech off',1600);
+      check(dev+': that countdown still writes only Alpha read and opens Bravo in the same unlocked element',
+        RR.posts.length===1&&P.state('Alpha')===true&&P.state('Bravo')===false&&audioOf(P.w)===element&&F.errors.length===0);
+    };
+    await scenario('phone speech switch during countdown',async()=>{const C=build('clear');await speechSwitch('phone',phoneOpen,C);});
+    await scenario('desktop speech switch during countdown',async()=>{const C=build('clear');await speechSwitch('desktop',deskOpen,C);});
     // The U59 Contents presentation on the real /m page and the real desktop viewer: saved topics/subsection/repeated
     // titles and exact block jumps, growing append stability, and the new local spoken lead-ins switch in the real panel.
     await scenario('phone Contents',async()=>{const C=build('clear');await contentsChecks('phone',phoneOpen,C);});

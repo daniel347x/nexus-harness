@@ -223,7 +223,7 @@
   //   id=opc-pane@readAloudPlaylist,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The sole optional playlist normalization: an explicit rounds/sections/items adapter wins; legacy next qualifies its upcoming text reply with captured native scope and maps mark to markCurrent. State stays a synchronous projection and null stays inactive; no page round decisions move here.,
+  //   comment=The sole optional playlist normalization: explicit rounds/sections/items wins; legacy next qualifies its upcoming text reply with captured native scope and maps mark to markCurrent. Lead-in time/count come from the returned reading and its winning owner, never the previous reply's count or a parsed notice. State stays synchronous and null inactive; no page round decisions move here.,
   // ]
   function playlistFor(spec) {
     if (spec.playlist) return spec.playlist;
@@ -240,9 +240,16 @@
       },
       ...(legacy.prepare ? { prepare: () => legacy.prepare() } : {}),
       go: ({ direction, mark, open }) => direction === 'next' ? legacy.go({ markCurrent: mark, open }) : null,
-      leadIn: next => ({ time: rawTime(next.time), conversation: null, document: null, modifiedAt: null, section: null,
-        transition: keyString(next) === keyString(spec) && next.text === spec.text ? 'start' : rawTime(next.time) !== null && spec.time !== null && next.time < spec.time ? 'wrapped' : 'next',
-        more: legacy.state?.()?.more ?? null }) };
+      leadIn(next) {
+        const same = keyString(next) === keyString(spec) && next.text === spec.text;
+        let more = null;
+        try {
+          const owner = next.playlist || next.next || (same ? legacy : null);
+          more = owner?.state?.()?.more ?? null;
+        } catch (_) {}
+        return { time: rawTime(next.time), conversation: null, document: null, modifiedAt: null, section: null,
+          transition: same ? 'start' : rawTime(next.time) !== null && spec.time !== null && next.time < spec.time ? 'wrapped' : 'next', more };
+      } };
   }
   function playlistState(adapter) { try { return adapter?.state?.() || null; } catch (_) { return null; } }
   function leadInsOn() { return setting(LEAD_KEY, 'on') !== 'off'; }
@@ -821,7 +828,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: server-shared rewrite model/thinking and voice; one separate default-on origin-local spoken lead-ins switch, independent of local rate and default-off Auto-play marks. Restore deletes only four listening prompt overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice; default-on origin-local spoken lead-ins, independent of local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -849,7 +856,7 @@
     leadToggle.onclick = () => {
       const on = !leadInsOn();
       try { store()?.setItem(LEAD_KEY, on ? 'on' : 'off'); } catch (_) {}
-      if (!on) current?.interruptCue?.();
+      if (!on) current?.interruptCue?.(false);
       paintLead();
     };
     const status = element(doc, 'div', '', 'ra-set-status', { role: 'status' });
@@ -955,7 +962,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The shared synchronous unlocked sheet: normalized playlists plus append-only saved-heading Contents; A4 fixed document plans and complete oversized-native admission keep section cache keys separate from captured native context/outer rounds. One bounded future reading, same-element intent-fenced lead-ins, ordered internal continuation and distinct explicit round controls extend the existing show/grow/start path. U58 full words/Copy/generation/failure rules and selection/transport stay intact.,
+  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. U58 full words/Copy/generation/failure and selection remain intact.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1431,8 +1438,10 @@
     let cue = null, playbackIntent = 0, pendingSpeech = null;
     view.interruptCue = (navigation = true) => {
       playbackIntent++;
-      if (navigation) { commandIntent++; nextBusy = false; }
-      if (countdown) { clearInterval(countdown); countdown = null; autoRow.hidden = true; }
+      if (navigation) {
+        commandIntent++; nextBusy = false;
+        if (countdown) { clearInterval(countdown); countdown = null; autoRow.hidden = true; }
+      }
       pendingSpeech?.(); pendingSpeech = null; stopCue(); return playbackIntent;
     };
     function playCue(url, intent, owned = false) {
@@ -1490,7 +1499,7 @@
 
     const tick = setInterval(() => {
       if (view.readyAt === null) paintElapsed();
-      if (!leadInsOn() && (cue || pendingSpeech)) view.interruptCue();
+      if (!leadInsOn() && (cue || pendingSpeech)) view.interruptCue(false);
       view.paint(); paintNext();
       if (countdown && view.player?.playing) stopCountdown();  // heard again (▶, ⏮, a block): it stays
     }, 250);

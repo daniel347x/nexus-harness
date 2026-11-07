@@ -1910,13 +1910,14 @@ function documentRig(options = {}) {
   vm.createContext(context); vm.runInContext(defaults + '\n' + core + '\n' + docSource + '\n' + readAloud, context);
   api = context.opcReadAloud;
   const tick = async () => { for (const [id, timer] of [...intervals]) if (intervals.has(id) && timer.ms === 250) timer.fn(); await settle(); };
+  const countdownTick = async () => { for (const [id, timer] of [...intervals]) if (intervals.has(id) && timer.ms === 1000) timer.fn(); await settle(); };
   const close = () => {
     api.close(); for (const job of api.jobs.values()) job.controller.abort();
     for (const gate of titleWaits) gate.resolve(json({ text: '' }));
     for (const gate of [...cueWaits, ...audioWaits, ...providerWaits]) gate.release();
   };
   return { api, doc: context.opcReadAloudDoc, context, page, items, requests, posts, warms, urls, revoked, titleWaits, cueWaits, audioWaits, providerWaits,
-    save, options, tick, close, json, get providers() { return providers; } };
+    save, options, tick, countdownTick, close, json, get providers() { return providers; } };
 }
 const NATIVE = { backend: 'claude', conversation: 'native-conversation', message: 'native-message', part: 'thinking:2',
   itemKey: 'item:server-stamped@native', readKey: 'round:server-stamped@native', time: 1794050100,
@@ -2433,5 +2434,44 @@ test('U59 C4 baseline mechanism: an oversized native rewrite saves a bounded sec
     assert.ok(rig.posts[0].meta.sourceChars < source.length, 'the rewrite job owns only this bounded section');
     assert.equal(new URLSearchParams(rig.requests.find(r => r.path.startsWith('/api/read-aloud/context?')).path.split('?')[1]).get('before'), NATIVE.contextQuery.before);
     assert.equal(view.spec.native.key.message, NATIVE.message);
+  } finally { rig.close(); }
+});
+
+test('U59 C3/C9: legacy lead-in count belongs to the returned reading and its winning adapter, not the previous reply', async () => {
+  const rig = documentRig(), spec = { ...NATIVE, text: 'Current source.' };
+  rig.save(spec);
+  const legacy = { state: () => ({ next: true, upcoming: 'future', more: 9 }), go() {} };
+  const view = rig.api.open({ ...spec, next: legacy, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing);
+    let nextCalls = 0;
+    const next = { ...NATIVE, message: 'future', text: 'Future source.', next: { state() { nextCalls++; return { more: 2 }; } } };
+    assert.equal(view.playlist.leadIn(next).more, 2);
+    assert.equal(view.playlist.leadIn(next).time, NATIVE.time);
+    const calls = nextCalls;
+    assert.equal(view.playlist.leadIn({ ...next, playlist: { state: () => ({ more: 3 }) } }).more, 3);
+    assert.equal(nextCalls, calls, 'playlist wins; the legacy state is not also read');
+    assert.equal(view.playlist.leadIn({ ...next, next: null }).more, null, 'unsupported future counts stay unknown');
+    assert.equal(view.playlist.leadIn(view.spec).more, 9, 'the initial reading still uses its own count');
+  } finally { rig.close(); }
+});
+
+test('U59 C9: changing Spoken lead-ins during a speaking countdown stops only speech, not its visual countdown or opted-in mark', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'off', pane_read_aloud_rate_v1: '1.75' } });
+  const spec = { ...NATIVE, time: null, text: 'Source.' }, marks = [];
+  rig.save(spec, 'Exact retained countdown words.');
+  const view = rig.api.open({ ...spec, doc: rig.page.doc, next: { state: () => ({ next: true, more: 1 }), go: p => { marks.push(p.markCurrent); return 'notice'; } } });
+  try {
+    await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
+    rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
+    endPageAudio(view.audio); await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
+    press(rig.page.body.querySelector('.ra-set-lead-ins'));
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false, 'speech off is not countdown Cancel');
+    assert.equal(view.audio.paused, true); assert.equal(view.rate, 1.75); assert.equal(view.item.text, 'Exact retained countdown words.');
+    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play next: On');
+    assert.deepEqual(marks, []);
+    for (let second = 0; second < 5; second++) await rig.countdownTick();
+    assert.deepEqual(marks, [true], 'the existing explicit Auto-play opt-in still owns the eventual mark');
   } finally { rig.close(); }
 });
