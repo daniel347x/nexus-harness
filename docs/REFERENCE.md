@@ -284,7 +284,12 @@ invented reports/waves. Unicode characters, UTF-8 bytes and estimated tokens (ab
 separate measurements. Selection drops redundant secondary material before the primary chronological spine;
 cuts and unread sources are distinct, with no final assembled-prompt head crop or display-flag history cutoff.
 Observed source versions, not writer completion time, define the successful cut; changes arriving during work
-remain new. Archive relocation of unchanged content is not progress.
+remain new. Archive relocation of unchanged content is not progress. The background owner and standalone
+collector use the shared stdlib HTTP client for complete large replies, avoiding the SDK's 1 MiB SSE event
+limit without trimming sources or disabling archive discovery. References absent from the program inventory
+use whole shallow cached notes first, retaining archive provenance and the supported whole-note fallback.
+Reference expansion follows program records, explicit seed/registry/actual-job records even outside discovery,
+and linked human explanations; other outside context does not recursively import unrelated program histories.
 
 Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
 `gathering.md`/`gathering.json`, `program.json`, small `accounts/<full SHA-256 key>/entry.json` and

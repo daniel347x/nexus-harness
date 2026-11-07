@@ -621,7 +621,20 @@ def _json_reply(reply):
     return parsed
 
 
+# @beacon[
+#   id=oc-view-story@required_references,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Follows durable program references and explanation chains including directly recovered registry reports; retains outside context without recursively collecting unrelated programs or doctrine graphs.,
+# ]
 def _required_references(rows, interface):
+    """Expand program evidence and linked explanations, not every outside history.
+
+    Explicit seed/registry/actual-job records remain primary even when moved or
+    archived outside discovery. Other outside records are context, not roots of
+    another recursive program gathering. Human explanation chains still follow
+    their labelled Navigator/account/working-note links.
+    """
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     out = []
     for key in ("skyview", "master_spec", "masterspec", "ledger", "conductor_state", "stage_configuration"):
@@ -634,7 +647,17 @@ def _required_references(rows, interface):
     root_note = rows[0].get("note") or "" if rows else ""
     root_policy = _block(root_note, "policy")
     quick_history = bool(root_policy.get("job") or _block(root_note, "quick_state") or root_policy.get("profile") == "quick")
+    if job := _record_handle(root_policy.get("job")):
+        out.append(job)
+    index = HandleIndex(rows)
+    primary_ids = {match for handle in out for match in index.candidates(handle)}
+    report_ids = {match for entry in _normal_registry(interface) if entry.get("report")
+                  for match in index.candidates(entry["report"])}
+    job_ids = set(index.candidates(job)) if job else set()
     for row in rows:
+        kind = "report" if row["id"] in report_ids else "quick_leg" if row["id"] in job_ids else _class(row)
+        if row.get("in_program", True) is False and row["id"] not in primary_ids and kind != "human":
+            continue
         note = row.get("note") or ""
         policy = _block(note, "policy")
         if handle := _record_handle(policy.get("job")):
@@ -644,7 +667,6 @@ def _required_references(rows, interface):
             out.extend(_references(state.get(key)))
         # Follow labelled explanations/working notes, not every vault link in
         # every worker prompt. In-program references need no additional GET.
-        kind = _class(row)
         if kind in {"report", "decision", "state", "plan", "scope", "human"} or kind == "quick_leg" and quick_history:
             for line in note.splitlines():
                 if re.search(r"for the human|navigator|working notes?|\baccount\b|\bBrief\b|SkyView|MasterSpec|\bLedger\b", line, re.I):
@@ -657,11 +679,19 @@ def _guarded(note):
                           note, re.I | re.M))
 
 
+# @beacon[
+#   id=oc-view-story@read_reference,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads one canonical whole self note from shallow cached scry with archive provenance and cheap ancestry metadata; falls back to the supported whole-note reader when cached evidence is unavailable.,
+# ]
 async def _read_reference(wf, handle, order):
-    """Read a durable source outside the current discovery inventory.
+    """Read a durable source from cache, retaining the whole-note fallback.
 
     This location witness is not ownership: selection recognizes registered
     reports and the actual policy.job separately from unrelated linked context.
+    A shallow scry retains the root's entire note even at size_limit 1; its
+    intentionally truncated child list is not a claim about a source subtree.
     """
     metadata, warning = {}, None
     try:
@@ -670,15 +700,33 @@ async def _read_reference(wf, handle, order):
     except Exception as error:  # a useful body can remain qualified when metadata is unavailable
         warning = f"Source metadata unavailable for {handle}: {error}"
     banner = None
-    if hasattr(wf, "read_note_text"):
-        text = await wf.read_note_text(handle)
-        if text.startswith("⚠️⚠️⚠️ ARCHIVED NODE"):
-            banner, _, text = text.partition("\n")
-        _json_reply_if_object(text)
-        name, _, note = text.partition("\n")
-        note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
-    else:
-        name, note = await wf.read_note(handle)
+    try:
+        reply = _json_reply(await wf.call("node", "scry", {"root_handle": handle, "depth": 0, "size_limit": 1,
+                                                         "allow_anchor_dock": True}))
+        root = reply.get("root") or {}
+        identifier = root.get("id")
+        expected = metadata.get("id") or metadata.get("uuid")
+        if (not isinstance(identifier, str) or not isinstance(root.get("note"), str) or
+                expected and identifier != expected or not expected and not HandleIndex([root]).candidates(handle) or
+                _guarded(root["note"])):
+            raise RuntimeError("Canonical whole cached self note unavailable")
+        name, note = root.get("name") or "", root["note"]
+        metadata = {**root, **metadata}
+        banner = reply.get("archive_warning")
+        if banner:
+            metadata["archive_origin"] = reply.get("archived")
+    except Exception:
+        # Older adapters or an unavailable cached note can still provide the
+        # supported live/archive read. Never refresh or treat a guard as a body.
+        if hasattr(wf, "read_note_text"):
+            text = await wf.read_note_text(handle)
+            if text.startswith("⚠️⚠️⚠️ ARCHIVED NODE"):
+                banner, _, text = text.partition("\n")
+            _json_reply_if_object(text)
+            name, _, note = text.partition("\n")
+            note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
+        else:
+            name, note = await wf.read_note(handle)
     if not isinstance(note, str) or _guarded(note) or name.startswith("⚠") and not banner:
         raise RuntimeError("Whole source note unavailable or guarded; not an evidence body")
     identifier = metadata.get("id") or metadata.get("uuid")
@@ -788,19 +836,21 @@ def _finalize(result, current=None):
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Background collector uses one explicitly uncapped validated archive-inclusive cached scry plus missing durable reports and linked explanations; returns selected bodies identities observed cuts and qualified packet reuse without refreshes or model calls.,
+#   comment=Background collector uses the shared large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None):
-    """Gather one program for the common detached run owner; never print on success.
+    """Gather one program with whole large responses; never print on success.
 
     ``current`` may be the owner's already-read current_material dictionary. A
     packet is a prior self-contained bundle with ``items``; ordinary matching
     checks identities, versions and windows, never its old hint or model prose.
+    Owned connections use the existing stdlib client, not the SDK's size-limited
+    SSE decoder; injected clients must likewise support complete source replies.
     """
     if wf is None:
-        from oc_view import Workflowy
-        async with Workflowy(lightweight=True) as client:
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as client:
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current)
     missing, rows, interface = [], [], {}

@@ -551,10 +551,16 @@ def _entry_after(run, previous, account, bundle):
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one recoverable detached owner verifies unknown program-record freshness through the collector in either mode before optional visible research and one sealed writer; outside context stays available and publication remains local or byte-exact to a research AP.,
+#   comment=The recoverable detached owner uses the shared large-response HTTP client for complete program evidence before optional visible research and one sealed writer; freshness ownership and local or byte-exact research publication remain unchanged.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time):
-    """The same lifecycle in both phases. A stopped gatherer or model return is not publication readiness."""
+    """The same lifecycle in both phases, with uncapped source-response transport.
+
+    The SDK's SSE event limit rejects large complete program inventories and
+    disguises that local parse failure as a lost reply. The existing stdlib
+    client preserves invocation recovery without that limit. A stopped gatherer
+    or model return is not publication readiness.
+    """
     from oc_view_cache import SCRATCH, choose_action, cache_sweep
     from oc_view_story import gather_program, current_material
     from oc_view_summary import build_prompt, summarize_one, quota_check
@@ -570,8 +576,8 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                 _save_run(cache, run, scratch=str(scratch))
                 write_json(scratch / "run.json", {k: run.get(k) for k in ("runId", "program", "ownerPid", "ownerStart", "state")})
                 if wf is None:
-                    from oc_view import Workflowy
-                    async with Workflowy(lightweight=True) as client:
+                    from oc_common import WorkflowyHTTP
+                    async with WorkflowyHTTP() as client:
                         return await _execute(cache, run, client, gather or gather_program, researcher, writer or summarize_one,
                                               quota or quota_check, current_material, build_prompt, clock)
                 return await _execute(cache, run, wf, gather or gather_program, researcher, writer or summarize_one,

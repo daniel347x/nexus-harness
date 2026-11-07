@@ -17,7 +17,7 @@ import oc_view_cache as C
 import oc_view_run as R
 import oc_view_story as T
 import oc_view_summary as S
-from test_oc_view_story import FakeWF, MetadataWF, NOW, node, program, root, uid
+from test_oc_view_story import FakeWF, MetadataWF, NOW, node, program, root, scry, uid
 
 PROGRAM = "12345678-1234-1234-1234-123456789abc"
 HANDLE = "[ap:PROGRM]"
@@ -101,7 +101,46 @@ async def gather(*a, **kw):
 
 def run_owner(cache, run, *, wf=None, **kw):
     return asyncio.run(R.owner(cache, run["runId"], wf=wf or WF(), gather=gather, writer=lambda *a, **k: account(11000),
-                               quota=lambda: (None, "Fixture quota"), clock=lambda: 11000, **kw))
+                                quota=lambda: (None, "Fixture quota"), clock=lambda: 11000, **kw))
+
+
+@pytest.mark.parametrize("entry_point", ["owner", "standalone"])
+def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkeypatch, entry_point):
+    """Exercise real HTTP framing and production client selection above the SDK's 1 MiB limit."""
+    import oc_common
+    import oc_view
+    from test_workflowy_invocation import Peer, serving
+
+    rows, _ = program(2)
+    body = "Whole chronological report, including its continuation.\n" * 24000
+    rows[-1]["note"] = body + "\nThe newest report ends here.\n"
+    payload = scry(rows)
+    assert len(json.dumps(payload).encode("utf-8")) > 1024 * 1024
+    peer = Peer(sse=True)
+    peer.reader = lambda request: payload
+    monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
+    with serving(peer) as url:
+        monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
+        monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
+
+        async def collect():
+            if entry_point == "standalone":
+                return await T.gather_program("[ap:PROG01]", current={"text": "", "messages": [], "errors": []})
+            run = requested(cache, json_mode=True)
+            result = await R.owner(cache, run["runId"], writer=lambda *a, **k: account(11000),
+                                   quota=lambda: (None, "Fixture quota"), clock=lambda: 11000)
+            assert result["state"] == "ready"
+            assert result["localPublished"]
+            return cache.load_gathering()
+
+        gathered = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+
+    assert gathered["coverage"]["status"] == "complete"
+    assert body in gathered["text"]
+    assert "The newest report ends here." in gathered["text"]
+    assert len(peer.requests) == 1  # No parse-loss recovery loop or per-report rereads.
+    assert peer.effects == [("node", "scry", {"root_handle": "[ap:PROG01]" if entry_point == "standalone" else HANDLE,
+                                            "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
 
 
 def test_cache_display_precedes_quota_gather_and_writer(cache, monkeypatch):

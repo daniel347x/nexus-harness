@@ -372,6 +372,55 @@ def test_archived_registry_handle_missing_discovery_is_read_whole_and_labelled()
     assert any(family == "node" and verb == "read" and params.get("max_lines") == 0 for family, verb, params in wf.calls)
 
 
+@pytest.mark.parametrize("archived", [False, True])
+def test_external_reference_prefers_complete_cached_self_note_and_preserves_archive_origin(archived):
+    rows, _ = program(2)
+    external = rows.pop()
+    external["note"] = "\n  Exact leading spaces.\n" + "Whole report line.\n" * 500 + "The final continuation.\n"
+    banner = "⚠️⚠️⚠️ ARCHIVED NODE: fixture archive" if archived else None
+
+    class CachedWF(FakeWF):
+        async def call(self, family, verb, params):
+            if verb == "scry" and params.get("depth") == 0:
+                self.calls.append((family, verb, params))
+                assert params["size_limit"] == 1
+                reply = {"success": True, "root": external, "children": [],
+                         "export_root_children_status": "truncated_by_max_nodes"}
+                if banner:
+                    reply.update(archive_warning=banner, archived=[{"uuid": external["id"], "archive_file": "fixture.json"}])
+                return json.dumps(reply)
+            return await super().call(family, verb, params)
+
+    wf = CachedWF(rows, external=[external])
+    result, _ = gather(rows, wf=wf)
+    report = next(item for item in result["items"] if item["class"] == "report" and item["conductor"] == 2)
+    assert report["full"] and report["text"] == external["note"]
+    assert report["provenance"]["kind"] == ("archive" if archived else "live-cache")
+    if archived:
+        assert report["provenance"]["_archive_banner"] == banner
+        assert report["provenance"]["archive_origin"][0]["archive_file"] == "fixture.json"
+        assert "(archived)" in result["text"]
+    assert not any(verb == "read" for _, verb, _ in wf.calls)
+    assert result["coverage"]["status"] == "complete"
+
+
+def test_cached_reference_wrong_identity_does_not_substitute_for_missing_canonical_metadata():
+    rows, _ = program(2)
+    external = rows.pop()
+
+    class NoMetadataWF(FakeWF):
+        async def call(self, family, verb, params):
+            if verb == "ancestors":
+                raise RuntimeError("Metadata unavailable")
+            return await super().call(family, verb, params)
+
+    result, wf = gather(rows, wf=NoMetadataWF(rows, external=[external]))
+    assert result["coverage"]["status"] == "partial"
+    assert result["reportVersions"]["2"]["pending"]
+    assert result["reportVersions"]["2"]["id"] is None
+    assert any(verb == "read" for _, verb, _ in wf.calls)
+
+
 def test_missing_archived_report_follows_its_linked_human_and_navigator_explanations():
     rows, interface = program(2)
     archived = rows.pop()
@@ -387,6 +436,33 @@ def test_missing_archived_report_follows_its_linked_human_and_navigator_explanat
     assert all(item["provenance"]["kind"] == "archive" for item in result["items"] if item["id"] in {uid(20), uid(21)})
     reads = [params["node_handle"] for family, verb, params in wf.calls if (family, verb) == ("node", "read")]
     assert reads == ["[ap:RP0002]", "[ap:HUMAN1]", "[ap:NAV001]"]
+
+
+def test_outside_context_does_not_recursively_import_another_program_history():
+    rows, _ = program(2)
+    rows[-1]["note"] += "\nWorking notes: [ap:OTHER1]\n"
+    outside = node(80, "OTHER1", "Another program's report", "Context that remains available.\nFor the human: [ap:OTHER2]\n",
+                   tags=["prog-report"])
+    other_human = node(81, "OTHER2", "Other human", "Not this program's explanatory chain.", tags=["prog-human"])
+    result, wf = gather(rows, wf=FakeWF(rows, external=[outside, other_human]))
+    assert "Context that remains available." in result["text"]
+    assert uid(80) in result["cut"]["nodes"]
+    assert not result["cut"]["nodes"][uid(80)]["programRecord"]
+    assert not any(params.get("node_handle") == "[ap:OTHER2]" or params.get("root_handle") == "[ap:OTHER2]"
+                   for _, _, params in wf.calls)
+    assert result["coverage"]["status"] == "complete"
+
+
+def test_directly_recovered_untagged_registry_report_still_follows_human_explanations():
+    rows, _ = program(2)
+    archived = rows.pop()
+    archived.update(archived=True, parent_id=uid(888))
+    archived["name"] = "[ap:RP0002] Untagged historical self note"
+    archived["note"] += "\nFor the human: [ap:HUMAN1]\n"
+    human = node(80, "HUMAN1", "Historical explanation", "Why this report changed the plan.", tags=["prog-human"], archived=True)
+    result, _ = gather(rows, wf=FakeWF(rows, external=[archived, human]))
+    assert "Why this report changed the plan." in result["text"]
+    assert result["cut"]["nodes"][archived["id"]]["programRecord"]
 
 
 def test_exact_report_human_body_duplicate_is_omitted_before_the_primary_report():
@@ -419,7 +495,7 @@ def test_guarded_incomplete_scry_is_not_parsed_as_complete_and_qualified_root_su
     assert result["coverage"]["status"] == "partial"
     assert "Complete cached program inventory unavailable" in result["text"]
     assert result["program"] == uid(1)
-    assert len([call for call in wf.calls if call[:2] == ("node", "scry")]) == 1
+    assert len([call for call in wf.calls if call[:2] == ("node", "scry") and call[2].get("depth") is None]) == 1
     assert not any(verb in {"cache.refresh", "map.refresh"} for _, verb, _ in wf.calls)
 
 
