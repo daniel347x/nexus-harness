@@ -501,7 +501,10 @@ where no Chinese model may run; a job inspecting a restricted program from
 outside is not part of it. Dan may change the default or name a different helper for a particular
 program; never supply the native identity as `--parent-seat`. Work that must outlive the
 conversation goes through the scripts (`oc.sh quick`, or `oc.sh seat quick --agent quick-opus55-‹level›`
-as a top-level seat).
+as a top-level seat). When that work runs on GPT, its speed is an explicit launch choice: Fast (the
+priority tier — about 2.5× the subscription usage for the same work) or ordinary non-Fast Sol at the
+same thinking level, by the week's program load and the risk of running out of allotment before the
+next reset. The quick launcher's Fast/xhigh fallback is mechanical, not the policy default.
 
 **A job that rests on this conversation: fork it.** For work that must carry the Manager's whole
 conversation so far — its reading this turn included — the Manager forks itself with one background call

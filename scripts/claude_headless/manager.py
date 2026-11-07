@@ -195,6 +195,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
    readback. Cross-provider identity discussion above does not enable GPT or other-provider live
    switching in this conversation. A model switch can invalidate cache; no simulated confirmation
    screen is required.
+- **GPT speed is a choice, not a default:** when you launch or steer GPT work — a Sol quick worker
+  or program — choose Fast (the ChatGPT plan's priority tier, about 2.5× the subscription usage for
+  the same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is
+  going: program load and the risk of running out before the next reset. Running programs change
+  speed only by steer, at the Conductor's next self-resume.
 - **Oversized output:** read a saved or truncated result from its file rather than re-running its
   producer — saved artifacts may be limited and an irreversibly lost excerpt cannot be restored.
   Capture consequential command output in authorized files before formatting, and report actual
