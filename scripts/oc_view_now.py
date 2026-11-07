@@ -791,10 +791,10 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The single NOW snapshot builder: inventory, all-age program completion, selection, records, relay markers and expanded detail with optional hint-focused structured summaries; text and JSON consume the same facts and no hint changes the default observation.,
+#   comment=Builds one shared NOW snapshot with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or research replacements.,
 # ]
 async def build_now(args) -> NowSnapshot:
-    """Build one NOW observation; a hint affects only summaries of the programs verbose mode expands."""
+    """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
     from program_cards import ProgramCards
     spec = args.since or WINDOW
     seconds = window_seconds(spec)
@@ -823,8 +823,11 @@ async def build_now(args) -> NowSnapshot:
     summaries = {}
     if targets and getattr(args, "summary", True):
         from oc_view_summary import summarize_rows
-        summaries = summarize_rows(targets, window, model=getattr(args, "summary_model", None), records=records,
-                                   structured=True, hint=getattr(args, "hint", None))
+        import asyncio
+        summaries = await asyncio.to_thread(summarize_rows, targets, window, model=getattr(args, "summary_model", None), records=records,
+                                           structured=True, hint=getattr(args, "hint", None),
+                                           research=getattr(args, "research", False), refresh=getattr(args, "refresh", False),
+                                           json_mode=getattr(args, "json", False))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))

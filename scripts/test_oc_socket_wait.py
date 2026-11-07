@@ -102,6 +102,58 @@ def test_canonical_names_the_socket_one_way():
     assert W.canonical("3f3754e2") == "3f3754e2"
 
 
+def boom_note(mode="summary", state="launching", publication=None):
+    value = {"schema_version": 1, "run_id": "a" * 32, "target": "[ap:PROGRM]", "mode": mode, "state": state}
+    if publication:
+        value["publication"] = publication
+    return "Pending account.\n\n```yaml\nboom_view_run: " + json.dumps(value) + "\n```"
+
+
+def boom_watch(note, receipt, max_s=10):
+    clk = Clock()
+    lines = []
+    code = W.boom_wait(SOCK, max_s, read=reads(note), receipt=receipt, register=lambda *a: None,
+                       sleep=clk.sleep, clock=clk, out=lines.append, poll=1)
+    return code, "\n".join(lines)
+
+
+def test_typed_boom_wait_before_native_allocation_and_ordinary_local_ready():
+    run = {"runId": "a" * 32, "target": "[ap:PROGRM]", "mode": "summary", "state": "launching", "sessionId": None}
+    sequence = [run, {**run, "state": "ready", "localPublished": True}]
+    code, output = boom_watch(boom_note(), lambda: sequence.pop(0) if len(sequence) > 1 else sequence[0])
+    assert code == 0 and "rerun view without --refresh" in output
+
+
+def test_typed_boom_marker_completion_or_gatherer_idle_is_not_success():
+    pending = {"target": "[ap:PROGRM]", "mode": "research", "state": "summarizing", "sessionId": "ses_idle"}
+    code, output = boom_watch(boom_note("research"), lambda: pending)
+    assert code == 2 and "Still pending" in output
+    code, output = boom_watch(boom_note("summary", "ready"), lambda: None)
+    assert code == 5 and "UNKNOWN" in output
+
+
+def test_typed_research_needs_answer_acknowledgement_and_durable_terminal_fallback():
+    unacknowledged = {"target": "[ap:PROGRM]", "mode": "research", "state": "ready", "localPublished": True}
+    assert boom_watch(boom_note("research"), lambda: unacknowledged)[0] == 2
+    assert boom_watch(boom_note("research"), lambda: {**unacknowledged, "answerAcknowledged": True})[0] == 0
+    assert boom_watch(boom_note("research"), lambda: {**unacknowledged, "state": "failed", "answerAcknowledged": True,
+                                                    "error": "Local cache unavailable"})[0] == 0
+    assert boom_watch(boom_note("research", "ready", "acknowledged"), lambda: None)[0] == 0
+
+
+def test_typed_boom_failed_unknown_and_ordinary_socket_fallthrough():
+    failure = {"target": "[ap:PROGRM]", "mode": "summary", "state": "failed", "error": "Writer unavailable"}
+    assert boom_watch(boom_note(), lambda: failure)[0] == 4
+    assert boom_watch(boom_note(), lambda: None)[0] == 5
+    assert W.boom_wait(SOCK, 1, read=lambda: RESULT, register=lambda *a: None) is None
+
+
+def test_socket_routing_prefers_typed_publication_not_native_idleness(monkeypatch):
+    monkeypatch.setattr(W, "boom_wait", lambda *a, **kw: 2)
+    monkeypatch.setattr(oc_seat, "_socket_sessions", lambda *a: (_ for _ in ()).throw(AssertionError("No native routing for a typed boom run")))
+    assert oc_seat.socket_wait(SOCK, 10) == 2
+
+
 # ------------------------------------------------------------------------------------ liveness (case 3)
 
 def test_subagent_holders_count_only_live_managers_with_a_subagent_since_the_socket():
