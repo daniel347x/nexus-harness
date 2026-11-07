@@ -53,6 +53,14 @@ def test_primary_reader_keeps_spend_cap_separate_from_missing_prepaid_balance(tm
     assert "used USD 0.00 of USD 40.00" in text and "prepaid balance unknown" in text
 
 
+def test_rolling_enabled_only_cache_retains_entitlement_without_inventing_money(monkeypatch):
+    old = {"ok": True, "extra_usage_enabled": True, "observed_at": NOW - 10}
+    cached = U._claude_cached_snapshot({"latest": old, "last_good": old}, ACCOUNT, NOW)
+    assert cached["extra_usage"] == {"is_enabled": True}
+    assert "headroom unknown" in B.extra_usage_line(cached["extra_usage"])
+    assert guard(monkeypatch, usage=cached)["quota"]["extra_usage_available"]
+
+
 @pytest.mark.parametrize("overage,follow_up", [(False, False), (True, False), (True, True), (False, True)])
 def test_enabled_monthly_room_admits_after_weekly_limit(monkeypatch, overage, follow_up):
     result = guard(monkeypatch, [record(isUsingOverage=overage)], follow_up=follow_up)

@@ -359,10 +359,14 @@ def _claude_request(fetch: Fetch, url: str, headers: dict, summary: dict) -> Any
 
 
 def _claude_cached_snapshot(state: dict, summary: dict, now: float) -> dict:
-    """Compose provenance without ever restamping a last-good measurement as a fresh read."""
+    """Compose provenance without restamping measurements; old readers' enabled-only snapshots
+    retain that entitlement during rolling deployment, with cap and balance explicitly unknown.
+    """
     latest = copy.deepcopy(state.get("latest") or {"ok": False, "error": "no Claude quota reading yet"})
     good = copy.deepcopy(state.get("last_good") or {})
     reading = latest if latest.get("ok") else {**good, **latest}
+    if not isinstance(reading.get("extra_usage"), dict) and type(reading.get("extra_usage_enabled")) is bool:
+        reading["extra_usage"] = {"is_enabled": reading["extra_usage_enabled"]}
     if good and not latest.get("ok"):
         reading["stale"] = True
     observed = reading.get("observed_at")
