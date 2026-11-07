@@ -1,7 +1,9 @@
 """Only private listed roots and the seal fake: no live paths, Workflowy or Library."""
 import json
+import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -244,7 +246,16 @@ def test_parent_release_never_overrides_listed_child_handoff(env, tmp_path, caps
 
 
 @pytest.fixture
-def clone(repo, tmp_path):
+def clone(repo, tmp_path, request):
+    # Only the Windows-spelling cases need DrvFs; keep seal/socket fixtures on
+    # pytest's short base. A symlink back to an ext4 clone would not exercise it.
+    form = getattr(request.node, 'callspec', None)
+    if form is not None and form.params.get('form') in ('windows', 'windows_upper'):
+        temporary = tempfile.TemporaryDirectory(prefix='oc-dev-artifacts-',
+            dir=os.environ.get('OC_TEST_DRIVE_ROOT', '/mnt/c/tmp'))
+        request.addfinalizer(temporary.cleanup)
+        tmp_path = Path(temporary.name)
+        assert re.fullmatch(r'/mnt/[a-z]/.+', str(tmp_path.resolve()))
     root = lab(tmp_path)
     path = root / "clone"
     git(root, "clone", str(repo), str(path))
@@ -488,9 +499,14 @@ def test_live_directory_inventory_failure_is_not_empty(monkeypatch):
 def test_project_map_paths_are_exact_and_accept_windows_spellings(clone_env, clone, capsys, form):
     value = str(clone)
     if form.startswith("windows"):
-        value = value[5].upper() + ":\\" + value[7:].replace("/", "\\")
+        physical = clone.resolve()
+        drive = re.fullmatch(r'/mnt/([a-z])/(.+)', str(physical))
+        assert drive is not None, 'Windows spelling needs a physical drive-backed clone'
+        value = drive[1].upper() + ":\\" + drive[2].replace("/", "\\")
         if form == "windows_upper":
             value = value.upper()
+        assert dev.disk_path(value).samefile(physical)
+        assert dev.path_key(value) == dev.path_key(physical)
     elif form == "trailing_slash":
         value += "/"
     elif form == "subpath":
