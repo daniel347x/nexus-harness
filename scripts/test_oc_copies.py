@@ -668,6 +668,23 @@ def test_history_pipeline_keeps_small_workloads_synchronous_without_skipping_rea
     assert not started
 
 
+def test_history_worker_initialization_carries_no_bytecode_writes_into_spawn(monkeypatch):
+    from concurrent import futures
+    captured = {}
+    class CapturingPool:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+    monkeypatch.setattr(futures, 'ProcessPoolExecutor', CapturingPool)
+    search._history_executor()
+    assert captured['mp_context'].get_start_method() == 'spawn'
+    initialize = captured.get('initializer')
+    assert callable(initialize), 'spawn must carry the archiver no-bytecode setting before job imports'
+    with monkeypatch.context() as local:
+        local.setattr(sys, 'dont_write_bytecode', False)
+        initialize()
+        assert sys.dont_write_bytecode
+
+
 def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_cleanup(copies):
     home = copies.tmp / 'spawn-home'
     home.mkdir()

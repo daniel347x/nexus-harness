@@ -199,11 +199,17 @@ def _accounting():
     return {'copies': collections.Counter(), 'failed': [], 'older': 0}
 
 
+def _history_worker_init():
+    """Carry the archiver's no-bytecode-write behavior into spawn, before repository job imports."""
+    sys.dont_write_bytecode = True
+
+
 def _history_executor():
-    """Transient CPU workers, started cleanly without inheriting either SQLite connection."""
+    """Transient CPU workers, without inherited SQLite connections or repository bytecode writes."""
     from concurrent.futures import ProcessPoolExecutor
     import multiprocessing
-    return ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context('spawn'))
+    return ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context('spawn'),
+                               initializer=_history_worker_init)
 
 
 _HISTORY_BATCH_SIZE = 16
