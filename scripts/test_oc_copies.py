@@ -411,6 +411,31 @@ def test_history_prefilter_preserves_escaped_unicode_case_regex_and_indexes(copi
         assert len(C.conversation(SID)['messages']) == len(texts)
 
 
+@pytest.mark.parametrize('encoding', ['utf-8', 'utf-16'])
+def test_history_literal_prefilter_does_not_hide_json_unicode_escapes_or_encodings(copies, monkeypatch, capsys, encoding):
+    row, turns = h.stored_turns(copies.con, OC)
+    turns[0]['text'] = 'İSTANBUL and Kelvin and ſpecial'
+    raw = json.dumps(turns, ensure_ascii=True).encode(encoding)
+    copies.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), OC))
+    copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), OC))
+    assert run_search(monkeypatch, '--grep', 'istanbul', '--sid', OC) == 0
+    out = capsys.readouterr().out
+    assert '#0 ' in out and '»İSTANBUL«' in out and '0 live, 1 History, 0 full original' in out
+
+
+@pytest.mark.parametrize('tool', ['shell', 'say"hi', '工具'])
+def test_history_tool_prefilter_keeps_escaped_and_unicode_names(copies, monkeypatch, capsys, tool):
+    copies.sources.messages[SID] = [{'id': 'a', 'type': 'assistant', 'time': {'created': MS}, 'content': [
+        {'type': 'tool', 'name': tool, 'callID': 'c', 'state': {'status': 'completed', 'input': {'text': 'tool input'}}}]}]
+    copies.sources.infos[0]['time']['updated'] += 1
+    copies.con.execute('UPDATE sessions SET pruned_at=NULL WHERE key=?', (OC,))
+    assert h.archive(copies.con, h.Selection(sessions={OC}), sources=copies.sources,
+                     telemetry=copies.telemetry)['archived'] == 1
+    assert run_search(monkeypatch, '--tool', tool, '--sid', OC) == 0
+    out = capsys.readouterr().out
+    assert '#0 ' in out and f'tool:{tool} input' in out and '0 live, 1 History, 0 full original' in out
+
+
 def test_history_conversation_reads_its_session_row_only_once(copies):
     queries = []
     con = h.open_archive(h.oc_history_settings.load().archive_path, readonly=True)

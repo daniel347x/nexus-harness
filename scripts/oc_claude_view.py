@@ -430,7 +430,7 @@ _UNSET = object()
 #   id=oc-claude-view@conversation,
 #   slice_labels=opc-basic,opc-claude-seats,opc-history,
 #   kind=ast,
-#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Search shares one connection and row; a proven literal miss still validates the whole body but skips unrendered mapping and label stats. Ordinary reads and every emitted label retain copy limits and skipped-copy reasons; no index or cache.,
+#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Search shares one connection and row; fast literal narrowing rechecks Unicode case equivalents and never skips body validation. Proven misses avoid only unrendered mapping and label stats; ordinary reads and emitted labels keep all copy limits/reasons. No index or cache.,
 # ]
 def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True, _prefilter=None):
     """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
@@ -476,10 +476,22 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
             raise CopyUnavailable('; '.join(notes + [f'History: {key}: not-archived', 'full original: no History row']))
         turns, body_error, misses = None, None, []
         def inspect_text(raw):
-            # A JSON Unicode escape can hide a literal character; let the parsed-message path decide.
-            # IGNORECASE is the actual matcher's rule, including Kelvin K, long s and dotted/dotless i.
+            """Prove only safe JSON-text misses; all body validation still follows in stored_turns."""
+            # Escapes can hide a literal character, and JSON's other accepted encodings contain NULs.
+            if '\\u' in _prefilter or b'\\u' in raw or b'\x00' in raw:
+                misses.append(False)
+                return
+            if _prefilter.isascii():
+                if _prefilter.encode('ascii').lower() in raw.lower():
+                    misses.append(False)
+                    return
+                # These are the four non-ASCII equivalents of ASCII letters under Python IGNORECASE.
+                # Other UTF-8 text cannot turn an ASCII literal miss into a match.
+                if not any(c in raw for c in (b'\xc4\xb0', b'\xc4\xb1', b'\xc5\xbf', b'\xe2\x84\xaa')):
+                    misses.append(True)
+                    return
             try:
-                misses.append(b'\\u' not in raw and re.search(re.escape(_prefilter), raw.decode('utf-8'), re.IGNORECASE) is None)
+                misses.append(re.search(re.escape(_prefilter), raw.decode('utf-8'), re.IGNORECASE) is None)
             except UnicodeError:
                 misses.append(False)
         if not original:

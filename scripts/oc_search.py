@@ -276,6 +276,7 @@ def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool
 
 def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argparse.Namespace, *, _history=_UNSET,
                accounting=None) -> None:
+    """Render matching fields and stable indexes; JSON-text narrowing never hides escaped tool names."""
     rx = matcher(args)
     tool = args.tool
     prefilter = None
@@ -284,7 +285,9 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
         if prefilter is not None and json.dumps(args.grep)[1:-1].lower() != prefilter:
             prefilter = None   # characters JSON escapes (quotes, newlines, non-ASCII) would not match the raw row
     if tool and prefilter is None and rx is None:
-        prefilter = '"name":' + json.dumps(tool).lower()
+        encoded_tool = json.dumps(tool).lower()
+        if '\\u' not in encoded_tool:
+            prefilter = '"name":' + encoded_tool
     order = sorted(admitted, key=lambda s: admitted[s]["created"] or 0)
     total, shown_sessions, per = 0, 0, collections.Counter()
     current = None
