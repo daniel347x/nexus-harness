@@ -32,6 +32,7 @@ from pathlib import Path
 REQUIRED_SOURCE_FILES = (
     "protocol/openapi.json",
     "protocol/src/groups/session.ts",
+    "protocol/src/groups/mcp.ts",
     "core/src/session.ts",
     "core/src/session/projector.ts",
     "core/src/session/instruction-state.ts",
@@ -53,6 +54,7 @@ REQUIRED_SOURCE_FILES = (
     "core/src/model.ts",
     "core/src/integration.ts",
     "server/src/handlers/model.ts",
+    "server/src/handlers/mcp.ts",
     "server/src/location.ts",
     "schema/src/session-event.ts",
     "schema/src/session-message.ts",
@@ -1193,14 +1195,19 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up14,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Checks Workflowy invocation identity's mutable before-hook input through core execution and after-hook identity; guards the lazy global-fetch seam and unchanged MCP arguments used by session replay.,
+#   comment=Guard Workflowy key carriage and lazy fetch; H4 witnesses must be registered in the exported MCP route chain and matching handler group with bodyless POST/location/NoContent and service.connect linkage; detached declarations cannot satisfy them.,
 # ]
 def check_up14(rep: Report, src: SourceTree) -> None:
+    """Guard the Workflowy key-carriage chain, and H4's failed-first-connect repair: the experimental connect endpoint
+    keeps POST and its location-scoped path, no request payload and a NoContent reply, and the server handler stays in
+    the same MCP group and calls service.connect for that operation. Scoped regions, never a bare file occurrence."""
     c = rep.check(
-        "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch seam",
-        "mcp-fetch-timeout's Workflowy keys and same-key recovery",
-        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,index,oauth}.ts",
-        "Workflowy keys may be dropped, rebound or unavailable on reconnect; review the plugin before upgrading",
+        "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch/connect seam",
+        "mcp-fetch-timeout's Workflowy keys and same-key recovery; H4's failed-first-connect repair route",
+        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,index,oauth}.ts; "
+        "protocol/src/groups/mcp.ts; server/src/handlers/mcp.ts",
+        "Workflowy keys may be dropped, rebound or unavailable on reconnect, or a failed folder connection may lose its "
+        "repair route; review the plugin and the MCP connect contract before upgrading",
         "SOURCE is not candidate-runtime qualification: the isolated node and matching-binary fixtures prove key carriage/replay.",
     )
     before = src.need_window(c, "plugin/src/promise/tool.ts", 'readonly "execute.before": {',
@@ -1243,6 +1250,38 @@ def check_up14(rep: Report, src: SourceTree) -> None:
     src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
         "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
     ))
+
+    # H4: the failed-first-connect repair route oc_seat.wait_quick_mcp POSTs. A disconnected occurrence anywhere in the
+    # file is not a guard: bind method+path, the location query, the absent request payload and the NoContent reply in
+    # the endpoint's own region, then bind that region's group to the server handler that calls service.connect.
+    protocol = src.read("protocol/src/groups/mcp.ts") or ""
+    # Only the exported group's indented expression chain: a detached endpoint
+    # elsewhere in the file must not satisfy a route that the group no longer adds.
+    group = re.search(r'(?m)^export const McpGroup = HttpApiGroup.make\("server.mcp"\)'
+                      r'((?:\n[ \t]+[^\n]*)*)', protocol)
+    chain = group.group(1) if group else ""
+    route = re.search(r'\.add\(\s*HttpApiEndpoint.post\("mcp.connect", '
+                      r'"/api/experimental/mcp/:server/connect",\s*\{', chain)
+    connect_route = SourceTree._scan_block(chain, route.end() - 1) if route else None
+    c.need(connect_route is not None, "McpGroup server.mcp must add the POST mcp.connect route with its own options")
+    if connect_route is not None:
+        for pattern in ("params: { server: Schema.String }", "query: LocationQuery",
+                        "success: HttpApiSchema.NoContent", "error: McpServerNotFoundError"):
+            c.need(pattern in connect_route, f"mcp.connect route options: missing `{pattern}`")
+        c.need("payload:" not in connect_route, "mcp.connect must take no request payload")
+        tail = chain[route.end() - 1 + len(connect_route):]
+        c.need(re.match(r'\s*\)\s*\.annotateMerge\(locationQueryOpenApi\)', tail) is not None,
+               "mcp.connect must retain its location-query annotation on that endpoint")
+    handlers = src.need_block(c, "server/src/handlers/mcp.ts",
+                              'export const McpHandler = HttpApiBuilder.group(Api, "server.mcp"', (),
+                              body_marker="Effect.gen(function* () {") or ""
+    operation = re.search(r'\.handle\(\s*"mcp.connect",\s*Effect.fn\(function\*\s*\(ctx\)\s*\{', handlers)
+    body = SourceTree._scan_block(handlers, operation.end() - 1) if operation else None
+    c.need(body is not None, "McpHandler server.mcp must handle mcp.connect inside its own group")
+    if body is not None:
+        for pattern in ("const service = yield* Mcp.Service", "yield* notFound(service.connect(ctx.params.server))",
+                        "return HttpApiSchema.NoContent.make()"):
+            c.need(pattern in body, f"mcp.connect handler: missing `{pattern}`")
 
 
 # @beacon[

@@ -1367,24 +1367,61 @@ def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool,
     return text
 
 
+# @beacon[
+#   id=oc-seat@wait_quick_mcp,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Repair the same quick folder's failed Workflowy connection with a bodyless connect POST/204; serialize retries on the existing poll interval and require the full five-second catalog settle plus status recheck inside max_s before one prompt.,
+# ]
 def wait_quick_mcp(max_s: int = 90) -> None:
     """Wait until the Workflowy MCP server is connected for QUICK_DIR. A folder's first request starts its OpenCode
-    instance, and a prompt sent before its MCP servers connect runs with no Workflowy tools (seen live, 161-a)."""
+    instance, and a prompt sent before its MCP servers connect runs with no Workflowy tools (seen live, 161-a).
+    A `failed` status is the repairable one: POST the experimental connect route for the same folder (no request body;
+    the route answers 204), re-observe, and retry no faster than the existing 2 s poll and only while max_s remains.
+    A connection reported after that POST then settles for five seconds inside max_s and is re-observed, because
+    OpenCode's tool catalog lags its connected status (DF-01). Connecting/pending keep waiting; every other status,
+    and a failing connect route, refuse visibly with nothing sent."""
     import urllib.parse
-    q = "/api/mcp?" + urllib.parse.urlencode({"location[directory]": QUICK_DIR})
+    query = urllib.parse.urlencode({"location[directory]": QUICK_DIR})
+    list_path = "/api/mcp?" + query
+    connect_path = "/api/experimental/mcp/workflowy/connect?" + query
     t0 = time.time()
+    deadline = t0 + max_s
+    code = 0
+    last_connect = None      # the last POST /connect this wait sent: at most one attempt per 2 s poll interval
+    reconnected = False      # a connect POST was sent, so the next connected observation still owes its settle
+    settled = False          # that catalog settle was taken and the connection re-observed
     while True:
-        code, servers = oc_request("GET", q)
+        if time.time() >= deadline:
+            raise SystemExit(f"❌ Workflowy MCP for {QUICK_DIR} not connected after {max_s}s (GET → {code}): nothing sent")
+        code, servers = oc_request("GET", list_path)
         if code == 200 and isinstance(servers, list):
             wf = next((s for s in servers if s.get("name") == "workflowy"), None)
             st = ((wf or {}).get("status") or {}).get("status")
             if st == "connected":
-                return
-            if st and st not in ("connecting", "pending"):
+                if (not reconnected or settled) and time.time() <= deadline:
+                    return
+                pause = min(5.0, max(0.0, deadline - time.time()))
+                if pause:
+                    time.sleep(pause)
+                if pause == 5.0:
+                    settled = True
+                    continue
+            elif st == "failed":
+                now = time.time()
+                if (last_connect is None or now - last_connect >= 2) and now < deadline:
+                    post_code, _ = oc_request("POST", connect_path)
+                    if post_code != 204:
+                        raise SystemExit(f"❌ Workflowy MCP for the quick folder is '{st}' and POST "
+                                         f"/api/experimental/mcp/workflowy/connect → {post_code}: nothing sent")
+                    last_connect = time.time()
+                    reconnected, settled = True, False
+                    continue
+            elif st and st not in ("connecting", "pending"):
                 raise SystemExit(f"❌ Workflowy MCP for the quick folder is '{st}', not connected: nothing sent")
-        if time.time() - t0 > max_s:
+        if time.time() >= deadline:
             raise SystemExit(f"❌ Workflowy MCP for {QUICK_DIR} not connected after {max_s}s (GET → {code}): nothing sent")
-        time.sleep(2)
+        time.sleep(min(2, max(0.0, deadline - time.time())))
 
 
 def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list[str]) -> str:
@@ -3532,38 +3569,51 @@ def _socket_quota() -> str | None:
 #   id=oc-seat@socket_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait --socket "[ap:JOB]"`: the socket doorbell, by what the socket names (first that applies): sessions on it → the id wait on the newest (busy first) · an OpenCode Manager's manager-quick child whose first prompt names it → the id wait on that · else (a Claude manager-quick child, no id) oc_socket_wait.watch on the note (one read per 90 s; done only from the socket). Same exit codes and output as an id wait; 1 no such socket.,
+#   comment=Socket doorbell chooses its existing session/subagent/note owner under one absolute observer recovery budget including initial metadata and handover; expiry is UNKNOWN with rearm never completion; restore the context on every exit.,
 # ]
 def socket_wait(socket: str, max_s: int, superseded=None) -> int:
-    """The socket doorbell (oc_socket_wait's docstring has the three cases and the done rule)."""
-    label = socket = oc_socket_wait.canonical(socket)        # `ap:JOB`, `[ap:job]` … all match the sessions' `[ap:JOB]`
-    listing = _socket_sessions(label)
-    picked = _socket_pick(label, socket, listing, max_s, superseded)
-    if picked is not None:
-        return picked
-    try:
-        created = oc_socket_wait.socket_created(socket)
-    except oc_socket_wait.SocketGone as e:
-        raise SystemExit(f"❌ no such socket {label}: {e}") from None
-    except Exception as e:  # noqa: BLE001  — watch reads it again and says UNKNOWN if it still cannot
-        created = None
-        print(f"❓ {label}: the socket's creation time could not be read ({str(e).splitlines()[0][:160]})", flush=True)
-    sessions, opencode_unknown = listing[0], listing[3]
-    child = None
-    if not opencode_unknown:
+    """Use one absolute recovery budget from setup through watch/recheck, never an execution timeout."""
+    from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, current_observation_budget,
+                                      observer_recovery_budget)
+    budget = current_observation_budget() or ObservationBudget(time.monotonic() + max_s, clock=time.monotonic)
+    label = socket = oc_socket_wait.canonical(socket)
+    with observer_recovery_budget(budget):
+        listing = _socket_sessions(label) if budget.remaining() > 0 else ([], False, {}, None)
+        picked = (_socket_pick(label, socket, listing, max(0, int(budget.remaining())), superseded)
+                  if budget.remaining() > 0 else None)
+        if picked is not None:
+            return picked
         try:
-            child = oc_socket_wait.opencode_quick_child(socket, sessions, since=created)
-        except Exception as e:  # noqa: BLE001
-            opencode_unknown = f"the OpenCode server could not be read ({str(e).splitlines()[0][:160]})"
-        if child:
-            return _socket_delegate(label, child, "an OpenCode Manager's manager-quick child is on this socket", max_s,
-                                    superseded)
+            budget.check()
+            created = oc_socket_wait.socket_created(socket)
+        except oc_socket_wait.SocketGone as e:
+            raise SystemExit(f"❌ no such socket {label}: {e}") from None
+        except ObservationBudgetExpired as e:
+            print(f"❓ {label} UNKNOWN: the socket's creation time could not be read ({e}). Never treat it as done; "
+                  f'call `{SEAT_HINT} wait --socket "{label}" --max {max_s}` again.', flush=True)
+            return oc_backend.EXIT_UNKNOWN
+        except Exception as e:  # noqa: BLE001 — watch reads it again and says UNKNOWN if it still cannot
+            created = None
+            print(f"❓ {label}: the socket's creation time could not be read ({str(e).splitlines()[0][:160]})", flush=True)
+        sessions, opencode_unknown = listing[0], listing[3]
+        child = None
+        if not opencode_unknown and budget.remaining() > 0:
+            try:
+                child = oc_socket_wait.opencode_quick_child(socket, sessions, since=created)
+            except Exception as e:  # noqa: BLE001
+                opencode_unknown = f"the OpenCode server could not be read ({str(e).splitlines()[0][:160]})"
+            if child:
+                return _socket_delegate(label, child, "an OpenCode Manager's manager-quick child is on this socket",
+                                        max(0, int(budget.remaining())), superseded)
 
-    def recheck(remaining: float) -> int | None:
-        return _socket_pick(label, socket, _socket_sessions(label), int(remaining), superseded)
-    return oc_socket_wait.watch(socket, max_s, read=lambda: oc_socket_wait.read_socket(socket),
-                                holders=_manager_subagents(created, opencode_unknown), created=created,
-                                quota=_socket_quota, recheck=recheck, superseded=superseded, hint=SEAT_HINT)
+        def recheck(remaining: float) -> int | None:
+            budget.check()
+            listing = _socket_sessions(label)
+            budget.check()
+            return _socket_pick(label, socket, listing, int(min(remaining, budget.remaining())), superseded)
+        return oc_socket_wait.watch(socket, budget.remaining(), read=lambda: oc_socket_wait.read_socket(socket),
+                                    holders=_manager_subagents(created, opencode_unknown), created=created,
+                                    quota=_socket_quota, recheck=recheck, superseded=superseded, hint=SEAT_HINT)
 
 
 # @beacon[

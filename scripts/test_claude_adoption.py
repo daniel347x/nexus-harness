@@ -639,13 +639,17 @@ def test_restore_gives_tuples_so_an_unresolved_reissue_recovers_the_same_key():
     assert calls.input(row, {}) is None  # an unkeyed daemon still cannot turn recover into invoke
 
 
-def test_restore_derives_adoption_so_a_key_is_recovered_by_one_reissue_only():
+def test_restore_keeps_pending_recovery_adoptable_until_conclusive():
     calls = WorkflowyInvocations()
     calls.restore([invocation('first'), invocation('second', intent='recover')],
                   [{'tool_use_id': 'first', 'invocation_id': 'nxi1-fixed', 'state': 'ambiguous'}])
     states = {row['tool_use_id']: row['state'] for row in calls.calls.values()}
     assert states == {'first': 'adopted', 'second': 'pending'}
-    assert calls.prepare(REISSUE, '{"a":1.50}')['invocation_id'] != 'nxi1-fixed'
+    row = calls.prepare(REISSUE, '{"a":1.50}')
+    assert (row['invocation_id'], row['intent']) == ('nxi1-fixed', 'recover')
+    calls.observe({'tool_use_id': 'second', 'content': 'completed'})
+    calls.observe({'tool_use_id': 'reissue', 'is_error': True, 'content': 'Connection closed'})
+    assert calls.prepare({**REISSUE, 'tool_use_id': 'fresh'}, '{"a":1.50}')['invocation_id'] != 'nxi1-fixed'
 
 
 def test_restore_keeps_a_resolved_call_resolved_and_a_not_sent_delay():
@@ -657,6 +661,12 @@ def test_restore_keeps_a_resolved_call_resolved_and_a_not_sent_delay():
                                              'retry_after': 3}])
     row = delayed.prepare(REISSUE, '{"a":1.50}')
     assert (row['invocation_id'], row['intent'], row['retry_after']) == ('nxi1-fixed', 'invoke', 3)
+    completed = WorkflowyInvocations()
+    completed.restore([invocation('first'), invocation('second', intent='recover')], [
+        {'tool_use_id': 'first', 'invocation_id': 'nxi1-fixed', 'state': 'resolved'},
+        {'tool_use_id': 'first', 'invocation_id': 'nxi1-fixed', 'state': 'ambiguous'}])
+    assert {row['state'] for row in completed.calls.values()} == {'resolved'}
+    assert completed.prepare(REISSUE, '{"a":1.50}')['invocation_id'] != 'nxi1-fixed'
 
 
 # ---------------------------------------------------------------------------------- dead at reconstruct

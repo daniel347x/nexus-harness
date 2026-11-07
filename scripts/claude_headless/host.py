@@ -1469,9 +1469,10 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-#   comment=Answers native permissions with lexical input and cached exact decisions; capable Workflowy calls get one stable invocation key after an initialize-only capability probe, unresolved identical reissues recover that key, and non-Workflowy/root-search behavior stays unchanged.,
+#   comment=Answers lexical permissions and merges an exact cached decision's original Workflowy association before enqueue without resetting live state; fresh calls use the sole capability-probed injector and non-Workflowy/root-search behavior is unchanged.,
     # ]
     def permission(self, event, text, cursor, *, workflowy_capability=None):
+        """Replay exact decisions only after associating their original invocation with this observer."""
         request = event.get('request', {})
         if request.get('subtype') == 'hook_callback':
             return self.hook_callback(event, text, cursor)
@@ -1504,6 +1505,16 @@ class NativeSession:
             return
         previous = self.store.permission(self.sid, self.generation, rid)
         if previous:
+            invocation = previous.get('workflowy_invocation')
+            if invocation:
+                # The deliberate cross-generation rid lookup returns ORIGINAL facts, never incoming input.
+                generations = (previous.get('decision_generation', self.generation), self.generation)
+                outcomes = [json.loads(row[0]) for row in self.store.db.execute(
+                    "SELECT detail FROM events WHERE sid=? AND generation IN (?,?) "
+                    "AND kind='workflowy_invocation_outcome' "
+                    "AND json_extract(detail, '$.invocation_id')=? ORDER BY seq",
+                    (self.sid, *generations, invocation['invocation_id']))]
+                self.workflowy_invocations.merge_cached(previous, outcomes)
             self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
                        'original_cursor': previous['request_cursor'],
                        'changed_request': previous['request_raw'] != member_raw(text, 'request')})

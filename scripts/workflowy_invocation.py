@@ -5,9 +5,12 @@ No transport, SDK or daemon imports: both adapters supply initialize/reopen/send
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 import errno
 import json
+import time
 import uuid
 
 META_KEY = "workflowy-nexus/invocation"
@@ -106,6 +109,67 @@ class OutcomeUnknown(RuntimeError):
         super().__init__(json.dumps({"success": False, "error": self.error}))
 
 
+class ObservationBudgetExpired(Exception):
+    """The observer may add no recovery work; this says nothing about execution."""
+
+
+class ObservationBudget:
+    """One absolute monotonic deadline, never a timeout on an in-flight request."""
+
+    def __init__(self, deadline, *, clock=None):
+        self.deadline = deadline
+        self.clock = clock or time.monotonic
+
+    def remaining(self):
+        return max(0.0, self.deadline - self.clock())
+
+    def check(self):
+        if self.remaining() <= 0:
+            raise ObservationBudgetExpired("observer recovery budget expired")
+
+    async def sleep(self, delay, *, sleep=None):
+        self.check()
+        await (sleep or asyncio.sleep)(min(delay, self.remaining()))
+        self.check()
+
+
+_observation_budget = ContextVar("workflowy_observation_budget", default=None)
+
+
+# @beacon[
+#   id=workflowy-invocation@observer_recovery_budget,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Scope one absolute observer recovery deadline across both adapters and nested reconnects; None explicitly leaves semantic launch/recovery unbounded; always restore the caller context.,
+# ]
+@contextmanager
+def observer_recovery_budget(budget):
+    """Carry an observer's budget unchanged; None suspends it for semantic work."""
+    token = _observation_budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _observation_budget.reset(token)
+
+
+def current_observation_budget():
+    return _observation_budget.get()
+
+
+def check_observation_budget():
+    budget = current_observation_budget()
+    if budget is not None:
+        budget.check()
+
+
+async def _recovery_sleep(delay):
+    budget = current_observation_budget()
+    if budget is None:
+        await asyncio.sleep(delay)
+    else:
+        await budget.sleep(delay)
+
+
 def _leaves(exc):
     nested = getattr(exc, "exceptions", None)
     if nested:
@@ -152,17 +216,27 @@ def transport_loss(exc):
     return False
 
 
+# @beacon[
+#   id=workflowy-invocation@connect_with_retry,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Retry adapter initialization with inherited absolute observer checks and clamped recovery sleeps; default unbounded and existing in-flight socket/framing ownership unchanged.,
+# ]
 async def connect_with_retry(open_once):
+    """Retry initialization within the inherited observer budget, unbounded otherwise."""
     delay = 1
     while True:
+        check_observation_budget()
         try:
             return await open_once()
+        except ObservationBudgetExpired:
+            raise
         except Exception as exc:
             if not (not_sent(exc) or transport_loss(exc)):
                 raise
             # Initialize carries no semantic work. Keep the adapters' existing
             # socket budgets; these waits add no execution deadline or refusal.
-            await asyncio.sleep(delay)
+            await _recovery_sleep(delay)
             delay = min(delay * 2, 30)
 
 
@@ -170,10 +244,10 @@ async def connect_with_retry(open_once):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Both script clients share one per-call key and recovery loop: initialize capability controls injection; refused sends retry and ambiguous keyed sends recover only; unknown outcomes never become fresh writes.,
+#   comment=Both adapters retain one invocation key across recovery; an inherited observer deadline bounds only added retry sleeps/reconnects/sends and never an in-flight call or the unbounded semantic launch.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
-    """One logical call across fresh sessions; original tool errors stay results."""
+    """One keyed call; bound added observer recovery only, never execution or framing."""
     key = invocation_id or mint_invocation_id()
     params = deepcopy(params)  # bind the invocation before any await or caller mutation
     client.last_invocation_id = key
@@ -181,13 +255,17 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
     intent, delay = "invoke", 1
     read_safe = verb in READ_SAFE.get(family, set())
     while True:
+        check_observation_budget()
         await client._wait_connected()
+        check_observation_budget()
         generation = client._session_generation
         keyed = client._invocation_capable
         if intent == "recover" and not keyed and not read_safe:
             raise OutcomeUnknown(key, "The reply was lost and this daemon cannot recover invocation receipts; read back before retry.")
         try:
             result = as_dict(await client._send_tool(family, arguments(verb, params, key if keyed else None, intent)))
+        except ObservationBudgetExpired:
+            raise
         except Exception as exc:
             # Resource/prompt-style errors can also arrive from an MCP peer.
             rpc_error = as_dict(getattr(exc, "error", None))
@@ -200,8 +278,9 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
                         intent = "recover"
                     elif not read_safe:
                         raise OutcomeUnknown(key, f"Workflowy reply lost ({exc}); read back before retry, not blindly resend.") from exc
-                await asyncio.sleep(delay)
+                await _recovery_sleep(delay)
                 delay = min(delay * 2, 30)
+                check_observation_budget()
                 await client._reopen(generation)
                 continue
             else:
@@ -217,7 +296,8 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
                 raise OutcomeUnknown(key, "This daemon refuses receipt recovery; the original call remains unknown. Read back before retry.")
             continue
         if error.get("outcome") == "not_sent" and error.get("retryable") is True:
-            await asyncio.sleep(float(error.get("retry_after") or delay))
+            await _recovery_sleep(float(error.get("retry_after") or delay))
+            check_observation_budget()
             await client._reopen(generation)
             continue
         client.last_result = result

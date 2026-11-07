@@ -389,8 +389,7 @@ def test_still_running_at_the_cap_exits_five(client, monkeypatch, capsys):
     )
     assert code == 5, out + err
     polls = _loop_polls(calls)
-    assert polls, "the timeout check happens inside the poll loop, after at least one poll"
-    _assert_summary_view_only(calls)
+    assert not polls, "a poll sleep longer than the remaining cap must not begin a post-deadline status call"
     _assert_one_launch(calls)
     assert "still running detached" in err and "do NOT re-fire" in err
     assert LAUNCH_JOB in err

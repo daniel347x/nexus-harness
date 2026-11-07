@@ -109,17 +109,41 @@ def restored_state(record, closing):
     return 'ready'
 
 
+# @beacon[
+#   id=opc@invocation_facts,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=Reads this generation's Workflowy decisions and only older exact decisions explicitly redelivered here; keeps scoped committed outcomes so warm adoption preserves cached associations without restoring unrelated old calls.,
+# ]
 def invocation_facts(store, sid, generation):
-    """This generation's Workflowy permission bodies in request order and their committed outcomes."""
+    """Warm adoption includes exact cached decisions named by this generation's duplicate events, not old calls."""
     rows = [json.loads(row[0]) for row in store.db.execute(
         'SELECT body FROM permissions WHERE sid=? AND generation=?', (sid, generation))]
+    decisions = {(row.get('decision_generation', generation), row['request_id']) for row in rows}
+    for event in store.db.execute("SELECT detail FROM events WHERE sid=? AND generation=? "
+                                 "AND kind='permission_duplicate' ORDER BY seq", (sid, generation)):
+        rid = json.loads(event[0]).get('request_id')
+        body = store.permission(sid, generation, rid)
+        if body and body.get('workflowy_invocation'):
+            identity = (body.get('decision_generation', generation), rid)
+            if identity not in decisions:
+                rows.append(body)
+                decisions.add(identity)
     rows = sorted((row for row in rows if row.get('workflowy_invocation')),
                   key=lambda row: store.parse_cursor(row['request_cursor']))
     if not rows:
         return [], []
-    return rows, [json.loads(row[0]) for row in store.db.execute(
-        "SELECT detail FROM events WHERE sid=? AND generation=? AND kind='workflowy_invocation_outcome' ORDER BY seq",
-        (sid, generation))]
+    outcomes = {row[0]: json.loads(row[1]) for row in store.db.execute(
+        "SELECT seq,detail FROM events WHERE sid=? AND generation=? AND kind='workflowy_invocation_outcome' ORDER BY seq",
+        (sid, generation))}
+    imported = {(row.get('decision_generation', generation), row['workflowy_invocation']['invocation_id'])
+                for row in rows if row.get('decision_generation', generation) != generation}
+    for original_generation, key in imported:
+        for row in store.db.execute("SELECT seq,detail FROM events WHERE sid=? AND generation=? "
+                "AND kind='workflowy_invocation_outcome' AND json_extract(detail, '$.invocation_id')=? ORDER BY seq",
+                (sid, original_generation, key)):
+            outcomes[row[0]] = json.loads(row[1])
+    return rows, [outcomes[seq] for seq in sorted(outcomes)]
 
 
 def workflowy_bearer(record):
