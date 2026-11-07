@@ -641,9 +641,10 @@ and the risk of running out of allotment before the next reset. State it explici
 `--worker-speed` is given, the launcher falls back mechanically to Fast/xhigh; that fallback is not the policy default.
 Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.
 Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
-A running program's speed changes only by steer; its Conductor applies it at its next self-resume.
+Change a running program's speed by steer; its Conductor changes its own speed at its next self-resume.
 Manager-direct `subagent` uses `agent: manager-quick` and its native `model` override, e.g.
-`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; always specify the speed and level when overriding.
+`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; choose and pass speed and level explicitly on each
+fresh call. Omitted `model` uses the generated Fast/xhigh wrapper fallback, not a speed policy.
 New agents/defaults and Fast's 872K ceiling need the normal idle-only restart. Real quick launches refuse
 missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
 Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].

@@ -15,7 +15,7 @@ SOURCE = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md")
 TARGET = REPO / "agents" / "agent" / "manager-quick.md"
 
 HEADER = """---
-description: '[QUICK WORKER FOR THE MANAGER · GPT-6.1 Sol Fast, THINKING LEVEL XHIGH by default] Started by the Manager with the subagent tool (explicit speed/thinking override: model openai/gpt-6.1-sol#medium or openai/gpt-6.1-sol-fast#max). Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand.'
+description: '[QUICK WORKER FOR THE MANAGER · wrapper fallback GPT-6.1 Sol Fast/XHIGH] GPT speed has no default: choose Fast (priority tier, about 2.5 times the subscription usage) or ordinary non-Fast Sol at the same level by program load and allotment risk before the next reset. At each launch and steer, pass speed/thinking explicitly through the subagent model string, e.g. model openai/gpt-6.1-sol#medium or openai/gpt-6.1-sol-fast#max. Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand.'
 mode: subagent
 model: openai/gpt-6.1-sol-fast#xhigh
 permissions:

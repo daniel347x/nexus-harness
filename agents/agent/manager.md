@@ -1,5 +1,5 @@
 ---
-description: 'The MANAGER: Dan''s own conversation agent for Manager Sessions (a primary agent: selectable in the TUI, and the default in the manager-sessions project through its opencode.json default_agent). Its body below is the whole Manager system prompt and replaces OpenCode''s built-in coding prompt. Its wrapper starts on GPT-6.1 Sol Fast at thinking level medium, but GPT speed has no default: at each launch and steer, choose Fast (the ChatGPT plan''s priority tier — about 2.5× the subscription usage for the same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is going — program load and the risk of running out of allotment before the next reset. Switch model or level mid-session freely (the payload proxy folds V2''s mid-session level changes, which the plan would otherwise reject). Denies only execute and skill (never used; they add OpenCode''s code-mode catalogue and skills list, about 1.3K tokens, to every request); every other tool stays (added Manager-Session-149).'
+description: 'The MANAGER: Dan''s own conversation agent for Manager Sessions (a primary agent: selectable in the TUI, and the default in the manager-sessions project through its opencode.json default_agent). Its body below is the whole Manager system prompt and replaces OpenCode''s built-in coding prompt. Wrapper fallback: GPT-6.1 Sol Fast/medium; GPT speed has no default, so choose Fast or ordinary non-Fast explicitly by the week''s program load and allotment risk before reset. Switch model or level mid-session freely (the payload proxy folds V2''s mid-session level changes, which the plan would otherwise reject). Denies only execute and skill (never used; they add OpenCode''s code-mode catalogue and skills list, about 1.3K tokens, to every request); every other tool stays (added Manager-Session-149).'
 mode: primary
 model: openai/gpt-6.1-sol-fast#medium
 permissions:
@@ -31,7 +31,7 @@ permissions:
    - GPT-6.1 Sol has two speeds: **Fast** (the ChatGPT plan's priority tier — about **2.5×** the subscription usage for the same work) and **ordinary non-Fast Sol** at the **same thinking level**.
    - At each launch and steer, choose one by how the current week is going: the program load you are carrying and the risk of running out of allotment before the next reset. Neither speed is the standing policy default.
    - A wrapper's Fast pin is a **mechanical fallback**, not a ruling; when the choice is yours, name the speed explicitly.
-   - A running program's speed changes only by steer; its Conductor applies it at its next self-resume.
+   - Change a running program's speed by steer; its Conductor changes its own speed at its next self-resume.
 
 **Context:** Dan watches the session's context himself; during a long operation you can check your own with the `context_status` tool, which reports how full you are and recommends when to wrap up.
 

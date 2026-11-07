@@ -9,6 +9,11 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
                 [--continuations 2] \
                 [--session NNN] [--dry-run]
 
+GPT speed has no default. At each launch and steer, choose Fast (priority tier, about 2.5 times
+the subscription usage for the same work) or ordinary non-Fast Sol at the same thinking level by
+the week's program load and risk of running out before the next reset. Pass the speed explicitly;
+an omitted worker speed still uses the launcher's Fast fallback, not a policy choice.
+
 Everything is checked before the first write:
   checks   the job file is non-empty · the route · --fork-from on the fork route · the worker's agent file · the parent,
             and every supplied Project Map resolve · Purpose/Owed pass the card limits · on the fork route the Manager session exists and the fork
@@ -82,11 +87,14 @@ RULE = "=" * 96
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model (default Claude Opus 5.5 xhigh; --conductor-speed or --model selects a Sol Conductor, also default xhigh; fresh workers default to Sol Fast xhigh); reject competing selectors, never alter fork inheritance.,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors retain launcher fallbacks (Claude Opus 5.5 xhigh and a Sol Fast xhigh worker), not a GPT speed policy; reject competing selectors, never alter fork inheritance.,
 # ]
 def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
                   conductor_speed=None, variant=None) -> tuple[str, str, str]:
-    """Resolve before I/O. Named agents persist both worker dimensions for scouted starts and continuations."""
+    """Resolve before I/O, retaining launcher fallbacks for omitted selectors, not choosing a speed policy.
+
+    Named agents persist both worker dimensions for scouted starts and continuations.
+    """
     if worker and (worker_speed or worker_thinking):
         raise ValueError("--worker cannot be combined with --worker-speed / --worker-thinking; choose one form")
     if model and conductor_speed:
@@ -347,10 +355,13 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
+#   comment=`oc.sh quick`: document explicit GPT speed choice and existing launcher fallbacks; validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
 # ]
 def main() -> int:
-    """Launch one quick program with a Purpose card and birth star, never a Board row."""
+    """Launch one quick program with a Purpose card and birth star, never a Board row.
+
+    Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
+    """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
     ap.add_argument("--title", required=True, help="what the job is, in a few words")
@@ -368,10 +379,11 @@ def main() -> int:
     ap.add_argument("--fork-from", help="fork route: the Manager's own session id (the first line of context_status)")
     ap.add_argument("--before", help="fork route: the message to fork before (default: the first message after the "
                                      "session's latest user message)")
-    ap.add_argument("--worker", help=f"the fresh worker's agent (default {DEFAULT_WORKER}); on "
-                    "the fork route, the fallback for a continuation that cannot fork again")
-    ap.add_argument("--worker-speed", choices=tuple(SOL_MODELS), help="fresh/scouted/fallback worker speed (default fast); "
-                    "forks still inherit the Manager's model and thinking")
+    ap.add_argument("--worker", help=f"choose the fresh worker's agent explicitly (launcher fallback {DEFAULT_WORKER}); on "
+                     "the fork route, the fallback for a continuation that cannot fork again")
+    ap.add_argument("--worker-speed", choices=tuple(SOL_MODELS), help="choose fresh/scouted/fallback worker speed explicitly "
+                     "(no policy default; launcher fallback fast); "
+                     "forks still inherit the Manager's model and thinking")
     ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default xhigh)")
     conductor = ap.add_mutually_exclusive_group()
     conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
