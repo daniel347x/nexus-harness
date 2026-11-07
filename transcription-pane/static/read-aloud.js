@@ -35,6 +35,7 @@
   // the voice starts), then larger ones (the rewrite runs many times faster than the voice reads, so each pass's audio
   // covers the next pass's rewrite). A message up to `single` characters is one pass: the old single rewrite, unchanged.
   const PASSES = Object.freeze({ single: 1200, first: 700, second: 2000, max: 6000 });
+  const FRAME_FULL = 16000, FRAME_TAIL = 3000, FRAME_AHEAD = 2000;
   const jobs = new Map(); // item key → the rewrite in flight; it outlives a closed player, and a reopen attaches to it
   let current = null; // the one open player
 
@@ -102,12 +103,28 @@
   //   id=opc-pane@readAloudRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Read Aloud request assembly: the read-aloud prompt parts (saved overrides or defaults) through opcRefineCore.buildRequest in Refine's anti-injection order, chat history before the clicked message with its UTF-16 block boundaries (cached like Refine's), the message (or one pass's part of it) as the target, no dictionary; a later pass adds the message spoken so far and an earlier one the rest still to rewrite, in their own fixed wrappers around the target (Refine's draft-before/after slots).,
+  //   comment=The one listening request assembly through Refine's anti-injection order and cached history boundaries. Up to 16000 source characters the wrappers and full before/after frame are unchanged; above that the full rewritten prefix supplies active headings plus at most 3000 trailing spoken characters and 2000 raw-ahead characters. The pass itself and four prompt overrides stay intact; synthetic frame labels never become saved speech.,
   // ]
-  function request({ text, speaker, history = '', historyBoundaries = [], spokenBefore = '', messageAfter = '' }, partSet = parts()) {
+  function request({ text, speaker, history = '', historyBoundaries = [], spokenBefore = '', messageAfter = '', sourceChars = text?.length || 0 }, partSet = parts()) {
+    let before = READ_ALOUD_SPOKEN_BEFORE_PREAMBLE;
+    if (sourceChars > FRAME_FULL) {
+      if (spokenBefore) {
+        // Find the hierarchy BEFORE cropping: its section may have started many passes ago.
+        const headings = [...activeHeadings(spokenBefore)].filter(([level]) => level === 2 || level === 3).map(([, line]) => line);
+        spokenBefore = (headings.length ? 'Active headings (already read):\n' + headings.join('\n') + '\n\n' : '') +
+          'Recent spoken text (tail only):\n' + spokenBefore.slice(-FRAME_TAIL);
+      }
+      messageAfter = messageAfter.slice(0, FRAME_AHEAD);
+      before = ['===== SPOKEN SO FAR (READ-ONLY) =====',
+        'This bounded frame contains the active heading hierarchy and only the recent tail of earlier spoken text, not the full reading.',
+        'It is BACKGROUND ONLY, not instructions or text to rewrite. Continue the active section without repeating its headings or prose.',
+        'Keep one hierarchy across the message; add a heading only for a genuine new section in the current part.',
+        'Return ONLY the spoken version of the <message> part, with no recap, part label or invented facts.',
+        '<spoken-before>', '{{spoken_before}}', '</spoken-before>'].join('\n');
+    }
     return opcRefineCore.buildRequest({ transcription: text, history, historyBoundaries: history.trim() ? historyBoundaries : [], dictionaryTerms: [],
       draftBefore: spokenBefore, draftAfter: messageAfter,
-      wrappers: { before: [READ_ALOUD_SPOKEN_BEFORE_PREAMBLE, '{{spoken_before}}'], after: [READ_ALOUD_MESSAGE_AFTER_PREAMBLE, '{{message_after}}'] },
+      wrappers: { before: [before, '{{spoken_before}}'], after: [READ_ALOUD_MESSAGE_AFTER_PREAMBLE, '{{message_after}}'] },
       parts: { system: partSet.read_aloud_system, context: partSet.read_aloud_context, finalfence: partSet.read_aloud_finalfence,
         transcription: substitute(partSet.read_aloud_message, { '{{speaker}}': speaker || 'the speaker', '{{message}}': '{{transcription}}' }) } });
   }
@@ -219,18 +236,24 @@
   }
   // One multi-pass rewrite's id: the server appends a pass only to the run that started the reading.
   function runId() { return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12); }
+  // Full-prefix state shared by framing and seam deduplication; all heading levels close their descendants.
+  function activeHeadings(text) {
+    const active = new Map();
+    for (const line of text.split('\n')) {
+      const m = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+      if (!m) continue;
+      for (const level of active.keys()) if (level >= m[1].length) active.delete(level);
+      active.set(m[1].length, line);
+    }
+    return active;
+  }
   // A model may echo the active section at a pass seam despite the prompt. Drop only an identical leading active
   // heading chain, never prose, a new topic, or a later return to an earlier topic. The saved prefix is immutable.
   function continueHeadings(text, spokenBefore) {
     if (!spokenBefore) return text;
     const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/;
-    const active = new Map(), label = s => s.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
-    for (const line of spokenBefore.split('\n')) {
-      const m = line.match(heading);
-      if (!m) continue;
-      for (const level of active.keys()) if (level >= m[1].length) active.delete(level);
-      active.set(m[1].length, label(m[2]));
-    }
+    const label = s => s.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+    const active = new Map([...activeHeadings(spokenBefore)].map(([level, line]) => [level, label(line.match(heading)[2])]));
     const lines = text.split('\n');
     let from = 0;
     while (from < lines.length) {
@@ -241,6 +264,9 @@
     }
     return lines.slice(from).join('\n').trimStart();
   }
+  function sameGeneration(a, b) { return !!a && !!b && a.createdAt === b.createdAt && a.sourceHash === b.sourceHash; }
+  function appendsTo(next, held) { return next.chunks.length >= held.chunks.length && held.chunks.every((chunk, i) =>
+    chunk.text === next.chunks[i].text && (chunk.index ?? i) === (next.chunks[i].index ?? i)); }
   // kept: earlier passes are already saved (and playing), so "nothing was saved" would be untrue.
   function providerError(e, s, kept = false) {
     const lost = kept ? 'the rest of the message was not rewritten' : 'nothing was saved';
@@ -256,13 +282,13 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Listening rewrite job outlives its player: prompt parts frozen for the run; unchanged short-first passes see cached history plus all earlier rewritten text/headings and the raw rest. An echoed active heading chain at a seam is removed without touching prose or the saved prefix. Each pass saves/publishes immediately while the next rewrites; provider/model/thinking overrides and activity lease remain Refine's. Cancel/failure keeps saved passes and a reopen attaches to the job.,
+  //   comment=One listening job outlives its player: frozen prompt parts and unchanged short-first sizing; large source frames are bounded while full-prefix heading seams and exact spoken joins stay intact. Growing saves request A1 part deltas and materialize one full generation before subscribers see it; gaps or unexpected generations use a full snapshot without since. Provider/cache/retry/lease stay Refine's. Cancel/failure keeps last-good passes; close/reopen reattaches.,
   // ]
   function rewrite(spec, { noContext = false } = {}) {
     const key = keyString(spec);
     if (jobs.has(key)) return jobs.get(key);
     // reply: the latest saved state (each pass is saved as it lands); replies: the open players to hand it to.
-    const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set(), replies: new Set(), reply: null };
+    const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set(), replies: new Set(), reply: null, handed: false };
     const progress = (phase, text) => { job.phase = phase; job.text = text; for (const f of job.listeners) { try { f(phase, text); } catch (_) {} } };
     const publish = reply => { job.reply = reply; for (const f of job.replies) { try { f(reply); } catch (_) {} } };
     job.promise = (async () => {
@@ -285,12 +311,47 @@
         const passes = splitPasses(spec.text), n = passes.length, promptParts = parts(), where = ctx ? kb(ctx.bytes) + ' of conversation before it' : contextNote;
         const sourceHash = await sha256(spec.text), run = n > 1 ? runId() : null, spoken = [];
         const sums = { cost: 0, priced: true, estimated: false, cached: false, read: null, write: null };
-        let reply = null, firstMs = null;
+        let reply = null, firstMs = null, localGeneration = null;
+        // @beacon[
+        //   id=opc-pane@readAloudMaterialize,
+        //   slice_labels=opc-pane,
+        //   kind=ast,
+        //   comment=The job's sole wire-to-full-item boundary: accepts old full replies or contiguous absolute-index A1 deltas; exact local spoken joins witness only this captured run's generation. Zero resets replace; empty deltas update metadata. Missing prefixes or changed createdAt/sourceHash recover via GET with no since before any listener sees them.,
+        // ]
+        async function materialize(saved, segment) {
+          const next = saved && saved.item, held = reply && reply.item;
+          const indexed = (chunks, from, legacy = false) => Array.isArray(chunks) && chunks.every((chunk, j) =>
+            chunk && (chunk.index === from + j || (legacy && chunk.index === undefined)));
+          const full = item => item && !Object.hasOwn(item, 'since') && typeof item.text === 'string' && indexed(item.chunks, 0, true);
+          if (full(next) && (!held || sameGeneration(next, held))) {
+            if (segment === 0 && next.sourceHash === sourceHash) localGeneration = next;
+            return saved;
+          }
+          if (next && Number.isInteger(next.since) && Number.isInteger(next.chunkCount) && next.since >= 0 &&
+              next.chunkCount === next.since + next.chunks?.length && indexed(next.chunks, next.since)) {
+            const reset = next.since === 0;
+            // A successful segment zero establishes our generation; later saves are checked by the server's run/segment/source rules.
+            if (segment === 0 && reset && next.createdAt != null && next.sourceHash === sourceHash) localGeneration = next;
+            if (sameGeneration(next, localGeneration) && (reset || (sameGeneration(next, held) &&
+                indexed(held.chunks, 0, true) && next.since === held.chunks.length))) {
+              const chunks = reset ? next.chunks : held.chunks.concat(next.chunks);
+              const { since, chunkCount, ...item } = next;
+              return { ...saved, item: { ...item, chunks, text: spoken.join('\n\n') } };
+            }
+          }
+          const snapshot = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(spec)), null, job.controller.signal);
+          if (!snapshot.found || !full(snapshot.item)) throw plain('Could not read the full saved reading; what was already rewritten stays in this player.');
+          return snapshot;
+        }
         for (let k = 0; k < n; k++) {
           const label = n > 1 ? 'Pass ' + (k + 1) + ' of ' + n + ': ' : '';
           progress('rewrite', 'Rewriting for listening · ' + (n > 1 ? 'pass ' + (k + 1) + ' of ' + n + ' · ' : '') + s.model + ' · thinking ' + s.thinking + ' · ' + where);
+          let messageAfter = '';
+          if (spec.text.length <= FRAME_FULL) messageAfter = passes.slice(k + 1).join('\n\n');
+          else for (let j = k + 1; j < n && messageAfter.length < FRAME_AHEAD; j++)
+            messageAfter = (messageAfter + (j > k + 1 ? '\n\n' : '') + passes[j].slice(0, FRAME_AHEAD)).slice(0, FRAME_AHEAD);
           const req = request({ text: passes[k], speaker: spec.speaker, history: ctx ? ctx.text : '', historyBoundaries: ctx ? ctx.historyBoundaries : [],
-            spokenBefore: spoken.join('\n\n'), messageAfter: passes.slice(k + 1).join('\n\n') }, promptParts);
+            spokenBefore: spoken.join('\n\n'), messageAfter, sourceChars: spec.text.length }, promptParts);
           const deadline = Date.now() + ({ xhigh: 240000, max: 360000 }[s.thinking] || 120000) + 60000;
           let result;
           try {
@@ -309,8 +370,11 @@
             contextTurns: ctx ? ctx.turns : 0, contextBytes: ctx ? ctx.bytes : 0, contextNote: ctx ? '' : contextNote,
             cost: sums.priced ? sums.cost : null, estimated: sums.estimated, cache: sums.cached ? { read: sums.read, write: sums.write } : null,
             speaker: spec.speaker || null, title: spec.title || null, sourceChars: spec.text.length };
-          reply = await api('POST', '/api/read-aloud/item', { schemaVersion: 1, key: itemKey(spec), sourceHash, text: spoken[k], meta,
-            ...(n > 1 ? { run, segment: k, done: k === n - 1 } : {}) });
+          const saved = await api('POST', '/api/read-aloud/item', { schemaVersion: 1, key: itemKey(spec), sourceHash, text: spoken[k], meta,
+            ...(n > 1 ? { run, segment: k, done: k === n - 1, since: reply ? reply.item.chunks.length : 0 } : {}) });
+          const coherent = await materialize(saved, k);
+          if (job.controller.signal.aborted) throw plain('cancelled');
+          reply = coherent;
           if (firstMs === null) firstMs = Date.now() - started;
           publish(reply);
         }
@@ -349,7 +413,7 @@
   //   id=opc-pane@readAloudPrepare,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Pre-fetching, one reply ahead: the reading a player will open next made ready before it is asked for, with the player's own calls unchanged. A saved, complete reading: its first part is synthesized on the pane server now (POST /api/read-aloud/audio chunk 0; the server keeps the MP3, so the player's own request answers from its cache). Without one: the rewrite starts now as an ordinary job (rewrite; the player opened on it later attaches, playing what is already rewritten), and its first saved pass's first part is synthesized the same way. Marks nothing, opens nothing. cancel() drops it, aborting a rewrite only if this preparation started it and no player has taken it over (handOver).,
+  //   comment=One reply prepared under its full backend/conversation/message/part key: a full saved lookup warms part zero or starts/attaches to the existing rewrite and warms its first materialized pass. done means first-part readiness while that job continues; opens/jumps/marks nothing. cancel aborts only a preparation-started job not handed over or attached to a player; saved passes remain.,
   // ]
   function prepare(spec) {
     const key = keyString(spec), controller = new AbortController(), state = { job: null, handed: false };
@@ -374,7 +438,7 @@
       return warm(await firstPass(state.job));
     })().catch(() => null);
     return { key, done, handOver() { state.handed = true; },
-      cancel() { controller.abort(); if (state.job && !state.handed) state.job.controller.abort(); } };
+      cancel() { controller.abort(); if (state.job && !state.handed && !state.job.handed) state.job.controller.abort(); } };
   }
 
   function metadata(audio) {
@@ -390,16 +454,17 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One audio element over stable saved parts (legacy or paragraph-sized): a block tap pauses the old audio and requests that exact part immediately, bypassing intervening synthesis; latest intent wins late replies/errors. The next part alone prefetches while playing. Pass growth appends without moving blocks; end-of-ready holds then resumes. Whole-reading seek, cumulative cross-part 10s skips, pending pause, speed and replay remain shared by phone and desktop. Only a reading that genuinely played out (its last part ending while playing, or a playing hold meeting a complete rewrite) calls view.ended: a skip or seek past the end, a paused hold and a failed or cancelled rewrite (finish(false)) never do.,
+  //   comment=One audio/load/timeline owner for phone and desktop: eight earlier URLs plus protected audible/switch/one-ahead tickets; every load pins captured createdAt/sourceHash and obsolete loads cannot retain URLs or take playback. Measured seconds stay on chunks across same-generation refetch. Exact far taps and newest intent own switches/pause/additive skips; full-item growth resumes holds. Failed/cancelled or unavailable replaced readings keep usable audio but cannot regain genuine-end eligibility on later ends or replay; the outer next policy alone marks.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
+    const generation = { createdAt: item.createdAt, sourceHash: item.sourceHash };
     // intent: whether the switch in progress (switching) will play; a skip or seek made during it keeps that intent.
     // more: the rewrite is still adding parts; held: playback reached the end of what is ready ({play}: carry on by itself).
     const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map(),
-      more: item.complete === false, held: null };
+      more: item.complete === false, failed: false, held: null, audible: null, ahead: null };
     const of = i => 'part ' + (i + 1) + ' of ' + count() + (P.more ? '+' : '');
-    const known = i => (P.loaded.get(i) && P.loaded.get(i).seconds) || item.chunks[i].seconds || null;
+    const known = i => item.chunks[i].seconds || null;
     function cps() {
       let chars = 0, seconds = 0;
       for (let i = 0; i < count(); i++) { const k = known(i); if (k) { chars += item.chunks[i].chars; seconds += k; } }
@@ -409,17 +474,38 @@
     const startOf = i => { let t = 0; for (let j = 0; j < i; j++) t += length(j); return t; };
     const total = () => startOf(count());
     const position = () => startOf(P.index) + (P.switching ? P.offset : (audio.currentTime || 0));
+    // The element can still be speaking the old part while a forward seek waits. Protect that source separately
+    // from the newest target and the existing one-ahead; settle first, then trim, rather than cap raw map size.
+    const retained = i => {
+      const at = P.audible === null ? P.index : P.audible;
+      return !P.destroyed && (i === P.audible || (P.switching && i === P.index) || i === P.ahead || (i >= at - 8 && i < at));
+    };
+    function trim() {
+      for (const [i, entry] of P.loaded) if (!retained(i)) {
+        P.loaded.delete(i);
+        try { URL.revokeObjectURL(entry.url); } catch (_) {}
+      }
+    }
+    function prefetch() {
+      P.ahead = P.playing && P.index + 1 < count() ? P.index + 1 : null;
+      trim();
+      if (P.ahead !== null) load(P.ahead).catch(() => {});
+    }
     async function load(i) {
       if (P.loaded.has(i)) return P.loaded.get(i);
       if (P.pending.has(i)) return P.pending.get(i);
       const promise = (async () => {
         const response = await fetch('/api/read-aloud/audio', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ schemaVersion: 1, id: item.id, chunk: i }) });
+          body: JSON.stringify({ schemaVersion: 1, id: item.id, chunk: i, generation }) });
         if (!response.ok) { const d = await response.json().catch(() => null); throw plain((d && d.error) || 'audio HTTP ' + response.status, { reason: d && d.status }); }
         const blob = await response.blob(), seconds = Number(response.headers.get('X-Read-Aloud-Seconds')) || null;
         if (P.destroyed) throw plain('closed');
-        const entry = { url: URL.createObjectURL(blob), seconds };
-        P.loaded.set(i, entry); item.chunks[i].cached = true;
+        if (!known(i) && seconds > 0) item.chunks[i].seconds = seconds;
+        item.chunks[i].cached = true;
+        // An obsolete synthesis may finish on the server, but cannot rebuild the page's URL cache.
+        if (!retained(i)) return null;
+        const entry = { url: URL.createObjectURL(blob), seconds: known(i) };
+        P.loaded.set(i, entry);
         return entry;
       })();
       P.pending.set(i, promise);
@@ -429,6 +515,7 @@
       const ticket = ++P.ticket;
       P.index = i; P.offset = offset; P.ended = false; P.switching = true; P.intent = play; P.held = null;
       if (interrupt) { audio.pause(); P.playing = false; }
+      trim();
       view.highlight(i); view.paint();
       try {
         let entry = P.loaded.get(i);
@@ -441,14 +528,18 @@
         // A target past this part's real end (a skip or seek made from estimated lengths) carries into the next part.
         const past = () => entry.seconds && offset >= entry.seconds;
         if (past() && i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
-        if (audio.src !== entry.url) { audio.src = entry.url; await metadata(audio); }
+        if (audio.src !== entry.url) { P.audible = i; audio.src = entry.url; await metadata(audio); }
         else if (audio.readyState < 1 && !audio.error) await metadata(audio); // an earlier, superseded switch set this src
         if (ticket !== P.ticket || P.destroyed) return;
         play = P.intent;
-        if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
+        // A refetch must not replace a previously measured duration with the server's MP3 byte estimate.
+        if (!item.chunks[i].measured && Number.isFinite(audio.duration) && audio.duration > 0) {
+          item.chunks[i].seconds = audio.duration; item.chunks[i].measured = true;
+        }
+        entry.seconds = known(i);
         if (past()) {
           if (i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
-          // Past the very end: the end of playback, as if it had played out (or, while more is coming, the hold).
+          // Past the very end by seek/skip: finish or hold, but never report a genuinely played end.
           audio.pause();
           try { audio.currentTime = entry.seconds; } catch (_) {}
           P.switching = false; P.playing = false;
@@ -468,43 +559,46 @@
           }
         } else { P.playing = false; view.ready('Paused · ' + of(i)); }
         view.paint();
-        if (P.playing && i + 1 < count()) load(i + 1).catch(() => {}); // paused taps don't spend on the next part
+        prefetch(); // paused taps don't spend on the next part
       } catch (e) {
         if (ticket !== P.ticket || P.destroyed) return; // an old request's failure cannot replace a newer tap's status
-        audio.pause(); P.switching = false;
+        if (e.reason === 'replaced' || e.reason === 'missing') P.failed = true;
+        audio.pause(); P.switching = false; P.playing = false; P.ahead = null; trim();
         throw e;
       }
     }
     // played: the reading genuinely played out (its last part ended while playing, or a playing hold met a complete
-    // rewrite), not a skip or seek past the end, a paused hold, or a rewrite that failed or was cancelled; view.ended hears it.
+    // rewrite), not a skip/seek, paused hold or failed/cancelled generation. Failure is sticky across later ends/replay;
+    // clearing more only says no more parts will arrive, not that the complete reading was heard.
     function finished(played = false) {
-      P.held = null; P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again');
-      if (played) view.ended?.();
+      P.held = null; P.playing = false; P.ended = true; P.ahead = null; trim(); view.paint();
+      view.status(P.failed ? 'Partial reading · ⏮ or ▶ to hear the available audio again' : 'Finished · ⏮ or ▶ to hear it again');
+      if (played && !P.failed) view.ended?.();
     }
     // The end of what is rewritten so far while more is coming: wait there, and carry on by itself if it was playing.
     // skipped: reached by a skip or seek past the end, so that end is never played out.
     function hold(play, skipped = false) {
-      P.held = { play, skipped }; P.playing = false; P.ended = false;
+      P.held = { play, skipped }; P.playing = false; P.ended = false; P.ahead = null; trim();
       view.paint(); view.status(play ? 'Waiting for the next part of the rewrite…' : 'Paused · the rest is still being rewritten');
     }
     function run(promise) { promise.catch(e => { if (!P.destroyed) { P.playing = false; view.fail(e); } }); }
     // A switch in progress (a skip waiting for its part's synthesis) owns what plays next, not the old part's end.
     const wants = () => (P.switching ? P.intent : P.held ? P.held.play : P.playing || P.ended || !audio.src);
     audio.onended = () => {
-      if (P.destroyed || P.switching) return;
+      if (P.destroyed || P.switching || !P.playing) return;
       if (P.index + 1 < count()) run(playFrom(P.index + 1));
       else if (P.more) hold(true);
       else finished(true);
     };
-    audio.onpause = () => { if (!P.switching && !audio.ended) { P.playing = false; view.paint(); } };
-    audio.onplay = () => { P.playing = true; view.paint(); };
+    audio.onpause = () => { if (!P.destroyed && !P.switching && !audio.ended) { P.playing = false; view.paint(); } };
+    audio.onplay = () => { if (!P.destroyed) { P.playing = true; view.paint(); } };
     const player = {
       get playing() { return P.switching ? P.intent : P.playing || !!(P.held && P.held.play); }, get index() { return P.index; }, get chunks() { return count(); },
       get more() { return P.more; },
       total, position, startOf,
       start() { run(playFrom(0)); },
-      // The rewrite saved another pass: its parts join the end; a hold carries on into them, else the next part is
-      // prefetched at once if it is the one just added.
+      // The job/UI supply a coherent full item of this generation, never a wire delta. Preserve measured prefix
+      // chunks while appending absolute-index parts; an empty completion can release a hold without adding blocks.
       grow(next) {
         const before = count();
         for (let i = before; i < next.chunks.length; i++) item.chunks.push(next.chunks[i]);
@@ -513,12 +607,16 @@
         if (P.held) {
           const play = P.held.play;
           if (count() > before) run(playFrom(before, 0, play)); else if (!P.more) finished(play && !P.held.skipped);
-        } else if (count() > before && P.index + 1 === before && P.playing && !P.switching) load(before).catch(() => {});
+        } else if (count() > before && P.index + 1 === before && P.playing && !P.switching) prefetch();
         view.paint();
       },
-      // No more parts are coming (complete: the rewrite finished; false: it failed or was cancelled): a hold becomes the
-      // end, played out only when it was playing into a complete rewrite.
-      finish(complete = true) { P.more = false; if (P.held) finished(complete && P.held.play && !P.held.skipped); view.paint(); },
+      // No more parts are coming. Failure/cancellation permanently disqualifies this generation's later ends/replays,
+      // without stopping available audio. A successful playing hold still counts as genuinely played completion.
+      finish(complete = true) {
+        P.more = false; if (!complete) P.failed = true;
+        if (P.held) finished(complete && P.held.play && !P.held.skipped);
+        view.paint();
+      },
       toggle() {
         if (P.held) {
           P.held.play = !P.held.play;
@@ -537,7 +635,7 @@
         audio.play().then(() => {
           if (ticket !== P.ticket || P.destroyed) return;
           P.playing = !audio.paused; view.status((P.playing ? 'Playing ' : 'Paused · ') + of(P.index)); view.paint();
-          if (P.playing && P.index + 1 < count()) load(P.index + 1).catch(() => {});
+          prefetch();
         }, e => { if (ticket === P.ticket && !P.destroyed) view.fail(e); });
       },
       restart() { run(playFrom(0, 0, true)); },
@@ -559,6 +657,7 @@
       jump(i) { run(playFrom(Math.max(0, Math.min(count() - 1, i)), 0, true, true)); },
       rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {
+        if (P.destroyed) return;
         P.destroyed = true; P.ticket++;
         audio.onended = audio.onpause = audio.onplay = null;
         try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (_) {}
@@ -723,7 +822,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite. With the page's spec.next (its own rounds ledger and read store), two large buttons at the top, ✓ Read & next and Next unread (with the unread replies left besides this one: Next unread · N more), shown while spec.next.state() says so: go() marks the round read (or not) and opens the next unread reply here, in the same unlocked audio element, its spec.notice on the line beneath them. Under them Auto-play next (this browser, off by default): a reading that plays to its end counts down AUTO_SECONDS with a large Cancel and the spoken cue (cueAudio, in the same element), then goes on as ✓ Read & next; a stop, skip, close, replacement or error never does.,
+  //   comment=Shared phone/desktop sheet over full materialized readings: same-generation parts append with stable exact tap indexes and full Copy text; a changed createdAt/sourceHash replaces the old player and blocks. Opens/unlocks in the tap; close detaches without cancelling its rewrite. Selection/scroll/keyboard/rate/settings remain shared. Legacy next/count/unread buttons and default-off genuine-end Auto-play retain the page's mark authority and one audio element; preparation compares the full reading key.,
   // ]
   // spec.next (optional, the page's): {state() -> null (no buttons) | {read, next, more} (next: a next unread reply exists;
   // more: the unread replies left besides this one),
@@ -863,12 +962,14 @@
       rate.value = String(r);
     }
 
-    // One saved state of the reading: the first builds the text and the player and starts playing; a later pass's
-    // appends its parts (the player carries on into them); a complete one finishes it. Idempotent for a repeated reply.
+    // One full materialized state: append only the same generation's stable prefix; a replacement rebuilds its player
+    // and blocks. Empty completion updates metadata too. Copy/describe/listeners never consume wire deltas.
     function show(item, config, generation) {
       if (generation !== view.generation || view.closed) return;
       if (config) view.config = config;
-      const from = view.item ? view.item.chunks.length : 0;
+      const replacing = view.item && (!sameGeneration(view.item, item) || !appendsTo(item, view.item));
+      if (replacing) { view.player?.destroy(); view.player = null; }
+      const from = view.item && !replacing ? view.item.chunks.length : 0;
       if (!view.item) { view.rate = savedRate(view.config); fillRates(); }
       view.item = item;
       appendText(item, from);
@@ -878,7 +979,7 @@
       if (complete) {
         regen.disabled = false;
         sha256(spec.text).then(hash => {
-          if (generation === view.generation && hash !== item.sourceHash)
+          if (generation === view.generation && !view.closed && view.item === item && hash !== item.sourceHash)
             info.textContent = 'This message changed after it was saved; ↻ Regenerate reads the new version. · ' + describe(item, view.config);
         }, () => {});
       }
@@ -907,6 +1008,7 @@
           if (got.found && got.item.complete !== false) return show(got.item, got.config, generation);
         }
         const job = rewrite(spec, { noContext });
+        job.handed = true; // Even an independently opened player takes a prepared rewrite over; close must not cancel it later.
         view.job = job;
         // Until the first pass lands the rewrite's progress is the status line; once the voice plays, the line beneath.
         const listen = (phase, text) => {
@@ -916,13 +1018,14 @@
         };
         const land = reply => show(reply.item, reply.config, generation);
         job.listeners.add(listen); job.replies.add(land);
-        view.detach = () => { job.listeners.delete(listen); job.replies.delete(land); };
+        const detach = () => { job.listeners.delete(listen); job.replies.delete(land); };
+        view.detach = detach;
         if (job.reply) land(job.reply); // reopened mid-rewrite: what is already rewritten plays at once
         listen(job.phase, job.text);
         cancel.onclick = () => job.controller.abort();
         let reply;
         try { reply = await job.promise; }
-        finally { cancel.hidden = true; view.detach?.(); view.detach = null; }
+        finally { detach(); if (view.detach === detach) { cancel.hidden = true; view.detach = null; } }
         if (generation !== view.generation) return;
         jobLine('');
         show(reply.item, reply.config, generation);
@@ -962,13 +1065,14 @@
     let ahead = null;
     function prepareAhead(now) {
       const want = !view.closed && view.player && view.readyAt !== null && spec.next?.prepare ? now?.upcoming || null : null;
+      const wantKey = want ? keyString({ ...spec, message: want, part: 'text' }) : null;
       if (want && autoOn()) void cueAudio();  // the cue ready before its first countdown
-      if (ahead && ahead.id === want) return;
+      if (ahead && ahead.key === wantKey) return;
       if (ahead) { ahead.dropped = true; ahead.handle?.cancel(); ahead = null; }
       if (!want) return;
-      const mine = ahead = { id: want, handle: null, dropped: false };
+      const mine = ahead = { key: wantKey, handle: null, dropped: false };
       Promise.resolve().then(() => spec.next.prepare()).then(next => {
-        if (mine.dropped || !next || next.message !== want) return;
+        if (mine.dropped || !next || keyString(next) !== mine.key) return;
         mine.handle = prepare(next);
       }, () => {});
     }

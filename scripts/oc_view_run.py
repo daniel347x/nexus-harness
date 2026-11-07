@@ -566,15 +566,17 @@ def _entry_after(run, previous, account, bundle):
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The recoverable detached owner uses the shared large-response HTTP client for complete program evidence before optional visible research and one sealed writer; freshness ownership and local or byte-exact research publication remain unchanged.,
+#   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering research and writer waits; freshness ownership and local or byte-exact research publication remain unchanged.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time):
     """The same lifecycle in both phases, with uncapped source-response transport.
 
     The SDK's SSE event limit rejects large complete program inventories and
     disguises that local parse failure as a lost reply. The existing stdlib
-    client preserves invocation recovery without that limit. A stopped gatherer
-    or model return is not publication readiness.
+    client preserves invocation recovery without that limit. SealClient also
+    opens a fresh socket for each original request, avoiding the daemon's idle
+    keep-alive closure during research/writer waits without resending effects.
+    A stopped gatherer or model return is not publication readiness.
     """
     from oc_view_cache import SCRATCH, choose_action, cache_sweep
     from oc_view_story import gather_program, current_material
@@ -591,8 +593,8 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                 _save_run(cache, run, scratch=str(scratch))
                 write_json(scratch / "run.json", {k: run.get(k) for k in ("runId", "program", "ownerPid", "ownerStart", "state")})
                 if wf is None:
-                    from oc_common import WorkflowyHTTP
-                    async with WorkflowyHTTP() as client:
+                    from oc_seal import SealClient
+                    async with SealClient() as client:
                         return await _execute(cache, run, client, gather or gather_program, researcher, writer or summarize_one,
                                               quota or quota_check, current_material, build_prompt, clock)
                 return await _execute(cache, run, wf, gather or gather_program, researcher, writer or summarize_one,

@@ -7,7 +7,7 @@
 // top in a Manager conversation; ✓ Read & next marks the round read and plays the next unread reply, Next unread leaves it;
 // the rule (the next unread after, then the oldest unread before it, then none: All read); a reply above the loaded window
 // read whole by position; one audio element across the readings; the conversation brought to the round; none of it in a
-// Conductor's conversation. Every message has a saved reading here, so no rewrite and no provider call is made.
+// Conductor's conversation. Saved-reading walks and the W1 growing-failure schedules use only inert transport.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -40,13 +40,28 @@
   window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0};
   window.readAloud=(url,init)=>{
     const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
+    const g=RA.growing;
+    if(String(url).startsWith('https://openrouter.ai/')){
+      if(!g)throw new Error('No provider request outside the inert growing fixture');
+      const text=g.providerCalls++?'Unpublished later words.':g.text;
+      return {data:{choices:[{finish_reason:'stop',message:{content:text}}]}};
+    }
+    if(u.pathname==='/api/read-aloud/item'&&init?.method==='POST'){
+      RA.itemPosts++;const b=JSON.parse(init.body);
+      if(!g||b.key.message!==g.message)throw new Error('No unexpected reading save');
+      g.saveCalls++;
+      if(b.segment)return new Promise(resolve=>{g.release=()=>resolve({status:503,data:{status:'save-failure',error:'Saved pass unavailable'}});});
+      g.item={id:'growing-'+g.message,key:b.key,sourceHash:b.sourceHash,createdAt:100,text:b.text,complete:false,
+        chunks:[{index:0,text:b.text,chars:b.text.length,seconds:3}],meta:b.meta};
+      const {text,...item}=g.item;
+      return {data:{found:true,config,item:{...item,since:0,chunkCount:1}}};
+    }
     if(u.pathname==='/api/read-aloud/item'){const message=u.searchParams.get('message'),text='Spoken '+message+'.';RA.gets.push(message);
       return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,item:{id:'item-'+message,key:Object.fromEntries(u.searchParams),sourceHash:'0'.repeat(64),
         text,chunks:[{index:0,text,chars:text.length,seconds:3}],meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};}
     if(u.pathname==='/api/read-aloud/audio'){const b=JSON.parse(init?.body||'{}'),part=b.id+':'+b.chunk;RA.audioPosts.push(b.id);
       const synth=RA.synth;  // this scenario's: a late synthesis never lands in the next one's
       if(RA.slow&&!synth.has(part))return new Promise(r=>setTimeout(()=>{synth.add(part);r({audio:3});},SYNTH_MS));RA.synth.add(part);return {audio:3};}
-    if(u.pathname==='/api/read-aloud/item'&&init?.method==='POST')RA.itemPosts++;
     if(u.pathname==='/api/read-aloud/settings')return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'v',voiceName:'Fixture voice',
       modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}}};
     return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
@@ -66,7 +81,7 @@
       }
       window.Audio=FixtureAudio;
       const readAloudReply=async(url,init)=>{const r=await parent.readAloud(url,init);return r.audio?new Response(new Blob(['RA']),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}}):
-        new Response(JSON.stringify(r.data),{headers:{'Content-Type':'application/json'}});};
+         new Response(JSON.stringify(r.data),{status:r.status||200,headers:{'Content-Type':'application/json'}});};
   `;
   window.itemStars=()=>({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
   // A Claude-shaped conversation whose prose rows carry the stamped item keys a reader gives them; rows added after
@@ -118,7 +133,7 @@
         url=String(url);fixture.requests.push(url);
         if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
         if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
-        if(url.startsWith('/api/read-aloud/'))return readAloudReply(url,init);
+        if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/'))return readAloudReply(url,init);
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
         const c=[fixture.M,fixture.W].find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:fixture.EM;
         const who={source:'host',role:c.role,executionId:c.executionId,generation:c.generation,targetRef:c.targetRef,uuid:c.uuid};
@@ -170,7 +185,7 @@
         executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
         if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
-        if(url.startsWith('/api/read-aloud/'))return readAloudReply(url,init);
+        if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/'))return readAloudReply(url,init);
         if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
         else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -216,7 +231,7 @@
     const build=()=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
       const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
       const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
-      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;
+      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;RA.growing=null;
       F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');}catch(_){}  // auto-play off on both devices
       return C;};
     const reply=(C,word)=>C.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'));
@@ -372,6 +387,36 @@
     await scenario('desktop auto-play',async()=>{const C=build();await autoplay('desktop',deskOpen,C);});
     await scenario('phone count',async()=>{const C=build();await counting('phone',phoneOpen,C);});
     await scenario('desktop count',async()=>{const C=build();await counting('desktop',deskOpen,C);});
+
+    // W1: actual rewrite/open/player and actual page-owned read marks. Failure or Cancel arrives BEFORE the prefix ends.
+    // The old finish(false) converted that later end into an immediate mark or countdown, depending on next availability.
+    const failedGrowing=async(dev,open,C,hasNext,outcome)=>{
+      if(!hasNext)for(const word of ['Early','Bravo','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:4};
+      const P=await open(),pl=player(P.w);P.speak('Alpha');await until(()=>playingNow(P.w),dev+' saved Alpha playing');
+      const view=P.w.opcReadAloud.current;
+      if(P.w.document.querySelector('.ra-auto').getAttribute('aria-pressed')!=='true')P.w.document.querySelector('.ra-auto').click();
+      view.spec.settings=()=>({provider:'openrouter',model:'fixture/model',apiKey:'inert-fixture-no-provider',thinking:'low'});
+      const g=RA.growing={message:view.spec.message,text:'## Kept words\n\nExact **partial** words.',providerCalls:0,saveCalls:0,release:null};
+      P.w.document.querySelector('.ra-regenerate').click();
+      await until(()=>g.release&&view.player?.playing,dev+' growing saved prefix');
+      const source=view.audio.src,posts=RR.posts.length,job=view.job;
+      const copied=[];Object.defineProperty(P.w.navigator,'clipboard',{configurable:true,value:{writeText:async text=>copied.push(text)}});
+      if(outcome==='Cancel')P.w.document.querySelector('.ra-cancel').click();
+      g.release();await job.promise.catch(()=>{});await sleep(80);
+      check(dev+' W1 '+outcome+': failure before end leaves exact prefix playing, with no extra publication',
+        view.item.text===g.text&&job.reply.item.text===g.text&&g.saveCalls===2&&view.audio.src===source&&!view.audio.paused&&view.player.playing&&
+        /Cancelled|Saved pass unavailable/.test(P.w.document.querySelector('.ra-job').textContent));
+      await playOut(P.w,dev+' failed prefix ends');
+      check(dev+' W1 '+outcome+': later end has no '+(hasNext?'countdown/advance':'immediate mark'),
+        !countdown(P.w)&&RR.posts.length===posts&&P.state('Alpha')===false&&P.w.opcReadAloud.current===view&&/^Partial reading/.test(P.w.document.querySelector('.ra-state').textContent));
+      view.player.restart();await until(()=>playingNow(P.w),dev+' partial replay');await playOut(P.w,dev+' partial replay ends');
+      P.w.document.querySelector('.ra-copy').click();await sleep(80);
+      check(dev+' W1 '+outcome+': replay and Copy keep partial words without marks or countdown',
+        copied.at(-1)===g.text&&view.item.text===g.text&&RR.posts.length===posts&&!countdown(P.w)&&P.state('Alpha')===false&&g.saveCalls===2&&F.errors.length===0);
+      P.w.opcReadAloud.close();RA.growing=null;
+    };
+    for(const [dev,open] of [['phone',phoneOpen],['desktop',deskOpen]])for(const hasNext of [false,true])for(const outcome of ['failure','Cancel'])
+      await scenario(dev+' W1 '+outcome+' next='+hasNext,async()=>{const C=build();await failedGrowing(dev,open,C,hasNext,outcome);});
 
     // ================================================================ pre-fetching, one reply ahead
     // Every saved reading's parts start unsynthesized and take SYNTH_MS on the "server" the first time (an ElevenLabs

@@ -122,6 +122,17 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
     peer = Peer(sse=True)
     peer.reader = lambda request: payload
     monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
+    original_post = oc_common.WorkflowyHTTP._post
+    fresh_posts = []
+
+    def fresh_post(client, body):
+        # A long research/writer wait can outlive the daemon's keep-alive.
+        # Check production client selection without sleeping through that wait.
+        assert client._http.sock is None
+        fresh_posts.append(body["method"])
+        return original_post(client, body)
+
+    monkeypatch.setattr(oc_common.WorkflowyHTTP, "_post", fresh_post)
     with serving(peer) as url:
         monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
         monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
@@ -142,6 +153,7 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
     assert body in gathered["text"]
     assert "The newest report ends here." in gathered["text"]
     assert len(peer.requests) == 1  # No parse-loss recovery loop or per-report rereads.
+    assert fresh_posts[:3] == ["initialize", "notifications/initialized", "tools/call"]
     assert peer.effects == [("node", "scry", {"root_handle": "[ap:PROG01]" if entry_point == "standalone" else HANDLE,
                                             "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
 

@@ -836,7 +836,7 @@ def _finalize(result, current=None):
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Background collector uses the shared large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls.,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None):
@@ -845,12 +845,12 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     ``current`` may be the owner's already-read current_material dictionary. A
     packet is a prior self-contained bundle with ``items``; ordinary matching
     checks identities, versions and windows, never its old hint or model prose.
-    Owned connections use the existing stdlib client, not the SDK's size-limited
-    SSE decoder; injected clients must likewise support complete source replies.
+    Owned connections use the existing fresh-socket stdlib client, not the SDK's
+    size-limited SSE decoder; injected clients must support complete source replies.
     """
     if wf is None:
-        from oc_common import WorkflowyHTTP
-        async with WorkflowyHTTP() as client:
+        from oc_seal import SealClient
+        async with SealClient() as client:
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current)
     missing, rows, interface = [], [], {}
