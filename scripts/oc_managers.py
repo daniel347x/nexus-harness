@@ -120,8 +120,8 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
             "title": scope.get("title") or "", "status": status, "busy": busy, "active_at": active_at}
 
 
-def read_conversations() -> tuple[dict[str, dict], dict[str, bool], list[str]]:
-    """Every Manager conversation on both backends → ({id: conversation}, which backend was read, notes)."""
+def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
+    """Every Manager conversation on both backends. The host supplies its own record snapshot, never calls itself."""
     import oc_backend
     import oc_doorbells
     from oc_client import oc_get, oc_list
@@ -130,8 +130,9 @@ def read_conversations() -> tuple[dict[str, dict], dict[str, bool], list[str]]:
     notes: list[str] = []
     try:
         from claude_headless.client import list_all
-        host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
-        records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
+        if records is None:
+            host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
+            records = list_all(lambda method, **params: host.call(method, wait=False, **params), all=True, summary=True)
         names, read_label = _pane_readers(notes)
         for eid, scope in oc_doorbells.manager_scopes(records, names, read_label).items():
             r = scope["record"]
@@ -350,7 +351,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
     elif kind_of(caller) in NON_MANAGER:
         state["may_steer"] = {s["id"]: steer_rule(state, None, s["id"], who=caller) for s in sessions}
     state["programs_ask"] = current_target(state)
-    state["watch"] = current_watch(state)
+    state["watch"] = {**current_watch(state), **watch_health(state, None)}
     return state
 
 
@@ -358,7 +359,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 #   id=oc-managers@manager_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The ONE Manager picture behind `oc.sh managers` and `oc_steer --manager`: the newest Manager-Session Dock (current primary), the 🟢/🔚 sub-session pages (📥 #mgr-inbox, 🔭 #mgr-watch), every Manager conversation on both backends by its Manager-Session number (most recently active first), the caller's identity (caller_identity; a known non-Manager identity passed in is reused), whom programs ask (current_target) and who runs the watch (current_watch). Cache-only Workflowy reads and one fast host attempt; an unreadable side is a note, never an empty answer.,
+#   comment=The shared Manager directory and unchanged primary/inbox routing, plus selected watch versus receipt-backed host coverage. An unreadable or stale bridge is unknown, never confirmed coverage; the host uses its own records rather than polling itself.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
                         read=None) -> dict:
@@ -384,7 +385,40 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
         caller = who
     else:
         caller = caller_identity(env, runtime=rt, convs=convs, ok=ok, read=read)
-    return assemble(newest, found, convs, ok, caller, session=session, notes=notes + more)
+    state = assemble(newest, found, convs, ok, caller, session=session, notes=notes + more)
+    coverage = await asyncio.to_thread(read_coverage)
+    state["watch"].update(watch_health(state, coverage))
+    return state
+
+
+def read_coverage():
+    """One bounded read, no model call and no mutation. Old/unreachable hosts prove no coverage."""
+    try:
+        import oc_backend
+        host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
+        return host.call("watch_status", wait=False)
+    except Exception:
+        return None
+
+
+def watch_health(state, coverage, now=None):
+    """Project health beside page election; never let a stale bridge or a different page claim coverage."""
+    now = time.time() if now is None else now
+    selected = current_watch(state)
+    health = {"health": "unknown", "covering": False, "owner": "primary", "reason": "coverage unproved"}
+    if state.get("current") is not None and selected["id"] is None:
+        health.update(health="stopped", reason="no watch covers; the primary keeps its own check-in")
+    if not isinstance(coverage, dict):
+        return health
+    if (state.get("current") is None or coverage.get("selected") != selected["id"]
+            or not isinstance(coverage.get("observed_at"), (int, float))
+            or not 0 <= now - coverage["observed_at"] <= 120):
+        return health
+    health.update({k: coverage.get(k) for k in ("health", "reason", "revision", "last_check_at", "next_wake_at",
+                                               "obligation", "notices", "observed_at")})
+    health["covering"] = coverage.get("health") == "covering" and coverage.get("covering") is True
+    health["owner"] = "watch" if health["covering"] else "primary"
+    return health
 
 
 def classify(state: dict, sid: str) -> dict:
@@ -577,10 +611,10 @@ def current_target(state: dict, *, manager: bool = False, primary: bool = False)
 #   id=oc-managers@current_watch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Which sub-session runs the watch (the hourly liveness and quota loop): the most recent open sub-session whose page carries #mgr-watch, of any primary, by session number (the inbox's rule, without the conversation check: the watch is never a target). Several → a warning naming the others, which stand down at their next wake; none → id None. `oc.sh managers` prints it as `Watch:`, and tells a watch that is not the running one to stand down.,
+#   comment=Elect the newest open #mgr-watch page without a health shortcut or older-watch failback. Health is projected separately; other pages stand down and an elected page never proves an armed timer.,
 # ]
 def current_watch(state: dict) -> dict:
-    """→ {id, conversation, others, warnings}. id None: no open sub-session carries #mgr-watch."""
+    """Page election only → {id, conversation, others, warnings}; health is separate."""
     watches = sorted((s for s in state.get("sessions") or [] if s["kind"] == "sub" and s["state"] == "open"
                       and s.get("watch")), key=lambda s: recency(s["id"]), reverse=True)
     if not watches:
@@ -616,6 +650,8 @@ def you_line(state: dict) -> str:
         watch = state.get("watch") or {}
         down = (f" · ⚠️ not the running watch ({watch['id']} is): stand down, no re-arm"
                 if c["id"] in (watch.get("others") or []) else "")
+        if classify(state, c["id"])["state"] == "closed":
+            down += " · closed: stop only your own timer; no watch re-arm"
         return f"You: Manager-Session-{c['id']}, {role_of(classify(state, c['id']))} (by {c['how']}){down}"
     if kind_of(c) in NON_MANAGER:
         unread = " (its own record could not be read, so it is known by its id)" if c.get("unread") else ""
@@ -661,6 +697,13 @@ def render(state: dict) -> str:
                  if watch["id"] else
                  f"Watch: none open (no open sub-session carries #{WATCH_TAG}; `oc.sh session sub --watch` starts one)")
     lines.extend(f"  ⚠️  {w}" for w in watch.get("warnings") or [])
+    health = watch.get("health", "unknown")
+    lines.append(f"  Coverage: {health} · " + ("watch covers; stop only your own check-in/quota timers"
+                 if watch.get("covering") else "no selected watch has confirmed current coverage; primary checks")
+                 + f" · {watch.get('reason', 'coverage unproved')}")
+    if watch.get("revision") is not None:
+        lines.append(f"  Revision {watch['revision']} · last completed check {watch.get('last_check_at')} · "
+                     f"next wake {watch.get('next_wake_at')} · obligation {watch.get('obligation')}")
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -679,7 +722,7 @@ def public(state: dict) -> dict:
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh managers [--session NNN[-x]] [--json]`: the current primary Manager, every open or closed sub-session with its conversation (📥 the inbox, 🔭 the watch), whom a program's question reaches now (`Programs ask:`), which sub-session runs the watch (`Watch:`, a stand-down line for any other), who the caller is (a Manager, or its true sender label) and whom it may steer, from manager_state. Exit 1 when the current Manager is unknown.,
+#   comment=Read-only Manager directory with unchanged steering rules and selected-watch plus confirmed-coverage health in text and JSON; closed and superseded watches stand down. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):

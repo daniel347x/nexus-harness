@@ -351,10 +351,27 @@ class RecentRoots(Twins):
                                    kind_set({'view:node:ap:ROOTA1': {'note': 'kept', 'count': 99}, 'view:node:ap:ROOTB2': None}))[1]
         assert list(written['entries']) == ['view:node:ap:ROOTA1'] and written['entries']['view:node:ap:ROOTA1']['note'] == 'kept'
         self.same('view-roots')
-        for change in ({'view:nope': None}, {'program:ABC123': None}, {'view:node:ap:ROOTA1': {'note': 'x' * 4001}},
+        for change in ({'view:nope': None}, {'program:ABC123': None}, {'view:node:ap:ROOTA1': {'note': 'x' * 16001}},
                        {'view:node:ap:ROOTA1': {}}, {'view:node:ap:ROOTA1': 'x'}):
             assert self.new.request('/api/marks/view-roots', 'POST', kind_set(change))[0] == 400, change
         assert self.new.request('/api/marks/view-roots', 'POST', kind_set({'view:node:ap:NOPE11': {'note': 'x'}}))[0] == 404
+
+    def test_root_note_4001_and_16000_exact_through_both_aliases_and_set(self):
+        key, vkey = 'node:ap:ROOTA1', 'view:node:ap:ROOTA1'
+        self.both(op('visit', key=key, root=root('[ap:ROOTA1]')))
+        for length in (4001, 16000):
+            text = 'first ' + '界' * (length - 11) + ' last'
+            reply = self.both(op('note', key=key, note=text))
+            assert reply['entries'][vkey]['note'] == text
+            assert self.old.request('/api/view/roots?key=' + quote(key))[1]['opened']['note'] == text
+            changed = text.replace('first', 'FIRST', 1)
+            assert self.old.request('/api/view/roots', 'POST', op('note', key=key, note=changed))[0] == 200
+            status, reply = self.new.request('/api/marks/view-roots', 'POST', kind_set({vkey: {'note': changed}}))
+            assert status == 200 and reply['entries'][vkey]['note'] == changed
+            self.same('view-roots')
+        before = self.new.bytes('view-roots')
+        assert self.new.request('/api/marks/view-roots', 'POST', kind_set({vkey: {'note': 'x' * 16001}}))[0] == 400
+        assert self.new.bytes('view-roots') == before
 
     def test_describe_goes_through_the_kind_with_the_servers_reader(self):
         asked = []

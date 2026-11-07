@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from run_browser_checks import SUITES, CDP_SUITES, CDP_DRIVERS, DEVICE_SUITES, FixtureFiles, check_nexus_md
+from run_browser_checks import SUITES, CDP_SUITES, CDP_DRIVERS, DEVICE_SUITES, NATIVE_DIALOG_SUITES, FixtureFiles, check_nexus_md
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 
@@ -23,7 +23,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 #   id=opc-pane-tests@run_browser_suite.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; trusted-input suites share the main runner's CDP driver selection, including held sidebar mouse presses. Sweeps day-old crash leftovers.,
+#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; trusted-input suites share the main runner's CDP selection and native-dialog phone fixtures retain their true completion-marker requirement. Sweeps day-old crash leftovers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,6 +72,11 @@ def main():
                     try: checks = json.loads(_raw) if _raw else {}
                     except json.JSONDecodeError: checks = {}
                     ok = process.returncode == 0 and checks.get('failed') == 0 and (checks.get('passed') or 0) > 0
+                    if suite in NATIVE_DIALOG_SUITES:
+                        # Match the policy runner: a caught wait can leave a positive prefix with zero false checks.
+                        dom_file = receipt / (suite + '.dom')
+                        dom = dom_file.read_text(errors='replace') if dom_file.is_file() else ''
+                        ok = ok and 'data-test-passed="true"' in dom and 'data-test-passed="false"' not in dom
                     results.append(dict(suite=suite, exit=process.returncode, passed=ok,
                                         checks=checks.get('passed'), failures=checks.get('failed'), profile=str(profile)))
                     print(json.dumps(results[-1]), flush=True)

@@ -59,10 +59,9 @@ def test_a_follow_up_warning_never_refuses():
     assert any("never refused for quota" in line for line in lines)
 
 
-def test_overage_still_refuses():
+def test_overage_itself_does_not_refuse():
     host = Host()
-    with pytest.raises(B.SeatError, match="overage"):
-        guard(host, records=[frame(overage=True)])
+    guard(host, records=[frame(overage=True)])
     assert host.calls == []
 
 

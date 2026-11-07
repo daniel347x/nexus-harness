@@ -200,7 +200,9 @@ host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
                 older than this process by ~10 min are skipped; an older match settles up to 5 s within the proof's
                 budget before the subagent guard checks the sidechain files. Every read error refuses loudly.
                 The call is the doorbell (exit 0 · 2 · 4 · 5 · 9 as `wait`): a quick fork worker's rings when it finishes,
-                printing its final message whole up to 20,000 characters. A FORKLIFT's (a fork that prepares and
+                printing its final message whole up to 20,000 characters (a FORK BOOM is a quick fork worker titled
+                `Boom · ‹what›` whose job is the boom: Dan's hint or the conversation as its hint, each `oc.sh view …
+                --no-modal` output appended byte-exact to its result AP). A FORKLIFT's (a fork that prepares and
                 launches one program) rings once, when it is done: its program's launch, or at once, exit 4, when it
                 launched nothing (its final message says why). --doorbell program then watches exactly its quick
                 program's Conductor's first stop; a full program still rings at launch only. --doorbell none returns

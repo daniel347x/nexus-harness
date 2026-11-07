@@ -13,6 +13,15 @@ import pytest
 import oc_session
 
 
+@pytest.fixture(autouse=True)
+def watch_hooks(monkeypatch):
+    calls = []
+    async def publish(action, session, page):
+        calls.append((action, session, page))
+    monkeypatch.setattr(oc_session, 'publish_watch', publish)
+    return calls
+
+
 class WF:
     def __init__(self, fail=()):
         self.calls, self.fail = [], fail
@@ -163,7 +172,7 @@ def test_the_flag_is_a_row_of_data_a_sibling_kind_fits_beside(monkeypatch):
 WATCH_LINE = "🔭 You are the watch: read [ap:DRIVZS] in full and follow it."
 
 
-def test_the_watch_is_one_flag_its_page_tagged_mgr_watch_and_one_line_pointing_at_its_job(monkeypatch):
+def test_the_watch_is_one_flag_its_page_tagged_mgr_watch_and_one_line_pointing_at_its_job(monkeypatch, watch_hooks):
     code, out, calls = sub(monkeypatch, kind="watch")
     assert code == 0 and [(f, v) for f, v, _ in calls] == [("anchor", "dock.create"), ("anchor", "point.capture")]
     dock, page = calls[0][2], calls[1][2]
@@ -174,6 +183,7 @@ def test_the_watch_is_one_flag_its_page_tagged_mgr_watch_and_one_line_pointing_a
     assert "Inbox:" not in page["content"] and "inbox    :" not in out
     assert "watch    : #mgr-watch on the page" in out
     assert out.count(WATCH_LINE) == 1 and out.rstrip().endswith(WATCH_LINE)
+    assert watch_hooks == [('starting', '261-b', '9a9e0000-0000-4000-8000-000000000261')]
     code, out, calls = sub(monkeypatch, kind="watch", dry_run=True)
     assert calls == [] and f"the page tagged #mgr-watch, and print: {WATCH_LINE}" in out
 

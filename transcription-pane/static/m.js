@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling delegate to current browser methods while explicit fixture dependencies stay isolated. Existing paging retention target and Send policy remain.,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. Existing paging/target policy stays; Send witnesses actual transport invocation for local non-sends and exposes the existing checked release immediately beside Send through the shared explanatory popup.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -277,7 +277,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       throw new Error('Manager response identity/schema mismatch; draft retained');
     return data;
   }
-  async function request(url, body, {signal, budget=12000, backend='claude'}={}) {
+  async function request(url, body, {signal, budget=12000, backend='claude', onTransport}={}) {
     // This observes HTTP, never cancels host work or permits a repeated Send.
     const controller = new AbortController(), cancel = () => controller.abort();
     signal?.addEventListener('abort',cancel,{once:true});
@@ -285,8 +285,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // budget null sets no browser timer: an unjournaled required POST the server waits out a host restart for.
     const timer = budget === null ? null : setTimeout(cancel,budget);
     try {
-      const response = await fetch(url,{method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:controller.signal,
-        ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
+      const transport = reader ? fetch : globalThis.fetch.bind(globalThis), options = {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:controller.signal,
+        ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})};
+      // All local preparation is done. Invocation (even if it throws synchronously) is
+      // possibly posted, not evidence the host received it. Callee entry alone is not this witness.
+      onTransport?.();
+      const response = await transport(url,options);
       const data = JSON.parse(await response.text());
       if (!response.ok) { const e = new Error(data.message || data.error || 'HTTP '+response.status); e.status=response.status; e.code=data.status; throw e; }
       envelope(data,null,backend);
@@ -2565,7 +2569,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function saveJournal(op) {
     prunePhoneJournals(); // Free an existing backlog before attempting the durable write.
-    const key=KEYS.send+op.messageUuid; write(key,JSON.stringify(op)); state.journals.set(op.messageUuid,op);
+    const key=KEYS.send+op.messageUuid, raw=read(key), prior=raw ? JSON.parse(raw) : null;
+    // Phone storage is per UUID, not a desktop generation slot. A stale receipt or catch
+    // retains the checked disposition recorded by another same-origin tab for this UUID.
+    if (prior?.state === 'released') Object.assign(op,{state:'released',releasedAt:prior.releasedAt});
+    if (prior?.handledAck) op.handledAck=true;
+    write(key,JSON.stringify(op)); state.journals.set(op.messageUuid,op);
     prunePhoneJournals();
   }
   function restoreJournals() {
@@ -2575,7 +2584,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const raw=read(key);
         try {
           const op=JSON.parse(raw); if (!journalValid(op,key)) throw new Error('invalid record');
-          if (!state.journals.has(op.messageUuid)) state.journals.set(op.messageUuid,op);
+          state.journals.set(op.messageUuid,op);
         } catch (_) { state.badJournals.set(key,raw); }
       }
       prunePhoneJournals();
@@ -2585,9 +2594,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function pending(t) {
     return [...state.journals.values()].find(op=>op.target.executionId === t?.executionId && !['settled','refused','released'].includes(op.state));
   }
-  function releaseSend(messageUuid) {
-    const op=state.journals.get(messageUuid); if (!op || ['settled','refused','released'].includes(op.state)) return;
-    const updated={...op,state:'released',releasedAt:Date.now(),note:'Deliberately released after checking; never resent. Original retained.'};
+  async function releaseSend(messageUuid) {
+    let op=state.journals.get(messageUuid); if (!op || ['settled','refused','released'].includes(op.state)) return;
+    if (!await opcStatusToast.confirmHeldSend({identity:'Claude · '+op.target.title+' · '+op.target.executionId+
+        ' / g'+op.target.generation+' · message '+op.messageUuid,reason:op.note || 'Delivery receipt unresolved.'})) return;
+    restoreJournals(); // Include another tab's evidence/disposition observed while the explanation was open.
+    op=state.journals.get(messageUuid) || op;
+    const updated={...op,state:'released',releasedAt:Date.now(),note:'Local hold released after checking; never resent. Original and receipts retained; host work is not cancelled.'};
     try { saveJournal(updated); notice(updated.note); renderJournals(); }
     catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
   }
@@ -2614,7 +2627,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sid=mid(t) || (OC_SID.test(state.selected || '') ? state.selected : null); if (!ocApi || !sid) return null;
     // Match the backend-qualified target id, not a witness that may not be read yet on reload: an unresolved Send
     // must hold its own target from the first paint.
-    return ocEntries('send').find(r=>r.intent?.target?.sessionId === sid && !r.releasedAt &&
+    return ocEntries('send').find(r=>r.intent?.target?.sessionId === sid && !r.notSent && !r.releasedAt &&
       !ocApi.acknowledged(r) && r.receipt?.state !== 'failed') || null;
   }
   // Every unreadable shared record in raw copyable form: shown and set aside, never a Send hold.
@@ -2634,6 +2647,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function ocSendNote(record) {
     const r=record.receipt, status=r?.state, ack=ocApi.acknowledged(record);
+    if (record.notSent) return 'Not sent before transport: '+record.notSent.reason+' · draft and original retained.';
     if (record.releasedAt) return 'Released after checking; never resent. Original retained.';
     if (record.error && record.phase === 'uncertain' && !r) return 'This Send could not be prepared or posted: '+record.error+' Original retained.';
     if (r?.state === 'conflict') return 'OpenCode admitted this operation with different target/body evidence; not acknowledged. Check the conversation; original retained.';
@@ -2687,15 +2701,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyOcReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An OpenCode Send's exact native evidence (a pending inbox item or delivered history item with the same session/native id/type/text) is the only thing that clears a draft, and only for the unchanged same backend+target witness, the same page revision or an exact restored draft after reload; conflict/uncertain/failed never clear, and a delayed ACK for another target neither clears nor holds this one. Its routine notes (accepted or prepared and waiting, pending in the inbox, delivered with the draft cleared) are quiet, logged without a toast, and the selected Manager's first exact evidence lights the box's delivered cue; a released, refused, conflicting, uncertain or unposted Send, or a delivered one whose draft was kept, still toasts.,
+  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft or exact restored phone draft. A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
   // ]
   function phoneApplyOcReceipt(record,{quiet=false}={}) {
+    if (record.releasedAt) { renderJournals(); return record; } // Shared poll/execute already retained its exact evidence.
     const ack=ocApi.acknowledged(record), target=record.intent?.target, r=record.receipt;
     let note=ocSendNote(record);
     let updated=record;
     // Routine (no toast): waiting for evidence, pending in the inbox, delivered. Stops and doubts are Dan's to see.
-    let routine=!record.releasedAt && !(record.error && record.phase === 'uncertain' && !r) && !['conflict','failed','uncertain'].includes(r?.state);
-    if (ack && !record.releasedAt && !record.handledAck && target) {
+    let routine=!record.notSent && !record.releasedAt && !(record.error && record.phase === 'uncertain' && !r) && !['conflict','failed','uncertain'].includes(r?.state);
+    if (ack && !record.notSent && !record.releasedAt && !record.handledAck && target) {
       if (target.sessionId === state.selected) sendCue?.delivered();
       let saved=null; try { saved=JSON.parse(read(KEYS.draft) || 'null'); } catch (_) {}
       let text=note;
@@ -2717,9 +2732,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } else if (record.note !== note) {
       updated=ocApi.save({...record,note});
     }
-    if (drafts && record.draftId && ['conflict','failed'].includes(record.receipt?.state)) drafts.mark(record.draftId,'failed',note);
+    if (drafts && record.draftId && (record.notSent || ['conflict','failed'].includes(record.receipt?.state))) drafts.mark(record.draftId,'failed',note);
     if (!quiet || ack) {
-      const failure=['conflict','failed'].includes(record.receipt?.state);
+      const failure=!!record.notSent || ['conflict','failed'].includes(record.receipt?.state);
       if (target?.sessionId === state.selected) notice(note,failure,'status',routine);
       else if (ack) notice((record.intent?.target?.sessionId || 'An OpenCode Manager')+': '+note,failure,'status',routine);
     }
@@ -2728,13 +2743,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   async function releaseOcSend(operationId) {
     const rec=ocEntries('send').find(r=>r.operationId === operationId); if (!rec) return;
-    try { ocApi.release(rec); notice('Released after checking; never resent. Original retained.'); renderJournals(); }
+    if (!await opcStatusToast.confirmHeldSend({identity:'OpenCode · '+rec.intent.target.sessionId+' · operation '+rec.operationId+
+        (rec.nativeId ? ' · message '+rec.nativeId : ''),reason:rec.error || rec.receipt?.detail || rec.receipt?.state || 'Delivery receipt unresolved.'})) return;
+    try {
+      ocApi.release(rec);
+      if (state.sending?.operationId === rec.operationId) state.sending=false;
+      notice('Local hold released after checking; never resent. Original and receipts retained; host work is not cancelled.'); renderJournals();
+    }
     catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
   }
   async function pollOpenCodeReceipts() {
     if (!ocApi) return;
     for (const rec of ocEntries('send')) {
-      if (rec.releasedAt || rec.handledAck || state.receiptBusy.has('oc:'+rec.operationId)) continue;
+      if (rec.notSent || rec.releasedAt || rec.handledAck || state.receiptBusy.has('oc:'+rec.operationId)) continue;
       if (ocApi.acknowledged(rec)) { phoneApplyOcReceipt(rec,{quiet:true}); continue; }
       if (['failed','conflict'].includes(rec.receipt?.state)) continue;
       state.receiptBusy.add('oc:'+rec.operationId);
@@ -2746,12 +2767,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function renderJournals() {
     for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
     // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
-    // POST) or Dan releases it after 30 s with the link below, the way out of a receipt that never resolves; a reload
+    // POST) or Dan releases it through the immediately accessible explanation beside Send; a reload
     // restores the same lock from the journal. Each backend/target holds only its own Send. R&S is a Send too: it shares
     // this hold (so it never pays for a Refine whose Send would only be refused); its Refine alone never holds anything.
     const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
     const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null, claudeHeld=pending(state.target);
-    $('send').disabled=$('refine-send').disabled=state.sending || !!claudeHeld || !!ocHeld;
+    $('send').disabled=$('refine-send').disabled=!!state.sending || !!claudeHeld || !!ocHeld;
     renderOlder();
     // The box shows the same Send on its way until its acknowledgement; a busy Manager's queued steer has already arrived
     // where it waits (its delivered cue lit), and an OpenCode conflict is an error the toast shows instead.
@@ -2759,17 +2780,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     sendCue?.sending(state.sending || (!!claudeHeld && !queued(claudeHeld)) || (!!ocHeld && ocHeld.receipt?.state !== 'conflict'));
     const releases=$('release'); releases.replaceChildren();
     for (const op of state.journals.values()) {
-      if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state) && Date.now()-op.createdAt >= 30000) {
-        const link=document.createElement('a'); link.href='#'; link.textContent='I checked — release it';
-        link.addEventListener('click',e=>{e.preventDefault();releaseSend(op.messageUuid);});
-        const p=document.createElement('p'); p.append(document.createTextNode('Send '+op.messageUuid.slice(0,8)+' is unresolved. Check the conversation, then '),link); releases.append(p);
+      if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state)) {
+        const button=document.createElement('button'); button.type='button'; button.textContent='Release held Send…';
+        button.setAttribute('aria-haspopup','dialog'); button.title='Message '+op.messageUuid+' · '+(op.note || 'Delivery receipt unresolved.');
+        button.addEventListener('click',()=>void releaseSend(op.messageUuid)); releases.append(button);
       }
     }
     if (ocApi && (backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || ''))) for (const rec of ocEntries('send').filter(r=>r.intent?.target?.sessionId === (mid(state.target) || state.selected))) {
-      if (rec.releasedAt || ocApi.acknowledged(rec) || rec.receipt?.state === 'failed' || Date.now()-(rec.createdAt || 0) < 30000) continue;
-      const link=document.createElement('a'); link.href='#'; link.textContent='I checked — release it';
-      link.addEventListener('click',e=>{e.preventDefault();void releaseOcSend(rec.operationId);});
-      const p=document.createElement('p'); p.append(document.createTextNode('OpenCode Send '+String(rec.operationId).slice(0,8)+' is unresolved. Check the conversation, then '),link); releases.append(p);
+      if (rec.notSent || rec.releasedAt || ocApi.acknowledged(rec) || rec.receipt?.state === 'failed') continue;
+      const button=document.createElement('button'); button.type='button'; button.textContent='Release held Send…';
+      button.setAttribute('aria-haspopup','dialog'); button.title='OpenCode operation '+rec.operationId+' · '+(rec.error || rec.receipt?.state || 'Receipt unresolved.');
+      button.addEventListener('click',()=>void releaseOcSend(rec.operationId)); releases.append(button);
     }
     $('unreadable').replaceChildren();
     for (const [key,raw] of state.badJournals) {
@@ -2787,11 +2808,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches exact durable host UUID/generation/original/submitted evidence; only ACK or safe queued steer clears an unchanged same-Manager draft after verified persistence, including exact restored text on reload, never after release. Its routine notes (accepted, queued, delivered with the draft cleared) are quiet, logged without a toast, and that ACK or queued steer lights the box's delivered cue; a released, cancelled, completed-without-ACK or uncertain Send, or a delivered one whose draft was kept, still toasts.,
+  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft or exact restored phone draft; released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet.,
   // ]
   function phoneApplyReceipt(op, data) {
     // A deliberate release may have landed while this read was in flight.
     op=state.journals.get(op.messageUuid) || op;
+    const key=KEYS.send+op.messageUuid, raw=read(key);
+    if (raw) { const saved=JSON.parse(raw); if (journalValid(saved,key)) op=saved; }
     envelope(data,op.target);
     const r=data.receipt;
     if (!r) { op.note='Receipt not found yet; querying this UUID only, never resending.'; saveJournal(op); return; }
@@ -2839,7 +2862,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if ((op.state === 'settled' && !(op.receipt?.acknowledged && !op.handledAck)) || ['refused','released'].includes(op.state) || state.receiptBusy.has(op.messageUuid)) continue;
       state.receiptBusy.add(op.messageUuid);
       try { phoneApplyReceipt(op,await request('/api/claude/receipt?'+query(op.target,{messageUuid:op.messageUuid}))); }
-      catch (e) { op.note='Receipt observation unavailable: '+e.message+' · same UUID only, never resend'; }
+      catch (e) {
+        op.note='Receipt observation unavailable: '+e.message+' · same UUID only, never resend';
+        try { saveJournal(op); } catch (_) { /* Preserve the existing durable record and visible words. */ }
+      }
       finally { state.receiptBusy.delete(op.messageUuid); }
     }
     await pollOpenCodeReceipts();
@@ -2890,7 +2916,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Ordinary Send of one draft by id: validates authority and the exact draft, reconnects sleeping Managers, waits for readiness and steers busy turns; one journalled POST, uncertain outcomes query-only. Reply automatic Sends alone wait on state.sending and pending/ocPending before this same path, woken by renderJournals and its existing receipt polling; their stage-time frozenIntent keeps the draft and selected Manager unchanged, another draft's typing stays free, duplicate taps cannot send the waiting id twice. No timer or persisted queue; reload leaves its staged chip. Main-box Send and R&S retain their existing stops. The selected Manager is still chosen at Reply's handoff, not chain activation. OpenCode takes openCodeSend. Progress is quiet, failures toast; exact receipts alone clear the sent draft.,
+  //   comment=Ordinary native Send validates/reconnects/steers through one journaled POST; only transport invocation makes an outcome possibly posted. Receipt and error continuations retain this UUID's stored checked release, including another tab. Existing automatic Reply alone waits on render/receipt wakes with exact draft/Manager witnesses; reload keeps its chip for manual Send. OpenCode takes its existing adapter; normal progress/ACK stays quiet.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false) {
     if (replySends.has(id)) return;
@@ -2941,15 +2967,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         ...(busy(t.liveState) ? {steer:true} : {})};
       saveJournal(op);
       // No await between the durable readback, final input witness and the sole POST.
-      guard(witness,original); posted=true; drafts?.mark(id,'sending');
-      const reply=await request('/api/claude/send',{...identity(t),messageUuid,original,submitted,...(op.steer ? {steer:true} : {})});
+      guard(witness,original); drafts?.mark(id,'sending'); renderJournals();
+      const reply=await request('/api/claude/send',{...identity(t),messageUuid,original,submitted,...(op.steer ? {steer:true} : {})},{onTransport:()=>{ posted=true; }});
       phoneApplyReceipt(op,reply);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
       if (t.liveState?.settings_unverified && !t.liveState?.settings_mismatch) notice($('status').textContent+' · settings unverified (Send still goes through)');
     } catch (e) {
       if (op) {
-        op.state=!posted || REFUSED.has(e.status) ? 'refused' : 'uncertain';
-        op.note=(posted ? (op.state === 'refused' ? 'Host refused: ' : 'Reply uncertain; querying same UUID only, never resending: ') : 'Not posted: ')+e.message;
+        op=state.journals.get(op.messageUuid) || op;
+        try { const key=KEYS.send+op.messageUuid,saved=JSON.parse(read(key) || 'null'); if (journalValid(saved,key)) op=saved; } catch (_) { /* Keep the local record if recovery cannot be read. */ }
+        op.notSent=!posted;
+        if (op.state !== 'released') {
+          op.state=!posted || REFUSED.has(e.status) ? 'refused' : 'uncertain';
+          op.note=(posted ? (op.state === 'refused' ? 'Host refused: ' : 'Reply uncertain; querying same UUID only, never resending: ') : 'Not posted: ')+e.message;
+        } else op.note+=' Latest reply: '+e.message;
         try { saveJournal(op); } catch (_) { /* Visible draft and any existing journal stay intact. */ }
       }
       // An uncertain reply stays → (its receipt decides); anything else is a stop on this draft.
@@ -2964,7 +2995,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenCodeSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An OpenCode Manager Send has no watcher and no busy refusal: the exact target is revalidated (witness, root-Manager authority), the full original/submitted text and backend-qualified target are saved and read back by the shared journal before ONE execute request, and busy Managers take the native steer. A lost reply only polls that operation's receipt; a mismatch is a visible conflict, never success; the button stays held until exact evidence or Dan's deliberate release.,
+  //   comment=Phone OpenCode Send revalidates target/draft and journals full words before one execute, with its existing transport witness and query-only uncertainty. Checked release retires only its matching page-local in-flight identity; late A evidence/error/finally cannot clear released words or retire B. Normal exact evidence and restored-draft rules remain.,
   // ]
   async function openCodeSend(id=drafts ? drafts.activeId() : null) {
     const original=draftText(id) ?? '', submitted=original.trim();
@@ -2980,7 +3011,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     let savedDraftToken=null;
     // The saved draft (KEYS.draft) is the box's; a draft sent from the background has its own stored record instead.
     if (!drafts || id === drafts.activeId()) try { saveDraft(original); savedDraftToken=JSON.parse(read(KEYS.draft)).revisionToken; } catch (_) { /* journal still retains the full original; no draft clear */ }
-    state.sending=true; renderState();
+    const flight={operationId:null}; state.sending=flight; renderState();
     let record=null, posted=false;
     try {
       // Revalidate immediately before the durable intent: a changed Manager, selection epoch, draft revision or text
@@ -3004,24 +3035,27 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness,
         ...(drafts ? {draftId:id,draftRev:rev} : {})};
       record=await ocApi.begin('send',{target:ocTarget(t),original,submitted,delivery:'steer'},local);
+      flight.operationId=record.operationId;
       // No await between the persisted intent's readback and the single execute request.
       if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch ||
           (!drafts && state.draftRevision !== draftRevision) || !draftSame(id,rev,original) ||
           (witnessBefore && state.target?.witness !== witnessBefore)) {
-        ocApi.release(record); // Never posted: the draft and the original are retained, and this is not a Send.
+        ocApi.notSent(record,'Manager or text changed before POST');
         return notice('Manager or text changed; message not sent, draft kept.',true);
       }
-      posted=true; drafts?.mark(id,'sending');
+      drafts?.mark(id,'sending'); renderJournals(); posted=true; // execute owns the actual transport witness
       const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
+      if (result.releasedAt) return; // The journal retained late evidence; no old page/draft progress owns the UI now.
       phoneApplyOcReceipt(result);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
     } catch (e) {
       const note=(posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
-      if (record) { try { ocApi.save({...record,note,error:e.message,phase:'uncertain'}); } catch (_) {} }
+      if (record) { try { record=!posted ? ocApi.notSent(record,e.message) : ocApi.save({...record,note,error:e.message,phase:'uncertain'}); } catch (_) {} }
+      if (record?.releasedAt || state.sending !== flight) return;
       if (!posted) drafts?.mark(id,'failed',note);
       notice(draftWho(id)+note+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
-    } finally { state.sending=false; renderState(); renderJournals(); }
+    } finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
   }
 
   function provider() { const p=setting('refine_provider','anthropic'); return Object.hasOwn(DEFAULT_MODELS,p) ? p : 'anthropic'; }
@@ -4411,7 +4445,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSendOpeningOpenCode,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Waits for the selected OpenCode Manager with its first message still in the launch journal, then hands it to one Send intent before marking launch handled; a refusal or changed target hands it back to a Sendable draft, never over Dan's words.,
+  //   comment=Waits for the selected OpenCode Manager with its first message in the launch journal, then hands it to one Send intent before marking launch handled. Its operation-qualified local flight retires on checked release while HTTP waits; late evidence cannot replace a later Send's progress or owner. ACK clears no main draft; refusal or changed target hands words back without overwriting.,
   // ]
   async function phoneSendOpeningOpenCode(sid, text, launchRecord=null) {
     try {
@@ -4423,18 +4457,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const t=state.target;
     if (state.selected !== sid || !ocReady(t) || t.sessionId !== sid || state.sending)
       return openingNotSent(sid,text,'the new Manager was not the free Send target');
-    state.sending=true; renderState();
+    const flight={operationId:null}; state.sending=flight; renderState();
     try {
       const preparing=ocApi.begin('send',{target:ocTarget(t),original:text,submitted:text.trim(),delivery:'steer'},{page:state.page,
         selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:sid,selectionEpoch:state.selectionEpoch,
         selectionMarker:state.selectionMarker,backend:'opencode',sessionId:sid,witness:t.witness,opening:true,handledAck:true});
       if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); // begin saved the text before its first await
       const record=await preparing;
+      flight.operationId=record.operationId;
       const result=await ocApi.execute(record);
+      if (result.releasedAt || state.sending !== flight) return; // Shared execute retained the exact late receipt, not ownership of B's UI.
       phoneApplyOcReceipt(result);
       notice('First message '+(ocApi.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · checking this operation only, never resent'));
-    } catch (e) { openingNotSent(sid,text,e.message); }
-    finally { state.sending=false; renderState(); renderJournals(); }
+    } catch (e) { if (state.sending === flight) openingNotSent(sid,text,e.message); }
+    finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
     } finally { if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); }
   }
   function closeRefineView() {
@@ -5201,13 +5237,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return [0,...now.map((at,i)=>at-down.pan[i])].some(shift=>Math.hypot(dx,dy-shift) <= 12 || Math.hypot(dx,dy+shift) <= 12);
   }
   // The controls that act on a touch's lift, before the keyboard shell can come or go under the finger: the action row and
-  // the older-Manager banner's one tap.
-  const LIFT_CONTROLS='#m-actions > button, #m-older-move';
+  // the held-Send release directly below it, and the older-Manager banner's one tap.
+  const LIFT_CONTROLS='#m-actions > button, #m-release > button, #m-older-move';
   // @beacon[
   //   id=opc-pane@phoneTapOnLift,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send; any #m-actions > button) and the older-Manager banner's one tap (LIFT_CONTROLS) act when a touch lifts on a button, not on the click iOS sends after it (⋯ and RA&S then open their menus, whose items keep the ordinary click): between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A touch that went down on a button and lifts within 12 px of where it went down (liftStayed: as reported, or with the page's pan reset undone, which a keyboard hiding during the press causes, so Dan's RA&S tap after a dictation acts though iOS sends no click) clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). Its click ends the keyboard shell's press hold (wireThumbStrip letGo), and a lift it declines (disabled, or the finger moved off) ends that hold too. wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a declined lift and a swallowed late click even when the log's capture listener was enabled after this handler.,
+  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send), its held-Send release button and the older-Manager banner's one tap (LIFT_CONTROLS) act when a touch lifts, before iOS's late click can miss a keyboard-shifted control. A lift within the existing 12px slop (liftStayed, including measured pan correction) clicks its captured button once; the following compat click is swallowed once. Its click or a declined lift releases the keyboard shell's press hold. wirePasteSelection retains the live-keyboard range; full-height controls, mouse, keyboard and VoiceOver keep native focus/click behavior. Opt-in strip diagnostics still record declined lifts and swallowed late clicks.,
   // ]
   function wireTapOnLift() {
     let tap=null, swallowUntil=0;

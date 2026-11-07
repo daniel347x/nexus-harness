@@ -477,6 +477,16 @@ def test_a_watch_or_halt_watch_of_an_earlier_primary_steers_the_current_primary(
 WATCHES = [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board — watch #mgr-watch", "uuid": "u-260b"}]
 
 
+def test_selected_page_is_not_coverage_and_bridge_projection_checks_freshness():
+    s = duty_state(PAGES + WATCHES)
+    assert not s['watch']['covering'] and s['watch']['health'] == 'unknown'
+    coverage = {'selected': '260-b', 'observed_at': 1000, 'health': 'covering', 'covering': True, 'revision': 7}
+    assert oc_managers.watch_health(s, coverage, 1001)['covering']
+    assert not oc_managers.watch_health(s, coverage, 1121)['covering']
+    assert not oc_managers.watch_health(s, {**coverage, 'selected': '258-a'}, 1001)['covering']
+    assert 'Coverage: unknown' in oc_managers.render(s)
+
+
 def test_the_watch_tag_is_read_off_the_page_name_and_never_makes_an_inbox():
     pages = oc_managers.pages_of(INBOX + WATCHES)
     assert [p["id"] for p in pages if p["watch"]] == ["260-b"] and [p["id"] for p in pages if p["inbox"]] == ["260-a"]

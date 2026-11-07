@@ -18,10 +18,10 @@ HOST. One host per user (scripts/claude_host.sh; socket /tmp/opencode/cc-<uid>/h
 the scripts at another one (tests, an isolated smoke host). `connect()` checks health and refuses loudly when the host
 is absent (exit 8) or predates the seat interface (it needs Dan's guarded host restart). It never starts a host.
 
-QUOTA (decision D5). Max quota is shared with Dan's own Manager. Before a new Claude seat or Conductor starts, the
-freshest native rate-limit frame across the host's records must show seven-day utilization below 0.97 (a window whose
-reset time has passed counts as reset), else exit 6 "use the cast row's fallback". A follow-up to a seat that already
-exists is never refused for quota, only warned (Dan, Manager-Session-185); overage in use refuses both. A rate-limit
+QUOTA (decision D5, extra-usage ruling [ap:6932VR]). Max quota is shared with Dan's own Manager. A new seat needs
+seven-day utilization below 0.97 OR enabled extra usage with monthly spending room. Current provider credit/spend
+exhaustion stops paid work; prepaid balance is not inferred from the monthly cap. Subscription follow-ups only warn
+on weekly quota (Dan, Manager-Session-185). Paid subscription overage itself is not a refusal. A rate-limit
 status this code does not know warns and passes. At most 5 seats (roles worker · helper · base) may be busy at once
 (Dan's ruling), else exit 7. Thresholds: .oc_config.json `claude_quota_seven_day` · `claude_max_seats`, or env
 OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
@@ -607,10 +607,11 @@ def _frame_belongs_to(frame: dict, selected: dict) -> bool:
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Only the selected account's frames count (identity decides; a legacy frame counts only for the untouched default login, after its credential file's time), freshest by time with the cursor as tie-break; the frame's utilization windows, reset times, exhausted status and the account itself; a window whose reset has passed counts as reset, a missing or reshaped windows map reads as none and the frame's status still applies, and nothing to count is unknown (warns, never blocks).,
+#   comment=Selected-account native quota, newest by timestamp with cursor tie-break; passed windows reset. Optional shared OAuth usage joins monthly extra-usage entitlement without inventing prepaid balance; current credit exhaustion wins and old pre-purchase frames cannot outrank newer allowed frames.,
 # ]
 def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None,
-                   account: dict | None = None) -> dict:
+                   account: dict | None = None, *, include_extra_usage: bool = False,
+                   usage_reading: dict | None = None) -> dict:
     """{"known": False, "account": …} when no record carries a rate-limit frame for the selected account, else the
     freshest one's windows and that account.
 
@@ -619,7 +620,8 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
     dead frame in charge. Frames of another account are ignored (the quota belongs to the login the next launch
     uses); a frame with no account at all counts only for the untouched default login and only when recorded after
     that login was written (`login_at`, default the selected credential file's time). With none left the quota is
-    unknown, which warns and passes."""
+    unknown, which warns and passes. Optional extra usage uses the same pinned account's shared
+    OAuth reader (no renewal); usage_reading injects an offline reading for that join."""
     selected = selected_account() if account is None else account
     now = time.time() if now is None else now
     login_at = claude_login_time(selected) if login_at is None else login_at
@@ -642,9 +644,7 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
         key = (at if isinstance(at, (int, float)) else float("-inf"), cursor_seq(r.get("last_rate_limit_cursor")))
         if best is None or key > best_key:
             best, best_key = r, key
-    if best is None:
-        return {"known": False, "account": account_summary(selected)}
-    info = best["last_rate_limit_info"]
+    info = best["last_rate_limit_info"] if best is not None else {}
     windows = {}
     unified = info.get("unifiedWindows")
     # Absent, null or reshaped windows read as none: never a crash that would refuse every launch; the frame's status
@@ -663,11 +663,112 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
     # passes (the utilization lines still apply): a renamed value from Claude Code must not refuse every start.
     exhausted = (status in QUOTA_EXHAUSTED_STATUSES
                  and not (isinstance(resets, (int, float)) and resets <= now))
-    return {"known": True, "status": info.get("status"), "type": info.get("rateLimitType"), "resets_at": resets,
+    snap = {"known": best is not None, "status": info.get("status"), "type": info.get("rateLimitType"), "resets_at": resets,
             "exhausted": exhausted, "status_unknown": status not in QUOTA_ALLOWED_STATUSES + QUOTA_EXHAUSTED_STATUSES,
             "using_overage": bool(info.get("isUsingOverage")), "windows": windows,
-            "source": best.get("execution_id"), "as_of": best.get("last_rate_limit_at"),
+            "overage_status": info.get("overageStatus"), "overage_disabled_reason": info.get("overageDisabledReason"),
+            "overage_resets_at": info.get("overageResetsAt"),
+            "source": (best or {}).get("execution_id"), "as_of": (best or {}).get("last_rate_limit_at"),
             "account": account_summary(selected)}
+    if include_extra_usage or usage_reading is not None:
+        reading = _quota_usage(selected, now) if usage_reading is None else usage_reading
+        snap.update(extra_usage_entitlement(snap, reading, now))
+    return snap
+
+
+def _quota_usage(account: dict, now: float) -> dict:
+    """The existing account-bound, coalesced OAuth reader; never renew or start Claude."""
+    try:
+        from oc_usage import claude_usage
+        return claude_usage(account=account, now=now)
+    except Exception:  # an unavailable reading is unknown, never a new admission failure
+        return {"ok": False}
+
+
+# @beacon[
+#   id=oc-backend@extra_usage_entitlement,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Join fresh same-login OAuth monthly entitlement with the newest native overage evidence; a current out_of_credits stops paid work, newer allowed supersedes older rejection, and unknown ordering admits enabled not-exhausted entitlement. No prepaid balance inference or near-end reserve.,
+# ]
+def extra_usage_entitlement(snap: dict, reading: dict, now: float) -> dict:
+    """Paid subscription admission, separate from the weekly allotment and the global seat cap.
+
+    Native credit rejection is current for the OAuth reader's existing 120-second observation
+    interval. Missing ordering never turns enabled entitlement into a new refusal. The provider
+    still enforces the actual balance; neither cached money nor an old allowed frame guarantees it.
+    """
+    from oc_usage import CLAUDE_TTL
+    valid = (reading.get("ok") is True and not reading.get("stale")
+             and _frame_belongs_to(reading.get("account") or {}, snap.get("account") or {}))
+    extra = reading.get("extra_usage") if valid else None
+    extra = extra if isinstance(extra, dict) else {}
+    observed = reading.get("observed_at") if valid else None
+    at = snap.get("as_of")
+    fresh_frame = type(at) in (int, float) and 0 <= now - at <= CLAUDE_TTL
+    native_allowed = snap.get("overage_status") in QUOTA_ALLOWED_STATUSES or snap.get("using_overage")
+    newer_allowed = (snap.get("overage_status") in QUOTA_ALLOWED_STATUSES
+                     and type(at) in (int, float) and type(observed) in (int, float)
+                     and at > observed and fresh_frame)
+    reason = extra.get("disabled_reason")
+    state = "unknown"
+    cap, used = extra.get("monthly_limit"), extra.get("used_credits")
+    reached = (extra.get("spend_limit_reached") is True or
+               (type(cap) in (int, float) and math.isfinite(cap) and cap >= 0 and
+                type(used) in (int, float) and math.isfinite(used) and used >= cap))
+    if extra.get("is_enabled") is True and not reached and not reason and not extra.get("user_disabled"):
+        state = "available"
+    elif reached:
+        state, reason = "exhausted", "monthly spend limit reached"
+    elif extra.get("is_enabled") is False or extra.get("user_disabled") or reason:
+        state, reason = "disabled", reason or "extra usage disabled"
+    if (newer_allowed and not reached) or (state == "unknown" and native_allowed and fresh_frame):
+        state, reason = "available", None
+    native_reason = snap.get("overage_disabled_reason")
+    if fresh_frame and snap.get("overage_status") == "rejected" and native_reason in (
+            "out_of_credits", "spend_limit_reached", "monthly_limit_reached"):
+        state, reason = "exhausted", native_reason
+    elif (fresh_frame and snap.get("overage_status") == "rejected"
+          and native_reason in ("org_level_disabled", "user_disabled")
+          and (not valid or type(observed) in (int, float) and at >= observed)):
+        state, reason = "disabled", native_reason
+    kind = snap.get("type")
+    subscription_window = (kind is None or kind in ("overage", "five_hour", "weekly_all", "weekly_scoped")
+                           or isinstance(kind, str) and kind.startswith("seven_day"))
+    return {"extra_usage": extra or None, "extra_usage_state": state,
+            "extra_usage_available": state == "available", "extra_usage_reason": reason,
+            "extra_usage_covers_limit": state == "available" and subscription_window,
+            "extra_usage_observed_at": observed}
+
+
+def extra_usage_line(extra: dict | None) -> str:
+    """Display the monthly cap in its reported currency, never as a prepaid balance."""
+    if not isinstance(extra, dict) or extra.get("is_enabled") is None:
+        return "extra usage: unknown · prepaid balance unknown"
+    enabled = extra.get("is_enabled") is True
+    text = "extra usage: " + ("on" if enabled else "off")
+    def money(value):
+        return _extra_money({"amount_minor": value, "currency": extra.get("currency"),
+                             "exponent": extra.get("decimal_places")})
+    if enabled:
+        text += (f" · monthly spend-cap headroom {money(extra.get('monthly_remaining'))}"
+                 f" (used {money(extra.get('used_credits'))} of {money(extra.get('monthly_limit'))})")
+    if extra.get("disabled_reason") or extra.get("spend_limit_reached"):
+        text += " · " + str(extra.get("disabled_reason") or "monthly spend limit reached")
+    balance = extra.get("prepaid_balance")
+    if isinstance(balance, dict):
+        text += " · prepaid balance " + _extra_money(balance)
+    else:
+        text += " · prepaid balance unknown"
+    return text
+
+
+def _extra_money(balance: dict) -> str:
+    """A balance uses its own currency/exponent, not the spend-cap denomination."""
+    amount, currency, places = balance.get("amount_minor"), balance.get("currency"), balance.get("exponent")
+    if type(amount) in (int, float) and math.isfinite(amount) and currency and type(places) is int and 0 <= places <= 9:
+        return f"{currency} {amount / 10 ** places:.{places}f}"
+    return "unknown"
 
 
 def hhmm(epoch: Any) -> str:
@@ -679,11 +780,13 @@ def hhmm(epoch: Any) -> str:
 
 def quota_line(snap: dict) -> str:
     """One human line: '🔋 Max quota: seven-day 3% (resets Mon 09:00) · account work (login 1a2b3c4d, epoch 2)'; an
-    unknown quota says so, and a known one always names its account."""
+    unknown quota says so, and a known one always names its account. Joined extra usage shows
+    monthly cap headroom separately from prepaid balance and names any current refusal."""
     if not snap.get("known"):
         account = snap.get("account") if isinstance(snap.get("account"), dict) else None
         return ("🔋 Max quota: unknown (no rate-limit frame for this account on the host yet)"
-                + (f" · account {account_text(account)}" if account else ""))
+                + (f" · account {account_text(account)}" if account else "")
+                + (" · " + extra_usage_line(snap.get("extra_usage")) if "extra_usage_state" in snap else ""))
     parts = []
     for name, label in (("seven_day", "seven-day"),):
         w = snap["windows"].get(name)
@@ -700,8 +803,14 @@ def quota_line(snap: dict) -> str:
     account = snap.get("account") if isinstance(snap.get("account"), dict) else None
     if account:
         line += f" · account {account_text(account)}"
+    if "extra_usage_state" in snap:
+        line += " · " + extra_usage_line(snap.get("extra_usage"))
+        if snap.get("extra_usage_reason"):
+            line += " · " + str(snap["extra_usage_reason"])
     if snap.get("exhausted"):
         line += f" · ⏸️ EXHAUSTED ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}"
+        if snap.get("extra_usage_covers_limit"):
+            line += " · extra usage available beyond this subscription window"
     elif snap.get("status_unknown"):
         line += f" · ⚠️ status {snap.get('status')!r} not recognised (not counted as exhausted)"
     return line
@@ -735,30 +844,26 @@ def start_lock(host: HostConnection, budget: float = 120.0):
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 quota/cap admission from every page of the default 14-day full-record list (one complete array on old hosts), on the captured new-work or follow-up account. The seven-day threshold and the global cap are unchanged; follow-up quota only warns, and overage or the cap still refuse.,
+#   comment=D5 admission on the captured account: shared OAuth extra-usage entitlement admits past weekly limits and during paid overage; current credit/spend exhaustion or disabled extra usage stops paid work. Native weekly-only follow-ups retain warning semantics and the global seat cap remains.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
                 follow_up: bool = False,
                 account: dict | None = None) -> dict:
-    """Admit or refuse one new Claude launch. `follow_up=True` (a message to a seat that already exists, `exclude` = its
-    own id): the quota line (exhausted or seven-day) only warns, by Dan's ruling (Manager-Session-185: the guard
-    refuses new seats only); overage in use (extra billing beyond Max) and the seat cap (when it wakes an idle seat)
-    still refuse. An unrecognised rate-limit status warns and passes. `account` pins the login whose frames count
-    (default: the selector's current account)."""
+    """Admit on weekly room OR usable subscription extra usage ([ap:6932VR]). Follow-up weekly
+    quota only warns; known disabled/exhausted paid entitlement stops overage, never the mere use
+    of overage. The unchanged global cap still applies. Account capture pins both data sources.
+    """
     from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
     rows = list_all(host.call) if records is None else records
-    snap = quota_snapshot(rows, now, account=account)
+    snap = quota_snapshot(rows, now, account=account, include_extra_usage=True)
     out(quota_line(snap))
     seven = settings["claude_quota_seven_day"]
     fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"
     if snap.get("status_unknown"):
         out(f"⚠️  Max quota guard: rate-limit status {snap.get('status')!r} is not one this code knows; not counted as "
             "exhausted (the utilization lines still apply)")
-    if snap.get("using_overage"):
-        raise SeatError("❌ Max quota guard: the newest native frame reports overage in use (extra usage billed beyond "
-                        f"Max); no {'follow-up' if follow_up else 'new Claude seat'}. " + fallback, EXIT_QUOTA)
     problems: list[str] = []
     if snap.get("exhausted"):
         problems.append(f"Max quota exhausted ({snap.get('type') or '?'}), resets "
@@ -766,6 +871,11 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     util = (snap.get("windows") or {}).get("seven_day", {}).get("utilization")
     if isinstance(util, (int, float)) and util >= seven:
         problems.append(f"Max quota high: seven-day utilization {util:.0%} ≥ {seven:.0%}")
+    if snap.get("extra_usage_covers_limit"):
+        problems = []
+    elif (snap.get("using_overage") or problems) and snap.get("extra_usage_state") in ("disabled", "exhausted"):
+        raise SeatError("❌ Max quota guard: extra usage unavailable (" + str(snap.get("extra_usage_reason"))
+                        + f"); no {'follow-up' if follow_up else 'new Claude seat'}. " + fallback, EXIT_QUOTA)
     if problems and follow_up:
         out(f"⚠️  {'; '.join(problems)}: a follow-up to a running seat is never refused for quota "
             "(a capacity error is continued automatically after the reset)")

@@ -124,6 +124,18 @@ and the shared info/boom/wait formatter. This observation-only channel reads no 
 scan or disk transaction, and remains available when semantic/native enrichment blocks or its worker dies. It owns
 no foreign durable rows. The original worker publishes its endpoint identity before semantic/native startup, using
 no native cursor progress; neither listener startup nor status/relay paths wait for this original-authority write.
+The same endpoint supports rolling old/new observation protocols. An unnamed passive reader receives full JSON
+immediately, without first sending anything. Updated clients bind an ephemeral abstract Unix source address with
+the `oc-stream-request/` prefix and send one newline-framed revision request; that declaration avoids a timing guess
+between a delayed modern request and a passive reader. It is only a protocol hint: same-user kernel credentials and
+exact PID/start/epoch checks still establish the original incarnation. An intermediate unmarked revision request
+already pending at accept can also reuse a revision; a late request receives a full reply. Write-side shutdown and
+off-path request draining prevent that late request from resetting an old reader's complete response. Updated
+readers also accept strict complete valid JSON followed by an old send-first owner's close reset, but never partial,
+malformed, wrong-incarnation or uncached/mismatched unchanged replies. Unchanged revisions omit stream projection
+while refreshing queue/progress and safe error facts. Stopped readers retain the existing observation-only I/O
+timeout; no relay, model-work, native-recovery or own-FIFO completion depends on them. Working IPC by itself proves
+neither faithful recovery of old queued enrichment nor permission to discard an old process, snapshot or witness.
 Known duplicate typed provider witnesses participate in one ambiguity decision across
 original epochs, including reload; distinct witnesses and independent positive execution ends still resolve exactly.
 Checkpointed typed wire-competition dependencies outlive a resolved competitor's display row/final endpoint while

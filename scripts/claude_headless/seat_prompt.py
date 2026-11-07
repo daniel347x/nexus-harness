@@ -324,8 +324,10 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
     instructions describe. A Claude agent's lead seat is always fresh.
   - **Quick workers and quick helpers** on either backend:
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
-    (a quick worker's agent is chosen by the program; the house default is
-    `quick-sol61-fast-xhigh`). A quick **helper**'s agent follows CAST [ap:DDXU5A]: its current
+    (choose the quick worker's agent from the program's cast). **GPT speed has no default:** at each
+    launch and steer, choose `quick-sol61-fast-‹level›` (priority tier, about 2.5 times the subscription
+    usage for the same work) or ordinary `quick-sol61-‹level›` at the same thinking level by the week's
+    program load and risk of running out before the next reset. A quick **helper**'s agent follows CAST [ap:DDXU5A]: its current
     default, its outage fallbacks and its company-facing exception. Name a helper agent in a prompt
     only when this program's choice differs; otherwise say nothing, because the worker's doctrine
     carries it.

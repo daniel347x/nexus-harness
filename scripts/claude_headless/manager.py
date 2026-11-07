@@ -123,7 +123,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   worker** (no `--forklift`) does one job and launches no program; use it when the job rests on this
   conversation (a fix, a reconnaissance, a job you would otherwise spend minutes briefing), including
   reconnaissance before you seed a full program (its report is a local Anchor Point in the session
-  Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **fork boom**
+  (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the boom, titled
+  `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it chooses
+  an inline `--hint` or a `--hint-file`, one boom or several, sends each boom's output to a file and
+  appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
+  draw on at all, a plain boom in your own turn is enough. A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,
@@ -190,6 +195,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
    readback. Cross-provider identity discussion above does not enable GPT or other-provider live
    switching in this conversation. A model switch can invalidate cache; no simulated confirmation
    screen is required.
+- **GPT speed is a choice, not a default:** when you launch or steer GPT work — a Sol quick worker
+  or program — choose Fast (the ChatGPT plan's priority tier, about 2.5× the subscription usage for
+  the same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is
+  going: program load and the risk of running out before the next reset. Change a running program
+  by steer; its Conductor changes its own speed at its next self-resume.
 - **Oversized output:** read a saved or truncated result from its file rather than re-running its
   producer — saved artifacts may be limited and an irreversibly lost excerpt cannot be restored.
   Capture consequential command output in authorized files before formatting, and report actual

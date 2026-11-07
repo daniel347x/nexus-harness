@@ -76,7 +76,13 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   During overlap, each original process also serves its current immutable relay/retry cells on a separate local
   observation socket. Successors poll all living original epochs off-path, outside snapshot transactions; ordinary
   status/formatters keep every drainer's exact current upstream attempt and backoff. This channel is not a second
-  durable authority and never reads a model response. The original worker publishes its endpoint identity before
+  durable authority and never reads a model response. Rolling IPC supports the original send-first server/passive
+  reader as well as revision requests: unnamed passive readers receive a full reply without a request wait, while
+  updated peers explicitly declare request framing and reuse unchanged stream revisions without projection.
+  Progress and safe failure facts stay fresh on an unchanged reply. Complete valid original JSON remains usable
+  through a legacy close reset; partial, malformed, wrong-incarnation or unavailable replies retain qualified last
+  facts, never healthy emptiness. Compatibility does not certify an old FIFO or reconstruct missing enrichment.
+  The original worker publishes its endpoint identity before
   semantic/native startup, without advancing a native cursor or making the listener/status wait for that write.
   Known competing typed provider witnesses across the complete
   authority union remain explicitly ambiguous, just as within one epoch; distinct witnesses still bind exactly and
@@ -229,6 +235,9 @@ Alternatively, `--hint-file PATH` reads the same hint from a UTF-8 file (`-` rea
 newlines like `--hint "$(cat file)"`; the two flags are mutually exclusive. Empty or whitespace-only hints add no focus.
 Each hint has its own context/model/effort-keyed cache entry, separate from ordinary summaries. With no hint,
 the prompt, output and cache stay unchanged. The hint has no effect without a summary; `--no-summary` still wins.
+A Manager's **fork boom** (*Manager forks and forklifts*, below) runs the same command from a fork of its
+conversation: the hint is Dan's or implied by the discussion, inline or by `--hint-file`, one boom or several, each
+with `--no-modal` redirected to a file and appended byte-exact to the fork's result AP.
 
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
@@ -352,7 +361,9 @@ Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `ru
 `timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
 including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
 `--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
-`--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
+a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
+conversation as the hint, chooses `--hint` or `--hint-file`, one boom or several, redirects each to a file and
+appends it byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
 and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). The call makes either AP before the fork's
 first message and prints its AP-ID on its first line; the fork fills it in, and its final message leads with that ID.
 The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
@@ -408,6 +419,55 @@ and `--all` every Manager. Fresh seats carry only that numeric provenance stamp,
 exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
 inbox work and unavailable backend reads are explicit. A launch-only forklift bell does not watch its running program,
 and a program bell does not follow a successor Conductor. No restart required.
+
+## Watch coverage and the primary's check-in
+
+`oc.sh managers` keeps **page election** separate from **coverage**. The newest open
+`#mgr-watch` page is selected, even if it has no working conversation. Its `Watch:` / JSON
+`watch` projection reports `starting`, `covering`, `overdue`, `stopped` or `unknown`, plus
+`covering`, `owner`, `revision`, `last_check_at`, `next_wake_at`, `obligation` and exact notice
+receipts. Only **covering** transfers the primary's recurring check-in and self-started quota
+loop. An unreadable/stale bridge, a live process alone or an open page proves no coverage.
+
+- `oc.sh session sub --watch` publishes **starting**, never ready; the kind flags, page tags
+  and opening templates are unchanged. After its first completed liveness/quota sweep, the
+  watch starts **its own background shell**:
+  `oc.sh timer 50m --watch --session NNN-x --page "[ap:PAGE]" --label "watch"`.
+  The actual timer registers its process witness, conversation/generation, page, completed
+  check time and actual next wake deadline before sleeping. `--completed-at UNIX_SECONDS`
+  can supply the check time explicitly; otherwise invocation asserts the check just finished.
+- Each wake publishes checking progress; after the sweep, re-arm with the same explicit
+  mode and the cadence quota requires (for example `10m`). A long investigation can publish
+  `oc.sh timer --watch-progress --session NNN-x --page "[ap:PAGE]"` to extend progress by
+  10 minutes without claiming a completed sweep. Do not leave it indefinitely without progress.
+- A primary starts its own check-in only while programs need it and **no selected watch has
+  confirmed current coverage**: `oc.sh timer 45m --check-in --label "program check-in"`
+  in its own background shell. On completion this prints a truthful coverage instruction,
+  not hidden policy based on a label. Plain `oc.sh timer 45m --label "…"` and all other
+  ordinary timers retain their one-shot sleep/print behavior exactly. A completion still
+  wakes its owner; silence on stdout would not save a model turn.
+- The host's existing supervision observes at most once a minute, with 10 minutes beyond
+  a registered wake/progress deadline. It sends the **true current primary**, never the
+  inbox, a factual notice on takeover or fallback (close, proved loss, missing timer or
+  overdue wake). No current primary: retain the obligation for the next one. Quiet healthy
+  watching adds **no primary model turn**. This is not a general scheduler or automatic
+  Manager continuation; host/provider outages and a busy primary can delay checking.
+- On a notice or an old timer ring, re-read `oc.sh managers --json`. While covering, stop
+  **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your
+  own task; OpenCode: your own background shell). Let an active sweep finish. On fallback,
+  check programs and both providers' quota **at once**, using the retained last check, then
+  restore your own cadence under [ap:XLM018], not a fresh blind 45-minute delay. Never
+  revive `quota50.py`. Keep Dan's separately requested reminders and any deliberately
+  requested faster stall loop; that loop stays under its own owner.
+- After acting, the current primary runs `oc.sh timer --coverage-ack REV` with the current
+  revision from `managers --json`. The visible obligation persists until this action
+  acknowledgment: an exact transport receipt proves admission/delivery, not timer retirement
+  or a completed fallback check. Stale acknowledgments do nothing and tell you to re-read.
+- A watch that stands down or reaches its context limit stops **its own** task, then publishes
+  `oc.sh timer --watch-stop --session NNN-x --page "[ap:PAGE]"`. `session close NNN-x`
+  publishes closure after closing the page; it stops no process. Superseded registrations
+  cannot silently cover again when a newer page closes; a selected older watch needs a new
+  completed check and actual timer registration. Dan still closes the pages.
 
 ## Archive cut at a wave boundary
 
@@ -628,15 +688,21 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 ## Quick-run model selection
 
-`oc.sh quick` defaults to Sol Fast/xhigh workers and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
-subscription; it stays awake in a background wait, which Sol Conductors have failed to do). Independently select
+`oc.sh quick` launches a **Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
+subscription; it stays awake in a background wait, which Sol Conductors have failed to do). **GPT speed has no
+default:** at each launch and steer, choose Fast (the priority tier — about 2.5× the subscription usage for the
+same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is going — program load
+and the risk of running out of allotment before the next reset. State it explicitly:
 `--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
 `--conductor-speed fast|standard` (a Sol Conductor instead, default xhigh), and
-`--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works).
+`--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works). If neither `--worker` nor
+`--worker-speed` is given, the launcher falls back mechanically to Fast/xhigh; that fallback is not the policy default.
 Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.
 Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
-Manager-direct `subagent` uses `agent: manager-quick` (Fast/high) and its native `model` override, e.g.
-`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; always specify the level when overriding.
+Change a running program's speed by steer; its Conductor changes its own speed at its next self-resume.
+Manager-direct `subagent` uses `agent: manager-quick` and its native `model` override, e.g.
+`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; choose and pass speed and level explicitly on each
+fresh call. Omitted `model` uses the generated Fast/xhigh wrapper fallback, not a speed policy.
 New agents/defaults and Fast's 872K ceiling need the normal idle-only restart. Real quick launches refuse
 missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
 Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].

@@ -219,7 +219,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; usage limits halt cleanly with no session continuation or Manager alarm; silence only observes.,
+#   comment=One incident feed and journaled eligible continuations, plus the lightweight watch-coverage owner on the same observation loop. Usage limits halt, silence only observes and Managers never get a generic continuation.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -232,6 +232,8 @@ class Supervisor:
         self.quota_closers, self.quota_close_next = {}, {}  # sid -> close_halted task / next check (clock seconds)
         from .quota_wake import QuotaWake
         self.quota_wake = QuotaWake(host, clock)
+        from .watch_coordination import WatchCoordination
+        self.watch = WatchCoordination(host, clock)
 
     # @beacon[
     #   id=opc@Supervisor.incident,
@@ -542,7 +544,7 @@ class Supervisor:
     #   id=opc@Supervisor.proved_loss,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The one classifier of a proved process loss, for a live or adopted exit, a reconstruction that found it dead and a late orphan: retention gap, quota halt, interrupt, crash recovery of pending input and startup failure, plus one recovery with no inputs for a non-Manager's lost background job or wake. Exit details stay recorded null when unknown and decide nothing.,
+    #   comment=The one proved-loss classifier: record watch coverage loss without continuing that Manager, then preserve retention/quota/interrupt and eligible crash/background recovery branches. Unknown exit details decide nothing.,
     # ]
     def proved_loss(self, record, cursor, pending, stale, basis, save=None):
         """What a proved loss of this generation's process owes. ``pending`` is its unanswered input, ``stale`` the
@@ -550,6 +552,7 @@ class Supervisor:
         any recovery. ``save`` writes record fields (a live session's update); ``cursor`` is None when a reconstruction
         found the process gone, so there is no exit of its own to judge. Repeated reconstruction cannot make a second
         recovery: the background incident's key is stable per lost generation and a recovery is keyed by its incident."""
+        self.watch.proved_loss(record)
         def recorded(**values):
             record.update(values)
             self.store.put('sessions', record['native_uuid'], record)
@@ -668,9 +671,11 @@ class Supervisor:
         return [dict(entry) for (key, _), entry in self.attention.items() if key == sid]
 
     async def tick(self):
+        """Existing supervision lifecycle, with one non-blocking throttled coverage observation."""
         await self.host.lifecycle_tick()
         now = self.clock()
         self.quota_wake.tick(now)
+        self.watch.tick(now)
         for session in list(self.host.sessions.values()):
             try:
                 self.observe_silence(session, now)

@@ -6,9 +6,11 @@
   const canonical=value=>JSON.stringify(value && typeof value === 'object' ?
     Array.isArray(value) ? value.map(v=>JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().map(k=>[k,JSON.parse(canonical(value[k]))])) : value);
   const valid=t=>t?.backend === 'opencode' && /^ses_[A-Za-z0-9]{8,64}$/.test(t.sessionId || '') && /^[a-f0-9]{64}$/.test(t.witness || '');
-  async function request(path,body,signal,fetcher=root.fetch.bind(root)) {
-    const response=await fetcher('/api/opencode/'+path,{method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal,
-      ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
+  async function request(path,body,signal,fetcher=root.fetch.bind(root),onTransport) {
+    const url='/api/opencode/'+path, options={method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal,
+      ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})};
+    onTransport?.(); // all request preparation is complete; invocation is not proof of host delivery
+    const response=await fetcher(url,options);
     const data=await response.json();
     if (!response.ok) { const e=new Error(data.error || 'OpenCode HTTP '+response.status); e.status=response.status; e.data=data; throw e; }
     if (data?.schemaVersion !== 1 || data.backend !== 'opencode') throw new Error('OpenCode response schema/backend mismatch');
@@ -18,10 +20,10 @@
   //   id=opc-pane@createOpenCodeManagerJournal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST; reload/lost replies only query the same native id. An explicit missing pane launch receipt retires observation durably without claiming creation failed; device adapters hand back its opening and keep target/draft ownership.,
+  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST, with proven local pre-execute/transport failures durably not sent and non-holding; possibly-posted outcomes and recovered records only query the same native id. Explicit missing pane launch receipts retain their existing durable observation retirement. Device adapters keep target/draft and checked-release UI ownership.,
   // ]
   function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root)}={}) {
-    const base=prefix+':opencode:', req=(path,body,signal)=>request(path,body,signal,fetcher);
+    const base=prefix+':opencode:', req=(path,body,signal,onTransport)=>request(path,body,signal,fetcher,onTransport);
     const executable=new Set(); // Only this page's successful begin may make its one execute POST.
     function key(record) { return base+record.kind+':'+(record.intent.target?.sessionId || 'new')+':'+record.operationId; }
     function current(record) {
@@ -35,7 +37,8 @@
         if (canonical(prior.intent) !== canonical(record.intent)) throw new Error('OpenCode journal intent conflict; original retained');
         record={...record,...(prior.releasedAt ? {releasedAt:prior.releasedAt} : {}),
           ...(prior.handledAck ? {handledAck:true} : {}),...(prior.adopted ? {adopted:true} : {}),
-          ...(prior.handledLaunch ? {handledLaunch:true} : {}),...(prior.receiptMissingAt ? {receiptMissingAt:prior.receiptMissingAt} : {})};
+          ...(prior.handledLaunch ? {handledLaunch:true} : {}),...(prior.receiptMissingAt ? {receiptMissingAt:prior.receiptMissingAt} : {}),
+          ...(prior.notSent ? {notSent:prior.notSent,phase:'not-sent'} : {})};
       }
       const raw=JSON.stringify(record);
       storage.setItem(name,raw);
@@ -74,19 +77,23 @@
     async function begin(kind,fields,witness={}) {
       const operationId=root.crypto.randomUUID();
       const intent={schemaVersion:1,backend:'opencode',operationId,kind,...fields};
-      let record=save({operationId,kind,intent,...witness,createdAt:Date.now(),phase:'preparing'});
+      let record={operationId,kind,intent,...witness,createdAt:Date.now(),phase:'preparing'};
       try {
+        record=save(record);
         const data=verify(record,await req('intent',intent));
         record=save({...record,nativeId:data.nativeId,receipt:compact(data),phase:'prepared'});
         executable.add(operationId);
       } catch (e) {
-        save({...record,phase:'uncertain',error:e.message}); throw e;
+        // /intent only prepares; even a lost preparation reply cannot have executed this Send.
+        if (kind === 'send') notSent(record,e.message);
+        else save({...record,phase:'uncertain',error:e.message});
+        throw e;
       }
       return record;
     }
     async function poll(record) {
       record=current(record);
-      if (record.receiptMissingAt) return record;
+      if (record.receiptMissingAt || record.notSent) return record;
       try { return observed(record,await req('receipt?'+new URLSearchParams({operationId:record.operationId}))); }
       catch (e) {
         record=current(record); // retain another tab's receipt/disposition that arrived while this GET was in flight
@@ -97,15 +104,21 @@
       }
     }
     async function execute(record) {
-      record=current(record);
-      // A recovered/observed prepared record never executes automatically. Only this begin's caller may do it.
-      if (record.receiptMissingAt || record.phase !== 'prepared' || !executable.has(record.operationId)) return poll(record);
-      executable.delete(record.operationId);
-      record=save({...record,phase:'posting'});
+      const authorized=executable.has(record.operationId);
+      let posted=false;
       try {
+        record=current(record);
+        if (record.notSent || record.releasedAt) return record;
+        // A recovered/observed prepared record never executes automatically. Only this begin's caller may do it.
+        if (record.receiptMissingAt || record.phase !== 'prepared' || !executable.has(record.operationId)) return poll(record);
+        executable.delete(record.operationId);
+        record=save({...record,phase:'posting'});
         const path={send:'send',launch:'launch-manager',control:'control'}[record.kind];
-        return observed(record,await req(path,{schemaVersion:1,backend:'opencode',operationId:record.operationId}));
+        return observed(record,await req(path,{schemaVersion:1,backend:'opencode',operationId:record.operationId},undefined,()=>{ posted=true; }));
       } catch (e) {
+        // Only this page's unused begin authority proves a new execution has not happened.
+        // A recovered/repeated execute's local read failure says nothing about an earlier POST.
+        if (record.kind === 'send' && authorized && !posted) return notSent(record,e.message);
         record=save({...record,phase:'uncertain',error:e.message});
         return poll(record);  // a missing receipt is uncertainty, never a second POST
       }
@@ -116,9 +129,15 @@
         (r.intentRef === record.operationId || r.intent && canonical(r.intent) === canonical(record.intent)) && r.nativeId === record.nativeId;
     }
     function pending(target) {
-      return entries('send',target).find(r=>!r.releasedAt && !acknowledged(r) && r.receipt?.state !== 'failed') || null;
+      return entries('send',target).find(r=>!r.notSent && !r.releasedAt && !acknowledged(r) && r.receipt?.state !== 'failed') || null;
     }
-    function release(record) { return save({...record,releasedAt:Date.now()}); }
+    function release(record) { return save({...current(record),releasedAt:Date.now()}); }
+    // A local failure before execute's transport is different from Dan's checked release and from host refusal.
+    // Retain the complete intent/native id and any preparation receipt; no observation can turn it into a retry.
+    function notSent(record,reason) {
+      executable.delete(record.operationId);
+      return save({...record,phase:'not-sent',notSent:{at:Date.now(),reason},error:reason});
+    }
     async function validate(sid,signal) {
       const data=await req('manager?'+new URLSearchParams({id:sid}),undefined,signal);
       if (!valid(data.target) || data.target.sessionId !== sid || data.capabilities?.send !== true)
@@ -134,7 +153,7 @@
         throw new Error('OpenCode Refine context identity/schema mismatch; original retained');
       return {...data,turns:data.historyBoundaries.length,lastTokens:[],at:new Date()};
     }
-    return {request:req,save,entries,begin,execute,poll,acknowledged,pending,release,validate,context,same,valid};
+    return {request:req,save,entries,begin,execute,poll,acknowledged,pending,release,notSent,validate,context,same,valid};
   }
   function contextLabel(c) {
     if (!c || c.usedTokens == null) return 'OpenCode context unknown';

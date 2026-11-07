@@ -413,10 +413,22 @@ receipt. Real checks above remain operator work; build/test workers never run th
 ### One weekly watch, Claude and ChatGPT
 
 The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
-and [ap:PMY39V] (ChatGPT). One background timer, judged cadence and remaining-room/burn check;
-recommendations are not hard thresholds. A Claude default switch uses
-`bash scripts/oc.sh claude_accounts use LABEL --json` in the same turn; keep timers, doorbells
-and healthy programs running and watch every account still in use.
+and [ap:PMY39V] (ChatGPT). First read `oc.sh managers`: the primary runs its own check-in and
+self-started quota loop only while **no selected watch has confirmed current coverage**.
+`Watch:` / JSON distinguishes the selected page from starting, covering, overdue, stopped or
+unknown health. A covering watch checks liveness and both providers; the primary keeps judgment
+and action. On the bridge's factual notice, re-read coverage, stop only your own timers (Claude
+`TaskStop`, OpenCode your own background shell), then acknowledge the current revision with
+`oc.sh timer --coverage-ack REV`. Fallback means check at once and restore your own cadence,
+not a fresh 45-minute delay; never revive `quota50.py`. Keep deliberately requested reminders
+and a faster stall loop under its own owner. A quiet healthy watch costs no primary turn.
+Timer/registration commands: [Watch coverage](REFERENCE.md#watch-coverage-and-the-primarys-check-in).
+
+Without confirmed watch coverage, use one background timer, judged cadence and remaining-room/burn
+check; recommendations are not hard thresholds. A Claude default switch uses
+`bash scripts/oc.sh claude_accounts use LABEL --json` in the same turn; keep doorbells and
+healthy programs running, keep your own quota timer only while no selected watch covers,
+and observe every account still in use.
 A GPT switch is `bash scripts/oc.sh chatgpt_accounts use LABEL`: it resolves the label through
 `~/.config/opencode-companion/chatgpt-accounts.json`, activates that saved login once, waits for the
 public available catalog to report `openai/gpt-6.1-sol-fast` in the service default Location, the
@@ -501,7 +513,12 @@ where no Chinese model may run; a job inspecting a restricted program from
 outside is not part of it. Dan may change the default or name a different helper for a particular
 program; never supply the native identity as `--parent-seat`. Work that must outlive the
 conversation goes through the scripts (`oc.sh quick`, or `oc.sh seat quick --agent quick-opus55-‹level›`
-as a top-level seat).
+as a top-level seat). **GPT speed has no default:** at each launch and steer, choose Fast (the
+priority tier — about 2.5× the subscription usage for the same work) or ordinary non-Fast Sol at the
+same thinking level, by the week's program load and the risk of running out of allotment before the
+next reset. Pass `--worker-speed fast|standard` and, for a Sol Conductor, `--conductor-speed fast|standard`
+explicitly; the quick launcher's Fast/xhigh fallback is mechanical, not the policy default. Change a
+running program by steer; its Conductor changes its own speed at its next self-resume.
 
 **A job that rests on this conversation: fork it.** For work that must carry the Manager's whole
 conversation so far — its reading this turn included — the Manager forks itself with one background call
@@ -531,6 +548,10 @@ the fork has ended means it died before reporting. No certain Dock, a Workflowy 
 reply prints one `⚠️ … not pre-created` line, and the fork creates its own. On Claude the receipt is made
 before the launch, because the first message names it, and a launch refused before the fork exists
 deletes it (an unknown outcome keeps it); on OpenCode it is made just after the native fork.
+A **fork boom** (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the
+boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, is its material; it chooses
+`--hint` or `--hint-file`, one boom or several, redirects each to a file and appends it byte-exact to its
+`🍴 Result` (`node.append_note` with `text_file`). With no hint to draw on, the Manager runs a plain boom itself.
 On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
 can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),
