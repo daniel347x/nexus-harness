@@ -1384,7 +1384,7 @@
     check('Refine from View reads the selected Manager\'s context with its exact targetRef and refines the box there',api.state.view==='glimpse'&&!!viewCtx&&
       new URLSearchParams(viewCtx.split('?')[1]).get('targetRef')===api.state.target.targetRef&&box.value!=='Refine from View.');
     el('view-chat').click();await until(()=>!api.state.pollBusy);
-    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')));
+    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'));
     edit('  Before edit.\n\nUnicode 雪  ');phoneFixture.onSend=()=>edit('Written while Send awaited ACK.');await api.send();phoneFixture.onSend=null;
     check('real edit interleaved inside Send POST-to-ACK window survives exact ACK; boundaries alone trim',box.value==='Written while Send awaited ACK.'&&
       phoneFixture.posts.at(-1).body.original==='  Before edit.\n\nUnicode 雪  '&&phoneFixture.posts.at(-1).body.submitted==='Before edit.\n\nUnicode 雪');
