@@ -34,6 +34,11 @@ from pathlib import Path
 from raw_argument_recorder import RawArgumentRecorder
 
 SCHEMA = 2
+# A bound abstract client address declares request framing before either side
+# sends. Unnamed legacy readers need an immediate send-first response instead.
+# This is a protocol hint only; SO_PEERCRED and the original incarnation still
+# establish identity. Abstract names disappear with the socket, not on disk.
+LIVE_REQUEST_PREFIX = b"\0oc-stream-request/"
 OBSERVE_HEADERS = {"x-oc-observe-" + name for name in (
     "schema", "call-id", "native-epoch", "plugin-generation", "plugin-hash", "kind", "agent", "model", "native-state")}
 TERMINALS = {"response.completed", "response.incomplete", "response.failed", "error"}
@@ -637,26 +642,43 @@ class ObservationStore:
     #   id=opc-stream@serve_live,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Independent local transport serves original immutable relay/retry cells with revision reuse and fresh safe progress/failure scalars throughout drain; it reads no model socket and joins no parser native scan or persistence.,
+    #   comment=One independent endpoint serves passive legacy readers immediately and explicitly request-aware peers with revision reuse and fresh progress/failure scalars; it never joins relay parsing native scans or persistence.,
     # ]
     def _serve_live(self):
+        """Send first to legacy readers; named request peers use newline-framed JSON."""
         while not self.live_stopped.is_set():
             try:
                 if not select.select([self.live_socket], [], [], .05)[0]:
                     continue
-                channel, _ = self.live_socket.accept()
+                channel, reader = self.live_socket.accept()
                 with channel:
                     channel.settimeout(.25)  # observation IPC only, never a model/work timeout
                     _, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     if uid != os.getuid():
                         continue
+                    request = {}
+                    request_peer = isinstance(reader, bytes) and reader.startswith(LIVE_REQUEST_PREFIX)
+                    if request_peer:
+                        chunks = []
+                        while True:
+                            chunk = channel.recv(65536)
+                            chunks.append(chunk)
+                            if not chunk or b"\n" in chunk:
+                                break
+                        request = json.loads(b"".join(chunks))
+                    elif select.select([channel], [], [], 0)[0]:
+                        # Pre-declaration revision clients already send one small
+                        # JSON request. Reuse it when present, but never wait for
+                        # an unnamed passive reader to send anything.
+                        try:
+                            request = json.loads(channel.recv(65536))
+                        except ValueError:
+                            request = {}
+                    if not isinstance(request, dict):
+                        request = {}
                     now, reduced = self.clock(), self.enrichment
                     revision = [self.transport_revision, self.enrichment_revision,
                         self.health["worker_state"], self.health.get("worker_failure"), self.health["coverage"]]
-                    try:
-                        request = json.loads(channel.recv(65536, socket.MSG_DONTWAIT))
-                    except (BlockingIOError, ValueError):
-                        request = {}
                     payload = {"schema": 2, "proxy_epoch": self.epoch, "writer": self._writer(), "as_of_ms": now,
                         "revision": revision, "observation": {"progress": self.jobs.snapshot(),
                         "recovering_needs": len(self.recoveries), "native_catchup": self.tail_work is not None}}
@@ -665,6 +687,14 @@ class ObservationStore:
                     else:
                         payload["streams"] = [self._project(cell, reduced.get(key), now) for key, cell in list(self.transport.items())]
                     channel.sendall(json.dumps(payload).encode("utf-8"))
+                    # EOF completes the response even if an older request-first
+                    # client sent late. Drain its request after write shutdown:
+                    # close with unread input would reset that old reader and
+                    # make it discard an otherwise complete valid response.
+                    channel.shutdown(socket.SHUT_WR)
+                    if not request_peer:
+                        while channel.recv(65536):
+                            pass
             except (OSError, ValueError):
                 # A failed observation read is qualified by the consumer; it
                 # never retires this endpoint or affects a relay/backoff.
@@ -1813,10 +1843,10 @@ class ObservationStore:
     #   id=opc-stream@sync_live_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Off-path exact-peer reads reuse unchanged publication revisions and keyed proofs; new live needs schedule scoped recovery without rewinding the primary tail and final acknowledgements supersede cached views.,
+    #   comment=Off-path exact-incarnation reads preserve complete legacy replies through close resets and reuse declared revision requests; fresh progress keyed proofs scoped recovery and original acknowledgements keep their existing authority.,
     # ]
     def _sync_live_epochs(self):
-        """Discover current original rows AND their coverage obligations, not durable ownership."""
+        """Read old send-first and revision peers; never acquire foreign durable ownership."""
         rows, sources = {}, []
         native_sources = {}
         for data in self.epoch_snapshots.values():
@@ -1830,21 +1860,42 @@ class ObservationStore:
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
                         channel.settimeout(.25)  # only this off-path observation read can expire
+                        channel.bind(LIVE_REQUEST_PREFIX + str(uuid.uuid4()).encode("ascii"))
                         channel.connect(live_observation_address(self.state_dir, epoch))
                         pid, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                         if pid != writer["pid"] or uid != os.getuid() or process_start_ticks(pid) != writer.get("start_ticks"):
                             raise ValueError("live_observation_peer")
                         previous = self.live_snapshots.get(epoch, {})
-                        channel.sendall(json.dumps({"since": previous.get("revision")}).encode())
+                        try:
+                            channel.sendall((json.dumps({"since": previous.get("revision")}) + "\n").encode())
+                        except (BrokenPipeError, ConnectionResetError):
+                            # An actual send-first owner can finish before this
+                            # optional request. Its reply still has to validate.
+                            pass
                         chunks = []
-                        while chunk := channel.recv(65536):
-                            chunks.append(chunk)
+                        try:
+                            while chunk := channel.recv(65536):
+                                chunks.append(chunk)
+                        except ConnectionResetError:
+                            # Legacy owners close without reading the request.
+                            # A reset is a response boundary, not proof of valid
+                            # JSON: partial/malformed/trailing data still fails.
+                            pass
                     live = json.loads(b"".join(chunks))
-                    if live.get("schema") != 2 or live.get("proxy_epoch") != epoch or live.get("writer", {}).get("pid") != writer["pid"]:
+                    live_writer = live.get("writer", {})
+                    if (live.get("schema") != 2 or live.get("proxy_epoch") != epoch or
+                            live_writer.get("pid") != writer["pid"] or live_writer.get("start_ticks") != writer.get("start_ticks")):
                         raise ValueError("live_observation_identity")
                     if live.get("unchanged"):
+                        if previous.get("revision") is None or live.get("revision") != previous["revision"]:
+                            raise ValueError("live_observation_revision")
                         live = {**previous, "as_of_ms": live.get("as_of_ms"), "writer": live["writer"],
                                 "observation": live.get("observation", {})}
+                    elif not isinstance(live.get("streams"), list) or any(
+                            not isinstance(row, dict) or not isinstance(row.get("session_id"), str) or
+                            not isinstance(row.get("coverage", []), list) or
+                            any(not isinstance(code, str) for code in row.get("coverage", [])) for row in live["streams"]):
+                        raise ValueError("live_observation_streams")
                     self.live_snapshots[epoch] = live
                 except (OSError, ValueError, TypeError, AttributeError, KeyError):
                     unavailable = True
