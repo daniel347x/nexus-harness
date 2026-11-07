@@ -37,36 +37,63 @@
   // /api/read-aloud/*: every message has a saved, complete one-part reading; GETs and audio elements are counted.
   // audioPosts: every part requested (the item id); synth: the parts synthesized; slow: a first synthesis takes SYNTH_MS.
   const SYNTH_MS=4000;
-  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0};
+  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[]};
   window.readAloud=(url,init)=>{
     const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
     const g=RA.growing;
     if(String(url).startsWith('https://openrouter.ai/')){
+      RA.providerCalls++;
       if(!g)throw new Error('No provider request outside the inert growing fixture');
-      const text=g.providerCalls++?'Unpublished later words.':g.text;
-      return {data:{choices:[{finish_reason:'stop',message:{content:text}}]}};
+      const call=g.providerCalls++, content=g.script?g.script[Math.min(call,g.script.length-1)]:(call?'Unpublished later words.':g.text);
+      const answer=()=>({data:{choices:[{finish_reason:'stop',message:{content}}]}});
+      // A growing fixture may hold one pass's provider answer until the schedule releases it, so the player is observed
+      // between two real passes (the old single-pass failure schedule does not set providerHold).
+      if(g.providerHold&&g.providerHold.includes(call))return new Promise(resolve=>{g.providerRelease=at=>{if(at!==call||!g.providerRelease)return;g.providerRelease=null;resolve(answer());};});
+      return answer();
     }
+    const itemGet=q=>{const message=q.get('message'),key=[q.get('backend'),q.get('conversation'),message,q.get('part')||'text'].join('|');RA.gets.push(message);
+      if(RA.missing&&RA.missing.has(key))return {data:{schemaVersion:1,backend:'read-aloud',found:false,config}};
+      const content=RA.content&&RA.content[key];
+      if(content){const text=content.join('\n\n');return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,
+        item:{id:'item-'+message,key:Object.fromEntries(q),sourceHash:'0'.repeat(64),text,
+          chunks:content.map((t,index)=>({index,text:t,chars:t.length,seconds:3})),
+          meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};}
+      const text='Spoken '+message+'.';
+      return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,item:{id:'item-'+message,key:Object.fromEntries(q),sourceHash:'0'.repeat(64),
+        text,chunks:[{index:0,text,chars:text.length,seconds:3}],meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};};
     if(u.pathname==='/api/read-aloud/item'&&init?.method==='POST'){
       RA.itemPosts++;const b=JSON.parse(init.body);
       if(!g||b.key.message!==g.message)throw new Error('No unexpected reading save');
       g.saveCalls++;
+      // Successful growth: each POST is one real rewrite pass; answer with that pass only as an absolute-index delta.
+      if(g.append){
+        g.append.chunks.push({index:b.since,text:b.text,chars:b.text.length,seconds:3});
+        const chunks=g.append.chunks.slice(b.since);
+        return {data:{found:true,config,item:{id:'growing-'+g.message,key:b.key,sourceHash:b.sourceHash,createdAt:100,complete:!!b.done,
+          chunks,meta:b.meta,since:b.since,chunkCount:b.since+chunks.length}}};
+      }
       if(b.segment)return new Promise(resolve=>{g.release=()=>resolve({status:503,data:{status:'save-failure',error:'Saved pass unavailable'}});});
       g.item={id:'growing-'+g.message,key:b.key,sourceHash:b.sourceHash,createdAt:100,text:b.text,complete:false,
         chunks:[{index:0,text:b.text,chars:b.text.length,seconds:3}],meta:b.meta};
       const {text,...item}=g.item;
       return {data:{found:true,config,item:{...item,since:0,chunkCount:1}}};
     }
-    if(u.pathname==='/api/read-aloud/item'){const message=u.searchParams.get('message'),text='Spoken '+message+'.';RA.gets.push(message);
-      return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,item:{id:'item-'+message,key:Object.fromEntries(u.searchParams),sourceHash:'0'.repeat(64),
-        text,chunks:[{index:0,text,chars:text.length,seconds:3}],meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};}
+    if(u.pathname==='/api/read-aloud/item')return itemGet(u.searchParams);
     if(u.pathname==='/api/read-aloud/audio'){const b=JSON.parse(init?.body||'{}'),part=b.id+':'+b.chunk;RA.audioPosts.push(b.id);
       const synth=RA.synth;  // this scenario's: a late synthesis never lands in the next one's
       if(RA.slow&&!synth.has(part))return new Promise(r=>setTimeout(()=>{synth.add(part);r({audio:3});},SYNTH_MS));RA.synth.add(part);return {audio:3};}
+    // U59's structured lead-in cue route, inert here: recorded, never synthesized. The fixture's legacy schedules run with
+    // pane_read_aloud_lead_ins_v1 off, so their fixed countdown cue keeps its old path and meaning.
+    if(u.pathname==='/api/read-aloud/cue'&&init?.method==='POST'){const b=JSON.parse(init.body||'{}');(RA.cuePosts=RA.cuePosts||[]).push(b);
+      return {audio:1,lead:true,data:{schemaVersion:1,backend:'read-aloud',status:'cue'}};}
+    if(u.pathname==='/api/note-writer')return {data:{text:'not model titles; keep deterministic fallback'}};
     if(u.pathname==='/api/read-aloud/settings')return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'v',voiceName:'Fixture voice',
       modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}}};
     return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
   };
   const AUDIO=`
+      const leadUrls=new Set(),createURL=URL.createObjectURL.bind(URL);
+      URL.createObjectURL=blob=>{const url=createURL(blob);if(blob.type==='audio/x-fixture-lead')leadUrls.add(url);return url;};
       class FixtureAudio {
         constructor(){this._src='';this.readyState=0;this.duration=NaN;this.currentTime=0;this.paused=true;this.error=null;
           this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};parent.RA.audios.push(this);}
@@ -75,13 +102,17 @@
           setTimeout(()=>{if(this._src===v){this.readyState=1;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
         addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
         removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
-        play(){this.paused=false;if(this.onplay)this.onplay();return Promise.resolve();}
+        play(){this.paused=false;if(this.onplay)this.onplay();const src=this.src;
+          if(leadUrls.has(src))setTimeout(()=>{if(this.src===src&&!this.paused){this.paused=true;this.onended?.();}},10);
+          return Promise.resolve();}
         pause(){this.paused=true;if(this.onpause)this.onpause();}
         removeAttribute(){this._src='';} load(){}
       }
       window.Audio=FixtureAudio;
-      const readAloudReply=async(url,init)=>{const r=await parent.readAloud(url,init);return r.audio?new Response(new Blob(['RA']),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}}):
-         new Response(JSON.stringify(r.data),{status:r.status||200,headers:{'Content-Type':'application/json'}});};
+      const readAloudReply=async(url,init)=>{const r=await parent.readAloud(url,init);if(r.audio){const blob=new Blob(['RA'],{type:r.lead?'audio/x-fixture-lead':'audio/mpeg'}),
+          response=new Response(blob,{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}});
+          response.blob=async()=>blob;return response;}
+          return new Response(JSON.stringify(r.data),{status:r.status||200,headers:{'Content-Type':'application/json'}});};
   `;
   window.itemStars=()=>({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
   // A Claude-shaped conversation whose prose rows carry the stamped item keys a reader gives them; rows added after
@@ -109,10 +140,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>{const r=await fetch(new URL(name,base));return r.ok?r.text():'';};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks,itemStars,noteEditor,noteCSS,raJs,raCss]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks,itemStars,noteEditor,noteCSS,raJs,raCss,raDoc]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','marks.js','item-stars.js','note-editor.js','note-editor.css','read-aloud.js','read-aloud.css'].map(read));
+      'vendor/highlight.min.js','diff-view.js','marks.js','item-stars.js','note-editor.js','note-editor.css','read-aloud.js','read-aloud.css','read-aloud-doc.js'].map(read));
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
     let loads=0;
@@ -133,7 +164,7 @@
         url=String(url);fixture.requests.push(url);
         if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
         if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
-        if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/'))return readAloudReply(url,init);
+         if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/')||url==='/api/note-writer')return readAloudReply(url,init);
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
         const c=[fixture.M,fixture.W].find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:fixture.EM;
         const who={source:'host',role:c.role,executionId:c.executionId,generation:c.generation,targetRef:c.targetRef,uuid:c.uuid};
@@ -151,7 +182,7 @@
     const phone=async()=>{
       const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+raCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,raJs,refineView,noteEditor,marks,itemStars,seenLatest,app+'\nfixture.phone=phoneManager;']
+         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,raDoc,raJs,refineView,noteEditor,marks,itemStars,seenLatest,app+'\nfixture.phone=phoneManager;']
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;
       const w=frame.contentWindow,d=w.document,api=F.phone,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
@@ -185,7 +216,7 @@
         executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
         if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
-        if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/'))return readAloudReply(url,init);
+         if(url.startsWith('/api/read-aloud/')||url.startsWith('https://openrouter.ai/')||url==='/api/note-writer')return readAloudReply(url,init);
         if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
         else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -199,7 +230,7 @@
     const desktop=async()=>{
       const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
       desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+raCss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,noteEditor,marks,itemStars,seenLatest,defaults,core,raJs,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
+         .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,noteEditor,marks,itemStars,seenLatest,defaults,core,raDoc,raJs,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;await sleep(100);
       const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');
@@ -228,11 +259,17 @@
     // rounds are unread: Early, Alpha, Bravo and Delta. The Conductor's two rounds are after since too.
     let LAST='Delta';
     const FILL=Array.from({length:15},(_,i)=>'Fill'+(i+1)),WORDS=['Early',...FILL,'Alpha','Bravo','Charlie','Delta'];
-    const build=()=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
+    // Off suppresses all optional speech, not Auto-play's visual countdown. The dedicated fixed-cue walk enables it.
+    const build=(leadIns='off')=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
       const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
       const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
       F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;RA.growing=null;
+      RA.content=null;RA.missing=null;RA.providerCalls=0;RA.cuePosts=[];
       F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');}catch(_){}  // auto-play off on both devices
+      // Policy-only schedules suppress optional speech; Contents clears the key to exercise the default-on setting.
+      try{const v=leadIns==='on'?'on':leadIns==='off'?'off':null;
+        if(v){localStorage.setItem('pane_read_aloud_lead_ins_v1',v);F.phoneStore.set('pane_read_aloud_lead_ins_v1',v);}
+        else{localStorage.removeItem('pane_read_aloud_lead_ins_v1');F.phoneStore.delete('pane_read_aloud_lead_ins_v1');}}catch(_){}
       return C;};
     const reply=(C,word)=>C.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'));
     // The player in a page's window: its spec (what it reads), its two buttons and the note line beneath them.
@@ -246,9 +283,10 @@
       const pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid;
       check(dev+': the ledger holds the four unread rounds, Early above the loaded window ['+P.total()+']',P.total()===4&&!P.has('Early answer')&&P.state('Early')===false);
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
+      let beforeButtons=pl.row().previousElementSibling;while(beforeButtons?.hidden)beforeButtons=beforeButtons.previousElementSibling;
       const a=pl.read(),b=pl.skip(),ra=a?.getBoundingClientRect(),rb=b?.getBoundingClientRect();
       check(dev+': both buttons at the top of the player, side by side, plain words, at least 44 px tall ['+(a&&b?[a.textContent,b.textContent,Math.round(ra.height),Math.round(rb.height),Math.round(ra.top),Math.round(rb.top)].join():'none')+']',
-        pl.shown()&&pl.row().previousElementSibling?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread · 3 more'&&
+        pl.shown()&&beforeButtons?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread · 3 more'&&
         ra.height>=44&&rb.height>=44&&Math.abs(ra.top-rb.top)<1&&rb.left>=ra.right-1&&!a.disabled&&!b.disabled);
       // Next unread: Bravo plays, Alpha stays unread, nothing written; the conversation is brought to Bravo's round.
       const posts=RR.posts.length;
@@ -322,6 +360,136 @@
       mark:word=>q.drow(word+' answer').querySelector('.event-read').click(),opened:()=>q.dapi.state.roundsOpened||null,poll:text=>q.dpoll(text)});
     const phoneOpen=async()=>{await blank();const p=await phone();await p.ready();await until(()=>p.rounds().rounds?.length===20,'phone outline').catch(()=>{});await sleep(60);return phoneP(p);};
     const deskOpen=async()=>{await blank();const q=await desktop();await q.open('s1','Delta answer');await until(()=>q.drounds().rounds?.length===20,'desktop outline').catch(()=>{});await sleep(80);return deskP(q);};
+
+    // ================================================================ U59 message Contents on the actual player (C1/C9/C11)
+    // The fixture's saved reading for one message: three real tap blocks. The first carries a ## topic and a useful ###
+    // subsection (both live in block 0); the next two carry the SAME title at their own exact absolute block indexes.
+    const CONTENTS_CHUNKS=['## First topic\n\nOpening words that belong to the first topic.\n\n### Useful detail\n\nA detail that belongs under the first topic.',
+      '## Repeated title\n\nMiddle words in the second block.','## Repeated title\n\nLast words in the third block.'];
+    const contentKey=(C,word)=>['claude',M.uuid,reply(C,word).uuid,'text'].join('|');
+    const contentsDOM=w=>{const d=w.document,visible=n=>!!n&&!n.hidden&&n.getClientRects().length>0;
+      return {bar:()=>d.querySelector('.ra-contents-bar'),toggle:()=>d.querySelector('.ra-contents-toggle'),close:()=>d.querySelector('.ra-contents-close'),
+        rows:()=>[...d.querySelectorAll('.ra-contents-row')].filter(visible),visible,
+        barText:()=>(d.querySelector('.ra-contents-bar')?.textContent||'').replace(/\s+/g,' ').trim(),
+        openSheet:async what=>{if(!visible(d.querySelector('.ra-contents-toggle')))throw new Error(what+' has no Contents toggle');if(![...d.querySelectorAll('.ra-contents-row')].filter(visible).length)d.querySelector('.ra-contents-toggle').click();},
+        waitRows:async(n,what)=>{for(let i=0;i<800;i++){if([...d.querySelectorAll('.ra-contents-row')].filter(visible).length>=n)return;await sleep(5);}throw new Error(what+' did not show '+n+' Contents rows');}};};
+    const contentsChecks=async(dev,open,C)=>{
+      const P=await open(),pl=player(P.w),c=contentsDOM(P.w);
+      // --- a saved rewrite with headings: topic/subsection entries at exact block indexes, the bar and the sheet's geometry.
+      RA.content={[contentKey(C,'Alpha')]:CONTENTS_CHUNKS};
+      P.speak('Alpha');await until(()=>pl.spec()?.message===reply(C,'Alpha').uuid,dev+' Contents reading opens');
+      await until(()=>P.w.opcReadAloud.current?.item?.chunks.length===3&&P.w.document.querySelector('.ra-chunk[data-index="0"]'),dev+' saved Contents blocks');
+      await until(()=>c.visible(c.toggle()),dev+' Contents bar',400);await sleep(80);
+      const bar=c.bar(),head=P.w.document.querySelector('.ra-head'),textBox=P.w.document.querySelector('.ra-text');
+      check(dev+': a saved reading with two ## topics and a useful ### subsection shows a 44 px Contents bar under the title ['+(bar?Math.round(bar.getBoundingClientRect().height):'none')+' px · '+c.barText()+']',
+        c.visible(bar)&&bar.getBoundingClientRect().height>=44&&(head.contains(bar)||!!(head.compareDocumentPosition(bar)&Node.DOCUMENT_POSITION_FOLLOWING))&&
+        !!(bar.compareDocumentPosition(textBox)&Node.DOCUMENT_POSITION_FOLLOWING)&&c.visible(c.toggle())&&/\d+\s*\/\s*\d+/.test(c.barText())&&/(First topic|Useful detail)/.test(c.barText()));
+      await c.openSheet(dev);await c.waitRows(4,dev);await sleep(120);
+      const glyphLeft=r=>{const rg=P.w.document.createRange();rg.selectNodeContents(r);return Math.round(rg.getBoundingClientRect().left)};
+      let rows=c.rows(),texts=rows.map(r=>r.textContent.replace(/\s+/g,' ').trim()),idx=rows.map(r=>r.dataset.index),
+        heights=rows.map(r=>Math.round(r.getBoundingClientRect().height)),left=rows.map(glyphLeft);
+      check(dev+': the Contents sheet lists both topics, the indented ### subsection and both repeated titles at their exact block indexes, with 56 px rows ['+idx.join()+'] · h '+heights.join()+' · left '+left.join(),
+        rows.length===4&&texts[0].includes('First topic')&&texts[1].includes('Useful detail')&&texts[2].includes('Repeated title')&&texts[3].includes('Repeated title')&&
+        idx.join()==='0,0,1,2'&&heights.every(h=>h>=56)&&left[1]>=left[0]+4&&rows.every(r=>r.tagName==='BUTTON'||r.getAttribute('role')==='button'||r.tabIndex>=0));
+      // close and reopen: the bar survives, the same entries come back, and nothing about the reading moved.
+      c.close().click();await until(()=>c.rows().length===0,dev+' Contents closes');
+      check(dev+': Contents closes back to the bar ['+c.barText()+']',c.visible(c.bar())&&/(First topic|Useful detail)/.test(c.barText()));
+      c.toggle().click();await c.waitRows(4,dev+' reopened Contents');await sleep(80);
+      rows=c.rows();idx=rows.map(r=>r.dataset.index);
+      check(dev+': the reopened sheet is the same four index-addressed entries',idx.join()==='0,0,1,2');
+      // --- the exact jump: both rows carry the same title; only dataset.index tells the third block from the second.
+      const target=rows.find(r=>r.dataset.index==='2'&&/Repeated title/.test(r.textContent)),first=rows.find(r=>r.dataset.index==='1'&&/Repeated title/.test(r.textContent));
+      const view=P.w.opcReadAloud.current,block0=P.w.document.querySelector('.ra-chunk[data-index="0"]'),before={text:block0.textContent,message:pl.spec()?.message,
+        specText:pl.spec()?.text,gets:RA.gets.length,itemPosts:RA.itemPosts,provider:RA.providerCalls||0,posts:RR.posts.length};
+      target?.click();
+      await until(()=>view.player?.index===2&&!view.player.switching&&P.w.document.querySelector('.ra-chunk[data-index="2"]')?.classList.contains('ra-current'),dev+' Contents jump',800);
+      await sleep(80);
+      check(dev+': tapping the second repeated title jumps to its own block index 2, never the first at index 1; earlier words and the reading stay, nothing is marked or rewritten',
+        !!first&&!!target&&view.player?.index===2&&P.w.document.querySelector('.ra-chunk[data-index="2"]')?.classList.contains('ra-current')&&
+        !P.w.document.querySelector('.ra-chunk[data-index="1"]')?.classList.contains('ra-current')&&P.w.document.querySelector('.ra-chunk[data-index="0"]')===block0&&
+        block0.textContent===before.text&&pl.spec()?.message===before.message&&pl.spec()?.text===before.specText&&
+        RA.gets.length===before.gets&&RA.itemPosts===before.itemPosts&&(RA.providerCalls||0)===before.provider&&RR.posts.length===before.posts&&P.state('Alpha')===false);
+      check(dev+': the bar follows the current topic after a Contents jump ['+c.barText()+']',/Repeated title/.test(c.barText()));
+      P.w.opcReadAloud.close();await sleep(150);
+      // --- an old saved reading with no headings simply has no topic bar.
+      P.speak('Bravo');await until(()=>pl.spec()?.message===reply(C,'Bravo').uuid&&P.w.document.querySelector('.ra-chunk'),dev+' heading-free reading');
+      await sleep(80);
+      check(dev+': a saved reading without headings has no Contents bar',!c.visible(c.bar()));
+      P.w.opcReadAloud.close();await sleep(150);
+      // --- growing: the same player receives real rewrite passes; Contents appends while earlier blocks, rows, the reading
+      // place and a text selection stay exactly where they were.
+      RA.content=null;RA.missing=new Set([contentKey(C,'Alpha')]);RA.providerCalls=0;
+      RA.growing={message:reply(C,'Alpha').uuid,script:['## First topic\n\nOpening words.\n\n### Useful detail\n\nA detail.','## Second topic\n\nMore words that arrive later.','## Third topic\n\nLast words that arrive later.'],
+        providerCalls:0,providerHold:[1,2],providerRelease:null,append:{chunks:[]},saveCalls:0};
+      for(const [k,v] of Object.entries({refine_provider:'openrouter',refine_openrouter_api_key:'inert-fixture-no-provider',refine_openrouter_model:'fixture/model',refine_think_level:'low'}))P.w.localStorage.setItem(k,v);
+      P.speak('Alpha');await until(()=>P.w.opcReadAloud.current?.item?.chunks.length===1&&P.w.document.querySelector('.ra-chunk[data-index="0"]'),dev+' growing first pass',800);
+      await until(()=>c.visible(c.toggle()),dev+' growing Contents bar',400);
+      const v2=P.w.opcReadAloud.current;await c.openSheet(dev);await c.waitRows(2,dev+' first Contents entries');await sleep(80);
+      const rows0=c.rows(),row0=rows0[0],row1=rows0[1],chunk0=P.w.document.querySelector('.ra-chunk[data-index="0"]'),p0=chunk0?.querySelector('p');
+      if(!row0||!row1||!chunk0||!p0||!p0.firstChild)throw new Error(dev+' growing Contents has no first block to select');
+      const sel=P.w.getSelection(),range=P.w.document.createRange();range.setStart(p0.firstChild,0);range.setEnd(p0.firstChild,Math.min(14,p0.firstChild.length));sel.removeAllRanges();sel.addRange(range);
+      const selected=String(sel);
+      check(dev+': a text selection in the first block is in place before the next pass ['+selected.length+' chars · '+rows0.map(r=>r.dataset.index).join()+']',selected.length>0&&rows0.length===2);
+      await until(()=>!!RA.growing.providerRelease,dev+' second pass held',800);RA.growing.providerRelease(1);
+      await until(()=>v2.item?.chunks.length===2&&c.rows().length===3,dev+' growing second pass',1600);
+      await sleep(60);
+      check(dev+': a growing reading appends its new topic to Contents without rebuilding the earlier block, rows or selected text ['+c.rows().map(r=>r.dataset.index).join()+' · sel '+String(sel).length+']',
+        c.rows()[0]===row0&&c.rows()[1]===row1&&P.w.document.querySelector('.ra-chunk[data-index="0"]')===chunk0&&String(sel)===selected&&sel.rangeCount===1&&v2.player?.index===0);
+      await until(()=>!!RA.growing.providerRelease,dev+' third pass held',800);RA.growing.providerRelease(2);
+      await until(()=>v2.item?.chunks.length===3&&c.rows().length===4,dev+' growing third pass',1600);
+      await sleep(60);
+      check(dev+': every earlier Contents entry and block survives the third pass ['+c.rows().map(r=>r.dataset.index).join(' · ')+']',
+        c.rows()[0]===row0&&c.rows()[1]===row1&&c.rows().map(r=>r.dataset.index).join()==='0,0,1,2'&&P.w.document.querySelector('.ra-chunk[data-index="0"]')===chunk0&&String(sel)===selected&&F.errors.length===0);
+      P.w.opcReadAloud.close();RA.missing=null;RA.growing=null;RA.providerCalls=0;await sleep(150);
+      // --- the new local Spoken lead-ins switch, in the real settings panel, on by default and independent of Auto-play/rate.
+      P.speak('Bravo');await until(()=>P.w.opcReadAloud.current?.item,dev+' settings reading',600);
+      try{P.w.localStorage.removeItem('pane_read_aloud_lead_ins_v1');localStorage.removeItem('pane_read_aloud_lead_ins_v1');}catch(_){}
+      P.w.document.querySelector('.ra-gear').click();
+      await until(()=>P.w.document.querySelector('.ra-settings-host .ra-settings'),dev+' settings panel');
+      await sleep(120);
+      const panel=P.w.document.querySelector('.ra-settings-host'),auto=P.w.document.querySelector('.ra-auto'),rateSel=P.w.document.querySelector('.ra-rate');
+      const labelOf=el=>[el.getAttribute('aria-label')||'',el.textContent||'',el.closest('label')?.textContent||'',
+        el.closest('.ra-set-line')?.previousElementSibling?.textContent||'',el.parentElement?.previousElementSibling?.textContent||''].join(' ');
+      const lead=[...panel.querySelectorAll('button,input,select')].find(el=>/lead[-\s]?ins?/i.test(labelOf(el)));
+      const leadState=el=>{if(!el)return 'missing';if(el.tagName==='SELECT'){const t=el.selectedOptions?.[0]?.textContent||'';return /off/i.test(el.value+' '+t)?'off':/on/i.test(el.value+' '+t)?'on':el.value;}
+        if(el.type==='checkbox')return el.checked?'on':'off';const pressed=el.getAttribute('aria-pressed');if(pressed!==null)return pressed==='true'?'on':'off';
+        return /off/i.test(el.textContent)?'off':'on';};
+      const want=async on=>{if(!lead)return;if(lead.tagName==='SELECT'){const opt=[...lead.options].find(o=>(on?/on/i:/off/i).test(o.value+' '+o.textContent)&&!(on&&/off/i.test(o.value+' '+o.textContent)));
+          if(opt){lead.value=opt.value;lead.dispatchEvent(new P.w.Event('change',{bubbles:true}));}return;}
+        if(lead.type==='checkbox'){if(lead.checked!==on)lead.click();return;} if((leadState(lead)==='on')!==on)lead.click();};
+      const stored=()=>{try{return P.w.localStorage.getItem('pane_read_aloud_lead_ins_v1')}catch(_){return null}};
+      const autoText=auto.textContent,rate=rateSel.value;
+      check(dev+': Spoken lead-ins is a local switch in the actual settings panel, on by default and separate from Auto-play and the rate ['+leadState(lead)+' · '+autoText+' · '+rate+']',
+        !!lead&&leadState(lead)==='on'&&autoText==='Auto-play next: Off'&&rate==='1.35');
+      await want(false);await until(()=>leadState(lead)==='off'&&stored()==='off',dev+' spoken lead-ins off',600);
+      check(dev+': switching spoken lead-ins off leaves Auto-play and the playback rate exactly as they were',auto.textContent===autoText&&rateSel.value===rate&&RR.posts.length===0);
+      await want(true);await until(()=>leadState(lead)==='on'&&stored()==='on',dev+' spoken lead-ins on',600);
+      check(dev+': the switch is kept on this device without touching the other two preferences',auto.textContent===autoText&&rateSel.value===rate&&F.errors.length===0);
+      // Generic document input on the actual unlocked player, not a live View opener. Its native outer round is Bravo.
+      const source=Array.from({length:4},(_,i)=>'# Document topic '+i+'\n\n'+('Section '+i+' prose. ').repeat(1400)+'\n\n').join('');
+      const native=P.w.opcReadAloud.current.spec,element=P.w.opcReadAloud.current.audio,marksBefore=RR.posts.length,providers=RA.providerCalls;
+      const book=P.w.opcReadAloud.open({...native,audio:element,text:source,title:'Fixture document',document:{identity:'fixture document '+dev,modifiedAt:null,gatheredTags:false}});
+      await until(()=>book.plan?.sections.length>=2,dev+' fixed document plan');
+      const plan=book.plan,keys=plan.sections.map(s=>JSON.stringify(s.key));
+      check(dev+': document Contents is immediately usable before any section rewrite, with both navigation levels present',
+        !book.item&&P.w.document.querySelectorAll('.ra-section-row').length===plan.sections.length&&RA.providerCalls===providers&&
+        c.visible(P.w.document.querySelector('.ra-read-next'))&&c.visible(P.w.document.querySelector('.ra-section-nav'))&&book.audio===element);
+      P.w.document.querySelector('.ra-section-row[data-section="0"]').click();
+      await until(()=>book.section===0&&book.player?.playing,dev+' first document section');
+      // player.playing also expresses a pending play intent. Deliver a BODY end only after the cue and load settled.
+      await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state').textContent),dev+' first document body actually playing');
+      await playOut(P.w,dev+' first document section');
+      await until(()=>book.section===1&&book.player?.playing,dev+' natural next document section');
+      check(dev+': a genuine internal section end continues in ordered section 2 without an outer round mark or new element',
+        RR.posts.length===marksBefore&&book.audio===element&&book.spec.message===plan.sections[1].key.message&&
+        JSON.stringify(plan.sections.map(s=>JSON.stringify(s.key)))===JSON.stringify(keys));
+      P.w.document.querySelector('.ra-section-previous').click();await until(()=>book.section===0&&book.player?.playing,dev+' previous document section');
+      check(dev+': Previous section leaves the native round and its unread state alone',RR.posts.length===marksBefore&&P.state('Bravo')===false&&book.spec.native.key.message===native.message);
+      P.w.document.querySelector('.ra-read-next').click();
+      await until(()=>P.w.opcReadAloud.current!==book&&P.w.opcReadAloud.current?.spec.message===reply(C,'Delta').uuid,dev+' explicit outer Read and next');
+      check(dev+': explicit outer Read & next still marks the captured Bravo round and opens Delta in that same element',
+        RR.posts.length===marksBefore+1&&P.state('Bravo')===true&&P.w.opcReadAloud.current.audio===element&&F.errors.length===0);
+    };
     const autoplay=async(dev,open,C)=>{
       let P=await open(),pl=player(P.w);const playing=word=>pl.spec()?.message===reply(C,word).uuid,toggle=()=>P.w.document.querySelector('.ra-auto');
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
@@ -474,6 +642,7 @@
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
       await playOut(P.w,dev+' Alpha (off)');await sleep(400);
       check(dev+': with auto-play off there is no cue',cues()===0&&audioOf(P.w).paused&&!countdown(P.w));
+      P.w.localStorage.setItem('pane_read_aloud_lead_ins_v1','on'); // The fixed-cue compatibility walk explicitly opts into speech.
       toggle().click();await sleep(300);await again();
       const reading=audioOf(P.w).src,element=audioOf(P.w),made=RA.audios.length;
       await playOut(P.w,dev+' Alpha (on)');await until(()=>!!countdown(P.w)&&!audioOf(P.w).paused,dev+' the cue plays',400);
@@ -493,6 +662,10 @@
     await scenario('desktop cue',async()=>{const C=build();await spoken('desktop',deskOpen,C);});
     await scenario('phone ahead, new round',async()=>{const C=build();await aheadNew('phone',phoneOpen,C);});
     await scenario('desktop ahead, new round',async()=>{const C=build();await aheadNew('desktop',deskOpen,C);});
+    // The U59 Contents presentation on the real /m page and the real desktop viewer: saved topics/subsection/repeated
+    // titles and exact block jumps, growing append stability, and the new local spoken lead-ins switch in the real panel.
+    await scenario('phone Contents',async()=>{const C=build('clear');await contentsChecks('phone',phoneOpen,C);});
+    await scenario('desktop Contents',async()=>{const C=build('clear');await contentsChecks('desktop',deskOpen,C);});
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

@@ -52,8 +52,11 @@ test('bare load needs no DOM, storage, player, hashing or page integration', () 
   vm.runInContext(source, context);
   assert.deepEqual(Object.keys(context.opcReadAloudDoc).sort(), ['constants', 'prepare', 'section', 'sectionKey', 'units']);
   assert.equal(context.opcReadAloudDoc.section('Plain text.').sections[0].text, 'Plain text.');
-  for (const page of ['index.html', 'm.html', 'sessions.html']) {
-    assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../static', page), 'utf8'), /read-aloud-doc\.js/);
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8'), /read-aloud-doc\.js/);
+  // U59's native admission deliberately loads A4 before the same existing player; no live View opener is implied.
+  for (const page of ['m.html', 'sessions.html']) {
+    const html = fs.readFileSync(path.join(__dirname, '../static', page), 'utf8');
+    assert.ok(html.indexOf('/read-aloud-doc.js') >= 0 && html.indexOf('/read-aloud-doc.js') < html.indexOf('/read-aloud.js'));
   }
 });
 

@@ -59,7 +59,8 @@ test('the default system prompt strongly requests short ##/### section headings 
   assert.match(s, /find the real\s+topic changes yourself/);
   assert.match(s, /A LABEL IS SHORT AND PLAIN: a few words \(one to four is typical\), no sentence, no question, no ending\s+punctuation/);
   assert.match(s, /Name the topic, not the action \("The rewrite"/);
-  assert.match(s, /DON'T OVERDO IT: no heading over just a sentence or two/);      // never one per paragraph
+  assert.ok(s.includes('When there is clearly more than one genuinely distinct topic, a topic of only one or two sentences may have its own section.'));
+  assert.doesNotMatch(s, /no heading over just a sentence or two/);             // distinct short topics are allowed
   assert.match(s, /never one for every paragraph, never a heading with\s+no section under it/);
   assert.match(s, /no heading at all on a short single-topic message/);
   assert.match(s, /A long single-topic message should\s+still carry one `##` heading for its one topic/);

@@ -12,6 +12,25 @@
 .ra-title { font-size:15px; white-space:nowrap; }
 .ra-sub { color:var(--ra-dim); font-size:12.5px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ra-close { margin-left:auto; }
+/* Contents overlays only the text. Transport, section navigation and captured outer-round controls stay reachable. */
+.ra-contents-bar { min-height:44px; flex:none; display:flex; }
+.ra-contents-bar[hidden], .ra-contents-sheet[hidden], .ra-section-nav[hidden] { display:none; }
+.ra-overlay .ra-contents-toggle { width:100%; min-height:44px; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ra-reading-area { position:relative; display:flex; flex:1; min-height:120px; overflow:hidden; }
+.ra-reading-area > .ra-text { min-width:0; }
+.ra-contents-sheet { position:absolute; inset:0; z-index:1; overflow:auto; overscroll-behavior:contain;
+  padding:8px; background:var(--ra-bg); border:1px solid var(--ra-line); border-radius:8px; }
+.ra-contents-head { display:flex; justify-content:space-between; gap:8px; position:sticky; top:0; background:var(--ra-bg); padding-bottom:8px; }
+.ra-overlay .ra-contents-head button { min-height:44px; }
+.ra-contents-status { color:var(--ra-dim); font-size:13px; }
+.ra-overlay .ra-contents-row, .ra-overlay .ra-section-row { display:flex; flex-direction:column; justify-content:center;
+  width:100%; min-height:56px; box-sizing:border-box; text-align:left; padding:10px 12px; margin:4px 0; }
+.ra-contents-row[data-level="3"] { padding-left:32px; }
+.ra-section-row span { font-size:12px; color:var(--ra-dim); }
+.ra-contents-row[aria-current="true"], .ra-section-row[aria-current="true"] { border-color:var(--ra-accent); background:var(--ra-current); }
+.ra-section-nav { display:flex; gap:8px; flex:none; }
+.ra-overlay .ra-section-nav button { flex:1; min-height:44px; }
+.ra-overlay .ra-next .ra-previous { min-height:44px; }
 /* ✓ Read & next and Next unread (spec.next): two large buttons side by side at the top, plain words for a thumb in a car. */
 .ra-next { display:flex; flex-wrap:wrap; gap:8px; }
 .ra-next[hidden] { display:none; }
