@@ -326,6 +326,28 @@ def test_one_readonly_history_connection_and_one_body_per_admitted_session(copie
     assert len(opened) == 1 and sorted(reads) == sorted([CC, OC])
 
 
+def test_readonly_archive_maps_existing_pages_without_losing_wal_or_snapshot(copies):
+    """The read optimization changes SQLite's access path, not its WAL, snapshot or write boundary."""
+    path = Path(h.oc_history_settings.load().archive_path)
+    assert Path(str(path) + '-wal').stat().st_size > 0
+    con = h.open_archive(path, readonly=True)
+    try:
+        assert con.execute('PRAGMA mmap_size').fetchone()[0] > 0
+        assert con.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        con.execute('BEGIN')
+        old = con.execute('SELECT title FROM sessions WHERE key=?', (OC,)).fetchone()[0]
+        assert h.stored_turns(con, OC)[1][0]['id'] == 'ask-1'
+        copies.con.execute('UPDATE sessions SET title=? WHERE key=?', ('new committed title', OC))
+        assert con.execute('SELECT title FROM sessions WHERE key=?', (OC,)).fetchone()[0] == old
+        con.execute('ROLLBACK')
+        assert con.execute('SELECT title FROM sessions WHERE key=?', (OC,)).fetchone()[0] == 'new committed title'
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            con.execute('UPDATE sessions SET title=? WHERE key=?', ('must not write', OC))
+        assert con.execute('PRAGMA table_info(sessions)').fetchall()
+    finally:
+        con.close()
+
+
 def test_peek_continues_after_one_unreadable_selected_conversation(copies, monkeypatch, capsys):
     async def selected(*args): return [{'id': 'ses_missing'}, {'id': EID}]
     monkeypatch.setattr(peek, 'select_sessions', selected)

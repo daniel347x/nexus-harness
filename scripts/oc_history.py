@@ -114,12 +114,18 @@ def stamp_ms(value):
 
 
 def open_archive(path, *, readonly=False):
-    """Open/migrate the writer schema, or read an existing archive without migration (absent = None)."""
+    """Open/migrate the writer schema, or read an existing archive without migration (absent = None).
+
+    Read-only connections let SQLite map existing main-file pages on demand, avoiding a filesystem
+    read per page on mounted drives. SQLite still reads committed WAL pages and owns snapshot isolation;
+    this is a per-connection access path, not immutable mode, a body cache or a persistent setting.
+    """
     path = Path(path) if str(path) != ':memory:' else ':memory:'
     if readonly:
         if not path.exists():
             return None
         con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, isolation_level=None)
+        con.execute('PRAGMA mmap_size=268435456')
     else:
         if path != ':memory:':
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

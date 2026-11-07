@@ -113,7 +113,8 @@ def isolated_settings(tmp_path, monkeypatch):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps({key: str(tmp_path / name) for key, name in (
         ('archive_path', 'archive/archive.sqlite3'), ('export_dir', 'exports'),
-        ('library_dir', 'library'), ('lock_dir', 'locks'))}))
+        ('originals_dir', 'exports/full-originals'), ('library_dir', 'library'),
+        ('lock_dir', 'locks'), ('measure_dir', 'measure'))}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('OC_TELEMETRY_DIR', str(tmp_path / 'telemetry'))
     monkeypatch.setenv('OPENCODE_BASE', 'http://127.0.0.1:1')
