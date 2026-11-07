@@ -387,7 +387,14 @@ async def result_parent(wf, run):
     return parent
 
 
+# @beacon[
+#   id=oc-view-run@capture,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Captures the wait marker or research answer AP; persists the shared canonical invocation key before research capture and recovers only that original effect after owner loss.,
+# ]
 async def _capture(wf, run, *, ordinary, cache=None):
+    """Persist a canonical invocation identity before the research capture."""
     saved = run.get("answerCapture") if not ordinary else None
     parent = await result_parent(wf, run) if not saved else saved["params"]["parent_handle"]
     params = {
@@ -402,7 +409,8 @@ async def _capture(wf, run, *, ordinary, cache=None):
             from workflowy_invocation import arguments, result_text
             reply = _reply(result_text(await wf._send_tool("anchor", arguments("point.capture", saved["params"], saved["key"], "recover"))))
         else:
-            saved = {"key": str(uuid.uuid4()), "params": params}
+            from workflowy_invocation import mint_invocation_id
+            saved = {"key": mint_invocation_id(), "params": params}
             _save_run(cache, run, answerCapture=saved)
             reply = _reply(await wf.call("anchor", "point.capture", params, invocation_id=saved["key"]))
     else:
@@ -500,8 +508,15 @@ def _save_run(cache, run, **changes):
     run.update(latest)
 
 
+# @beacon[
+#   id=oc-view-run@publish_answer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Publishes exact LF answer bytes under a persisted canonical invocation key; re-entry confirms by readback or recovers the original append without a duplicate write.,
+# ]
 async def publish_answer(cache, run, account, *, wf):
-    """Exact file-to-AP append. Re-entry reads back/recoveries the original effect, never blindly appends twice."""
+    """Exact append with a canonical key; re-entry reads back or recovers, never duplicates."""
+    from workflowy_invocation import mint_invocation_id
     scratch = Path(run["scratch"])
     output = scratch / "answer.txt"
     payload = (f"## Boom account · {run['runId']}\n\n"
@@ -512,7 +527,7 @@ async def publish_answer(cache, run, account, *, wf):
     if run.get("answerAcknowledged"):
         return
     params = {"node_handle": run["result"], "text_file": str(output), "separator": "\n\n"}
-    key = run.get("appendInvocation") or str(uuid.uuid4())
+    key = run.get("appendInvocation") or mint_invocation_id()
     if run.get("appendStarted"):
         note = await wf.read_note_text(run["result"])
         if expected in note:

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -82,6 +83,8 @@ class WF:
 
     async def call(self, family, verb, params, **kw):
         self.calls.append((family, verb, copy.deepcopy(params), kw))
+        if key := kw.get("invocation_id"):
+            assert key.startswith("nxi1-") and str(UUID(key[5:], version=4)) == key[5:]
         if self.fail == verb:
             raise RuntimeError("Fixture " + verb + " unavailable")
         if verb == "point.capture":
@@ -709,7 +712,7 @@ def test_answer_capture_owner_loss_recovers_original_invocation_not_another_ap(c
     wf = CaptureLost()
     with pytest.raises(RuntimeError, match="Capture reply lost"):
         asyncio.run(R._capture(wf, run, ordinary=False, cache=cache))
-    assert run["answerCapture"]["key"]
+    assert run["answerCapture"]["key"].startswith("nxi1-")
     assert asyncio.run(R._capture(wf, run, ordinary=False, cache=cache)) == "[ap:ANSWER]"
     assert len(wf.calls) == 1
 
