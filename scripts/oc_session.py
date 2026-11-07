@@ -307,7 +307,7 @@ def also_open(pages: list[dict], sid: str, tag: str) -> str:
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh session sub [--parent NNN] [--letter x] [--topic …] [--kind K | --halt-watch | --watch] [--dry-run]`: a sub-session of the newest (or named) primary: its local sub-Dock inside the parent session Dock, then its 🟢 Residue + Board page in 🧩 SUB-SESSIONS. A special kind (SUB_KINDS, data) is made in the same writes: its topic, its tags on the page at capture (the halt watch: #mgr-inbox, the program inbox of oc_managers.current_target; the watch: #mgr-watch, oc_managers.current_watch; another open page with the same tag is named, the most recent acts) and the one printed line pointing at its job's page.,
+#   comment=Create the sub-Dock and tagged Residue/Board page with compatible SUB_KINDS flags, topic and job pointer. A watch publishes starting to the coverage bridge only after page creation, never readiness; its actual first completed check and timer establish coverage.,
 # ]
 async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
     kind = SUB_KINDS.get(getattr(a, "kind", None) or "")
@@ -400,6 +400,8 @@ async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
         print(f"   sub-Dock : {sub_dock}  (Manager-Session-{sid}, inside Manager-Session-{nnn})")
         print(f"   page     : {page_ap}  {new_uuid(ack)}  ({CONTAINER_MARK})")
         print(f"   stamp    : --session {sid}")
+    if WATCH_TAG in tags:
+        await publish_watch('starting', sid, new_uuid(ack))
     for t in tags:
         if t in TAG_ROLES:
             print(f"   {TAG_ROLES[t]['print']}")
@@ -499,7 +501,7 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 #   id=oc-session@cmd_close,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh session close NNN-x` at a sub-session's final curation: refuses a page that is not 🟢 or still has an uncurated tail (--force), turns its 🟢 into 🔚, then removes the kind tags it carries (#mgr-inbox: programs ask the current primary again; #mgr-watch: the watch stops running there) in one call (a failed removal is a warning: a closed page is never the inbox or the watch).,
+#   comment=Close the curated sub-session page and remove its kind tags; a watch publishes closure for primary fallback even if tag removal fails. A closed page is never elected and this command stops no task or process.,
 # ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
     inbox = ""
@@ -525,7 +527,20 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
                          "watch, but take the tag off by hand (tag.remove on the page).")
     print(f"✅ {p['id']} closed (🟢 → 🔚).{inbox} The primary folds it at its next curation: merge the page's Residue "
           f"and Board sections, then `oc_session.py fold {p['id']} --merged`.")
+    if WATCH_TAG in carried:
+        await publish_watch('close', p['id'], p['uuid'])
     return 0
+
+
+async def publish_watch(action, session, page):
+    """A failed bridge hook never rolls back a successful page mutation; observation reconciles its postcondition."""
+    from oc_timer import coverage_call
+    try:
+        await asyncio.to_thread(coverage_call, action, session=session, page=page)
+        print(f'   Watch coverage: {action} published (page presence is not readiness).')
+    except Exception as error:
+        print(f'   ⚠️ Watch coverage hook unavailable ({type(error).__name__}); coverage is unproved. '
+              'The host reconciles the page; the primary keeps its own loop.')
 
 
 async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:

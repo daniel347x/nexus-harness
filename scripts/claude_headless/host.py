@@ -1818,9 +1818,9 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-#   comment=One journaled user line per caller UUID (never resent), after this generation has Workflowy tools; waits/reconnects before first delivery without a model probe. Keeps observer retirement, own-turn and steer semantics and exact receipts.,
+#   comment=One journaled user line per caller UUID, never resent, after Workflowy readiness. An optional internal coordination admission check runs under the command lock after readiness and before receipt admission; ordinary Send, observer retirement and steer semantics stay unchanged.,
     # ]
-    async def send(self, mid, submitted, original, recovery_id=None, steer=False):
+    async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None):
         mid = native_id(mid)
         if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
             raise ValueError('nonempty submitted and exact original text required')
@@ -1896,6 +1896,8 @@ class NativeSession:
                 receipt['superseded_recovery'] = superseded
             if self.infrastructure_error:
                 raise RuntimeError('durability unavailable: Send refused')
+            if admission_check is not None and not await admission_check():
+                return None  # a factual coordination notice became stale while awaiting this lock/readiness
             self.store.put('receipts', self.sid, receipt, mid)
             # Read back before attempting stdin. This receipt never authorizes blind replay.
             if self.store.get('receipts', self.sid, mid) != receipt:
@@ -3887,14 +3889,14 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability and memory-only stdio-proof health beside native controls/accounts/durable observations; after the SIGTERM cut only read-only verbs are admitted while queued writers drain.,
+#   comment=One local verb per capability, with watch coverage registration/status beside native controls, accounts and observations. Health advertises the supervision-owned bridge; after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if self.stopping and method not in {
-                'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
+                'health', 'account_status', 'quota_checks', 'watch_status', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
                 'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
                 'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries'}:
@@ -3913,10 +3915,12 @@ class Host:
                           'mcp_status', 'mcp_reconnect',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                            'quota_checks', 'quota_check_control', 'forget', 'reinstate',
+                             'quota_checks', 'quota_check_control', 'watch_status', 'watch_update', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
+                    'watch_coordination': {'version': 1, 'cadence_seconds': 60, 'grace_seconds': 600,
+                                           'coverage': self.supervisor.watch.status()},
                     'forget': self.forget_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.
                     'warm': {key: list(ids) for key, ids in self.warm.items()},
@@ -3989,6 +3993,10 @@ class Host:
             return self.reinstate(params)
         if method == 'quota_checks':
             return self.store.records('quota_checks')
+        if method == 'watch_status':
+            return self.supervisor.watch.status()
+        if method == 'watch_update':
+            return await self.supervisor.watch.update(**params)
         if method == 'quota_check_control':
             return self.supervisor.quota_wake.control_episode(**params)
         if method == 'observer_inventory':
@@ -4301,6 +4309,7 @@ class Host:
             await asyncio.gather(self.ready_task, return_exceptions=True)
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
+            await self.supervisor.watch.shutdown()
             self.loop_lag_task.cancel()
             await asyncio.gather(self.loop_lag_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.

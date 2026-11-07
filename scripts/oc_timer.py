@@ -12,9 +12,13 @@ Durations: 90s, 30m, 1h, 1h30m, 2h, or plain seconds (90). Anything over 2h, the
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
+import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime
 
 for _stream in (sys.stdout, sys.stderr):
@@ -26,6 +30,77 @@ for _stream in (sys.stdout, sys.stderr):
 MAX_SECONDS = 2 * 3600  # Claude Code's background-task ceiling (7,200,000 ms)
 _UNITS = {"h": 3600, "m": 60, "s": 1}
 _DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
+
+
+def coverage_call(action, **params):
+    """Bounded CLI-to-host hook using the caller's actual conversation and native generation."""
+    import oc_backend
+    from oc_doorbell import nearest_runtime
+    runtime = nearest_runtime(os.environ)
+    conversation = os.environ.get('CC_CONTEXT_EXECUTION_ID' if runtime == 'claude' else 'OPENCODE_SESSION_ID')
+    host = oc_backend.connect(os.environ.get('CC_CONTEXT_HOST_SOCKET') or None, require_seats=False, wait=False)
+    generation = None
+    if conversation and conversation.startswith('cc-'):
+        record = host.call('state', execution_id=conversation, wait=False)
+        generation = record['generation']
+        binding = os.environ.get('CC_CONTEXT_BINDING')
+        if not binding or hashlib.sha256(binding.encode()).hexdigest() != record.get('context_binding_sha256'):
+            raise ValueError('calling shell belongs to a different native generation')
+    return host.call('watch_update', action=action, conversation=conversation, generation=generation, wait=False, **params)
+
+
+def coverage_instruction():
+    """An explicit primary timer rings regardless; its output reconciles ownership before a new sweep."""
+    import oc_managers
+    try:
+        watch = asyncio.run(oc_managers.manager_state()).get('watch') or {}
+    except Exception:
+        watch = {}
+    if watch.get('covering'):
+        return ('Coverage instruction: selected watch covers; stop ONLY your own check-in and self-started quota '
+                'timers, no duplicate sweep or re-arm. Re-read oc.sh managers before acting.')
+    return ('Coverage instruction: no selected watch has confirmed current coverage (' + watch.get('health', 'unknown')
+            + '); check programs and both providers quota now, then restore your own cadence while needed. '
+            'Never revive quota50.py; never stop another session\'s timer.')
+
+
+# @beacon[
+#   id=oc-timer@coordinated_timer,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Opt-in watch arm/wake/progress/stand-down and primary acknowledgment modes: the timer process registers its exact witness, completed check and actual deadline before sleeping; primary check-in prints current coverage advice on completion. No cross-session task control.,
+# ]
+def coordinated_timer(args, seconds):
+    """Registration occurs inside the real background timer, never when its page merely opens."""
+    if args.coverage_ack is not None:
+        answer = coverage_call('ack', revision=args.coverage_ack)
+        print('Coverage action acknowledgment: ' + ('recorded' if answer.get('acknowledged') else answer['reason']))
+        return 0
+    action = 'progress' if args.watch_progress else 'stop' if args.watch_stop else 'arm'
+    if args.watch or args.watch_progress or args.watch_stop:
+        from claude_headless.host import witness
+        params = {'session': args.session, 'page': args.page}
+        if action == 'arm':
+            timer_id, deadline = str(uuid.uuid4()), time.time() + seconds
+            params.update(timer_id=timer_id, timer={'pid': os.getpid(), 'witness': witness(os.getpid())},
+                          last_check_at=args.completed_at if args.completed_at is not None else time.time(),
+                          next_wake_at=deadline)
+        answer = coverage_call(action, **params)
+        if not answer.get('registered'):
+            print('Watch: ' + answer.get('reason', 'registration not confirmed'), flush=True)
+            return 0
+        if action != 'arm':
+            print(f'Watch {action} registered; no process or timer was stopped.', flush=True)
+            return 0
+        print(f'Watch wake registered: deadline {deadline}; timer {timer_id}.', flush=True)
+        time.sleep(max(0, deadline - time.time()))
+        try:
+            coverage_call('wake', session=args.session, page=args.page, timer_id=timer_id)
+        except Exception:
+            print('Watch wake registration unavailable; run oc.sh managers before checking or re-arming.', flush=True)
+    else:
+        time.sleep(seconds)
+    return None
 
 
 def parse_duration(text: str) -> int:
@@ -49,22 +124,50 @@ def parse_duration(text: str) -> int:
 #   id=oc-timer@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh timer ‹duration› [--label]`: one-shot background wake-up timer for Managers/Conductors; sleeps (≤2h; 90s/30m/1h30m/plain seconds) then prints one ⏰ line and exits 0. The caller re-arms it.,
+#   comment=Plain one-shot timers retain sleep/print behavior exactly; explicit --watch registers actual coverage and --check-in prints ownership advice. Progress, stand-down and primary action acknowledgment are explicit no-sleep modes.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh timer", description=__doc__.split("\n\n")[0])
-    ap.add_argument("duration", help="90s, 30m, 1h, 1h30m or plain seconds; at most 2h")
+    ap.add_argument("duration", nargs="?", help="90s, 30m, 1h, 1h30m or plain seconds; at most 2h")
     ap.add_argument("--label", default="", help="text echoed in the wake-up line")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument('--watch', action='store_true', help='register this actual watch timer after a completed check')
+    modes.add_argument('--check-in', action='store_true', help='primary timer: print current coverage advice on waking')
+    modes.add_argument('--watch-progress', action='store_true', help='extend checking progress by 10 minutes; no sleep')
+    modes.add_argument('--watch-stop', action='store_true', help='publish your own watch stand-down; stops no process')
+    modes.add_argument('--coverage-ack', type=int, metavar='REV', help='primary: acknowledge action on current coverage')
+    ap.add_argument('--session', help='watch stamp NNN-x')
+    ap.add_argument('--page', help='watch page AP-ID or full UUID')
+    ap.add_argument('--completed-at', type=float, help='Unix time of the completed check (default: this invocation)')
     args = ap.parse_args(argv)
+    no_sleep = args.watch_progress or args.watch_stop or args.coverage_ack is not None
+    if no_sleep and args.duration:
+        ap.error('progress, stop and acknowledgment take no duration')
+    if not no_sleep and not args.duration:
+        ap.error('a timer needs a duration')
+    if (args.watch or args.watch_progress or args.watch_stop) and not (args.session and args.page):
+        ap.error('watch modes need --session NNN-x and --page HANDLE')
     try:
-        seconds = parse_duration(args.duration)
+        seconds = parse_duration(args.duration) if args.duration else None
     except ValueError as e:
         print(f"oc.sh timer: {e}", file=sys.stderr)
         return 2
-    time.sleep(seconds)
+    if args.watch or args.check_in or no_sleep:
+        try:
+            result = coordinated_timer(args, seconds)
+        except Exception as error:
+            print(f'Watch coordination unavailable ({type(error).__name__}); coverage is not confirmed. '
+                  'The primary keeps its loop; inspect oc.sh managers and re-arm this watch.', file=sys.stderr)
+            return 2
+        if result is not None:
+            return result
+    else:
+        time.sleep(seconds)
     parts = [f"⏰ timer {args.duration} elapsed"] + ([args.label] if args.label else [])
     parts.append(datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"))
     print(" · ".join(parts), flush=True)
+    if args.check_in:
+        print(coverage_instruction(), flush=True)
     return 0
 
 

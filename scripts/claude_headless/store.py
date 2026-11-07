@@ -173,6 +173,10 @@ class Store:
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS quota_checks(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS watch_coverage(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS watch_notices(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS observations(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS observer_recoveries(sid TEXT, rid TEXT, body TEXT NOT NULL,
@@ -548,7 +552,8 @@ class Store:
         return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
 
     def records(self, table, sid=None):
-        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries'):
+        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries',
+                         'watch_coverage', 'watch_notices'):
             raise ValueError('unsupported projection table')
         sql, args = f'SELECT body FROM {table}', ()
         if sid is not None:
