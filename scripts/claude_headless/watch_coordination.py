@@ -274,6 +274,8 @@ class WatchCoordination:
         except Exception as error:
             self.error = type(error).__name__ + ': coverage observation unavailable'
             try:
+                if self.store.get('watch_coverage', '', 'state') is None:
+                    return  # no known watch/obligation to publish; unknown health needs no invented durable state
                 previous = self.load()
                 value = {**previous, 'health': 'unknown', 'covering': False, 'owner': 'primary',
                          'reason': self.error, 'observed_at': self.clock()}
@@ -368,6 +370,7 @@ class WatchCoordination:
         else:
             receipt = None
         if receipt:
+            notice['receipt'] = receipt
             if (receipt.get('submitted') != notice['submitted'] or
                     (notice.get('generation') is not None and receipt.get('generation') != notice['generation'])):
                 notice.update(status='uncertain', failure='exact notice body differs; never replay')

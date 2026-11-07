@@ -355,6 +355,14 @@ def test_counter_seeds_from_pre_counter_state_and_notices(tmp_path):
     assert store.next_watch_revision() == 11
 
 
+def test_unavailable_directory_without_any_watch_does_not_invent_rows(tmp_path):
+    lab = Lab(tmp_path)
+    lab.unreadable = True
+    run(lab.owner.advance())
+    assert lab.store.records('watch_coverage') == []
+    assert not lab.owner.status()['covering']
+
+
 def test_stale_completed_check_cannot_reclaim_coverage(tmp_path):
     lab = Lab(tmp_path)
     async def scenario():
