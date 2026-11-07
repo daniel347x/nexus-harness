@@ -1,0 +1,1272 @@
+"""Read-only, hint-independent story evidence and the boom's live message appendix.
+
+``gather_program`` is a background collector, not an instant cache probe. It uses
+one complete archive-inclusive cached scry and the existing inventory adapter,
+then follows durable references absent from that inventory. ``select_sources``
+is its pure, fixtureable selection/measurement/cut owner. Bodies are self notes,
+never implicit report subtrees; selected windows do not overlap.
+``probe_program`` supplies archive-inclusive identities without AP body reads;
+clock-only changes and growing-assignment purpose changes remain qualified.
+Unrelated outside sources remain context, not program-record triggers. Logical
+registry-report and actual-job ownership is separate from discovery location;
+orientation fingerprints independently retain the purpose/contract exceptions.
+
+All clocks in this module are Unix seconds. Native message clocks are converted
+from milliseconds at the reader boundary. Selection scales are soft targets:
+primary reports, decisions, the whole Ledger and the current tip survive core
+excess. There is no final prompt crop, model call, refresh or target mutation.
+
+``recent_messages`` reads the native hour set without AP reads or a newest-N
+scan. Its 64 KiB UTF-8 display heuristic includes framing; it is deliberately
+separate from the unbounded current material used for account generation.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from datetime import datetime, timezone
+import hashlib
+import inspect
+import json
+import math
+import re
+import sqlite3
+import time
+
+from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
+from oc_binding import row_binding
+from oc_common import registry_from_note
+from oc_view import _record_briefs, _record_handle, _record_number, extract_yaml_block
+
+
+POLICY = "boom-story-v3-1"
+SMALL_TOKENS = 32_000
+STORY_TOKENS = 100_000
+LARGE_TOKENS = 300_000
+RECENT_BYTES = 65_536
+AP = re.compile(r"\[ap:[a-z0-9]+\]", re.I)
+REFERENCE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\w-])", re.I)
+HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*#*\s*$", re.M)
+RESULT = re.compile(r"^#{1,3}\s+(?:Result|PARTIAL)\b", re.I | re.M)
+PLAN_HEADING = re.compile(r"\b(?:purpose|contract|scope|waves?|units?|chains?|plan|dependencies|ordering|remaining|disposition|outcome)\b", re.I)
+OLD_HEADING = re.compile(r"\b(?:original prompt|revision history|changelog|superseded|old prompt|previous revisions)\b", re.I)
+CLASSES = ("purpose", "skyview", "brief", "assignment", "report", "decision", "plan", "scope",
+           "ledger", "state", "human", "working", "quick_leg", "program", "messages", "card")
+
+
+def _get(value, key, default=None):
+    return value.get(key, default) if isinstance(value, dict) else getattr(value, key, default)
+
+
+def _seconds(value, *, native=False):
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) / 1000 if native or abs(value) >= 100_000_000_000 else float(value)
+    try:
+        date = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return (date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _clock(value):
+    return datetime.fromtimestamp(value, timezone.utc).isoformat() if value is not None else "unknown"
+
+
+def _hash(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _measure(text):
+    return {"characters": len(text), "bytes": len(text.encode("utf-8")), "estimatedTokens": math.ceil(len(text) / 4)}
+
+
+def _tags(row):
+    return {str(tag).lstrip("#").split("--", 1)[0] for tag in row.get("tags") or []}
+
+
+def _references(value):
+    if isinstance(value, dict):
+        return list(dict.fromkeys(h for part in value.values() for h in _references(part)))
+    if isinstance(value, (list, tuple)):
+        return list(dict.fromkeys(h for part in value for h in _references(part)))
+    if not isinstance(value, str):
+        return []
+    return list(dict.fromkeys(f"[ap:{m[0][4:-1].upper()}]" if m[0].lower().startswith("[ap:") else m[0].lower()
+                              for m in REFERENCE.finditer(value)))
+
+
+def _block(note, key):
+    parsed = extract_yaml_block(note or "", key) or {}
+    return parsed.get(key) if isinstance(parsed.get(key), dict) else {}
+
+
+def _normal_registry(interface):
+    rows = []
+    for source in interface.get("sessions") or []:
+        if not isinstance(source, dict):
+            continue
+        binding = row_binding(source)
+        rows.append({**source, "number": _record_number(source), "briefs": _record_briefs(source),
+                     "report": _record_handle(source.get("report")) or None,
+                     "backend": binding[0] if binding else None,
+                     "sessionId": binding[1] if binding and binding[0] != "invalid" else None,
+                     "reservation": binding is None})
+    return sorted(rows, key=lambda row: (row["number"], row.get("sessionId") or ""))
+
+
+def _sessions(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [row for row in value if isinstance(row, dict)]
+    return _sessions(_get(value, "sessions", []))
+
+
+def _archived(row):
+    return bool(row.get("archived") or row.get("is_archived") or row.get("archive") or row.get("_archive")
+                or row.get("archive_origin") or row.get("archive_file") or row.get("_archive_banner")
+                or any(value for key, value in row.items() if key.lstrip("_").startswith("archive_") and key != "archive_policy")
+                or str(row.get("source") or "").lower() in {"archive", "archived"}
+                or isinstance(row.get("provenance"), dict) and row["provenance"].get("kind") in {"archive", "archived"})
+
+
+def _provenance(row):
+    return {"kind": "archive" if _archived(row) else "live-cache",
+            **{key: row[key] for key in ("archive", "_archive", "archive_origin", "archive_file", "archive_path", "archive_source", "_archive_banner")
+               if row.get(key)}}
+
+
+def _version(row):
+    note = row.get("note")
+    return {"createdAt": _seconds(row.get("created_at")), "modifiedAt": _seconds(row.get("modified_at")),
+            "fingerprint": _hash([row.get("name") or "", note]) if isinstance(note, str) else None,
+            "nameFingerprint": _hash(row.get("name") or ""), "selfBytes": row.get("self_bytes"),
+            "name": row.get("name") or "", "handle": row.get("ap_id") or row["id"],
+            "parent": row.get("parent_id"), "inProgram": row.get("in_program", True),
+            "completed": row.get("completed"), "observed": True, "incorporated": False,
+            "pending": not isinstance(note, str), "ranges": [], "omissions": []}
+
+
+def _different(before, after):
+    """Clocks are witnesses, not progress: moving unchanged content is not new work."""
+    if not isinstance(before, dict):
+        return True
+    if before.get("fingerprint") is not None and after.get("fingerprint") is not None:
+        return (before["fingerprint"] != after["fingerprint"] or before.get("completed") != after.get("completed"))
+    if before.get("fingerprint") != after.get("fingerprint"):
+        return True
+    return any(before.get(key) != after.get(key) for key in ("createdAt", "modifiedAt", "completed"))
+
+
+def _windows(note, *, plan=False):
+    """Actual plan/purpose sections of long specs, with exact inclusive line windows.
+
+    Economical notes stay whole. When no useful heading exists the whole note
+    remains preferable to pretending that a one-line title is its plan.
+    """
+    lines = note.splitlines(keepends=True)
+    if not plan or len(note) <= STORY_TOKENS:  # economical versus the ordinary full-input scale, not a cap
+        return [(1, len(lines))] if lines else [(1, 0)]
+    headings = [(match.start(), len(match[1]), match[2]) for match in HEADING.finditer(note)]
+    selected = []
+    for offset, level, title in headings:
+        if not PLAN_HEADING.search(title) or OLD_HEADING.search(title):
+            continue
+        # A plan-looking subheading inside an explicitly old prompt is still old.
+        ancestors = []
+        for earlier, depth, name in headings:
+            if earlier >= offset:
+                break
+            while ancestors and ancestors[-1][0] >= depth:
+                ancestors.pop()
+            ancestors.append((depth, name))
+        if any(OLD_HEADING.search(name) for _, name in ancestors):
+            continue
+        end = next((position for position, depth, _ in headings if position > offset and depth <= level), len(note))
+        start_line = note.count("\n", 0, offset) + 1
+        end_line = note.count("\n", 0, end) + (1 if end == len(note) and note and not note.endswith("\n") else 0)
+        selected.append((start_line, end_line))
+    return _merge_ranges(selected) or [(1, len(lines))]
+
+
+def _merge_ranges(ranges):
+    result = []
+    for start, end in sorted(ranges):
+        if result and start <= result[-1][1] + 1:
+            result[-1] = (result[-1][0], max(end, result[-1][1]))
+        else:
+            result.append((start, end))
+    return result
+
+
+def _missing_ranges(ranges, line_count):
+    missing, start = [], 1
+    for low, high in _merge_ranges(ranges):
+        if low > start:
+            missing.append([start, low - 1])
+        start = max(start, high + 1)
+    if start <= line_count:
+        missing.append([start, line_count])
+    return missing
+
+
+def _body(note, ranges):
+    lines = note.splitlines(keepends=True)
+    return "\n".join("".join(lines[start - 1:end]) for start, end in ranges)
+
+
+def _item(row, kind, section, *, ranges=None, number=None, attribution=None, priority=0, eligible=True, reason=None):
+    note = row.get("note")
+    line_count = len(note.splitlines()) if isinstance(note, str) else 0
+    ranges = ranges if ranges is not None else [(1, line_count)]
+    ranges = _merge_ranges(ranges)
+    return {"id": row["id"], "handle": row.get("ap_id") or row["id"], "title": row.get("title") or row.get("name") or "",
+            "class": kind, "section": section, "parent": row.get("parent_id"), "order": row.get("order", 0),
+            "createdAt": _seconds(row.get("created_at")), "modifiedAt": _seconds(row.get("modified_at")),
+            "completed": row.get("completed"), "provenance": _provenance(row), "conductor": number,
+            "attribution": attribution, "ranges": [list(window) for window in ranges], "lineCount": line_count,
+            "full": ranges == [(1, line_count)], "original": _measure(note or ""),
+            "fingerprint": _version(row)["fingerprint"], "text": _body(note, ranges) if isinstance(note, str) else None,
+            "priority": priority, "eligible": eligible, "reason": reason, "inProgram": row.get("in_program", True)}
+
+
+def _render(item):
+    archive = " (archived)" if item["provenance"]["kind"] == "archive" else ""
+    lines = ", ".join(f"{a}–{b}" for a, b in item["ranges"])
+    where = "whole self note" if item["full"] else f"selected self-note lines {lines} of {item['lineCount']}"
+    author = (f" · Conductor -{item['conductor']:03d}" if item.get("conductor") is not None else "")
+    if item.get("attribution"):
+        author += f" · {item['attribution']}"
+    return (f"### {item['class']} · {item['handle']} · {item['title']}{archive}{author}\n"
+            f"Source: {item['id']} · parent: {item.get('parent') or 'none'} · {where} · "
+            f"created: {_clock(item['createdAt'])} · modified: {_clock(item['modifiedAt'])} · "
+            f"completed: {item.get('completed')}\n\n{item['text'] or ''}")
+
+
+def _decision_owner(row, registry, index, sessions, report_references):
+    note = row.get("note") or ""
+    number_match = re.search(r"\b(?:session_number|conductor_number)\s*:\s*['\"]?(\d+)|\bConductor\s*-(\d+)\b", note, re.I)
+    if number_match:
+        return int(next(group for group in number_match.groups() if group)), "explicit session number"
+    explicit = [entry["number"] for entry in registry if entry.get("sessionId") and entry["sessionId"] in note]
+    if len(set(explicit)) == 1:
+        return explicit[0], "explicit session identity"
+    referenced = {hit["id"] for handle in _references(note) if (hit := index.resolve(handle))}
+    by_report = [entry["number"] for entry in registry if entry.get("report") and
+                 (report := index.resolve(entry["report"])) and report["id"] in referenced]
+    by_report += report_references.get(row["id"], [])
+    if len(set(by_report)) == 1:
+        return by_report[0], "report evidence reference"
+    by_id = {session.get("id"): session for session in _sessions(sessions)}
+    intervals = [(entry["number"], _seconds((by_id.get(entry.get("sessionId"), {}).get("time") or {}).get("created"), native=True))
+                 for entry in registry]
+    known = [(number, started) for number, started in intervals if started is not None]
+    created = _seconds(row.get("created_at"))
+    for position, (number, started) in enumerate(known):
+        end = known[position + 1][1] if position + 1 < len(known) else math.inf
+        if created is not None and started <= created < end:
+            return number, "observed session interval; authorship uncertain"
+    return None, "unassigned chronological record; authorship uncertain"
+
+
+def _class(row):
+    tags, title, note = _tags(row), row.get("title") or row.get("name") or "", row.get("note") or ""
+    for tag, kind in (("prog-skyview", "skyview"), ("prog-brief", "brief"), ("prog-report", "report"),
+                      ("prog-decision", "decision"), ("prog-human", "human"), ("prog-result", "quick_leg"),
+                      ("prog-card", "card"), ("prog-ledger", "ledger")):
+        if tag in tags:
+            return kind
+    if re.search(r"\bSkyView\b", title, re.I):
+        return "skyview"
+    if _block(note, "conductor_state") or re.search(r"^\W*ConductorState\b", title, re.I):
+        return "state"
+    if re.search(r"^\W*(?:program\s+)?Ledger\b", title, re.I):
+        return "ledger"
+    if re.search(r"^\W*Master\s*Spec\b|^\W*MasterSpec\b", title, re.I) or "prog-spec" in tags:
+        return "plan"
+    if tags.intersection({"prog-wave", "prog-unit", "prog-chain", "prog-scope"}) or re.search(r"\b(?:Wave|Unit|Chain)\s+\d", title, re.I):
+        return "scope"
+    return "working"
+
+
+def _card_text(card, keys):
+    out = []
+    for key in keys:
+        part = (card or {}).get(key)
+        if not part:
+            continue
+        text = part.get("text") if isinstance(part, dict) else str(part)
+        if text:
+            stamp = f" · {_clock(_seconds(part.get('at')))} · {part.get('by') or 'unknown author'}" if isinstance(part, dict) else ""
+            out.append(f"{key.title()}{stamp}:\n{text}")
+    return "\n\n".join(out)
+
+
+# @beacon[
+#   id=oc-view-story@select_sources,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Selects whole reports Ledger decisions and actual quick legs with measured coverage; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+# ]
+def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
+    """Select an ordinary full/delta bundle from complete normalized self-note rows.
+
+    This is the public fixture seam. No hint, clock, I/O, native-session survival
+    filter or rendered subtree parser participates in ordinary selection.
+    All changed sources can supply delta context, but ``changed`` means program
+    records only; the independent purpose fingerprint covers outside contracts.
+    ``inProgram`` records discovery; ``programRecord`` also recognizes this
+    program's registered reports and actual policy.job, even on direct recovery.
+    """
+    rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
+    interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
+    row_ids = {row["id"] for row in rows}
+    root = next((row for row in rows if row.get("parent_id") not in row_ids), rows[0] if rows else None)
+    root_note = (root or {}).get("note") or ""
+    if not interface:
+        interface = registry_from_note(root_note)[0] or {}
+    registry = _normal_registry(interface)
+    policy, quick = _block(root_note, "policy"), _block(root_note, "quick_state")
+    # quick_state commonly shares policy's YAML fence; the shared reader handles either placement.
+    if policy and not quick:
+        parsed = extract_yaml_block(root_note, "policy") or {}
+        quick = parsed.get("quick_state") if isinstance(parsed.get("quick_state"), dict) else {}
+    index, candidates, represented, missing = HandleIndex(rows), [], set(), []
+    classes = {row["id"]: _class(row) for row in rows}
+    if not (policy.get("job") or quick or policy.get("profile") == "quick"):
+        # Full-program worker sockets can carry prog-result too. They are
+        # supporting results, not an invented quick-leg history before -001.
+        classes = {identifier: "working" if kind == "quick_leg" else kind for identifier, kind in classes.items()}
+    newest = registry[-1] if registry else {}
+    seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
+    current_briefs = set(newest.get("briefs") or [])
+    skyview = _record_handle(seed.get("skyview"))
+    report_ids, brief_numbers, report_references = {}, defaultdict(list), defaultdict(list)
+    for entry in registry:
+        for handle in entry["briefs"]:
+            if brief := index.resolve(handle):
+                brief_numbers[brief["id"]].append(entry["number"])
+        if entry.get("report") and (report := index.resolve(entry["report"])):
+            report_ids[report["id"]] = entry["number"]
+            classes[report["id"]] = "report"
+            for handle in _references(report.get("note")):
+                if referred := index.resolve(handle):
+                    report_references[referred["id"]].append(entry["number"])
+
+    def add(row, kind, section, **kwargs):
+        item = _item(row, kind, section, **kwargs)
+        # Identity plus disjoint note windows, never title-based body duplication.
+        used = [window for other in candidates if other["id"] == row["id"] for window in other["ranges"]]
+        ranges = []
+        for low, high in item["ranges"]:
+            remaining = [(low, high)]
+            for a, b in used:
+                remaining = [(x, y) for start, end in remaining
+                             for x, y in ((start, min(end, a - 1)), (max(start, b + 1), end)) if x <= y]
+            ranges.extend(remaining)
+        if not ranges and (used or item["text"]):
+            return
+        if not ranges and item["lineCount"] == 0:
+            ranges = [(1, 0)]
+        item["ranges"] = [list(window) for window in _merge_ranges(ranges)]
+        item["text"] = _body(row["note"], item["ranges"]) if isinstance(row.get("note"), str) else None
+        item["full"] = item["ranges"] == [[1, item["lineCount"]]]
+        candidates.append(item)
+        represented.add(row["id"])
+
+    def reference(handle, kind, section, **kwargs):
+        row = index.resolve(handle)
+        if row:
+            classes[row["id"]] = kind
+            add(row, kind, section, **kwargs)
+        elif handle:
+            missing.append({"handle": handle, "class": kind, "reason": "Referenced source is absent from the observed inventory", "pending": True})
+        return row
+
+    if skyview:
+        reference(skyview, "skyview", "orientation")
+    for handle in newest.get("briefs") or []:
+        reference(handle, "brief", "orientation", number=newest["number"], attribution="current Brief")
+    job_handle = _record_handle(policy.get("job"))
+    job = index.resolve(job_handle) if job_handle else None
+    if job:
+        split = RESULT.search(job.get("note") or "")
+        line = (job["note"].count("\n", 0, split.start()) + 1) if split else len((job.get("note") or "").splitlines()) + 1
+        add(job, "assignment", "orientation", ranges=[(1, line - 1)], attribution="original quick assignment")
+        classes[job["id"]] = "quick_leg"
+    elif job_handle:
+        reference(job_handle, "assignment", "orientation")
+
+    # Historical Briefs are deduplicated across the complete numeric registry.
+    for entry in registry:
+        for handle in entry["briefs"]:
+            if handle not in current_briefs:
+                reference(handle, "brief", "history", number=entry["number"], attribution="historical Brief, not current instructions")
+        if entry.get("report"):
+            reference(entry["report"], "report", "history", number=entry["number"])
+    for row in rows:
+        if classes[row["id"]] == "report" and row["id"] not in represented:
+            report = _block(row.get("note"), "conductor_report")
+            number = report.get("session_number")
+            add(row, "report", "history", number=int(number) if str(number).isdigit() else None,
+                attribution="report not linked in the registry")
+        elif classes[row["id"]] == "decision":
+            number, attribution = _decision_owner(row, registry, index, sessions, report_references)
+            add(row, "decision", "history", number=number, attribution=attribution)
+
+    # Existing quick legs are a history before promotion too. PARTIAL and its
+    # resumed Result are one self note, not an invented extra leg or wave.
+    legs = [row for row in rows if classes[row["id"]] == "quick_leg"]
+    if job and job not in legs:
+        legs.insert(0, job)
+    for row in sorted(legs, key=lambda row: (0 if job and row["id"] == job["id"] else 1, row.get("order", 0), row["id"])):
+        add(row, "quick_leg", "history", attribution="actual ordered Result leg; PARTIAL resumes in place")
+
+    primary_rows = [row for row in rows if classes[row["id"]] in {"report", "decision", "state", "plan", "scope", "quick_leg"}
+                    or root and row["id"] == root["id"]]
+    referenced = {hit["id"] for row in primary_rows for handle in _references(row.get("note")) if (hit := index.resolve(handle))}
+    # Explicit human accounts, including cited Navigator accounts, have meaning
+    # ordinary worker children need not have. Keep only one newest unlinked
+    # major-scope overview, not every worker's human child.
+    overviews = {}
+    for row in rows:
+        parent = index.rows.get(row.get("parent_id"), {})
+        if classes[row["id"]] == "human" and classes.get(parent.get("id")) == "scope":
+            key = parent["id"]
+            if key not in overviews or (row.get("created_at") or 0, row.get("order", 0)) > (overviews[key].get("created_at") or 0, overviews[key].get("order", 0)):
+                overviews[key] = row
+    for row in rows:
+        identifier, kind = row["id"], classes[row["id"]]
+        if identifier in represented:
+            continue
+        if root and identifier == root["id"]:
+            add(row, "program", "overlays")
+        elif kind in {"plan", "scope", "ledger", "state"}:
+            add(row, kind, "overlays", ranges=_windows(row.get("note") or "", plan=kind in {"plan", "scope"}),
+                attribution="current plan/scope overlay" if kind in {"plan", "scope"} else None)
+        elif kind == "human":
+            parent_kind = classes.get(row.get("parent_id"))
+            parent = index.rows.get(row.get("parent_id"), {})
+            explicit = identifier in referenced
+            linked = parent_kind in {"report", "decision"}
+            overview = row in overviews.values()
+            eligible = explicit or linked or overview
+            duplicate = bool((row.get("note") or "").strip()) and (row.get("note") or "").strip() in (parent.get("note") or "")
+            if duplicate:
+                eligible = False
+            numbers = report_references.get(identifier) or ([report_ids[row["parent_id"]]] if row.get("parent_id") in report_ids else [])
+            add(row, kind, "history", number=min(numbers) if numbers else None,
+                priority=1 if explicit or linked else 2, eligible=eligible,
+                reason=None if eligible else "Exact explanatory body already present in its report/decision" if duplicate else
+                "Unreferenced worker human account; not part of the ordinary explanatory selection")
+        elif kind == "card":
+            # A supplied local card is rendered once below; its AP still belongs
+            # to the observed cut and fresh identities-only inventory.
+            add(row, kind, "overlays", eligible=not bool(card),
+                reason="The supplied card projection is rendered once" if card else None)
+        elif kind in {"brief", "skyview"}:
+            add(row, kind, "history", priority=2, attribution="unlinked historical orientation")
+        else:
+            add(row, "working", "history", priority=2 if identifier in referenced else 3,
+                reason="Referenced working self note" if identifier in referenced else "Least-covering unreferenced working-note fallback")
+
+    # Referenced selected explanations may themselves point to useful Navigator
+    # accounts or working notes already present in the complete cached inventory.
+    explanation_refs = {hit["id"] for item in candidates if item["class"] == "human" and item["eligible"]
+                        for handle in _references(item["text"]) if (hit := index.resolve(handle))}
+    for item in candidates:
+        if item["id"] in explanation_refs and item["class"] in {"human", "working"}:
+            item.update(eligible=True, priority=min(item["priority"], 2), reason="Referenced by a selected explanatory account")
+
+    versions = {row["id"]: {**_version(row), "class": "program" if root and row["id"] == root["id"] else classes[row["id"]]} for row in rows}
+    primary_records = set(report_ids)
+    if job:
+        primary_records.add(job["id"])
+    for identifier, version in versions.items():
+        # Location cannot revoke explicit ownership. Conversely, a report/result
+        # tag or an arbitrary outside link does not establish primary ownership.
+        version["programRecord"] = bool(version["inProgram"] or identifier in primary_records)
+    for item in candidates:
+        item["programRecord"] = versions[item["id"]]["programRecord"]
+    old_nodes = (previous_cut or {}).get("nodes") or {}
+    changed_ids = {identifier for identifier, version in versions.items() if _different(old_nodes.get(identifier), version)}
+    # Disappearing from one discovery scope is not proof of new work: archive
+    # relocation or a moved container can change discovery without changing a
+    # source. Direct registry references above still recover those reports.
+    # Do not spend a generation on an outside explanation alone. Keep those
+    # changed identities for selection/cuts when a build is otherwise due.
+    changed = None if previous_cut is None else any(versions[identifier]["programRecord"] for identifier in changed_ids)
+    changed_reports = {item["conductor"] for item in candidates if item["class"] == "report" and item["id"] in changed_ids}
+    all_size = sum(len(_render(item)) for item in candidates if item["eligible"] and item["text"] is not None)
+    clocks = [clock for version in versions.values() for clock in [version["createdAt"], version["modifiedAt"]]]
+    clocks = [clock for clock in clocks if clock is not None]
+    complex_program = (clocks and max(clocks) - min(clocks) >= 7 * 86400) or sum(item["class"] in {"decision", "scope"} for item in candidates) >= 100
+    target = SMALL_TOKENS if all_size <= SMALL_TOKENS * 4 else LARGE_TOKENS if complex_program else STORY_TOKENS
+    selected, omitted = [], []
+    total = 0
+    for item in sorted(candidates, key=lambda item: (item["priority"], item["order"], item["id"], item["ranges"])):
+        reason = None
+        if item["text"] is None:
+            missing.append({"id": item["id"], "handle": item["handle"], "class": item["class"],
+                            "reason": "Self note was not read", "pending": True})
+            continue
+        if not item["eligible"]:
+            reason = item["reason"]
+        elif delta and previous_cut is not None and item["id"] not in changed_ids and item["section"] != "orientation" and item["section"] != "overlays":
+            if not (item["class"] in {"brief", "decision", "human"} and item.get("conductor") in changed_reports):
+                reason = "Unchanged historical self note; prior account retains this evidence"
+        size = len(_render(item))
+        if reason is None and item["priority"] >= 2 and total + size > target * 4:
+            reason = "Secondary explanation/working-note fallback omitted before the primary chronological spine at the soft input target"
+        if reason:
+            omitted.append({"id": item["id"], "handle": item["handle"], "class": item["class"], "ranges": item["ranges"],
+                            "reason": reason, **_measure(_render(item))})
+        else:
+            selected.append(item)
+            total += size
+
+    section_order = {"orientation": 0, "history": 1, "overlays": 2}
+    type_order = {"brief": 0, "report": 1, "decision": 2, "human": 3, "working": 4}
+    selected.sort(key=lambda item: (section_order[item["section"]],
+                                   -2 if item["class"] == "quick_leg" else item["conductor"] if item["conductor"] is not None else (math.inf if registry and item["section"] == "history" else -1),
+                                   type_order.get(item["class"], 0), item["createdAt"] if item["createdAt"] is not None else math.inf,
+                                   item["order"], item["id"], item["ranges"]))
+    leg_positions = [position for position, item in enumerate(selected) if item["class"] == "quick_leg"]
+    ordered_legs = sorted((selected[position] for position in leg_positions), key=lambda item: (item["order"], item["id"]))
+    for position, item in zip(leg_positions, ordered_legs):
+        selected[position] = item
+    # Preserve an incorporated unchanged version on a delta; metadata alone does
+    # not magically incorporate unread or deliberately omitted sources.
+    for identifier, version in versions.items():
+        if delta and identifier not in changed_ids and identifier in old_nodes:
+            for field in ("incorporated", "pending", "ranges", "omissions"):
+                if field in old_nodes[identifier]:
+                    version[field] = old_nodes[identifier][field]
+        own = [item for item in selected if item["id"] == identifier]
+        if own:
+            version["ranges"] = [list(window) for window in _merge_ranges([tuple(window) for item in own for window in item["ranges"]])]
+            version["incorporated"], version["pending"] = True, False
+            count = own[0]["lineCount"]
+            version["omissions"] = _missing_ranges(version["ranges"], count)
+        elif any(item["id"] == identifier for item in omitted):
+            version["deliberatelyOmitted"] = [item["reason"] for item in omitted if item["id"] == identifier]
+
+    purpose_card = (card or {}).get("purpose") or {}
+    purpose_card = purpose_card.get("text") if isinstance(purpose_card, dict) else purpose_card
+    orientation = [item for item in selected if item["section"] == "orientation"]
+    purpose_fingerprint = _hash([purpose_card, [(item["id"], item["class"], item["text"]) for item in orientation]])
+    sections = {name: "\n\n".join(_render(item) for item in selected if item["section"] == name)
+                for name in section_order}
+    if purpose := _card_text(card, ("purpose",)):
+        sections["orientation"] = "### Card Purpose\n\n" + purpose + ("\n\n" + sections["orientation"] if sections["orientation"] else "")
+    if card_overlay := _card_text(card, ("result", "owed")):
+        sections["overlays"] += ("\n\n" if sections["overlays"] else "") + "### Card Result/Owed (dated snapshot)\n\n" + card_overlay
+    reported = [entry for entry in registry if entry.get("report")]
+    highest = max(reported, key=lambda entry: entry["number"], default=None)
+    report_versions = {}
+    for entry in reported:
+        report = index.resolve(entry["report"])
+        report_versions[str(entry["number"])] = {"report": entry["report"], "id": report["id"] if report else None,
+                                                **(versions[report["id"]] if report else {"modifiedAt": None, "fingerprint": None, "incorporated": False, "pending": True})}
+    watermark = {"conductor": highest["number"] if highest else None, "report": highest["report"] if highest else None,
+                 "modifiedAt": report_versions.get(str(highest["number"]), {}).get("modifiedAt") if highest else None}
+    measurements = {kind: {"candidate": {"items": 0, "characters": 0, "bytes": 0, "estimatedTokens": 0},
+                           "selected": {"items": 0, "characters": 0, "bytes": 0, "estimatedTokens": 0}} for kind in CLASSES}
+    for key, items in (("candidate", candidates), ("selected", selected)):
+        for item in items:
+            measured = measurements[item["class"]][key]
+            measured["items"] += 1
+            for field, value in _measure(_render(item)).items():
+                measured[field] += value
+    inventory = [{key: value for key, value in item.items() if key not in {"text", "priority", "eligible"}}
+                 | {"selected": item in selected, "pending": item["text"] is None} for item in candidates]
+    qualifications = []
+    if not registry:
+        qualifications.append("No numeric Conductor registry; legacy/quick history is reconstructed from the observed records.")
+    elif not reported and not policy.get("profile") == "quick":
+        qualifications.append("No registry report pointers; available scopes, decisions and results provide the historical fallback.")
+    result = {"program": (root or {}).get("id"), "handle": (root or {}).get("ap_id") or (root or {}).get("id"),
+            "title": (root or {}).get("title") or "", "items": selected, "inventory": inventory,
+            "cut": {"nodes": versions, "messages": {}}, "purposeFingerprint": purpose_fingerprint,
+            "watermark": watermark, "reportVersions": report_versions, "measurements": measurements,
+            "coverage": {"status": "partial" if missing else "complete", "trimmed": bool(omitted or any(not item["full"] for item in selected)),
+                         "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if policy.get("profile") == "quick" else None,
+            "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications, **sections}
+    result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(_card_text(card, ("purpose",)))}
+                                             for key in ("candidate", "selected")}
+    if card:
+        for key in ("candidate", "selected"):
+            measured = result["measurements"]["card"][key]
+            measured["items"] += int(bool(card_overlay))
+            for field, value in _measure(card_overlay).items():
+                measured[field] += value
+    result = _finalize(result)
+    result["purposeSources"] = [{"id": item["id"], "handle": item["handle"], "class": item["class"],
+                                  "ranges": item["ranges"], "contractFingerprint": _hash(item["text"]),
+                                  **{key: versions[item["id"]].get(key) for key in ("createdAt", "modifiedAt", "nameFingerprint", "selfBytes")}}
+                                 for item in orientation]
+    full = select_sources(rows, interface, card=card, sessions=sessions) if delta and previous_cut is not None else result
+    result["fullSelection"] = {key: full["coverage"][key] for key in ("characters", "bytes", "estimatedTokens")}
+    result["fullEstimatedTokens"] = result["fullSelection"]["estimatedTokens"]
+    return result
+
+
+def _json_reply(reply):
+    parsed = json.loads(reply) if isinstance(reply, str) else reply
+    if isinstance(parsed, dict) and (parsed.get("error") or parsed.get("success") is False):
+        raise RuntimeError(json.dumps(parsed.get("error") or parsed, ensure_ascii=False))
+    return parsed
+
+
+def _required_references(rows, interface):
+    seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
+    out = []
+    for key in ("skyview", "master_spec", "masterspec", "ledger", "conductor_state", "stage_configuration"):
+        if handle := _record_handle(seed.get(key)):
+            out.append(handle)
+    for entry in _normal_registry(interface):
+        out.extend(entry["briefs"])
+        if entry.get("report"):
+            out.append(entry["report"])
+    root_note = rows[0].get("note") or "" if rows else ""
+    root_policy = _block(root_note, "policy")
+    quick_history = bool(root_policy.get("job") or _block(root_note, "quick_state") or root_policy.get("profile") == "quick")
+    for row in rows:
+        note = row.get("note") or ""
+        policy = _block(note, "policy")
+        if handle := _record_handle(policy.get("job")):
+            out.append(handle)
+        state = _block(note, "quick_state") or _block(note, "conductor_state")
+        for key in ("active_socket", "result", "record", "master_spec", "ledger"):
+            out.extend(_references(state.get(key)))
+        # Follow labelled explanations/working notes, not every vault link in
+        # every worker prompt. In-program references need no additional GET.
+        kind = _class(row)
+        if kind in {"report", "decision", "state", "plan", "scope", "human"} or kind == "quick_leg" and quick_history:
+            for line in note.splitlines():
+                if re.search(r"for the human|navigator|working notes?|\baccount\b|\bBrief\b|SkyView|MasterSpec|\bLedger\b", line, re.I):
+                    out.extend(_references(line))
+    return list(dict.fromkeys(out))
+
+
+def _guarded(note):
+    return bool(re.search(r"^\s*(?:\d+\s*[|:]\s*)?[.…].*?(?:\d+\s+lines?\s+(?:elided|omitted)|\belision\b.*?\boffset\b)",
+                          note, re.I | re.M))
+
+
+async def _read_reference(wf, handle, order):
+    """Read a durable source outside the current discovery inventory.
+
+    This location witness is not ownership: selection recognizes registered
+    reports and the actual policy.job separately from unrelated linked context.
+    """
+    metadata, warning = {}, None
+    try:
+        ancestry = _json_reply(await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full", "metrics": False, "markers": False}))
+        metadata = ancestry["rows"][-1]
+    except Exception as error:  # a useful body can remain qualified when metadata is unavailable
+        warning = f"Source metadata unavailable for {handle}: {error}"
+    banner = None
+    if hasattr(wf, "read_note_text"):
+        text = await wf.read_note_text(handle)
+        if text.startswith("⚠️⚠️⚠️ ARCHIVED NODE"):
+            banner, _, text = text.partition("\n")
+        _json_reply_if_object(text)
+        name, _, note = text.partition("\n")
+        note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
+    else:
+        name, note = await wf.read_note(handle)
+    if not isinstance(note, str) or _guarded(note) or name.startswith("⚠") and not banner:
+        raise RuntimeError("Whole source note unavailable or guarded; not an evidence body")
+    identifier = metadata.get("id") or metadata.get("uuid")
+    if not identifier and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", handle, re.I):
+        identifier = handle.lower()
+    if not identifier:
+        raise RuntimeError(warning or "Canonical source identity unavailable")
+    raw = {**metadata, "id": identifier, "name": metadata.get("name") or name, "note": note, "order": order, "in_program": False}
+    if banner:
+        raw["_archive_banner"] = banner
+    row = inventory_row(raw, order)
+    if warning:
+        row["metadataWarning"] = warning
+    return row
+
+
+def _json_reply_if_object(text):
+    if isinstance(text, str) and text.lstrip().startswith("{"):
+        try:
+            value = _json_reply(text)
+        except json.JSONDecodeError:
+            return
+        if isinstance(value, dict) and (value.get("mode") == "file" or value.get("output_file") or value.get("path_record")):
+            raise RuntimeError("Artifact acknowledgement is not an evidence body")
+
+
+def _packet_items(packet):
+    if not isinstance(packet, dict):
+        return []
+    if isinstance(packet.get("bundle"), dict):
+        return _packet_items(packet["bundle"])
+    return [item for item in packet.get("items") or [] if isinstance(item, dict) and isinstance(item.get("text"), str)]
+
+
+def _apply_packet(result, packet, regather):
+    """Reuse only exactly versioned covered windows; supplement everything else."""
+    previous = _packet_items(packet)
+    if regather or not previous or isinstance(packet, dict) and packet.get("policy", POLICY) != POLICY:
+        return "regather"
+    reused = 0
+    for item in result["items"]:
+        same = next((old for old in previous if old.get("id") == item["id"] and old.get("fingerprint") == item["fingerprint"]
+                     and old.get("ranges") == item["ranges"] and old.get("text") == item["text"]), None)
+        if same:
+            # Item text is self-contained; no scratch pointers survive publication.
+            item["text"] = same["text"]
+            reused += 1
+    return "reuse" if reused == len(result["items"]) else "supplement"
+
+
+def _finalize(result, current=None):
+    result["measurements"].pop("framing", None)
+    old_render = _measure(result.get("text") or "")
+    current = current or {"text": "", "messages": [], "errors": []}
+    current_text = current.get("text") or ""
+    if current_text:
+        result["current"] = current_text
+    for message in current.get("messages") or []:
+        key = message.get("id") or _hash([message.get("sessionId"), message.get("at"), message.get("text")])
+        result["cut"]["messages"][key] = {"sessionId": message.get("sessionId"), "at": message.get("at"),
+                                               "fingerprint": _hash(message.get("text") or ""), "incorporated": True}
+    for error in current.get("errors") or []:
+        result["coverage"]["missing"].append({"class": "messages", "reason": str(error), "pending": True})
+    heading = f"# Program evidence · {result.get('handle') or 'unknown'} · {result.get('title') or 'unknown title'}\n"
+    mapping = ("Source order: purpose/SkyView/current Briefs; oldest-first registry reports and decisions; "
+               "current plan/state/whole Ledger; current Conductor/primary-worker material. "
+               "Source order is not authority: newer evidence and later Ledger dispositions can supersede stale snapshots.")
+    registry_lines = [f"Conductor -{entry['number']:03d} · {entry.get('sessionId') or 'unbound reservation'} · "
+                      f"report: {entry.get('report') or 'none'} · Briefs: {', '.join(entry['briefs']) or 'none'}"
+                      for entry in result["registry"]]
+    parts = [heading, mapping]
+    if registry_lines:
+        parts.append("## Registry spine\n\n" + "\n".join(registry_lines))
+    for name, title in (("orientation", "Orientation"), ("history", "Chronological history"), ("overlays", "Plan and current record overlays")):
+        if result.get(name):
+            parts.append(f"## {title}\n\n{result[name]}")
+    if current_text:
+        parts.append("## Current Conductor/primary-worker material\n\n" + current_text)
+    notices = list(result.get("qualifications") or [])
+    notices.extend(f"Pending unread: {item.get('handle') or item.get('id') or item.get('class')} · {item['reason']}"
+                   for item in result["coverage"]["missing"])
+    notices.extend(f"Deliberate omission: {item['handle']} · {item['class']} · {item['reason']}" for item in result["coverage"]["omissions"])
+    for item in result["items"]:
+        if not item["full"]:
+            notices.append(f"Selected windows: {item['handle']} · {item['ranges']} of {item['lineCount']} lines; "
+                           f"omitted ranges: {_missing_ranges(item['ranges'], item['lineCount'])}")
+    if notices:
+        parts.append("## Source qualifications\n\n" + "\n".join(notices))
+    result["text"] = "\n\n".join(parts)
+    result["coverage"].update(_measure(result["text"]), status="partial" if result["coverage"]["missing"] else "complete")
+    result["estimatedTokens"] = result["coverage"]["estimatedTokens"]
+    if "fullSelection" in result:
+        for field in ("characters", "bytes"):
+            result["fullSelection"][field] += result["coverage"][field] - old_render[field]
+        result["fullSelection"]["estimatedTokens"] = math.ceil(result["fullSelection"]["characters"] / 4)
+        result["fullEstimatedTokens"] = result["fullSelection"]["estimatedTokens"]
+    result["measurements"]["messages"] = {key: {"items": len(current.get("messages") or []), **_measure(current_text)} for key in ("candidate", "selected")}
+    selected_characters = sum(value["selected"]["characters"] for value in result["measurements"].values())
+    selected_bytes = sum(value["selected"]["bytes"] for value in result["measurements"].values())
+    result["measurements"]["framing"] = {"characters": result["coverage"]["characters"] - selected_characters,
+                                            "bytes": result["coverage"]["bytes"] - selected_bytes,
+                                            "estimatedTokens": math.ceil((result["coverage"]["characters"] - selected_characters) / 4)}
+    return result
+
+
+# @beacon[
+#   id=oc-view-story@gather_program,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Background collector uses one explicitly uncapped validated archive-inclusive cached scry plus missing durable reports and linked explanations; returns selected bodies identities observed cuts and qualified packet reuse without refreshes or model calls.,
+# ]
+async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
+                         regather=False, delta=False, current=None):
+    """Gather one program for the common detached run owner; never print on success.
+
+    ``current`` may be the owner's already-read current_material dictionary. A
+    packet is a prior self-contained bundle with ``items``; ordinary matching
+    checks identities, versions and windows, never its old hint or model prose.
+    """
+    if wf is None:
+        from oc_view import Workflowy
+        async with Workflowy(lightweight=True) as client:
+            return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
+                                        packet=packet, regather=regather, delta=delta, current=current)
+    missing, rows, interface = [], [], {}
+    try:
+        reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
+                                                          "allow_anchor_dock": True, "include_archives": True}))
+        inventory = inventory_from_scry(reply)
+        rows = inventory["rows"]
+        interface = registry_from_note(inventory["root"].get("note") or "")[0] or {}
+    except Exception as error:
+        missing.append({"handle": program, "class": "program", "reason": f"Complete cached program inventory unavailable: {error}", "pending": True})
+        # A useful root/card/current view can survive a source gap. It is not
+        # promoted into a claim of complete program history.
+        try:
+            root = await _read_reference(wf, program, 0)
+            root["in_program"] = True
+            rows = [root]
+            interface = registry_from_note(root.get("note") or "")[0] or {}
+        except Exception as root_error:
+            missing.append({"handle": program, "class": "program", "reason": str(root_error), "pending": True})
+    index = HandleIndex(rows)
+    async def read(handle, order):
+        try:
+            return await _read_reference(wf, handle, order)
+        except Exception as error:
+            missing.append({"handle": handle, "class": "reference", "reason": str(error), "pending": True})
+            return None
+
+    seen = {row["id"] for row in rows}
+    attempted = set()
+    while True:
+        requested = _required_references(rows, interface)
+        absent = [handle for handle in requested if handle not in attempted and not index.candidates(handle)]
+        if not absent:
+            break
+        attempted.update(absent)
+        extras = await asyncio.gather(*(read(handle, len(rows) + position) for position, handle in enumerate(absent)))
+        for extra in extras:
+            if extra and extra["id"] not in seen:
+                rows.append(extra)
+                seen.add(extra["id"])
+        index = HandleIndex(rows)
+    result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions)
+    result["handle"] = result.get("handle") or program
+    result["coverage"]["missing"].extend(missing)
+    result["gatheringAction"] = _apply_packet(result, packet, regather)
+    if current is None:
+        registry = result["registry"]
+        native = _sessions(sessions)
+        current_row = {"registry": registry, "quick": result["quick"], "sessions": native,
+                       "card": card, "handle": result["handle"]}
+        current = await asyncio.to_thread(current_material, current_row)
+    return _finalize(result, current)
+
+
+def _purpose_sources(value):
+    if isinstance(value, dict):
+        value = value.get("purposeSources", value.get("sources", []))
+    return [source for source in value or [] if isinstance(source, dict) and source.get("id")]
+
+
+def _metadata_change(before, after):
+    """True for a changed metadata witness, None when clocks alone moved.
+
+    A clock-only touch may be archive movement. Bodies/fingerprints, gathered
+    later, decide whether that candidate is progress. Equal metadata is an
+    observed cache hit, not a proof against same-size coarse-clock edits.
+    """
+    if before is None:
+        return True
+    known = False
+    for field in ("nameFingerprint", "selfBytes", "completed"):
+        if before.get(field) is not None and after.get(field) is not None:
+            known = True
+            if before[field] != after[field]:
+                return True
+    before_clock, after_clock = before.get("modifiedAt"), after.get("modifiedAt")
+    if before_clock is not None and after_clock is not None:
+        if before_clock != after_clock:
+            return None
+        known = True
+    return False if known else None
+
+
+# @beacon[
+#   id=oc-view-story@probe_program,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Metadata-only archive-inclusive inventory retains discovery location and known logical program ownership on sources and missing locators; unrelated context cannot become progress and unread evidence stays pending while purpose uncertainty remains independent.,
+# ]
+async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None):
+    """Cheap identities-only inventory; no node.read, scry, body or refresh calls.
+
+    ``purpose_sources`` is a full bundle's ``purposeSources`` list (a bundle is
+    also accepted). ``changed`` and ``purposeChanged`` are bool or None. None
+    means metadata cannot settle the question, notably clock-only movement or
+    a changed growing quick assignment: only its prefix fingerprint can prove
+    a contract edit. The owner can retain the known account with that explicit
+    qualification, or verify sources in an eligible background gather.
+
+    The returned inventory deliberately includes lower-priority candidates and
+    known archived locators missing discovery. A research gatherer corresponds
+    these identities to its packet's full/partial windows rather than assuming
+    the previous focus selected every body. Metadata sizes are labelled bytes;
+    no note bodies (including peek's incidental Dock description) are returned.
+    Unrelated outside changes remain in the inventory, not ``changedSources``;
+    an undiscovered source stays uncertain until a qualified background gather.
+    Known logical primary ownership survives metadata projection independently
+    of discovery location; seeing metadata still does not incorporate its body.
+    """
+    errors, metadata = [], []
+    root = {}
+    try:
+        reply = _json_reply(await wf.call("anchor", "dock.peek", {"dock_handle": program, "recursive": True,
+                            "descend_policy": "all", "include_completed": True, "include_archives": True, "detail": "full"}))
+        if not isinstance(reply, dict) or not isinstance(reply.get("rows"), list):
+            raise RuntimeError("Metadata inventory has no structured rows")
+        if reply.get("recursive") is False or reply.get("descend_policy", "all") != "all":
+            raise RuntimeError("Metadata inventory did not traverse child Docks")
+        selection = reply.get("selection") or {}
+        if selection.get("completed_excluded", 0) or selection.get("recent"):
+            raise RuntimeError("Metadata inventory excluded completed or older records")
+        if reply.get("count") is not None and reply["count"] != len(reply["rows"]):
+            raise RuntimeError("Metadata inventory count mismatch")
+        metadata = reply["rows"]
+        if isinstance(reply.get("root"), dict):
+            root = reply["root"]
+        else:
+            ancestry = _json_reply(await wf.call("node", "ancestors", {"node_handle": program, "detail": "full", "metrics": False, "markers": False}))
+            root = ancestry["rows"][-1]
+        root = {**root, "self_bytes": (reply.get("root_metrics") or {}).get("self_bytes", root.get("self_bytes"))}
+        metadata = [root, *metadata]
+    except Exception as error:
+        errors.append(f"Program metadata inventory unavailable: {error}")
+
+    old_nodes = (previous_cut or {}).get("nodes") or {}
+    purpose = _purpose_sources(purpose_sources)
+    purpose_by_id = {source["id"]: source for source in purpose}
+    inventory, versions, changes, uncertain = [], {}, [], []
+    seen = set()
+    for order, source in enumerate(metadata):
+        identifier = source.get("id") or source.get("uuid")
+        if not identifier or identifier in seen:
+            if identifier in seen:
+                errors.append(f"Duplicate metadata identity: {identifier}")
+            else:
+                errors.append("Metadata record has no canonical identity")
+            continue
+        seen.add(identifier)
+        # Project the existing metadata row; never retain a note/description or
+        # re-derive self size from an unread note through inventory_row.
+        normalized = inventory_row({**source, "id": identifier, "note": None}, order)
+        normalized["self_bytes"] = source.get("self_bytes")
+        version = _version(normalized)
+        version.update(pending=True, incorporated=False,
+                       programRecord=bool(version["inProgram"] or old_nodes.get(identifier, {}).get("programRecord")))
+        versions[identifier] = version
+        kind = "program" if identifier == (root.get("id") or root.get("uuid")) else purpose_by_id.get(identifier, {}).get("class") or _class(normalized)
+        if kind == "quick_leg" and previous_cut is not None and not any(source.get("class") == "assignment" for source in purpose):
+            kind = old_nodes.get(identifier, {}).get("class") or "working"
+        change = _metadata_change(old_nodes.get(identifier), version) if previous_cut is not None else None
+        if change is True and version["programRecord"]:
+            changes.append(identifier)
+        elif change is None:
+            uncertain.append(identifier)
+        inventory.append({"id": identifier, "handle": normalized.get("ap_id") or identifier,
+                          "title": normalized.get("title") or normalized.get("name"), "class": kind,
+                          "parent": normalized.get("parent_id"), "order": order, "completed": normalized.get("completed"),
+                          "createdAt": version["createdAt"], "modifiedAt": version["modifiedAt"],
+                          "selfBytes": source.get("self_bytes"), "sizeBasis": "metadata UTF-8 title plus note bytes",
+                           "nameFingerprint": version["nameFingerprint"], "fingerprint": None,
+                           "ranges": None, "full": None, "pending": True, "observed": True,
+                           "inProgram": version["inProgram"], "programRecord": version["programRecord"],
+                           "provenance": _provenance(source), "change": change})
+    for identifier, before in old_nodes.items():
+        if identifier not in versions:
+            # Keep direct locators visible when an archive parent/mount gap
+            # prevents subtree discovery. Absence does not become progress.
+            inventory.append({"id": identifier, "handle": before.get("handle") or identifier,
+                              "title": before.get("name") or "Previously observed source", "class": purpose_by_id.get(identifier, {}).get("class") or before.get("class") or "unknown",
+                              "parent": before.get("parent"), "createdAt": before.get("createdAt"), "modifiedAt": before.get("modifiedAt"),
+                               "selfBytes": before.get("selfBytes"), "fingerprint": None, "ranges": None, "full": None,
+                               "pending": True, "observed": False, "change": None, "inProgram": before.get("inProgram", True),
+                               "programRecord": before.get("programRecord", before.get("inProgram", True)),
+                              "reason": "Known source absent from metadata discovery; direct handle remains available"})
+            uncertain.append(identifier)
+    purpose_changes, purpose_unknown = [], []
+    for identifier, before in purpose_by_id.items():
+        after = versions.get(identifier)
+        difference = _metadata_change(before, after) if after else None
+        if before.get("class") == "assignment" and difference is not False:
+            purpose_unknown.append(identifier)
+        elif difference is True:
+            purpose_changes.append(identifier)
+        elif difference is None:
+            purpose_unknown.append(identifier)
+    for item in inventory:
+        if item["observed"] and item["id"] not in old_nodes and item["id"] not in purpose_by_id and item["class"] in {"skyview", "brief", "assignment"}:
+            purpose_changes.append(item["id"])
+    changed = True if changes else None if errors or uncertain or previous_cut is None else False
+    purpose_changed = True if purpose_changes else None if errors or purpose_unknown or not purpose else False
+    return {"program": root.get("id") or root.get("uuid"), "handle": program,
+            "title": root.get("title") or root.get("name") or "", "inventory": inventory,
+            "changed": changed, "purposeChanged": purpose_changed,
+            "changedSources": changes, "uncertainSources": uncertain,
+            "purposeChangedSources": purpose_changes, "purposeUncertainSources": purpose_unknown,
+            "purposeSources": purpose, "cut": {"nodes": versions, "messages": {}},
+            "coverage": {"status": "partial" if errors or any(not item["observed"] for item in inventory) else "complete",
+                         "missing": [*errors, *(item for item in inventory if not item["observed"])],
+                         "freshness": "metadata-only", "fingerprintsObserved": False}, "errors": errors}
+
+
+def _message(message, sid, number=None):
+    from oc_client import msg_text
+    kind = message.get("type") or message.get("role")
+    if kind != "assistant":
+        return None
+    text = msg_text(message) or (message.get("text") if isinstance(message.get("text"), str) else "")
+    if not text.strip():
+        return None
+    created = (message.get("time") or {}).get("created")
+    at = _seconds(created, native=True) if created is not None else _seconds(message.get("at"))
+    identifier = message.get("id") or _hash([sid, at, text])
+    return {"id": identifier, "sessionId": sid, "conductor": number, "at": at, "text": text, "cropped": False}
+
+
+def _native_messages(sid, *, since=None):
+    """Native hour time filter or complete paged history; never newest five/400."""
+    if sid.startswith("cc-"):
+        from oc_claude_view import messages
+        return messages(sid)
+    from oc_view_now import _connect
+    try:
+        with _connect() as connection:
+            where = "session_id = ?"
+            params = [sid]
+            if since is not None:
+                where += " and time_created >= ?"
+                params.append(since * 1000)
+            rows = connection.execute("select type, time_created, data from session_message where " + where + " order by seq asc", params).fetchall()
+        out = []
+        for kind, created, data in rows:
+            value = json.loads(data) if isinstance(data, str) else data
+            if not isinstance(value, dict):
+                raise ValueError(f"Unreadable native message in {sid}")
+            value = {**value, "type": kind, "time": {**(value.get('time') or {}), "created": created}}
+            out.append(value)
+        return out
+    except (OSError, sqlite3.Error):
+        from oc_client import oc_messages
+        return oc_messages(sid)
+
+
+def _read_messages(reader, sid, since=None):
+    if reader is None:
+        return _native_messages(sid, since=since)
+    try:
+        inspect.signature(reader).bind(sid, since=since)
+    except (TypeError, ValueError):
+        value = reader(sid)
+    else:
+        value = reader(sid, since=since)
+    if isinstance(value, dict):
+        if value.get("error"):
+            raise RuntimeError(value["error"])
+        return value.get("messages") or []
+    return value or []
+
+
+def _session_targets(row, registry=None, *, current=False):
+    entry = _get(row, "entry")
+    registry = registry if registry is not None else _get(row, "registry", None)
+    if registry is None:
+        registry = _get(entry, "registry", [])
+    registry = _normal_registry({"sessions": registry or []})
+    members = _sessions(_get(row, "sessions", [])) + list(_get(entry, "members", []) or [])
+    members += list(_get(entry, "conductors", []) or [])
+    lead = _get(row, "lead")
+    if isinstance(lead, dict):
+        members.append(lead)
+    by_id = {session["id"]: session for session in members if session.get("id")}
+    targets = [(entry["sessionId"], entry["number"]) for entry in registry if entry.get("sessionId")]
+    numbers = _get(entry, "numbers", {}) or {}
+    for session in _get(entry, "conductors", []) or []:
+        if session.get("id"):
+            targets.append((session["id"], numbers.get(session["id"])))
+    if lead and lead.get("id"):
+        targets.append((lead["id"], _get(row, "number")))
+    if current and targets:
+        # Numeric registry order, not which historical native session survived.
+        targets = [max(targets, key=lambda target: (target[1] if isinstance(target[1], int) else -1,
+                                                   (by_id.get(target[0], {}).get("time") or {}).get("created") or 0))]
+    raw_quick = _get(row, "quick")
+    quick = raw_quick if isinstance(raw_quick, dict) else {}
+    is_quick = isinstance(raw_quick, dict) or (_get(row, "card", {}) or {}).get("kind") == "quick"
+    worker_ids = []
+    for value in quick.get("worker_sessions") or []:
+        sid = value.get("id") or value.get("session_id") if isinstance(value, dict) else value
+        if isinstance(sid, str):
+            worker_ids.append(sid)
+    conductor_ids = {target[0] for target in targets} | {entry["sessionId"] for entry in registry if entry.get("sessionId")}
+    active_socket = _record_handle(quick.get("active_socket"))
+    workers = []
+    for session in by_id.values():
+        metadata = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+        if session["id"] in conductor_ids or metadata.get("kind") in {"warm", "helper", "lead", "conductor"}:
+            continue
+        if session["id"] in worker_ids or (is_quick and (not session.get("parentID") or metadata.get("kind") == "seat")):
+            workers.append(session)
+    if workers:
+        matching = [session for session in workers if active_socket and _record_handle((session.get("metadata") or {}).get("socket")) == active_socket]
+        worker = max(matching or workers, key=lambda session: ((session.get("time") or {}).get("updated") or 0, session["id"]))
+        targets.append((worker["id"], None))
+    elif worker_ids:
+        targets.append((worker_ids[-1], None))
+    unique = {}
+    for sid, number in targets:
+        if sid not in unique or unique[sid] is None:
+            unique[sid] = number
+    return list(unique.items())
+
+
+def _message_block(message):
+    label = f"Conductor -{message['conductor']:03d}" if isinstance(message.get("conductor"), int) else "primary worker"
+    return f"[{_clock(message['at'])} · {label} · {message['sessionId']} · message {message['id']}]\n{message['text']}"
+
+
+def _session_birth(row, sid, window=None):
+    entry = _get(row, "entry")
+    native = _sessions(window) + _sessions(_get(row, "sessions", [])) + list(_get(entry, "members", []) or [])
+    if lead := _get(row, "lead"):
+        native.append(lead)
+    session = next((source for source in native if source.get("id") == sid), {})
+    return _seconds((session.get("time") or {}).get("created"), native=True)
+
+
+# @beacon[
+#   id=oc-view-story@current_material,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Collects the current registry Conductor and quick primary worker newest turn plus native-hour assistant material without a generation byte cap; excludes known copied fork history and retains source clocks identities and failures independently of the fast display.,
+# ]
+def current_material(row, window=None):
+    """Uncropped generation context, not the response-time 64 KiB appendix.
+
+    A fixture can supply ``row.read_messages``/``window.read_messages`` and an
+    epoch-second ``now``. The newest assistant turn is retained even when its
+    last text predates the live hour.
+    """
+    reader = _get(window, "read_messages") or _get(row, "read_messages")
+    now = _get(window, "now", None) or _get(row, "now", None) or time.time()
+    messages, errors, seen = [], [], set()
+    for sid, number in _session_targets(row, current=True):
+        try:
+            native = list(_read_messages(reader, sid))
+            birth = _session_birth(row, sid, window)
+            last_incoming = max((position for position, message in enumerate(native)
+                                 if (message.get("type") or message.get("role")) in {"user", "synthetic"}), default=-1)
+            assistant = []
+            for position, source in enumerate(native):
+                message = _message(source, sid, number)
+                if message and birth is not None and message["at"] is not None and message["at"] < birth:
+                    continue  # copied fork history is not this worker's current work
+                if message:
+                    assistant.append(message)
+                    if position > last_incoming or message["at"] is not None and message["at"] >= now - 3600:
+                        if message["id"] not in seen:
+                            messages.append(message)
+                            seen.add(message["id"])
+            if assistant and not any(message["sessionId"] == sid for message in messages):
+                messages.append(assistant[-1])
+        except Exception as error:
+            errors.append(f"Current native messages unavailable for {sid}: {error}")
+    messages.sort(key=lambda message: (message["at"] if message["at"] is not None else math.inf, message["sessionId"], message["id"]))
+    text = "\n\n".join(_message_block(message) for message in messages)
+    if errors:
+        text += ("\n\n" if text else "") + "\n".join(errors)
+    return {"text": text, "messages": messages, "errors": errors}
+
+
+def _utf8_head(text, budget):
+    return text.encode("utf-8")[:max(0, budget)].decode("utf-8", "ignore")
+
+
+def _crop_message(text, budget):
+    data = text.encode("utf-8")
+    if len(data) <= budget:
+        return text, 0
+    marker = f"\n… [omitted {len(data)} UTF-8 bytes from the middle] …\n"
+    if budget < len(marker.encode("utf-8")) + 2:
+        return "", len(data)
+    for _ in range(4):  # only the notice's decimal width can change
+        room = max(0, budget - len(marker.encode("utf-8")))
+        head = data[:room // 2].decode("utf-8", "ignore")
+        tail = data[-(room - room // 2):].decode("utf-8", "ignore") if room - room // 2 else ""
+        omitted = len(data) - len((head + tail).encode("utf-8"))
+        new_marker = f"\n… [omitted {omitted} UTF-8 bytes from the middle] …\n"
+        if new_marker == marker:
+            return head + marker + tail, omitted
+        marker = new_marker
+    return head + marker + tail, omitted
+
+
+# @beacon[
+#   id=oc-view-story@recent_messages,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads registry Conductor and quick primary worker native hour sets without AP reads or copied fork history; deduplicates chronological messages and fits total UTF-8 framing with newest suffix head-tail crops exact omissions and named source gaps.,
+# ]
+def recent_messages(row, *, registry=None, now=None, since_account=None, read_messages=None, budget=RECENT_BYTES):
+    """Fresh deterministic appendix only; never store it as a model conclusion."""
+    now = time.time() if now is None else float(now)
+    since, all_messages, errors, seen = now - 3600, [], [], set()
+    for sid, number in _session_targets(row, registry):
+        try:
+            birth = _session_birth(row, sid)
+            for source in _read_messages(read_messages, sid, since):
+                message = _message(source, sid, number)
+                if message and birth is not None and message["at"] is not None and message["at"] < birth:
+                    continue
+                if message and message["at"] is None:
+                    errors.append(f"Native message {message['id']} in {sid} has no creation clock; it is not labelled within the hour")
+                if message and message["at"] is not None and since <= message["at"] <= now and message["id"] not in seen:
+                    all_messages.append(message)
+                    seen.add(message["id"])
+        except Exception as error:
+            errors.append(f"Native messages unavailable for {sid}: {error}")
+    all_messages.sort(key=lambda message: (message["at"], message["sessionId"], message["id"]))
+    heading = "Within the last hour, here are the most recent messages from the Conductor."
+    if not all_messages:
+        heading += "\nNo recent assistant messages were observed." if not errors else "\nRecent native message coverage is unavailable or incomplete."
+    if since_account is not None:
+        before = sum(message["at"] <= since_account for message in all_messages)
+        if before:
+            heading += f"\n{before} hour message(s) predate the displayed account's cut."
+    if errors:
+        heading += "\n" + "\n".join(errors)
+    full = heading + ("\n\n" + "\n\n".join(_message_block(message) for message in all_messages) if all_messages else "")
+    selected, omitted_bytes, cropped_bytes = list(all_messages), 0, {}
+    if len(full.encode("utf-8")) > budget:
+        selected = []
+        source_bytes = sum(len(message["text"].encode("utf-8")) for message in all_messages)
+        reserve = f"\n\nOmitted {len(all_messages)} older message(s) and {source_bytes} UTF-8 source bytes (including cropped middles)."
+        available = max(0, budget - len((heading + reserve).encode("utf-8")))
+        for original in reversed(all_messages):
+            frame_bytes = len(("\n\n" + _message_block({**original, "text": ""})).encode("utf-8"))
+            body_budget = available - frame_bytes
+            text, removed = _crop_message(original["text"], body_budget)
+            if not text:
+                break
+            message = {**original, "text": text, "cropped": bool(removed)}
+            cropped_bytes[message["id"]] = removed
+            selected.insert(0, message)
+            available -= len(("\n\n" + _message_block(message)).encode("utf-8"))
+            if removed:
+                break
+        retained = {message["id"] for message in selected}
+        omitted_bytes = sum(len(message["text"].encode("utf-8")) for message in all_messages if message["id"] not in retained)
+        omitted_bytes += sum(cropped_bytes.values())
+    omitted_messages = len(all_messages) - len(selected)
+    notice = (f"\n\nOmitted {omitted_messages} older message(s) and {omitted_bytes} UTF-8 source bytes (including cropped middles)."
+              if omitted_messages or omitted_bytes else "")
+    text = heading + notice + ("\n\n" + "\n\n".join(_message_block(message) for message in selected) if selected else "")
+    # Very small fixture budgets or a large unavailable-source notice can have
+    # no room for a message. The same display budget applies to that framing.
+    if len(text.encode("utf-8")) > budget:
+        text = _utf8_head(text, budget)
+    return {"asOf": now, "since": since, "text": text, "messages": selected,
+            "omittedMessages": omitted_messages, "omittedBytes": omitted_bytes, "errors": errors}

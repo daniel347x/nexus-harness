@@ -3532,11 +3532,14 @@ def _socket_quota() -> str | None:
 #   id=oc-seat@socket_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait --socket "[ap:JOB]"`: the socket doorbell, by what the socket names (first that applies): sessions on it → the id wait on the newest (busy first) · an OpenCode Manager's manager-quick child whose first prompt names it → the id wait on that · else (a Claude manager-quick child, no id) oc_socket_wait.watch on the note (one read per 90 s; done only from the socket). Same exit codes and output as an id wait; 1 no such socket.,
+#   comment=The existing socket doorbell recognizes a typed boom run before native-session routing: ordinary readiness is local publication and research readiness is acknowledged answer publication; other socket and SID waits retain their existing rules.,
 # ]
 def socket_wait(socket: str, max_s: int, superseded=None) -> int:
-    """The socket doorbell (oc_socket_wait's docstring has the three cases and the done rule)."""
+    """Typed boom publication first; otherwise the established three native/subagent socket cases."""
     label = socket = oc_socket_wait.canonical(socket)        # `ap:JOB`, `[ap:job]` … all match the sessions' `[ap:JOB]`
+    typed = oc_socket_wait.boom_wait(socket, max_s, superseded=superseded, hint=SEAT_HINT)
+    if typed is not None:
+        return typed
     listing = _socket_sessions(label)
     picked = _socket_pick(label, socket, listing, max_s, superseded)
     if picked is not None:

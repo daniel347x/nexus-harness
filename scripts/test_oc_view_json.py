@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view as V
 import oc_view_now as N
 import oc_view_summary as S
+import oc_view_run as R
 from test_oc_view_now import Cards, assistant, card, session
 
 NOW = 1_800_000_000_000
@@ -40,7 +41,8 @@ def world(monkeypatch, tmp_path):
     import program_cards
 
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
-                           cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[])
+                           cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
+                           completed_accounts={}, summary_notes=[], summary_status=None, observations=[])
 
     def db(where, params):
         data.reads.append((where, params))
@@ -64,6 +66,21 @@ def world(monkeypatch, tmp_path):
         return {"text": "FOR: Fixture purpose.\nSTATUS:\n- Waiting for Dan.", "model": model, "effort": effort,
                 "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
 
+    def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False):
+        """Project pre-completed fake background work; lifecycle behavior is tested in test_oc_view_run."""
+        data.observations.append((row.handle, hint, mode, refresh, json_mode))
+        if data.summary_status:
+            return S.summary_result(data.summary_status, model=model, effort=effort, error="Fixture account unavailable")
+        effective = hint if hint and hint.strip() else None
+        key = (row.handle, effective, mode, model, effort)
+        if key in data.completed_accounts:
+            return {**data.completed_accounts[key], "cached": True, "notes": data.summary_notes}
+        prompt = S.build_prompt({"handle": row.handle, "title": row.title, "text": "Fixture source evidence", "coverage": {}},
+                                card=row.card, hint=hint, now=N.time.time())
+        result = S.summarize_one(prompt, model, effort, hint=hint)
+        data.completed_accounts[key] = result
+        return {**result, "notes": data.summary_notes}
+
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -85,10 +102,9 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(N, "mark_relays", lambda rows: None)
     monkeypatch.setattr(oc_relay_marker, "relay_footer", lambda *a: [])
     monkeypatch.setattr(V, "read_program_records_bounded", records)
-    monkeypatch.setattr(S, "CACHE", tmp_path / "summaries")
     monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture Max quota"))
-    monkeypatch.setattr(S, "read_notes_bounded", lambda programs: ({}, []))
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+    monkeypatch.setattr(R, "observe", observe)
     return data
 
 
@@ -399,7 +415,7 @@ def test_json_named_production_route_uses_shared_builder_not_classic_or_modal(wo
     assert [e["handle"] for e in json.loads(capsys.readouterr().out)["entries"]] == ["[ap:BBBBBB]", "[ap:AAAAAA]"]
 
 
-def test_summary_snapshot_age_cache_provenance_and_changed_context(world, monkeypatch):
+def test_summary_snapshot_age_and_messages_do_not_rewrite_cached_account(world, monkeypatch):
     populated(world)
     first = N.snapshot_wire(build(program=["AAAAAA"], verbose=True))
     s1 = first["entries"][0]["detail"]["summary"]
@@ -412,7 +428,7 @@ def test_summary_snapshot_age_cache_provenance_and_changed_context(world, monkey
     assert s2["usage"] == {"input_tokens": 10, "output_tokens": 5} and len(world.writer_calls) == 1
     world.histories["ses_current"].append(assistant(NOW + 1000, "A changed current context."))
     changed = N.snapshot_wire(build(program=["AAAAAA"], verbose=True))["entries"][0]["detail"]["summary"]
-    assert len(world.writer_calls) == 2 and not changed["cached"] and changed["at"] == NOW + 600_000
+    assert len(world.writer_calls) == 1 and changed["cached"] and changed["at"] == NOW
     assert all(call[-1] == S.CALL_SECONDS == 180 for call in world.writer_calls)
 
 
@@ -446,8 +462,7 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
         assert wire["schemaVersion"] == 1 and output.out.count("\n") == 1
         for entry in wire["entries"]:
             if entry["detail"]:
-                assert set(entry["detail"]["summary"]) == {"status", "text", "at", "cached", "model", "effort",
-                                                           "seconds", "usage", "error"}
+                assert {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error"} <= set(entry["detail"]["summary"])
                 assert entry["detail"]["summary"]["status"] == "ready"
     else:
         assert "FOR: Fixture purpose." in output.out and "🧭 Summary" in output.out
@@ -476,7 +491,7 @@ def test_file_and_stdin_hints_reuse_the_inline_prompt_and_cache(world, capsys, m
         summaries.append(json.loads(capsys.readouterr().out)["entries"][0]["detail"]["summary"])
     first, cached = summaries
     assert not first["cached"] and cached == {**first, "cached": True}
-    assert len(world.writer_calls) == 1 and len(list(S.CACHE.glob("*.json"))) == 1
+    assert len(world.writer_calls) == 1 and len(world.completed_accounts) == 1
     system, prompt, *_ = world.writer_calls[0]
     assert system == (S.SYSTEM + S.FOCUS_SYSTEM if expected.strip() else S.SYSTEM)
     if expected.strip():
@@ -588,7 +603,7 @@ def test_hinted_json_and_plain_json_reuse_only_their_own_summaries(world):
     assert changed_hint.details["[ap:AAAAAA]"].summary["cached"] is False
 
 
-def test_summary_wire_retains_actual_writer_model_effort_and_cache_partitions(world, monkeypatch):
+def test_summary_wire_retains_actual_writer_model_effort(world, monkeypatch):
     calls = []
 
     def write(system, prompt, model, effort, **kw):
@@ -601,7 +616,7 @@ def test_summary_wire_retains_actual_writer_model_effort_and_cache_partitions(wo
     S.summarize_one("Now: later\nStable context", "claude-opus-5-5", "high")
     S.summarize_one("Now: later\nStable context", "claude-sonnet-5-5", "medium")
     wire = S.summary_wire(cached)
-    assert len(calls) == 3 and first["at"] == cached["at"] and cached["cached"] is True
+    assert len(calls) == 4 and first["at"] == cached["at"] and cached["cached"] is False
     assert wire["model"] == "fixture-writer-model" and wire["effort"] == "high" and wire["at"] == NOW
     assert wire["seconds"] == 4.5 and wire["usage"] == {"cache_read_input_tokens": 42}
 
@@ -609,7 +624,7 @@ def test_summary_wire_retains_actual_writer_model_effort_and_cache_partitions(wo
 def test_summary_note_probe_warning_survives_machine_projection(world, monkeypatch):
     populated(world)
     warning = "Fixture summary notes unavailable; using card and messages"
-    monkeypatch.setattr(S, "read_notes_bounded", lambda programs: ({}, [warning]))
+    world.summary_notes = [warning]
     snapshot = build(program=["AAAAAA"], verbose=True)
     assert warning in N.snapshot_wire(snapshot)["notes"]
     assert "(" + warning + ")" in "\n".join(N.render_now(snapshot))
@@ -634,12 +649,11 @@ def test_nonready_summary_is_explicit_without_destroying_usable_core(world, monk
     populated(world)
     options = {"summary": state != "disabled"}
     if state == "skipped":
-        monkeypatch.setattr(S, "quota_check", lambda: ("Fixture exhausted quota", "Fixture quota"))
-        monkeypatch.setattr(S, "conductor_context", lambda *a: (_ for _ in ()).throw(AssertionError("Quota must precede context and cache")))
+        world.summary_status = "skipped"
     if state == "unavailable":
-        monkeypatch.setattr(S, "_writer", lambda: (_ for _ in ()).throw(RuntimeError("Fixture writer unavailable")))
+        world.summary_status = "unavailable"
     if state == "context unavailable":
-        monkeypatch.setattr(S, "conductor_context", lambda *a: (_ for _ in ()).throw(RuntimeError("Fixture context unavailable")))
+        world.summary_status = "unavailable"
     wire = N.snapshot_wire(build(program=["AAAAAA"], verbose=True, **options))
     summary = wire["entries"][0]["detail"]["summary"]
     assert wire["status"] == "ok" and wire["error"] is None and wire["entries"][0]["card"]
@@ -654,7 +668,7 @@ def test_empty_writer_answer_is_unavailable_not_blank_success(world, monkeypatch
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, **kw: {"text": "  ", "seconds": 1, "usage": {}}))
     result = S.summarize_one("Fixture prompt", "claude-opus-5-5", "medium")
     assert result.get("error"), "An empty writer answer was incorrectly accepted as successful summary data"
-    assert not list(S.CACHE.glob("*.json"))
+    assert not world.completed_accounts
 
 
 def test_help_advertises_the_summary_default(capsys):
@@ -664,6 +678,56 @@ def test_help_advertises_the_summary_default(capsys):
     assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
     assert S.DEFAULT_MODEL in output.out and not output.err
     assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
+    assert "--research" in output.out and "--refresh" in output.out and "one hour" in " ".join(output.out.split())
+
+
+def test_research_implies_verbose_and_preserves_named_any_age_and_order(world, capsys):
+    populated(world)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "--research", "BBBBBB", "AAAAAA", "--hint", "A real question"])
+    wire = json.loads(capsys.readouterr().out)
+    assert raised.value.code == 0 and wire["schemaVersion"] == 1 and wire["mode"] == "program"
+    assert [e["handle"] for e in wire["entries"]] == ["[ap:BBBBBB]", "[ap:AAAAAA]"]
+    assert all(x[2] == "research" for x in world.observations)
+
+
+@pytest.mark.parametrize("argv", [["--json", "--refresh"], ["--json", "--research", "--no-summary", "AAAAAA"]])
+def test_refresh_compact_and_disabled_research_start_no_hidden_account_work(world, capsys, argv):
+    populated(world)
+    with pytest.raises(SystemExit):
+        V.main(argv)
+    json.loads(capsys.readouterr().out)
+    assert not world.observations and not world.writer_calls
+
+
+@pytest.mark.parametrize("argv", [["--research", "--running"], ["--research", "--sid", "ses_old"],
+                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"]])
+def test_new_summary_options_do_not_extend_classic_selectors(world, capsys, argv):
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    output = capsys.readouterr()
+    assert raised.value.code == 2 and output.err and not output.out
+    assert not world.observations and not world.writer_calls
+
+
+def test_cold_pending_and_common_update_are_additive_one_object_with_no_json_wait_ap(world, monkeypatch, capsys):
+    populated(world)
+    def pending(*a, **kw):
+        return {**S.summary_result("skipped", model="claude-opus-5-5", effort="high", error="First account is being prepared"),
+                "mode": "summary", "_json": True, "cache": {"focusMatched": None, "displayed": None},
+                "live": {"asOf": NOW / 1000, "since": NOW / 1000 - 3600, "text": "Recent native words", "messages": []},
+                "update": {"runId": "a" * 32, "mode": "summary", "kind": "full", "state": "gathering", "startedAt": NOW / 1000,
+                           "markers": ["[ap:TEXTWT]"]}}
+    monkeypatch.setattr(R, "observe", pending)
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "AAAAAA"])
+    output = capsys.readouterr()
+    wire = json.loads(output.out)
+    summary = wire["entries"][0]["detail"]["summary"]
+    assert raised.value.code == 0 and output.out.count("\n") == 1
+    assert wire["status"] == "ok" and summary["status"] == "skipped" and summary["text"] is None
+    assert summary["update"]["state"] == "gathering" and summary["update"]["result"] is None and summary["update"]["doorbell"] is None
+    assert summary["live"]["text"] == "Recent native words" and summary["at"] is None
 
 
 def test_default_high_does_not_reuse_medium_and_explicit_override_still_wins(world):

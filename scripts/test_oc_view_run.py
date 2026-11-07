@@ -1,0 +1,727 @@
+"""Offline common-owner lifecycle, publication, coalescing and actual pipe/slot regressions."""
+import asyncio
+import copy
+import io
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import oc_view_cache as C
+import oc_view_run as R
+import oc_view_story as T
+import oc_view_summary as S
+from test_oc_view_story import FakeWF, MetadataWF, NOW, node, program, root, uid
+
+PROGRAM = "12345678-1234-1234-1234-123456789abc"
+HANDLE = "[ap:PROGRM]"
+CONFIG = {"model": "claude-opus-5-5", "effort": "high", "policy": C.POLICY}
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "current_material", lambda *a: {"text": "The current worker has unpublished work."})
+    return C.Cache(PROGRAM, root=tmp_path / "v2", scratch=tmp_path / "scratch")
+
+
+def row():
+    return SimpleNamespace(handle=HANDLE, title="Meaningful program", card={"purpose": {"text": "A useful result."}},
+                           lead=None, number=None, busy=[], group="running", reason="", entry=SimpleNamespace(
+                               conductors=[], members=[], leads=[], numbers={}))
+
+
+def row_data():
+    return {"handle": HANDLE, "title": "Meaningful program", "card": row().card, "members": [],
+            "state": "running", "conductors": [], "leads": [], "numbers": {}}
+
+
+def window():
+    return SimpleNamespace(source_status={"opencode": "ok", "claude": "ok"}, status={})
+
+
+def requested(cache, **kw):
+    key = C.account_key(PROGRAM, kw.get("hint"), kw.get("mode", "summary"))
+    return R.request(cache, key=key, configuration=CONFIG, row=row_data(), now=10000,
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), **kw)
+
+
+def account(at=9000, text="FOR: Useful.\n\nTHE STORY SO FAR: Built the first part.\n\nSTATUS: Checking."):
+    return {"status": "ready", "text": text, "at": at, "model": CONFIG["model"], "effort": "high", "seconds": 1,
+            "usage": {"input_tokens": 10}, "account": "fixture"}
+
+
+def seed(cache, *, at=9000, mode="summary", hint=None, **kw):
+    key = C.account_key(PROGRAM, hint, mode)
+    entry = {"program": PROGRAM, "mode": mode, "hint": hint, "account": account(at), "configuration": CONFIG,
+             "cut": {"nodes": {"one": {"hash": "old"}}}, "deltaCount": 0, "lastFullAt": at,
+             "estimatedTokens": 100000, "purposeFingerprint": "same", "cardPurpose": R._purpose(row().card), **kw}
+    cache.save_entry(key, entry)
+    return key, entry
+
+
+def bundle(changed=True):
+    return {"program": PROGRAM, "handle": HANDLE, "title": "Meaningful program", "text": "Whole report. Whole Ledger including Curation.",
+            "items": [{"id": "one", "text": "Whole report."}], "inventory": [{"id": "one"}],
+            "cut": {"nodes": {"one": {"hash": "new", "modifiedAt": 10001}}}, "purposeFingerprint": "same",
+            "watermark": {"conductor": 2, "report": "[ap:REPORT]", "modifiedAt": 9999},
+            "coverage": {"status": "complete", "characters": 20, "bytes": 20, "estimatedTokens": 5},
+            "estimatedTokens": 5000, "fullEstimatedTokens": 100000, "gatheringAction": "supplement", "changed": changed,
+            "registry": [{"number": 2, "opencode_session_id": "ses_current"}]}
+
+
+class WF:
+    def __init__(self, fail=None):
+        self.calls, self.notes, self.fail = [], {}, fail
+        self._invocation_capable = True
+
+    async def call(self, family, verb, params, **kw):
+        self.calls.append((family, verb, copy.deepcopy(params), kw))
+        if self.fail == verb:
+            raise RuntimeError("Fixture " + verb + " unavailable")
+        if verb == "point.capture":
+            return json.dumps({"success": True, "detail": {"ap_id": "[ap:ANSWER]"}})
+        if verb == "append_note":
+            text = Path(params["text_file"]).read_text(encoding="utf-8") if "text_file" in params else params["text"]
+            self.notes[params["node_handle"]] = self.notes.get(params["node_handle"], "") + params.get("separator", "\n") + text
+        return '{"success": true}'
+
+    async def read_note_text(self, handle):
+        return self.notes.get(handle, "")
+
+
+async def gather(*a, **kw):
+    return bundle()
+
+
+def run_owner(cache, run, *, wf=None, **kw):
+    return asyncio.run(R.owner(cache, run["runId"], wf=wf or WF(), gather=gather, writer=lambda *a, **k: account(11000),
+                               quota=lambda: (None, "Fixture quota"), clock=lambda: 11000, **kw))
+
+
+def test_cache_display_precedes_quota_gather_and_writer(cache, monkeypatch):
+    key, entry = seed(cache)
+    monkeypatch.setattr(S, "quota_check", lambda: (_ for _ in ()).throw(AssertionError("No foreground quota admission")))
+    monkeypatch.setattr(T, "gather_program", lambda *a, **k: (_ for _ in ()).throw(AssertionError("No foreground body read")))
+    live = {"asOf": 10000, "since": 6400, "text": "Within the last hour: newest native words.", "messages": []}
+    result = R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=cache, now=10000,
+                       json_mode=True, live_reader=lambda *a, **k: live, probe={"changed": False},
+                       start=lambda *a: (_ for _ in ()).throw(AssertionError("A fresh hit starts no owner")))
+    assert result["status"] == "ready" and result["at"] == 9000 and result["cached"]
+    assert result["text"].count(live["text"]) == 1
+    assert cache.load_entry(key)["account"] == entry["account"]
+    assert result["update"] is None
+
+
+def test_cross_focus_fallback_and_cold_response_are_truthful(cache):
+    seed(cache)
+    live = {"asOf": 10000, "since": 6400, "text": "Live words", "messages": []}
+    result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question", mode="research",
+                       cache=cache, now=10000, json_mode=True, live_reader=lambda *a, **k: live,
+                       start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert result["status"] == "ready" and "not yet the requested research answer" in result["text"]
+    assert result["cache"]["displayed"] == {"mode": "summary", "hint": None} and not result["cache"]["focusMatched"]
+    assert result["at"] == 9000 and result["update"]["kind"] == "focus"
+    other = C.Cache("87654321-1234-1234-1234-123456789abc", root=cache.root, scratch=cache.scratch)
+    cold = R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=other, now=10000, json_mode=True,
+                     live_reader=lambda *a, **k: live, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    wire = S.summary_wire(cold)
+    assert wire["status"] == "skipped" and wire["text"] is None and wire["at"] is None
+    assert wire["live"]["text"] == "Live words" and wire["update"]["result"] is None
+
+
+def test_coalesce_same_key_configuration_and_full_owed(cache):
+    first = requested(cache)
+    joined = R.request(cache, key=first["key"], configuration=CONFIG, row=row_data(), now=10001,
+                       start=lambda *a: (_ for _ in ()).throw(AssertionError("No duplicate owner")))
+    assert joined["runId"] == first["runId"]
+    R._save_run(cache, first, state="summarizing", kind="delta")
+    joined = R.request(cache, key=first["key"], configuration=CONFIG, row=row_data(), refresh=True, now=10002)
+    assert joined["fullOwed"] and joined["kind"] == "delta"
+    different = R.request(cache, key=first["key"], configuration={**CONFIG, "effort": "medium"}, row=row_data(), now=10003,
+                          start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert different["runId"] != first["runId"]
+
+
+def test_ordinary_json_owner_never_writes_workflowy_and_packet_survives(cache):
+    run = requested(cache, json_mode=True)
+    wf = WF()
+    result = run_owner(cache, run, wf=wf)
+    assert result["state"] == "ready" and result["localPublished"] and not wf.calls
+    entry = cache.load_entry(run["key"])
+    assert entry["account"]["text"] == account()["text"]
+    assert entry["compactText"] is None and not (cache.scratch / run["runId"]).exists()
+    assert cache.load_gathering()["text"] == bundle()["text"]
+    assert R.update_wire({**result, "markers": ["[ap:TEXTWT]"]}, json_mode=True)["result"] is None
+    assert R.update_wire({**result, "markers": ["[ap:TEXTWT]"]}, json_mode=True)["doorbell"] is None
+
+
+def test_text_marker_is_stub_only_and_completion_warning_is_not_account_failure(cache):
+    run = requested(cache)
+    run = R.attach_marker(cache, run, capture=lambda: "[ap:WAITAP]")
+    wf = WF(fail="complete")
+    result = run_owner(cache, run, wf=wf)
+    assert result["state"] == "ready" and cache.load_entry(run["key"])["account"]["text"]
+    assert [(f, v) for f, v, _, _ in wf.calls] == [("node", "complete")]
+    receipt = cache.load_run(run["runId"])
+    assert "completion unconfirmed" in receipt["warning"] and receipt["error"] is None
+    assert not any("text_file" in p for _, _, p, _ in wf.calls)
+
+
+def test_marker_capture_failure_does_not_stop_local_run(cache):
+    run = requested(cache, json_mode=True)
+    marked = R.attach_marker(cache, run, capture=lambda: (_ for _ in ()).throw(RuntimeError("Fixture no writes")))
+    assert not marked["markers"] and "unavailable" in marked["warning"]
+    assert run_owner(cache, run)["state"] == "ready"
+
+
+@pytest.mark.parametrize("cold", [True, False])
+def test_failed_and_quota_attempts_preserve_success_and_wait_an_hour(cache, cold):
+    key, before = (None, None) if cold else seed(cache, at=1000)
+    run = requested(cache, json_mode=True)
+    wf = WF()
+    result = asyncio.run(R.owner(cache, run["runId"], wf=wf, gather=gather, quota=lambda: ("Fixture exhausted quota", "quota"), clock=lambda: 11000))
+    assert result["state"] == "failed" and result["nextAutomaticAt"] == 14600
+    saved = cache.load_entry(run["key"])
+    if before:
+        assert saved["account"] == before["account"] and saved["cut"] == before["cut"]
+        assert saved["deltaCount"] == before["deltaCount"] and saved["lastFullAt"] == before["lastFullAt"]
+    calls = []
+    same = R.request(cache, key=run["key"], configuration={**CONFIG, "effort": "medium"}, row=row_data(), now=11001,
+                     probe={"purposeChanged": True}, start=lambda *a: calls.append(a))
+    assert not calls and same["runId"] == run["runId"]
+    retried = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=11002, refresh=True,
+                        start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert retried["runId"] != run["runId"] and retried["regather"]
+    assert not wf.calls
+
+
+def test_research_acknowledged_answer_precedes_cache_and_exact_lf_file(cache, monkeypatch):
+    run = requested(cache, mode="research", hint="Question", json_mode=True)
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    wf = WF()
+    events = []
+    original = cache.save_entry
+    def save(key, value):
+        assert any(v == "append_note" and "text_file" in p for _, v, p, _ in wf.calls)
+        events.append("cache")
+        original(key, value)
+    monkeypatch.setattr(cache, "save_entry", save)
+    async def research(run, bundle, **kw):
+        assert run["result"] == "[ap:ANSWER]"
+        return {"text": "Selected research source bodies", "items": [], "coverage": bundle["coverage"],
+                "usage": {"gatherer": {"sessionId": "ses_research", "tokens": {"input": 20}}}, "sessionId": "ses_research"}
+    result = run_owner(cache, run, wf=wf, researcher=research)
+    assert result["state"] == "ready" and result["answerAcknowledged"] and events == ["cache"]
+    assert result["usage"]["gatherer"]["sessionId"] == "ses_research" and "sealed" in result["usage"]
+    note = wf.notes["[ap:ANSWER]"]
+    assert account()["text"] in note and "\r" not in note
+    assert note.index(account()["text"]) < note.index("## Boom update ready")
+    assert R.update_wire(result, json_mode=True)["doorbell"]["target"] == "[ap:ANSWER]"
+
+
+def test_lost_append_reply_is_read_back_not_appended_twice(cache):
+    run = requested(cache, mode="research", json_mode=True)
+    run.update(scratch=str(cache.scratch / run["runId"]), result="[ap:ANSWER]")
+    Path(run["scratch"]).mkdir(parents=True)
+    cache.save_run(run["runId"], run)
+    class Lost(WF):
+        async def call(self, *a, **kw):
+            await super().call(*a, **kw)
+            raise RuntimeError("Reply lost after effect")
+    wf = Lost()
+    with pytest.raises(RuntimeError, match="Reply lost"):
+        asyncio.run(R.publish_answer(cache, run, account(), wf=wf))
+    assert run["appendStarted"] and not run.get("answerAcknowledged")
+    asyncio.run(R.publish_answer(cache, run, account(), wf=wf))
+    assert run["answerAcknowledged"] and len(wf.calls) == 1
+
+
+def test_research_answer_survives_cache_publication_failure(cache, monkeypatch):
+    run = requested(cache, mode="research", json_mode=True)
+    run.update(result="[ap:ANSWER]")
+    cache.save_run(run["runId"], run)
+    async def research(run, bundle, **kw):
+        return {"text": bundle["text"], "coverage": bundle["coverage"]}
+    save_entry = cache.save_entry
+    monkeypatch.setattr(cache, "save_entry", lambda *a: (_ for _ in ()).throw(OSError("Fixture storage failure")))
+    wf = WF()
+    result = run_owner(cache, run, wf=wf, researcher=research)
+    assert result["state"] == "failed" and result["answerAcknowledged"]
+    assert account()["text"] in wf.notes["[ap:ANSWER]"]
+    assert (cache.scratch / run["runId"] / "generation.json").exists()
+    monkeypatch.setattr(cache, "save_entry", save_entry)
+    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), mode="research", now=11001,
+                           start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert recovering["runId"] == run["runId"] and recovering["state"] == "publishing"
+    recovered = asyncio.run(R.owner(cache, run["runId"], wf=wf,
+                             writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No new sealed call during local reconciliation")), clock=lambda: 11002))
+    assert recovered["state"] == "ready" and recovered["localPublished"]
+    assert sum("text_file" in p for _, _, p, _ in wf.calls) == 1
+
+
+def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(cache, monkeypatch):
+    key, before = seed(cache)
+    run = R.request(cache, key=key, configuration=CONFIG, row=row_data(), now=10000,
+                    check_unknown=True, json_mode=True, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert run["kind"] == "probe"
+    async def no_bodies(*a, **kw):
+        raise AssertionError("A metadata hit must not collect source bodies")
+    no_bodies.__module__ = "oc_view_story"
+    async def metadata(*a, **kw):
+        return {"changed": False, "purposeChanged": False, "inventory": [], "coverage": {}}
+    monkeypatch.setattr(T, "probe_program", metadata)
+    monkeypatch.setattr(R, "_purpose_probe", lambda *a: asyncio.sleep(0, result=False))
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=no_bodies,
+                                quota=lambda: (_ for _ in ()).throw(AssertionError("No admission on a hit")), clock=lambda: 10001))
+    assert result["state"] == "ready" and result["noGeneration"]
+    assert cache.load_entry(key)["account"] == before["account"]
+
+
+def test_new_research_focus_receives_packet_and_identity_inventory_without_body_regather(cache, monkeypatch):
+    seed(cache)
+    cache.store_gathering({**bundle(), "text": "Old selected history", "hint": None, "policy": T.POLICY})
+    run = requested(cache, mode="research", hint="New question", json_mode=True)
+    async def no_bodies(*a, **kw):
+        raise AssertionError("Changed-focus research must correspond the packet first")
+    no_bodies.__module__ = "oc_view_story"
+    async def metadata(*a, **kw):
+        return {"program": PROGRAM, "handle": HANDLE, "inventory": [{"id": "missing-for-old-focus", "ranges": None}],
+                "changed": None, "purposeChanged": None, "cut": {"nodes": {}}, "coverage": {"status": "complete"}}
+    async def research(run, sources, *, packet, **kw):
+        assert packet["text"] == "Old selected history" and packet["hint"] is None
+        assert sources["inventory"] == [{"id": "missing-for-old-focus", "ranges": None}]
+        assert "Fresh source identities" in sources["text"] and run["hint"] == "New question"
+        return {"text": "Old history and a useful outside supplement.", "items": [], "coverage": {"status": "complete"}, "gatheringAction": "supplement"}
+    monkeypatch.setattr(T, "probe_program", metadata)
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=no_bodies, researcher=research,
+                                writer=lambda *a, **kw: account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready" and result["answerAcknowledged"]
+
+
+class TriggerWF(FakeWF):
+    """Real collector/probe reads with isolated publication and optional metadata gaps."""
+
+    def __init__(self, rows, external, *, missing_metadata=(), metadata_omitted=()):
+        super().__init__(rows, external)
+        self.external.update({source["id"]: source for source in external})
+        self.missing_metadata, self.metadata_omitted = set(missing_metadata), set(metadata_omitted)
+        self.effects = WF()
+
+    async def call(self, family, verb, params, **kwargs):
+        if (family, verb) == ("anchor", "dock.peek"):
+            self.calls.append((family, verb, params))
+            rows = [source for source in self.rows if source["id"] not in self.metadata_omitted]
+            return await MetadataWF(rows).call(family, verb, params)
+        if (family, verb) == ("node", "ancestors") and params["node_handle"] in self.missing_metadata:
+            self.calls.append((family, verb, params))
+            raise RuntimeError("Fixture outside metadata is unavailable")
+        if verb in {"point.capture", "append_note", "complete"}:
+            return await self.effects.call(family, verb, params, **kwargs)
+        return await super().call(family, verb, params)
+
+    async def read_note_text(self, handle):
+        if handle in self.effects.notes:
+            return await self.effects.read_note_text(handle)
+        return await super().read_note_text(handle)
+
+
+def trigger_case(tmp_path, monkeypatch, *, mode="summary", packet=True, uuid_reference=False,
+                 rows=None, external=None, age=4000):
+    """A successful, clock-coherent cut followed through the production owner, not a policy stub."""
+    if rows is None:
+        rows, _ = program(3)
+        # An unchanged large report keeps later accumulated continuations on the delta path.
+        rows[4]["note"] += "Earlier program history.\n" * 6500
+        handle = uid(90) if uuid_reference else "[ap:EXTERN]"
+        rows[-1]["note"] += f"\nNavigator account: {handle}\n"
+        external = [node(90, "EXTERN", "Shared Navigator account", "Earlier outside context.",
+                         parent=999, tags=["prog-human"], in_program=False)]
+    external = external or []
+    for source in [*rows, *external]:
+        for field in ("created_at", "modified_at"):
+            if source.get(field) is not None:
+                source[field] -= 7200
+    first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
+                                        current={"text": "", "messages": [], "errors": []}))
+    cache = C.Cache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
+    key = C.account_key(uid(1), None, mode)
+    before = {"hint": None, "mode": mode, "account": account(NOW - age), "configuration": CONFIG,
+              "cut": first["cut"], "purposeFingerprint": first["purposeFingerprint"],
+              "purposeSources": first["purposeSources"], "reportVersions": first["reportVersions"],
+              "watermark": first["watermark"], "estimatedTokens": first["fullEstimatedTokens"],
+              "lastFullAt": NOW - 4000, "deltaCount": 1, "cardPurpose": R._purpose(None)}
+    cache.save_entry(key, before)
+    if packet:
+        cache.store_gathering({**first, "hint": None, "mode": mode, "gatheredAt": NOW - 4000})
+    view = row()
+    view.handle, view.card = "[ap:PROG01]", None
+    current = {"text": "Fresh native words alone are not progress.", "messages": [
+        {"id": "msg_new", "sessionId": "ses_3", "at": NOW, "text": "Fresh native words."}], "errors": []}
+    monkeypatch.setattr(T, "current_material", lambda *args: current)
+    monkeypatch.setattr(R, "result_parent", lambda *args: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    return SimpleNamespace(rows=rows, external=external, first=first, cache=cache, key=key,
+                           before=cache.load_entry(key), view=view, current=current, mode=mode,
+                           calls={"writer": [], "research": [], "quota": []})
+
+
+def observe_trigger(case, *, now=NOW, hint=None, refresh=False, effort="high", missing_metadata=(), metadata_omitted=()):
+    wf = TriggerWF(case.rows, case.external, missing_metadata=missing_metadata, metadata_omitted=metadata_omitted)
+    observed = R.observe(case.view, window(), model=CONFIG["model"], effort=effort, hint=hint, mode=case.mode,
+                         refresh=refresh, cache=case.cache, now=now, json_mode=True,
+                         live_reader=lambda *args, **kwargs: case.current,
+                         start=lambda *args: (os.getpid(), R.process_start(os.getpid())))
+
+    def write(prompt, *args, **kwargs):
+        case.calls["writer"].append(prompt)
+        return {**account(now), "effort": effort}
+
+    def quota():
+        case.calls["quota"].append(True)
+        return None, "Fake quota; no live admission"
+
+    async def research(run, sources, *, packet, **kwargs):
+        case.calls["research"].append({"sources": sources, "packet": packet})
+        # A fake gatherer can still follow real outside source reads. Its actual
+        # rendered witnesses, not the identities-only list, become incorporated.
+        actual = await T.gather_program(run["target"], wf=wf, previous_cut=case.before["cut"],
+                                        packet=packet, delta=run["kind"] == "delta", current=case.current)
+        return {"text": actual["text"], "coverage": actual["coverage"], "sessionId": "ses_fake_research",
+                "items": [{"status": "rendered", "file": {"provenance": {"cut": actual["cut"]}}}]}
+
+    run = observed.get("update")
+    result = (asyncio.run(R.owner(case.cache, run["runId"], wf=wf, researcher=research, writer=write,
+                                  quota=quota, clock=lambda: now)) if run and run["state"] not in R.TERMINAL else run)
+    return observed, result, wf
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("missing_metadata", [False, True], ids=["discovery-gap", "unknown-outside-metadata"])
+def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path, monkeypatch, mode, packet, missing_metadata):
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, uuid_reference=missing_metadata)
+    case.external[0].update(note="Revised outside context, with no program record change.", modified_at=NOW)
+    unavailable = [uid(90)] if missing_metadata else []
+    observed, result, wf = observe_trigger(case, missing_metadata=unavailable)
+    assert observed["at"] == case.before["account"]["at"] and observed["cached"]
+    assert result["state"] == "ready" and result.get("noGeneration") and not result.get("localPublished")
+    assert case.calls == {"writer": [], "research": [], "quota": []}
+    after = case.cache.load_entry(case.key)
+    assert after == {**case.before, "lastUseAt": NOW}
+    assert not wf.effects.calls
+    # Even the research/packet probe must settle unknown program freshness by
+    # body gathering, rather than treating it as an already authorized new focus.
+    assert any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
+    direct = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
+                                         delta=True, current=case.current))
+    changed = [identifier for identifier, version in direct["cut"]["nodes"].items()
+               if T._different(case.before["cut"]["nodes"].get(identifier), version)]
+    assert changed == [uid(90)] and direct["changed"] is False
+    version = direct["cut"]["nodes"][uid(90)]
+    assert version["inProgram"] is False and version["incorporated"]
+    assert case.external[0]["note"] in direct["text"]
+    if missing_metadata:
+        assert version["modifiedAt"] is None and version["parent"] is None
+    else:
+        assert version["modifiedAt"] == NOW and version["parent"] == uid(999)
+    packet_after = case.cache.load_gathering()
+    assert (packet_after["cut"] == case.first["cut"]) if packet else packet_after is None
+
+
+@pytest.mark.parametrize("mode", ["summary", "research"])
+def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_path, monkeypatch, mode):
+    case = trigger_case(tmp_path, monkeypatch, mode=mode)
+    case.external[0].update(note="Useful revised outside context.", modified_at=NOW)
+    _, quiet, _ = observe_trigger(case)
+    assert quiet.get("noGeneration") and not case.calls["writer"]
+    # Metadata misses the changed reports as well as the outside handle. The
+    # common owner must resolve that uncertainty, in either mode, from bodies.
+    for source in case.rows[-2:]:
+        source["note"] += "\nAccumulated program continuation.\n"
+        source["modified_at"] = NOW + 10
+    omitted = [source["id"] for source in case.rows[-2:]]
+    _, result, wf = observe_trigger(case, now=NOW + 20, metadata_omitted=omitted)
+    assert result["state"] == "ready" and result["localPublished"] and result["kind"] == "delta"
+    assert len(case.calls["writer"]) == len(case.calls["quota"]) == 1
+    prompt = case.calls["writer"][0]
+    assert prompt.count("Accumulated program continuation.") == 2
+    assert "Useful revised outside context." in prompt and case.current["text"] in prompt
+    after = case.cache.load_entry(case.key)
+    assert after["deltaCount"] == 2 and after["lastFullAt"] == case.before["lastFullAt"]
+    assert after["account"]["at"] == NOW + 20
+    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert after["cut"]["nodes"][uid(90)]["fingerprint"] != case.before["cut"]["nodes"][uid(90)]["fingerprint"]
+    assert after["cut"]["messages"]["msg_new"]["incorporated"]
+    if mode == "research":
+        assert len(case.calls["research"]) == 1 and result["answerAcknowledged"]
+        assert any(item["id"] == uid(90) and item["inProgram"] is False
+                   for item in case.calls["research"][0]["sources"]["inventory"])
+        assert "Useful revised outside context." not in case.calls["research"][0]["packet"]["text"]
+    else:
+        assert not case.calls["research"] and not wf.effects.calls
+
+
+@pytest.mark.parametrize("kind", ["skyview", "brief", "assignment"])
+@pytest.mark.parametrize("mode", ["summary", "research"])
+def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_path, monkeypatch, kind, mode):
+    if kind == "assignment":
+        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
+        external = node(90, "JOB001", "Original job", "Original contract.\n\n## Result\nEarlier work.\n",
+                        parent=999, tags=["prog-result"])
+    else:
+        rows, _ = program(1)
+        external = rows.pop(1 if kind == "skyview" else 3)
+        external["parent_id"] = uid(999)
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, rows=rows, external=[external], age=100)
+    external["note"] = external["note"].replace("Original contract.", "Changed assignment contract.") if kind == "assignment" else external["note"] + "\nChanged orientation contract.\n"
+    external["modified_at"] = NOW
+    _, result, wf = observe_trigger(case)
+    assert result["state"] == "ready" and result["localPublished"] and result["kind"] == "full" and result["regather"]
+    assert len(case.calls["writer"]) == 1 and external["note"].split("\n\n## Result")[0] in case.calls["writer"][0]
+    after = case.cache.load_entry(case.key)
+    assert after["purposeFingerprint"] != case.before["purposeFingerprint"] and after["deltaCount"] == 0
+    assert after["cut"]["nodes"][external["id"]]["inProgram"] is False
+    assert any(verb == "scry" and params.get("depth") == 0 for _, verb, params in wf.calls)
+    assert any(verb == "read" and params["node_handle"] == external["name"].split()[0] for _, verb, params in wf.calls)
+
+
+@pytest.mark.parametrize("exception", ["new-focus", "writer-change", "refresh"])
+@pytest.mark.parametrize("mode", ["summary", "research"])
+def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception, mode):
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, age=100)
+    case.external[0].update(note="Outside material useful to this authorized build.", modified_at=NOW)
+    hint = "A new question" if exception == "new-focus" else None
+    effort = "medium" if exception == "writer-change" else "high"
+    _, result, _ = observe_trigger(case, hint=hint, effort=effort, refresh=exception == "refresh")
+    assert result["state"] == "ready" and result["localPublished"] and len(case.calls["writer"]) == 1
+    assert "Outside material useful to this authorized build." in case.calls["writer"][0]
+    after = case.cache.load_entry(C.account_key(uid(1), hint, mode))
+    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert after["account"]["effort"] == effort and after["hint"] == hint
+    assert result["regather"] is (exception == "refresh")
+
+
+def test_external_purpose_change_does_not_bypass_failed_attempt_hour(tmp_path, monkeypatch):
+    rows, _ = program(1)
+    external = rows.pop(1)
+    external["parent_id"] = uid(999)
+    case = trigger_case(tmp_path, monkeypatch, rows=rows, external=[external])
+    before = case.cache.load_entry(case.key)
+    before["attempt"] = {"state": "failed", "at": NOW - 10, "nextAutomaticAt": NOW + 3590, "error": "Earlier fake failure"}
+    case.cache.save_entry(case.key, before)
+    external.update(note="Changed external purpose after the failed attempt.", modified_at=NOW)
+    observed, result, wf = observe_trigger(case)
+    assert result is None and observed["status"] == "ready"
+    assert case.calls == {"writer": [], "research": [], "quota": []} and not wf.calls
+    assert case.cache.load_entry(case.key) == {**before, "lastUseAt": NOW}
+    _, refreshed, _ = observe_trigger(case, refresh=True)
+    assert refreshed["state"] == "ready" and refreshed["regather"] and len(case.calls["writer"]) == 1
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("record_kind", ["registry-report", "actual-quick-job-result", "actual-quick-job-partial"])
+def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypatch, mode, packet, record_kind):
+    continuation = "The implementation is integrated and ready for Dan to try."
+    if record_kind == "registry-report":
+        rows, _ = program(2)
+        rows[4]["note"] += "Older unchanged historical evidence.\n" * 5000
+        record, external = rows[-1], []
+    else:
+        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
+        record = node(90, "JOB001", "Actual quick job", "Assignment contract.\n\n## Result\nEarlier work.\n",
+                      parent=999, tags=["prog-result"])
+        external = [record]
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=external, age=100)
+    heading = "PARTIAL" if record_kind.endswith("partial") else "Result" if record_kind.endswith("result") else "Dated continuation"
+    # Meaningful work happens after the successful cut, while the report is
+    # live. Archival follows it; no immutable archive is edited by this fixture.
+    record["note"] += f"\n## {heading}\n{continuation}\n"
+    record["modified_at"] = NOW - 50
+    if record_kind == "registry-report":
+        case.rows = [source for source in case.rows if source["id"] != record["id"]]
+        record.update(parent_id=uid(888), archived=True, archive_file="fixture-only.json")
+        case.external.append(record)
+    shown, early, _ = observe_trigger(case)
+    assert shown["at"] == NOW - 100 and early.get("noGeneration")
+    assert case.calls == {"writer": [], "research": [], "quota": []}
+    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+
+    due_at = NOW + 3500  # exactly one hour after the prior successful generation
+    _, normal, wf = observe_trigger(case, now=due_at)
+    normal_entry = case.cache.load_entry(case.key)
+    normal_counts = {name: len(calls) for name, calls in case.calls.items()}
+    # The explicit-refresh control sees precisely the same source arrangement.
+    _, refreshed, _ = observe_trigger(case, now=due_at + 1, refresh=True)
+    assert refreshed["state"] == "ready" and refreshed["localPublished"]
+    assert len(case.calls["writer"]) == normal_counts["writer"] + 1
+    assert continuation in case.calls["writer"][-1]
+    print("DIRECT_PRIMARY_WITNESS " + json.dumps({
+        "record_kind": record_kind, "mode": mode, "packet": packet,
+        "normal_counts": normal_counts, "normal_no_generation": normal.get("noGeneration", False),
+        "normal_cut_preserved": normal_entry["cut"] == case.before["cut"],
+        "explicit_refresh_includes_record": continuation in case.calls["writer"][-1]}, sort_keys=True))
+    assert normal_counts["writer"] == normal_counts["quota"] == 1
+    assert normal_counts["research"] == int(mode == "research")
+    assert normal["state"] == "ready" and normal["localPublished"]
+    assert continuation in case.calls["writer"][0]
+    assert normal_entry["purposeFingerprint"] == case.before["purposeFingerprint"]
+    assert normal_entry["account"]["at"] == due_at
+    version = normal_entry["cut"]["nodes"][record["id"]]
+    assert version["inProgram"] is False and version["programRecord"] is True
+    assert version["incorporated"] and version["fingerprint"] != case.before["cut"]["nodes"][record["id"]]["fingerprint"]
+    assert version["modifiedAt"] == NOW - 50
+    assert any(verb == "read" and params["node_handle"] == record["name"].split()[0] for _, verb, params in wf.calls)
+    if record_kind == "registry-report":
+        assert normal["kind"] == "delta" and normal_entry["deltaCount"] == 2
+        assert normal_entry["lastFullAt"] == case.before["lastFullAt"]
+        assert "(archived)" in case.calls["writer"][0]
+    else:
+        assert normal["kind"] == "full" and not normal["regather"]
+        assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_path, monkeypatch, mode, packet):
+    rows, _ = program(2)
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows)
+    record = case.rows.pop()
+    record.update(parent_id=uid(888), archived=True, archive_file="fixture-only.json", modified_at=NOW)
+    case.external.append(record)
+    _, result, wf = observe_trigger(case)
+    assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
+    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    recovered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
+                                            delta=True, current=case.current))
+    assert recovered["changed"] is False
+    assert recovered["cut"]["nodes"][record["id"]]["programRecord"] is True
+    assert recovered["cut"]["nodes"][record["id"]]["inProgram"] is False
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("tag", ["prog-report", "prog-result"])
+def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_path, monkeypatch, mode, packet, tag):
+    rows, _ = program(1)
+    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
+    external = node(90, "EXTERN", "Another program's record", "Useful outside context, not this program's work.",
+                    parent=999, tags=[tag])
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=[external])
+    external.update(note="Changed unrelated record, still useful outside context.", modified_at=NOW)
+    _, result, wf = observe_trigger(case)
+    assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
+    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    gathered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
+                                           delta=True, current=case.current))
+    assert gathered["changed"] is False and external["note"] in gathered["text"]
+    assert gathered["cut"]["nodes"][uid(90)]["programRecord"] is False
+    assert gathered["cut"]["nodes"][uid(90)]["inProgram"] is False
+
+
+def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
+    seed(cache, at=1000)
+    run = requested(cache, json_mode=True)
+    R._save_run(cache, run, kind="delta")
+    calls = []
+    def write(*a, **kw):
+        calls.append(a)
+        if len(calls) == 1:
+            R._save_run(cache, run, fullOwed=True)
+        return account(11000 + len(calls))
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, writer=write,
+                                quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready" and len(calls) == 2 and result["regather"]
+    assert cache.load_entry(run["key"])["deltaCount"] == 0
+    assert len(result["priorCycles"]) == 1
+
+
+def test_research_cut_does_not_claim_unrendered_sources_were_incorporated():
+    sources = bundle()
+    sources["cut"]["nodes"]["one"].update(incorporated=True, handle="[ap:ONEONE]")
+    cut = R._research_cut(sources, {"items": []}, {})
+    assert not cut["nodes"]["one"]["incorporated"] and cut["nodes"]["one"]["deliberatelyOmitted"]
+    selected = {"items": [{"status": "rendered", "calls": [{"family": "node", "verb": "read", "params": {"node_handle": "[ap:ONEONE]"}}]}]}
+    assert R._research_cut(sources, selected, {})["nodes"]["one"]["incorporated"]
+
+
+def test_owner_loss_during_sealed_call_is_not_a_duplicate_launch(cache):
+    key, before = seed(cache, at=1000)
+    run = requested(cache, json_mode=True)
+    R._save_run(cache, run, state="summarizing")
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(),
+                                writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No duplicate writer")), clock=lambda: 11000))
+    assert result["state"] == "failed" and "not replayed" in result["error"]
+    assert cache.load_entry(key)["account"] == before["account"]
+
+
+def test_answer_capture_owner_loss_recovers_original_invocation_not_another_ap(cache, monkeypatch):
+    run = requested(cache, mode="research", json_mode=True)
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    class CaptureLost(WF):
+        async def call(self, family, verb, params, **kw):
+            await super().call(family, verb, params, **kw)
+            raise RuntimeError("Capture reply lost")
+        async def _send_tool(self, family, arguments):
+            assert family == "anchor" and arguments["params"]["_nexus"]["intent"] == "recover"
+            return {"content": [{"type": "text", "text": '{"success": true, "detail": {"ap_id": "[ap:ANSWER]"}}'}]}
+    wf = CaptureLost()
+    with pytest.raises(RuntimeError, match="Capture reply lost"):
+        asyncio.run(R._capture(wf, run, ordinary=False, cache=cache))
+    assert run["answerCapture"]["key"]
+    assert asyncio.run(R._capture(wf, run, ordinary=False, cache=cache)) == "[ap:ANSWER]"
+    assert len(wf.calls) == 1
+
+
+def test_detachment_real_pipe_draining_parent_does_not_wait_for_child(tmp_path):
+    """Pre-fix inherited stdout makes communicate() wait for the sleeping owner."""
+    output = tmp_path / "owner-finished"
+    code = '''import subprocess,sys
+from types import SimpleNamespace
+from pathlib import Path
+import oc_view_run as R
+def spawn(argv, **kwargs):
+    return subprocess.Popen([sys.executable, '-c', "import time; from pathlib import Path; time.sleep(1.5); Path(" + repr(sys.argv[1]) + ").write_text('done')"], **kwargs)
+R.spawn_owner(SimpleNamespace(directory=Path(sys.argv[2])/'program', scratch=Path(sys.argv[2])/'scratch'), {'program':'program','runId':'run'}, popen=spawn)
+print('initial result', flush=True)
+'''
+    env = {**os.environ, "PYTHONPATH": str(Path(R.__file__).parent)}
+    started = time.monotonic()
+    parent = subprocess.Popen([sys.executable, "-c", code, str(output), str(tmp_path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env)
+    stdout, stderr = parent.communicate(timeout=1)
+    assert parent.returncode == 0 and stdout == b"initial result\n" and not stderr
+    assert time.monotonic() - started < 1 and not output.exists()
+    # Collect the exact owned child before removing test scratch.
+    deadline = time.monotonic() + 4
+    while not output.exists() and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert output.read_text() == "done"
+
+
+def _slot_job(root, queue, gate):
+    gate.wait()
+    with R.writer_slot(root):
+        queue.put(("start", os.getpid(), time.monotonic()))
+        time.sleep(.15)
+        queue.put(("end", os.getpid(), time.monotonic()))
+
+
+def test_writer_slots_are_six_across_processes_not_six_per_owner(tmp_path):
+    ctx = multiprocessing.get_context("fork")
+    queue, gate = ctx.Queue(), ctx.Event()
+    workers = [ctx.Process(target=_slot_job, args=(tmp_path, queue, gate)) for _ in range(9)]
+    for process in workers:
+        process.start()
+    gate.set()
+    events = [queue.get(timeout=5) for _ in range(18)]
+    for process in workers:
+        process.join(timeout=5)
+        assert process.exitcode == 0
+    active, peak = 0, 0
+    for event, _, _at in sorted(events, key=lambda x: x[2]):
+        active += 1 if event == "start" else -1
+        peak = max(peak, active)
+    assert peak <= 6 and peak > 1 and active == 0

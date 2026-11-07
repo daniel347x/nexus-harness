@@ -216,34 +216,114 @@ API when it cannot be read); cards, seals and stars from their local stores; no 
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages and latest tool call, the previous Conductor's last
-three ending with its handoff-turn final, the busy sessions, and an LLM summary (`scripts/oc_view_summary.py`:
-FOR and STATUS, written by one sealed Claude Code call per program on the Max subscription through the pane's
-`note_writer`, from the card, SkyView, Brief or job, the last ten Conductors' newest messages and the Anchor
-Points cited in the previous three finals, read from the node cache; an unchanged context reuses a local cache
-in `~/.local/state/opencode-companion/view-summaries/`; overage or exhaustion sends nothing). `--no-summary`
-skips it; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` picks the model (default
-`claude-opus-5-5:high`). A running or expanded program's Conductors are read whatever their age, as a named
-program's are, so `-v` and `oc.sh view "[ap:PROG]" -v` build the same context and share one cached summary. A
+three ending with its handoff-turn final, the busy sessions, and a written account (`scripts/oc_view_summary.py`):
+**FOR → THE STORY SO FAR → STATUS**. The journey and substantial remaining work precede the leading edge;
+length and Markdown structure grow with relevant developments, not Conductor count or a word quota. Units and
+waves are named by what they mean. Newer reports, decisions and messages, and the whole Ledger's later
+Curation/dispositions, take precedence over stale card/state/status cells. Implemented, tested, reviewed,
+accepted and activated remain distinct. `--no-summary` disables account display and generation, including
+research; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
+`claude-opus-5-5:high`, an unsuffixed model retains medium). A running or expanded program's Conductors are
+read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
 
-`--hint "What needs my decision?"` focuses each verbose summary on a question, focus or instructions, using
-exactly the same context rather than investigating further. For one program:
+`--hint "What needs my decision?"` focuses coverage, length and emphasis, using hint-independent ordinary
+source selection rather than investigating further. Even a recent-period hint retains a brief earlier trajectory.
+For one program:
 `oc.sh view "[ap:PROG]" -v --hint "What changed, and what should I try?"`. The answer can adapt the usual
-FOR/STATUS form while retaining material status, decisions and risks and identifying gaps in the evidence.
+three-part account while retaining material contrary evidence, current obligations and source gaps.
 Alternatively, `--hint-file PATH` reads the same hint from a UTF-8 file (`-` reads stdin), stripping trailing
 newlines like `--hint "$(cat file)"`; the two flags are mutually exclusive. Empty or whitespace-only hints add no focus.
-Each hint has its own context/model/effort-keyed cache entry, separate from ordinary summaries. With no hint,
-the prompt, output and cache stay unchanged. The hint has no effect without a summary; `--no-summary` still wins.
+Each exact effective hint has its own account; whitespace-only is null, while nonblank case, internal spaces and
+Unicode separators are preserved. Model/effort/semantic policy are compatibility properties, not extra logical
+key fields. A hint is not a forced full refresh. The hint has no effect without a summary; `--no-summary` wins.
 A Manager's **fork boom** (*Manager forks and forklifts*, below) runs the same command from a fork of its
 conversation: the hint is Dan's or implied by the discussion, inline or by `--hint-file`, one boom or several, each
-with `--no-modal` redirected to a file and appended byte-exact to the fork's result AP.
+with `--no-modal`. If an update is pending, the fork arms `oc.sh seat wait --socket "[ap:RESULT]" --max 3000`
+in its own background shell (exit 2: re-arm), then reruns the same view **without `--refresh`**. Only that final
+LF UTF-8 output is appended once, byte-exact with `node.append_note text_file`, to the fork's own Result. An
+ordinary run's AP is only a wait stub, never an account copy. If its marker cannot be created, rerun view to poll.
+On failure, retain and label the fallback/error/next retry time rather than force another attempt.
+
+**Immediate display and the common background owner.** A verbose request displays its requested account first,
+or an explicitly labelled unhinted ordinary program account, or its newest other focus/mode. Its generation time,
+writer and coverage remain those of the account actually shown. With no program account it returns the useful
+core/card and live messages, `summary.status: skipped` and a first-account pending descriptor, not a made-up
+summary or a wait for the model. Recent messages are collected from the native hour set, including relevant
+handoff Conductors and a quick job's primary worker, deduplicated and chronological. The total display starts at
+64 KiB UTF-8 including framing; retain the newest suffix and head/tail excerpts with explicit omitted counts.
+It is not an AP-change dump, a model-input cap, a stored model conclusion or another model addendum.
+
+`--refresh` deliberately requests a background full-source rebuild, bypassing account/gathering reuse and a
+failed-attempt wait, not Workflowy's global cache or provider caching. Ordinary source changes (reports,
+continuations, quick legs and any note-bearing program record) wait inside the key's successful-generation hour;
+new/missing or incompatible keys and changed purpose/SkyView/Brief/assignment are exceptions. New native
+messages alone, outside AP/file changes and saved-query changes are **not** automatic generation triggers.
+Unknown metadata is checked behind the displayed account; it is not permission for a speculative model call.
+After an hour, changed program material receives a delta merging the prior model base with all accumulated
+changes, current plan/state/whole Ledger and the current running Conductor/worker. Small eligible bundles use
+full accounts; after three successful deltas, 24-hour full age or an uneconomic delta, the next **due** update is
+full. Age alone spends nothing. Purpose/policy/drift fulls regather; new focus/model-only builds can reuse or
+supplement. Explicit full work can upgrade unstarted work or remain owed behind a useful running delta.
+
+**Failure and affordability.** A failed or quota-refused attempt, including a cold key, preserves the successful
+account/cut/time/counters but starts a one-hour automatic retry wait. The terminal error and next eligibility stay
+visible; even a changed focus's configuration/purpose exception does not bypass its own failed-attempt wait.
+Explicit `--refresh` retries immediately. Reading a cached account precedes Max quota admission; unknown quota
+retains the existing warning/attempt behavior, with no account switching or silent provider fallback. One sealed
+tool-free `note_writer.write` call produces an account; the existing six writer slots are shared across owners
+and checkouts, not six per process. Preparation/research never consumes a writer slot. Provider cached reads still
+consume allowance; own account hits avoid model/agent work. Native research usage and sealed usage are separate.
+
+**Evidence and storage.** `oc_view_story` walks the complete numeric registry, whole report notes including dated
+continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and
+selected explanatory human/Navigator accounts. It preserves completed/child-Dock/archive provenance, directly
+follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
+invented reports/waves. Unicode characters, UTF-8 bytes and estimated tokens (about four characters/token) are
+separate measurements. Selection drops redundant secondary material before the primary chronological spine;
+cuts and unread sources are distinct, with no final assembled-prompt head crop or display-flag history cutoff.
+Observed source versions, not writer completion time, define the successful cut; changes arriving during work
+remain new. Archive relocation of unchanged content is not progress.
+
+Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
+`gathering.md`/`gathering.json`, `program.json`, small `accounts/<full SHA-256 key>/entry.json` and
+`runs/<run id>/run.json` receipts. The key serializes `[canonical program UUID, effective hint or null, mode]` as
+fixed compact UTF-8 JSON. The one latest full gathering is shared across hints and summary/research; deltas do
+not pretend to be complete gatherings. Legacy prompt-hash files are not promoted into story accounts. Atomic
+local publication/flock claims coalesce work; owner loss resumes the same run and reconciles known effects.
+Large run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
+Successful publication removes transient scratch only after saving reusable source bytes. One six-hour-throttled
+global sweep covers **all** owned program caches and run scratch after seven days since last cache use, including
+abandoned programs. It protects the unhinted ordinary fallback (or newest usable other if none), active owners
+and waits. Durable research/fork APs, marker APs and native History are not cache garbage.
+
+**Research.** `--research` implies verbose NOW, with or without a hint; `--no-summary` still wins. A needed build
+uses the same owner, account cadence and sealed writer, with a visible programless `quick-sol61-high` gatherer
+on ordinary `openai/gpt-6.1-sol#high`, never a target Conductor or fake target liveness. A new focus receives the
+last actual full packet, a fresh identities-only inventory and its current focus/context; missing/stale/partial
+coverage is supplemented rather than presumed complete. A same-key research delta gets one prepared changed-AP
+file and normally approves it unchanged with one manifest `file` line; deeper reading and recorded questions to
+the **current Conductor** through `oc.sh ask` remain available when useful, never steers or rulings. APs anywhere,
+archives, maps/slices, code/files, session histories and saved queries are legitimate sources. Ordered manifests
+render through `oc_pack` as a library, without a parked seat or registry change; per-item research gaps do not
+weaken seat-base abort-on-error behavior. Read windows/archive labels/query paging and source hashes remain
+provenance. A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
+
+Ordinary publication is local only. **Ordinary JSON creates no Workflowy AP**, including when joining a text-marked
+run, and exposes null `update.result`/`update.doorbell`; poll the same view. Text callers may get a marker-only AP
+and the existing `seat wait --socket` descriptor, not an armed-wait claim. The owner completes the marker at either
+terminal outcome; marker failure is a notification warning, never a failed local update. Research instead appends
+the exact LF answer file to its answer AP, acknowledges publication, then publishes its compatible cache. Lost
+append replies use invocation recovery/readback, never blind copying. A caller closing does not cancel work.
 
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
 `--all`, `-v`, `--no-summary`, `--summary-model`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
-in the existing `detail.summary.text` field; the v1 envelope and summary fields are unchanged. Named JSON requires `-v`;
+in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
+Optional `mode`, `cache`, `coverage`, `live`, common `update` and `notes` fields describe origin, coverage and
+pending/terminal replacement. Named JSON requires `-v` (or research's implied verbose);
 classic/running/recent selectors and detail/modal flags are incompatible and keep argparse's stderr/exit 2
 errors. Without `--json`, existing text commands and defaults remain available.
 
@@ -259,8 +339,10 @@ sessions and omitted count, and summary data. `--records` retains the pointer li
 Every wire timestamp is Unix milliseconds, unknown is null. `asOf` dates the core observation, not a cached
 summary or a source event. `summary.status` is `ready`, `disabled`, `skipped` or `unavailable`; ready data retains
 the original generation `at`, `cached`, actual `model`, `effort`, `seconds` and `usage`. Refreshing/recollecting
-unchanged context reuses the context-keyed cache, excluding only the prompt's Now line, rather than forcing a
-new model call. The default is `claude-opus-5-5:high`, and quota checks still precede context/cache lookup.
+known evidence reuses the requested or labelled fallback account rather than forcing a new model call. `summary.at`
+belongs to the account shown, not the pending writer; `cache` separates watermark, last-full-account age and
+full-gathering age, while `update.nextAutomaticAt` belongs to the requested key's failed-attempt eligibility.
+`live` is response-time data; it is included once in ready `summary.text`, or separately on a cold response.
 A summary failure remains data and does not discard a usable card/core snapshot.
 
 `sourceStatus` names actual OpenCode and Claude availability. `status: ok` exits 0; a usable but incomplete
@@ -363,7 +445,8 @@ including this turn's reading. It retains the native agent, model, thinking leve
 `--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
 a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
 conversation as the hint, chooses `--hint` or `--hint-file`, one boom or several, redirects each to a file and
-appends it byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
+waits on any returned boom socket and rereads without `--refresh`, then appends the final output once byte-exact
+to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
 and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). The call makes either AP before the fork's
 first message and prints its AP-ID on its first line; the fork fills it in, and its final message leads with that ID.
 The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
@@ -402,6 +485,13 @@ The bracket says why nothing will wake the caller; the command is exact (the id,
 caller's `--tail`, `--keep-others` and `--force`); the background form is the caller's own runtime's, told by its
 nearest process ancestor (OpenCode: the shell tool's `background: true`, which has no timeout), and both forms when
 neither (a terminal). A self-resume prints the handoff form instead: no doorbell on the successor. A done prints none.
+
+The same `seat wait --socket` surface recognizes a typed `boom_view_run` before native session allocation.
+Ordinary exit 0 means local account publication, or a completed metadata check that reused the known account;
+research exit 0 means an acknowledged answer publication, with its durable terminal AP as fallback. Marker
+completion alone, an idle gatherer and a model return are not success. Exit 2 is pending/re-arm, 4 terminal failure,
+5 unknown, and ordinary socket/SID handover and not-found semantics remain. After ready, rerun view without
+`--refresh`; an ordinary marker contains no account. JSON callers poll rather than create a wait AP.
 
 An idle OpenCode session that still owns a running background shell (its end resumes the session) is still running
 for `seat wait` and `seat info`, as a Claude session's `bg-wait` is: the wait names the shell once and takes one settle

@@ -35,10 +35,12 @@ Usage:
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
     oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
     oc.sh view "[ap:PROG]" -v --hint-file hint.txt  # same focus from UTF-8 text; - reads stdin
+    oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
+    oc.sh view "[ap:PROG]" --research             # visible research behind the same immediate account view
                                                 #   A Manager's FORK BOOM runs this from a fork of its conversation:
                                                 #   the hint is Dan's or implied by the discussion, inline or a file,
-                                                #   one boom or several, each with --no-modal > file, appended
-                                                #   byte-exact to the fork's 🍴 Result AP (node.append_note text_file)
+                                                #   one boom or several; wait on a pending socket, rerun without
+                                                #   --refresh, then append final output once byte-exact to its Result
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -78,6 +80,12 @@ Running/recent share lean headers and session rows; recent shows active sessions
     small live root verification; without --records recent is unchanged. With --running, --verify-programs is not
     entered either when --records is given (records replaces its live enrichment); alone it is unchanged.
     Default running makes no Workflowy call.
+
+NOW summaries display known purpose/story/status and native last-hour messages immediately. Eligible ordinary
+and research replacements use one detached owner, shared exact-focus accounts and one full gathering per program.
+Ordinary JSON publishes locally with no AP and polls; ordinary text waits use only a completed marker AP;
+research retains its byte-exact answer AP. Failed/quota-refused keys wait an hour before automatic retry, including
+cold keys; --refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
 
 Options:
     --running        server-wide active sessions (also the bare-command default); no histories or modal
@@ -1455,10 +1463,10 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The CLI router resolves mutually exclusive inline or UTF-8 file/stdin hints into the same summary focus, stripping only file hints' trailing newlines; NOW/classic compatibility and the summary owner's advertised default remain unchanged.,
+#   comment=Routes existing selectors and hints plus NOW research and deliberate background rebuild; research implies verbose while no-summary wins and named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route existing views with inline or file/stdin focus; keep summary behavior and cache identity unchanged."""
+    """Route old modes and additive instant account/research options without changing classic selectors."""
     from oc_view_summary import DEFAULT_MODEL
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
@@ -1469,15 +1477,18 @@ def main(argv: list[str] | None = None) -> None:
                     help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
                          "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
                          "messages and latest tool call, the previous Conductor's last three, busy sessions, and an "
-                         "LLM summary (about 2-3K tokens per program)")
+                          "known purpose/story/status account and last-hour messages immediately; eligible replacements run in the background")
     ap.add_argument("--all", action="store_true", help="NOW view: every finished program and idle Manager job too; with -v, a block for each program")
-    ap.add_argument("--no-summary", dest="summary", action="store_false", help="-v without the LLM summary")
+    ap.add_argument("--no-summary", dest="summary", action="store_false", help="disable account display and generation, including --research; other summary options do not override this")
+    ap.add_argument("--refresh", action="store_true",
+                    help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary")
+    ap.add_argument("--research", action="store_true",
+                    help="imply verbose NOW: investigate with a visible programless research seat, then the same sealed writer; known account now, researched replacement later; a hit starts no agent")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="focus the -v summary on a question or instructions, using the same context; also --json -v; "
-                            "no effect without a summary; alternatively --hint-file PATH")
+                       help="focus coverage and length; ordinary gathering is hint-independent and reuses shared context, not a forced refresh; also --json -v/--research; no effect without a summary; alternatively --hint-file PATH")
     hints.add_argument("--hint-file", metavar="PATH",
                        help="same as --hint, read from a UTF-8 file (- for stdin); strips trailing newlines like shell substitution; "
                             "how a Manager's fork boom passes a long hint")
@@ -1511,7 +1522,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-modal", action="store_true")
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
+    ap.epilog = ("Ordinary JSON updates publish locally with no Workflowy AP; poll the same request. Ordinary text waits use only a marker AP "
+                 "and seat wait --socket, then rerun without --refresh. Research retains an answer AP. Failed/quota-refused keys wait one hour "
+                 "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account.")
     args = ap.parse_args(argv)
+    if args.research:
+        args.verbose = True
     if args.hint_file is not None:
         try:
             if args.hint_file == "-":
@@ -1531,7 +1547,8 @@ def main(argv: list[str] | None = None) -> None:
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
-                                         ("--hint-file" if args.hint_file is not None else "--hint", args.hint)) if given]
+                                          ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
+                                          ("--research", args.research), ("--refresh", args.refresh)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
     if args.json:
@@ -1551,7 +1568,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --hint, --hint-file and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --hint, --hint-file, --research, --refresh and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now
