@@ -87,6 +87,10 @@ class WatchCoordination:
             return 'starting', 'first completed check and armed timer not yet registered'
         if r.get('phase') not in ('armed', 'checking') or not finite(r.get('last_check_at')) or not finite(r.get('next_wake_at')):
             return 'unknown', 'completed check or wake deadline unreadable'
+        row = next((s for s in (self.directory or {}).get('sessions', []) if s['id'] == selected), None)
+        bound = ((row or {}).get('conversation') or {}).get('id')
+        if bound and bound != r['conversation']:
+            return 'unknown', 'selected page now names a different watch conversation'
         if r['conversation'].startswith('cc-'):
             try:
                 record = self.host.state(r['conversation'])
@@ -95,7 +99,9 @@ class WatchCoordination:
             if record.get('owner') == 'gone':
                 return 'stopped', 'watch process loss proved'
             if (record.get('generation') != r['generation'] or record.get('owner') != 'host'
-                    or record.get('infrastructure_error') or record.get('quota_halt')):
+                    or record.get('infrastructure_error') or record.get('quota_halt')
+                    or record.get('state') != 'ready' or record.get('setting_control_pending')
+                    or record.get('settings_mismatch')):
                 return 'unknown', 'registered watch generation is not currently observable'
         elif self.directory is None or r['conversation'] not in self.directory.get('conversations', {}):
             return 'unknown', 'OpenCode watch conversation unavailable'
@@ -133,6 +139,7 @@ class WatchCoordination:
         self.directory = directory
         now = self.clock()
         if action == 'ack':
+            await self.observe(directory)
             target = managers.current_target(directory, primary=True)
             value = self.load()
             if (not conversation or (target.get('conversation') or {}).get('id') != conversation
@@ -140,7 +147,7 @@ class WatchCoordination:
                 return {'acknowledged': False, 'reason': 'primary or revision changed; read current coverage again',
                         'coverage': self.status()}
             value['obligation'] = {**(value.get('obligation') or {}), 'acknowledged_by': conversation,
-                                   'acknowledged_at': now}
+                                   'primary': conversation, 'acknowledged_at': now}
             self.save('watch_coverage', 'state', value)
             return {'acknowledged': True, 'coverage': self.status()}
         session = managers.norm(session)
@@ -172,7 +179,9 @@ class WatchCoordination:
             if bound and bound != conversation:
                 raise ValueError('watch page belongs to a different conversation')
             if action == 'arm':
-                if (not finite(last_check_at) or last_check_at > now
+                if (not finite(last_check_at) or not 0 <= now - last_check_at <= GRACE
+                        or (old.get('phase') in ('superseded', 'stopped', 'closed', 'lost')
+                            and last_check_at < old.get('updated_at', 0))
                         or not finite(next_wake_at) or not 0 < next_wake_at - now <= 7200
                         or not timer_id or not isinstance(timer, dict) or not timer.get('witness')
                         or self.witness(timer.get('pid')) != timer['witness']):
@@ -235,11 +244,13 @@ class WatchCoordination:
             previous = self.load()
         except Exception:
             previous = unknown()
-        signature = [chosen, health == 'covering', (r or {}).get('conversation'), (r or {}).get('generation')]
-        changed = signature != previous.get('signature')
-        revision = self.store.next_watch_revision() if changed else previous.get('revision', 0)
         target = managers.current_target(directory, primary=True)
         primary = (target.get('conversation') or {}).get('id')
+        generation = self.host.state(primary).get('generation') if primary and primary.startswith('cc-') else None
+        signature = [chosen, health == 'covering', (r or {}).get('conversation'), (r or {}).get('generation'),
+                     primary, generation]
+        changed = signature != previous.get('signature')
+        revision = self.store.next_watch_revision() if changed else previous.get('revision', 0)
         obligation = previous.get('obligation') if not changed else None
         if obligation and obligation.get('primary') != primary:
             obligation = None
@@ -256,8 +267,10 @@ class WatchCoordination:
 
     async def advance(self):
         """No sleeping per session; directory and network work stays off the supervision critical path."""
+        directory = None
         try:
-            await self.observe(await self.reader())
+            directory = await self.reader()
+            await self.observe(directory)
         except Exception as error:
             self.error = type(error).__name__ + ': coverage observation unavailable'
             try:
@@ -274,24 +287,32 @@ class WatchCoordination:
                 return
         # Retain old admitted receipts, but create only the current obligation for the current primary.
         try:
-            for notice in self.store.records('watch_notices'):
-                if notice['status'] not in ('sent', 'uncertain'):
+            value = self.load()
+            notices = self.store.records('watch_notices')
+            for notice in notices:
+                if notice['revision'] == value['revision'] and notice['status'] not in ('sent', 'uncertain', 'not_delivered'):
                     await self.reconcile(notice)
             value = self.load()
             if not value.get('had_watch'):
                 return
-            directory = await self.reader()  # current at send time, not QuotaWake's Manager heuristic
+            directory = directory or await self.reader()
             import oc_managers as managers
             target = managers.current_target(directory, primary=True)
             recipient = (target.get('conversation') or {}).get('id')
             if not recipient:
                 return  # obligation remains durable for the next primary; never use the inbox
-            key = hashlib.sha256(f"{value['revision']}:{recipient}".encode()).hexdigest()
-            notice = self.store.get('watch_notices', '', key)
+            if (value.get('obligation') or {}).get('acknowledged_by') == recipient:
+                return
+            matching = [n for n in notices if n['revision'] == value['revision'] and n['recipient'] == recipient]
+            notice = max(matching, key=lambda n: n.get('attempt', 0)) if matching else None
+            attempt = (notice.get('attempt', 0) + 1) if notice and notice['status'] == 'not_delivered' else 0
+            if attempt:
+                notice = None  # retain the proved never-delivered receipt, make a new factual notice attempt
+            key = hashlib.sha256(f"{value['revision']}:{recipient}:{attempt}".encode()).hexdigest() if notice is None else notice['notice_id']
             if notice is None:
                 mid = str(uuid.uuid4()) if recipient.startswith('cc-') else 'msg_' + uuid.uuid4().hex
                 notice = {'notice_id': key, 'revision': value['revision'], 'recipient': recipient,
-                          'message_uuid': mid, 'status': 'pending', 'created_at': self.clock(),
+                          'message_uuid': mid, 'status': 'pending', 'created_at': self.clock(), 'attempt': attempt,
                           'submitted': self.message(value)}
                 self.save('watch_notices', key, notice)
             if notice['status'] not in ('sent', 'admitted', 'uncertain'):
@@ -321,12 +342,13 @@ class WatchCoordination:
                 "Never stop another session's timer; a deliberately requested faster stall watch keeps its owner. "
                 "Account switching and program decisions stay with the primary. [ap:DRIVZS] [ap:XLM018]")
 
-    async def eligible(self, notice):
+    async def eligible(self, notice, *, fresh=True):
         import oc_managers as managers
-        directory = await self.reader()
+        directory = await self.reader() if fresh else self.directory
         target = managers.current_target(directory, primary=True)
         try:
-            await self.observe(directory)
+            if fresh:
+                await self.observe(directory)
         except Exception:
             # Unreadable coverage must not prevent its factual fallback notice. Never admit
             # a positive takeover notice unless fresh observation still proves coverage.
@@ -334,6 +356,7 @@ class WatchCoordination:
                 return False
         value = self.load()
         return (not self.host.stopping and value['revision'] == notice['revision']
+                and (value.get('obligation') or {}).get('acknowledged_by') != notice['recipient']
                 and (target.get('conversation') or {}).get('id') == notice['recipient'])
 
     async def reconcile(self, notice):
@@ -345,12 +368,24 @@ class WatchCoordination:
         else:
             receipt = None
         if receipt:
-            if receipt.get('submitted') != notice['submitted']:
+            if (receipt.get('submitted') != notice['submitted'] or
+                    (notice.get('generation') is not None and receipt.get('generation') != notice['generation'])):
                 notice.update(status='uncertain', failure='exact notice body differs; never replay')
             else:
-                uncertain = receipt.get('status') in ('uncertain', 'cancelled', 'withheld')
+                from .host import released_receipt
                 delivered = any(receipt.get(k) for k in ('acknowledged', 'delivered', 'started', 'completed'))
-                notice.update(status='sent' if delivered else 'uncertain' if uncertain else 'admitted', receipt=receipt)
+                gone = (notice['recipient'].startswith('cc-') and
+                        self.host.state(notice['recipient']).get('owner') == 'gone')
+                released = released_receipt(receipt)
+                never_delivered = receipt.get('status') == 'withheld' or (
+                    receipt.get('written') is False and not receipt.get('intent_cursor') and (released or gone))
+                uncertain = released or gone or receipt.get('status') in ('uncertain', 'cancelled')
+                notice.update(status='sent' if delivered else 'not_delivered' if never_delivered else
+                              'uncertain' if uncertain else 'admitted', receipt=receipt)
+            self.save('watch_notices', notice['notice_id'], notice)
+            return True
+        if notice.get('status') == 'admitted' and notice['recipient'].startswith('ses_'):
+            notice.update(status='uncertain', failure='admitted OpenCode notice is absent; effects unknown, never replay')
             self.save('watch_notices', notice['notice_id'], notice)
             return True
         return False
@@ -359,7 +394,7 @@ class WatchCoordination:
         try:
             if await self.reconcile(notice):
                 return
-            if not await self.eligible(notice):
+            if not await self.eligible(notice, fresh=False):
                 notice['status'] = 'superseded'
                 return
             if notice['recipient'].startswith('cc-'):
@@ -397,7 +432,7 @@ class WatchCoordination:
 
     async def open_code(self, action, notice):
         def run():
-            from oc_client import oc_prompt, prompt_evidence, msg_text
+            from oc_client import oc_prompt, prompt_evidence
             sid, mid = notice['recipient'], notice['message_uuid']
             if action == 'send':
                 code, item = oc_prompt(sid, notice['submitted'], delivery='steer', id=mid)
@@ -408,7 +443,9 @@ class WatchCoordination:
                 state, item = prompt_evidence(sid, mid)
             if not item:
                 return None
-            text = ((item.get('payload') or {}).get('text') if state == 'pending' else msg_text(item))
+            text = ((item.get('payload') or {}).get('text') if state == 'pending' else
+                    ''.join(part.get('text', '') for part in item.get('content', [])
+                            if isinstance(part, dict) and part.get('type') == 'text'))
             return {'message_uuid': mid, 'submitted': text, 'delivered': state == 'delivered', 'native': item}
         return await asyncio.wait_for(asyncio.to_thread(run), 35)
 

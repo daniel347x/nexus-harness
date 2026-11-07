@@ -719,6 +719,10 @@ exact `NativeSession.send` receipts, with a final admission check under the comm
 readiness. OpenCode delivery reuses the caller-chosen native prompt ID and exact inbox/history
 evidence. Lost replies reconcile the retained ID/body; admitted notices are never retargeted
 or blindly replayed. A missing primary leaves the obligation durable for the next primary.
+An exact receipt proved never delivered (withheld, or released before any write intent) remains
+as evidence and permits a new factual attempt with a fresh UUID. Possible/unknown effects stay
+uncertain and visible, never replayed. Primary conversation/generation changes get a new
+obligation revision; an action acknowledgment suppresses pending notices for that revision.
 Healthy quiet watching sends no primary turn, including after a sound warm adoption.
 
 The primary reads current coverage before acting. Covering: stop only its own check-in and

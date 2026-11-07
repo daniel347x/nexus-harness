@@ -305,9 +305,125 @@ def test_real_opencode_transport_retains_exact_id_and_body(monkeypatch, tmp_path
                         {'id': mid, 'type': 'user', 'content': [{'type': 'text', 'text': note['submitted']}]}))
     async def scenario():
         assert (await lab.owner.open_code('send', note))['submitted'] == note['submitted']
-        assert (await lab.owner.open_code('receipt', note))['delivered']
+        receipt = await lab.owner.open_code('receipt', note)
+        assert receipt['delivered'] and receipt['submitted'] == note['submitted']
     run(scenario())
     assert calls == [('ses_primary', 'factual notice', {'delivery': 'steer', 'id': 'msg_exact'})]
+
+
+def test_sent_primary_return_and_new_generation_get_fresh_obligations(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.page()
+        await lab.arm()
+        await lab.owner.advance()
+        lab.add('cc-next', '301')
+        lab.primary = 'cc-next'
+        await lab.owner.advance()
+        lab.primary = 'cc-primary'
+        await lab.owner.advance()
+        lab.records['cc-primary']['generation'] = 2
+        lab.host.sessions['primary'].generation = 2
+        await lab.owner.advance()
+        assert [c[0] for c in lab.calls] == ['cc-primary', 'cc-next', 'cc-primary', 'cc-primary']
+        assert len({c[1] for c in lab.calls}) == 4
+    run(scenario())
+
+
+def test_ack_while_notice_waits_prevents_duplicate_turn(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.page()
+        await lab.arm()
+        lock = lab.host.sessions['primary'].command_lock
+        await lock.acquire()
+        await lab.owner.advance()
+        revision = lab.owner.status()['revision']
+        assert (await lab.owner.update(action='ack', conversation='cc-primary', revision=revision))['acknowledged']
+        lock.release()
+        await asyncio.gather(*lab.owner.deliveries.values())
+        await lab.owner.advance()
+        assert not lab.calls
+    run(scenario())
+
+
+def test_counter_seeds_from_pre_counter_state_and_notices(tmp_path):
+    store = Store(tmp_path / 'host')
+    store.put('watch_coverage', '', {'revision': 7}, 'state')
+    store.put('watch_notices', '', {'revision': 9}, 'old')
+    assert store.next_watch_revision() == 10
+    assert store.next_watch_revision() == 11
+
+
+def test_stale_completed_check_cannot_reclaim_coverage(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.page()
+        await lab.arm()
+        lab.now += GRACE + 1
+        with pytest.raises(ValueError):
+            await lab.update('arm', timer_id='stale', timer={'pid': 42, 'witness': lab.processes[42]},
+                             last_check_at=1000, next_wake_at=lab.now + 600)
+    run(scenario())
+
+
+@pytest.mark.parametrize('status,extra,want', [
+    ('accepted', {'written': False, 'released_by_reconnect': True}, 'not_delivered'),
+    ('withheld', {}, 'not_delivered'),
+    ('accepted', {'written': True, 'intent_cursor': 'store:1', 'released_by_operator': True}, 'uncertain'),
+    ('accepted', {'generation': 2}, 'uncertain'),
+])
+def test_receipt_disposition_retains_exact_evidence(tmp_path, status, extra, want):
+    lab = Lab(tmp_path)
+    async def scenario():
+        note = {'notice_id': 'n', 'recipient': 'cc-primary', 'message_uuid': 'm', 'submitted': 'notice', 'generation': 1}
+        lab.store.put('receipts', 'primary', {'submitted': 'notice', 'status': status, 'generation': 1, **extra}, 'm')
+        assert await lab.owner.reconcile(note)
+        assert note['status'] == want
+    run(scenario())
+
+
+def test_proved_undelivered_attempt_replans_without_reusing_uuid(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.page()
+        await lab.arm()
+        await lab.owner.advance()
+        old = lab.store.records('watch_notices')[0]
+        receipt = lab.store.get('receipts', 'primary', old['message_uuid'])
+        receipt.update(acknowledged=False, status='withheld', written=False)
+        lab.store.put('receipts', 'primary', receipt, old['message_uuid'])
+        old['status'] = 'admitted'
+        lab.owner.save('watch_notices', old['notice_id'], old)
+        await lab.owner.advance()
+        assert len(lab.calls) == 2 and lab.calls[0][1] != lab.calls[1][1]
+        assert lab.store.get('watch_notices', '', old['notice_id'])['status'] == 'not_delivered'
+    run(scenario())
+
+
+def test_missing_admitted_opencode_notice_stays_uncertain_not_forever_polled(tmp_path):
+    lab = Lab(tmp_path)
+    note = {'notice_id': 'n', 'revision': 1, 'recipient': 'ses_primary', 'message_uuid': 'msg_old',
+            'submitted': 'notice', 'status': 'admitted', 'attempted': True}
+    async def scenario():
+        assert await lab.owner.reconcile(note)
+        assert note['status'] == 'uncertain'
+    run(scenario())
+
+
+def test_one_observation_plus_one_fresh_admission_directory_read(tmp_path):
+    lab = Lab(tmp_path)
+    async def scenario():
+        lab.page()
+        await lab.arm()
+        reads = []
+        async def directory():
+            reads.append(1)
+            return await lab.directory()
+        lab.owner.reader = directory
+        await lab.owner.advance()
+        assert len(reads) == 2  # periodic observation and final primary re-resolution under admission lock
+    run(scenario())
 
 
 def test_corrupt_state_and_stale_observation_never_cover(tmp_path):
@@ -345,7 +461,8 @@ def test_real_native_send_rechecks_coordination_after_command_lock(tmp_path):
         lock = asyncio.Lock()
         await lock.acquire()
         session = SimpleNamespace(command_lock=lock, store=store, sid='watch-target', generation=1,
-            record={'state': 'ready', 'execution_id': 'cc-watch-target'}, process=SimpleNamespace(returncode=None), host=SimpleNamespace(),
+            record={'state': 'ready', 'execution_id': 'cc-watch-target', 'pending_recovery': 'r'},
+            process=SimpleNamespace(returncode=None), host=SimpleNamespace(),
             pending=set(), infrastructure_error=None)
         checks = []
         async def check():
@@ -358,4 +475,5 @@ def test_real_native_send_rechecks_coordination_after_command_lock(tmp_path):
         lock.release()
         assert await task is None and checks
         assert store.receipts('watch-target') == []
+        assert session.record['pending_recovery'] == 'r'  # false admission never touches recovery machinery
     run(scenario())

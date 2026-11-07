@@ -1859,6 +1859,8 @@ class NativeSession:
             steer_joins_turn = steer and turn_open
             if self.record.get('native_retry_active') and not steer_joins_turn:
                 raise RuntimeError('busy: native retry unsettled')
+            if admission_check is not None and not await admission_check():
+                return None  # stale coordination must not disposition a recovery or admit input
             superseded = None
             if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
                 # Dan's own message replaces a still-scheduled automatic `continue` (two inputs
@@ -1896,8 +1898,6 @@ class NativeSession:
                 receipt['superseded_recovery'] = superseded
             if self.infrastructure_error:
                 raise RuntimeError('durability unavailable: Send refused')
-            if admission_check is not None and not await admission_check():
-                return None  # a factual coordination notice became stale while awaiting this lock/readiness
             self.store.put('receipts', self.sid, receipt, mid)
             # Read back before attempting stdin. This receipt never authorizes blind replay.
             if self.store.get('receipts', self.sid, mid) != receipt:
@@ -4255,7 +4255,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Start adopted sessions and their catch-up, bind only after reconstruction, own one shared 50 ms channel tick beside readiness/supervision/backfill/lag tasks, and install SIGTERM's drain-to-os._exit handler; ordinary test cancellation gathers host tasks without touching native work.,
+    #   comment=Start adopted catch-up, bind after reconstruction and own the shared channel/readiness/supervision/backfill/lag lifecycle. SIGTERM drains admitted work; ordinary cancellation gathers host and private coverage-notice tasks without touching native processes.,
     # ]
     async def serve(self):
         adoption.start(self)

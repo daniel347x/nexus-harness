@@ -95,7 +95,9 @@ def coordinated_timer(args, seconds):
         print(f'Watch wake registered: deadline {deadline}; timer {timer_id}.', flush=True)
         time.sleep(max(0, deadline - time.time()))
         try:
-            coverage_call('wake', session=args.session, page=args.page, timer_id=timer_id)
+            wake = coverage_call('wake', session=args.session, page=args.page, timer_id=timer_id)
+            if not wake.get('registered'):
+                print('Watch: ' + wake.get('reason', 'wake registration unproved'), flush=True)
         except Exception:
             print('Watch wake registration unavailable; run oc.sh managers before checking or re-arming.', flush=True)
     else:
