@@ -249,7 +249,8 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
                     "child" if s["parent"] else "top-level"
                 print(f"\n▶ {sid} · {s['title'][:90]} · {s['agent'] or '?'} · {kind} · {day(s['created'])}")
                 current = sid; shown_sessions += 1
-            print(f"   #{pos} {day(created)[11:]} [{mtype}/{label}] {hit}")
+            from oc_client import who
+            print(f"   #{pos} {day(created)[11:]} [{who({**data, 'type': mtype})}/{label}] {hit}")
             per[sid] += 1; total += 1
     if current is not None:
         footer(current, per[current], args)

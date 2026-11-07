@@ -39,6 +39,7 @@ sys.dont_write_bytecode = True
 
 import oc_client
 import oc_history_settings
+from oc_claude_view import queued_message
 import oc_seal_ledger
 from claude_headless.host import list_program, list_recency
 from claude_headless.settlement import owner_proved_gone
@@ -55,13 +56,6 @@ from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
 # end-of-turn marker (`end`) and notices (origin synthetic). An older row is copied again once (cheap_match), and
 # valid_turns accepts every shape, so V1 and V2 bodies stay valid where no source is left.
 SCHEMA_VERSION, ARCHIVE_VERSION = 2, 3
-STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')   # oc_steer.compose's relay prefixes (asks: older)
-# Every head oc_steer.compose writes (its LABEL_HEAD, kept equal by test_oc_steer_labels): Dan's relay, a Manager's own
-# words, a Conductor's, a worker's, lead seat's or helper's, any other session's; the verb `rules`, `writes`, or the
-# older `asks` of earlier messages. Not imported: History stays light.
-STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
-                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+) (?:writes|asks|rules)"
-                        r"(?:, under \[ap:[A-Z0-9]+\])?|Dan (?:writes|asks|rules)): ")
 NOTICE_LABEL = 1000                              # characters of an OpenCode notice History keeps: its wake label
 SESSION_TYPES = (
     ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
@@ -274,20 +268,6 @@ def note_unknown(reduced, kind):
     counts[key] = counts.get(key, 0) + 1
 
 
-def queued_origin(queued, text):
-    """Who sent a Claude message delivered into a running turn, as far as the transcript tells: a queued task
-    notification; a relay (an origin the transcript names, e.g. a coordinating agent's message to its subagent); an
-    oc_steer steer (its label head: `Dan rules:` / `Dan writes:`, `Manager-Session-NNN writes:`, `Conductor -NNN of
-    [ap:P] writes:`, `worker on [ap:S] writes:` …, `asks` in earlier messages, STEER_HEAD); else `queued`, a prompt sent
-    while the agent was busy (on a Manager, Dan's own message)."""
-    origin = queued.get('origin') if isinstance(queued.get('origin'), dict) else {}
-    if queued.get('commandMode') == 'task-notification' or origin.get('kind') == 'task-notification':
-        return 'task-notification'
-    if origin.get('kind'):
-        return 'relay'
-    return 'steer' if text.startswith(STEER_PREFIXES) or STEER_HEAD.match(text) else 'queued'
-
-
 def notice_label(text):
     """An OpenCode notice's wake label, never its output: the opening tag (`<shell … command="…">`, `<subagent …
     description="…">`, which may span lines) through the `>` that ends a line, else the first line; at most
@@ -303,7 +283,7 @@ def notice_label(text):
 #   id=opc-history@reduce_claude,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. V2 keeps each turn's native id (an assistant turn's provider message id, a user turn's record uuid) and each stub's toolu_ id, the ☆ item keys' parts. V3 keeps every message delivered into a running turn (a queued_command attachment: Dan's while the agent was busy, a steer, a relay, a queued task notification) as a user turn with its queued_origin and the input's own uuid (source_uuid, the id the host's live rows star it by); other attachments stay dropped. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
+#   comment=The one archive Claude reducer: file-order prompts and answers with split response ids and tool input previews/status/child links, never thinking or outputs. V3 delivered attachments call the shared queued_message recognition and retain unchanged native input ids, origin precedence and body bytes; parse counts, native forks and TurnLedger facts stay unchanged.,
 # ]
 def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
     """Reduce one JSONL transcript; TurnLedger is used only for its existing display facts."""
@@ -407,20 +387,14 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
                 elif '[Request interrupted by user]' in value['text']:
                     value['origin'] = 'interrupt'
                 add_turn(reduced, value)
-        elif kind == 'attachment' and isinstance(record.get('attachment'), dict) and (
-                record['attachment'].get('type') == 'queued_command'):
+        elif (queued := queued_message(record)) is not None:
             # V3: a message delivered into the running turn; its id is the input's own uuid (the host's live row's),
             # else the record's should a turn here already carry it.
-            queued, prompt = record['attachment'], record['attachment'].get('prompt')
-            text = prompt if isinstance(prompt, str) else '\n'.join(
-                b['text'] for b in prompt if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str)
-            ) if isinstance(prompt, list) else ''
-            if text:
-                source = queued.get('source_uuid')
-                ident = source if native_id(source) and all(t.get('id') != source for t in reduced.turns) else record.get('uuid')
-                value = turn('user', stamp, text, ident)
-                value['origin'] = queued_origin(queued, text)
-                add_turn(reduced, value)
+            source = queued['source_uuid']
+            ident = source if source and all(t.get('id') != source for t in reduced.turns) else record.get('uuid')
+            value = turn('user', stamp, queued['text'], ident)
+            value['origin'] = queued['origin']
+            add_turn(reduced, value)
         elif kind == 'cost-state':
             cost = record.get('totalCostUSD')
             reduced.cost = cost if type(cost) in (int, float) else None

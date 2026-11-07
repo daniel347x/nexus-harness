@@ -34,6 +34,11 @@ PROJECTS = Path.home() / ".claude" / "projects"
 _CANONICAL = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool-calls", "max_tokens": "length"}
 BACKGROUND_REASONS = ("background task", "wake-up turn is due")
+STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')
+# The current oc_steer sender vocabulary, moved from History without relabelling stored turns.
+STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
+                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+) (?:writes|asks|rules)"
+                        r"(?:, under \[ap:[A-Z0-9]+\])?|Dan (?:writes|asks|rules)): ")
 
 _records: dict[str, dict] = {}   # the newest inventory's host records by id, for messages() and phase notes
 
@@ -182,7 +187,7 @@ def _result_text(content) -> str:
 #   id=oc-claude-view@transcript_messages,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native Claude Code transcript records → OpenCode-shaped messages: one assistant per model response (blocks merged by message id, tool results attached to their calls, finish/completed from stop_reason), prompts/steers as user, task notifications as synthetic; meta and sidechain records skipped.,
+#   comment=Native transcript records to OpenCode-shaped messages: split assistant blocks stay at their first position and tool results attach to their calls; prompts and delivered mid-turn words use the one queued_message recognition, task notifications are synthetic, and meta/sidechain/bookkeeping records stay skipped.,
 # ]
 def transcript_messages(records, agent: str | None = None) -> list[dict]:
     """Parsed transcript records (oldest first) → OpenCode-shaped messages that oc_client's msg_* helpers read.
@@ -191,8 +196,8 @@ def transcript_messages(records, agent: str | None = None) -> list[dict]:
     interleaved with the results of tools already running, so they are merged by id at the response's first position.
     A tool_result record is not a message of its own (OpenCode keeps a tool's output in its call): it completes its
     call. A user record that is not a tool result is a prompt or a steer (`user`), or a background-task notification
-    (`synthetic`: an incoming return, like a worker's in OpenCode). Attachments, API request records, queue
-    bookkeeping, meta and sidechain records are not conversation."""
+    (`synthetic`: an incoming return, like a worker's in OpenCode). Delivered queued attachments are conversation;
+    other attachments, API request records, queue bookkeeping, meta and sidechain records are not."""
     out: list[dict] = []
     responses: dict[str, dict] = {}
     calls: dict[str, dict] = {}
@@ -254,7 +259,45 @@ def transcript_messages(records, agent: str | None = None) -> list[dict]:
             notice = origin.get("kind") == "task-notification" or r.get("turnOrigin") == "task_notification"
             out.append({"id": r.get("uuid"), "type": "synthetic" if notice else "user", "time": {"created": at},
                         "text": text})
+        else:
+            queued = queued_message(r)
+            if queued:
+                out.append({"id": queued['source_uuid'] or r.get('uuid'),
+                            "type": "synthetic" if queued['origin'] == 'task-notification' else "user",
+                            "time": {"created": at}, "text": queued['text'], "origin": queued['origin']})
     return out
+
+
+# @beacon[
+#   id=oc-claude-view@queued_message,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,
+#   kind=ast,
+#   comment=The one scripts-side recognition of a delivered queued attachment: text and native input id with History's unchanged task-notification then relay then steer then queued origin precedence; no queue bookkeeping.,
+# ]
+def queued_message(record):
+    """A delivered Claude attachment → {text, origin, source_uuid}, else None.
+
+    History, the live reader and telemetry share this exact pre-U5 recognition and sender vocabulary.
+    Filtering meta and sidechain records remains each caller's existing responsibility.
+    """
+    if not isinstance(record, dict) or record.get('type') != 'attachment':
+        return None
+    queued = record.get('attachment')
+    if not isinstance(queued, dict) or queued.get('type') != 'queued_command':
+        return None
+    text = _result_text(queued.get('prompt'))
+    if not text:
+        return None
+    origin = queued.get('origin') if isinstance(queued.get('origin'), dict) else {}
+    if queued.get('commandMode') == 'task-notification' or origin.get('kind') == 'task-notification':
+        kind = 'task-notification'
+    elif origin.get('kind'):
+        kind = 'relay'
+    else:
+        kind = 'steer' if text.startswith(STEER_PREFIXES) or STEER_HEAD.match(text) else 'queued'
+    source = queued.get('source_uuid')
+    return {'text': text, 'origin': kind,
+            'source_uuid': source if isinstance(source, str) and 0 < len(source) <= 256 else None}
 
 
 def transcript_path(execution_id: str, record: dict | None = None) -> Path | None:

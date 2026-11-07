@@ -337,5 +337,67 @@ class PeekAndSearch(unittest.TestCase):
         self.assertIn(("text", "Handed off to -002.\nState saved."), list(oc_search.fields("assistant", json.loads(rows[0][4]))))
 
 
+QUEUED_TEXT = "Dan's queued words, uniquely findable.\nRead the second line too."
+
+
+def queued_transcript():
+    """T1: delivery, bookkeeping and an attachment interleaved between response blocks."""
+    def delivered(n, text, **extra):
+        return {"type": "attachment", "uuid": f"attachment-{n}", "timestamp": stamp(n),
+                "attachment": {"type": "queued_command", "source_uuid": f"input-{n}",
+                               "prompt": text, "commandMode": "prompt", **extra}}
+    return [user(1, "start"),
+            *assistant("split", 2, {"type": "text", "text": "first block"}),
+            delivered(3, QUEUED_TEXT),
+            *assistant("split", 4, {"type": "text", "text": "second block"}, stop="end_turn"),
+            {"type": "queue-operation", "operation": "enqueue", "text": QUEUED_TEXT},
+            {"type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn", "text": QUEUED_TEXT},
+            {"type": "api-request-blob", "messages": [{"role": "system", "content": QUEUED_TEXT}]},
+            delivered(5, "Dan rules: keep the words"),
+            delivered(6, "<task-notification>done</task-notification>", commandMode="task-notification",
+                      origin={"kind": "task-notification"}),
+            {"type": "attachment", "attachment": {"type": "total_tokens_reminder", "text": QUEUED_TEXT}},
+            *assistant("last", 7, {"type": "text", "text": "reply"}, stop="end_turn")]
+
+
+def test_t1_queued_delivery_is_one_message_at_its_record_position():
+    msgs = C.transcript_messages(queued_transcript())
+    assert [m["type"] for m in msgs] == ["user", "assistant", "user", "user", "synthetic", "assistant"]
+    assert V.msg_text(msgs[1]) == "first block\nsecond block"
+    assert msgs[2] == {"id": "input-3", "type": "user", "time": {"created": (T0 + 3) * 1000},
+                       "text": QUEUED_TEXT, "origin": "queued"}
+    assert msgs[3]["origin"] == "steer" and msgs[4]["origin"] == "task-notification"
+    assert sum(V.msg_text(m) == QUEUED_TEXT for m in msgs) == 1
+
+
+def test_t2_queued_words_have_matching_peek_and_search_indexes(capsys, monkeypatch):
+    msgs = C.transcript_messages(queued_transcript())
+    assert oc_peek.render_grep(msgs, "uniquely findable", False) == 1
+    assert "#2" in capsys.readouterr().out
+    oc_peek.render_index(msgs)
+    assert "user (queued)" in capsys.readouterr().out
+    monkeypatch.setattr(C, "messages", lambda sid: msgs)
+    args = argparse.Namespace(grep="uniquely findable", regex=False, case=False, tool=None,
+                              crop=220, per_session=5, max_hits=60, original=False)
+    oc_search.cmd_search(None, {CONDUCTOR: {"title": "fixture", "agent": "conductor", "parent": None,
+                                          "created": 0, "claude": True}}, args)
+    out = capsys.readouterr().out
+    assert "#2" in out and "[user (queued)/user]" in out
+
+
+def test_t3_only_the_shared_owner_recognises_queued_commands():
+    import ast
+    for path in Path(__file__).resolve().parent.glob("*.py"):
+        if path.name.startswith("test_"):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        comparisons = [n for n in ast.walk(tree) if isinstance(n, ast.Compare) and any(
+            isinstance(c, ast.Constant) and c.value == "queued_command" for c in (n.left, *n.comparators))]
+        if comparisons:
+            assert path.name == "oc_claude_view.py", path.name
+        assert not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "queued_origin"
+                       for n in ast.walk(tree)), path.name
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -408,6 +408,51 @@ def notice(ident, text, **extra):
             'metadata': {'source': 'shell', 'shellID': 'sh_1', 'state': 'completed', 'exit': 0}, **extra}
 
 
+def golden_queued_records(current=False):
+    rows = [record('user', 'start', uuid='user-1'),
+            queued('a1', 'Dan\nsecond line', 'q1'), queued('a2', 'Dan rules: yes', 'q2'),
+            queued('a3', 'task', 'q3', commandMode='task-notification'),
+            queued('a4', 'relay', 'q4', origin={'kind': 'coordinator'}),
+            queued('a5', 'reused', 'user-1'), queued('a6', '', 'empty'),
+            queued('a7', [{'type': 'text', 'text': 'list one'}, {'type': 'image'},
+                          {'type': 'text', 'text': 'list two'}], None)]
+    if current:
+        rows += [queued('c1', 'Manager-Session-261 writes: hello', 'c1'),
+                 queued('c2', 'Conductor -046 of [ap:ABC123] rules, under [ap:DEF456]: yes', 'c2'),
+                 queued('c3', 'helper on [ap:SOCK01] asks: hello', 'c3'),
+                 queued('c4', 'Dan writes: yes', 'c4'),
+                 queued('c5', 'Dan asks: hello', 'c5'),
+                 queued('c6', 'Dan rules: relay wins', 'c6', origin={'kind': 'coordinator'}),
+                 queued('c7', 'Dan rules: task wins', 'c7', commandMode='task-notification',
+                        origin={'kind': 'coordinator'})]
+    return rows
+
+
+# Frozen from 23ca850 (legacy) and the identical da00c677 / 2b511c0 pre-U5 reducer (current).
+LEGACY_QUEUED_BODY = (b'[{"seq":0,"role":"user","ts":1790858096789,"text":"start","id":"user-1"},'
+    b'{"seq":1,"role":"user","ts":1790858096789,"text":"Dan\\nsecond line","id":"q1","origin":"queued"},'
+    b'{"seq":2,"role":"user","ts":1790858096789,"text":"Dan rules: yes","id":"q2","origin":"steer"},'
+    b'{"seq":3,"role":"user","ts":1790858096789,"text":"task","id":"q3","origin":"task-notification"},'
+    b'{"seq":4,"role":"user","ts":1790858096789,"text":"relay","id":"q4","origin":"relay"},'
+    b'{"seq":5,"role":"user","ts":1790858096789,"text":"reused","id":"a5","origin":"queued"},'
+    b'{"seq":6,"role":"user","ts":1790858096789,"text":"list one\\nlist two","id":"a7","origin":"queued"}]')
+CURRENT_QUEUED_BODY = LEGACY_QUEUED_BODY[:-1] + (
+    b',{"seq":7,"role":"user","ts":1790858096789,"text":"Manager-Session-261 writes: hello","id":"c1","origin":"steer"},'
+    b'{"seq":8,"role":"user","ts":1790858096789,"text":"Conductor -046 of [ap:ABC123] rules, under [ap:DEF456]: yes","id":"c2","origin":"steer"},'
+    b'{"seq":9,"role":"user","ts":1790858096789,"text":"helper on [ap:SOCK01] asks: hello","id":"c3","origin":"steer"},'
+    b'{"seq":10,"role":"user","ts":1790858096789,"text":"Dan writes: yes","id":"c4","origin":"steer"},'
+    b'{"seq":11,"role":"user","ts":1790858096789,"text":"Dan asks: hello","id":"c5","origin":"steer"},'
+    b'{"seq":12,"role":"user","ts":1790858096789,"text":"Dan rules: relay wins","id":"c6","origin":"relay"},'
+    b'{"seq":13,"role":"user","ts":1790858096789,"text":"Dan rules: task wins","id":"c7","origin":"task-notification"}]')
+
+
+@pytest.mark.parametrize('current,expected', [(False, LEGACY_QUEUED_BODY), (True, CURRENT_QUEUED_BODY)])
+def test_t5_reducer_body_bytes_match_their_distinct_frozen_baselines(tmp_path, current, expected):
+    path = jsonl(tmp_path / 'golden.jsonl', golden_queued_records(current))
+    assert h.compact(h.reduce_claude(path).turns).encode() == expected
+    assert (h.SCHEMA_VERSION, h.ARCHIVE_VERSION) == (2, 3)
+
+
 def test_v3_claude_keeps_messages_delivered_mid_turn_with_their_origin_and_input_id(tmp_path):
     """Dan's message sent while the agent was busy, a steer, a relay and a queued task notification are all History
     turns now, each keyed by its input's own uuid; every turn the V2 reducer kept keeps its id."""
