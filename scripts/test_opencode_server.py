@@ -131,8 +131,9 @@ class ProxyTests(unittest.TestCase):
         routed = {'providers': {'openai': {'settings': {'baseURL': 'http://127.0.0.1:29991/openai/v1'}}}}
         with patch.object(s.subprocess, 'run') as run:
             run.return_value.returncode, run.return_value.stdout, run.return_value.stderr = 75, 'FAILED handoff; existing proxy unchanged', ''
-            with self.assertRaisesRegex(RuntimeError, 'payload proxy failed to start'):
+            with self.assertRaisesRegex(RuntimeError, 'payload proxy restart failed') as error:
                 s.restart_proxy(routed)
+            self.assertNotIn('every proxied provider would fail', str(error.exception))
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0][-1], 'restart')
 

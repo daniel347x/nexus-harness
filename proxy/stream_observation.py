@@ -10,6 +10,7 @@ its bounded evidence ring is separate from all content-free status/accounting.
 from __future__ import annotations
 
 import codecs
+from array import array
 import fcntl
 import hashlib
 import itertools
@@ -26,6 +27,7 @@ import time
 import uuid
 import zlib
 from contextlib import contextmanager
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -337,7 +339,7 @@ class ResponseObserver:
 #   id=opc-stream@RelayWitness,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Relay-owned immutable transport cells publish actual EOF and successful terminator flush or the real error edge without a parser or disk lock.,
+#   comment=Relay-owned immutable transport cells publish actual ending or error edges independently of parsing; memory-only changed-key and terminal-input hand-offs preserve concurrent admission and queued enrichment lifetime.,
 # ]
 class RelayWitness:
     """Only Relay mutates these physical facts; all publication is memory-only."""
@@ -351,6 +353,7 @@ class RelayWitness:
         prior_retry = self.cell.get("retry")
         if prior_retry:
             self._publish(retry={**prior_retry, "phase": "retried", "next_try_at": None}, relay_phase="unknown")
+            self.store.offer("attempt_done", self.key)
         self.key = (self.base["exchange_id"], attempt)
         self.cell = {**self.base, "proxy_attempt": attempt, "attempt_started_at_ms": self.store.clock(),
                      "relay_phase": "reading", "relay_end_at_ms": None, "upstream_status": None,
@@ -366,6 +369,10 @@ class RelayWitness:
         now = self.store.clock()
         self.cell = {**self.cell, **fields, "observation_seq": next(self.store.sequence), "observed_at_ms": now}
         self.store.transport[self.key] = self.cell
+        self.store.transport_revision = self.cell["observation_seq"]
+        changed = self.store.changed_transport
+        if self.store.health["worker_state"] not in ("failed", "retired"):
+            changed.put(self.key)
 
     def response(self, status, headers):
         selected = {k.lower(): v for k, v in headers if KEEP_HEADERS.match(k)}
@@ -392,10 +399,69 @@ class RelayWitness:
 
 
 # @beacon[
+#   id=opc-stream@ObservationQueue,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Unbounded FIFO hand-off with content-free backlog and in-flight progress scalars; its tiny accounting mutex never covers parsing native I/O or persistence.,
+# ]
+class ObservationQueue:
+    """Account the existing FIFO, including a currently executing job, not model work."""
+    def __init__(self, clock):
+        self.queue = queue.SimpleQueue()
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.pending = deque()
+        self.bytes = 0
+        self.offered = self.consumed = 0
+        self.current = None
+        self.last_consumed_at_ms = None
+
+    def put(self, job):
+        kind, value = job
+        size = len(value[1]) if kind in ("request", "chunk") and isinstance(value[1], bytes) else 0
+        entry = (kind, self.clock(), size)
+        with self.lock:
+            self.pending.append(entry)
+            self.bytes += size
+            self.offered += 1
+            self.queue.put((job, entry))
+
+    def get(self, *args, **kwargs):
+        job, entry = self.queue.get(*args, **kwargs)
+        with self.lock:
+            self.pending.popleft()
+            self.bytes -= entry[2]
+            self.current = entry
+        return job
+
+    def complete(self):
+        with self.lock:
+            self.current = None
+            self.consumed += 1
+            self.last_consumed_at_ms = self.clock()
+
+    def empty(self):
+        return self.queue.empty()
+
+    def qsize(self):
+        return self.queue.qsize()
+
+    def snapshot(self):
+        with self.lock:
+            first = self.current or (self.pending[0] if self.pending else None)
+            return {"queued_jobs": len(self.pending), "queued_bytes": self.bytes,
+                "in_flight": self.current[0] if self.current else None,
+                "oldest_pending_at_ms": first[1] if first else None,
+                "oldest_pending_age_ms": max(0, self.clock() - first[1]) if first else 0,
+                "offered_jobs": self.offered, "consumed_jobs": self.consumed,
+                "last_consumed_at_ms": self.last_consumed_at_ms}
+
+
+# @beacon[
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Original epochs publish live facts independently of enrichment; wire competitors and current-need certificates preserve evidence without re-owning foreign rows; optional bounded argument/request recording uses this same off-path worker and parser.,
+#   comment=Original physical publication stays independent while one change-indexed worker fairly consumes FIFO and scoped durable recovery; exact certificates proofs and finite retirement retain authority without re-owning foreign rows or controlling model work.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -413,10 +479,11 @@ class ObservationStore:
     evidence remains qualified after its source disappears. Native-file retention
     belongs only to the immediately-before-restart lifecycle, not this worker.
     Each serving epoch owns one atomic snapshot, never another epoch's rows.
-    Birth-time immutable checkpoint descriptors seed independent cursors only
-    where their exact needed-key certificates carry the matching witnesses;
-    current live-only needs participate too. Later durable or live discovery can
-    rewind, never advance, a consumer's cursors before certifying a new need.
+    Birth-time immutable checkpoint descriptors seed the primary tail. Exact
+    certificates seed scoped recovery; uncertified old peers never have to make
+    another checkpoint. A shared ephemeral byte-span index recovers actual
+    session witnesses without rewinding the primary tail or retaining raw bytes.
+    Unfinished needs remain explicitly recovering, never EOF-certified.
     Short snapshot I/O transactions give coherent foreign reads/resolution acks,
     not a lifetime handoff lock. Native read/checkpoint cycles exclude cleanup.
      A process-local observation socket serves only this owner's immutable cells,
@@ -442,12 +509,17 @@ class ObservationStore:
         self.exchange_sequence = itertools.count(1)
         self.sequence = itertools.count(1)
         self.transport = {}
+        self.changed_transport = queue.SimpleQueue()
+        self.transport_revision = 0
         self.enrichment = {}
         self.retained = {}
         self.health = {"worker_state": "not_started", "native_state": "unavailable", "persistence_state": "not_loaded", "coverage": []}
         self.raw_arguments = RawArgumentRecorder(raw_arguments, self.state_dir, self.clock, self._health_error)
-        self.jobs = queue.SimpleQueue()
+        self.jobs = ObservationQueue(self.clock)
         self.stop_event = threading.Event()
+        self.retiring = threading.Event()
+        self.retirement_needs = None
+        self.completed_inputs = set()
         self.worker = None
         self.parsers = {}
         self.requests = {}
@@ -460,9 +532,33 @@ class ObservationStore:
         self.wire_witnesses = {}
         self.dirty = set()
         self.native_revision = 0
+        self.native_cursor_revision = 0
         self.reduced_native_revision = -1
         self.attempt_cache = []
         self.native_index = {}
+        self.assistant_events = defaultdict(dict)
+        self.session_events = defaultdict(dict)
+        self.changed_assistants = set()
+        self.changed_sessions = set()
+        self.changed_generations = set()
+        self.attempt_map = {}
+        self.assistant_attempts = {}
+        self.wire_index = defaultdict(set)
+        self.row_scopes = defaultdict(set)
+        self.indexed_rows = {}
+        self.foreign_dirty = set()
+        self.foreign_revision = 0
+        self.enrichment_revision = 0
+        self.persist_token = None
+        self.checkpoint_cache = {}
+        self.tail_work = None
+        self.cooperative = False
+        self.finalizing = False
+        self.history_indexes = {}
+        self.recoveries = {}
+        self.recovery_work = None
+        self.recovery_revision = 0
+        self.deferred_bindings = set()
         self.execution_ends = {}
         self.execution_witnesses = {}
         self.checkpoint_version = None
@@ -507,8 +603,17 @@ class ObservationStore:
     def stop(self):
         """Queue one FIFO stop after prior offers; never join or control a relay."""
         if not self.stop_event.is_set():
+            self.retire()
             self.stop_event.set()
             self.offer("stop", None)
+
+    def retire(self):
+        """Freeze foreign completion obligations; admitted local work still owns its FIFO."""
+        if self.retirement_needs is None:
+            self.retirement_needs = (set(self.native_obligations) | set(self.recoveries) | set(self.retained) |
+                set(self.pending_native_needs) | {key for key, row in list(self.foreign_live.items())
+                    if row.get("unresolved") or row.get("relay_end_at_ms") is None})
+        self.retiring.set()
 
     def finish(self):
         """Process retirement only, AFTER all accepted relays drain; no join cutoff."""
@@ -532,7 +637,7 @@ class ObservationStore:
     #   id=opc-stream@serve_live,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Independent local observation transport serves only original immutable relay/retry cells and published enrichment/failure facts throughout drain; no model socket parser native scan or persistence is involved.,
+    #   comment=Independent local transport serves original immutable relay/retry cells with revision reuse and fresh safe progress/failure scalars throughout drain; it reads no model socket and joins no parser native scan or persistence.,
     # ]
     def _serve_live(self):
         while not self.live_stopped.is_set():
@@ -546,8 +651,19 @@ class ObservationStore:
                     if uid != os.getuid():
                         continue
                     now, reduced = self.clock(), self.enrichment
+                    revision = [self.transport_revision, self.enrichment_revision,
+                        self.health["worker_state"], self.health.get("worker_failure"), self.health["coverage"]]
+                    try:
+                        request = json.loads(channel.recv(65536, socket.MSG_DONTWAIT))
+                    except (BlockingIOError, ValueError):
+                        request = {}
                     payload = {"schema": 2, "proxy_epoch": self.epoch, "writer": self._writer(), "as_of_ms": now,
-                        "streams": [self._project(cell, reduced.get(key), now) for key, cell in list(self.transport.items())]}
+                        "revision": revision, "observation": {"progress": self.jobs.snapshot(),
+                        "recovering_needs": len(self.recoveries), "native_catchup": self.tail_work is not None}}
+                    if request.get("since") == revision:
+                        payload["unchanged"] = True
+                    else:
+                        payload["streams"] = [self._project(cell, reduced.get(key), now) for key, cell in list(self.transport.items())]
                     channel.sendall(json.dumps(payload).encode("utf-8"))
             except (OSError, ValueError):
                 # A failed observation read is qualified by the consumer; it
@@ -573,6 +689,8 @@ class ObservationStore:
                   "live_observation": self.live_socket is not None}
         if "worker_failure" in health:
             writer["failure"] = health["worker_failure"]
+        if "job_failure" in health:
+            writer["job_failure"] = health["job_failure"]
         return writer
 
     def offer(self, kind, value):
@@ -635,12 +753,18 @@ class ObservationStore:
         reduced = self.enrichment
         rows = dict(self.retained)
         rows.update(self.foreign_live)
+        for key, task in list(self.recoveries.items()):
+            if key in rows:
+                code = "native_evidence_unavailable" if task.get("unavailable") else "native_recovering"
+                rows[key] = {**rows[key], "coverage": sorted(set(rows[key].get("coverage", [])) | {code})}
         for key, cell in list(self.transport.items()):
             row = self._project(cell, reduced.get(key), now)
             if session is None or row["session_id"] == session:
                 rows[key] = row
         health = {"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
-                  "proxy_hash": self.proxy_hash, "as_of_ms": now, **self.health}
+                  "proxy_hash": self.proxy_hash, "as_of_ms": now, **self.health,
+                  "progress": self.jobs.snapshot(), "recovering_needs": len(self.recoveries),
+                  "native_catchup": self.tail_work is not None, "retiring": self.retiring.is_set()}
         return {"schema": 2, "streams": [r for r in rows.values() if session is None or r["session_id"] == session],
                 "observation": health, "sessions": self.legacy_sessions(session)}
 
@@ -698,8 +822,10 @@ class ObservationStore:
             if key in self.parsers:
                 self.raw_arguments.finish(self.transport[key], self.parsers[key].snapshot(),
                                           self.enrichment.get(key, {}).get("native_step"))
-            self._persist()
             self._write_usage(key)
+            self.completed_inputs.add(key)
+        elif kind == "attempt_done":
+            self.completed_inputs.add(value)
 
     def _write_usage(self, key):
         cell = self.transport[key]
@@ -729,7 +855,8 @@ class ObservationStore:
         gen = (fact["native_epoch"], fact["plugin_generation"])
         typ = fact.get("type")
         state = self.native_generations.setdefault(gen, {"state": "observing", "coverage": [], "as_of_ms": None})
-        state["as_of_ms"] = number(fact.get("observed_at_ms"))
+        before = dict(state)
+        state["as_of_ms"] = max(state.get("as_of_ms") or 0, number(fact.get("observed_at_ms")) or 0) or None
         if typ and typ.startswith("observation."):
             if typ == "observation.generation.retired":
                 state["state"] = "retired"
@@ -737,7 +864,9 @@ class ObservationStore:
                 code = fact.get("coverage_code")
                 code = code if code in ("native_writer_error", "native_subscriber_error", "native_subscriber_ended", "native_session_identity_unavailable") else "native_event_gap" if typ.endswith("gap") else "native_observer_error"
                 state["coverage"] = sorted(set(state["coverage"]) | {code})
-            self.native_revision += 1
+            if state != before:
+                self.native_revision += 1
+                self.changed_generations.add(gen)
             return
         if typ not in NATIVE_TYPES or not scalar_id(fact.get("session_id")) or not scalar_id(fact.get("event_id")):
             return
@@ -750,13 +879,81 @@ class ObservationStore:
                 clean[k] = fact[k]
         key = (gen[0], fact["event_id"])
         if self.native_events.get(key) != clean:
+            if key in self.native_events:
+                self._drop_native_event(key)
             self.native_events[key] = clean
+            self.session_events[clean["session_id"]][key] = clean
+            if clean.get("assistant_message_id"):
+                identity = (gen[0], clean["session_id"], clean["assistant_message_id"])
+                self.assistant_events[identity][key] = clean
+                self.changed_assistants.add(identity)
+            self.changed_sessions.add((gen[0], clean["session_id"]))
+            if typ in EXECUTION_ENDS:
+                self.changed_sessions.add((None, clean["session_id"]))
             self.native_revision += 1
 
+    def _drop_native_event(self, key):
+        event = self.native_events.pop(key)
+        session = event["session_id"]
+        self.session_events[session].pop(key, None)
+        if not self.session_events[session]:
+            self.session_events.pop(session)
+        if event.get("assistant_message_id"):
+            identity = (event["native_epoch"], session, event["assistant_message_id"])
+            self.assistant_events[identity].pop(key, None)
+            if not self.assistant_events[identity]:
+                self.assistant_events.pop(identity)
+            self.changed_assistants.add(identity)
+        self.changed_sessions.add((event["native_epoch"], session))
+        if event["type"] in EXECUTION_ENDS:
+            self.changed_sessions.add((None, session))
+
+    def _history_span(self, path, identity, start, end, fact):
+        """Ephemeral offsets only: one index pass, then only the requested session's bytes."""
+        index = self.history_indexes.get(path)
+        if index is None or index["identity"] != identity:
+            index = {"identity": identity, "offset": 0, "sessions": defaultdict(lambda: array("Q"))}
+            self.history_indexes[path] = index
+        if start != index["offset"]:
+            return  # a restored suffix is not an index of its skipped prefix
+        session = scalar_id(fact.get("session_id")) if isinstance(fact, dict) else None
+        if session:
+            spans = index["sessions"][session]
+            if spans and spans[-1] == start:
+                spans[-1] = end
+            else:
+                spans.extend((start, end))
+        index["offset"] = end
+
     def _tail_native(self):
-        """Tail each source independently; an unreadable old file cannot blind new work."""
+        """Fair native slices in the worker; synchronous callers drain one finite frontier."""
+        if self.tail_work is None:
+            self.tail_work = self._native_slices()
+        while True:
+            try:
+                next(self.tail_work)
+            except StopIteration:
+                self.tail_work = None
+                self.foreign_dirty.update(self.deferred_bindings)
+                self.deferred_bindings.clear()
+                break
+            if self.cooperative:
+                break
+        if not self.finalizing:
+            self._recover_native()
+
+    # @beacon[
+    #   id=opc-stream@native_slices,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One finite native frontier is tailed in cooperative file/record slices so cold accumulated history and continuing appends cannot monopolize the local observation FIFO; partial cursors never certify EOF.,
+    # ]
+    def _native_slices(self):
         try:
             paths = list(self.native_root.glob("*/*.jsonl"))
+            if self.finalizing:
+                epochs = {row.get("native_epoch") for row in list(self.transport.values())}
+                paths = [path for path in paths if path.parent.name in epochs]
         except OSError:
             self.health = {**self.health, "native_state": "unavailable"}
             self._health_error("native_reader_error")
@@ -784,11 +981,16 @@ class ObservationStore:
                 else:
                     with path.open("rb") as f:
                         f.seek(previous["offset"])
-                        while True:
+                        # A growing peer cannot move this pass's finish line.
+                        frontier = stat.st_size
+                        count = 0
+                        while f.tell() < frontier:
+                            start = f.tell()
                             line = f.readline()
                             if not line or not line.endswith(b"\n"):
                                 break
                             previous["offset"] = f.tell()
+                            self.native_cursor_revision += 1
                             try:
                                 fact = json.loads(line)
                                 if (not isinstance(fact, dict) or fact.get("schema") != 2 or
@@ -799,8 +1001,13 @@ class ObservationStore:
                                     self._file_error(path, "native_file_gap")
                                 previous["seq"] = seq if isinstance(seq, int) else previous["seq"]
                                 self.native_fact(fact)
+                                self._history_span(path, identity, start, previous["offset"], fact)
                             except (ValueError, AttributeError, TypeError):
+                                self._history_span(path, identity, start, previous["offset"], {})
                                 self._file_error(path, "native_file_invalid")
+                            count += 1
+                            if count % 128 == 0:
+                                yield
                         stat = os.fstat(f.fileno())  # include appends consumed after the initial stat
                     previous["identity"] = identity
                     previous["mtime_ns"] = stat.st_mtime_ns
@@ -812,8 +1019,10 @@ class ObservationStore:
                     self.native_revision += 1
             except OSError:
                 self._file_error(path, "native_reader_error")
-        for path in set(self.native_files) - set(paths):
-            self._forget_native_file(path)
+            yield
+        if not self.finalizing:
+            for path in set(self.native_files) - set(paths):
+                self._forget_native_file(path)
         self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
 
     def _file_error(self, path, code):
@@ -822,7 +1031,9 @@ class ObservationStore:
         if code not in cursor["coverage"]:
             cursor["coverage"] = sorted(set(cursor["coverage"]) | {code})
             self.native_revision += 1
+            self.changed_generations.add((path.parent.name, path.stem))
         if code == "native_file_replaced":
+            self.history_indexes.pop(path, None)
             state = self.native_generations.setdefault((path.parent.name, path.stem),
                 {"state": "observing", "coverage": [], "as_of_ms": None})
             state["evidence_gap"] = True
@@ -830,10 +1041,12 @@ class ObservationStore:
     def _forget_native_file(self, path):
         """Drop vanished cursors/codes, but never heal facts relying on lost evidence."""
         self.native_files.pop(path, None)
+        self.history_indexes.pop(path, None)
         generation = (path.parent.name, path.stem)
         state = self.native_generations.setdefault(generation, {"state": "observing", "coverage": [], "as_of_ms": None})
         state["evidence_gap"] = True
         self.native_revision += 1
+        self.changed_generations.add(generation)
 
     def _native_coverage(self, epoch, generations):
         codes = set()
@@ -849,10 +1062,7 @@ class ObservationStore:
         return sorted(codes)
 
     def _native_attempts(self):
-        grouped = {}
-        for event in self.native_events.values():
-            if event.get("assistant_message_id"):
-                grouped.setdefault((event["native_epoch"], event["session_id"], event["assistant_message_id"]), []).append(event)
+        grouped = {identity: self.assistant_events.get(identity, {}).values() for identity in self.changed_assistants}
         attempts = []
         for identity, events in grouped.items():
             ordered = sorted(events, key=lambda e: (e.get("aggregate_seq", -1), e["event_id"]))
@@ -882,24 +1092,93 @@ class ObservationStore:
             a["as_of_ms"] = max(e.get("observed_at_ms", 0) for e in a["events"])
         return attempts
 
+    def _index_row(self, key, row):
+        previous = self.indexed_rows.get(key)
+        scope = (row.get("native_epoch"), row["session_id"])
+        if previous != scope:
+            if previous:
+                for identity in (previous, (None, previous[1]), (previous[0], None)):
+                    self.row_scopes[identity].discard(key)
+            for identity in (scope, (None, scope[1]), (scope[0], None)):
+                self.row_scopes[identity].add(key)
+            self.indexed_rows[key] = scope
+
+    def _unindex_row(self, key):
+        scope = self.indexed_rows.pop(key, None)
+        if scope:
+            for identity in (scope, (None, scope[1]), (scope[0], None)):
+                self.row_scopes[identity].discard(key)
+                if not self.row_scopes[identity]:
+                    self.row_scopes.pop(identity, None)
+
+    def _index_wire(self, key, witness):
+        """Update only changed typed dependencies, returning affected competing keys."""
+        previous = self.wire_witnesses.get(key)
+        if previous == witness:
+            return set()
+        affected = {key}
+        for value, add in ((previous, False), (witness, True)):
+            if value:
+                for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")):
+                    for item in value.get(plural, []):
+                        identity = (value["native_epoch"], value["session_id"], value["route"], field, item)
+                        members = self.wire_index[identity]
+                        affected.update(members)
+                        if add:
+                            members.add(key)
+                        else:
+                            members.discard(key)
+                        if not members:
+                            self.wire_index.pop(identity, None)
+        if witness:
+            self.wire_witnesses[key] = witness
+        else:
+            self.wire_witnesses.pop(key, None)
+        return affected
+
+    # @beacon[
+    #   id=opc-stream@reduce,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Joins changed keys and native scopes through typed indexes and revisits a known competition scope once on new admission; partial recovery stays qualified and exact proofs acknowledgements and transferable wire witnesses remain independent of retirement completion.,
+    # ]
     def _reduce(self):
-        if not self.dirty and self.reduced_native_revision == self.native_revision and self.transport.keys() == self.enrichment.keys():
-            return
+        changed = set(self.dirty) | self.foreign_dirty
+        self.foreign_dirty = set()
+        while not self.changed_transport.empty():
+            changed.add(self.changed_transport.get())
         if self.reduced_native_revision != self.native_revision:
-            self.attempt_cache = self._native_attempts()
-            self.native_index = {}
-            self.execution_ends = {}
-            self.execution_witnesses = {}
-            for a in self.attempt_cache:
+            additions = self._native_attempts()
+            for identity in self.changed_assistants:
+                for old_key in self.assistant_attempts.pop(identity, ()):
+                    old = self.attempt_map.pop(old_key)
+                    for field, value in old["witnesses"]:
+                        index_key = (*identity[:2], field, value)
+                        self.native_index[index_key].pop(old_key, None)
+                        if not self.native_index[index_key]:
+                            self.native_index.pop(index_key)
+            for a in additions:
+                attempt_key = (*a["identity"], a["start"]["event_id"])
+                self.attempt_map[attempt_key] = a
+                self.assistant_attempts.setdefault(a["identity"], set()).add(attempt_key)
                 for field, value in a["witnesses"]:
-                    self.native_index.setdefault((*a["identity"][:2], field, value), []).append(a)
-            for e in self.native_events.values():
-                if e["type"] in EXECUTION_ENDS:
-                    for identity in ((e["native_epoch"], e["session_id"]), (None, e["session_id"])):
-                        if e.get("created", 0) >= self.execution_ends.get(identity, 0):
-                            self.execution_ends[identity] = e.get("created", 0)
-                            self.execution_witnesses[identity] = e
-        attempts = self.attempt_cache
+                    self.native_index.setdefault((*a["identity"][:2], field, value), {})[attempt_key] = a
+            self.attempt_cache = self.attempt_map.values()
+            for identity in self.changed_sessions:
+                epoch, session = identity
+                ends = [e for e in self.session_events.get(session, {}).values() if e["type"] in EXECUTION_ENDS and
+                        (epoch is None or e["native_epoch"] == epoch)]
+                end = max(ends, key=lambda e: e.get("created", 0), default=None)
+                self.execution_ends.pop(identity, None)
+                self.execution_witnesses.pop(identity, None)
+                if end:
+                    self.execution_ends[identity] = end.get("created", 0)
+                    self.execution_witnesses[identity] = end
+                changed.update(self.row_scopes.get(identity, ()))
+            for epoch, _ in self.changed_generations:
+                changed.update(self.row_scopes.get((epoch, None), ()))
+        if not changed and self.reduced_native_revision == self.native_revision:
+            return
         for key in self.dirty:
             if key in self.parsers:
                 self.semantic[key] = self.parsers[key].snapshot()
@@ -907,26 +1186,34 @@ class ObservationStore:
         # One authority union, not writer-local uniqueness. The same exact key
         # seen via live and durable publication counts once; distinct exchanges
         # remain competitors even when their prepared call/session are equal.
-        wire_index = {}
-        wire_rows = {key: (cell, semantic.get(key, {})) for key, cell in list(self.transport.items())}
-        wire_rows.update((key, (r, r.get("semantic", {}))) for key, r in {**self.retained, **self.foreign_live}.items()
-                         if key not in wire_rows)
-        for key, (cell, s) in wire_rows.items():
+        # A newly admitted decision can need a resolved row whose dependency-only
+        # wire index was legitimately released earlier. Revisit that known scope
+        # once on admission, not every historical row on every chunk.
+        for key in list(changed):
+            cell = self.transport.get(key) or self.foreign_live.get(key) or self.retained.get(key)
+            if cell is not None and key not in self.indexed_rows:
+                changed.update(self.row_scopes.get((cell.get("native_epoch"), cell["session_id"]), ()))
+        for key in list(changed):
+            cell = self.transport.get(key) or self.foreign_live.get(key) or self.retained.get(key)
+            if cell is None:
+                continue
+            self._index_row(key, cell)
+            s = semantic.get(key, {}) if key in self.transport else cell.get("semantic", {})
             witness = wire_identity_witness(cell, s, self.wire_witnesses.get(key))
             if witness:
-                self.wire_witnesses[key] = witness
+                changed.update(self._index_wire(key, witness))
         # A resolved original's live row is not the lifetime of its competing
         # typed identity. These dependency-only scalars own no foreign stream.
-        for key, witness in self.wire_witnesses.items():
-            for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")):
-                for value in witness.get(plural, []):
-                    wire_index.setdefault((witness["native_epoch"], witness["session_id"], witness["route"], field, value), set()).add(key)
-        result = {}
-        for key, cell in list(self.transport.items()):
-            sem = semantic.get(key, {"coverage": "outside_route_coverage"})
+        wire_index = self.wire_index
+        result = self.enrichment
+        for key in changed:
+            cell = self.transport.get(key)
+            if cell is None:
+                continue
+            sem = semantic.get(key, {"coverage": "pending" if responses_route(cell["route"], cell["path"]) else "outside_route_coverage"})
             coverage = self._native_coverage(cell["native_epoch"], {cell["plugin_generation"]})
             pairs = {(field, value) for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")) for value in sem.get(plural, [])}
-            candidates = list({id(a): a for field, value in pairs for a in self.native_index.get((cell["native_epoch"], cell["session_id"], field, value), [])}.values()) if cell["route"] == "openai" else []
+            candidates = list({id(a): a for field, value in pairs for a in self.native_index.get((cell["native_epoch"], cell["session_id"], field, value), {}).values()}.values()) if cell["route"] == "openai" else []
             conflicts = [value for field, value in pairs if len(wire_index.get((cell["native_epoch"], cell["session_id"], cell["route"], field, value), ())) > 1]
             native = {"native_step": None, "native_attempt": None, "provider_phase": "unknown", "step_phase": "unknown", "tools": {"phase": "unknown"}, "native_as_of_ms": None}
             resolved = None
@@ -942,7 +1229,11 @@ class ObservationStore:
                 if retired:
                     coverage.append("native_generation_retired")
                 returned = bool(types & {"session.step.streamed", "session.step.ended", "session.step.failed"})
-                gap = bool(native_coverage or cell["native_state"] in ("writer_error", "subscriber_error"))
+                pending = self.tail_work is not None or key in self.recoveries
+                if pending:
+                    self.deferred_bindings.add(key)
+                    coverage.append("native_recovering")
+                gap = bool(native_coverage or pending or cell["native_state"] in ("writer_error", "subscriber_error"))
                 uncertain = gap or retired
                 tools = {name: sum(s == name for s in a["tools"].values()) for name in ("streaming", "running", "completed", "error")}
                 tools["phase"] = "unknown" if uncertain else "pending" if tools["streaming"] + tools["running"] else "settled" if a["tools"] else "none"
@@ -978,8 +1269,19 @@ class ObservationStore:
             if resolved:
                 self.settled[key] = resolved
             result[key] = {"semantic": sem, **native, "coverage": sorted(set(coverage)), "resolved_by": resolved}
+            # A proof can precede this key's newly parsed/bound projection. Test
+            # only this changed key, not the entire durable authority union.
+            target = {**cell, **result[key]}
+            proof = next((p for p in getattr(self, "proof_index", {}).get(key, ()) if resolution_applies(p, target)), None)
+            if proof:
+                self.settled[key] = proof["resolved_by"]
+                if proof.get("requires_source_ack") is True:
+                    self.acknowledged_resolutions[key] = proof
         # Resolution (c) is session-only across native epochs, never a step/phase join.
-        for key, row in {**self.retained, **self.foreign_live}.items():
+        for key in changed:
+            row = self.foreign_live.get(key) or self.retained.get(key)
+            if row is None or self.retirement_needs is not None and key not in self.retirement_needs:
+                continue
             if not row.get("unresolved"):
                 continue
             execution = self.execution_witnesses.get((None, row["session_id"]), {})
@@ -999,9 +1301,13 @@ class ObservationStore:
                 if key in self.foreign_live:
                     self.foreign_live[key] = row
             if bound and attempt and not conflicts:
-                matching = [a for a in attempts if a["identity"] == (bound["native_epoch"], bound["session_id"], bound["assistant_message_id"]) and a["start"]["event_id"] == attempt["start_event_id"]]
+                matched = self.attempt_map.get((bound["native_epoch"], bound["session_id"], bound["assistant_message_id"], attempt["start_event_id"]))
+                matching = [matched] if matched else []
                 qualifications = self._native_coverage(bound["native_epoch"],
                     {row.get("plugin_generation")} | {e["plugin_generation"] for a in matching for e in a["events"]})
+                if self.tail_work is not None or key in self.recoveries:
+                    qualifications.append("native_recovering")
+                    self.deferred_bindings.add(key)
                 if qualifications:
                     row = {**row, "coverage": sorted(set(row.get("coverage", [])) | set(qualifications) |
                         {"native_binding_coverage_gap"}), "provider_phase": "unknown", "step_phase": "unknown",
@@ -1031,7 +1337,11 @@ class ObservationStore:
                 if key in self.foreign_live:
                     self.foreign_live[key] = {**row, "unresolved": False, "resolved_by": proof["resolved_by"]}
         self.enrichment = result
+        self.enrichment_revision += bool(changed)
         self.dirty.clear()
+        self.changed_assistants.clear()
+        self.changed_sessions.clear()
+        self.changed_generations.clear()
         self.reduced_native_revision = self.native_revision
 
     def _snapshot_paths(self):
@@ -1057,7 +1367,7 @@ class ObservationStore:
             key = need_key(item)
             witness = wire_identity_witness(item, item, self.wire_witnesses.get(key))
             if key and witness and self.wire_witnesses.get(key) != witness:
-                self.wire_witnesses[key] = witness
+                self.foreign_dirty.update(self._index_wire(key, witness))
                 self.native_revision += 1
         for fact in checkpoint.get("events", []):
             if (fact.get("native_epoch"), fact.get("event_id")) not in self.native_events:
@@ -1073,6 +1383,7 @@ class ObservationStore:
                 merged["evidence_gap"] = True
             if merged != state:
                 self.native_generations[(epoch, generation)] = merged
+                self.changed_generations.add((epoch, generation))
                 self.native_revision += 1
         # Import qualifications with witnesses, but never the foreign cursor.
         # Otherwise a foreign gapped return could resolve queued local work in
@@ -1084,36 +1395,52 @@ class ObservationStore:
                     {"state": "observing", "coverage": [], "as_of_ms": None})
                 if not state.get("evidence_gap"):
                     state["evidence_gap"] = True
+                    self.changed_generations.add((relative.parent.name, relative.stem))
                     self.native_revision += 1
 
-    def _restore_checkpoint(self, snapshots):
-        """Choose birth cursors by exact obligation coverage, never newest-file/mtime guesses.
+    def _certificate(self, data):
+        """Decode each source checkpoint once, not once per need per native file."""
+        checkpoint = data.get("native_checkpoint")
+        epoch = data.get("proxy_epoch") or id(data)
+        cached = self.checkpoint_cache.get(epoch)
+        if cached is not None and (checkpoint is cached[0] or checkpoint == cached[0]):
+            return cached[1:]
+        same_files = (cached is not None and checkpoint and cached[0] and
+            checkpoint.get("root") == cached[0].get("root") and checkpoint.get("version") == cached[0].get("version") and
+            checkpoint.get("coverage") == cached[0].get("coverage") and checkpoint.get("files") == cached[0].get("files"))
+        files = cached[1] if same_files else checkpoint_files(checkpoint, self.native_root)
+        needs = {key for need in (checkpoint or {}).get("needs", []) if (key := need_key(need))}
+        if files is not None:
+            same_facts = same_files and all(checkpoint.get(name) == cached[0].get(name) for name in ("events", "generations", "wire_witnesses"))
+            if not same_facts:
+                self._merge_checkpoint_facts(checkpoint)
+            if checkpoint.get("version") == 3:
+                for key in needs & self.recoveries.keys():
+                    task = self.recoveries[key]
+                    if all((cursor := files.get(path)) and cursor["identity"] == frontier["identity"] and
+                           cursor["offset"] >= frontier["offset"] for path, frontier in task["files"].items()):
+                        self.recoveries.pop(key)
+                        self.native_obligations.add(key)
+                        self.foreign_dirty.add(key)
+                        self.recovery_revision += 1
+        self.checkpoint_cache[epoch] = (checkpoint, files, needs)
+        return files, needs
 
-        For each needed exchange, a candidate must retain its witnesses at that
-        cursor. Take its furthest certified cursor, then the minimum across ALL
-        obligations. An unrelated epoch's advanced EOF cannot donate a skip.
-        Current live-only open/unresolved rows are obligations even before their
-        original's first durable admission. Older dead authorities do not force
-        rereads once a newer consumer has carried exact needs/witnesses forward.
+    def _restore_checkpoint(self, snapshots):
+        """Freeze local birth frontiers; recover foreign needs separately from their certificates.
+
+        No later owner's EOF can advance the local birth frontier. A primary EOF
+        without a need's witnesses is explicitly NOT that need's certificate.
         """
         candidates = []
         for data in snapshots:
             checkpoint = data.get("native_checkpoint")
-            files = checkpoint_files(checkpoint, self.native_root)
+            files, obligations = self._certificate(data)
             if files is not None:
-                self._merge_checkpoint_facts(checkpoint)
-                candidates.append((checkpoint, files, {key for need in checkpoint.get("needs", []) if (key := need_key(need))}))
+                candidates.append((checkpoint, files, obligations))
         paths = {path for _, files, _ in candidates for path in files}
         needs = set(self.retained) | set(self.pending_native_needs) | {
             key for key, row in self.foreign_live.items() if row.get("unresolved") or row.get("relay_end_at_ms") is None}
-        certified = list(candidates)
-        # Current foreign witnesses can make an older suffix sufficient, but
-        # cannot move the birth frontier forward after local forwarding began.
-        for data in self.epoch_snapshots.values():
-            checkpoint = data.get("native_checkpoint", {})
-            cursors = checkpoint_files(checkpoint, self.native_root)
-            if cursors is not None and checkpoint.get("version") == 3:
-                certified.append((checkpoint, cursors, {key for need in checkpoint.get("needs", []) if (key := need_key(need))}))
         files = {}
         for path in paths:
             available = [cursor for _, cursors, _ in candidates if (cursor := cursors.get(path))]
@@ -1134,13 +1461,6 @@ class ObservationStore:
                     cursor.update(offset=0, seq=0)
                 state = self.native_generations.setdefault((path.parent.name, path.stem), {"state": "observing", "coverage": [], "as_of_ms": None})
                 state["evidence_gap"] = True
-            for key in needs:
-                covered = [cursors.get(path) for checkpoint, cursors, obligations in certified if checkpoint["version"] == 3 and key in obligations]
-                source = max((c for c in covered if c and c["identity"] == cursor["identity"] and
-                    (observed is None or c["offset"] <= observed.st_size)), key=lambda c: c["offset"], default=None)
-                limit = source["offset"] if source and source["identity"] == cursor["identity"] else 0
-                if cursor["offset"] > limit:
-                    cursor.update(offset=limit, seq=source["seq"] if limit else 0)
             files[path] = cursor
         self.native_files = files
         for path in list(files):
@@ -1149,33 +1469,214 @@ class ObservationStore:
         self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
         self.native_revision += 1
         self.checkpoint_version = max((checkpoint["version"] for checkpoint, _, _ in candidates), default=None)
-        self.native_obligations = needs
+        self.native_obligations = set()
+        self.recoveries = {}
+        sources = {key: {} for key in needs}
+        self._rewind_new_needs(sources, {**self.retained, **self.pending_native_needs, **self.foreign_live})
 
-    def _rewind_new_needs(self, sources):
-        """Recover new durable/live obligations before certification; never advance a cursor."""
-        for key, data in sources.items():
-            if key in self.native_obligations:
-                continue
+    def _rewind_new_needs(self, sources, needs=None):
+        """Register scoped recovery, never rewind a primary cursor or wait for an old owner.
+
+        The historical method name is retained for callers. Certificates carry
+        exact witnesses plus a lower recovery frontier; no certificate means a
+        real durable read. All needs share the ephemeral session-byte index.
+        """
+        sources = {key: data for key, data in sources.items() if key not in self.native_obligations and
+            key not in self.recoveries and key not in self.transport and
+            (self.retirement_needs is None or key in self.retirement_needs)}
+        if not sources:
+            return
+        certificates = []
+        transferred = defaultdict(list)
+        for data in self.epoch_snapshots.values():
+            files, keys = self._certificate(data)
+            if files is not None and data.get("native_checkpoint", {}).get("version") == 3:
+                certificates.append((files, keys))
             checkpoint = data.get("native_checkpoint", {})
-            certified = checkpoint.get("version") == 3 and any(need_key(need) == key for need in checkpoint.get("needs", []))
-            files = checkpoint_files(checkpoint, self.native_root) if certified else None
+            if checkpoint.get("root") == str(self.native_root):
+                for task in checkpoint.get("recovering", []):
+                    if need_key(task) in sources:
+                        transferred[need_key(task)].append(task)
+        needs = needs or {**self.retained, **self.pending_native_needs, **self.foreign_live}
+        for key, data in sources.items():
+            if key in self.native_obligations or key in self.recoveries or key in self.transport:
+                continue
+            if self.retirement_needs is not None and key not in self.retirement_needs:
+                continue
+            need = needs.get(key)
+            if need is None or not need_key(need):
+                continue
+            bases = [files for files, keys in certificates if key in keys]
+            frontier = {}
             for path, cursor in self.native_files.items():
-                prior = files.get(path) if files is not None else None
-                limit = prior["offset"] if prior and prior["identity"] == cursor["identity"] else 0
-                if cursor["offset"] > limit:
-                    self.native_files[path] = {**cursor, "offset": limit, "seq": prior["seq"] if limit else 0}
-                    self.native_revision += 1
+                lower = max((prior["offset"] for files in bases if (prior := files.get(path)) and
+                    prior["identity"] == cursor["identity"] and prior["offset"] <= cursor["offset"]), default=0)
+                if cursor["offset"] > lower:
+                    frontier[path] = {"identity": cursor["identity"], "offset": cursor["offset"], "lower": lower}
+            # Unfinished coverage is not lost merely because its raw source has
+            # disappeared before this reader starts. These are recovery bounds,
+            # never certified primary cursors or a second row authority.
+            unavailable = False
+            for task in transferred.get(key, ()):
+                if (task.get("session_id"), task.get("native_epoch")) != (need["session_id"], need.get("native_epoch")):
+                    continue
+                unavailable |= task.get("coverage") == "unavailable"
+                for item in task.get("files", []):
+                    relative = Path(item.get("path", ""))
+                    if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
+                        raise ValueError("native_recovery_path")
+                    if (type(item.get("offset")) is not int or type(item.get("lower")) is not int or
+                        not 0 <= item["lower"] <= item["offset"] or len(item.get("identity", [])) != 2 or
+                        not all(type(v) is int for v in item["identity"])):
+                        raise ValueError("native_recovery_frontier")
+                    path = self.native_root / relative
+                    prior = frontier.get(path)
+                    if prior is None:
+                        frontier[path] = {"identity": tuple(item["identity"]), "offset": item["offset"], "lower": item["lower"]}
+                    elif prior["identity"] == tuple(item["identity"]):
+                        prior["lower"] = min(prior["lower"], item["lower"])
+                        prior["offset"] = max(prior["offset"], item["offset"])
+                    else:
+                        unavailable = True
+            if frontier:
+                self.recoveries[key] = {"need": {"exchange_id": key[0], "proxy_attempt": key[1],
+                    "native_epoch": need.get("native_epoch"), "session_id": need["session_id"],
+                    "pending": need.get("pending", need.get("relay_end_at_ms") is None)}, "files": frontier}
+                if unavailable:
+                    self.recoveries[key]["unavailable"] = True
+            else:
+                self.native_obligations.add(key)
+            self.recovery_revision += 1
+
+    def _recover_native(self):
+        available = {key: task for key, task in self.recoveries.items() if not task.get("unavailable")}
+        if self.recovery_work is None and available:
+            self.recovery_work = self._recovery_slices(available)
+        while self.recovery_work is not None:
+            try:
+                next(self.recovery_work)
+            except StopIteration:
+                self.recovery_work = None
+                break
+            if self.cooperative:
+                break
+
+    # @beacon[
+    #   id=opc-stream@recovery_slices,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Coalesced recovery builds missing byte-span indexes once and rereads only exact session evidence including cross-epoch execution ends; unfinished or lost prefixes remain uncertified and do not monopolize FIFO or retirement.,
+    # ]
+    def _recovery_slices(self, tasks):
+        paths = {path for task in tasks.values() for path in task["files"]}
+        failed = set()
+        for path in paths:
+            relevant = {key: task for key, task in tasks.items() if path in task["files"]}
+            by_session = defaultdict(list)
+            for task in relevant.values():
+                by_session[task["need"]["session_id"]].append(task)
+            target = max(task["files"][path]["offset"] for task in relevant.values())
+            try:
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if any(task["files"][path]["identity"] != identity for task in relevant.values()) or stat.st_size < target:
+                    raise OSError("recovery_source_changed")
+                index = self.history_indexes.get(path)
+                if index is None or index["identity"] != identity:
+                    index = {"identity": identity, "offset": 0, "sessions": defaultdict(lambda: array("Q"))}
+                    self.history_indexes[path] = index
+                lower = min(task["files"][path]["lower"] for task in relevant.values())
+                # A usable exact certificate needs only its uncovered suffix,
+                # not an index of unrelated older bytes. Uncertified prefixes
+                # share one index pass, and that pass also consumes their facts.
+                scan_start = max(index["offset"], lower)
+                def accept(fact, start):
+                    if not isinstance(fact, dict):
+                        return
+                    if fact.get("native_epoch") != path.parent.name or fact.get("plugin_generation") != path.stem:
+                        self._file_error(path, "native_file_invalid")
+                        return
+                    for task in by_session.get(fact.get("session_id"), ()):
+                        need, cursor = task["need"], task["files"][path]
+                        if (cursor["lower"] <= start < cursor["offset"] and fact.get("session_id") == need["session_id"] and
+                            (fact.get("type") in EXECUTION_ENDS or need["native_epoch"] in (None, fact.get("native_epoch")))):
+                            self.native_fact(fact)
+                            break
+                if scan_start < target:
+                    with path.open("rb") as file:
+                        file.seek(scan_start)
+                        count = 0
+                        while file.tell() < target:
+                            start = file.tell()
+                            line = file.readline()
+                            if not line or not line.endswith(b"\n"):
+                                raise OSError("recovery_prefix_unavailable")
+                            try:
+                                fact = json.loads(line)
+                            except (ValueError, TypeError):
+                                fact = {}
+                                self._file_error(path, "native_file_invalid")
+                            self._history_span(path, identity, start, file.tell(), fact)
+                            accept(fact, start)
+                            count += 1
+                            if count % 128 == 0:
+                                yield
+                for key, task in relevant.items():
+                    need, cursor = task["need"], task["files"][path]
+                    spans = index["sessions"].get(need["session_id"], ())
+                    ranges = [(max(start, cursor["lower"]), min(end, cursor["offset"], scan_start))
+                              for start, end in zip(spans[::2], spans[1::2])]
+                    ranges = [(start, end) for start, end in ranges if start < end]
+                    if not ranges:
+                        continue
+                    with path.open("rb") as file:
+                        count = 0
+                        for start, end in ranges:
+                            file.seek(start)
+                            while file.tell() < end:
+                                start = file.tell()
+                                line = file.readline()
+                                try:
+                                    fact = json.loads(line)
+                                    accept(fact, start)
+                                except (ValueError, TypeError, AttributeError):
+                                    self._file_error(path, "native_file_invalid")
+                                count += 1
+                                if count % 128 == 0:
+                                    yield
+                    yield
+            except OSError:
+                failed.update(relevant)
+                for task in relevant.values():
+                    generation = (path.parent.name, path.stem)
+                    state = self.native_generations.setdefault(generation, {"state": "observing", "coverage": [], "as_of_ms": None})
+                    state["evidence_gap"] = True
+                    self.changed_generations.add(generation)
+                self.native_revision += 1
+            yield
+        for key, task in tasks.items():
+            if key not in failed and self.recoveries.get(key) is task:
+                self.native_obligations.add(key)
+                self.recoveries.pop(key)
+                self.recovery_revision += 1
+                self.foreign_dirty.add(key)
+        # Lost evidence is explicit and transferable; it is not a retry loop or
+        # a reason to block the local FIFO/finalization indefinitely.
+        for key in failed:
+            if key in self.recoveries:
+                self.recoveries[key]["unavailable"] = True
 
     # @beacon[
     #   id=opc-stream@sync_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Coherent durable authority/proof union then off-transaction live original-owner reads preserve current drainer facts without re-owning rows or advancing foreign native cursors.,
+    #   comment=Changed durable authorities reconcile one indexed proof union under the short transaction; unchanged snapshots skip merges and proof scans while live original-owner reads stay outside the transaction.,
     # ]
     def _sync_epochs(self):
         unavailable = False
         with self._state_transaction():
             paths = set(self._snapshot_paths())
+            changed = False
             for path in paths:
                 if path == self.persist_path and self.last_persisted is not None:
                     continue  # our in-memory owner already has this complete snapshot
@@ -1190,7 +1691,8 @@ class ObservationStore:
                             continue
                         self.epoch_snapshots[path] = data
                         self.snapshot_stamps[path] = stamp
-                        self._merge_checkpoint_facts(data.get("native_checkpoint"))
+                        self._certificate(data)
+                        changed = True
                 except (OSError, ValueError, TypeError, AttributeError, KeyError):
                     unavailable = True
             if set(self.epoch_snapshots) - paths:
@@ -1198,80 +1700,13 @@ class ObservationStore:
                 # leaves a valid empty authority. Unexpected disappearance is
                 # unavailable evidence, never a resolution inferred from age.
                 unavailable = True
-            rows, sources, pending = {}, {}, {}
-            candidates = {key: [proof] for key, proof in self.foreign_resolutions.items()}
-            other_failed = False
-            for data in self.epoch_snapshots.values():
-                owner = data.get("writer", {})
-                continuous = (owner.get("state") == "observing" and not data.get("final") and
-                              snapshot_owner_alive(data) is True)
-                other_failed |= owner.get("state") == "failed" and not data.get("final") and snapshot_owner_alive(data) is True
-                if not data.get("final") and snapshot_owner_alive(data) is True:
-                    for need in data.get("native_checkpoint", {}).get("needs", []):
-                        key = need_key(need)
-                        if key and need.get("pending") is True and key[0].startswith(str(data.get("proxy_epoch")) + ":"):
-                            pending[key] = {"exchange_id": key[0], "proxy_attempt": key[1], "native_epoch": need.get("native_epoch"),
-                                "session_id": need["session_id"], "pending": True}
-                            sources[key] = data
-                for proof in data.get("resolutions", []):
-                    key = resolution_key(proof)
-                    if key:
-                        candidates.setdefault(key, []).append(proof)
-                for original in data.get("streams", []):
-                    path = original.get("path", "" if original.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
-                    if not responses_route(original.get("route"), path):
-                        continue
-                    if not original.get("unresolved") or not scalar_id(original.get("exchange_id")) or type(original.get("proxy_attempt")) is not int:
-                        continue
-                    # Format 3 never adopts somebody else's original streams.
-                    if data.get("persistence") == 3 and original.get("proxy_epoch") != data.get("proxy_epoch"):
-                        unavailable = True
-                        continue
-                    key = (original["exchange_id"], original["proxy_attempt"])
-                    qualification = {"proxy_other_epoch"} if continuous else {"proxy_restart", "native_generation_gap"}
-                    if owner.get("state") == "failed":
-                        qualification.add("observer_worker_error")
-                    row = {**original, "coverage": sorted(set(original.get("coverage", [])) | qualification)}
-                    if not continuous:
-                        row.update(provider_phase="unknown", step_phase="unknown")
-                    rows[key] = row
-                    sources[key] = data
-            # Pruning a proof and reading its target's acknowledgement cannot
-            # straddle another reader's snapshot union: all writes take EX and
-            # this entire read takes SH on the same SHORT transaction lease.
-            # Carry an actual proof into any cached live view BEFORE releasing
-            # its acknowledged durable carrier. A failed next IPC read must not
-            # resurrect the stale unresolved view; this cache owns no disk rows.
-            for live in self.live_snapshots.values():
-                for row in live.get("streams", []):
-                    key = (row.get("exchange_id"), row.get("proxy_attempt"))
-                    proof = next((p for p in candidates.get(key, []) if resolution_applies(p, row)), None)
-                    if proof:
-                        row.update(unresolved=False, resolved_by=proof["resolved_by"])
-            self.foreign_resolutions = {key: proof for key, proof in self.foreign_resolutions.items()
-                if key in rows or key in pending or proof.get("requires_source_ack") is True and
-                not resolution_acknowledged(proof, self.epoch_snapshots.values())}
-            self.acknowledged_resolutions = {key: proof for key, proof in self.acknowledged_resolutions.items()
-                                            if proof in candidates.get(key, [])}
-            proofs = {}
-            for key, choices in candidates.items():
-                target = rows.get(key)
-                if key in self.transport:
-                    target = {**self.transport[key], **self.enrichment.get(key, {})}
-                proof = next((proof for proof in choices if target is not None and resolution_applies(proof, target)), None)
-                if proof is not None:
-                    proofs[key] = proof
-            for key, proof in proofs.items():
-                if key in self.transport:
-                    self.settled[key] = proof["resolved_by"]
-                    if proof.get("requires_source_ack") is True:
-                        self.acknowledged_resolutions[key] = proof
-            retained = {key: row for key, row in rows.items() if key not in proofs and key not in self.transport}
-            self.pending_native_needs = {key: need for key, need in pending.items() if key not in proofs}
-            self._rewind_new_needs({key: data for key, data in sources.items() if key in retained or key in self.pending_native_needs})
-            if retained != self.retained:
-                self.retained = retained
-                self.native_revision += 1
+            alive = {path: snapshot_owner_alive(data) for path, data in self.epoch_snapshots.items()}
+            token = (alive, self.foreign_resolutions.copy())
+            if changed or token != getattr(self, "epoch_union_token", None):
+                unavailable |= self._reconcile_epochs(alive)
+                self.epoch_union_token = (alive, self.foreign_resolutions.copy())
+        other_failed = any(data.get("writer", {}).get("state") == "failed" and not data.get("final") and alive[path] is True
+                           for path, data in self.epoch_snapshots.items())
         coverage = set(self.health["coverage"]) - {"epoch_snapshot_unavailable", "other_observer_failed"}
         if unavailable:
             coverage.add("epoch_snapshot_unavailable")
@@ -1280,11 +1715,105 @@ class ObservationStore:
         self.health = {**self.health, "coverage": sorted(coverage)}
         self._sync_live_epochs()
 
+    def _reconcile_epochs(self, alive):
+        """One coherent changed-authority union; exact-key proof lookup is shared with IPC."""
+        rows, sources, pending = {}, {}, {}
+        transferred = set()
+        authorities = {}
+        candidates = {key: [proof] for key, proof in self.foreign_resolutions.items()}
+        unavailable = False
+        for path, data in self.epoch_snapshots.items():
+            owner = data.get("writer", {})
+            continuous = owner.get("state") == "observing" and not data.get("final") and alive[path] is True
+            authorities[data.get("proxy_epoch")] = (data, alive[path])
+            checkpoint = data.get("native_checkpoint", {})
+            # Recovering entries are not certificates. They do transfer earlier
+            # unfinished evidence work, including from an honestly final owner.
+            recovery = [(need, True) for need in checkpoint.get("recovering", [])]
+            original_needs = [(need, False) for need in checkpoint.get("needs", [])] if not data.get("final") and alive[path] is True else []
+            for need, recovering in recovery + original_needs:
+                key = need_key(need)
+                if key and (recovering or need.get("pending") is True and key[0].startswith(str(data.get("proxy_epoch")) + ":")):
+                    pending[key] = {name: need[name] for name in ("exchange_id", "proxy_attempt", "native_epoch", "session_id", "pending") if name in need}
+                    sources[key] = data
+                    if recovering:
+                        transferred.add(key)
+            for proof in data.get("resolutions", []):
+                key = resolution_key(proof)
+                if key:
+                    candidates.setdefault(key, []).append(proof)
+            for original in data.get("streams", []):
+                route_path = original.get("path", "" if original.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
+                key = need_key(original)
+                if not key or not original.get("unresolved") or not responses_route(original.get("route"), route_path):
+                    continue
+                if data.get("persistence") == 3 and original.get("proxy_epoch") != data.get("proxy_epoch"):
+                    unavailable = True
+                    continue
+                qualification = {"proxy_other_epoch"} if continuous else {"proxy_restart", "native_generation_gap"}
+                if owner.get("state") == "failed":
+                    qualification.add("observer_worker_error")
+                row = {**original, "coverage": sorted(set(original.get("coverage", [])) | qualification)}
+                if not continuous:
+                    row.update(provider_phase="unknown", step_phase="unknown")
+                rows[key], sources[key] = row, data
+        for key in (transferred | self.recoveries.keys()) - rows.keys():
+            original = authorities.get(key[0].split(":", 1)[0])
+            if original and (original[0].get("final") or original[1] is False) and not any(
+                    need_key(need) == key for need in original[0].get("native_checkpoint", {}).get("needs", [])
+                    if need.get("pending") and not original[0].get("final") and original[1] is not False):
+                pending.pop(key, None)
+                if self.recoveries.pop(key, None) is not None:
+                    self.recovery_revision += 1
+        self.proof_index = candidates
+        # Patch cached live views before any acknowledged carrier can disappear.
+        for live in self.live_snapshots.values():
+            for row in live.get("streams", []):
+                proof = next((p for p in candidates.get((row.get("exchange_id"), row.get("proxy_attempt")), []) if resolution_applies(p, row)), None)
+                if proof:
+                    row.update(unresolved=False, resolved_by=proof["resolved_by"])
+        self.foreign_resolutions = {key: proof for key, proof in self.foreign_resolutions.items()
+            if key in rows or key in pending or proof.get("requires_source_ack") is True and
+            not resolution_acknowledged(proof, self.epoch_snapshots.values())}
+        self.acknowledged_resolutions = {key: proof for key, proof in self.acknowledged_resolutions.items() if proof in candidates.get(key, [])}
+        proofs = {}
+        for key, choices in candidates.items():
+            target = rows.get(key) or self.foreign_live.get(key)
+            if key in self.transport:
+                target = {**self.transport[key], **self.enrichment.get(key, {})}
+            proof = next((p for p in choices if target is not None and resolution_applies(p, target)), None)
+            if proof:
+                proofs[key] = proof
+                if key in self.transport:
+                    if self.settled.get(key) != proof["resolved_by"]:
+                        self.settled[key] = proof["resolved_by"]
+                        self.foreign_revision += 1
+                    if proof.get("requires_source_ack") is True:
+                        self.acknowledged_resolutions[key] = proof
+        retained = {key: row for key, row in rows.items() if key not in proofs and key not in self.transport}
+        self.pending_native_needs = {key: need for key, need in pending.items() if key not in proofs and key not in self.transport}
+        for key in proofs:
+            if self.recoveries.pop(key, None) is not None:
+                self.recovery_revision += 1
+        self._rewind_new_needs({key: data for key, data in sources.items() if key in retained or key in self.pending_native_needs},
+                               {**retained, **self.pending_native_needs})
+        if retained != self.retained:
+            changed = {key for key, row in retained.items() if
+                {k: v for k, v in row.items() if k not in ("as_of_ms", "observer")} !=
+                {k: v for k, v in self.retained.get(key, {}).items() if k not in ("as_of_ms", "observer")}}
+            self.foreign_dirty.update(changed)
+            removed = self.retained.keys() - retained.keys()
+            self.retained = retained
+            self.foreign_revision += bool(changed or removed)
+            for key in removed - self.foreign_live.keys() - set(list(self.transport)):
+                self._unindex_row(key)
+        return unavailable
+
     # @beacon[
     #   id=opc-stream@sync_live_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Off-path exact-peer reads project original physical/retry facts and failure; newly live-discovered native needs rewind uncovered history before certification while final acknowledgements supersede cached views.,
+    #   comment=Off-path exact-peer reads reuse unchanged publication revisions and keyed proofs; new live needs schedule scoped recovery without rewinding the primary tail and final acknowledgements supersede cached views.,
     # ]
     def _sync_live_epochs(self):
         """Discover current original rows AND their coverage obligations, not durable ownership."""
@@ -1305,12 +1834,17 @@ class ObservationStore:
                         pid, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                         if pid != writer["pid"] or uid != os.getuid() or process_start_ticks(pid) != writer.get("start_ticks"):
                             raise ValueError("live_observation_peer")
+                        previous = self.live_snapshots.get(epoch, {})
+                        channel.sendall(json.dumps({"since": previous.get("revision")}).encode())
                         chunks = []
                         while chunk := channel.recv(65536):
                             chunks.append(chunk)
                     live = json.loads(b"".join(chunks))
                     if live.get("schema") != 2 or live.get("proxy_epoch") != epoch or live.get("writer", {}).get("pid") != writer["pid"]:
                         raise ValueError("live_observation_identity")
+                    if live.get("unchanged"):
+                        live = {**previous, "as_of_ms": live.get("as_of_ms"), "writer": live["writer"],
+                                "observation": live.get("observation", {})}
                     self.live_snapshots[epoch] = live
                 except (OSError, ValueError, TypeError, AttributeError, KeyError):
                     unavailable = True
@@ -1319,6 +1853,8 @@ class ObservationStore:
                 self.live_snapshots.pop(epoch, None)  # final durable authority, not stale live adoption
             owner = live.get("writer", writer) if live else writer
             codes = ["observer_worker_error"] if owner.get("state") == "failed" else []
+            if owner.get("job_failure"):
+                codes.append("observer_processing_error")
             if unavailable:
                 codes.append("live_observation_unavailable")
             source = {"proxy_epoch": epoch, "proxy_pid": owner.get("pid"), "worker_state": owner.get("state"),
@@ -1326,6 +1862,11 @@ class ObservationStore:
                       "coverage": codes}
             if isinstance(owner.get("failure"), dict):
                 source["worker_failure"] = owner["failure"]
+            if isinstance(owner.get("job_failure"), dict):
+                source["job_failure"] = owner["job_failure"]
+            if live and isinstance(live.get("observation"), dict):
+                source.update((name, live["observation"][name]) for name in ("progress", "native_catchup", "recovering_needs")
+                              if name in live["observation"])
             source["session_ids"] = sorted({r["session_id"] for r in (live or {}).get("streams", [])} |
                                            {r["session_id"] for r in self.retained.values() if r.get("proxy_epoch") == epoch})
             if current or source["session_ids"]:
@@ -1339,8 +1880,7 @@ class ObservationStore:
                            "coverage": sorted(set(original.get("coverage", [])) | {"proxy_other_epoch"} | set(codes))}
                     proof = self.foreign_resolutions.get(key)
                     if proof is None:
-                        proof = next((p for d in self.epoch_snapshots.values() for p in d.get("resolutions", [])
-                                      if resolution_applies(p, row)), None)
+                        proof = next((p for p in getattr(self, "proof_index", {}).get(key, []) if resolution_applies(p, row)), None)
                     if proof and resolution_applies(proof, row):
                         row.update(unresolved=False, resolved_by=proof["resolved_by"])
                     rows[key] = row
@@ -1354,10 +1894,18 @@ class ObservationStore:
         # Listing it in the next checkpoint.needs cannot certify bytes consumed
         # (and possibly pruned) before discovery. Reuse the same recovery owner
         # as durable discovery, before _checkpoint can mark the need covered.
-        self._rewind_new_needs(native_sources)
+        self._rewind_new_needs(native_sources, rows)
         if rows != self.foreign_live:
+            # Publication clocks are not new semantic/native evidence.
+            def facts(row):
+                return {k: v for k, v in row.items() if k not in ("as_of_ms", "observer")}
+            self.foreign_dirty.update(key for key, row in rows.items() if facts(row) != facts(self.foreign_live.get(key, {})))
+            removed = self.foreign_live.keys() - rows.keys()
             self.foreign_live = rows
-            self.native_revision += 1
+            for key in removed - self.retained.keys() - set(list(self.transport)):
+                self._unindex_row(key)
+            if self.foreign_dirty:
+                self.foreign_revision += 1
         coverage = set(self.health["coverage"]) - {"other_observer_failed", "live_observation_unavailable"}
         if any(s["worker_state"] == "failed" and s["proxy_epoch"] in self.live_snapshots for s in sources):
             coverage.add("other_observer_failed")
@@ -1387,11 +1935,17 @@ class ObservationStore:
             self.seed_files = []
 
     def _checkpoint(self, projected):
-        needed = [r for r in projected if r["unresolved"] or r.get("relay_end_at_ms") is None]
+        """Certify completed needs separately from recovery bounds and transferable wire dependencies."""
+        needed = [r for r in projected if (r["unresolved"] or r.get("relay_end_at_ms") is None) and
+                  (r.get("proxy_epoch") == self.epoch or self.retirement_needs is None or need_key(r) in self.retirement_needs)]
+        pending = {key: need for key, need in self.pending_native_needs.items()
+                   if self.retirement_needs is None or key in self.retirement_needs}
         sessions = {r["session_id"] for r in needed}
         native_sessions = {(r.get("native_epoch"), r["session_id"]) for r in needed}
-        native_sessions.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
-        sessions.update(need["session_id"] for need in self.pending_native_needs.values())
+        native_sessions.update((need.get("native_epoch"), need["session_id"]) for need in pending.values())
+        native_sessions.update((task["need"].get("native_epoch"), task["need"]["session_id"]) for task in self.recoveries.values())
+        sessions.update(need["session_id"] for need in pending.values())
+        sessions.update(task["need"]["session_id"] for task in self.recoveries.values())
         starts = {(r["native_step"]["native_epoch"], r["native_step"]["session_id"], r["native_step"]["assistant_message_id"],
                    r["native_attempt"]["start_event_id"]) for r in needed if r.get("native_step") and r.get("native_attempt")}
         witnesses = {(r.get("native_epoch"), r["session_id"], field, value) for r in needed
@@ -1415,11 +1969,22 @@ class ObservationStore:
         generations.update((r.get("native_epoch"), r.get("plugin_generation")) for r in needed)
         needs = {(r["exchange_id"], r["proxy_attempt"]): {"exchange_id": r["exchange_id"], "proxy_attempt": r["proxy_attempt"],
                  "native_epoch": r.get("native_epoch"), "session_id": r["session_id"], "pending": r.get("relay_end_at_ms") is None} for r in needed}
-        needs.update(self.pending_native_needs)
-        self.wire_witnesses = {key: witness for key, witness in self.wire_witnesses.items()
-            if (witness["native_epoch"], witness["session_id"]) in native_sessions}
-        self.native_obligations = set(needs)
-        return {"version": 3, "root": str(self.native_root), "needs": list(needs.values()),
+        needs.update(pending)
+        # Completion obligations freeze at retirement; transferable competition
+        # witnesses do not. A later observed peer can need these scalars without
+        # making us recover its history, certify its need or wait for its work.
+        wire_scopes = native_sessions | {(r.get("native_epoch"), r["session_id"]) for r in projected
+            if r["unresolved"] or r.get("relay_end_at_ms") is None}
+        wire_scopes.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
+        for key, witness in list(self.wire_witnesses.items()):
+            if (witness["native_epoch"], witness["session_id"]) not in wire_scopes and (None, witness["session_id"]) not in wire_scopes:
+                self._index_wire(key, None)
+        self.native_obligations.intersection_update(needs)
+        return {"version": 3, "root": str(self.native_root),
+                        "needs": [need for key, need in needs.items() if key not in self.recoveries],
+                        "recovering": [{**task["need"], "coverage": "unavailable" if task.get("unavailable") else "recovering",
+                            "files": [{"path": str(path.relative_to(self.native_root)), **cursor} for path, cursor in task["files"].items()]}
+                            for task in self.recoveries.values()],
                         "wire_witnesses": list(self.wire_witnesses.values()),
                        "files": [{"path": str(path.relative_to(self.native_root)), **cursor}
                                  for path, cursor in self.native_files.items() if cursor["identity"] is not None and "mtime_ns" in cursor],
@@ -1459,8 +2024,15 @@ class ObservationStore:
     def _persist(self, *, final=False):
         # Cursors never get ahead of reduction in the same atomic checkpoint.
         self._reduce()
+        token = (self.transport_revision, self.native_revision, self.native_cursor_revision, self.foreign_revision, self.recovery_revision,
+            self.enrichment_revision, self.health["worker_state"], final,
+            self.foreign_resolutions.copy(), self.acknowledged_resolutions.copy())
+        if token == self.persist_token:
+            return
         projected = self.snapshot()["streams"]
         self._write_snapshot(self._snapshot_payload(projected, self._checkpoint(projected), final=final))
+        if self.health["persistence_state"] == "written":
+            self.persist_token = token
 
     def _persist_failed(self, *, final=False):
         """Publish birth/failed-worker physical facts using only the last committed native bundle."""
@@ -1473,24 +2045,33 @@ class ObservationStore:
             self._health_error("persistence_writer_error")
 
     def _prune(self):
-        """Retain (c)'s cross-epoch execution witness while any row for its session remains."""
+        """Snapshot relay membership; release input only after its terminal FIFO job was consumed.
+
+        Needed native/session witnesses and unfinished recovery outlive display
+        history. Positive execution resolution is never parser-input completion.
+        """
         now = self.clock()
         removed = set()
         for key, cell in list(self.transport.items()):
             row = self._project(cell, self.enrichment.get(key), now)
-            if (cell["relay_end_at_ms"] is not None or (cell.get("retry") or {}).get("phase") == "retried") and not row["unresolved"] and (cell["relay_end_at_ms"] or cell["observed_at_ms"]) < now - 3600_000:
+            if key in self.completed_inputs and (cell["relay_end_at_ms"] is not None or (cell.get("retry") or {}).get("phase") == "retried") and not row["unresolved"] and (cell["relay_end_at_ms"] or cell["observed_at_ms"]) < now - 3600_000:
                 self.transport.pop(key, None)
+                self.enrichment.pop(key, None)
                 self.parsers.pop(key, None)
                 self.semantic.pop(key, None)
                 self.response_headers.pop(key, None)
                 self.settled.pop(key, None)
+                self.completed_inputs.discard(key)
+                self._unindex_row(key)
                 removed.add(key[0])
-        exchanges = {k[0] for k in self.transport}
+        exchanges = {k[0] for k in list(self.transport)}
         for eid in removed - exchanges:
             self.requests.pop(eid, None)
         held_sessions = {(c.get("native_epoch"), c["session_id"]) for c in list(self.transport.values()) + list(self.retained.values())}
         held_sessions.update((c.get("native_epoch"), c["session_id"]) for c in self.foreign_live.values()
-                             if c.get("unresolved") or c.get("relay_end_at_ms") is None)
+                             if (c.get("unresolved") or c.get("relay_end_at_ms") is None) and
+                             (self.retirement_needs is None or need_key(c) in self.retirement_needs))
+        held_sessions.update((task["need"].get("native_epoch"), task["need"]["session_id"]) for task in self.recoveries.values())
         held_sessions.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
         execution_sessions = {sid for _, sid in held_sessions}
         old_events = [key for key, event in self.native_events.items() if
@@ -1499,15 +2080,17 @@ class ObservationStore:
                        not (event["type"] in EXECUTION_ENDS and event["session_id"] in execution_sessions) and
                        event.get("created", now) < now - 3600_000]
         for key in old_events:
-            self.native_events.pop(key, None)
+            self._drop_native_event(key)
         if old_events:
             self.native_revision += 1
+        if removed:
+            self.foreign_revision += 1
 
     # @beacon[
     #   id=opc-stream@collect_before_restart,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Lifecycle-only collection requires EOF plus current original-need certificates before clearing seven-day finished native epochs; exact proofs and exclusive read exclusion preserve evidence without blocking restart.,
+    #   comment=Lifecycle-only collection indexes each durable file/need certificate once then requires matching EOF from every live consumer and coverage of current original needs; exact proofs read exclusion seven-day retention and evidence-night pins stay intact.,
     # ]
     def collect_before_restart(self, *, proxy_pids=(), process_alive=None):
         """Collect finished epochs, not generations, immediately before a proxy restart.
@@ -1574,6 +2157,13 @@ class ObservationStore:
                     not data.get("final") and snapshot_owner_alive(data, alive) is not False]
                 durable = list(snapshots.values())
                 needs = current_native_needs(durable, alive)
+                cursor_maps = [checkpoint_files(data.get("native_checkpoint"), self.native_root)
+                    if data.get("native_checkpoint", {}).get("version") == 3 else None for data in durable]
+                need_sets = [{key for need in data.get("native_checkpoint", {}).get("needs", []) if (key := need_key(need))}
+                    for data in durable]
+                consuming = {id(data) for data in consumers}
+                consumer_ids = {n for n, data in enumerate(durable) if id(data) in consuming}
+                needed_keys = set(needs)
             cutoff_ns = (self.clock() - NATIVE_RETENTION_DAYS * 24 * 3600_000) * 1_000_000
             for directory in self.native_root.iterdir():
                 if not uuid_id(directory.name):
@@ -1623,12 +2213,14 @@ class ObservationStore:
                     # observer has not durably reduced. Every live consumer has
                     # its own cursor/witness bundle; no inherited latest cursor
                     # or restart-began claim can substitute for that evidence.
-                    if not durable or any(not any(cursor_matches(snapshot_cursor(data, self.native_root, path), stat)
-                            for data in durable) or any(not cursor_matches(snapshot_cursor(data, self.native_root, path), stat)
-                            for data in consumers) or any(not any(
-                                cursor_matches(snapshot_cursor(data, self.native_root, path), stat) and
-                                any(need_key(need) == key for need in data.get("native_checkpoint", {}).get("needs", []))
-                                for data in durable) for key in needs) for path, stat in stats.items()):
+                    covered = bool(durable)
+                    for path, stat in stats.items():
+                        matching = {n for n, files in enumerate(cursor_maps) if files is not None and cursor_matches(files.get(path), stat)}
+                        certified = set().union(*(need_sets[n] for n in matching))
+                        if not matching or not consumer_ids <= matching or not needed_keys <= certified:
+                            covered = False
+                            break
+                    if not covered:
                         warnings.add("native_retention_checkpoint_incomplete")
                         result["kept_epochs"] += 1
                         continue
@@ -1729,37 +2321,59 @@ class ObservationStore:
             self._load()
             fcntl.flock(lease, fcntl.LOCK_UN)
             self.health = {**self.health, "worker_state": "observing"}
+            self.cooperative = True
             next_native = time.monotonic()
             while True:
-                try:
-                    location = "_run.queue"
-                    kind, value = self.jobs.get(timeout=0.25)
+                stopped = False
+                # This is a scheduling quantum, not an admission cap. Neither
+                # the relay nor a native producer waits for this consumer.
+                for _ in range(64):
+                    try:
+                        location = "_run.queue"
+                        active = self.tail_work is not None or self.recovery_work is not None
+                        kind, value = self.jobs.get(timeout=0 if active or _ else .05)
+                    except queue.Empty:
+                        break
                     if kind == "stop":
+                        self.jobs.complete()
+                        stopped = True
                         break
                     try:
                         location = "_run.consume"
                         self._consume(kind, value)
-                    except Exception:
+                    except Exception as exc:
                         self._health_error("observer_processing_error")
-                except queue.Empty:
-                    pass
-                if time.monotonic() >= next_native:
+                        previous = self.health.get("job_failure", {})
+                        self.health = {**self.health, "job_failure": {"exception_type": type(exc).__name__,
+                            "location": "_consume." + kind if kind in ("request", "response", "chunk", "end", "native", "attempt_done") else "_consume.unknown",
+                            "failed_at_ms": self.clock(), "count": previous.get("count", 0) + 1}}
+                        if kind in ("end", "attempt_done"):
+                            self.completed_inputs.add(value)
+                    finally:
+                        self.jobs.complete()
+                if stopped:
+                    break
+                due = time.monotonic() >= next_native
+                if due or self.tail_work is not None or self.recovery_work is not None:
                     location = "_run.reader_lease"
                     fcntl.flock(lease, fcntl.LOCK_SH)
                     try:
-                        location = "_run.snapshots"
-                        self._sync_epochs()
+                        if due:
+                            location = "_run.snapshots"
+                            self._sync_epochs()
                         location = "_run.native_read"
                         self._tail_native()
                         location = "_run.native_reduce"
                         self._reduce()
-                        location = "_run.persist"
-                        self._persist()
+                        if due:
+                            location = "_run.persist"
+                            self._persist()
                     finally:
                         fcntl.flock(lease, fcntl.LOCK_UN)
-                    next_native = time.monotonic() + 0.25  # display transport, never a silence detector
-                    location = "_run.prune"
-                    self._prune()
+                    if due:
+                        next_native = time.monotonic() + 0.25  # display transport, never a silence detector
+                        location = "_run.prune"
+                        self._prune()
                 location = "_run.job_reduce"
                 self._reduce()
             # A stop sentinel follows every earlier offer. Only process
@@ -1769,6 +2383,14 @@ class ObservationStore:
             location = "_run.final_snapshots"
             self._sync_epochs()
             location = "_run.final_native_read"
+            # Do not chase foreign arrivals or finish their cold recovery as an
+            # exit prerequisite. Finish one finite frontier of own native epochs;
+            # unfinished foreign recovery remains explicit in the final bundle.
+            if self.tail_work is not None:
+                self.tail_work.close()
+                self.tail_work = None
+            self.cooperative = False
+            self.finalizing = True
             self._tail_native()
             location = "_run.final_reduce"
             self._reduce()
@@ -1782,7 +2404,9 @@ class ObservationStore:
                        "failed_at_ms": int(time.time() * 1000)}
             self.health = {**self.health, "worker_state": "failed", "worker_failure": failure}
             self._health_error("observer_worker_error")
-            self.jobs = queue.SimpleQueue()  # release the dead consumer's ephemeral body/chunk backlog
+            self.health = {**self.health, "abandoned_progress": self.jobs.snapshot()}
+            self.jobs = ObservationQueue(self.clock)  # release the failed consumer's ephemeral byte backlog
+            self.changed_transport = queue.SimpleQueue()
             self._persist_failed()
             try:
                 print(json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
@@ -1790,6 +2414,10 @@ class ObservationStore:
             except OSError:
                 pass  # status still carries the failure; replies never join this logger
         finally:
+            for work in (self.tail_work, self.recovery_work):
+                if work is not None:
+                    work.close()
+            self.tail_work = self.recovery_work = None
             if lease is not None:
                 lease.close()
             if self.health["worker_state"] != "failed":
@@ -1876,12 +2504,16 @@ def wire_identity_witness(row, semantic, previous=None):
 #   id=opc-stream@current_native_needs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Selects coherent original unresolved and live pending native obligations minus exact positive proofs for collection certificates and competition-dependency release; unrelated routes and foreign adoptions cannot create needs.,
+#   comment=Selects coherent original unresolved and live pending needs through keyed exact positive proofs for collection and competition-dependency release; unrelated routes and foreign adoptions still create no authority.,
 # ]
 def current_native_needs(snapshots, alive):
-    """Coherent original needs minus actual exact proofs; byte EOF alone says nothing."""
+    """Coherent original needs minus keyed exact proofs; byte EOF alone says nothing."""
     snapshots = list(snapshots)
-    proofs = [p for data in snapshots for p in data.get("resolutions", []) if resolution_key(p)]
+    proofs = defaultdict(list)
+    for data in snapshots:
+        for proof in data.get("resolutions", []):
+            if key := resolution_key(proof):
+                proofs[key].append(proof)
     needs = {}
     for data in snapshots:
         for row in data.get("streams", []):
@@ -1891,7 +2523,7 @@ def current_native_needs(snapshots, alive):
             key = need_key(row)
             if (key and row.get("unresolved") and
                     (data.get("persistence") != 3 or row.get("proxy_epoch") == data.get("proxy_epoch")) and
-                    not any(resolution_applies(p, row) for p in proofs)):
+                    not any(resolution_applies(p, row) for p in proofs.get(key, ()))):
                 needs[key] = row
         if not data.get("final") and snapshot_owner_alive(data, alive) is not False:
             for need in data.get("native_checkpoint", {}).get("needs", []):

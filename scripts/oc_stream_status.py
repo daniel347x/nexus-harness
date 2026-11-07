@@ -119,17 +119,23 @@ def format_stream(stream):
         parts += [f"step {stream.get('step_phase', 'unknown')}", "native as of " + clock_text(stream.get("native_as_of_ms"))]
     else:
         parts.append("native step binding unavailable")
+    if (stream.get("semantic") or {}).get("coverage") == "pending":
+        parts.append("response parsing pending")
     parts += ["relay end " + clock_text(stream.get("relay_end_at_ms")), "as of " + clock_text(stream.get("as_of_ms"))]
     observer = stream.get("observer") or {}
     if observer.get("worker_state") == "failed" or observer.get("coverage"):
         parts.append(f"source epoch {observer.get('proxy_epoch', '?')} / pid {observer.get('proxy_pid', '?')} / observer {observer.get('worker_state', 'unknown')}")
+    progress = observer.get("progress") or {}
+    if progress.get("queued_jobs"):
+        parts.append(f"source queued {progress['queued_jobs']} jobs / {progress.get('queued_bytes', 0)} bytes"
+                     + f" · oldest pending {progress.get('oldest_pending_age_ms', 0)} ms")
     coverage = stream.get("coverage") or []
     parts += ["coverage " + (", ".join(coverage) if coverage else "observed"), "observation only"]
     return " · ".join(parts)
 
 
 def observation_lines(payload, session):
-    """Unresolved endings and source-attributed observer failures, never routine success."""
+    """Unresolved endings and safe error/progress qualification, never routine success or work control."""
     payload = payload or {}
     result = [format_stream(s) for s in payload.get("streams", []) if isinstance(s, dict) and
               s.get("session_id") == session and s.get("unresolved") and s.get("relay_end_at_ms") is not None]
@@ -145,6 +151,17 @@ def observation_lines(payload, session):
             result[-1] += (" · cause " + str(failure.get("exception_type", "unknown")) + " at " + str(failure.get("location", "unknown"))
                            + " · failed " + clock_text(failure.get("failed_at_ms")))
     if isinstance(coverage, dict):
+        failure = coverage.get("job_failure")
+        if isinstance(failure, dict):
+            result.append("proxy observation job error · cause " + str(failure.get("exception_type", "unknown"))
+                + " at " + str(failure.get("location", "unknown")) + " · count " + str(failure.get("count", 0))
+                + " · failed " + clock_text(failure.get("failed_at_ms")) + " · observation only")
+        progress = coverage.get("progress") or {}
+        if result and progress and (progress.get("queued_jobs") or coverage.get("recovering_needs") or failure):
+            result.append(f"proxy observation progress · queued {progress.get('queued_jobs', 0)} jobs / {progress.get('queued_bytes', 0)} bytes"
+                + f" · oldest pending {progress.get('oldest_pending_age_ms', 0)} ms · last consumed "
+                + clock_text(progress.get("last_consumed_at_ms"))
+                + f" · recovering needs {coverage.get('recovering_needs', 0)} · observation only")
         for source in coverage.get("sources", []):
             if source.get("session_ids") and session not in source["session_ids"]:
                 continue
@@ -156,7 +173,11 @@ def observation_lines(payload, session):
             failure = source.get("worker_failure")
             if isinstance(failure, dict):
                 result[-1] += (" · cause " + str(failure.get("exception_type", "unknown")) + " at " + str(failure.get("location", "unknown"))
-                               + " · failed " + clock_text(failure.get("failed_at_ms")))
+                                + " · failed " + clock_text(failure.get("failed_at_ms")))
+            failure = source.get("job_failure")
+            if isinstance(failure, dict):
+                result[-1] += (" · job cause " + str(failure.get("exception_type", "unknown")) + " at " + str(failure.get("location", "unknown"))
+                    + " · count " + str(failure.get("count", 0)) + " · failed " + clock_text(failure.get("failed_at_ms")))
     return result
 
 

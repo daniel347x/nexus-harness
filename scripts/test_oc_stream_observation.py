@@ -515,6 +515,7 @@ def test_load_excludes_known_outside_projection_but_retains_unstamped_openai_res
             r["semantic"] = {"coverage": "outside_route_coverage"}
         if legacy_without_path:
             r.pop("path", None)
+    store.state_dir.mkdir(parents=True, exist_ok=True)
     store.legacy_path.write_text(json.dumps({"schema": 2, "streams": rows}))
     fresh = ObservationStore(tmp_path / "proxy"); fresh._load()
     kept = fresh.snapshot()["streams"]
