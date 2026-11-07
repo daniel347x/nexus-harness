@@ -29,6 +29,12 @@ EID = CC.split(':', 1)[1]
 
 @pytest.fixture
 def copies(archive_env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    # Controlled in-process interleavings share spies/events. The separate CLI witness below exercises
+    # production's clean-spawn processes against the same wholly synthetic archive.
+    monkeypatch.setattr(search, '_history_executor', lambda: ThreadPoolExecutor(
+        max_workers=4, thread_name_prefix='oc-history-read'), raising=False)
+    monkeypatch.setattr(search, '_HISTORY_BATCH_SIZE', 1, raising=False)
     e = archive_env
     jsonl(e.path, queued_transcript())
     e.sources.records[0].update(agent='conductor', native_transcript_path_expected=str(e.path))
@@ -366,7 +372,7 @@ def test_literal_history_miss_skips_only_unrendered_work_after_validation(copies
     assert '1 History cop(ies) predate archive version 3' in out and 'no thinking and no tool outputs' in out
 
 
-@pytest.mark.parametrize('fault', ['hash', 'shape', 'count', 'json', 'version', 'missing'])
+@pytest.mark.parametrize('fault', ['hash', 'shape', 'count', 'json', 'version', 'missing', 'codec', 'zlib'])
 def test_literal_history_miss_still_reports_every_body_validation_error(copies, monkeypatch, capsys, fault):
     put_original(copies, 'opencode')
     if fault in ('shape', 'json'):
@@ -375,6 +381,11 @@ def test_literal_history_miss_still_reports_every_body_validation_error(copies, 
         copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), OC))
     elif fault == 'missing':
         copies.con.execute('DELETE FROM bodies WHERE key=?', (OC,))
+    elif fault == 'codec':
+        copies.con.execute('PRAGMA ignore_check_constraints=ON')
+        copies.con.execute("UPDATE bodies SET codec='unknown' WHERE key=?", (OC,))
+    elif fault == 'zlib':
+        copies.con.execute("UPDATE bodies SET body=x'00' WHERE key=?", (OC,))
     elif fault == 'version':
         copies.con.execute('UPDATE sessions SET archive_version=99 WHERE key=?', (OC,))
     else:
@@ -464,6 +475,222 @@ def test_history_conversation_reads_its_session_row_only_once(copies):
         assert len([q for q in queries if q.startswith('SELECT codec,body FROM bodies WHERE key=')]) == 1
     finally:
         con.close()
+
+
+def test_history_pipeline_decodes_off_reader_thread_and_releases_workers(copies, monkeypatch, capsys):
+    reads, old = [], h.stored_turns
+    owner = threading.get_ident()
+    def decoding(con, key, **kwargs):
+        reads.append((threading.get_ident(), con, key))
+        return old(con, key, **kwargs)
+    monkeypatch.setattr(h, 'stored_turns', decoding)
+    assert run_search(monkeypatch, '--grep', 'uniquely') == 0
+    out = capsys.readouterr().out
+    assert '0 live, 2 History, 0 full original' in out
+    assert sorted(key for _, _, key in reads) == sorted([CC, OC])
+    assert all(ident != owner and con is None for ident, con, _ in reads), reads
+    assert not any(t.name.startswith('oc-history-read') for t in threading.enumerate())
+
+
+def test_history_pipeline_uses_one_snapshot_for_row_and_body_during_wal_commit(copies, monkeypatch, capsys):
+    _, turns = h.stored_turns(copies.con, OC)
+    turns[0]['text'] = 'new committed replacement, not the admitted body'
+    raw = json.dumps(turns, ensure_ascii=False, separators=(',', ':')).encode()
+    committed, old = [], h.stored_turns
+    def decoding(con, key, **kwargs):
+        if key == OC and not committed:
+            writer = sqlite3.connect(h.oc_history_settings.load().archive_path)
+            try:
+                writer.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), OC))
+                writer.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), OC))
+                writer.commit()
+                committed.append(True)
+            finally:
+                writer.close()
+        return old(con, key, **kwargs)
+    monkeypatch.setattr(h, 'stored_turns', decoding)
+    assert run_search(monkeypatch, '--grep', 'uniquely archived steer', '--sid', OC) == 0
+    out = capsys.readouterr().out
+    assert committed == [True] and '#0 ' in out and '»uniquely archived steer«' in out
+    assert '0 live, 1 History, 0 full original' in out and 'could not be read' not in out
+    assert old(copies.con, OC)[1][0]['text'] == turns[0]['text']
+
+
+def test_history_pipeline_keeps_output_order_when_later_decode_finishes_first(copies, monkeypatch, capsys):
+    later, completed, old = threading.Event(), [], h.stored_turns
+    def decoding(con, key, **kwargs):
+        if key == OC:
+            assert later.wait(5), 'the second admitted body must be able to decode before the first finishes'
+        result = old(con, key, **kwargs)
+        completed.append(key)
+        if key == CC:
+            later.set()
+        return result
+    monkeypatch.setattr(h, 'stored_turns', decoding)
+    admitted = {s['id']: search.session_info(s) for s in C.archived_sessions(set())}
+    admitted[SID]['created'], admitted[EID]['created'] = 1, 2
+    args = argparse.Namespace(grep='uniquely', regex=False, case=False, tool=None, max_hits=60,
+                              per_session=5, crop=220, original=False)
+    search.cmd_search(copies.live, admitted, args)
+    out = capsys.readouterr().out
+    assert completed == [CC, OC]
+    assert out.index('▶ ' + SID) < out.index('▶ ' + EID)
+    assert '0 live, 2 History, 0 full original' in out
+    assert not any(t.name.startswith('oc-history-read') for t in threading.enumerate())
+
+
+def test_history_pipeline_drains_workers_when_a_renderer_raises(copies, monkeypatch):
+    def broken_fields(*args):
+        raise RuntimeError('synthetic renderer failure')
+    monkeypatch.setattr(search, 'fields', broken_fields)
+    with pytest.raises(RuntimeError, match='synthetic renderer failure'):
+        run_search(monkeypatch, '--grep', 'uniquely')
+    assert not any(t.name.startswith('oc-history-read') for t in threading.enumerate())
+
+
+def test_history_pipeline_bounds_prefetch_and_closes_an_abandoned_iterator(copies, monkeypatch):
+    opened, bodies, old = [], [], h.open_archive
+    owner = threading.get_ident()
+    def opening(path, **kwargs):
+        con = old(path, **kwargs)
+        opened.append(con)
+        def trace(sql):
+            if sql.startswith('SELECT codec,body'):
+                bodies.append(threading.get_ident())
+        con.set_trace_callback(trace)
+        return con
+    monkeypatch.setattr(h, 'open_archive', opening)
+    admitted = {SID: search.session_info(next(s for s in C.archived_sessions(set()) if s['id'] == SID))}
+    opened.clear()
+    # Repeated synthetic requests make the producer's bound observable before its first yield.
+    rows = search.messages(copies.live, [SID] * 160, 'uniquely', admitted=admitted, _decoded=True)
+    assert next(rows)[0] == SID
+    assert 1 < len(bodies) <= 64 and set(bodies) == {owner}
+    rows.close()
+    assert not any(t.name.startswith('oc-history-read') for t in threading.enumerate())
+    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+        opened[0].execute('SELECT 1')
+
+
+def test_history_pipeline_reports_all_late_failures_after_hit_cap(copies, monkeypatch, capsys):
+    keys = []
+    for suffix in ('late-a', 'late-b'):
+        sid = SID + suffix
+        info = json.loads(json.dumps(copies.sources.infos[0]))
+        info.update(id=sid, title='late unreadable synthetic conversation')
+        info['time'].update(created=MS + 100, updated=MS + 101)
+        copies.sources.infos.append(info)
+        copies.sources.messages[sid] = [{'id': 'late', 'type': 'user', 'text': 'uniquely late',
+                                         'time': {'created': MS + 100}}]
+        keys.append('opencode:' + sid)
+    assert h.archive(copies.con, h.Selection(sessions=set(keys)), sources=copies.sources,
+                     telemetry=copies.telemetry)['archived'] == 2
+    copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', ('wrong hash', keys[0]))
+    copies.con.execute('DELETE FROM bodies WHERE key=?', (keys[1],))
+    assert run_search(monkeypatch, '--grep', 'uniquely', '--max-hits', '1') == 0
+    out = capsys.readouterr().out
+    assert '1 hit(s) shown' in out and 'stopped at --max-hits 1' in out
+    assert '2 conversation(s) could not be read' in out and out.index(keys[0]) < out.index(keys[1])
+    assert 'body-corrupt' in out and 'body-missing' in out
+    assert 'out of 2 session(s) searched: 0 live, 2 History, 0 full original' in out
+
+
+@pytest.mark.parametrize('count', [40, 160])
+def test_history_pipeline_batches_transport_without_coalescing_results(copies, monkeypatch, count):
+    from concurrent.futures import ThreadPoolExecutor
+    batches = []
+    class CountingPool(ThreadPoolExecutor):
+        def submit(self, fn, reads):
+            batches.append(len(reads))
+            return super().submit(fn, reads)
+    monkeypatch.setattr(search, '_history_executor', lambda: CountingPool(max_workers=4))
+    monkeypatch.setattr(search, '_HISTORY_BATCH_SIZE', 16)
+    admitted = {SID: search.session_info(next(s for s in C.archived_sessions(set()) if s['id'] == SID))}
+    accounting = search._accounting()
+    rows = list(search.messages(copies.live, [SID] * count, 'uniquely', admitted=admitted,
+                                accounting=accounting, _decoded=True))
+    assert batches == [16] * (count // 16) + ([count % 16] if count % 16 else [])
+    assert accounting['copies']['History'] == count and accounting['failed'] == []
+    assert len([r for r in rows if r[1] == 0]) == count
+
+
+def test_history_pipeline_transport_failure_reports_each_key_and_still_cleans_up(copies, monkeypatch, capsys):
+    closed = []
+    class BrokenPool:
+        def submit(self, *args):
+            raise OSError('synthetic process transport failure')
+        def shutdown(self, *, wait):
+            closed.append(wait)
+    monkeypatch.setattr(search, '_history_executor', BrokenPool)
+    assert run_search(monkeypatch, '--grep', 'uniquely') == 0
+    out = capsys.readouterr().out
+    assert '2 conversation(s) could not be read' in out and 'out of 0 session(s) searched' in out
+    assert CC in out and OC in out and 'synthetic process transport failure' in out
+    assert closed == [True]
+
+
+def test_history_pipeline_transfers_only_needed_columns_but_returns_complete_rows(copies, monkeypatch, capsys):
+    from concurrent.futures import Future
+    expected = {r['key']: dict(r) for r in copies.con.execute('SELECT * FROM sessions')}
+    transferred, returned, old_copy, old_result = [], [], C._history_copy, Future.set_result
+    def reading(sid, key, row, *args, **kwargs):
+        if '_stored' in kwargs:
+            transferred.append(set(row))
+        return old_copy(sid, key, row, *args, **kwargs)
+    def finishing(self, value):
+        if isinstance(value, dict) and value.get('copy') == 'History':
+            returned.append(value['row'])
+        return old_result(self, value)
+    monkeypatch.setattr(C, '_history_copy', reading)
+    monkeypatch.setattr(Future, 'set_result', finishing)
+    assert run_search(monkeypatch, '--grep', 'uniquely') == 0
+    assert '0 live, 2 History, 0 full original' in capsys.readouterr().out
+    assert len(transferred) == len(returned) == 2
+    assert all('source_json' not in columns and 'turn_facts_json' not in columns for columns in transferred)
+    assert all(row == expected[row['key']] for row in returned)
+    assert C.conversation(SID)['row'] == expected[OC]
+    assert dict(h.stored_turns(copies.con, OC)[0]) == expected[OC]
+
+
+def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_cleanup(copies):
+    home = copies.tmp / 'spawn-home'
+    home.mkdir()
+    db = home / '.local/share/opencode/opencode.db'
+    db.parent.mkdir(parents=True)
+    con = sqlite3.connect(db)
+    con.executescript('CREATE TABLE session_v2 (id,title,agent,parent_id,time_created,time_updated);'
+                      'CREATE TABLE session_message (id,session_id,type,seq,time_created,data);')
+    con.close()
+    hooks = copies.tmp / 'spawn-hooks'
+    hooks.mkdir()
+    (hooks / 'sitecustomize.py').write_text(
+        "import atexit, json, multiprocessing, os, sys\nfrom pathlib import Path\n"
+        "if sys.argv[0].endswith('oc_search.py'):\n"
+        "    atexit.register(lambda: Path(os.environ['OC_U5_TEST_DRAIN']).write_text("
+        "json.dumps({'active_workers': len(multiprocessing.active_children())})))\n")
+    env = {**os.environ, 'HOME': str(home), 'PYTHONPATH': str(hooks),
+           'OC_TELEMETRY_DIR': str(home / 'telemetry'), 'OC_STREAM_NATIVE_ROOT': str(home / 'native'),
+           'OC_CLAUDE_HOST_SOCKET': str(home / 'absent.sock'), 'OC_SCRATCH': str(home / 'scratch'),
+           'WORKFLOWY_NEXUS_CONFIG': str(home / 'nexus-config.json'),
+           'XDG_CONFIG_HOME': str(home / 'config'), 'XDG_STATE_HOME': str(home / 'state'),
+           'XDG_CACHE_HOME': str(home / 'cache'), 'XDG_DATA_HOME': str(home / 'data'),
+           'XDG_RUNTIME_DIR': str(home / 'runtime'), 'TMPDIR': str(home), 'TMP': str(home), 'TEMP': str(home)}
+    (home / 'nexus-config.json').write_text('{}\n')
+    for name in ('healthy', 'corrupt'):
+        if name == 'corrupt':
+            copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', ('wrong hash', OC))
+        drain = home / (name + '-drain.json')
+        result = subprocess.run(['bash', str(Path(__file__).with_name('oc.sh')), 'search', '--grep', 'uniquely',
+                                 '--max-hits', '1'], env={**env, 'OC_U5_TEST_DRAIN': str(drain)},
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        assert result.returncode == 0, result.stdout
+        assert 'user (queued)' in result.stdout and '· History\n' in result.stdout
+        assert 'no thinking or tool outputs' in result.stdout
+        assert ('0 live, 2 History, 0 full original' if name == 'healthy' else
+                '0 live, 1 History, 0 full original') in result.stdout
+        if name == 'corrupt':
+            assert OC in result.stdout and 'body-corrupt' in result.stdout and 'not searched.' in result.stdout
+        assert json.loads(drain.read_text()) == {'active_workers': 0}
 
 
 def test_exact_history_peek_hydrates_only_its_selected_metadata(copies, monkeypatch):

@@ -166,9 +166,11 @@ def matcher(args: argparse.Namespace):
 
 
 def claude_rows(sid: str, *, original=False, _decoded=False, **kwargs):
-    """One shared copy read; renderers may retain existing message dicts, while default rows stay JSON text."""
+    """One shared copy read; private workers may defer it, while ordinary/default rows stay JSON text."""
     from oc_claude_view import conversation
     read = conversation(sid, original=original, **kwargs)
+    if not isinstance(read, dict):
+        return read, None
     return read, [(m['type'], (m.get('time') or {}).get('created') or 0,
                    m if _decoded else json.dumps(m, separators=(',', ':')))
                   for m in read['messages']]
@@ -197,19 +199,103 @@ def _accounting():
     return {'copies': collections.Counter(), 'failed': [], 'older': 0}
 
 
+def _history_executor():
+    """Transient CPU workers, started cleanly without inheriting either SQLite connection."""
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    return ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context('spawn'))
+
+
+_HISTORY_BATCH_SIZE = 16
+_HISTORY_PENDING = 64
+
+
+def _history_batch(reads):
+    """Amortize process transport, keeping each existing router continuation and failure separate."""
+    out = []
+    for call, args, kwargs in reads:
+        try:
+            out.append(call(*args, **kwargs))
+        except Exception as error:
+            out.append(error)
+    return out
+
+
 def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *, admitted=None, original=False,
              _history=_UNSET, accounting=None, _decoded=False):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
     Literal searches prefilter JSON text before parsing searchable rows, without changing positions.
     History still validates each whole admitted body once; proven misses skip only unrendered work.
-    Private renderers keep already-shaped dicts and match their fields directly; default JSON rows stay compatible."""
+    Private literal renderers batch bounded snapshot-acquired bodies through the same router continuation.
+    SQLite stays on this thread; results/errors are consumed in admission order and workers always drain.
+    Default JSON rows, original reads and nonliteral callers keep their synchronous behavior."""
+    from concurrent.futures import Future
     import oc_history as history
     import oc_history_settings
     from oc_claude_view import conversation, CopyUnavailable
     settings = oc_history_settings.load()
     owned = _history is _UNSET
     archive = None
+    pool = None
+    pending = collections.deque()
+    queued = []
+    parallel = _decoded and prefilter is not None and not original
     accounting = accounting if accounting is not None else _accounting()
+    def flush():
+        nonlocal pool
+        if not queued:
+            return
+        batch = queued[:]
+        queued.clear()
+        try:
+            if pool is None:
+                pool = _history_executor()
+            completed = pool.submit(_history_batch, [(call, args, kw) for _, call, args, kw, _ in batch])
+        except Exception as error:
+            for future, _, _, _, _ in batch:
+                future.set_exception(CopyUnavailable(f'History unavailable: {error}'))
+            return
+        def deliver(done):
+            try:
+                outcomes = done.result()
+            except BaseException as error:
+                for future, _, _, _, _ in batch:
+                    future.set_exception(CopyUnavailable(f'History unavailable: {error}'))
+            else:
+                for (future, _, _, _, complete), outcome in zip(batch, outcomes):
+                    if isinstance(outcome, Exception):
+                        future.set_exception(outcome)
+                    else:
+                        if complete is not None:
+                            outcome['row'] = complete
+                        future.set_result(outcome)
+        completed.add_done_callback(deliver)
+    def submit(call, *args, _complete_row=None, **kw):
+        future = Future()
+        queued.append((future, call, args, kw, _complete_row))
+        if len(queued) >= _HISTORY_BATCH_SIZE:
+            flush()
+        return future
+    def receive(sid, read, rows):
+        session = (admitted or {}).get(sid, {})
+        try:
+            if isinstance(read, Exception):
+                raise read
+            if isinstance(read, Future):
+                read = read.result()
+                rows = [(m['type'], (m.get('time') or {}).get('created') or 0, m) for m in read['messages']]
+        except (CopyUnavailable, OSError, sqlite3.Error) as error:
+            key = ('claude:' if sid.startswith('cc-') else 'opencode:') + sid
+            accounting['failed'].append(f'{key}: {error}')
+            return
+        session['copy'] = read['copy']
+        session['copy_label'] = read['label']
+        accounting['copies'][read['copy']] += 1
+        if read['copy'] == 'History' and read['row']['archive_version'] < 3:
+            accounting['older'] += 1
+        for pos, (mtype, created, data) in enumerate(rows):
+            if isinstance(data, dict) or prefilter is None or '\\u' in data or re.search(re.escape(prefilter), data, re.IGNORECASE):
+                yield sid, pos, mtype, created, data
     try:
         try:
             archive = history.open_archive(settings.archive_path, readonly=True) if owned else _history
@@ -224,31 +310,45 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
             try:
                 if sid.startswith('cc-'):
                     read, rows = claude_rows(sid, original=original, _history=archive, _settings=settings,
-                                             _prefilter=prefilter, _decoded=_decoded)
+                                             _prefilter=prefilter, _decoded=_decoded,
+                                             _submit=submit if parallel else None)
                 elif session.get('history'):
                     read = conversation(sid, original=original, _history=archive, _settings=settings, _live=False,
-                                        _prefilter=prefilter)
-                    rows = [(m['type'], (m.get('time') or {}).get('created') or 0,
-                             m if _decoded else json.dumps(m, separators=(',', ':'))) for m in read['messages']]
+                                        _prefilter=prefilter, _submit=submit if parallel else None)
+                    rows = None if isinstance(read, Future) else [
+                        (m['type'], (m.get('time') or {}).get('created') or 0,
+                         m if _decoded else json.dumps(m, separators=(',', ':'))) for m in read['messages']]
                 else:
                     rows = con.execute('SELECT type,time_created,data FROM session_message WHERE session_id=? '
                                        'ORDER BY seq,time_created,id', (sid,)).fetchall()
                     read = {'copy': 'live', 'label': 'live', 'row': None}
             except (CopyUnavailable, OSError, sqlite3.Error) as error:
-                key = ('claude:' if sid.startswith('cc-') else 'opencode:') + sid
-                accounting['failed'].append(f'{key}: {error}')
-                continue
-            session['copy'] = read['copy']
-            session['copy_label'] = read['label']
-            accounting['copies'][read['copy']] += 1
-            if read['copy'] == 'History' and read['row']['archive_version'] < 3:
-                accounting['older'] += 1
-            for pos, (mtype, created, data) in enumerate(rows):
-                if isinstance(data, dict) or prefilter is None or '\\u' in data or re.search(re.escape(prefilter), data, re.IGNORECASE):
-                    yield sid, pos, mtype, created, data
+                read, rows = error, None
+            pending.append((sid, read, rows))
+            if not isinstance(read, Future):
+                # Do not buffer live SQL/native bodies behind further reads.
+                flush()
+                while pending:
+                    yield from receive(*pending.popleft())
+            elif len(pending) >= _HISTORY_PENDING:
+                flush()
+                # Free a whole transport batch, not one slot: one-at-a-time draining would turn
+                # every subsequent submission back into a single-item process message.
+                for _ in range(min(_HISTORY_BATCH_SIZE, len(pending))):
+                    yield from receive(*pending.popleft())
+        flush()
+        while pending:
+            yield from receive(*pending.popleft())
     finally:
-        if owned and archive is not None:
-            archive.close()
+        try:
+            try:
+                flush()
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
+        finally:
+            if owned and archive is not None:
+                archive.close()
 
 
 def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool, *, original=False, _history=_UNSET,
@@ -352,7 +452,7 @@ def footer(sid: str, hits: int, args: argparse.Namespace, copy='live') -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search live and History-only main conversations with id-prefix metadata narrowing, one read snapshot per SQLite store and the shared validated-copy router; proven literal misses skip only unrendered work, never validation or accounting. Text/tools name copies and omissions; --original reads one verified original per admitted non-live conversation. No restore, index or cache.,
+#   comment=Search live and History-only main conversations with id-prefix metadata narrowing and one read snapshot per SQLite store. Literal History reads batch bounded transport to transient workers through the shared router and decoder; SQLite acquisition stays on the reader and outputs/failures stay ordered. Every body is fully validated; text/tools name copies and omissions and --original stays synchronous. No restore or persistent store index or cache.,
 # ]
 def main() -> int:
     """Search admitted sessions in one read snapshot per SQLite store, with complete copy accounting."""

@@ -430,15 +430,18 @@ _UNSET = object()
 #   id=oc-claude-view@conversation,
 #   slice_labels=opc-basic,opc-claude-seats,opc-history,
 #   kind=ast,
-#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Search shares one connection and row; fast literal narrowing rechecks Unicode case equivalents and never skips body validation. Proven misses avoid only unrendered mapping and label stats; ordinary reads and emitted labels keep all copy limits/reasons. No index or cache.,
+#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Literal search hands snapshot-acquired bytes and needed columns to the same History continuation in bounded transient workers, retaining the complete row on the reader for the returned result. All validation and ordered accounting remain; proven misses skip only unrendered mapping and label stats. No persistent store index or cache.,
 # ]
-def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True, _prefilter=None):
+def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True, _prefilter=None, _submit=None):
     """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
 
     Search supplies its one read-only History connection and skips OpenCode's API for SQL-live sessions.
     Ordinary callers use only sid and original. A failed partial live read is discarded, never merged.
     Its private literal-miss path returns no matches, but only after full body validation; no block can
     use that path's unrendered label. Regex, case-sensitive, original and ordinary reads keep the full path.
+    A private submitter can finish a literal search read off-reader, after this reader acquires its row/body
+    from the same snapshot. Only validation/label columns cross the worker boundary; the submitter restores
+    the complete acquired row on its result. Ordinary callers still receive the complete synchronous result.
     """
     sid = sid.split(':', 1)[1] if sid.startswith(('claude:', 'opencode:')) else sid
     key = ('claude:' if is_claude_id(sid) else 'opencode:') + sid
@@ -474,6 +477,32 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
         row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
         if row is None:
             raise CopyUnavailable('; '.join(notes + [f'History: {key}: not-archived', 'full original: no History row']))
+        if _submit is not None and not original:
+            stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
+            complete = dict(row)
+            needed = {k: complete[k] for k in ('key', 'backend', 'created_at', 'pruned_at', 'archive_version',
+                                               'notes_json', 'body_sha256', 'turns')}
+            return _submit(_history_copy, sid, key, needed, settings, notes, _prefilter=_prefilter,
+                           _stored=dict(stored) if stored is not None else None, _complete_row=complete)
+        return _history_copy(sid, key, row, settings, notes, original=original, _prefilter=_prefilter, _history=con)
+    except CopyUnavailable:
+        raise
+    except Exception as error:
+        raise CopyUnavailable('; '.join(notes + [f'History unavailable: {error}'])) from None
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def _history_copy(sid, key, row, settings, notes, *, original=False, _prefilter=None, _history=None, _stored=_UNSET):
+    """The router's one History continuation, synchronous or handed off with snapshot-acquired bytes.
+
+    Workers receive only ordinary row/body values, never a SQLite connection. stored_turns remains the
+    only decoder and validator; full originals and all ordinary readers keep the synchronous route.
+    """
+    import oc_history as history
+    body_args = {} if _stored is _UNSET else {'_stored': _stored}
+    try:
         turns, body_error, misses = None, None, []
         def inspect_text(raw):
             """Prove only safe JSON-text misses; all body validation still follows in stored_turns."""
@@ -496,8 +525,8 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
                 misses.append(False)
         if not original:
             try:
-                row, turns = history.stored_turns(con, key, _row=row,
-                    _inspect_text=inspect_text if _prefilter is not None else None)
+                row, turns = history.stored_turns(_history, key, _row=row,
+                    _inspect_text=inspect_text if _prefilter is not None else None, **body_args)
             except history.BodyUnreadable as error:
                 body_error = error
             if body_error is None and misses and misses[0]:
@@ -531,7 +560,7 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
             if body_error is not None:
                 raise body_error
             if original:
-                row, turns = history.stored_turns(con, key, _row=row)
+                row, turns = history.stored_turns(_history, key, _row=row)
         except history.BodyUnreadable as error:
             raise CopyUnavailable('; '.join(notes + [f'History: {key}: {error.reason}',
                                   'full original: ' + ('on disk (--original)' if exists else 'none')])) from None
@@ -550,9 +579,6 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
         raise
     except Exception as error:
         raise CopyUnavailable('; '.join(notes + [f'History unavailable: {error}'])) from None
-    finally:
-        if owned and con is not None:
-            con.close()
 
 
 def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _prefix=False):

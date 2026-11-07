@@ -1548,17 +1548,21 @@ class BodyUnreadable(ValueError):
         super().__init__(reason)
 
 
-def stored_turns(con, key, *, _row=None, _inspect_text=None):
+_UNSET_BODY = object()
+
+
+def stored_turns(con, key, *, _row=None, _inspect_text=None, _stored=_UNSET_BODY):
     """Return the row and validated turns through the one decoder, with every verifier check intact.
 
     The router may reuse its row from the same read transaction and inspect the hash-checked JSON text
     before parsing to narrow later search work. Neither private seam skips parsing, shape or count checks,
-    and the returned row/turns are unchanged, including on a literal miss.
+    and the returned row/turns are unchanged, including on a literal miss. Search may hand off a row and
+    compressed body acquired on its one read snapshot; this same decoder still performs every check.
     """
     row = _row if _row is not None else con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
     if row is None:
         raise BodyUnreadable('not-archived')
-    stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
+    stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone() if _stored is _UNSET_BODY else _stored
     if stored is None:
         raise BodyUnreadable('body-missing')
     if type(row['archive_version']) is not int or not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
