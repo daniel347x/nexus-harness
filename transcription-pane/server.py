@@ -3565,7 +3565,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item accepts View keys and optional since part-count deltas without changing full replies; POST cue caches a short text by synthesis voice, POST audio caches one part, and settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
+    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item keeps View keys and optional since deltas; POST audio optionally pins captured createdAt/sourceHash through the existing store while old unpinned callers and MP3 headers remain compatible. POST cue caches short text by synthesis voice; settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -3653,9 +3653,14 @@ class Handler(BaseHTTPRequestHandler):
                     return fail(400, "schema", "cue needs exactly schemaVersion and text (at most 240 characters)")
                 data, cached, seconds = store.cue(body["text"])
             else:
-                if set(body) != {"schemaVersion", "id", "chunk"}:
-                    return fail(400, "schema", "audio needs exactly schemaVersion, id and chunk")
-                data, cached, seconds = store.audio(body["id"], body["chunk"])
+                if set(body) - {"schemaVersion", "id", "chunk", "generation"} or not {"id", "chunk"} <= set(body):
+                    return fail(400, "schema", "audio needs schemaVersion, id, chunk and optional generation")
+                if "generation" in body:
+                    if not isinstance(body["generation"], dict):
+                        return fail(400, "schema", "audio generation needs createdAt and sourceHash")
+                    data, cached, seconds = store.audio(body["id"], body["chunk"], generation=body["generation"])
+                else:
+                    data, cached, seconds = store.audio(body["id"], body["chunk"])
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.send_header("Content-Length", str(len(data)))

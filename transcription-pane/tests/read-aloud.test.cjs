@@ -204,7 +204,7 @@ test('an item key carries the backend, conversation, message and part, defaultin
 
 // The pop-over's speed control over a minimal fake page: just enough DOM for open(), an Audio stub that records its
 // rates, and a fetch that answers a saved reading, so the select is exercised as the user's tap reaches it.
-function fakePage() {
+function fakePage({ duration = 3 } = {}) {
   class Node {
     constructor(tag) {
       this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
@@ -225,9 +225,10 @@ function fakePage() {
   }
   const audios = [];
   class Audio {
-    constructor() { this.src = ''; this.readyState = 1; this.duration = 3; this.currentTime = 0; this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
-    play() { return Promise.resolve(); }
-    pause() {}
+    constructor() { this.src = ''; this.readyState = 1; this.duration = duration; this.currentTime = 0; this.paused = true; this.ended = false;
+      this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
+    play() { this.paused = false; this.ended = false; this.onplay?.(); return Promise.resolve(); }
+    pause() { this.paused = true; this.onpause?.(); }
     removeAttribute() { this.src = ''; }
     load() {}
     addEventListener() {}
@@ -788,9 +789,9 @@ function pipeline({ fail = null, fullReplies = false, spoken = k => 'SPOKEN ' + 
   return { fetch, calls, requests, systems, posts, gets, audio, wires, hold, holdSave, replace, item };
 }
 
-function bootWith(fetch, page = null) {
+function bootWith(fetch, page = null, overrides = {}) {
   const context = { btoa, fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval,
-    setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or' }) };
+    setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or' }), ...overrides };
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   return { api: context.opcReadAloud, page, store: context.localStorage };
@@ -1128,6 +1129,179 @@ test('U58 S8: cancelling a held save keeps the last-good published prefix and ca
     assert.equal(playedEnd, 0);
     assert.deepEqual(p.posts.map(post => post.segment), [0, 1]); // no additional rewrite/save after cancellation
   } finally { release(); f.api.close(); }
+});
+
+// Drive the real outer Auto-play handler, including its no-next immediate mark and its next-available countdown.
+// Only time and the page's marks/next operations are inert; view.ended is deliberately never replaced.
+function autoPolicyRig(fetch, page, hasNext, overrides = {}) {
+  const intervals = new Map(), marks = [];
+  let serial = 0;
+  const f = bootWith(fetch, page, {
+    setInterval(fn, ms) { const id = ++serial; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    ...overrides,
+  });
+  f.store.setItem('pane_read_aloud_autoplay_v1', 'on');
+  const next = { state: () => ({ next: hasNext, more: hasNext ? 1 : 0 }),
+    go: async ({ markCurrent }) => { marks.push(markCurrent); return hasNext ? 'Next reply opened' : 'All read'; } };
+  const countdown = () => page.body.querySelector('.ra-countdown');
+  const advance = async () => {
+    for (let second = 0; second < 6; second++) {
+      for (const [id, timer] of [...intervals]) if (intervals.has(id)) timer.fn();
+      await settle();
+    }
+  };
+  return { ...f, next, marks, countdown, advance, intervals };
+}
+function endPageAudio(audio) {
+  audio.currentTime = audio.duration; audio.paused = true; audio.ended = true; audio.onended();
+}
+
+for (const hasNext of [false, true]) for (const outcome of ['failure', 'cancel']) {
+  for (const schedule of ['before-end', 'pending-switch', 'resumed-hold', 'end-hold']) {
+    test('U58 W1: ' + outcome + ' ' + schedule + ' preserves partial playback without Auto-play ' + (hasNext ? 'countdown/advance' : 'immediate mark'), async () => {
+      const segment = ['pending-switch', 'resumed-hold'].includes(schedule) ? 2 : 1;
+      const p = pipeline({ saveError: outcome === 'failure' ? { segment, status: 503, message: 'Saved pass unavailable' } : null });
+      const releaseSave = p.holdSave(segment), releasePass = schedule === 'resumed-hold' ? p.hold(1) : null;
+      let releaseAudio;
+      const fetch = (url, init) => {
+        if (String(url) === '/api/read-aloud/audio' && JSON.parse(init.body).chunk === 1 && schedule === 'pending-switch')
+          return new Promise(resolve => { releaseAudio = () => resolve(p.fetch(url, init)); });
+        return p.fetch(url, init);
+      };
+      const page = fakePage(), f = autoPolicyRig(fetch, page, hasNext);
+      const view = f.api.open({ doc: page.doc, ...SPEC, next: f.next });
+      try {
+        await until(() => view.player?.playing);
+        const seen = []; view.job.replies.add(reply => seen.push(reply.item.text));
+        if (schedule === 'resumed-hold') {
+          endPageAudio(view.audio); assert.equal(view.player.playing, true, 'a playing hold');
+          releasePass();
+        }
+        await until(() => p.posts.length === segment + 1 && (schedule !== 'resumed-hold' || view.player.index === 1));
+        const prefix = view.item.text, player = view.player, source = view.audio.src, publications = seen.length;
+        if (schedule === 'pending-switch') { view.player.jump(1); await until(() => !!releaseAudio); }
+        if (schedule === 'end-hold') { endPageAudio(view.audio); assert.equal(view.player.playing, true, 'end before failure is held'); }
+        if (outcome === 'cancel') page.body.querySelector('.ra-cancel').onclick();
+        releaseSave();
+        await assert.rejects(view.job.promise, outcome === 'cancel' ? /Cancelled/ : /Saved pass unavailable/);
+        await settle();
+        assert.equal(view.player, player);
+        assert.equal(view.audio.src, source, 'failure does not discard the available audio');
+        if (['before-end', 'resumed-hold'].includes(schedule)) {
+          assert.equal(view.audio.paused, false, 'already playing audio is not silenced');
+          assert.equal(view.player.playing, true);
+        }
+        if (schedule === 'pending-switch') { releaseAudio(); await settle(); assert.equal(view.player.index, 1); }
+        if (schedule !== 'end-hold') endPageAudio(view.audio);
+        await settle();
+        assert.deepEqual(f.marks, [], 'a later partial end cannot reach go({markCurrent:true})');
+        assert.equal(f.countdown().hidden, true, 'a partial end cannot even become countdown-eligible');
+        await f.advance();
+        assert.deepEqual(f.marks, []);
+        assert.equal(view.item.text, prefix); assert.equal(view.job.reply.item.text, prefix);
+        assert.equal(copiedText(page, view), prefix);
+        assert.equal(seen.length, publications, 'no later publication after failure');
+        assert.equal(view.player.more, false);
+        const jobStatus = page.body.querySelector('.ra-job').textContent;
+        assert.match(jobStatus, outcome === 'cancel' ? /Cancelled/ : /Saved pass unavailable/);
+        view.player.restart(); await settle();
+        assert.equal(view.audio.paused, false, 'available partial audio can be replayed');
+        for (let i = 0; i < view.player.chunks; i++) { endPageAudio(view.audio); await settle(); }
+        assert.deepEqual(f.marks, []); assert.equal(f.countdown().hidden, true);
+        assert.match(page.body.querySelector('.ra-state').textContent, /part|available/i, 'partial end is not labelled successful completion');
+        assert.equal(page.body.querySelector('.ra-job').textContent, jobStatus);
+        assert.equal(copiedText(page, view), prefix);
+        // Explicit commands keep their own authority, even on the same failed partial reading.
+        page.body.querySelector('.ra-next-unread').onclick(); await settle();
+        assert.deepEqual(f.marks, [false]);
+        page.body.querySelector('.ra-read-next').onclick(); await settle();
+        assert.deepEqual(f.marks, [false, true]);
+      } finally { releasePass?.(); releaseSave(); releaseAudio?.(); f.api.close(); }
+    });
+  }
+}
+
+for (const hasNext of [false, true]) for (const held of [false, true]) {
+  test('U58 W1 control: successful ' + (held ? 'coherent hold' : 'saved complete playback') + ' retains Auto-play ' + (hasNext ? 'countdown' : 'immediate mark'), async () => {
+    const p = pipeline(), page = fakePage(), release = held ? p.hold(1) : null;
+    if (!held) { p.replace({ text: 'Complete saved words.', sourceHash: 'a'.repeat(64) }); }
+    const f = autoPolicyRig(p.fetch, page, hasNext), view = f.api.open({ doc: page.doc, ...SPEC, next: f.next });
+    try {
+      await until(() => view.player?.playing);
+      if (held) {
+        endPageAudio(view.audio); assert.equal(f.countdown().hidden, true); assert.deepEqual(f.marks, []);
+        release(); await view.job.promise; await settle();
+        for (let i = view.player.index; i < view.player.chunks; i++) { endPageAudio(view.audio); await settle(); }
+      } else endPageAudio(view.audio);
+      await settle();
+      assert.equal(f.countdown().hidden, !hasNext);
+      if (hasNext) { assert.deepEqual(f.marks, []); await f.advance(); }
+      assert.deepEqual(f.marks, [true]);
+    } finally { release?.(); f.api.close(); }
+  });
+}
+
+for (const hasNext of [false, true]) test('U58 W2: captured open player rejects an evicted replacement and cannot Auto-play ' + (hasNext ? 'countdown/advance' : 'mark'), async () => {
+  const chunks = Array.from({ length: 14 }, (_, index) => ({ index, text: 'Captured words ' + index + '.', chars: 18, seconds: 20 }));
+  const item = { id: 'captured-item', createdAt: 100, sourceHash: 'a'.repeat(64), text: chunks.map(c => c.text).join('\n\n'), chunks, complete: true };
+  let serverCreatedAt = 100;
+  const requests = [], created = [], revoked = [], gets = [];
+  const fetch = async (url, init = {}) => {
+    if (String(url).startsWith('/api/read-aloud/item?')) { gets.push(String(url)); return { ok: true, json: async () => ({ found: true, item: plain(item), config: { configured: true } }) }; }
+    assert.equal(String(url), '/api/read-aloud/audio', 'no replacement lookup, save or automatic regeneration');
+    const body = JSON.parse(init.body); requests.push(body);
+    if (body.generation && body.generation.createdAt !== serverCreatedAt)
+      return { ok: false, status: 409, json: async () => ({ status: 'replaced', error: 'This result was regenerated meanwhile; what was already loaded stays in this player' }) };
+    return { ok: true, blob: async () => ({ chunk: body.chunk, generation: serverCreatedAt }), headers: { get: () => serverCreatedAt === 100 ? '20' : '5' } };
+  };
+  const page = fakePage({ duration: 60 }), f = autoPolicyRig(fetch, page, hasNext, {
+    URL: { createObjectURL(blob) { const url = 'blob:captured-' + created.length; created.push({ url, ...blob }); return url; },
+      revokeObjectURL(url) { revoked.push(url); } },
+  });
+  const view = f.api.open({ doc: page.doc, ...SPEC, next: f.next });
+  try {
+    await until(() => view.player?.playing);
+    for (let i = 1; i < 14; i++) { endPageAudio(view.audio); await settle(); assert.equal(view.player.index, i); }
+    assert.ok(revoked.includes(created[0].url), 'part zero was evicted beyond eight earlier parts');
+    assert.equal(view.player.startOf(1), 60); const timeline = view.player.startOf(13);
+    const before = created.length, text = copiedText(page, view);
+    serverCreatedAt = 101; // same sourceHash and id, replacement committed on the other device before seeking
+    view.player.seek(50); await settle();
+    assert.equal(created.length, before, 'no replacement URL under captured words');
+    assert.ok(created.every(entry => entry.generation === 100));
+    assert.match(page.body.querySelector('.ra-state').textContent, /regenerated meanwhile/);
+    assert.equal(view.item.text, text); assert.equal(copiedText(page, view), text);
+    assert.equal(view.player.startOf(1), 60); assert.equal(view.player.startOf(13), timeline);
+    assert.deepEqual(requests.at(-1).generation, { createdAt: 100, sourceHash: 'a'.repeat(64) });
+    assert.equal(view.audio.paused, true); assert.deepEqual(f.marks, []); assert.equal(f.countdown().hidden, true);
+    view.player.jump(13); await settle(); assert.equal(view.audio.paused, false, 'last-good retained audio remains usable');
+    endPageAudio(view.audio); await settle(); await f.advance();
+    assert.deepEqual(f.marks, []); assert.equal(f.countdown().hidden, true);
+    assert.equal(copiedText(page, view), text); assert.equal(gets.length, 1, 'no GET precheck or silent adoption');
+  } finally { f.api.close(); }
+});
+
+test('U58 W2 compatibility: preparation and the fixed Auto-play cue remain old unpinned audio callers', async () => {
+  const p = pipeline(), requests = [], page = fakePage();
+  p.replace({ sourceHash: 'a'.repeat(64) });
+  const fetch = (url, init) => {
+    if (String(url) === '/api/read-aloud/audio') requests.push(JSON.parse(init.body));
+    return p.fetch(url, init);
+  };
+  const f = autoPolicyRig(fetch, page, true), prepared = f.api.prepare({ ...SPEC, text: 'A saved reply.' });
+  await prepared.done;
+  assert.deepEqual(requests, [{ schemaVersion: 1, id: 'item-1', chunk: 0 }], 'preparation only warms the existing server cache');
+  const view = f.api.open({ doc: page.doc, ...SPEC, next: f.next });
+  try {
+    await until(() => view.player?.playing);
+    assert.deepEqual(requests[1].generation, { createdAt: view.item.createdAt, sourceHash: view.item.sourceHash });
+    endPageAudio(view.audio); await settle();
+    assert.equal(f.countdown().hidden, false);
+    assert.deepEqual(requests.at(-1), { schemaVersion: 1, id: 'item-1', chunk: 0 }, 'the legacy fixed cue has no captured reading to pin');
+    assert.equal(p.posts.length, 0, 'no save or rewrite was needed');
+    assert.deepEqual(f.marks, [], 'warming and the cue do not mark');
+  } finally { prepared.cancel(); f.api.close(); }
 });
 
 test('U58 S8: a newer open fences an older held save; regeneration replaces the same sheet without late old audio', async () => {

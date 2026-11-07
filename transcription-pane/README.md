@@ -3033,7 +3033,10 @@ and read by ElevenLabs in a pop-over player.
   exactly as ✓ Read & next does (that reply marked read, the next unread by the same rule and notice; with none left it
   marks it read and says "All read" at once, and stops). Only a genuine end counts (`createPlayer` `view.ended`: the last
   part ending while playing, or a playing hold meeting a complete rewrite): a pause, ⏮ or a block tap during the
-  countdown, a skip or seek past the end, closing, ↻ Regenerate and a failed or cancelled rewrite never mark or advance;
+  countdown, a skip or seek past the end, closing, ↻ Regenerate and a failed or cancelled rewrite never mark or advance.
+  Failure or Cancel received before the saved prefix ends, during a pending switch or after a playing hold keeps that
+  generation partial on later ends and replay: already playing audio can finish and available blocks/Copy still work,
+  but neither an automatic read mark nor a countdown is created;
   Cancel, either button or switching it off stops the countdown. It acts only where the two buttons show, in the same
   unlocked audio element (no new tap needed).
 - **Pre-fetching, one reply ahead** (so ✓ Read & next, Next unread and Auto-play start at once): once a reading is under
@@ -3058,8 +3061,12 @@ and read by ElevenLabs in a pop-over player.
   tapping a block or ⏮ resumes it. Existing saved readings keep their old, possibly coarser parts; **↻ Regenerate**
   gives them the new blocks and headings. The page keeps at most eight earlier audio parts plus the audible part,
   pending switch target and one-part prefetch. Older MP3 URLs are revoked, not their measured times or server audio;
-  seeking back refetches that exact part without losing its known place on the full timeline. Late obsolete loads
-  cannot take playback or accumulate URLs; closing releases the remaining player URLs.
+  seeking back refetches that captured generation's part without losing its known place on the full timeline. If the
+  same reading was regenerated on the other device, retained matching audio remains playable; an unavailable old part
+  reports that the result was replaced, keeps the last-good words and never substitutes replacement speech under old
+  words/times or automatically regenerates. A failed refill cannot make the retained tail count as a completed reading.
+  Deleted old MP3s are not retained on the server. Late obsolete loads cannot take playback or accumulate URLs;
+  closing releases the remaining player URLs.
 - **The rewrite is Refine's call** (`refine-core.js`: provider, model, key, thinking, output cap, retry, Anthropic prompt
   caching under its own cache key `read-aloud:<backend>:<conversation>`), with the desktop editor's own Refine settings
   (`opcRefineSettings` in `app.js`; the phone uses its own) and the same whole/budgeted history choice. **Context:** the
@@ -3159,6 +3166,13 @@ and read by ElevenLabs in a pop-over player.
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
     its fixed key are unchanged; future lead-ins use this new route.
+  - **Captured audio:** `POST /api/read-aloud/audio` keeps `{schemaVersion: 1, id, chunk}` and accepts optional
+    `generation: {createdAt, sourceHash}` (the saved item's finite numeric timestamp and 64 lowercase hex source hash).
+    Player loads/refetches always send both captured fields; the store checks them before synthesis or a cached return
+    and rejects replacement across synthesis too. A different timestamp is a different generation even with the same
+    id/source hash: HTTP 409 `replaced`, not replacement MP3 bytes. Same-generation appends, ordinary refetch and MP3/cache/
+    seconds headers are unchanged. Old unpinned callers, preparation's cache warm and both cue paths keep their existing
+    interfaces; no saved key, part, voice/audio format, index or cache owner changes.
 - **Document sectioner API (foundation only):** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
   No page loads it yet, and it owns no player, DOM or shell bridge. `section(text, {gatheredTags: false})` synchronously
   returns `{text, chars, target, sections, empty, message, titlesStatus}`. Its `text` is LF-normalized Markdown; all
@@ -4794,8 +4808,13 @@ and at startup sweeps profile leftovers older than 24 hours. Receipts are not sw
 
 For Read Aloud scaling, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and
-`node --test transcription-pane/tests/read-aloud-lifetime.test.cjs` (URL lifetime and held audio races). The real-page
-`--suite read-aloud-next` browser check below preserves desktop/phone next, read marks, countdown and one audio element.
+`node --test transcription-pane/tests/read-aloud-lifetime.test.cjs` (URL lifetime, captured-generation refetch and held
+audio races). The real-player/open checks cover failure/Cancel before end, pending switch, resumed hold and replay
+through the actual Auto-play handler; successful complete/hold controls retain that policy. The real-page
+`--suite read-aloud-next` browser check below preserves desktop/phone next, read marks, countdown and one audio element,
+including failed/cancelled growing-prefix ends and replay. Targeted `test_read_aloud.py -k u58_w2` checks use an actual
+temporary store and ephemeral route for matching/cached/refetched audio, pre-request/flight/synthesis replacement and
+old-caller/schema/origin controls; run them with the isolated HOME and PYTHONPATH shown below.
 These fixtures prove their scheduled cases, not native iPhone/WebKit, locked-screen behavior or cold real data.
 
 Run every retained actual-markup browser suite plus the two-editor target regression

@@ -454,14 +454,15 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One audio/load/timeline owner for phone and desktop: eight earlier URLs plus protected audible/switch/one-ahead tickets; obsolete loads cannot retain URLs or take playback. Measured seconds stay on the existing chunks across eviction/refetch. Exact far taps silence old audio immediately; newest intent wins late replies/errors, pending pause and additive skips. Full-item growth keeps stable blocks and resumes holds. Only genuine played end notifies the outer next policy; seek/skip/cancel/failure/close never do.,
+  //   comment=One audio/load/timeline owner for phone and desktop: eight earlier URLs plus protected audible/switch/one-ahead tickets; every load pins captured createdAt/sourceHash and obsolete loads cannot retain URLs or take playback. Measured seconds stay on chunks across same-generation refetch. Exact far taps and newest intent own switches/pause/additive skips; full-item growth resumes holds. Failed/cancelled or unavailable replaced readings keep usable audio but cannot regain genuine-end eligibility on later ends or replay; the outer next policy alone marks.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
+    const generation = { createdAt: item.createdAt, sourceHash: item.sourceHash };
     // intent: whether the switch in progress (switching) will play; a skip or seek made during it keeps that intent.
     // more: the rewrite is still adding parts; held: playback reached the end of what is ready ({play}: carry on by itself).
     const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map(),
-      more: item.complete === false, held: null, audible: null, ahead: null };
+      more: item.complete === false, failed: false, held: null, audible: null, ahead: null };
     const of = i => 'part ' + (i + 1) + ' of ' + count() + (P.more ? '+' : '');
     const known = i => item.chunks[i].seconds || null;
     function cps() {
@@ -495,7 +496,7 @@
       if (P.pending.has(i)) return P.pending.get(i);
       const promise = (async () => {
         const response = await fetch('/api/read-aloud/audio', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ schemaVersion: 1, id: item.id, chunk: i }) });
+          body: JSON.stringify({ schemaVersion: 1, id: item.id, chunk: i, generation }) });
         if (!response.ok) { const d = await response.json().catch(() => null); throw plain((d && d.error) || 'audio HTTP ' + response.status, { reason: d && d.status }); }
         const blob = await response.blob(), seconds = Number(response.headers.get('X-Read-Aloud-Seconds')) || null;
         if (P.destroyed) throw plain('closed');
@@ -561,15 +562,18 @@
         prefetch(); // paused taps don't spend on the next part
       } catch (e) {
         if (ticket !== P.ticket || P.destroyed) return; // an old request's failure cannot replace a newer tap's status
+        if (e.reason === 'replaced' || e.reason === 'missing') P.failed = true;
         audio.pause(); P.switching = false; P.playing = false; P.ahead = null; trim();
         throw e;
       }
     }
     // played: the reading genuinely played out (its last part ended while playing, or a playing hold met a complete
-    // rewrite), not a skip or seek past the end, a paused hold, or a rewrite that failed or was cancelled; view.ended hears it.
+    // rewrite), not a skip/seek, paused hold or failed/cancelled generation. Failure is sticky across later ends/replay;
+    // clearing more only says no more parts will arrive, not that the complete reading was heard.
     function finished(played = false) {
-      P.held = null; P.playing = false; P.ended = true; P.ahead = null; trim(); view.paint(); view.status('Finished · ⏮ or ▶ to hear it again');
-      if (played) view.ended?.();
+      P.held = null; P.playing = false; P.ended = true; P.ahead = null; trim(); view.paint();
+      view.status(P.failed ? 'Partial reading · ⏮ or ▶ to hear the available audio again' : 'Finished · ⏮ or ▶ to hear it again');
+      if (played && !P.failed) view.ended?.();
     }
     // The end of what is rewritten so far while more is coming: wait there, and carry on by itself if it was playing.
     // skipped: reached by a skip or seek past the end, so that end is never played out.
@@ -606,9 +610,13 @@
         } else if (count() > before && P.index + 1 === before && P.playing && !P.switching) prefetch();
         view.paint();
       },
-      // No more parts are coming (complete: the rewrite finished; false: it failed or was cancelled): a hold becomes the
-      // end, played out only when it was playing into a complete rewrite.
-      finish(complete = true) { P.more = false; if (P.held) finished(complete && P.held.play && !P.held.skipped); view.paint(); },
+      // No more parts are coming. Failure/cancellation permanently disqualifies this generation's later ends/replays,
+      // without stopping available audio. A successful playing hold still counts as genuinely played completion.
+      finish(complete = true) {
+        P.more = false; if (!complete) P.failed = true;
+        if (P.held) finished(complete && P.held.play && !P.held.skipped);
+        view.paint();
+      },
       toggle() {
         if (P.held) {
           P.held.play = !P.held.play;

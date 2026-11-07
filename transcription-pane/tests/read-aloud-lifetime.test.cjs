@@ -34,13 +34,14 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
   const measured = real || estimates;
 
   let sequence = 0;
-  const created = [], revoked = [], urlChunk = new Map(), liveUrlChunk = new Map();
+  const created = [], revoked = [], urlChunk = new Map(), liveUrlChunk = new Map(), urlAudio = new Map();
   const URL = {
     createObjectURL(blob) {
       const url = 'blob:read-aloud-' + (++sequence);
       urlChunk.set(url, blob.chunk);
+      urlAudio.set(url, blob);
       liveUrlChunk.set(url, blob.chunk);
-      created.push({ url, chunk: blob.chunk });
+      created.push({ url, chunk: blob.chunk, generation: blob.generation });
       return url;
     },
     revokeObjectURL(url) {
@@ -49,19 +50,23 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     },
   };
 
-  const fetched = [], fetchHolds = new Set(), fetchWaiters = [];
+  const fetched = [], requests = [], fetchHolds = new Set(), fetchWaiters = [];
+  let generation = { createdAt: 100, sourceHash: 'a'.repeat(64) }, replacement = false;
   const blobHolds = new Set(), blobWaiters = [];
   const metadataHolds = new Map(), metadataWaiters = [];
   let playHolds = 0; const playWaiters = [];
 
   const fetch = (url, init = {}) => {
-    const chunk = JSON.parse(init.body).chunk;
+    const body = JSON.parse(init.body), chunk = body.chunk;
     fetched.push(chunk);
-    const answer = () => ({
+    requests.push(body);
+    const answer = () => body.generation && (body.generation.createdAt !== generation.createdAt || body.generation.sourceHash !== generation.sourceHash) ? {
+      ok: false, status: 409, json: async () => ({ status: 'replaced', error: 'This result was regenerated meanwhile; play it again.' }),
+    } : ({
       ok: true,
       blob: async () => {
         if (blobHolds.delete(chunk)) await new Promise(resolve => blobWaiters.push({ chunk, resolve }));
-        return { chunk };
+        return { chunk, generation: generation.createdAt, seconds: replacement ? 5 : measured[chunk] };
       },
       headers: { get: key => (key === 'X-Read-Aloud-Seconds' ? (estimates[chunk] == null ? null : String(estimates[chunk])) : null) },
     });
@@ -79,7 +84,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     set src(value) {
       this._src = value; this.readyState = 0; this.currentTime = 0; this.ended = false; this.paused = true;
       const chunk = urlChunk.get(value);
-      this.duration = chunk !== undefined && measured[chunk] != null ? measured[chunk] : NaN;
+      this.duration = chunk !== undefined && urlAudio.get(value).seconds != null ? urlAudio.get(value).seconds : NaN;
       const fire = () => { this.readyState = 1; for (const fn of [...(this.listeners.loadedmetadata || [])]) fn(); };
       const holds = metadataHolds.get(chunk) || 0;
       if (holds > 0) { metadataHolds.set(chunk, holds - 1); metadataWaiters.push({ chunk, fire }); }
@@ -102,7 +107,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
   let ended = 0;
   const view = { audio, rate: 1.35, highlight: index => highlights.push(index), paint() {},
     status: text => statuses.push(text), ready: text => statuses.push(text), fail: error => failures.push(error), ended: () => { ended += 1; } };
-  const item = { id: 'item-1', text: 'A saved reading.', complete,
+  const item = { id: 'item-1', text: 'A saved reading.', complete, ...generation,
     chunks: Array.from({ length: parts }, (_, index) => ({ text: 'Part ' + index + '.', chars: 450,
       seconds: estimates[index] == null ? null : estimates[index], cached: false })) };
 
@@ -168,7 +173,8 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     assert.equal(audio.paused, false);
   };
 
-  return { player, audio, item, context, statuses, failures, highlights, fetched, created, revoked,
+  const replace = (sourceHash = generation.sourceHash) => { generation = { createdAt: generation.createdAt + 1, sourceHash }; replacement = true; };
+  return { player, audio, item, context, statuses, failures, highlights, fetched, requests, created, revoked, replace,
     fetchCount, liveUrls, liveCount, liveChunks, revokedChunks, urlsFor, urlChunk, endedCount: () => ended,
     holdFetch, releaseFetch, failFetch, holdBlob, releaseBlob, holdNextMetadata, releaseMetadata, holdNextPlay, releasePlay,
     finish, playTo, settle };
@@ -274,6 +280,55 @@ test('U58 S5: a backward skip while paused refetches the evicted part and stays 
   r.player.destroy();
   await r.settle();
   assert.equal(r.liveCount(), 0);
+});
+
+for (const paused of [false, true]) test('U58 W2: evicted measured back-seek after same-source replacement never publishes replacement audio' + (paused ? ' while paused' : ''), async () => {
+  const r = lifetimeRig({ parts: 14, seconds: ESTIMATES, real: MEASURED });
+  r.player.start(); await r.playTo(13);
+  const oldText = r.item.text, oldParts = r.item.chunks.map(chunk => chunk.text);
+  assert.ok(r.revokedChunks().includes(0)); assert.equal(r.item.chunks[0].seconds, 60);
+  assert.equal(r.player.startOf(12), 390);
+  if (paused) r.player.toggle();
+  r.replace(); // stable id and sourceHash, only createdAt changes, before the refetch begins
+  const count = r.created.length;
+  r.player.seek(50); await settle();
+  assert.equal(r.fetchCount(0), 2, 'the old measured part really requires a refetch');
+  assert.equal(r.created.length, count, 'no mixed-generation URL is published');
+  assert.ok(r.created.every(entry => entry.generation === 100));
+  assert.equal(r.failures.length, 1); assert.equal(r.failures[0].reason, 'replaced');
+  assert.equal(r.audio.paused, true); assert.equal(r.player.playing, false);
+  assert.equal(r.item.text, oldText); assert.deepEqual(r.item.chunks.map(chunk => chunk.text), oldParts);
+  assert.equal(r.item.chunks[0].seconds, 60); assert.equal(r.player.startOf(12), 390);
+  assert.equal(r.endedCount(), 0);
+  assert.deepEqual(r.requests.at(-1).generation, { createdAt: 100, sourceHash: 'a'.repeat(64) });
+  // Retained matching-generation audio is still usable; replacement does not prohibit two-device work or silence it.
+  r.player.jump(13); await settle();
+  assert.equal(r.player.playing, true); assert.equal(r.audio.paused, false);
+  assert.equal(r.created.length, count); assert.equal(r.fetchCount(13), 1);
+  r.finish(); await settle();
+  assert.equal(r.endedCount(), 0, 'unavailable old audio cannot turn the retained tail into a completed reading');
+  r.player.destroy(); assert.equal(r.liveCount(), 0);
+});
+
+test('U58 W2: a never-loaded part is pinned too, while same-generation retained audio remains playable', async () => {
+  const r = lifetimeRig({ parts: 14, seconds: ESTIMATES, real: MEASURED });
+  r.player.start(); await settle(); r.replace();
+  r.player.jump(12); await settle();
+  assert.ok(r.created.every(entry => entry.generation === 100), 'a never-loaded part cannot adopt replacement speech');
+  assert.equal(r.failures[0].reason, 'replaced'); assert.equal(r.endedCount(), 0);
+  r.player.jump(0); await settle(); assert.equal(r.audio.paused, false);
+  r.player.destroy(); assert.equal(r.liveCount(), 0);
+});
+
+test('U58 W2 control: fully available captured audio still completes normally after other-device replacement', async () => {
+  const r = lifetimeRig({ parts: 2 });
+  r.player.start(); await settle();
+  assert.equal(r.created.length, 2, 'both matching parts are already available');
+  r.replace(); r.finish(); await settle(); r.finish(); await settle();
+  assert.equal(r.endedCount(), 1, 'no general two-device refusal or completion gate');
+  assert.deepEqual(r.failures, []); assert.ok(r.created.every(entry => entry.generation === 100));
+  assert.equal(r.requests.length, 2, 'no precheck, replacement fetch or extra synthesis');
+  r.player.destroy(); assert.equal(r.liveCount(), 0);
 });
 
 test('U58 S6: held prefetch, far tap and newer tap keep the newest target through stale success and error', async () => {
