@@ -349,7 +349,9 @@ Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `ru
 `timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
 including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
 `--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
-`--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
+a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
+conversation as the hint, chooses `--hint` or `--hint-file`, one boom or several, redirects each to a file and
+appends it byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
 and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). The call makes either AP before the fork's
 first message and prints its AP-ID on its first line; the fork fills it in, and its final message leads with that ID.
 The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.

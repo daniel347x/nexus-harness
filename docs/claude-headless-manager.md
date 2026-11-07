@@ -531,6 +531,10 @@ the fork has ended means it died before reporting. No certain Dock, a Workflowy 
 reply prints one `⚠️ … not pre-created` line, and the fork creates its own. On Claude the receipt is made
 before the launch, because the first message names it, and a launch refused before the fork exists
 deletes it (an unknown outcome keeps it); on OpenCode it is made just after the native fork.
+A **fork boom** (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the
+boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, is its material; it chooses
+`--hint` or `--hint-file`, one boom or several, redirects each to a file and appends it byte-exact to its
+`🍴 Result` (`node.append_note` with `text_file`). With no hint to draw on, the Manager runs a plain boom itself.
 On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
 can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),

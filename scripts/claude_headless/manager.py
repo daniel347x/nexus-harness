@@ -123,7 +123,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   worker** (no `--forklift`) does one job and launches no program; use it when the job rests on this
   conversation (a fix, a reconnaissance, a job you would otherwise spend minutes briefing), including
   reconnaissance before you seed a full program (its report is a local Anchor Point in the session
-  Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **fork boom**
+  (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the boom, titled
+  `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it chooses
+  an inline `--hint` or a `--hint-file`, one boom or several, sends each boom's output to a file and
+  appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
+  draw on at all, a plain boom in your own turn is enough. A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,

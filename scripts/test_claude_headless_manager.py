@@ -133,6 +133,15 @@ def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal
     assert 'a ninth live fork' not in text
 
 
+def test_fork_boom_is_named_beside_the_quick_fork_worker_and_forklift():
+    runtime = ' '.join(manager.NATIVE_RUNTIME.split())
+    for words in ('A **fork boom**', '`Boom · ‹what›`', '`--hint-file`', 'byte-exact',
+                  'a plain boom in your own turn is enough'):
+        assert words in runtime
+    body = ' '.join(manager.compose_manager_prompt(strict=True)['text'].split())
+    assert 'On “fork boom” (with or without a hint)' in body
+
+
 @pytest.mark.parametrize('added', [
     "Use OpenCode's own tools.", 'This is an OpenCode gotcha.',
     'Call the `subagent` tool.', 'Start manager-quick.', 'Use --fork-from to launch.',
