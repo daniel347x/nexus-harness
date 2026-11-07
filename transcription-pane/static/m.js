@@ -1812,11 +1812,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!event || !speakable(event)) return;
     opcReadAloud.open({...readAloudSpec(chat,event),next:phoneReadAloudNext(chat,event)});
   }
-  // The player's spec for one message of the conversation in Chat: its identity, text, speaker and context read.
+  // The player's spec in Chat: native identity, raw event time, text, speaker and context read; no caption parsing.
   function readAloudSpec(chat, event) {
     const oc=chat.reader.backend === 'opencode', who=chat.label || 'Manager', p=provider();
     const conversation=oc ? chat.sessionRef : ((chat.viewer ? state.viewing?.uuid : state.target?.uuid) || 'claude');
-    return {backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,
+    return {backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,time:event.time,
       speaker:event.kind === 'user' ? 'the user' : 'the assistant ('+who+')',
       title:[event.kind === 'user' ? (chat.you || 'You') : who,clockTime(event.time)].filter(Boolean).join(' · '),
       contextQuery:oc ? {backend:'opencode',id:chat.sessionRef} : chat.targetRef ? {backend:'claude',targetRef:chat.targetRef} : null,

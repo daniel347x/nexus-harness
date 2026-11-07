@@ -3009,6 +3009,11 @@ and read by ElevenLabs in a pop-over player.
   running carries on and is saved, and reopening the same turn attaches to it (what is already rewritten plays at once). ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting: the passes left are not sent; what already plays stays), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
+- **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
+  the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
+  the start and Close Contents (Esc closes Contents first). Each topic addresses the exact first tap block carrying
+  that heading, including repeated titles. Growing passes append entries and blocks without rebuilding earlier words
+  or selected text, and say more is coming. A topic tap neither rewrites nor marks; old heading-free readings have no bar.
 - **✓ Read & next and Next unread** (for one reply after another, in the car): two large buttons side by side at the top
   of the pop-over, only in a Manager conversation where the ● read dot shows (`managerConversation` / `managerChat`), on a
   message of a finished round; never in a worker's conversation, on a thinking block or a round still under way. **✓ Read
@@ -3024,7 +3029,10 @@ and read by ElevenLabs in a pop-over player.
   rounds list's press-and-hold does), and the conversation behind it is brought to that round (`jumpRound` /
   `phoneJumpRound`; no read state changes). The page supplies them as `spec.next` (`readAloudNext` /
   `phoneReadAloudNext` over its own rounds ledger and `seen-latest.js` `roundOf` / `nextUnread`); `read-aloud.js` stays
-  page-agnostic.
+  page-agnostic. The player normalizes that legacy adapter once; an explicit `spec.playlist` wins when both are supplied.
+  A native long reading's internal Previous/Next section controls are separate from these outer round-labelled actions.
+  Internal sections/topics never mark or advance the round. Only a genuine logical last-section end reaches the existing
+  opted-in outer policy; explicit Read & next still works without proving every earlier section was heard.
 - **Auto-play next** (the switch under the two buttons; kept in this browser as `pane_read_aloud_autoplay_v1`, **off** by
   default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel** and says
   "Next unread in five seconds." (the pane server's ElevenLabs voice: an ordinary saved reading under one fixed key,
@@ -3039,8 +3047,8 @@ and read by ElevenLabs in a pop-over player.
   but neither an automatic read mark nor a countdown is created;
   Cancel, either button or switching it off stops the countdown. It acts only where the two buttons show, in the same
   unlocked audio element (no new tap needed).
-- **Pre-fetching, one reply ahead** (so ✓ Read & next, Next unread and Auto-play start at once): once a reading is under
-  way, the player makes ready the reply Next unread would play (`spec.next.state().upcoming`, built by the page's
+- **Pre-fetching, one bounded reading ahead** (so ✓ Read & next, Next unread and ordered sections can start promptly): once a round reading is under
+  way, the player makes ready the reply Next unread would play (the normalized playlist's full four-field `upcoming`, built by the page's
   `prepare`: nothing marked, no ↩, no jump) with the player's own calls unchanged (`read-aloud.js` `prepare`): a saved,
   complete reading has its first part synthesized on the pane server now (the server keeps the MP3, so the player's own
   request answers from its cache); without one, the rewrite starts now as an ordinary job, which the player then opens
@@ -3051,6 +3059,12 @@ and read by ElevenLabs in a pop-over player.
   per pass) and its first part's ElevenLabs characters; with one, at most that first part. It is spent for nothing when
   Dan stops listening, though a finished rewrite stays saved and replays at once later. Nothing on the page shows that a
   reading was prepared.
+  For sections, preparation begins at half listened or ten listening minutes left, whichever comes first, using the
+  existing audio timeline/current rate and A4's estimate for an unfinished rewrite tail. While internal sections remain,
+  only the next section is prepared, not the outer next round too. `done` is first-part readiness, not job completion:
+  this one reading's rewrite can continue through **every pass** after readiness. There is no pass suspension/resume
+  engine and no whole-document/playlist preparation. Obsolete unhanded work is cancelled; handed work remains its own.
+  A slow automatic section transition keeps the current words and says `Preparing the next section…`; failure offers Retry.
 - **Tap a block to start there:** playback of the old block stops immediately. Ready audio plays at once; an
   unsynthesized block is requested directly, ahead of the intervening parts, even while an earlier prefetch is still
   in flight. The most recent tap wins late replies and errors. Each block is one synthesis part, so its start is exact,
@@ -3102,7 +3116,7 @@ and read by ElevenLabs in a pop-over player.
   `refine_read_aloud_*` (imported/exported with the other `refine_*` settings), and Restore default deletes one. It turns
   handles, hashes, paths, code, tables, lists and emoji into spoken English while keeping every point, the order and the
   speaker's voice. **Section headings are strongly requested**, even when the original has none: short `##` topic
-  labels, `###` only for useful subsections, not a heading over every paragraph or a sentence or two. The player displays
+  labels, `###` only for useful subsections, never a heading over every paragraph. When there is clearly more than one genuinely distinct topic, a topic of only one or two sentences may have its own section. A short single-topic message still needs no heading. The player displays
   them as headings and voices each label once as a short lead-in, without the hash marks or the word “heading”; other
   Markdown is stripped before synthesis too. A pass's two extra blocks have fixed wrappers (`READ_ALOUD_SPOKEN_BEFORE_PREAMBLE`,
   `READ_ALOUD_MESSAGE_AFTER_PREAMBLE`; not editable parts, so they stay labelled under older overrides), and the default
@@ -3133,8 +3147,8 @@ and read by ElevenLabs in a pop-over player.
   `continuity_chars` (500), `playback_rate` (1.35), `output_format` (`mp3_44100_128`), `cache_max_mb`. It is re-read when
   it changes. Without it the rewrite is still saved and the player says how to set it up.
 - **🔊 Read Aloud settings** (one section, `read-aloud.js` `settingsPanel`): on the phone in **Refine setup**, on the
-  desktop in **⚙ Refine settings** under 📜 Prompt, and behind **⚙** in the pop-over. Stored on the pane server, so the
-  phone and the desktop show the same values; nothing is read until the section is opened. **Rewrite model:** *Same as
+  desktop in **⚙ Refine settings** under 📜 Prompt, and behind **⚙** in the pop-over. Rewrite/voice configuration is stored
+  on the pane server, so phone and desktop share it; the server is read only when the section opens. **Rewrite model:** *Same as
   Refine* (the default), or a provider's model from Refine's model lists in this browser (or *Other … model id*), saved
   in `~/.config/opencode-companion/read-aloud.json`; it uses that provider's Refine API key in this browser, while
   history stays Refine's. **Rewrite thinking:** *Same as Refine* (the default), or one of Refine's own levels (low,
@@ -3146,6 +3160,14 @@ and read by ElevenLabs in a pop-over player.
   **Speech model:** the account's TTS models, else a fixed list; default `eleven_multilingual_v2`. A new voice or model
   applies to readings made from then on (a saved reading keeps the voice it was made with; ↻ Regenerate re-reads it).
   ElevenLabs is called only on Test, ↻ Load voices and playback.
+  **Spoken lead-ins** is separate and origin-local (`pane_read_aloud_lead_ins_v1`, `on`/`off`, default on even when
+  storage is unavailable), alongside the existing local rate and default-off Auto-play opt-in. It speaks known raw
+  reading date/time, transition/count, document last-change/name and section n/N/title facts, never a date guessed from
+  a caption. Browser-local Today/Yesterday/weekday/older date/year wording omits unknown times. Switching speech off
+  stops cue speech, not the visual countdown, rate or mark opt-in. Cue and first-part preparation run concurrently,
+  but actual sources/handlers sequence on the one unlocked element under latest playback intent; taps, pause, restart,
+  close, Regenerate and switches cannot be taken over by an old cue. Optional cue failure falls through to the usable
+  reading, with no watchdog. Cue end is never body end and cue text never enters Copy or repeats saved heading speech.
 - **Routes** (the `/m` origin guard): `GET /api/read-aloud/context`, `GET`/`POST /api/read-aloud/item`,
   `POST /api/read-aloud/audio` (one part's MP3), `POST /api/read-aloud/cue`, `GET`/`POST /api/read-aloud/settings`, `POST
   /api/read-aloud/settings/test` and `/settings/catalog`. A pane restart waits for the POSTs and for the page's `read-aloud`
@@ -3165,7 +3187,7 @@ and read by ElevenLabs in a pop-over player.
   - **Cue clips:** POST `{schemaVersion: 1, text}` (nonempty, at most 240 characters) returns one MP3 with the audio route's
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
-    its fixed key are unchanged; future lead-ins use this new route.
+    its fixed key remain compatible; structured lead-ins use this route, shortening optional labels to fit, never body words.
   - **Captured audio:** `POST /api/read-aloud/audio` keeps `{schemaVersion: 1, id, chunk}` and accepts optional
     `generation: {createdAt, sourceHash}` (the saved item's finite numeric timestamp and 64 lowercase hex source hash).
     Player loads/refetches always send both captured fields; the store checks them before synthesis or a cached return
@@ -3173,8 +3195,9 @@ and read by ElevenLabs in a pop-over player.
     id/source hash: HTTP 409 `replaced`, not replacement MP3 bytes. Same-generation appends, ordinary refetch and MP3/cache/
     seconds headers are unchanged. Old unpinned callers, preparation's cache warm and both cue paths keep their existing
     interfaces; no saved key, part, voice/audio format, index or cache owner changes.
-- **Document sectioner API (foundation only):** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
-  No page loads it yet, and it owns no player, DOM or shell bridge. `section(text, {gatheredTags: false})` synchronously
+- **Document sectioner API and player admission:** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
+  The phone and desktop conversation pages load it before the existing player for native long-source admission. It owns
+  no player, DOM or shell bridge; this does not add a live View opener/host. `section(text, {gatheredTags: false})` synchronously
   returns `{text, chars, target, sections, empty, message, titlesStatus}`. Its `text` is LF-normalized Markdown; all
   offsets and hashes use that same text. Each section has zero-based `index`, `start`, `end` (exclusive), exact `text`,
   `chars`, deterministic `title`, `covers` (initially empty), `minutes` (source characters / 1,200, rounded up) and
@@ -3202,6 +3225,41 @@ and read by ElevenLabs in a pop-over player.
     keys are recomputed for the caller's current identity. Concurrent opens share one titling call. Optional `options`
     injects `storage`, `fetch` and `timers` for offline tests; unavailable storage does not block reading. No new route
     or whole-document model call is involved.
+  - `open({text, title, document: {identity, modifiedAt, gatheredTags}})` creates/unlocks the same sheet/audio
+    synchronously, then awaits only A4 hashing/cache lookup. Its returned view publishes `plan` and immediate deterministic
+    Contents; title completion changes labels/covers/status only for that same live plan. A section tap starts its exact
+    LF text as an ordinary bounded reading; opening the document does not rewrite every section. Ready/heard are display
+    state, not durable read marks. Single-section input needs no multi-section bar; empty/image-only/vocabulary inventories
+    say `Nothing to read aloud here`, while numeric prose and rendered tag slices remain readable.
+  - Complete uncached or explicitly regenerated native source above A4's `SECTION_MAX` uses the same plan once, with
+    identity `'native:' + JSON.stringify([backend, conversation, message, part])` from its captured native key. A complete
+    saved old long native reading replays unchanged; there is no migration or silent rechunking. Shorter native input
+    keeps rewrite-topic Contents. A4 alone owns the square-root sizing rule and the roughly 30–40 source-estimated minute
+    starting target for long documents; there is no second sizing API/control. Its indivisible `oversized` section passes
+    through once without recursive admission or a new size refusal. Existing provider/output/save limits still report
+    honest partial/failure outcomes rather than unconditional success.
+  - Native identity/context stays separate from section cache identity: `spec.native` captures `{key, itemKey, readKey,
+    contextQuery, time}` before awaits, where `key` is `{backend, conversation, message, part}`, item/read keys are available
+    server-stamped strings or null, and time is raw Unix seconds or null. Desktop/phone builders copy `event.time` only.
+    The original explicit `contextQuery.before` wins, with the original native message as the legacy fallback; explicit
+    no-context stays none. A `sec-…` cache message never becomes a native item/read key or before cursor.
+- **One optional playlist interface:** `spec.playlist` has `kind: 'rounds' | 'sections' | 'items'`, synchronous `state()`
+  and `leadIn(readingSpec)`, side-effect-free `prepare()` returning the next captured spec (or null, possibly promised),
+  and `go({direction: 'previous' | 'next', mark, open})` returning a notice/null (possibly promised). State is null or
+  `{position, count, previous, next, more, upcoming, labels: {previous, next, markNext}}`: position/count are nullable
+  one-based integers; `upcoming` is a full ReadingKey or null; `more` is the owner's unread count besides this reply,
+  never parsed from a notice. Null previous/markNext labels hide those actions; booleans only describe availability.
+  `LeadIn` is `{time, conversation, document, modifiedAt, section, transition, more}`, with nullable raw Unix seconds,
+  nullable labels, nullable `{position, count, title}`, and `transition: 'start' | 'next' | 'wrapped'`. A document's
+  `modifiedAt` is a known source fact, never render time. Generic documents do not fabricate a native message identity.
+  The supplied `open(nextSpec, notice?) -> boolean` reuses this player's audio and refuses publication after close or a
+  newer playback/navigation intent. Previous/ordinary Next/internal moves pass mark false; only explicit Read & next
+  or the existing opted-in genuine outer-round end passes true to a rounds adapter. Items is playback-only for a later
+  saved-order consumer, not a Starred feature here. Legacy `next` becomes rounds with no Previous/unsupported count or
+  position, full scope-qualified upcoming text key, preserved null state/counts/notices, and exactly
+  `next.go({markCurrent: mark, open})` — never a new mark field sent to that old callback. Preparation rechecks current
+  full key, captured source and intent before warming/handover, retaining its requested key separately from any first
+  section cache key. Existing `prepare(spec) -> {key, done, handOver, cancel}` meanings remain.
 - **Measured** (2026-10-26, a 2,946-character Manager reply with two Anchor Point handles, 20 KB of context, Opus 5.5
   at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character
   one took 8.6 s), so the first audio about 13.5 s after the click, the next part ready long before the first ends;
@@ -3212,7 +3270,8 @@ and read by ElevenLabs in a pop-over player.
   with 54 KB of context, cold, **30.7 s → 9.7 s**, 4 passes done by 31 s. First audio is now the first pass (about 3.3 s
   warm) plus the first part's synthesis (4.3–6.1 s). Cost: a few cents more per long turn (each pass re-reads the cached
   history and sees the message once more): $0.090 vs $0.087 warm, $0.32 vs $0.25 cold.
-- **Activation:** the guarded pane restart (`start.sh restart`, new routes), then a page reload, desktop and phone.
+- **Activation:** browser/player/native-admission asset updates need a page reload on desktop and phone. Server changes
+  still use the guarded pane restart (`start.sh restart`); loading A4 alone is not a live View activation.
 
 ## Running it
 
@@ -4806,7 +4865,7 @@ Its `profiles/` holds disposable Chrome state, `receipts/` holds DOM/PNG/JSON ev
 Every browser runner cleans its profile in `finally`, retries briefly for Windows locks without failing the run,
 and at startup sweeps profile leftovers older than 24 hours. Receipts are not swept.
 
-For Read Aloud scaling, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
+For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and
 `node --test transcription-pane/tests/read-aloud-lifetime.test.cjs` (URL lifetime, captured-generation refetch and held
 audio races). The real-player/open checks cover failure/Cancel before end, pending switch, resumed hold and replay
@@ -4816,6 +4875,15 @@ including failed/cancelled growing-prefix ends and replay. Targeted `test_read_a
 temporary store and ephemeral route for matching/cached/refetched audio, pre-request/flight/synthesis replacement and
 old-caller/schema/origin controls; run them with the isolated HOME and PYTHONPATH shown below.
 These fixtures prove their scheduled cases, not native iPhone/WebKit, locked-screen behavior or cold real data.
+The same actual-player tests schedule saved/growing repeated headings, normalized/legacy adapters, full-key/source
+changes across held preparation, native-before versus section keys, all five stripped A4 document admissions, delayed
+titles, indivisible/empty/numeric input, half/ten-minute preparation at multiple rates, continuing rewrite spend, cue/body
+readiness in either order and cancellation, independent local preferences, two-host generation replacement, and slow/failed
+next-section Retry. `read-aloud-doc.test.cjs` retains the standalone bare-load/exact-export/DP/cache controls; only the
+deliberate native-admission loaders change the old no-page-load assertion. The actual-shell `read-aloud-next` suite adds
+Contents geometry/exact jumps/selection growth, local settings and separate internal section/outer round commands to its
+existing marks/countdown/failed-end walks. Receipts name exact inputs, original reds and unreached branches; none is a
+claim of a full pane run or native/locked-screen/cold-data assurance.
 
 Run every retained actual-markup browser suite plus the two-editor target regression
 through an ephemeral HTTP origin (real same-origin WindowProxy/postMessage, inert

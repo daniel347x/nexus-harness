@@ -210,7 +210,11 @@ function fakePage({ duration = 3 } = {}) {
       this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
       this.className = ''; this.textContent = ''; this.disabled = false; this.hidden = false; this.value = ''; this.listeners = {};
       const self = this;
-      this.classList = { toggle(c, on) { const s = new Set(self.className.split(' ').filter(Boolean)); if (on) s.add(c); else s.delete(c); self.className = [...s].join(' '); } };
+      this.classList = {
+        toggle(c, on) { const s = new Set(self.className.split(' ').filter(Boolean)); if (on) s.add(c); else s.delete(c); self.className = [...s].join(' '); },
+        add(c) { this.toggle(c, true); }, remove(c) { this.toggle(c, false); },
+        contains(c) { return self.className.split(' ').includes(c); },
+      };
     }
     setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); }
     getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
@@ -218,7 +222,14 @@ function fakePage({ duration = 3 } = {}) {
     replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); this.parent = null; }
     addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
+    removeEventListener(type, f) { this.listeners[type] = (this.listeners[type] || []).filter(g => g !== f); }
     focus() {}
+    scrollIntoView() {}
+    closest(selector) {
+      const cls = selector.match(/^\.([\w-]+)/)?.[1];
+      for (let node = this; node; node = node.parent) if (cls && node.className.split(' ').includes(cls)) return node;
+      return null;
+    }
     all() { return this.children.flatMap(n => [n, ...n.all()]); }
     querySelectorAll(sel) { const cls = sel.match(/^\.([\w-]+)/)[1]; return this.all().filter(n => n.className.split(' ').includes(cls)); }
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
@@ -789,9 +800,9 @@ function pipeline({ fail = null, fullReplies = false, spoken = k => 'SPOKEN ' + 
   return { fetch, calls, requests, systems, posts, gets, audio, wires, hold, holdSave, replace, item };
 }
 
-function bootWith(fetch, page = null, overrides = {}) {
+function bootWith(fetch, page = null, overrides = {}, saved = {}) {
   const context = { btoa, fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval,
-    setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or' }), ...overrides };
+    setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or', ...saved }), ...overrides };
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   return { api: context.opcReadAloud, page, store: context.localStorage };
@@ -1487,4 +1498,980 @@ test('through OpenRouter a Claude rewrite caches like Anthropic direct (Read Alo
   const deepinfra = await run('deepinfra', 'zai-org/GLM-5.2', true);             // DeepInfra caches a prefix by itself
   assert.equal(deepinfra.body.messages[1].content, req.user);
   assert.deepEqual(deepinfra.out.cache, { read: 1200, write: 30 });
+});
+
+// ---- U59 Contents and playlists: C1 message topics, C2 full-key preparation, C3 the one playlist/legacy adapter ----
+// These exercise the actual open/player and its returned view: view.contents is the topic projection, view.playlist the
+// one normalized navigation owner. Lead-ins are switched off in this fixture so no optional spoken cue is requested.
+const leadInsOff = { pane_read_aloud_lead_ins_v1: 'off' };
+
+function textOf(node) {
+  return node ? [node, ...node.all()].map(n => n.textContent).filter(Boolean).join(' ') : '';
+}
+function visible(node) {
+  if (!node) return false;
+  for (let n = node; n; n = n.parent) if (n.hidden) return false;
+  return true;
+}
+// Buttons are wired with onclick today and rows may use a click listener: fire whichever the page gave the control.
+function press(node, extra = {}) {
+  assert.ok(node, 'the control exists in the player');
+  const event = { button: 0, preventDefault() {}, stopPropagation() {}, ...extra };
+  if (typeof node.onclick === 'function') node.onclick(event);
+  else for (const fn of node.listeners.click || []) fn(event);
+}
+function contentsRows(page) { return page.body.querySelectorAll('.ra-contents-row'); }
+function rowFor(page, index, title) {
+  return contentsRows(page).find(row => Number(row.dataset.index) === index && textOf(row).includes(title));
+}
+// A Contents row tap closes the sheet (the design), so reopen it before the next tap.
+async function openContents(page) {
+  if (!contentsRows(page).some(row => visible(row))) { press(page.body.querySelector('.ra-contents-toggle')); await settle(); }
+}
+// A complete saved reading with one tap block per supplied display text.
+function savedReading(p, texts) {
+  const chunks = texts.map((text, index) => ({ index, text, chars: text.length, seconds: 3, cached: true }));
+  p.replace({ text: chunks.map(chunk => chunk.text).join('\n\n'), chunks, sourceHash: 'a'.repeat(64) });
+  return chunks;
+}
+// The player's 250 ms tick (and Auto-play's one-second countdown) fired only when a test asks, so a held prepare is
+// the one the test controls rather than a wall-clock race.
+function manualPage(fetch, saved = {}) {
+  const page = fakePage(), intervals = new Map();
+  let serial = 0;
+  const f = bootWith(fetch, page, {
+    setInterval(fn, ms) { const id = ++serial; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+  }, saved);
+  const tick = async (times = 1) => {
+    for (let n = 0; n < times; n++) { for (const [id, timer] of [...intervals]) if (intervals.has(id)) timer.fn(); await settle(); }
+  };
+  return { ...f, page, intervals, tick };
+}
+const label = text => String(text).replace(/\s+/g, ' ').trim();
+
+test('U59 C1: saved ## topics and ### subsections keep exact indexed Contents rows; a tap jumps, rewrites nothing and marks nothing', async () => {
+  const p = pipeline(), page = fakePage(), marks = [];
+  savedReading(p, ['## The plan\n\nFirst paragraph of the plan.', '### The tests\n\nSecond paragraph about tests.',
+    '## The plan\n\nA repeated title carries its own words.', 'Closing prose.\n\n## A late topic\n\nLate words.', 'Final plain paragraph.']);
+  const next = { state: () => null, prepare: () => null, go: ({ markCurrent }) => { marks.push(markCurrent); return null; } };
+  const f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC, text: p.item.text, next });
+  try {
+    await until(() => view.player);
+    assert.deepEqual(plain(view.contents.map(entry => [entry.index, entry.title, entry.level])),
+      [[0, 'The plan', 2], [1, 'The tests', 3], [2, 'The plan', 2], [3, 'A late topic', 2]]);
+    const bar = page.body.querySelector('.ra-contents-bar');
+    assert.ok(bar && visible(bar), 'four topics show the Contents bar');
+    assert.ok(page.body.querySelector('.ra-contents-toggle'), 'the bar opens the Contents sheet');
+    await openContents(page);
+    assert.ok(page.body.querySelector('.ra-contents-close'), 'the sheet has its close control');
+    for (const [index, title] of [[0, 'The plan'], [1, 'The tests'], [2, 'The plan'], [3, 'A late topic']])
+      assert.ok(rowFor(page, index, title), 'row ' + index + ' carries ' + JSON.stringify(title));
+    await openContents(page);
+    press(rowFor(page, 1, 'The tests')); await settle();
+    assert.deepEqual([view.player.index, view.player.playing], [1, true]);
+    await openContents(page);
+    press(rowFor(page, 2, 'The plan')); await settle();       // the repeated title keeps its own absolute index
+    assert.equal(view.player.index, 2);
+    assert.ok(p.audio.includes(2), 'the exact block’s own audio is requested');
+    await openContents(page);
+    press(rowFor(page, 3, 'A late topic')); await settle();
+    assert.equal(view.player.index, 3);
+    assert.equal(p.posts.length, 0, 'a Contents tap starts no rewrite or save');
+    assert.equal(p.calls.length, 0, 'and no rewrite model call happens');
+    assert.deepEqual(marks, [], 'and nothing is marked read');
+    await openContents(page);
+    press(page.body.querySelector('.ra-contents-close')); await settle();
+    assert.equal(f.api.current, view, 'closing the sheet leaves the reading and its player');
+    assert.ok(contentsRows(page).every(row => !visible(row)), 'the sheet is closed');
+  } finally { f.api.close(); }
+});
+
+test('U59 C1: growing passes append Contents in place without moving earlier blocks, entries or a live selection', async () => {
+  const p = pipeline({ spoken: k => k === 0 ? '## First topic\n\nFirst spoken words.'
+    : k === 1 ? '## Second topic\n\nSecond spoken words.' : 'Later spoken words for pass ' + k + '.' });
+  const release = p.hold(1), page = fakePage();
+  const f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => view.player && p.calls.length === 2);
+    await settle();
+    const firstBlock = page.body.querySelector('.ra-chunk');
+    const first = plain(view.contents.map(entry => [entry.index, entry.title, entry.level]));
+    assert.deepEqual(first, [[0, 'First topic', 2]]);
+    assert.ok(!visible(page.body.querySelector('.ra-contents-bar')), 'one topic alone has no Contents bar');
+    assert.match(page.body.querySelector('.ra-contents-status').textContent, /more topics are coming/i,
+      'a growing Contents says more is coming');
+    page.win.getSelection = () => 'selected text';            // live selected text while the next pass lands
+    release(); await view.job.promise; await settle();
+    assert.deepEqual(plain(view.contents.map(entry => [entry.index, entry.title, entry.level])),
+      [[0, 'First topic', 2], [1, 'Second topic', 2]]);
+    assert.doesNotMatch(page.body.querySelector('.ra-contents-status').textContent, /more topics are coming/i,
+      'a complete reading no longer claims more is coming');
+    assert.equal(page.body.querySelector('.ra-chunk'), firstBlock, 'the earlier block is the same DOM node');
+    assert.deepEqual(plain(view.contents.map(entry => [entry.index, entry.title, entry.level])).slice(0, 1), first,
+      'the earlier entry keeps its exact index, title and level');
+    const bar = page.body.querySelector('.ra-contents-bar');
+    assert.ok(bar && visible(bar), 'the second topic brings the bar');
+    await openContents(page);
+    assert.ok(rowFor(page, 0, 'First topic'));
+    const second = rowFor(page, 1, 'Second topic');
+    assert.ok(second, 'the grown entry has its own row');
+    page.win.getSelection = () => '';
+    press(second); await settle();
+    assert.equal(view.player.index, 1);
+    const total = f.api.splitPasses(LONG).length;
+    assert.equal(p.posts.length, total, 'exactly the passes are saved');
+    assert.equal(p.calls.length, total, 'and each pass was rewritten once');
+  } finally { release(); f.api.close(); }
+});
+
+test('U59 C1: an old saved reading with no headings has no topic bar and keeps its blocks as the tap surface', async () => {
+  const p = pipeline();
+  savedReading(p, ['Plain first words.', 'Plain second words.', 'Plain third words.']);
+  const page = fakePage(), f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC, text: p.item.text });
+  try {
+    await until(() => view.player);
+    assert.equal(view.contents.length, 0);
+    assert.ok(!visible(page.body.querySelector('.ra-contents-bar')), 'no headings, no topic bar');
+    assert.equal(contentsRows(page).length, 0);
+    const blocks = page.body.querySelectorAll('.ra-chunk');
+    assert.equal(blocks.length, 3);
+    press(blocks[2]); await settle();
+    assert.equal(view.player.index, 2, 'the block list stays the tap surface');
+    assert.equal(p.posts.length, 0);
+  } finally { f.api.close(); }
+});
+
+test('U59 C2: a playlist prepare held across an upcoming change is dropped; only the newest full key is warmed', async () => {
+  const p = pipeline();
+  const A = { backend: 'claude', conversation: 'c1', message: 'm-next', part: 'text' };
+  const B = { backend: 'claude', conversation: 'c2', message: 'm-next', part: 'text' };  // same id, another conversation
+  let upcoming = A, prepareCalls = 0, releaseA = null, releaseB = null, navigated = 0;
+  const playlist = { kind: 'sections',
+    state: () => ({ position: 1, count: 2, previous: false, next: true, more: null, upcoming,
+      labels: { previous: null, next: 'Next section', markNext: null } }),
+    prepare() {
+      prepareCalls++;
+      return new Promise(resolve => { if (prepareCalls === 1) releaseA = resolve; else releaseB = resolve; });
+    },
+    go: async () => { navigated++; return null; }, leadIn: () => null };
+  const rig = manualPage(p.fetch, leadInsOff);
+  const view = rig.api.open({ doc: rig.page.doc, ...SPEC, text: 'Short.', playlist });
+  try {
+    await until(() => view.player?.playing);
+    await rig.tick();
+    assert.equal(prepareCalls, 1, 'the playlist is asked for its next reading');
+    assert.deepEqual(plain(upcoming), A);
+    upcoming = B;                                            // the owner’s next reading changed while prepare awaited
+    releaseA({ ...SPEC, ...A, text: 'The same message id in the old conversation.' });
+    await settle();
+    assert.equal(p.gets.filter(url => url.includes('message=m-next')).length, 0,
+      'the superseded four-field key is never warmed');
+    for (let tries = 0; tries < 4 && prepareCalls < 2; tries++) await rig.tick();
+    assert.equal(prepareCalls, 2, 'the newest target is the one prepared');
+    releaseB({ ...SPEC, ...B, text: 'The same message id in the new conversation.' });
+    await settle();
+    const warmed = p.gets.filter(url => url.includes('message=m-next'));
+    assert.equal(warmed.length, 1, 'exactly one warm lookup, for the newest key');
+    assert.match(warmed[0], /conversation=c2/);
+    assert.equal(navigated, 0, 'preparation never navigates');
+    assert.equal(rig.api.current, view, 'preparation opens nothing');
+    assert.equal(view.player.index, 0);
+  } finally { rig.api.close(); }
+});
+
+for (const field of ['backend', 'conversation', 'part']) {
+  test('U59 C2: a prepared spec for the same message id in another ' + field + ' is not warmed; the exact full key is', async () => {
+    const p = pipeline();
+    const target = { backend: 'claude', conversation: 'c1', message: 'm-next', part: 'text' };
+    const other = { backend: 'opencode', conversation: 'c-other', part: 'thinking:2' }[field];
+    let upcoming = target, prepareCalls = 0;
+    const answers = [{ ...SPEC, ...target, [field]: other, text: 'Wrong ' + field + ' reading.' },
+      { ...SPEC, ...target, message: 'm-exact', text: 'The exact next reading.' }];
+    const playlist = { kind: 'rounds',
+      state: () => ({ position: null, count: null, previous: false, next: true, more: 1, upcoming,
+        labels: { previous: null, next: 'Next reply', markNext: 'Read & next' } }),
+      prepare() { prepareCalls++; return Promise.resolve(answers.shift()); },
+      go: async () => null, leadIn: () => null };
+    const rig = manualPage(p.fetch, leadInsOff);
+    const view = rig.api.open({ doc: rig.page.doc, ...SPEC, text: 'Short.', playlist });
+    try {
+      await until(() => view.player?.playing);
+      await rig.tick();
+      assert.equal(prepareCalls, 1);
+      await settle();
+      assert.equal(p.gets.filter(url => url.includes('message=m-next')).length, 0,
+        'the mismatched four-field key is never warmed');
+      assert.equal(rig.api.current, view);
+      upcoming = { ...target, message: 'm-exact' };
+      for (let tries = 0; tries < 4 && prepareCalls < 2; tries++) await rig.tick();
+      assert.equal(prepareCalls, 2);
+      await settle();
+      assert.equal(p.gets.filter(url => url.includes('message=m-exact')).length, 1, 'the exact four-field key is warmed');
+    } finally { rig.api.close(); }
+  });
+}
+
+test('U59 C3: the legacy next becomes one rounds adapter with the qualified upcoming key and markCurrent delegation', async () => {
+  const p = pipeline(), page = fakePage(), calls = [];
+  const next = { state: () => ({ read: false, next: true, more: 2, upcoming: 'm-next' }), prepare: () => null,
+    go: opts => { calls.push({ keys: Object.keys(opts).sort(), markCurrent: opts.markCurrent, open: typeof opts.open }); return Promise.resolve('Next reply opened'); } };
+  const f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC, text: 'Short.', next });
+  try {
+    await until(() => view.player);
+    const state = view.playlist.state();
+    assert.equal(view.playlist.kind, 'rounds');
+    assert.equal(state.position, null);
+    assert.equal(state.count, null);
+    assert.equal(state.previous, false);
+    assert.equal(state.next, true);
+    assert.equal(state.more, 2);
+    assert.deepEqual(plain(state.upcoming), { backend: 'claude', conversation: 'c1', message: 'm-next', part: 'text' });
+    assert.equal(state.labels.previous, null);
+    assert.equal(typeof state.labels.next, 'string');
+    assert.equal(typeof state.labels.markNext, 'string');
+    const skip = page.body.querySelector('.ra-next-unread'), read = page.body.querySelector('.ra-read-next');
+    assert.equal(label(skip.textContent), label(state.labels.next), 'the old Next unread label is the playlist’s label');
+    assert.equal(label(read.textContent), label(state.labels.markNext));
+    assert.ok(!visible(page.body.querySelector('.ra-previous')), 'rounds have no Previous');
+    press(read); await settle();
+    assert.deepEqual(calls[0], { keys: ['markCurrent', 'open'], markCurrent: true, open: 'function' });
+    press(skip); await settle();
+    assert.deepEqual(calls[1], { keys: ['markCurrent', 'open'], markCurrent: false, open: 'function' });
+    assert.equal(calls.length, 2, 'one path, one command per tap');
+  } finally { f.api.close(); }
+});
+
+test('U59 C3: a null legacy next state stays null and offers no playlist buttons', async () => {
+  const p = pipeline(), page = fakePage();
+  const next = { state: () => null, prepare: () => null, go: async () => null };
+  const f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC, text: 'Short.', next });
+  try {
+    await until(() => view.player);
+    assert.equal(view.playlist.kind, 'rounds');
+    assert.equal(view.playlist.state(), null);
+    assert.ok(!visible(page.body.querySelector('.ra-next')), 'no buttons without a next state');
+    assert.ok(!visible(page.body.querySelector('.ra-previous')));
+  } finally { f.api.close(); }
+});
+
+test('U59 C3: a supplied sections playlist wins over the legacy next; Previous/Next pass direction and mark false', async () => {
+  const p = pipeline(), page = fakePage(), goCalls = [], legacy = { states: 0, preps: 0, gos: 0 };
+  legacy.state = () => { legacy.states++; return { next: true, more: 1 }; };
+  legacy.prepare = () => { legacy.preps++; return null; };
+  legacy.go = () => { legacy.gos++; return Promise.resolve(null); };
+  const playlist = { kind: 'sections',
+    state: () => ({ position: 2, count: 5, previous: true, next: true, more: null, upcoming: null,
+      labels: { previous: '◂ Previous section', next: 'Next section ▸ · 2 of 5', markNext: null } }),
+    prepare: () => null,
+    go: opts => { goCalls.push({ keys: Object.keys(opts).sort(), direction: opts.direction, mark: opts.mark, open: typeof opts.open }); return Promise.resolve(null); },
+    leadIn: () => null };
+  const f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC, text: 'Short.', next: legacy, playlist });
+  try {
+    await until(() => view.player);
+    assert.equal(view.playlist.kind, 'sections');
+    assert.equal(legacy.states, 0, 'the legacy state is never consulted');
+    const skip = page.body.querySelector('.ra-next-unread'), read = page.body.querySelector('.ra-read-next');
+    assert.ok(visible(page.body.querySelector('.ra-next')), 'the one Next row is shown');
+    assert.equal(label(skip.textContent), label('Next section ▸ · 2 of 5'));
+    assert.ok(visible(page.body.querySelector('.ra-previous')), 'labels.previous shows Previous');
+    assert.ok(!visible(read), 'labels.markNext null hides the explicit mark action');
+    press(page.body.querySelector('.ra-previous')); await settle();
+    assert.deepEqual(goCalls[0], { keys: ['direction', 'mark', 'open'], direction: 'previous', mark: false, open: 'function' });
+    press(skip); await settle();
+    assert.deepEqual(goCalls[1], { keys: ['direction', 'mark', 'open'], direction: 'next', mark: false, open: 'function' });
+    assert.equal(goCalls.length, 2, 'one command per tap');
+    assert.equal(legacy.gos, 0, 'the legacy next is never a second path or a second mark');
+    assert.equal(legacy.preps, 0);
+  } finally { f.api.close(); }
+});
+
+test('U59 C3: a supplied rounds playlist maps the explicit Read & next to mark true and hides a null Previous', async () => {
+  const p = pipeline(), page = fakePage(), goCalls = [], legacy = { states: 0, gos: 0 };
+  const legacyNext = { state: () => { legacy.states++; return { next: true, more: 1 }; }, prepare: () => null,
+    go: () => { legacy.gos++; return Promise.resolve(null); } };
+  const playlist = { kind: 'rounds',
+    state: () => ({ position: null, count: null, previous: false, next: true, more: 2, upcoming: null,
+      labels: { previous: null, next: 'Next unread · 2 more', markNext: '✓ Read & next' } }),
+    prepare: () => null,
+    go: opts => { goCalls.push({ keys: Object.keys(opts).sort(), direction: opts.direction, mark: opts.mark, open: typeof opts.open }); return Promise.resolve(null); },
+    leadIn: () => null };
+  const f = bootWith(p.fetch, page, {}, leadInsOff);
+  const view = f.api.open({ doc: page.doc, ...SPEC, text: 'Short.', next: legacyNext, playlist });
+  try {
+    await until(() => view.player);
+    assert.equal(view.playlist.kind, 'rounds');
+    const skip = page.body.querySelector('.ra-next-unread'), read = page.body.querySelector('.ra-read-next');
+    assert.equal(label(skip.textContent), label('Next unread · 2 more'));
+    assert.equal(label(read.textContent), label('✓ Read & next'));
+    assert.ok(!visible(page.body.querySelector('.ra-previous')), 'labels.previous null hides Previous');
+    assert.ok(visible(read), 'the explicit round action remains');
+    press(read); await settle();
+    assert.deepEqual(goCalls[0], { keys: ['direction', 'mark', 'open'], direction: 'next', mark: true, open: 'function' });
+    press(skip); await settle();
+    assert.deepEqual(goCalls[1], { keys: ['direction', 'mark', 'open'], direction: 'next', mark: false, open: 'function' });
+    assert.equal(goCalls.length, 2, 'no duplicate command');
+    assert.equal(legacy.states, 0);
+    assert.equal(legacy.gos, 0);
+  } finally { f.api.close(); }
+});
+
+// Actual A4 + actual open/prepare/player, with a keyed in-memory wire fixture and manually scheduled transport.
+// It has no alternative player/planner. All provider/title/cue/audio routes terminate here, never at a real origin.
+const docSource = fs.readFileSync(path.join(staticDir, 'read-aloud-doc.js'), 'utf8');
+const docFixtures = require('./fixtures/read-aloud-doc/reconstruct.cjs');
+const hashText = text => createHash('sha256').update(text).digest('hex');
+const readingKey = spec => JSON.stringify([spec.backend, spec.conversation, spec.message, spec.part || 'text']);
+function held() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+function documentText(count = 4, chars = 23000) {
+  return Array.from({ length: count }, (_, i) => '# Topic ' + (i + 1) + '\n\n' + ('Topic ' + (i + 1) + ' has exact words. ').repeat(Math.ceil(chars / 25)).slice(0, chars) + '\n\n').join('');
+}
+function documentRig(options = {}) {
+  const page = fakePage({ duration: options.seconds || 1800 }), items = options.items || new Map(), urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  const titleWaits = [], cueWaits = [], audioWaits = [], providerWaits = [], posts = [], warms = [];
+  let api, context, serial = 0, interval = 0, providers = 0;
+  const json = data => ({ ok: true, status: 200, json: async () => plain(data) });
+  const bad = (message = 'fixture audio failed', status = 503) => ({ ok: false, status, json: async () => ({ error: message, status: status === 409 ? 'replaced' : 'failure' }) });
+  function save(spec, text = '## Saved topic\n\nExact saved words.', chunks = null) {
+    const key = { backend: spec.backend, conversation: spec.conversation, message: spec.message, part: spec.part || 'text' };
+    const item = { id: readingKey(key), key, sourceHash: hashText(spec.text || ''), createdAt: ++serial, text,
+      chunks: chunks || [{ index: 0, text, chars: text.length, seconds: options.seconds || 1800, cached: true }], complete: true, meta: {}, voice: null };
+    items.set(readingKey(key), item); return item;
+  }
+  const audioReply = body => {
+    const item = [...items.values()].find(i => i.id === body.id);
+    if (body.generation && (!item || body.generation.createdAt !== item.createdAt || body.generation.sourceHash !== item.sourceHash)) return bad('The saved reading was replaced.', 409);
+    if (options.failAudio?.(body)) return bad();
+    const blob = new Blob(['inert audio']); blob.role = 'reading'; blob.request = body;
+    return { ok: true, status: 200, blob: async () => blob, headers: { get: () => String(options.seconds || 1800) } };
+  };
+  const fetch = async (url, init = {}) => {
+    const path = String(url), body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ path, body });
+    if (path === '/api/note-writer') {
+      if (options.holdTitles) { const gate = held(); titleWaits.push(gate); return gate.promise; }
+      return json({ text: options.titles || 'No optional model titles.' });
+    }
+    if (path === '/api/read-aloud/cue') {
+      const make = () => {
+        if (options.failCue) return bad('optional cue failed');
+        const blob = new Blob(['inert cue']); blob.role = 'cue';
+        return { ok: true, blob: async () => blob };
+      };
+      if (options.holdCue) { const gate = held(); cueWaits.push({ ...gate, release: () => gate.resolve(make()) }); return gate.promise; }
+      return make();
+    }
+    if (path === '/api/read-aloud/settings') return json({ rewrite: null, configured: true });
+    if (path.startsWith('/api/read-aloud/context?')) return json({ text: '[USER]\nEarlier native context.', bytes: 29, turns: 1, historyBoundaries: [] });
+    if (path.startsWith('https://openrouter.ai/')) {
+      const number = providers++, content = '## Spoken topic ' + number + '\n\nExact spoken words ' + number + '.';
+      const result = () => json({ choices: [{ finish_reason: 'stop', message: { content } }] });
+      if (options.holdProvider === number) { const gate = held(); providerWaits.push({ ...gate, release: () => gate.resolve(result()) }); return gate.promise; }
+      return result();
+    }
+    if (path.startsWith('/api/read-aloud/item?')) {
+      const key = Object.fromEntries(new URLSearchParams(path.split('?')[1])), id = readingKey(key);
+      if (!items.has(id) && key.backend === 'view' && options.savedSections !== false) {
+        const section = api?.current?.plan?.sections.find(s => readingKey(s.key) === id);
+        save({ ...key, text: section?.text || '' }, undefined, options.sectionChunks?.());
+      }
+      return json({ found: items.has(id), item: items.get(id), config: { configured: true, playbackRate: 1.35 } });
+    }
+    if (path === '/api/read-aloud/item' && body) {
+      posts.push(body);
+      const id = readingKey(body.key), old = items.get(id), append = body.segment > 0 && old;
+      const chunk = { index: append ? old.chunks.length : 0, text: body.text, chars: body.text.length, seconds: options.seconds || 1800 };
+      const chunks = append ? old.chunks.concat(chunk) : [chunk];
+      const item = { id, key: body.key, text: append ? old.text + '\n\n' + body.text : body.text, chunks,
+        sourceHash: body.sourceHash, createdAt: append ? old.createdAt : (old?.createdAt || serial) + 1, complete: body.run ? !!body.done : true, meta: body.meta };
+      items.set(id, item);
+      if (body.since !== undefined) { const { text, ...delta } = item; return json({ found: true, config: { configured: true }, item: { ...delta, chunks: chunks.slice(body.since), since: body.since, chunkCount: chunks.length } }); }
+      return json({ found: true, config: { configured: true }, item });
+    }
+    if (path === '/api/read-aloud/audio') {
+      if (!body.generation) warms.push(body);
+      if (options.holdAudio?.(body)) { const gate = held(); audioWaits.push({ ...gate, body, release: () => gate.resolve(audioReply(body)) }); return gate.promise; }
+      return audioReply(body);
+    }
+    throw new Error('No real transport permitted: ' + path);
+  };
+  const values = storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'inert fixture', pane_read_aloud_lead_ins_v1: 'off', ...options.saved });
+  context = { btoa, fetch, Blob, TextEncoder, crypto: globalThis.crypto, AbortController, URLSearchParams,
+    localStorage: options.storage || values, setTimeout, clearTimeout,
+    setInterval(fn, ms) { const id = ++interval; intervals.set(id, { fn, ms }); return id; }, clearInterval(id) { intervals.delete(id); },
+    URL: { createObjectURL(blob) { const url = 'blob:fixture-' + (++serial); urls.set(url, blob); return url; }, revokeObjectURL(url) { revoked.push(url); } },
+    ...(options.globals || {}) };
+  vm.createContext(context); vm.runInContext(defaults + '\n' + core + '\n' + docSource + '\n' + readAloud, context);
+  api = context.opcReadAloud;
+  const tick = async () => { for (const [id, timer] of [...intervals]) if (intervals.has(id) && timer.ms === 250) timer.fn(); await settle(); };
+  const countdownTick = async () => { for (const [id, timer] of [...intervals]) if (intervals.has(id) && timer.ms === 1000) timer.fn(); await settle(); };
+  const close = () => {
+    api.close(); for (const job of api.jobs.values()) job.controller.abort();
+    for (const gate of titleWaits) gate.resolve(json({ text: '' }));
+    for (const gate of [...cueWaits, ...audioWaits, ...providerWaits]) gate.release();
+  };
+  return { api, doc: context.opcReadAloudDoc, context, page, items, requests, posts, warms, urls, revoked, titleWaits, cueWaits, audioWaits, providerWaits,
+    save, options, tick, countdownTick, close, json, get providers() { return providers; } };
+}
+const NATIVE = { backend: 'claude', conversation: 'native-conversation', message: 'native-message', part: 'thinking:2',
+  itemKey: 'item:server-stamped@native', readKey: 'round:server-stamped@native', time: 1794050100,
+  contextQuery: { backend: 'claude', targetRef: 'captured-native-target', before: 'native-before-cut' } };
+
+test('U59 C4/C11: oversized native admission freezes native cut/keys/time and separates internal section movement from outer marks', async () => {
+  const rig = documentRig({ savedSections: false }), source = documentText(3), commands = [];
+  const next = { state: () => ({ next: true, more: 7, upcoming: 'outer-next' }), prepare: () => { throw new Error('Outer preparation must wait for the last section'); },
+    go: payload => { commands.push(payload.markCurrent); return 'outer notice'; } };
+  const view = rig.api.open({ ...NATIVE, text: source, next, doc: rig.page.doc });
+  try {
+    await until(() => view.plan && view.player?.playing); await view.job.promise; await settle();
+    const plan = view.plan, section = plan.sections[0];
+    assert.ok(plan.sections.length > 1);
+    assert.equal(view.spec.backend, 'view'); assert.equal(view.spec.message, section.key.message);
+    assert.deepEqual(plain(view.spec.native), { key: plain(rig.api.itemKey(NATIVE)), itemKey: NATIVE.itemKey, readKey: NATIVE.readKey, time: NATIVE.time, contextQuery: NATIVE.contextQuery });
+    const identity = 'native:' + JSON.stringify([NATIVE.backend, NATIVE.conversation, NATIVE.message, NATIVE.part]);
+    assert.equal(section.key.conversation, 'doc-' + hashText(identity).slice(0, 16));
+    assert.equal(section.sourceHash, hashText(section.text));
+    assert.equal(rig.posts[0].sourceHash, section.sourceHash);
+    assert.equal(rig.posts[0].meta.sourceChars, section.text.length);
+    const cuts = rig.requests.filter(r => r.path.startsWith('/api/read-aloud/context?')).map(r => new URLSearchParams(r.path.split('?')[1]).get('before'));
+    assert.deepEqual(cuts, [NATIVE.contextQuery.before]);
+    assert.ok(!cuts.some(c => c.startsWith('sec-')));
+    const element = view.audio;
+    press(rig.page.body.querySelector('.ra-section-next'));
+    await until(() => view.section === 1 && view.job); await view.job.promise; await settle();
+    assert.equal(view.audio, element); assert.equal(rig.page.audios.length, 1);
+    assert.deepEqual(commands, []);
+    press(rig.page.body.querySelector('.ra-section-previous')); await until(() => view.section === 0 && view.player?.playing);
+    assert.deepEqual(commands, []);
+    press(rig.page.body.querySelector('.ra-read-next')); await settle();
+    assert.deepEqual(commands, [true], 'only the explicit captured outer command gets a read mark');
+    assert.equal(rig.page.body.querySelector('.ra-next-unread').textContent, 'Next unread · 7 more');
+    assert.equal(view.plan, plan);
+  } finally { rig.close(); }
+});
+
+for (const file of Object.keys(docFixtures.FILES)) test('U59 C5: immediate actual-player fixed Contents consumes stripped fixture ' + file, async () => {
+  const rig = documentRig({ holdTitles: true }), text = docFixtures.loadText(file);
+  const view = rig.api.open({ text, title: file, document: { identity: 'fixture:' + file, modifiedAt: null, gatheredTags: false }, doc: rig.page.doc });
+  try {
+    assert.equal(rig.page.audios.length, 1, 'the unlocked element and sheet exist synchronously');
+    assert.ok(rig.page.body.querySelector('.ra-overlay'));
+    await until(() => view.plan);
+    const plan = view.plan, rows = rig.page.body.querySelectorAll('.ra-section-row');
+    assert.equal(rows.length, plan.sections.length); assert.equal(plan.text, text.replace(/\r\n?/g, '\n'));
+    assert.equal(plan.sections.map(s => s.text).join(''), plan.text);
+    assert.equal(view.item, null); assert.equal(rig.posts.length, 0); assert.equal(rig.providers, 0);
+    assert.equal(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/item')).length, 0);
+    assert.equal(plan.titlesStatus, 'pending');
+    const fixed = plain(plan.sections.map(s => [s.index, s.start, s.end, s.key, s.sourceHash]));
+    press(rows[0]); await until(() => view.player?.playing);
+    const block = rig.page.body.querySelector('.ra-chunk'), key = view.spec.message;
+    rig.titleWaits[0].resolve(rig.json({ text: plan.sections.map((s, i) => (i + 1) + ' | Refined whole title | Covers the entire section.').join('\n') }));
+    await plan.titled; await settle();
+    assert.equal(view.plan, plan); assert.equal(view.spec.message, key); assert.equal(view.section, 0);
+    assert.equal(rig.page.body.querySelector('.ra-chunk'), block, 'title arrival never rebuilds selected words');
+    assert.deepEqual(plain(plan.sections.map(s => [s.index, s.start, s.end, s.key, s.sourceHash])), fixed);
+    assert.match(textOf(rows[0]), /Refined whole title/);
+  } finally { rig.close(); }
+});
+
+test('U59 C5: a delayed title reply after replacement is inert; failure keeps usable deterministic rows', async () => {
+  const rig = documentRig({ holdTitles: true }), text = documentText(2);
+  const old = rig.api.open({ text, document: { identity: 'old document' }, doc: rig.page.doc });
+  try {
+    await until(() => old.plan);
+    const plan = old.plan;
+    const next = rig.api.open({ text: text.replace('Topic 1', 'Other 1'), document: { identity: 'new document' }, doc: rig.page.doc });
+    await until(() => next.plan);
+    const rows = rig.page.body.querySelectorAll('.ra-section-row'), before = rows.map(textOf);
+    rig.titleWaits[0].resolve(rig.json({ text: '1 | Obsolete title arrives | Must not publish.' }));
+    await plan.titled; await settle();
+    assert.equal(rig.api.current, next); assert.deepEqual(rows.map(textOf), before);
+    rig.titleWaits[1].resolve({ ok: false }); await next.plan.titled; await settle();
+    assert.equal(next.plan.titlesStatus, 'fallback'); assert.deepEqual(rows.map(textOf), before);
+    press(rows[0]); await until(() => next.player?.playing);
+  } finally { rig.close(); }
+});
+
+test('U59 C5: identity is not content; editing reuses only unchanged section keys in the actual admission path', async () => {
+  const rig = documentRig(), text = documentText(3);
+  try {
+    const first = rig.api.open({ text, document: { identity: 'stable identity' }, doc: rig.page.doc }); await until(() => first.plan);
+    const plan = first.plan;
+    const edit = rig.api.open({ text: text.replace('Topic 3 has exact words.', 'Topic 3 has other words.'), document: { identity: 'stable identity' }, doc: rig.page.doc }); await until(() => edit.plan);
+    assert.equal(edit.plan.sections[0].key.message, plan.sections[0].key.message);
+    assert.equal(edit.plan.sections[0].key.conversation, plan.sections[0].key.conversation);
+    assert.notEqual(edit.plan.hash, plan.hash);
+    const other = rig.api.open({ text, document: { identity: 'another identity' }, doc: rig.page.doc }); await until(() => other.plan);
+    assert.equal(other.plan.hash, plan.hash); assert.equal(other.plan.sections[0].key.message, plan.sections[0].key.message);
+    assert.notEqual(other.plan.sections[0].key.conversation, plan.sections[0].key.conversation);
+  } finally { rig.close(); }
+});
+
+for (const [name, text, gatheredTags, empty] of [
+  ['empty', ' \n ', false, true], ['image-only', '![An image](image.png)', false, true], ['gathered vocabulary', '#a #b #c', true, true],
+  ['numeric prose', '12345\n\n2026-11-07', false, false], ['raw prose', 'A short raw document.', false, false],
+  ['rendered tag slice', '# Tag results\n\nA real result about #a.', false, false],
+  ['indivisible oversized', '```\n' + 'x'.repeat(60000) + '\n```', false, false],
+]) test('U59 C6: document admission for ' + name + ' is empty honestly or passes through A4 once without recursion', async () => {
+  const rig = documentRig({ savedSections: false }), view = rig.api.open({ text, document: { identity: name, gatheredTags }, doc: rig.page.doc });
+  try {
+    await until(() => view.plan);
+    if (empty) {
+      assert.equal(view.plan.empty, true); assert.equal(view.plan.sections.length, 0);
+      assert.equal(rig.page.body.querySelector('.ra-state').textContent, 'Nothing to read aloud here');
+      assert.equal(rig.posts.length, 0); assert.equal(rig.providers, 0);
+    } else {
+      const plan = view.plan;
+      assert.equal(plan.sections.length, 1); assert.equal(rig.page.body.querySelector('.ra-contents-bar').hidden, true);
+      if (name === 'raw prose') {
+        press(rig.page.body.querySelector('.ra-contents-close'));
+        assert.equal(rig.page.body.querySelector('.ra-play').disabled, false, 'a single-section document remains startable after Contents closes');
+        press(rig.page.body.querySelector('.ra-play'));
+      } else press(rig.page.body.querySelector('.ra-section-row'));
+      await until(() => view.job); await view.job.promise; await settle();
+      assert.equal(view.plan, plan); assert.equal(view.spec.text, plan.sections[0].text);
+      assert.equal(rig.posts[0].sourceHash, hashText(plan.sections[0].text));
+      assert.equal(rig.posts[0].key.message, plan.sections[0].key.message);
+      assert.equal(rig.requests.filter(r => r.path === '/api/note-writer').length, 1);
+      if (name === 'indivisible oversized') { assert.equal(plan.sections[0].oversized, true); assert.equal(rig.providers, 1); }
+      assert.equal(view.player.more, false);
+    }
+  } finally { rig.close(); }
+});
+
+test('U59 C6: complete old long native readings replay unchanged; only explicit Regenerate admits sections', async () => {
+  const rig = documentRig(), text = documentText(3), oldWords = 'Exact old long saved words.';
+  rig.save({ ...NATIVE, text }, oldWords);
+  const view = rig.api.open({ ...NATIVE, text, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing);
+    assert.equal(view.item.text, oldWords); assert.equal(view.plan, null); assert.equal(view.spec.backend, 'claude');
+    assert.equal(rig.requests.filter(r => r.path === '/api/note-writer').length, 0);
+    press(rig.page.body.querySelector('.ra-regenerate')); await until(() => view.plan && view.section === 0 && view.player?.playing);
+    assert.equal(view.spec.native.key.message, NATIVE.message); assert.equal(view.spec.backend, 'view');
+  } finally { rig.close(); }
+});
+
+for (const [rate, threshold] of [[0.75, 900], [1, 900], [2, 600]]) test('U59 C7: sections prepare at half or ten listening minutes left at rate ' + rate, async () => {
+  const rig = documentRig({ seconds: 1800, saved: { pane_read_aloud_rate_v1: String(rate) } });
+  const here = { ...NATIVE, text: 'Current bounded reading.' }, next = { ...NATIVE, message: 'next-section', text: 'Next bounded reading.' };
+  rig.save(here); const future = rig.save(next, 'Future words.', [{ index: 0, text: 'First future part.', chars: 18, seconds: 900 }, { index: 1, text: 'Second future part.', chars: 19, seconds: 900 }]);
+  let prepares = 0;
+  const playlist = { kind: 'sections', state: () => ({ position: 1, count: 3, previous: false, next: true, more: null, upcoming: rig.api.itemKey(next),
+    labels: { previous: null, next: 'Next section', markNext: null } }), prepare: () => { prepares++; return next; }, go() {}, leadIn: () => null };
+  const view = rig.api.open({ ...here, playlist, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await rig.tick(); assert.equal(prepares, 0);
+    view.audio.currentTime = threshold - 0.1; await rig.tick(); assert.equal(prepares, 0);
+    view.audio.currentTime = threshold; await rig.tick(); await settle();
+    assert.equal(prepares, 1); assert.equal(rig.warms.filter(b => b.id === future.id).length, 1);
+    assert.deepEqual(rig.warms.filter(b => b.id === future.id).map(b => b.chunk), [0], 'only the first future audio part is warmed');
+    for (let i = 0; i < 4; i++) await rig.tick();
+    assert.equal(prepares, 1, 'the rest of the playlist is not prepared');
+  } finally { rig.close(); }
+});
+
+test('U59 C7: an unfinished first pass is not the whole section duration; the single future rewrite continues beyond readiness', async () => {
+  const rig = documentRig({ savedSections: false, holdProvider: 1 });
+  const here = { ...NATIVE, text: 'Current section source. '.repeat(1400) }, future = { ...NATIVE, message: 'future-bounded', text: 'Future section source. '.repeat(1300) };
+  let prepares = 0;
+  const playlist = { kind: 'sections', state: () => ({ position: 1, count: 4, previous: false, next: true, more: null, upcoming: rig.api.itemKey(future),
+    labels: { previous: null, next: 'Next section', markNext: null } }), prepare: () => { prepares++; return future; }, go() {}, leadIn: () => null };
+  const view = rig.api.open({ ...here, playlist, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing && rig.providerWaits.length === 1);
+    await rig.tick(); assert.equal(prepares, 0, 'source-duration estimate prevents a short first pass triggering a long section early');
+    rig.providerWaits[0].release(); await view.job.promise; await settle();
+    const halfway = view.player.total() / 2; view.audio.currentTime = halfway;
+    await rig.tick(); await until(() => rig.warms.some(b => b.id.includes('future-bounded')));
+    await until(() => !rig.api.jobs.size);
+    assert.equal(prepares, 1);
+    const futurePosts = rig.posts.filter(p => p.key.message === future.message);
+    assert.equal(futurePosts.length, rig.api.splitPasses(future.text).length);
+    assert.ok(futurePosts.length > 1, 'first readiness did not suspend the remaining rewrite passes');
+    assert.ok(rig.warms.filter(b => b.id.includes('future-bounded')).every(b => b.chunk === 0));
+  } finally { rig.close(); }
+});
+
+test('U59 C7/C11: internal sections exclude the outer future round until the logical last section', async () => {
+  const rig = documentRig({ seconds: 1800 }), text = documentText(2, 26000), outer = { ...NATIVE, message: 'outer-future', text: 'Outer future words.' };
+  rig.save(outer); let outerPrepares = 0;
+  const next = { state: () => ({ next: true, upcoming: outer.message, more: 2 }), prepare: () => { outerPrepares++; return { ...outer, part: 'text' }; }, go() {} };
+  const view = rig.api.open({ ...NATIVE, part: 'text', text, next, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing && view.plan);
+    view.audio.currentTime = 900; await rig.tick();
+    assert.equal(outerPrepares, 0);
+    assert.equal(rig.warms.length, 1);
+    assert.equal(rig.warms[0].id, readingKey(view.plan.sections[1].key));
+    press(rig.page.body.querySelector('.ra-section-next')); await until(() => view.section === 1 && view.player?.playing);
+    view.audio.currentTime = 900; await rig.tick();
+    assert.equal(outerPrepares, 1);
+    assert.equal(view.section, 1, 'obtaining a future spec never mutates the section position');
+  } finally { rig.close(); }
+});
+
+for (const order of ['cue first', 'reading first']) test('U59 C8: held ' + order + ' readiness sequences one element; cue end is never reading end', async () => {
+  const rig = documentRig({ holdCue: true, holdAudio: () => true, saved: { pane_read_aloud_lead_ins_v1: 'on', pane_read_aloud_autoplay_v1: 'on' } });
+  const spec = { ...NATIVE, text: 'Exact source words.' }, words = '## Topic\n\nExact **saved** words.', marks = [];
+  rig.save(spec, words);
+  const view = rig.api.open({ ...spec, next: { state: () => ({ next: false }), go: p => marks.push(p.markCurrent) }, doc: rig.page.doc });
+  try {
+    await until(() => rig.cueWaits.length && rig.audioWaits.length);
+    const audio = view.audio;
+    if (order === 'cue first') rig.cueWaits[0].release(); else rig.audioWaits[0].release();
+    await settle(); assert.equal(rig.urls.get(audio.src)?.role, undefined, 'one readiness alone cannot claim the element');
+    if (order === 'cue first') rig.audioWaits[0].release(); else rig.cueWaits[0].release();
+    await until(() => rig.urls.get(audio.src)?.role === 'cue');
+    rig.page.win.getSelection = () => 'selected saved words';
+    endPageAudio(audio); await settle();
+    assert.equal(rig.urls.get(audio.src)?.role, 'reading'); assert.equal(rig.page.audios.length, 1);
+    assert.equal(view.player.playing, true); assert.equal(view.item.text, words); assert.equal(rig.page.win.getSelection(), 'selected saved words');
+    assert.deepEqual(marks, []); assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+    assert.equal(rig.posts.length, 0, 'the metadata cue is never saved as body words');
+    assert.equal(copiedText(rig.page, view), words);
+    const cue = rig.requests.find(r => r.path === '/api/read-aloud/cue').body;
+    assert.deepEqual(Object.keys(cue).sort(), ['schemaVersion', 'text']); assert.equal(cue.schemaVersion, 1);
+    assert.ok(cue.text.length > 0 && cue.text.length <= 240); assert.doesNotMatch(cue.text, /Exact|saved|Topic/);
+  } finally { rig.close(); }
+});
+
+test('U59 C8: optional cue failure falls through to the exact usable saved reading and Copy', async () => {
+  const rig = documentRig({ failCue: true, saved: { pane_read_aloud_lead_ins_v1: 'on' } }), spec = { ...NATIVE, text: 'Source.' };
+  rig.save(spec, 'Exact retained body words.');
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing);
+    assert.equal(rig.urls.get(view.audio.src)?.role, 'reading'); assert.equal(view.item.text, 'Exact retained body words.');
+    assert.equal(copiedText(rig.page, view), view.item.text); assert.equal(rig.page.audios.length, 1);
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, 1);
+  } finally { rig.close(); }
+});
+
+for (const action of ['tap', 'pause', 'restart', 'close', 'regenerate', 'switch']) test('U59 C8: a late held cue cannot take over after ' + action, async () => {
+  const rig = documentRig({ holdCue: true, saved: { pane_read_aloud_lead_ins_v1: 'on' } }), spec = { ...NATIVE, text: 'Current source.' };
+  const words = 'Exact saved words.';
+  rig.save(spec, words, [{ index: 0, text: words, chars: words.length, seconds: 1800 }, { index: 1, text: 'Second words.', chars: 13, seconds: 1800 }]);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player && rig.cueWaits.length);
+    rig.options.holdCue = false; rig.options.failCue = true; // any newer optional lead-in fails independently, never the body
+    if (action === 'tap') view.player.jump(1);
+    else if (action === 'pause') view.player.toggle();
+    else if (action === 'restart') view.player.restart();
+    else if (action === 'close') rig.api.close();
+    else if (action === 'regenerate') press(rig.page.body.querySelector('.ra-regenerate'));
+    else {
+      const other = { ...NATIVE, message: 'other-reading', text: 'Other source.', time: null }; rig.save(other, 'Other exact words.');
+      rig.api.open({ ...other, audio: view.audio, doc: rig.page.doc });
+    }
+    if (action === 'regenerate') {
+      await until(() => view.job); await view.job.promise;
+      await until(() => rig.urls.get(view.audio.src)?.role === 'reading');
+    }
+    await settle(); const current = rig.api.current, source = view.audio.src;
+    rig.cueWaits[0].release(); await settle();
+    assert.equal(view.audio.src, source, 'late cue cannot change the newer source');
+    assert.notEqual(rig.urls.get(view.audio.src)?.role, 'cue'); assert.equal(rig.page.audios.length, 1);
+    if (action === 'pause') assert.equal(view.player.playing, false);
+    if (action === 'tap') assert.equal(view.player.index, 1);
+    if (action === 'switch') assert.equal(current.item.text, 'Other exact words.');
+    if (action === 'regenerate') assert.equal(rig.urls.get(view.audio.src).request.generation.createdAt, view.item.createdAt);
+    if (action !== 'close' && action !== 'regenerate' && action !== 'switch') assert.equal(view.item.text, words);
+    const cueURLs = [...rig.urls].filter(([, blob]) => blob.role === 'cue').map(([url]) => url);
+    assert.ok(cueURLs.every(url => rig.revoked.filter(x => x === url).length === 1), 'every obsolete cue URL is released once');
+  } finally { rig.close(); }
+});
+
+test('U59 C8: pausing an already speaking lead-in restores reading handlers and keeps the pending body paused', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_lead_ins_v1: 'on' } }), spec = { ...NATIVE, text: 'Source.' };
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
+    view.player.toggle(); await settle();
+    assert.equal(rig.urls.get(view.audio.src)?.role, 'reading'); assert.equal(view.player.playing, false);
+    view.player.toggle(); await settle(); assert.equal(view.player.playing, true);
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, 1);
+  } finally { rig.close(); }
+});
+
+test('U59 C2/C4: a long prepared native keeps its requested four-field key through first-section handover', async () => {
+  const rig = documentRig({ savedSections: false }), next = { ...NATIVE, text: documentText(3) };
+  const handle = rig.api.prepare(next);
+  try {
+    await handle.done;
+    assert.equal(handle.key, readingKey(next));
+    const saved = rig.posts[0], identity = 'native:' + JSON.stringify([next.backend, next.conversation, next.message, next.part]);
+    assert.equal(saved.key.backend, 'view'); assert.equal(saved.key.conversation, 'doc-' + hashText(identity).slice(0, 16));
+    handle.handOver(); handle.cancel();
+    // An ordinary independent open takes over this same prepared actual section through the existing keyed job/cache.
+    const view = rig.api.open({ ...next, doc: rig.page.doc }); await until(() => view.plan && view.player?.playing);
+    assert.equal(view.spec.message, saved.key.message); assert.equal(view.spec.native.key.message, next.message);
+    assert.ok(rig.requests.filter(r => r.path.startsWith('/api/read-aloud/context?')).every(r => new URLSearchParams(r.path.split('?')[1]).get('before') === next.contextQuery.before));
+  } finally { handle.cancel(); rig.close(); }
+});
+
+test('U59 C2: upcoming changes while a saved lookup awaits prevent the obsolete first audio warm even without a UI tick', async () => {
+  const p = pipeline(), page = fakePage(), target = { ...SPEC, message: 'future', text: 'future source' }, gate = held();
+  let upcoming = 'future', lookup = false;
+  const warmed = [], fetch = async (url, init = {}) => {
+    if (String(url) === '/api/read-aloud/audio') warmed.push(JSON.parse(init.body));
+    if (String(url).includes('message=future')) { lookup = true; return gate.promise; }
+    return p.fetch(url, init);
+  };
+  const rig = manualPage(fetch, leadInsOff), next = { state: () => ({ next: true, more: 1, upcoming }), prepare: () => target, go() {} };
+  const view = rig.api.open({ doc: rig.page.doc, ...SPEC, next });
+  try {
+    await until(() => view.player?.playing); await rig.tick(); await until(() => lookup);
+    upcoming = 'new future';
+    gate.resolve({ ok: true, json: async () => ({ found: true, item: { id: 'obsolete-future', text: 'old future words', chunks: [{ text: 'old future words', chars: 16 }], complete: true }, config: { configured: true } }) });
+    await settle();
+    assert.ok(!warmed.some(body => body.id === 'obsolete-future'), 'no obsolete cache warm before the next tick');
+  } finally { rig.api.close(); }
+});
+
+for (const [name, query, expected] of [['explicit cut', { backend: 'claude', before: 'exact original cut' }, 'exact original cut'],
+  ['legacy fallback', { backend: 'claude' }, NATIVE.message], ['explicit no-context', null, null]]) {
+  test('U59 C4: native context capture preserves ' + name + ' before awaits', async () => {
+    const rig = documentRig(), spec = { ...NATIVE, contextQuery: query && { ...query }, text: 'Short source to rewrite.' };
+    const view = rig.api.open({ ...spec, doc: rig.page.doc });
+    if (spec.contextQuery) spec.contextQuery.before = 'mutated after open';
+    try {
+      await until(() => view.job); await view.job.promise; await settle();
+      const contexts = rig.requests.filter(r => r.path.startsWith('/api/read-aloud/context?'));
+      if (expected === null) assert.equal(contexts.length, 0);
+      else { assert.equal(contexts.length, 1); assert.equal(new URLSearchParams(contexts[0].path.split('?')[1]).get('before'), expected); }
+      assert.equal(view.spec.time, NATIVE.time); assert.equal(view.spec.native.time, NATIVE.time);
+    } finally { rig.close(); }
+  });
+}
+
+for (const [name, prefs, shouldCue] of [['missing', {}, true], ['on', { pane_read_aloud_lead_ins_v1: 'on' }, true], ['off', { pane_read_aloud_lead_ins_v1: 'off' }, false],
+  ['unavailable storage', {}, true]]) test('U59 C9: spoken lead-ins ' + name + ' defaults independently of rate and Auto-play', async () => {
+  const saved = { pane_read_aloud_lead_ins_v1: 'on', ...prefs }, spec = { ...NATIVE, text: 'Saved source.' };
+  if (name === 'missing') delete saved.pane_read_aloud_lead_ins_v1;
+  const rig = documentRig({ saved, failCue: true,
+    ...(name === 'unavailable storage' ? { storage: { getItem() { throw new Error('storage unavailable'); }, setItem() { throw new Error('storage unavailable'); } } } : {}) });
+  if (name === 'missing') rig.context.localStorage.removeItem('pane_read_aloud_lead_ins_v1');
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing);
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, shouldCue ? 1 : 0);
+    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play next: Off');
+    assert.equal(view.rate, 1.35);
+    rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
+    const toggle = rig.page.body.querySelector('.ra-set-lead-ins');
+    assert.equal(toggle.getAttribute('aria-pressed'), String(shouldCue));
+    if (name !== 'unavailable storage') {
+      press(toggle); assert.equal(rig.context.localStorage.getItem('pane_read_aloud_lead_ins_v1'), shouldCue ? 'off' : 'on');
+      assert.equal(view.rate, 1.35); assert.equal(rig.context.localStorage.getItem('pane_read_aloud_autoplay_v1'), null);
+      assert.equal(rig.posts.length, 0);
+    }
+  } finally { rig.close(); }
+});
+
+test('U59 C9: spoken off leaves the opted-in visual countdown and explicit mark policy on', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'off', pane_read_aloud_rate_v1: '1.75' } });
+  const spec = { ...NATIVE, text: 'Source.' }, marks = [];
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc, next: { state: () => ({ next: true, upcoming: null, more: 2 }), go: p => { marks.push(p.markCurrent); return 'notice'; } } });
+  try {
+    await until(() => view.player?.playing); endPageAudio(view.audio); await settle();
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false);
+    assert.deepEqual(marks, []); assert.equal(view.rate, 1.75);
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue' || r.path.includes('read-aloud-cue')).length, 0);
+    press(rig.page.body.querySelector('.ra-read-next')); await settle();
+    assert.deepEqual(marks, [true]); assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+  } finally { rig.close(); }
+});
+
+test('U59 C9: structured local calendar, unknown dates and long optional labels stay within the cue route budget without body words', async () => {
+  const now = new Date(2026, 10, 7, 15, 30), FixedDate = class extends Date { constructor(...args) { super(...(args.length ? args : [now.getTime()])); } static now() { return now.getTime(); } };
+  for (const [days, year, pattern] of [[0, 2026, /Today at/], [1, 2026, /Yesterday at/], [3, 2026, /Wednesday at/], [40, 2026, /September/], [0, 2024, /2024/]]) {
+    const date = new Date(now); date.setFullYear(year); date.setDate(date.getDate() - days);
+    const rig = documentRig({ failCue: true, saved: { pane_read_aloud_lead_ins_v1: 'on' }, globals: { Date: FixedDate } });
+    const spec = { ...NATIVE, text: 'BODY WORDS MUST NOT BECOME A CUE', time: date.getTime() / 1000 };
+    rig.save(spec);
+    const view = rig.api.open({ ...spec, doc: rig.page.doc });
+    try { await until(() => view.player?.playing); const cue = rig.requests.find(r => r.path === '/api/read-aloud/cue'); assert.match(cue.body.text, pattern); assert.doesNotMatch(cue.body.text, /BODY WORDS/); }
+    finally { rig.close(); }
+  }
+  const rig = documentRig({ failCue: true, saved: { pane_read_aloud_lead_ins_v1: 'on' } }), spec = { ...NATIVE, time: null, title: 'Yesterday at 9 pm is only a caption', text: 'No known native time.' };
+  rig.save(spec);
+  try {
+    let view = rig.api.open({ ...spec, doc: rig.page.doc }); await until(() => view.player?.playing);
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, 0, 'unknown raw time never parses the caption');
+    const facts = { time: null, conversation: 'Conversation '.repeat(90), document: 'Document '.repeat(90), modifiedAt: NATIVE.time,
+      section: { position: 2, count: 9, title: 'Section label '.repeat(90) }, transition: 'wrapped', more: 13 };
+    view = rig.api.open({ ...spec, playlist: { kind: 'items', state: () => null, leadIn: () => facts }, doc: rig.page.doc }); await until(() => view.player?.playing);
+    const cue = rig.requests.find(r => r.path === '/api/read-aloud/cue').body.text;
+    assert.ok(cue.length > 0 && cue.length <= 240); assert.match(cue, /Back to the oldest unread/); assert.match(cue, /Section 2 of 9/); assert.match(cue, /13 more unread replies/);
+    assert.match(cue, /Last changed/); assert.doesNotMatch(cue, /No known native time|Yesterday at 9/);
+  } finally { rig.close(); }
+});
+
+test('U59 C10: slow and failed next-section preparation retains current words and offers Retry, then continues in the same element', async () => {
+  const rig = documentRig({ seconds: 1800 }), text = documentText(2, 26000), view = rig.api.open({ text, document: { identity: 'slow next' }, doc: rig.page.doc });
+  try {
+    await until(() => view.plan); press(rig.page.body.querySelector('.ra-section-row')); await until(() => view.player?.playing);
+    const first = view.item.text, element = view.audio, future = readingKey(view.plan.sections[1].key);
+    rig.options.holdAudio = b => b.id === future && !b.generation;
+    rig.options.failAudio = b => b.id === future;
+    endPageAudio(element); await until(() => rig.audioWaits.length);
+    assert.equal(view.section, 0); assert.equal(view.item.text, first); assert.match(rig.page.body.querySelector('.ra-next-note').textContent, /Preparing the next section/);
+    rig.audioWaits[0].release(); await until(() => !rig.page.body.querySelector('.ra-section-retry').hidden);
+    assert.equal(view.section, 0); assert.equal(copiedText(rig.page, view), first);
+    rig.options.holdAudio = null; rig.options.failAudio = null;
+    press(rig.page.body.querySelector('.ra-section-retry')); await until(() => view.section === 1 && view.player?.playing);
+    assert.equal(view.audio, element); assert.equal(rig.page.audios.length, 1);
+  } finally { rig.close(); }
+});
+
+test('U59 C10/C11: two hosts share section cache keys but never adopt another generation under captured words or mark its native round', async () => {
+  const items = new Map(), makeChunks = () => Array.from({ length: 20 }, (_, index) => ({ index, text: 'Captured part ' + index, chars: 20, seconds: 60 }));
+  const one = documentRig({ items, seconds: 60, sectionChunks: makeChunks, saved: { pane_read_aloud_autoplay_v1: 'on' } });
+  const two = documentRig({ items, seconds: 60, sectionChunks: makeChunks }), text = documentText(2, 26000), marks = [];
+  const spec = { ...NATIVE, text, next: { state: () => ({ next: false }), go: p => marks.push(p.markCurrent) } };
+  const first = one.api.open({ ...spec, doc: one.page.doc });
+  try {
+    await until(() => first.plan && first.player?.playing); const words = first.item.text, key = first.spec.message;
+    const second = two.api.open({ ...spec, doc: two.page.doc }); await until(() => second.plan && second.player?.playing);
+    assert.equal(second.spec.message, key); assert.equal(second.spec.native.key.message, NATIVE.message);
+    press(two.page.body.querySelector('.ra-regenerate')); await until(() => second.job); await second.job.promise; await settle();
+    assert.notEqual(second.item.createdAt, first.item.createdAt);
+    first.player.jump(19); await settle();
+    assert.match(one.page.body.querySelector('.ra-state').textContent, /replaced/i);
+    assert.equal(first.item.text, words); assert.equal(copiedText(one.page, first), words);
+    first.player.jump(0); await settle(); assert.equal(first.player.playing, true, 'retained matching audio remains available');
+    first.player.jump(1); await settle(); // this matching one-ahead URL is retained too
+    assert.deepEqual(marks, []); assert.equal(first.spec.native.key.message, NATIVE.message);
+    assert.equal(one.page.audios.length, 1); assert.equal(two.page.audios.length, 1);
+  } finally { one.close(); two.close(); }
+});
+
+test('U59 C8 legacy mechanism: a body tap during the fixed countdown cue restores body end handlers immediately', async () => {
+  const rig = documentRig({ seconds: 60, saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'off' } });
+  const spec = { ...NATIVE, time: null, text: 'Source.' }, marks = [];
+  rig.save(spec, 'Exact words.', [0, 1, 2].map(index => ({ index, text: 'Exact words ' + index, chars: 13, seconds: 60 })));
+  const view = rig.api.open({ ...spec, doc: rig.page.doc, next: { state: () => ({ next: true, more: 1 }), go: p => marks.push(p.markCurrent) } });
+  try {
+    await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
+    rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
+    view.player.jump(2); await settle(); endPageAudio(view.audio);
+    await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false);
+    view.player.jump(0); await settle();
+    endPageAudio(view.audio); await settle();
+    assert.equal(view.player.index, 1, 'body end is a body advance, not the old cue completion handler');
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+    assert.deepEqual(marks, []); assert.equal(rig.page.audios.length, 1);
+  } finally { rig.close(); }
+});
+
+for (const action of ['automatic part end', 'newer tap', 'close']) test('U59 C3/C8: pending legacy navigation versus ' + action + ' respects user intent, not incidental audio progress', async () => {
+  const rig = documentRig({ seconds: 60 }), spec = { ...NATIVE, time: null, text: 'Current source.' }, next = { ...NATIVE, time: null, message: 'future-reading', text: 'Future source.', doc: rig.page.doc };
+  rig.save(spec, 'Current exact words.', [0, 1, 2].map(index => ({ index, text: 'Current part ' + index, chars: 14, seconds: 60 })));
+  rig.save(next, 'Future exact words.');
+  const wait = held(); let callback, accepted;
+  const view = rig.api.open({ ...spec, doc: rig.page.doc, next: { state: () => ({ next: true, more: 1 }),
+    async go({ open }) { callback = open; await wait.promise; accepted = open(next); return null; } } });
+  try {
+    await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
+    press(rig.page.body.querySelector('.ra-next-unread')); await until(() => callback);
+    if (action === 'automatic part end') { endPageAudio(view.audio); await until(() => view.player.index === 1); }
+    else if (action === 'newer tap') view.player.jump(2);
+    else rig.api.close();
+    wait.resolve(); await settle();
+    assert.equal(accepted, action === 'automatic part end');
+    if (accepted) { assert.equal(rig.api.current.item.text, 'Future exact words.'); assert.equal(rig.api.current.audio, view.audio); }
+    else if (action === 'newer tap') { assert.equal(rig.api.current, view); assert.equal(view.player.index, 2); }
+  } finally { wait.resolve(); rig.close(); }
+});
+
+test('U59 C2/C4: the actual one-ahead handover reuses one first-section plan without losing requested native identity or wrapped facts', async () => {
+  const rig = documentRig({ savedSections: false, failCue: true, saved: { pane_read_aloud_lead_ins_v1: 'on' } });
+  const current = { ...NATIVE, time: null, message: 'current', text: 'Current source.' }, future = { ...NATIVE, text: documentText(3) };
+  rig.save(current);
+  const foundation = rig.context.opcReadAloudDoc; let plans = 0;
+  rig.context.opcReadAloudDoc = { ...foundation, prepare(input) { plans++; return foundation.prepare(input); } };
+  const facts = { time: future.time, conversation: 'Captured conversation', document: null, modifiedAt: null, section: null, transition: 'wrapped', more: 4 };
+  let obtains = 0;
+  const playlist = { kind: 'rounds', state: () => ({ position: null, count: null, previous: false, next: true, more: 4, upcoming: rig.api.itemKey(future),
+    labels: { previous: null, next: 'Next unread', markNext: 'Read & next' } }), prepare: () => { obtains++; return future; },
+    go: ({ open }) => { open(future); return null; }, leadIn: spec => spec.message === future.message ? facts : null };
+  const view = rig.api.open({ ...current, playlist, doc: rig.page.doc });
+  try {
+    await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
+    await rig.tick(); await until(() => rig.warms.length > 0);
+    assert.equal(obtains, 1); assert.equal(plans, 1);
+    press(rig.page.body.querySelector('.ra-next-unread'));
+    await until(() => rig.api.current !== view && rig.api.current?.plan && rig.api.current?.player?.playing);
+    const opened = rig.api.current;
+    assert.equal(plans, 1, 'the opened native reading consumes the prepared fixed plan, not a second admission');
+    assert.equal(opened.spec.native.key.message, future.message); assert.equal(opened.spec.part, 'text');
+    assert.equal(opened.spec.native.key.part, future.part); assert.equal(opened.audio, view.audio);
+    const cue = rig.requests.filter(r => r.path === '/api/read-aloud/cue').at(-1).body.text;
+    assert.match(cue, /Back to the oldest unread/); assert.match(cue, /Section 1 of/); assert.match(cue, /4 more unread replies/);
+    assert.equal(rig.page.audios.length, 1);
+  } finally { rig.close(); }
+});
+
+test('U59 C4 baseline mechanism: an oversized native rewrite saves a bounded section source, not the whole native source under its message key', async () => {
+  const rig = documentRig({ savedSections: false }), source = documentText(3), view = rig.api.open({ ...NATIVE, text: source, doc: rig.page.doc });
+  try {
+    await until(() => rig.posts.length > 0);
+    assert.equal(rig.posts[0].key.backend, 'view', 'the first actual save is a section cache key');
+    assert.match(rig.posts[0].key.message, /^sec-[0-9a-f]{24}$/);
+    assert.ok(rig.posts[0].meta.sourceChars < source.length, 'the rewrite job owns only this bounded section');
+    assert.equal(new URLSearchParams(rig.requests.find(r => r.path.startsWith('/api/read-aloud/context?')).path.split('?')[1]).get('before'), NATIVE.contextQuery.before);
+    assert.equal(view.spec.native.key.message, NATIVE.message);
+  } finally { rig.close(); }
+});
+
+test('U59 C3/C9: legacy lead-in count belongs to the returned reading and its winning adapter, not the previous reply', async () => {
+  const rig = documentRig(), spec = { ...NATIVE, text: 'Current source.' };
+  rig.save(spec);
+  const legacy = { state: () => ({ next: true, upcoming: 'future', more: 9 }), go() {} };
+  const view = rig.api.open({ ...spec, next: legacy, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing);
+    let nextCalls = 0;
+    const next = { ...NATIVE, message: 'future', text: 'Future source.', next: { state() { nextCalls++; return { more: 2 }; } } };
+    assert.equal(view.playlist.leadIn(next).more, 2);
+    assert.equal(view.playlist.leadIn(next).time, NATIVE.time);
+    const calls = nextCalls;
+    assert.equal(view.playlist.leadIn({ ...next, playlist: { state: () => ({ more: 3 }) } }).more, 3);
+    assert.equal(nextCalls, calls, 'playlist wins; the legacy state is not also read');
+    assert.equal(view.playlist.leadIn({ ...next, next: null }).more, null, 'unsupported future counts stay unknown');
+    assert.equal(view.playlist.leadIn(view.spec).more, 9, 'the initial reading still uses its own count');
+  } finally { rig.close(); }
+});
+
+test('U59 C9: changing Spoken lead-ins during a speaking countdown stops only speech, not its visual countdown or opted-in mark', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'off', pane_read_aloud_rate_v1: '1.75' } });
+  const spec = { ...NATIVE, time: null, text: 'Source.' }, marks = [];
+  rig.save(spec, 'Exact retained countdown words.');
+  const view = rig.api.open({ ...spec, doc: rig.page.doc, next: { state: () => ({ next: true, more: 1 }), go: p => { marks.push(p.markCurrent); return 'notice'; } } });
+  try {
+    await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
+    rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
+    endPageAudio(view.audio); await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
+    press(rig.page.body.querySelector('.ra-set-lead-ins'));
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false, 'speech off is not countdown Cancel');
+    assert.equal(view.audio.paused, true); assert.equal(view.rate, 1.75); assert.equal(view.item.text, 'Exact retained countdown words.');
+    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play next: On');
+    assert.deepEqual(marks, []);
+    for (let second = 0; second < 5; second++) await rig.countdownTick();
+    assert.deepEqual(marks, [true], 'the existing explicit Auto-play opt-in still owns the eventual mark');
+  } finally { rig.close(); }
 });

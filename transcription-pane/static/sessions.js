@@ -5707,7 +5707,7 @@
       if(!event || !speakable(event) || typeof text!=='string' || !text.trim())return;
       opcReadAloud.open({...readAloudSpec(event,part,text),...(part==='text'?{next:readAloudNext(event)}:{})});
     }
-    // The player's spec for one message (or thinking block) of the conversation on screen.
+    // The player's spec for one message (or thinking block); time stays the raw native event fact, not its caption.
     function readAloudSpec(event,part,text) {
       const session=state.session,oc=isOpenCode(session),thinking=part!=='text';
       const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
@@ -5715,7 +5715,7 @@
         (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'agent');
       const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:'claude',targetRef:state.target}:null;
       return {doc,backend:oc?'opencode':'claude',conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':'claude'),
-        message:event.uuid,part,text,
+        message:event.uuid,part,text,time:event.time,
         speaker:event.kind==='user'?'the user':thinking?'the assistant ('+label+'), thinking to itself before it answered':'the assistant ('+label+')',
         title:[session?sessionName(session):'',event.kind==='user'?'You':thinking?label+' · thinking':label,fullTime(event.time)].filter(Boolean).join(' · '),
         contextQuery,contextNote:contextQuery?'':'no conversation context (this view is not a main conversation path)',
