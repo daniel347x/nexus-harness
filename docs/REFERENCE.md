@@ -225,13 +225,15 @@ the last hour with its Conductors' newest words (about 4 KB each, no summary cal
 exactly the same context rather than investigating further. For one program:
 `oc.sh view "[ap:PROG]" -v --hint "What changed, and what should I try?"`. The answer can adapt the usual
 FOR/STATUS form while retaining material status, decisions and risks and identifying gaps in the evidence.
+Alternatively, `--hint-file PATH` reads the same hint from a UTF-8 file (`-` reads stdin), stripping trailing
+newlines like `--hint "$(cat file)"`; the two flags are mutually exclusive. Empty or whitespace-only hints add no focus.
 Each hint has its own context/model/effort-keyed cache entry, separate from ordinary summaries. With no hint,
 the prompt, output and cache stay unchanged. The hint has no effect without a summary; `--no-summary` still wins.
 
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model` and `--hint` retain the NOW meanings above. A focused answer stays
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
 in the existing `detail.summary.text` field; the v1 envelope and summary fields are unchanged. Named JSON requires `-v`;
 classic/running/recent selectors and detail/modal flags are incompatible and keep argparse's stderr/exit 2
 errors. Without `--json`, existing text commands and defaults remain available.

@@ -34,6 +34,7 @@ Usage:
                                                 #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --all)
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
     oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
+    oc.sh view "[ap:PROG]" -v --hint-file hint.txt  # same focus from UTF-8 text; - reads stdin
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -1450,10 +1451,10 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The CLI router preserves NOW and classic routes, optional hint focus and compatibility rules; summary-model help reads the same default constant as summary generation rather than duplicating its value.,
+#   comment=The CLI router resolves mutually exclusive inline or UTF-8 file/stdin hints into the same summary focus, stripping only file hints' trailing newlines; NOW/classic compatibility and the summary owner's advertised default remain unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route existing views unchanged and advertise the summary owner's default in --help."""
+    """Route existing views with inline or file/stdin focus; keep summary behavior and cache identity unchanged."""
     from oc_view_summary import DEFAULT_MODEL
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
@@ -1469,9 +1470,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-summary", dest="summary", action="store_false", help="-v without the LLM summary")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
-    ap.add_argument("--hint", metavar="TEXT", default=None,
-                    help="focus the -v summary on a question or instructions, using the same context; also --json -v; "
-                         "no effect without a summary")
+    hints = ap.add_mutually_exclusive_group()
+    hints.add_argument("--hint", metavar="TEXT", default=None,
+                       help="focus the -v summary on a question or instructions, using the same context; also --json -v; "
+                            "no effect without a summary; alternatively --hint-file PATH")
+    hints.add_argument("--hint-file", metavar="PATH",
+                       help="same as --hint, read from a UTF-8 file (- for stdin); strips trailing newlines like shell substitution")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
@@ -1503,6 +1507,16 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
     args = ap.parse_args(argv)
+    if args.hint_file is not None:
+        try:
+            if args.hint_file == "-":
+                args.hint = sys.stdin.read()
+            else:
+                with open(args.hint_file, encoding="utf-8", newline="") as source:
+                    args.hint = source.read()
+        except (OSError, UnicodeError) as error:
+            ap.exit(2, f"{ap.prog}: error: --hint-file {args.hint_file!r}: {error}\n")
+        args.hint = args.hint.rstrip("\n")
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
     if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
         ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")
@@ -1512,7 +1526,7 @@ def main(argv: list[str] | None = None) -> None:
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
-                                         ("--hint", args.hint)) if given]
+                                         ("--hint-file" if args.hint_file is not None else "--hint", args.hint)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
     if args.json:
@@ -1532,7 +1546,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --hint and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --hint, --hint-file and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

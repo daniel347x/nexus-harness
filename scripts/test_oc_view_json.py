@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import json
 import sys
 from datetime import datetime
@@ -417,9 +418,21 @@ def test_summary_snapshot_age_cache_provenance_and_changed_context(world, monkey
 
 @pytest.mark.parametrize("machine", [False, True])
 @pytest.mark.parametrize("programs", [[], ["AAAAAA"]])
-def test_hint_production_route_focuses_only_the_summary_without_changing_v1(world, capsys, machine, programs):
+@pytest.mark.parametrize("source", ["inline", "file", "stdin"])
+def test_hint_production_route_focuses_only_the_summary_without_changing_v1(world, capsys, monkeypatch, tmp_path,
+                                                                          machine, programs, source):
     populated(world)
-    argv = (["--json"] if machine else []) + ["-v", *programs, "--hint", "What needs my decision?"]
+    hint = "What needs my decision?"
+    if source == "inline":
+        focus = ["--hint", hint]
+    elif source == "file":
+        path = tmp_path / "long hint.txt"
+        path.write_text(hint + "\n\n", encoding="utf-8")
+        focus = ["--hint-file", str(path)]
+    else:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(hint + "\n\n"))
+        focus = ["--hint-file", "-"]
+    argv = (["--json"] if machine else []) + ["-v", *programs, *focus]
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
     output = capsys.readouterr()
@@ -438,6 +451,116 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
                 assert entry["detail"]["summary"]["status"] == "ready"
     else:
         assert "FOR: Fixture purpose." in output.out and "🧭 Summary" in output.out
+
+
+@pytest.mark.parametrize("source", ["file", "stdin"])
+@pytest.mark.parametrize("text,expected", [
+    ('Focus on 📇 Owed.\nNow: what changed?\n\n', 'Focus on 📇 Owed.\nNow: what changed?'),
+    (" \t\nKeep trailing spaces \t \n\n", " \t\nKeep trailing spaces \t "),
+    ("one\r\ntwo\r\n", "one\r\ntwo\r"),
+    ("Question\u2028Now: focus\u2029\n", "Question\u2028Now: focus\u2029"),
+    ("", ""),
+    (" \t\n\n", " \t"),
+])
+def test_file_and_stdin_hints_reuse_the_inline_prompt_and_cache(world, capsys, monkeypatch, tmp_path,
+                                                              source, text, expected):
+    populated(world)
+    path = tmp_path / "hint with spaces.txt"
+    path.write_bytes(text.encode("utf-8"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    summaries = []
+    for focus in (["--hint", expected], ["--hint-file", "-" if source == "stdin" else str(path)]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(["--json", "-v", "AAAAAA", *focus])
+        assert raised.value.code == 0
+        summaries.append(json.loads(capsys.readouterr().out)["entries"][0]["detail"]["summary"])
+    first, cached = summaries
+    assert not first["cached"] and cached == {**first, "cached": True}
+    assert len(world.writer_calls) == 1 and len(list(S.CACHE.glob("*.json"))) == 1
+    system, prompt, *_ = world.writer_calls[0]
+    assert system == (S.SYSTEM + S.FOCUS_SYSTEM if expected.strip() else S.SYSTEM)
+    if expected.strip():
+        assert json.loads(prompt.rsplit("\n\n## Dan's summary focus (JSON string)\n", 1)[1]) == expected
+    else:
+        assert "## Dan's summary focus" not in prompt
+
+
+@pytest.mark.parametrize("options", [[], ["-v", "--no-summary"]])
+def test_file_hint_does_not_enable_a_summary_or_change_other_output(world, capsys, tmp_path, options):
+    populated(world)
+    path = tmp_path / "hint.txt"
+    path.write_text("What does Dan owe?\n", encoding="utf-8")
+    outputs = []
+    for focus in ([], ["--hint-file", str(path)]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(["--json", *options, *focus])
+        assert raised.value.code == 0
+        outputs.append(capsys.readouterr().out)
+    assert outputs[0] == outputs[1] and not world.writer_calls
+
+
+@pytest.mark.parametrize("inline", ["Question", ""])
+@pytest.mark.parametrize("file_first", [False, True])
+def test_hint_sources_are_mutually_exclusive_usage_errors(world, capsys, inline, file_first):
+    focus = [["--hint", inline], ["--hint-file", "-"]]
+    if file_first:
+        focus.reverse()
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", *focus[0], *focus[1]])
+    output = capsys.readouterr()
+    assert raised.value.code == 2 and not output.out
+    assert "not allowed with argument" in output.err and "--hint-file" in output.err
+    assert not world.reads and not world.writer_calls
+
+
+@pytest.mark.parametrize("failure", ["missing", "directory", "permission", "utf8"])
+def test_unreadable_hint_file_has_one_path_error_and_exit_two(world, monkeypatch, capsys, tmp_path, failure):
+    path = tmp_path / "unreadable hint.txt"
+    if failure == "directory":
+        path.mkdir()
+    elif failure == "permission":
+        def denied(*args, **kwargs):
+            raise PermissionError("permission denied")
+        monkeypatch.setattr(V, "open", denied, raising=False)
+    elif failure == "utf8":
+        path.write_bytes(b"\xff")
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "--hint-file", str(path)])
+    output = capsys.readouterr()
+    assert raised.value.code == 2 and not output.out and len(output.err.splitlines()) == 1
+    assert "error: --hint-file" in output.err and str(path) in output.err and "Traceback" not in output.err
+    assert not world.reads and not world.writer_calls
+
+
+@pytest.mark.parametrize("options", [["AAAAAA"], ["--running"], ["--recent", "1"], ["--sid", "ses_fixture"],
+                                    ["--title", "Fixture"], ["--json", "AAAAAA"], ["-v", "--detail"]])
+def test_file_hint_keeps_the_inline_flag_incompatibilities(world, capsys, tmp_path, options):
+    path = tmp_path / "hint.txt"
+    path.write_text("Question\n", encoding="utf-8")
+    for focus in (["--hint", "Question"], ["--hint-file", str(path)]):
+        with pytest.raises(SystemExit) as raised:
+            V.main([*options, *focus])
+        output = capsys.readouterr()
+        assert raised.value.code == 2 and not output.out and "error:" in output.err
+    assert not world.reads and not world.writer_calls
+
+
+@pytest.mark.parametrize("text,expected", [("\n\n", ""), (" \t\n", " \t")])
+def test_empty_file_hint_matches_inline_classic_compatibility(monkeypatch, capsys, tmp_path, text, expected):
+    calls = []
+
+    async def classic(args):
+        calls.append(args.hint)
+        return 0
+    monkeypatch.setattr(V, "run", classic)
+    path = tmp_path / "hint.txt"
+    path.write_text(text, encoding="utf-8")
+    for focus in (["--hint", expected], ["--hint-file", str(path)]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(["AAAAAA", *focus])
+        assert raised.value.code == (2 if expected else 0)
+        capsys.readouterr()
+    assert calls == ([] if expected else ["", ""])
 
 
 @pytest.mark.parametrize("options", [{}, {"verbose": True, "summary": False}])
@@ -540,6 +663,7 @@ def test_help_advertises_the_summary_default(capsys):
     output = capsys.readouterr()
     assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
     assert S.DEFAULT_MODEL in output.out and not output.err
+    assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
 
 
 def test_default_high_does_not_reuse_medium_and_explicit_override_still_wins(world):
