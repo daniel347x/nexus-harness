@@ -76,7 +76,13 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   During overlap, each original process also serves its current immutable relay/retry cells on a separate local
   observation socket. Successors poll all living original epochs off-path, outside snapshot transactions; ordinary
   status/formatters keep every drainer's exact current upstream attempt and backoff. This channel is not a second
-  durable authority and never reads a model response. The original worker publishes its endpoint identity before
+  durable authority and never reads a model response. Rolling IPC supports the original send-first server/passive
+  reader as well as revision requests: unnamed passive readers receive a full reply without a request wait, while
+  updated peers explicitly declare request framing and reuse unchanged stream revisions without projection.
+  Progress and safe failure facts stay fresh on an unchanged reply. Complete valid original JSON remains usable
+  through a legacy close reset; partial, malformed, wrong-incarnation or unavailable replies retain qualified last
+  facts, never healthy emptiness. Compatibility does not certify an old FIFO or reconstruct missing enrichment.
+  The original worker publishes its endpoint identity before
   semantic/native startup, without advancing a native cursor or making the listener/status wait for that write.
   Known competing typed provider witnesses across the complete
   authority union remain explicitly ambiguous, just as within one epoch; distinct witnesses still bind exactly and
