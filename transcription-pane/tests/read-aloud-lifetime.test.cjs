@@ -1,0 +1,490 @@
+// Read Aloud player URL lifetime and ownership: the bounded read-behind, the measured backward timeline and the
+// protected tickets, driven through the real static/read-aloud.js in a Node VM. Everything is offline: an
+// instrumented URL, an Audio stub whose duration belongs to the loaded chunk, and a fetch whose synthesis, blob,
+// metadata and play promises can be released one at a time so the interleaving is tested, not only its end state.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const staticDir = path.join(__dirname, '..', 'static');
+const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
+const core = fs.readFileSync(path.join(staticDir, 'refine-core.js'), 'utf8');
+const readAloud = fs.readFileSync(path.join(staticDir, 'read-aloud.js'), 'utf8');
+
+async function settle() {
+  for (let i = 0; i < 24; i++) await new Promise(resolve => setImmediate(resolve));
+}
+
+function storage() {
+  const values = new Map();
+  return {
+    getItem: name => (values.has(name) ? values.get(name) : null),
+    setItem: (name, value) => { values.set(name, String(value)); },
+    removeItem: name => { values.delete(name); },
+    clear: () => values.clear(),
+  };
+}
+
+// The real createPlayer over a saved reading: URL create/revoke is instrumented, each loaded chunk has its own
+// measured audio duration, and a fetch, blob, metadata event or play() can be held and released by the test.
+function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true } = {}) {
+  const estimates = seconds || Array.from({ length: parts }, () => 10);
+  const measured = real || estimates;
+
+  let sequence = 0;
+  const created = [], revoked = [], urlChunk = new Map(), liveUrlChunk = new Map();
+  const URL = {
+    createObjectURL(blob) {
+      const url = 'blob:read-aloud-' + (++sequence);
+      urlChunk.set(url, blob.chunk);
+      liveUrlChunk.set(url, blob.chunk);
+      created.push({ url, chunk: blob.chunk });
+      return url;
+    },
+    revokeObjectURL(url) {
+      revoked.push(url);
+      liveUrlChunk.delete(url);
+    },
+  };
+
+  const fetched = [], fetchHolds = new Set(), fetchWaiters = [];
+  const blobHolds = new Set(), blobWaiters = [];
+  const metadataHolds = new Map(), metadataWaiters = [];
+  let playHolds = 0; const playWaiters = [];
+
+  const fetch = (url, init = {}) => {
+    const chunk = JSON.parse(init.body).chunk;
+    fetched.push(chunk);
+    const answer = () => ({
+      ok: true,
+      blob: async () => {
+        if (blobHolds.delete(chunk)) await new Promise(resolve => blobWaiters.push({ chunk, resolve }));
+        return { chunk };
+      },
+      headers: { get: key => (key === 'X-Read-Aloud-Seconds' ? (estimates[chunk] == null ? null : String(estimates[chunk])) : null) },
+    });
+    if (!fetchHolds.delete(chunk)) return Promise.resolve(answer());
+    return new Promise((resolve, reject) => fetchWaiters.push({ chunk, resolve: () => resolve(answer()), reject }));
+  };
+
+  class Audio {
+    constructor() {
+      this._src = ''; this.readyState = 0; this.duration = NaN; this.currentTime = 0; this.paused = true;
+      this.ended = false; this.error = null; this.playbackRate = 1; this.defaultPlaybackRate = 1;
+      this.listeners = {}; this.onended = null; this.onpause = null; this.onplay = null;
+    }
+    get src() { return this._src; }
+    set src(value) {
+      this._src = value; this.readyState = 0; this.currentTime = 0; this.ended = false; this.paused = true;
+      const chunk = urlChunk.get(value);
+      this.duration = chunk !== undefined && measured[chunk] != null ? measured[chunk] : NaN;
+      const fire = () => { this.readyState = 1; for (const fn of [...(this.listeners.loadedmetadata || [])]) fn(); };
+      const holds = metadataHolds.get(chunk) || 0;
+      if (holds > 0) { metadataHolds.set(chunk, holds - 1); metadataWaiters.push({ chunk, fire }); }
+      else setImmediate(() => { if (this._src === value) fire(); });
+    }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(other => other !== fn); }
+    play() {
+      const go = () => { this.paused = false; if (typeof this.onplay === 'function') this.onplay(); };
+      if (playHolds > 0) { playHolds--; return new Promise(resolve => playWaiters.push({ resolve: () => { go(); resolve(); } })); }
+      go();
+      return Promise.resolve();
+    }
+    pause() { this.paused = true; }
+    removeAttribute() { this._src = ''; this.readyState = 0; this.duration = NaN; }
+    load() {}
+  }
+
+  const audio = new Audio(), statuses = [], failures = [], highlights = [];
+  let ended = 0;
+  const view = { audio, rate: 1.35, highlight: index => highlights.push(index), paint() {},
+    status: text => statuses.push(text), ready: text => statuses.push(text), fail: error => failures.push(error), ended: () => { ended += 1; } };
+  const item = { id: 'item-1', text: 'A saved reading.', complete,
+    chunks: Array.from({ length: parts }, (_, index) => ({ text: 'Part ' + index + '.', chars: 450,
+      seconds: estimates[index] == null ? null : estimates[index], cached: false })) };
+
+  const context = { btoa, localStorage: storage(), fetch, URL, URLSearchParams, setTimeout, clearTimeout };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  const player = context.opcReadAloud.createPlayer(view, item);
+
+  const takeWaiter = (list, chunk) => {
+    const at = list.findIndex(waiter => waiter.chunk === chunk);
+    return at < 0 ? null : list.splice(at, 1)[0];
+  };
+  const urlsFor = chunk => created.filter(entry => entry.chunk === chunk).map(entry => entry.url);
+  const liveUrls = () => new Set(liveUrlChunk.keys());
+  const liveCount = () => liveUrlChunk.size;
+  const liveChunks = () => [...new Set(liveUrlChunk.values())].sort((a, b) => a - b);
+  const revokedChunks = () => [...new Set(revoked.map(url => urlChunk.get(url)).filter(chunk => chunk !== undefined))].sort((a, b) => a - b);
+  const fetchCount = chunk => fetched.filter(found => found === chunk).length;
+
+  const holdFetch = chunk => { fetchHolds.add(chunk); };
+  const releaseFetch = chunk => {
+    const waiter = takeWaiter(fetchWaiters, chunk);
+    assert.ok(waiter, 'a held fetch for part ' + chunk);
+    waiter.resolve();
+  };
+  const failFetch = (chunk, error) => {
+    const waiter = takeWaiter(fetchWaiters, chunk);
+    assert.ok(waiter, 'a held fetch for part ' + chunk);
+    waiter.reject(error);
+  };
+  const holdBlob = chunk => { blobHolds.add(chunk); };
+  const releaseBlob = chunk => {
+    const waiter = takeWaiter(blobWaiters, chunk);
+    assert.ok(waiter, 'a held blob for part ' + chunk);
+    waiter.resolve();
+  };
+  const holdNextMetadata = chunk => { metadataHolds.set(chunk, (metadataHolds.get(chunk) || 0) + 1); };
+  const releaseMetadata = chunk => {
+    const waiter = takeWaiter(metadataWaiters, chunk);
+    assert.ok(waiter, 'a held metadata event for part ' + chunk);
+    waiter.fire();
+  };
+  const holdNextPlay = () => { playHolds += 1; };
+  const releasePlay = () => { assert.ok(playWaiters.length, 'a held play()'); playWaiters.shift().resolve(); };
+
+  const finish = () => {
+    assert.ok(Number.isFinite(audio.duration) && audio.duration > 0, 'the current part has its measured duration');
+    audio.currentTime = audio.duration;
+    audio.ended = true;
+    if (typeof audio.onended === 'function') audio.onended();
+  };
+
+  const playTo = async index => {
+    await settle();
+    for (let guard = 0; player.index !== index; guard++) {
+      assert.ok(guard < 200, 'the player advances to part ' + index);
+      assert.equal(player.playing, true, 'part ' + player.index + ' is playing');
+      finish();
+      await settle();
+    }
+    assert.equal(player.index, index);
+    assert.equal(player.playing, true);
+    assert.equal(audio.paused, false);
+  };
+
+  return { player, audio, item, context, statuses, failures, highlights, fetched, created, revoked,
+    fetchCount, liveUrls, liveCount, liveChunks, revokedChunks, urlsFor, urlChunk, endedCount: () => ended,
+    holdFetch, releaseFetch, failFetch, holdBlob, releaseBlob, holdNextMetadata, releaseMetadata, holdNextPlay, releasePlay,
+    finish, playTo, settle };
+}
+
+test('U58 S5: more than eight played parts bound live URLs and keep each part synthesized once', async () => {
+  // Pre-fix: P.loaded never shrinks, so all 20 created URLs stay live and nothing is revoked.
+  const r = lifetimeRig({ parts: 20 });
+  r.player.start();
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [0, true, false]);
+
+  let peak = r.liveCount();
+  for (let index = 1; index < 20; index++) {
+    r.finish();
+    await r.settle();
+    assert.deepEqual([r.player.index, r.player.playing], [index, true]);
+    assert.ok(r.liveCount() <= 10, 'live URLs at part ' + index + ': ' + r.liveCount());
+    peak = Math.max(peak, r.liveCount());
+  }
+
+  assert.ok(peak <= 10, 'peak live URLs ' + peak);
+  assert.ok(r.liveCount() <= 9, 'the last part has no read-ahead: ' + r.liveCount());
+  assert.ok(r.revokedChunks().includes(0), 'the oldest part was evicted');
+  assert.ok(r.revokedChunks().includes(10), 'part 11 was evicted');
+  for (let index = 0; index < 20; index++) assert.equal(r.fetchCount(index), 1, 'part ' + index + ' awaited the read-ahead instead of a refetch');
+  assert.equal(new Set(r.revoked).size, r.revoked.length, 'no URL is revoked twice');
+  for (const entry of r.created) assert.ok(r.liveUrls().has(entry.url) || r.revoked.includes(entry.url), 'URL accounted for: ' + entry.url);
+  assert.deepEqual(r.failures, []);
+
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+  assert.equal(r.audio.src, '');
+  for (const entry of r.created) assert.equal(r.revoked.filter(url => url === entry.url).length, 1, 'disposed once: ' + entry.url);
+});
+
+const ESTIMATES = Array.from({ length: 14 }, () => 20);
+const MEASURED = Array.from({ length: 14 }, (_, index) => (index % 2 === 0 ? 60 : 5));
+
+test('U58 S5: a backward measured seek refetches an evicted part and keeps the timeline while playing', async () => {
+  // Pre-fix: retain-all leaves part 0 loaded and its URL unrevoked (one fetch, no revocation). A duration-loss
+  // mutant keeps the 20 s estimate for part 0 and lands on part 3 at 10 s instead of part 1 at 50 s.
+  const r = lifetimeRig({ parts: 14, seconds: ESTIMATES, real: MEASURED });
+  r.player.start();
+  await r.playTo(11);
+  assert.ok(r.revokedChunks().includes(0), 'the first part was evicted');
+  assert.equal(r.item.chunks[0].seconds, 60, 'the measured duration is kept in item.chunks');
+  assert.equal(r.item.chunks[1].seconds, 5);
+  assert.equal(r.item.chunks[12].seconds, 20, 'an unplayed part keeps its estimate');
+  assert.equal(r.player.startOf(1), 60);
+  assert.equal(r.player.startOf(2), 65);
+  assert.equal(r.player.startOf(12), 390);
+  const firstUrl = r.urlsFor(0)[0];
+
+  r.holdNextMetadata(0);
+  r.player.seek(50);
+  await r.settle();
+  assert.equal(r.fetchCount(0), 2, 'the evicted part is refetched');
+  assert.equal(r.player.index, 0);
+  assert.equal(r.player.playing, true, 'the playing intent survives the refetch');
+  assert.equal(r.audio.paused, true, 'the refetched part is still preparing');
+  assert.equal(r.urlChunk.get(r.audio.src), 0);
+  assert.ok(r.liveUrls().has(r.audio.src));
+  assert.equal(r.player.startOf(1), 60, 'the refetch keeps the measured start');
+  assert.equal(r.player.startOf(2), 65);
+  assert.equal(r.player.position(), 50);
+
+  r.releaseMetadata(0);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing, r.audio.paused], [0, 50, true, false]);
+  assert.equal(r.player.position(), 50);
+  assert.equal(r.statuses.at(-1), 'Playing part 1 of 14');
+  assert.equal(r.player.startOf(1), 60);
+  assert.equal(r.item.chunks[0].seconds, 60);
+  assert.ok(r.revoked.includes(firstUrl), 'the old URL was revoked, not leaked');
+  assert.deepEqual(r.failures, []);
+
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+  for (const entry of r.created) assert.equal(r.revoked.filter(url => url === entry.url).length, 1);
+});
+
+test('U58 S5: a backward skip while paused refetches the evicted part and stays paused', async () => {
+  // Pre-fix: no refetch and no revocation. A duration-loss mutant uses 20 s for every part and clamps the target to 0 s.
+  const r = lifetimeRig({ parts: 14, seconds: ESTIMATES, real: MEASURED });
+  r.player.start();
+  await r.playTo(11);
+  r.player.toggle();
+  assert.deepEqual([r.player.playing, r.audio.paused], [false, true]);
+
+  r.player.skip(-360);
+  await r.settle();
+  assert.equal(r.fetchCount(0), 2, 'the evicted part is refetched');
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing, r.audio.paused], [0, 25, false, true]);
+  assert.equal(r.player.position(), 25);
+  assert.equal(r.statuses.at(-1), 'Paused · part 1 of 14');
+  assert.equal(r.player.startOf(1), 60);
+  assert.equal(r.item.chunks[0].seconds, 60);
+  assert.deepEqual(r.failures, []);
+
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+});
+
+test('U58 S6: held prefetch, far tap and newer tap keep the newest target through stale success and error', async () => {
+  const r = lifetimeRig({ parts: 20 });
+  r.holdFetch(1);
+  r.player.start();
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [0, true, false]);
+  assert.equal(r.fetchCount(1), 1, 'the read-ahead is already being prepared');
+
+  r.holdFetch(5);
+  r.player.jump(5);
+  r.holdFetch(10);
+  r.player.jump(10);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [10, true, true]);
+  assert.equal(r.urlChunk.get(r.audio.src), 0);
+
+  r.releaseFetch(1);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.urlChunk.get(r.audio.src)], [10, 0]);
+  assert.equal(r.statuses.at(-1), 'Synthesizing part 11 of 20 with ElevenLabs…');
+  assert.deepEqual(r.failures, []);
+
+  r.failFetch(5, new Error('the superseded tap failed'));
+  await r.settle();
+  assert.deepEqual([r.player.index, r.urlChunk.get(r.audio.src)], [10, 0]);
+  assert.equal(r.statuses.at(-1), 'Synthesizing part 11 of 20 with ElevenLabs…');
+  assert.deepEqual(r.failures, []);
+
+  r.holdBlob(10);
+  r.releaseFetch(10);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [10, true, true]);
+  assert.equal(r.urlChunk.get(r.audio.src), 0);
+  assert.equal(r.created.filter(entry => entry.chunk === 10).length, 0, 'no URL before the blob arrives');
+
+  r.releaseBlob(10);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [10, true, false]);
+  assert.equal(r.urlChunk.get(r.audio.src), 10);
+  assert.equal(r.statuses.at(-1), 'Playing part 11 of 20');
+  assert.deepEqual(r.fetched.slice(0, 4), [0, 1, 5, 10], 'a far tap skips the intervening synthesis');
+  assert.equal(r.fetchCount(11), 1, 'the new read-ahead is prefetched once');
+  assert.ok(r.liveCount() <= 10);
+
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+  for (const entry of r.created) assert.equal(r.revoked.filter(url => url === entry.url).length, 1);
+});
+
+test('U58 S6: the audible part and the switch target survive late loads, and the read-ahead is not refetched', async () => {
+  // Pre-fix: parts 0..13 all stay live (14 URLs) before the first tap. The protected-ticket assertions fail a trim
+  // that keeps only the newest target.
+  const r = lifetimeRig({ parts: 40 });
+  r.player.start();
+  await r.playTo(12);
+  assert.ok(r.liveChunks().includes(12), 'the audible part is live');
+  assert.ok(r.liveChunks().includes(13), 'the one-part read-ahead is live');
+  assert.ok(r.liveCount() <= 10, 'settled retention: ' + r.liveCount());
+  assert.equal(r.fetchCount(13), 1, 'the read-ahead is not evicted and refetched');
+
+  for (const chunk of [20, 21, 22, 23, 24, 25, 26, 27, 30]) r.holdFetch(chunk);
+  for (const chunk of [20, 21, 22, 23, 24, 25, 26, 27, 30]) r.player.jump(chunk);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [30, true, true]);
+  assert.equal(r.urlChunk.get(r.audio.src), 12, 'the old audible part is still the element source');
+
+  for (const chunk of [20, 21, 22, 23, 24, 25, 26, 27]) r.releaseFetch(chunk);
+  await r.settle();
+  assert.ok(r.liveChunks().includes(12), 'a late load did not evict the audible part');
+  assert.equal(r.urlChunk.get(r.audio.src), 12);
+
+  r.holdNextPlay();
+  r.releaseFetch(30);
+  await r.settle();
+  assert.equal(r.urlChunk.get(r.audio.src), 30);
+  assert.ok(r.urlsFor(30).some(url => r.liveUrls().has(url)), 'the switch target URL is live');
+  assert.deepEqual([r.player.index, r.audio.paused], [30, true]);
+  assert.equal(r.statuses.at(-1), 'Synthesizing part 31 of 40 with ElevenLabs…');
+
+  r.releasePlay();
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [30, true, false]);
+  assert.equal(r.statuses.at(-1), 'Playing part 31 of 40');
+  assert.equal(r.fetchCount(31), 1, 'the new read-ahead is fetched once');
+  assert.ok(r.liveCount() <= 10, 'settled retention: ' + r.liveCount());
+  assert.ok(r.liveUrls().has(r.audio.src));
+  assert.deepEqual(r.failures, []);
+
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+  for (const entry of r.created) assert.equal(r.revoked.filter(url => url === entry.url).length, 1);
+});
+
+test('U58 S6: rapid obsolete loads cannot grow retention or revive audio', async () => {
+  const r = lifetimeRig({ parts: 44 });
+  const obsolete = [5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38];
+  r.player.start();
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing], [0, true]);
+
+  for (const chunk of [...obsolete, 40]) r.holdFetch(chunk);
+  for (const chunk of [...obsolete, 40]) r.player.jump(chunk);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [40, true, true]);
+  assert.equal(r.urlChunk.get(r.audio.src), 0);
+
+  r.releaseFetch(40);
+  await r.settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.audio.paused], [40, true, false]);
+  const targetUrl = r.audio.src;
+  assert.equal(r.urlChunk.get(targetUrl), 40);
+
+  for (const chunk of obsolete) {
+    if (chunk === 17) r.failFetch(chunk, new Error('a superseded synthesis failed'));
+    else r.releaseFetch(chunk);
+    await r.settle();
+    assert.equal(r.audio.src, targetUrl, 'part ' + chunk + ' did not revive old audio');
+    assert.deepEqual([r.player.index, r.player.playing], [40, true]);
+    assert.ok(r.liveCount() <= 10, 'live URLs after late part ' + chunk + ': ' + r.liveCount());
+  }
+
+  assert.deepEqual(r.failures, []);
+  assert.equal(r.statuses.at(-1), 'Playing part 41 of 44');
+  assert.ok(r.liveChunks().includes(40));
+  assert.ok(r.liveChunks().includes(41));
+  assert.ok(!r.liveChunks().includes(5), 'the oldest late load is not retained');
+  assert.ok(r.urlsFor(5).every(url => r.revoked.includes(url)), 'an obsolete URL is either never allocated or disposed');
+  assert.equal(new Set(r.revoked).size, r.revoked.length, 'no URL is revoked twice');
+  for (const entry of r.created) assert.ok(r.liveUrls().has(entry.url) || r.revoked.includes(entry.url), 'URL accounted for: ' + entry.url);
+
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+  for (const entry of r.created) assert.equal(r.revoked.filter(url => url === entry.url).length, 1);
+});
+
+test('U58 S6: destroy during a pending switch revokes every owned URL exactly once and lands no late audio', async () => {
+  const r = lifetimeRig({ parts: 12 });
+  r.player.start();
+  await r.settle();
+  assert.deepEqual([r.player.index, r.audio.paused], [0, false]);
+
+  r.holdFetch(5);
+  r.player.jump(5);
+  await r.settle();
+  r.holdNextMetadata(5);
+  r.releaseFetch(5);
+  await r.settle();
+  assert.equal(r.urlChunk.get(r.audio.src), 5);
+  assert.equal(r.player.playing, true);
+
+  r.holdFetch(9);
+  r.player.jump(9);
+  await r.settle();
+  r.player.destroy();
+  await r.settle();
+  assert.equal(r.audio.src, '');
+  assert.equal(r.liveCount(), 0);
+  assert.deepEqual(r.failures, []);
+  const statusesBefore = r.statuses.length;
+
+  r.releaseFetch(9);
+  await r.settle();
+  r.releaseMetadata(5);
+  await r.settle();
+  assert.equal(r.liveCount(), 0);
+  assert.equal(r.audio.src, '');
+  assert.deepEqual(r.failures, []);
+  assert.equal(r.statuses.length, statusesBefore, 'nothing speaks after close');
+  for (const entry of r.created) assert.equal(r.revoked.filter(url => url === entry.url).length, 1, 'disposed once: ' + entry.url);
+});
+
+test('U58 S7: a forward pending seek and additive skips keep pause intent and never report a genuine end', async () => {
+  const r = lifetimeRig({ parts: 4, seconds: [30, 30, 30, 30] });
+  r.holdFetch(1);
+  r.player.start(); await settle();
+  r.player.seek(35); r.player.skip(10); r.player.skip(10);
+  assert.equal(r.player.position(), 55);
+  r.player.toggle();
+  assert.equal(r.player.playing, false);
+  r.finish(); // the old audio ending cannot hijack the pending target or notify the outer policy
+  r.releaseFetch(1); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing, r.audio.paused], [1, 25, false, true]);
+  assert.equal(r.endedCount(), 0);
+  r.player.seek(999); await settle();
+  assert.equal(r.player.playing, false);
+  assert.equal(r.endedCount(), 0);
+  r.player.destroy();
+});
+
+test('U58 S7: incomplete growing holds resume on full-item growth; only genuinely played completion notifies next', async () => {
+  for (const outcome of ['grow', 'complete', 'failed', 'skipped', 'paused']) {
+    const r = lifetimeRig({ parts: 1, seconds: [10, 10], complete: false });
+    r.player.start(); await settle();
+    if (outcome === 'skipped') { r.player.seek(999); await settle(); } else r.finish();
+    assert.equal(r.endedCount(), 0);
+    if (outcome === 'paused') r.player.toggle();
+    if (outcome === 'grow') {
+      r.player.grow({ ...r.item, text: 'The full saved words.', complete: true,
+        chunks: [...r.item.chunks, { index: 1, text: 'Next part.', chars: 150, seconds: 10 }] });
+      await settle();
+      assert.deepEqual([r.player.index, r.player.playing], [1, true]);
+      assert.equal(r.endedCount(), 0);
+      r.finish();
+    } else r.player.finish(outcome !== 'failed');
+    assert.equal(r.endedCount(), outcome === 'grow' || outcome === 'complete' ? 1 : 0, outcome);
+    r.player.destroy();
+    assert.equal(r.liveCount(), 0);
+  }
+});

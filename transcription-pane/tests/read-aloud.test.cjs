@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { createHash } = require('node:crypto');
 
 const staticDir = path.join(__dirname, '..', 'static');
 const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
@@ -338,7 +339,8 @@ test('the rewrite job sends the Read Aloud thinking level to the provider and sa
     const json = data => ({ ok: true, status: 200, json: async () => data });
     if (String(url) === '/api/read-aloud/settings') return json({ rewrite: { provider: null, model: null, thinking: 'max' } });
     if (String(url).startsWith('https://openrouter.ai/')) return json({ choices: [{ finish_reason: 'stop', message: { content: 'Spoken words.' } }] });
-    if (String(url) === '/api/read-aloud/item') return json({ found: true });
+    if (String(url) === '/api/read-aloud/item') return json({ found: true, item: { id: 'item-1', text: 'Spoken words.',
+      sourceHash: calls.at(-1).body.sourceHash, createdAt: 100, chunks: [{ index: 0, text: 'Spoken words.', chars: 13 }] } });
     throw new Error('unexpected ' + url);
   };
   const context = { btoa, fetch, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout,
@@ -721,38 +723,69 @@ test('a later pass carries the message spoken so far and the rest still to rewri
   assert.match(f.parts.system, /SPOKEN SO FAR\s+\(<spoken-before>\)/);    // the system prompt explains the parts
 });
 
-// An inert OpenRouter (JSON) provider answering pass k with "SPOKEN k.", and an item store that keeps one part per pass
-// the way the server appends them; `gates` holds a pass's answer until the test opens it, `fail` makes one pass fail.
-function pipeline({ fail = null } = {}) {
-  const calls = [], systems = [], posts = [], gates = new Map(), item = { id: 'item-1', chunks: [], text: '', complete: true };
-  const json = data => ({ ok: true, status: 200, json: async () => data });
+// Inert provider and A1-shaped store: any supplied since (including zero) omits text and keeps absolute indexes.
+// Saves enforce the shipped run/segment/source checks. Hooks schedule wire faults, never replace the real player/job.
+function pipeline({ fail = null, fullReplies = false, spoken = k => 'SPOKEN ' + k + '.', finishReason = () => 'stop', context = null,
+  config = { configured: true, playbackRate: 1.35 }, envelope = reply => reply, saveError = null } = {}) {
+  const calls = [], requests = [], systems = [], posts = [], gets = [], audio = [], wires = [], gates = new Map(), saves = new Map();
+  const item = { id: 'item-1', chunks: [], text: '', complete: true };
+  let found = false, generation = 100, activeRun = null, segments = 0;
+  const json = data => ({ ok: true, status: 200, json: async () => plain(data) });
+  const error = (status, message) => ({ ok: false, status, json: async () => ({ status: 'replaced', error: message }) });
+  const snapshot = (since = undefined) => {
+    const out = plain(item);
+    if (since !== undefined && !fullReplies) {
+      const from = since <= out.chunks.length ? since : 0;
+      delete out.text; out.since = from; out.chunkCount = out.chunks.length; out.chunks = out.chunks.slice(from);
+    }
+    return { found, item: out, config };
+  };
   const fetch = async (url, init = {}) => {
     url = String(url);
     const body = init.body ? JSON.parse(init.body) : null;
     if (url === '/api/read-aloud/settings') return json({ rewrite: null });
-    if (url.startsWith('/api/read-aloud/item?')) return json({ found: false, config: { configured: true, playbackRate: 1.35 } });
+    if (url.startsWith('/api/read-aloud/context?')) return json(context || { text: '', bytes: 0, turns: 0, historyBoundaries: [] });
+    if (url.startsWith('/api/read-aloud/item?')) {
+      gets.push(url);
+      const q = new URLSearchParams(url.split('?')[1]);
+      return json(snapshot(q.has('since') ? Number(q.get('since')) : undefined));
+    }
     if (url.startsWith('https://openrouter.ai/')) {
       const k = calls.length, content = body.messages[1].content;
+      requests.push(body);
       calls.push(Array.isArray(content) ? content.map(part => part.text).join('') : content);
       const system = body.messages[0].content;
       systems.push(Array.isArray(system) ? system.map(part => part.text).join('') : system);
       if (gates.has(k)) await gates.get(k);
       if (fail === k) return { ok: false, status: 400, json: async () => ({ error: { message: 'bad pass' } }) };
-      return json({ choices: [{ finish_reason: 'stop', message: { content: 'SPOKEN ' + k + '.' } }], usage: { cost: 0.01 } });
+      return json({ choices: [{ finish_reason: finishReason(k), message: { content: spoken(k) } }], usage: { cost: 0.01 } });
     }
     if (url === '/api/read-aloud/item') {
       posts.push(body);
-      if (!body.segment) Object.assign(item, { chunks: [], text: '' });
+      if (saves.has(body.segment)) await saves.get(body.segment);
+      if (saveError && saveError.segment === body.segment) return error(saveError.status, saveError.message);
+      if (body.segment && (activeRun !== body.run || segments !== body.segment || item.sourceHash !== body.sourceHash || item.complete))
+        return error(409, 'this reading was restarted meanwhile (another tab or device); what was already rewritten stays in this player');
+      if (!body.segment) {
+        Object.assign(item, { chunks: [], text: '', createdAt: ++generation }); activeRun = body.run; segments = 0;
+      }
+      segments++;
       item.chunks = [...item.chunks, { index: item.chunks.length, text: body.text, chars: body.text.length, cached: false, seconds: 3 }];
       item.text = item.text ? item.text + '\n\n' + body.text : body.text;
       item.complete = body.done !== false;
-      return json({ found: true, item: { ...item, meta: body.meta, sourceHash: body.sourceHash }, config: { configured: true, playbackRate: 1.35 } });
+      Object.assign(item, { meta: body.meta, sourceHash: body.sourceHash }); found = true;
+      const wire = envelope(snapshot(body.since), { body, item, snapshot });
+      wires.push(plain(wire));
+      return json(wire);
     }
-    if (url === '/api/read-aloud/audio') return { ok: true, blob: async () => new Blob(['RIFF']), headers: { get: () => '3' }, json: async () => ({}) };
+    if (url === '/api/read-aloud/audio') { audio.push(body.chunk); return { ok: true, blob: async () => new Blob(['RIFF']), headers: { get: () => '3' }, json: async () => ({}) }; }
     throw new Error('unexpected ' + url);
   };
   const hold = k => { let open; gates.set(k, new Promise(r => { open = r; })); return () => open(); };
-  return { fetch, calls, systems, posts, hold };
+  const holdSave = k => { let open; saves.set(k, new Promise(r => { open = r; })); return () => open(); };
+  const replace = (patch = {}) => { activeRun = 'another-tab-run'; Object.assign(item, { createdAt: ++generation, text: 'OTHER TAB.',
+    chunks: [{ index: 0, text: 'OTHER TAB.', chars: 10, seconds: 3 }], complete: true }, patch); found = true; };
+  return { fetch, calls, requests, systems, posts, gets, audio, wires, hold, holdSave, replace, item };
 }
 
 function bootWith(fetch, page = null) {
@@ -861,6 +894,330 @@ test('a short message is still one rewrite and one whole save, exactly as before
   assert.doesNotMatch(p.calls[0], /SPOKEN SO FAR|REST OF THE MESSAGE/);
   assert.deepEqual(Object.keys(p.posts[0]).sort(), ['key', 'meta', 'schemaVersion', 'sourceHash', 'text']);
   assert.equal(p.posts[0].meta.passes, undefined);
+});
+
+const sourceOfSize = size => {
+  const unit = 'Raw words remain in order for the listener.\n\n';
+  return unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+};
+const copiedText = (page, view) => {
+  const copied = [];
+  page.win.navigator = { clipboard: { writeText: async text => copied.push(text) } };
+  page.body.querySelector('.ra-copy').onclick();
+  assert.equal(copied[0], view.item.text);
+  return copied[0];
+};
+
+test('U58 S1: full-source 16000 stays exact; 16001 and 90000 bound frames but retain full heading seams, history and saved words', async () => {
+  const h = historyOf(['[USER]\nA cached question.', '[ASSISTANT]\nA cached answer.']);
+  const first = '## An old section\n\n### An old subsection\n\n' + 'Earlier spoken words. '.repeat(1000);
+  for (const size of [16000, 16001, 90000]) {
+    const p = pipeline({ context: { text: h.history, historyBoundaries: h.boundaries, bytes: h.history.length, turns: 2 },
+      spoken: k => k ? '## An old section\n\n### An old subsection\n\nLater spoken pass ' + k + '.' : first });
+    const f = bootWith(p.fetch), text = sourceOfSize(size), job = f.api.rewrite({ ...SPEC, text, contextQuery: { backend: 'claude', targetRef: 'fixture' } });
+    const final = await job.promise, passes = f.api.splitPasses(text);
+    const spoken = [first.trim(), ...passes.slice(1).map((_, j) => 'Later spoken pass ' + (j + 1) + '.')];
+    assert.ok(passes.length >= 3);
+    for (let k = 0; k < passes.length; k++) {
+      const user = p.calls[k], before = spoken.slice(0, k).join('\n\n'), after = passes.slice(k + 1).join('\n\n');
+      assert.equal(block(user, 'message'), passes[k]);
+      assert.equal(block(user, 'chat-history'), h.history);
+      const cached = p.requests[k].messages[1].content;
+      assert.deepEqual(cached.slice(0, 2), p.requests[0].messages[1].content.slice(0, 2));
+      assert.deepEqual(cached[1].cache_control, { type: 'ephemeral', ttl: '1h' });
+      if (size === 16000) {
+        // Compare every provider field to the old fixed-wrapper assembly, including output larger than the source threshold.
+        const old = boot().api.request({ text: passes[k], history: h.history, historyBoundaries: h.boundaries,
+          spokenBefore: before, messageAfter: after });
+        assert.equal(user, old.user);
+        assert.deepEqual(cached, plain(old.anthropicUser));
+      } else {
+        assert.equal(block(user, 'message-after'), after ? after.slice(0, 2000) : null);
+        if (k) {
+          const frame = block(user, 'spoken-before');
+          assert.ok(frame.startsWith('Active headings (already read):\n## An old section\n### An old subsection\n\n'));
+          assert.equal(frame.split('Recent spoken text (tail only):\n')[1], before.slice(-3000));
+          assert.doesNotMatch(frame, /Earlier spoken words\. Earlier spoken words\.[\s\S]{3500}/);
+        } else assert.equal(block(user, 'spoken-before'), null);
+      }
+    }
+    assert.equal(final.item.text, spoken.join('\n\n'));
+    assert.equal(final.item.text, p.item.text);
+    assert.equal((final.item.text.match(/## An old section/g) || []).length, 1);
+    assert.doesNotMatch(final.item.text, /Active headings \(already read\)|Recent spoken text \(tail only\)/);
+  }
+});
+
+test('U58 S2: real absolute-index save deltas reach subscribers, blocks and Copy only as complete exact items', async () => {
+  const p = pipeline({ spoken: k => '## Section ' + k + '\n\nExact **display** words ' + k + '.\nA line break.' });
+  const release = p.hold(1), page = fakePage(), f = bootWith(p.fetch, page);
+  const view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => view.player && p.calls.length === 2);
+    const firstBlock = page.body.querySelector('.ra-chunk');
+    const seen = [];
+    view.job.replies.add(reply => {
+      assert.equal(typeof reply.item.text, 'string');
+      seen.push(plain(reply.item));
+    });
+    assert.equal(copiedText(page, view), '## Section 0\n\nExact **display** words 0.\nA line break.');
+    release(); await view.job.promise; await settle();
+    assert.deepEqual(p.posts.map(post => post.since), p.posts.map((_, i) => i));
+    assert.ok(p.wires.every(wire => !Object.hasOwn(wire.item, 'text')));
+    assert.deepEqual(p.wires.map(wire => wire.item.chunks.map(chunk => chunk.index)), p.posts.map((_, i) => [i]));
+    assert.equal(seen.at(-1).text, p.item.text);
+    assert.deepEqual(seen.at(-1).chunks.map(chunk => chunk.index), p.posts.map((_, i) => i));
+    assert.equal(copiedText(page, view), p.item.text);
+    assert.equal(page.body.querySelector('.ra-chunk'), firstBlock);
+    assert.deepEqual(page.body.querySelectorAll('.ra-chunk').map(block => Number(block.dataset.index)), p.posts.map((_, i) => i));
+    assert.match(page.body.querySelector('.ra-info').textContent, new RegExp(p.item.text.length.toLocaleString('en-US') + ' characters'));
+  } finally { f.api.close(); }
+});
+
+test('U58 S1: frozen short and 16000 request goldens preserve all fields, overrides, wrappers and cache boundaries byte for byte', () => {
+  // Generated from git show 6cc2eb160da13b662625017fe7a96b8222de7993:transcription-pane/static/read-aloud.js.
+  const f = boot({ refine_read_aloud_system_prompt: 'A frozen custom system.',
+    refine_read_aloud_message_preamble: 'FROM {{speaker}}\n<message>\n{{message}}\n</message>' });
+  const history = '[USER]\nBefore.\n\n---\n\n[ASSISTANT]\nEarlier reply.';
+  for (const [size, golden] of [[1200, '0234eae3ca37ed34f577081616fee110037fb3d3ff86431dc106eb5c1c7b1750'],
+    [16000, 'dd1ce228245af07ab52cb391dc0077673217ce447fcdf8a55b799265e51bdc1e']]) {
+    const req = f.api.request({ text: 'Current words.', sourceChars: size, speaker: 'the Manager', history,
+      historyBoundaries: [{ id: 'one', end: 14 }, { id: 'two', end: history.length }],
+      spokenBefore: size === 1200 ? '' : '## Existing section\n\n' + 'Prior words. '.repeat(400),
+      messageAfter: size === 1200 ? '' : 'Raw future. '.repeat(400) });
+    assert.equal(createHash('sha256').update(JSON.stringify(req)).digest('hex'), golden);
+  }
+});
+
+test('U58 S2: an equal-to-total empty delta publishes completion and metadata without duplicating blocks or losing full Copy', async () => {
+  // Inject a metadata-only envelope at the save boundary: A1 GET can return this shape even though ordinary saves append.
+  const p = pipeline({ envelope(reply, { body }) {
+    if (body.done) { reply.item.chunks = []; reply.item.since = body.since; reply.item.chunkCount = body.since; reply.item.meta.title = 'Completion metadata'; }
+    return reply;
+  } });
+  const f = bootWith(p.fetch), job = f.api.rewrite(SPEC), seen = [];
+  job.replies.add(reply => seen.push(plain(reply.item)));
+  await job.promise;
+  const final = seen.at(-1), before = seen.at(-2);
+  assert.equal(final.complete, true);
+  assert.equal(final.meta.title, 'Completion metadata');
+  assert.deepEqual(final.chunks, before.chunks);
+  assert.equal(final.text, p.item.text); // exact job joins, never reconstructed from the sparse wire chunks
+});
+
+for (const change of ['createdAt', 'sourceHash']) test('U58 S3: changed ' + change + ' with the same item id recovers a full snapshot with no since and replaces the UI generation', async () => {
+  const p = pipeline({ envelope(reply, { body, item, snapshot }) {
+    if (body.done) {
+      Object.assign(item, { text: 'Replacement words, not the held prefix.', chunks: [{ index: 0, text: 'Replacement words, not the held prefix.', chars: 39 }],
+        [change]: change === 'createdAt' ? item.createdAt + 1 : 'a'.repeat(64) });
+      return snapshot(body.since); // out-of-range count resets to zero
+    }
+    return reply;
+  } });
+  const release = p.hold(1), page = fakePage(), f = bootWith(p.fetch, page), view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => view.player && p.calls.length === 2);
+    const oldPlayer = view.player, oldBlock = page.body.querySelector('.ra-chunk');
+    release(); await view.job.promise; await settle();
+    assert.equal(p.gets.length, 2); // initial full lookup and recovery, neither uses since=0
+    assert.ok(p.gets.every(url => !new URLSearchParams(url.split('?')[1]).has('since')));
+    assert.equal(view.item.id, 'item-1');
+    assert.equal(view.item.text, 'Replacement words, not the held prefix.');
+    assert.equal(copiedText(page, view), p.item.text);
+    assert.equal(page.body.querySelectorAll('.ra-chunk').length, 1);
+    assert.notEqual(view.player, oldPlayer);
+    assert.notEqual(page.body.querySelector('.ra-chunk'), oldBlock);
+  } finally { f.api.close(); }
+});
+
+test('U58 S3: a zero reset of the established local generation replaces its chunks instead of appending them twice', async () => {
+  const p = pipeline({ envelope(reply, { body, snapshot }) { return body.segment ? snapshot(0) : reply; } });
+  const f = bootWith(p.fetch), result = await f.api.rewrite(SPEC).promise;
+  assert.equal(p.gets.length, 0);
+  assert.equal(result.item.text, p.item.text);
+  assert.deepEqual(plain(result.item.chunks.map(chunk => chunk.index)), p.posts.map((_, i) => i));
+});
+
+for (const fault of ['missing-prefix', 'gapped-index', 'out-of-range']) test('U58 S4: ' + fault + ' obtains a full snapshot, never a since=0 pseudo-full item', async () => {
+  const p = pipeline({ envelope(reply, { body }) {
+    if ((fault === 'missing-prefix' && !body.segment) || (fault !== 'missing-prefix' && body.segment === 1)) {
+      if (fault === 'gapped-index') reply.item.chunks[0].index++;
+      else { reply.item.since = reply.item.chunkCount + 1; reply.item.chunks = []; }
+    }
+    return reply;
+  } });
+  const f = bootWith(p.fetch), result = await f.api.rewrite(SPEC).promise;
+  assert.ok(p.gets.length >= 1);
+  assert.ok(p.gets.every(url => !new URLSearchParams(url.split('?')[1]).has('since')));
+  assert.equal(result.item.text, p.item.text);
+  assert.deepEqual(plain(result.item.chunks.map(chunk => chunk.index)), p.posts.map((_, i) => i));
+});
+
+test('U58 S4: compatible older full save replies remain consumable without a recovery fetch', async () => {
+  const p = pipeline({ fullReplies: true }), f = bootWith(p.fetch), result = await f.api.rewrite(SPEC).promise;
+  assert.ok(p.posts.some(post => Object.hasOwn(post, 'since')));
+  assert.ok(p.wires.every(wire => typeof wire.item.text === 'string'));
+  assert.equal(p.gets.length, 0);
+  assert.equal(result.item.text, p.item.text);
+});
+
+test('U58 S4: a held append superseded by another tab gets 409 and cannot replace the last-good player prefix', async () => {
+  const p = pipeline(), release = p.holdSave(1), page = fakePage(), f = bootWith(p.fetch, page);
+  const view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => p.posts.length === 2);
+    const job = view.job, prefix = view.item.text;
+    p.replace(); release();
+    await assert.rejects(job.promise, error => error.httpCode === 409);
+    await settle();
+    assert.equal(view.item.text, prefix);
+    assert.equal(job.reply.item.text, prefix);
+    assert.equal(copiedText(page, view), prefix);
+    assert.match(page.body.querySelector('.ra-job').textContent, /restarted meanwhile/);
+    assert.equal(view.player.more, false);
+    assert.equal(page.body.querySelectorAll('.ra-chunk').length, 1);
+  } finally { f.api.close(); }
+});
+
+test('U58 S4: failed full recovery leaves the exact last-good prefix and reports failure, not empty success', async () => {
+  const p = pipeline({ envelope(reply, { body }) { if (body.segment === 1) reply.item.chunks[0].index++; return reply; } });
+  const fetch = (url, init) => String(url).startsWith('/api/read-aloud/item?') ?
+    Promise.resolve({ ok: false, status: 503, json: async () => ({ error: 'Full snapshot unavailable' }) }) : p.fetch(url, init);
+  const f = bootWith(fetch), job = f.api.rewrite(SPEC);
+  await assert.rejects(job.promise, /Full snapshot unavailable/);
+  assert.equal(job.reply.item.text, 'SPOKEN 0.');
+  assert.equal(job.reply.item.chunks.length, 1);
+});
+
+test('U58 S8: closing detaches without cancelling; reopening attaches to the same continuing full-item job', async () => {
+  const p = pipeline(), release = p.hold(1), page = fakePage(), f = bootWith(p.fetch, page);
+  const first = f.api.open({ doc: page.doc, ...SPEC });
+  await until(() => first.player && p.calls.length === 2);
+  const job = first.job, prefix = first.item.text;
+  f.api.close();
+  assert.equal(job.controller.signal.aborted, false);
+  assert.equal(job.replies.size, 0);
+  const second = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => second.player);
+    assert.equal(second.job, job);
+    assert.equal(second.item.text, prefix);
+    release(); await job.promise; await settle();
+    assert.equal(second.item.text, p.item.text);
+    assert.equal(first.overlay.querySelectorAll('.ra-chunk').length, 1);
+    assert.equal(first.audio.src, '');
+    assert.equal(copiedText(page, second), p.item.text);
+  } finally { f.api.close(); }
+});
+
+test('U58 S8: a newer open fences an older held save; regeneration replaces the same sheet without late old audio', async () => {
+  const p = pipeline(), release = p.holdSave(1), page = fakePage();
+  const fetch = (url, init) => String(url).startsWith('/api/read-aloud/item?') && String(url).includes('conversation=different-conversation') ?
+    Promise.resolve({ ok: true, json: async () => ({ found: true, config: { configured: true }, item: { id: 'independent-item', sourceHash: 'x',
+      createdAt: 500, text: 'An independent saved reading.', chunks: [{ index: 0, text: 'An independent saved reading.', chars: 29, seconds: 3 }] } }) }) : p.fetch(url, init);
+  const f = bootWith(fetch, page);
+  const old = f.api.open({ doc: page.doc, ...SPEC });
+  await until(() => p.posts.length === 2);
+  const oldJob = old.job, prefix = old.item.text;
+  const newer = f.api.open({ doc: page.doc, ...SPEC, conversation: 'different-conversation', text: 'A short other reading.' });
+  try {
+    await until(() => newer.player);
+    const newText = newer.item.text, audio = newer.audio.src;
+    release(); await oldJob.promise; await settle();
+    assert.equal(f.api.current, newer);
+    assert.equal(newer.item.text, newText);
+    assert.equal(newer.audio.src, audio);
+    assert.equal(old.item.text, prefix);
+    await newer.start({ regenerate: true }); await settle();
+    assert.notEqual(newer.audio.src, audio);
+    assert.equal(newer.item.createdAt, p.item.createdAt);
+    assert.equal(newer.item.text, p.item.text);
+  } finally { f.api.close(); }
+});
+
+test('U58 S8: preparation uses full keys; done warms only first readiness while hand-over or an attached player keeps the rewrite alive', async () => {
+  for (const handover of ['handle', 'player', 'drop']) {
+    const p = pipeline(), release = p.hold(1), page = fakePage(), f = bootWith(p.fetch, page);
+    const prepared = f.api.prepare(SPEC);
+    await prepared.done;
+    assert.equal(prepared.key, JSON.stringify(['claude', 'c1', 'm1', 'text']));
+    assert.equal(p.posts.length, 1);
+    assert.deepEqual(p.audio, [0]);
+    const job = [...f.api.jobs.values()][0];
+    assert.equal(job.reply.item.text, 'SPOKEN 0.');
+    if (handover === 'handle') prepared.handOver();
+    if (handover === 'player') { f.api.open({ doc: page.doc, ...SPEC }); await until(() => f.api.current.player); }
+    prepared.cancel();
+    const aborted = job.controller.signal.aborted;
+    release();
+    if (aborted) await assert.rejects(job.promise, /Cancelled/); else await job.promise;
+    f.api.close();
+    assert.equal(aborted, handover === 'drop'); // Assert after releasing/closing so the pre-fix red leaves no live UI timer.
+    assert.equal(job.reply.item.text, handover === 'drop' ? 'SPOKEN 0.' : p.item.text);
+  }
+});
+
+test('U58 S8: late preparation from another conversation with the same message id is not warmed or opened', async () => {
+  const page = fakePage(), p = pipeline({ fullReplies: true });
+  let release, preparing = false;
+  const next = { state: () => ({ read: false, next: true, upcoming: 'same-id', more: 1 }), prepare: () => {
+    preparing = true; return new Promise(resolve => { release = resolve; });
+  } };
+  const f = bootWith(p.fetch, page), view = f.api.open({ doc: page.doc, ...SPEC, text: 'Short.', next });
+  try {
+    await until(() => view.player);
+    // The existing UI timer is the actual prepareAhead entry point.
+    await new Promise(resolve => setTimeout(resolve, 280));
+    assert.equal(preparing, true);
+    const reads = p.gets.length;
+    release({ ...SPEC, conversation: 'wrong-conversation', message: 'same-id', text: 'Wrong thread.' });
+    await settle();
+    assert.equal(p.gets.length, reads);
+    assert.equal(f.api.current, view);
+  } finally { f.api.close(); }
+});
+
+test('U58 S9: missing voice setup keeps all rewritten words and Copy without starting synthesis', async () => {
+  const p = pipeline({ config: { configured: false, error: 'Set up ElevenLabs.' } }), page = fakePage(), f = bootWith(p.fetch, page);
+  const view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => view.job && view.job.reply);
+    await view.job.promise; await settle();
+    assert.equal(view.item.text, p.item.text);
+    assert.equal(copiedText(page, view), p.item.text);
+    assert.equal(view.player, null);
+    assert.equal(p.audio.length, 0);
+    assert.match(page.body.querySelector('.ra-state').textContent, /Set up ElevenLabs/);
+  } finally { f.api.close(); }
+});
+
+for (const failure of ['provider', 'save-limit', 'output-limit']) test('U58 S9: ' + failure + ' failure retains exact full saved words and no fabricated completion', async () => {
+  const p = pipeline(failure === 'provider' ? { fail: 1 } : failure === 'output-limit' ? { finishReason: k => k === 1 ? 'length' : 'stop' } :
+    { saveError: { segment: 1, status: 413, message: 'the rewritten text is too long to save' } });
+  const page = fakePage(), f = bootWith(p.fetch, page), view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => view.job && view.job.reply);
+    await assert.rejects(view.job.promise); await settle();
+    assert.equal(view.item.text, 'SPOKEN 0.');
+    assert.equal(copiedText(page, view), 'SPOKEN 0.');
+    assert.equal(view.player.more, false);
+    assert.match(page.body.querySelector('.ra-job').textContent, failure === 'provider' ? /bad pass/ : failure === 'output-limit' ? /finish_reason length/ : /too long to save/);
+  } finally { f.api.close(); }
+});
+
+test('U58 S9: synthesis failure reports the current error while the exact full rewrite and Copy remain available', async () => {
+  const p = pipeline(), page = fakePage();
+  const fetch = (url, init) => String(url) === '/api/read-aloud/audio' ? Promise.resolve({ ok: false, status: 502,
+    json: async () => ({ error: 'Synthesis unavailable.' }) }) : p.fetch(url, init);
+  const f = bootWith(fetch, page), view = f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => view.job);
+    await view.job.promise; await settle();
+    assert.equal(view.item.text, p.item.text);
+    assert.equal(copiedText(page, view), p.item.text);
+    assert.equal(view.player.playing, false);
+    assert.match(page.body.querySelector('.ra-state').textContent, /Synthesis unavailable/);
+  } finally { f.api.close(); }
 });
 
 test('Cancel during a later pass stops the passes left and keeps what was saved', async () => {
