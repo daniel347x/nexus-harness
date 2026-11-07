@@ -1498,7 +1498,10 @@ a Claude row's level, and refuses while a Conductor of either backend still runs
 `oc_peek` and `oc_search` read Claude sessions as they read OpenCode ones (`scripts/oc_claude_view.py`): one
 `list` gives every record as a session with its launch-label links and the host's live status (`busy`, `bg-wait`
 for background tasks only, `starting`, `recovering`, `unknown`), and each session's native Claude Code transcript
-(`native_transcript_path_expected`) gives its history in OpenCode's message shapes.
+(`native_transcript_path_expected`) gives its history in OpenCode's message shapes, including the words delivered
+mid-turn (`user (queued)`, `user (steer)`, a task notification as a synthetic message), from the live transcript
+and from the same transcript inside a full original; a trimmed session's live transcript is gone, so the reader
+falls through to History's reduced copy (or its full original with `--original`) and names the copy read.
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`

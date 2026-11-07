@@ -24,6 +24,10 @@ Conductor runs on Claude peeks it (its workers: the sessions it dispatched). The
 Code transcript, in the same shapes (oc_claude_view): one assistant message per model response with its tool calls and
 their results, prompts and steers as user, background-task notifications (a worker's return) as synthetic; the index is
 the position in that list, append-only like OpenCode's. Status is the host's: busy · bg-wait · starting · recovering.
+
+When the live copy is gone or unreadable, the same command reads History's reduced copy, without restoring it.
+--original tries the verified full original before History (live still wins). Every session block names its copy;
+History omits thinking/tool outputs and keeps tool inputs as short previews. History keys also work with --sid.
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ import time
 from oc_backend import is_claude_handle
 from oc_claude_view import inventory as claude_inventory
 from oc_claude_view import is_claude_id, phase_note, resolve_claude_session
-from oc_claude_view import messages as claude_messages
+from oc_claude_view import archived_sessions, conversation, CopyUnavailable
 from oc_client import tool_output_text
 from oc_common import (
     Workflowy,
@@ -46,6 +50,7 @@ from oc_common import (
     row_session_id,
     hms,
     model_ref_str,
+    match_session_id,
     msg_cost,
     msg_created,
     msg_text,
@@ -71,10 +76,27 @@ WS = re.compile(r"\s+")
 
 
 async def select_sessions(args: argparse.Namespace, sessions: list[dict], status: dict[str, str]) -> list[dict]:
+    def history_only():
+        try:
+            return archived_sessions({s['id'] for s in sessions})
+        except Exception as error:
+            print(f"  (note: History is unavailable ({error}))")
+            return []
+
     if args.sid:
+        if args.sid.startswith(('claude:', 'opencode:')):
+            args.sid = args.sid.split(':', 1)[1]
         if is_claude_handle(args.sid):
-            return [resolve_claude_session(args.sid, sessions)]
-        return [resolve_sid_prefix(args.sid, sessions)]
+            try:
+                return [resolve_claude_session(args.sid, sessions)]
+            except SystemExit as error:
+                if 'ambiguous' in str(error):
+                    raise
+            return [resolve_claude_session(args.sid, history_only())]
+        found, how, _ = match_session_id(args.sid, [s['id'] for s in sessions])
+        if found or how == 'ambiguous':
+            return [resolve_sid_prefix(args.sid, sessions)]
+        return [resolve_sid_prefix(args.sid, history_only())]
     if not args.program:
         raise SystemExit("give a program handle (with optional --worker) or --sid")
     by_id = sessions_by_id(sessions)
@@ -82,15 +104,19 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
         _, root_note = await wf.read_note(args.program)
     rows = registry_rows(root_note)
     row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
+    historical = []
+    if not row or row_session_id(row) not in by_id or args.worker:
+        historical = history_only()
+    history_by_id = sessions_by_id(historical)
     if not row:
-        raise SystemExit(f"{args.program}: no registry row has a live session (rows: {len(rows)}) — use --sid")
-    if row_backend(row) == "claude" and row_session_id(row) not in by_id:
-        raise SystemExit(f"{args.program}: the current Conductor is the Claude Code session {row_session_id(row)}, and "
-                         "the Claude host did not list it (host unavailable?): `oc.sh seat info` it, then peek --sid")
-    conductor = by_id[row_session_id(row)]
+        row = newest_live_row(rows, history_by_id, claude_live=lambda sid: sid in history_by_id)
+    if not row:
+        raise SystemExit(f"{args.program}: no registry row has a live or History session (rows: {len(rows)}) — use --sid")
+    sid = row_session_id(row)
+    conductor = by_id.get(sid) or history_by_id.get(sid) or {'id': sid}
     if not args.worker:
         return [conductor]
-    workers = pick_workers(conductor["id"], sessions, args.worker, status)
+    workers = pick_workers(conductor["id"], sessions + historical, args.worker, status)
     if not workers:
         raise SystemExit(f"{conductor.get('title')}: no worker (child) sessions")
     return workers
@@ -224,6 +250,7 @@ def render_grep(msgs: list[dict], needle: str, regex: bool, max_per_part: int = 
 #   role=render_window,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Render one copy's message window: show only stored token/cost fields, preserve raw input previews, and show finish on any message that carries it.,
 # ]
 def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int | None) -> None:
     for idx in indices:
@@ -232,12 +259,15 @@ def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int 
         m = msgs[idx]
         head = f"#{idx} {hms(msg_created(m), seconds=True)} {who(m)}"
         if msg_type(m) == "assistant":
-            tk = msg_tokens(m)
-            head += (f"  {model_ref_str(m.get('model'))}"
-                     f"  tokens in={tk['input']} out={tk['output']} reas={tk['reasoning']}"
-                     f" cache r={tk['cache']['read']} w={tk['cache']['write']}  cost={msg_cost(m)}")
-            if m.get("finish"):
-                head += f"  finish={m['finish']}"
+            head += f"  {model_ref_str(m.get('model'))}"
+            if 'tokens' in m:
+                tk = msg_tokens(m)
+                head += (f"  tokens in={tk['input']} out={tk['output']} reas={tk['reasoning']}"
+                         f" cache r={tk['cache']['read']} w={tk['cache']['write']}")
+            if 'cost' in m:
+                head += f"  cost={msg_cost(m)}"
+        if m.get("finish"):
+            head += f"  finish={m['finish']}"
         if m.get("error"):
             head += f"  ⚠️ error={json.dumps(m['error'], default=str)[:200]}"
         print(THIN)
@@ -284,6 +314,7 @@ def parse_since(spec: str) -> float:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Peek selected live or archived conversations through conversation, labelling every copy and reduced-copy limits; unavailable OpenCode no longer prevents Claude or History reads, and one unreadable selection does not hide the next.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -294,11 +325,14 @@ async def run(args: argparse.Namespace) -> int:
     tools = args.tools or ("io" if args.at is not None else "names")
     crop_n = None if args.full else args.crop
 
+    if args.sid and args.sid.startswith(('claude:', 'opencode:')):
+        args.sid = args.sid.split(':', 1)[1]
     claude_only = bool(args.sid) and is_claude_handle(args.sid)
     try:
         sessions = [] if claude_only else oc_sessions()
     except Exception as e:  # noqa: BLE001
-        raise SystemExit(f"OpenCode unavailable: {e}")
+        print(f"  (note: OpenCode unavailable: {e})")
+        sessions = []
     status_ok, status = (True, {}) if claude_only else oc_status()
     claude = claude_inventory()
     if claude["note"]:
@@ -307,10 +341,20 @@ async def run(args: argparse.Namespace) -> int:
     status = {**status, **claude["status"]}
     targets = await select_sessions(args, sessions, status)
 
+    failed = False
     for s in targets:
         sid = s["id"]
-        msgs = claude_messages(sid) if is_claude_id(sid) else oc_messages(sid)
+        try:
+            read = conversation(sid, original=getattr(args, 'original', False))
+        except CopyUnavailable as error:
+            print(RULE)
+            print(f"▶ {s.get('title') or '(untitled)'}\n  sid={sid}\n  copy: none readable · {error}")
+            failed = True
+            continue
+        msgs = read['messages']
         st = status.get(sid, "idle") if status_ok else "unknown"
+        if read['copy'] != 'live':
+            st = 'trimmed' if read['row']['pruned_at'] else 'not live'
         parent = f"  parent={s['parentID'][:12]}…" if s.get("parentID") else ""
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
         if is_claude_id(sid):
@@ -319,6 +363,7 @@ async def run(args: argparse.Namespace) -> int:
         print(RULE)
         print(f"▶ {s.get('title') or '(untitled)'}")
         print(f"  sid={sid}  agent={s.get('agent') or '?'}  status={st}  messages={len(msgs)}{parent}")
+        print(f"  copy: {read['label']}")
         if phase_note(s):
             print(f"  {phase_note(s)}")
         print(RULE)
@@ -349,14 +394,15 @@ async def run(args: argparse.Namespace) -> int:
                 continue
             print(f"{len(idxs)} message(s) in the last {args.since}: #{idxs[0]}..#{idxs[-1]}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
             render_window(msgs, idxs, tools, crop_n)
-    return 0
+    return 1 if failed else 0
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="grep → pin → window over a session's history (OpenCode ses_… or Claude Code cc-…)")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] — its live Conductor by default")
     ap.add_argument("--worker", help="instead of the Conductor: current | all | N of its worker (child) sessions")
-    ap.add_argument("--sid", help="explicit session id or unique prefix: OpenCode ses_… (any session, child or top-level) or Claude cc-…")
+    ap.add_argument("--sid", help="session id or unique prefix (ses_… or cc-…), or History key opencode:ses_… / claude:cc-…")
+    ap.add_argument("--original", action="store_true", help="when no live copy is readable, try its verified full original before History")
     ap.add_argument("--index", action="store_true", help="one line per message, whole history (default mode)")
     ap.add_argument("--grep", help="search reasoning, text, tool inputs and tool outputs")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")

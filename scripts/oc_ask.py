@@ -29,7 +29,10 @@
   record   one `💬 Q&A · ‹first words›` node, question and answer, through oc_steer.record_steer: under the ASKER's
            socket (a worker asking its Conductor), else the target's socket, else (a program root asked) in that
            program's 📁 Working notes, else its root; --no-record turns it off. No gate-record line: a question
-           changes nothing.
+            changes nothing.
+
+Every answer names its copy. A gone-live conversation is refused before any send, never restored to ask it;
+--wait-on after trimming reads the existing question by native id and its first non-blank assistant reply from History.
 
 Foreground for an idle agent (Bash timeout 600000 with --max 540); a busy one in a background call (--max 3000).
 Design and build: [ap:TKRX60] (the contract), [ap:WOUQP0]. Doctrine: [ap:UP7YVO] §2.
@@ -140,6 +143,8 @@ def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.mon
     while True:
         verdict = "wait"
         if record is not None:
+            if record.get('archived'):
+                raise Refused(gone_refusal(eid, record))
             verdict, reason = oc_steer.claude_gate(record, oc_steer.claude_recovery(host, eid, record),
                                                    steers=oc_claude.host_steers(host),
                                                    records_escalations=oc_claude.host_records_escalations(host))
@@ -235,7 +240,14 @@ def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monoton
 def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
     """Send the question ONCE (steer delivery: taken at its next step boundary) → (msg_ id, state at send, session)."""
     from oc_running import is_manager_session
-    session = oc_session(sid)
+    try:
+        session = oc_session(sid)
+    except OpenCodeError as error:
+        if error.status == 404:
+            refusal = gone_refusal(sid)
+            if refusal:
+                raise Refused(refusal) from None
+        raise
     if is_manager_session(session):
         raise Refused(f"{sid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
     ok, status = oc_status()
@@ -248,6 +260,59 @@ def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
     if where == "missing":
         raise SeatError(f"❓ UNKNOWN: {detail}; the question was NOT resent", EXIT_UNKNOWN)
     return mid, state, session
+
+
+def gone_refusal(sid, record=None):
+    """Metadata-only facts for the specified gone-live refusal; an unreadable body does not hide its copy."""
+    import oc_history as history
+    import oc_history_settings
+    settings = oc_history_settings.load()
+    con, row = None, None
+    try:
+        con = history.open_archive(settings.archive_path, readonly=True)
+        if con is not None:
+            key = ('claude:' if sid.startswith('cc-') else 'opencode:') + sid
+            row = next((r for r in history.conversation_rows(con) if r['key'] == key), None)
+    except Exception:
+        pass  # Preserve today's error for OpenCode when History cannot establish this key.
+    finally:
+        if con is not None:
+            con.close()
+    if row is None and not (record or {}).get('archived'):
+        return None
+    if row is not None:
+        when = ('trimmed on ' + oc_claude_view._date(row['pruned_at']) if row['pruned_at'] else
+                'not trimmed, but its live copy is missing')
+        remains = ("History's reduced copy and its full original remain" if history.original_path(settings, row).is_file()
+                   else "History's reduced copy remains; full original: none")
+    else:
+        archived = record.get('archived')
+        when = 'trimmed on ' + oc_claude_view._date(archived.get('at')) if isinstance(archived, dict) else 'trimmed'
+        remains = 'History availability and its full original could not be confirmed'
+    return (f'{sid} is no longer live: {when}; {remains}, and a question cannot reach them. '
+            f'Read it: oc.sh peek --sid {sid} --index')
+
+
+def history_answer(sid, mid):
+    """A re-wait's native question id and first non-blank assistant text; CF-06 stays unchanged."""
+    try:
+        read = oc_claude_view.conversation(sid)
+    except oc_claude_view.CopyUnavailable as error:
+        return 'attention', str(error), '', "History's reduced copy unavailable"
+    label = read['copy']
+    if label == 'History':
+        row = read['row']
+        label = "History's reduced copy (" + ('trimmed ' + oc_claude_view._date(row['pruned_at'])
+                    if row['pruned_at'] else 'not live') + ')'
+    messages = read['messages']
+    for n, message in enumerate(messages):
+        if message.get('id') == mid:
+            question = question_of(msg_text(message))
+            answer = next((m for m in messages[n + 1:] if msg_type(m) == 'assistant' and msg_text(m).strip()), None)
+            if answer:
+                return 'answered', msg_text(answer).strip(), question, label
+            return 'attention', f'{label}: no reply follows question {mid}', question, label
+    return 'attention', f'{label}: question {mid} is not in that copy', '', label
 
 
 def opencode_answer(after: list[dict]) -> dict | None:
@@ -342,13 +407,13 @@ def qa_home(who: dict | None, target_socket: str | None, program: str | None) ->
 
 
 def record_qa(socket: str, sid: str, question: str, answer: str, state: str, took: str, *, where: str | None = None,
-              asked_by: str | None = None) -> str:
+              asked_by: str | None = None, copy: str = 'live') -> str:
     """One `💬 Q&A · ‹first words›` node under `socket` (qa_home's parent), question and answer, through record_steer →
     the footer's words. A failed record never touches the answer, which is already in hand."""
     words = " ".join(question.split())
     name = "💬 Q&A · " + (words if len(words) <= 60 else words[:59].rsplit(" ", 1)[0] + "…")
     body = (f"# {name}\n\n*Asked through oc_ask.py" + (f" by {asked_by}" if asked_by else "")
-            + f" · session `{sid}` · was {state} · answered in {took} · {today()}*\n\n"
+            + f" · session `{sid}` · was {state} · answered in {took} · {copy} · {today()}*\n\n"
             f"**Question:**\n\n{question}\n\n**Answer:**\n\n{answer}\n")
     try:
         reply = asyncio.run(oc_steer.record_steer(socket, "", None, sid, "", state, "", worker_socket=socket,
@@ -368,7 +433,7 @@ def record_qa(socket: str, sid: str, question: str, answer: str, state: str, too
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh ask`: one question to any agent and its answer printed whole. Resolves an id / socket / program root; opens the question with who asks (asker: Dan's question relayed by the Manager, or `Question from ‹sender› (not Dan).`), asking for the answer in the first reply text; sends ONCE (Claude through the steer path's host gate: follow-up · background Send · mid-turn steer; OpenCode a steer prompt; a Manager refused with the steer to use instead); waits by the waiter rule; prints a header and footer around the whole answer (a file past 40 KB); records a 💬 Q&A under the asker's socket, else the target's, else the asked program's 📁 Working notes. Exit 0 · 2 (re-wait line with --wait-on, then the one wake line) · 4 · 5 (re-wait and wake line).,
+#   comment=One question sent once with the true sender and existing waiter rule, live-copy refusal before send, and a native-id History re-wait after trimming. Every answer and Q&A names its copy; caller-owned Q&A homes and the whole-answer spill remain unchanged. Exit 0/2/4/5, never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -384,31 +449,47 @@ def ask(a: argparse.Namespace) -> int:
     sid, how, named_socket, program = resolve(a.target)
     asking = asker()
     notes: list[str] = []
+    copy = 'live'
     if sid.startswith("cc-"):
         host = oc_claude.connect(require_seats=False, wait=True)
         sid = oc_backend.resolve_claude_id(sid, host)
         if a.wait_on:
             receipt = host.call("receipt", execution_id=sid, message_uuid=a.wait_on, wait=True)
-            if not receipt:
-                raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
-            mid, question = a.wait_on, question_of(receipt.get("original") or "")
-            state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
             record = host.call("state", execution_id=sid, wait=True)
+            if not receipt and (record or {}).get('archived'):
+                mid, state = a.wait_on, 'asked earlier'
+                verdict, text, question, copy = history_answer(sid, mid)
+            elif not receipt:
+                raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
+            else:
+                mid, question = a.wait_on, question_of(receipt.get("original") or "")
+                state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
+                verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         else:
             mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline)
-        verdict, text = wait_claude(host, sid, mid, deadline=deadline)
+            verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         title = str((record.get("labels") or {}).get("title") or "")
         who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
         socket = named_socket or record.get("socket")
-        context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0])
+        context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0]) if copy == 'live' else lambda: ''
         answer_msg = None
     else:
         if a.wait_on:
-            session, mid, state = oc_session(sid), a.wait_on, "asked earlier"
-            question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
+            mid, state = a.wait_on, 'asked earlier'
+            try:
+                session = oc_session(sid)
+            except OpenCodeError as error:
+                if error.status != 404:
+                    raise
+                session = {'id': sid}
+                verdict, text, question, copy = history_answer(sid, mid)
+                answer_msg = None
+            else:
+                question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
+                verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
         else:
             mid, state, session = send_opencode(sid, compose(question, asking))
-        verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
+            verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
         who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
                                               (session.get("title") or "")[:60]) if bit)
         socket = named_socket or oc_steer.seat_socket(session)
@@ -427,11 +508,11 @@ def ask(a: argparse.Namespace) -> int:
         except (SeatError, KeyError):
             ctx = ""
         print(f"💬 {who} answered · was {state} · {took}" + (f" · {ctx}" if ctx else "")
-              + (f" · {how}" if how else ""))
+              + (f" · {how}" if how else "") + f' · {copy}')
         print_answer(text, sid)
         parent, where = (None, "--no-record") if a.no_record else qa_home(asking, socket, program)
         kept = (f"Q&A not recorded ({where})" if not parent else
-                record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label")))
+                 record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label"), copy=copy))
         print(f"── asked {asked} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · {kept}")
         return 0
     for note in notes:

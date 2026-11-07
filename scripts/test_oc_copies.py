@@ -1,0 +1,334 @@
+"""T6–T9 and F1–F15: synthetic archive writer/original builders, inert transports, no restore-to-read."""
+import argparse
+import asyncio
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+
+import pytest
+
+import oc_client
+import oc_claude_view as C
+import oc_history as h
+import oc_peek as peek
+import oc_search as search
+from test_oc_history import archive_env, isolated_settings, CC, OC, SID, UUID, MS, jsonl, oc_error
+from test_oc_claude_view import queued_transcript, QUEUED_TEXT, assistant, result
+from test_history_restore import original_file, rewrite_tar
+
+EID = CC.split(':', 1)[1]
+
+
+@pytest.fixture
+def copies(archive_env, monkeypatch):
+    e = archive_env
+    jsonl(e.path, queued_transcript())
+    e.sources.records[0].update(agent='conductor', native_transcript_path_expected=str(e.path))
+    e.sources.records[0]['labels'].update(title='[ap:ABC123]-001 Claude fixture', kind='conductor')
+    e.sources.infos[0].update(title='[ap:ABC123]-001 OC fixture', agent='conductor')
+    e.sources.messages[SID] = [
+        {'id': 'ask-1', 'type': 'user', 'text': 'Dan rules: uniquely archived steer', 'time': {'created': MS}},
+        {'id': 'answer-1', 'type': 'assistant', 'content': [
+            {'type': 'text', 'text': 'answer from History'},
+            {'type': 'tool', 'name': 'shell', 'callID': 'call-1', 'state': {
+                'status': 'completed', 'input': {'command': 'uniquely archived command'},
+                'content': [{'type': 'text', 'text': 'SECRET OUTPUT'}]}}], 'time': {'created': MS + 1}},
+        {'id': 'idle-1', 'type': 'idle', 'outcome': 'succeeded', 'time': {'created': MS + 2}},
+        {'id': 'notice-1', 'type': 'synthetic', 'text': '<shell id="s">\nSECRET NOTICE OUTPUT',
+         'time': {'created': MS + 3}}]
+    assert h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)['archived'] == 2
+    e.con.execute('UPDATE sessions SET pruned_at=?', (MS,))
+    e.path.unlink()
+    e.record = {**e.sources.records[0], 'archived': {'at': MS}}
+    e.inventory = lambda: {'ok': True, 'note': '', 'sessions': [C.session_of(e.record)], 'status': {}}
+    monkeypatch.setattr(C, '_record', lambda sid: e.record)
+    monkeypatch.setattr(C, 'PROJECTS', e.tmp / 'absent-projects')
+    monkeypatch.setattr(C, 'inventory', e.inventory)
+    monkeypatch.setattr(peek, 'claude_inventory', e.inventory)
+    monkeypatch.setattr(peek, 'oc_sessions', lambda: [])
+    monkeypatch.setattr(peek, 'oc_status', lambda: (True, {}))
+    monkeypatch.setattr(peek, 'claude_live_checker', lambda: lambda sid: sid == EID)
+    monkeypatch.setattr(oc_client, 'oc_messages', lambda sid: (_ for _ in ()).throw(oc_error(404)))
+    monkeypatch.setattr(h, 'restore', lambda *a, **k: pytest.fail('reading must never restore'))
+    db = e.tmp / 'opencode.db'
+    e.live = sqlite3.connect(db)
+    e.live.executescript('CREATE TABLE session_v2 (id,title,agent,parent_id,time_created,time_updated);'
+                         'CREATE TABLE session_message (id,session_id,type,seq,time_created,data);')
+    e.live.commit()
+    monkeypatch.setattr(search, 'DB', db)
+    yield e
+    e.live.close()
+
+
+def peek_args(sid=EID, **extra):
+    return argparse.Namespace(**({'sid': sid, 'program': None, 'worker': None, 'index': True, 'grep': None,
+        'regex': False, 'at': None, 'before': 3, 'after': 5, 'turns': None, 'since': None, 'tools': None,
+        'crop': 4000, 'full': False, 'original': False} | extra))
+
+
+def run_search(monkeypatch, *args):
+    monkeypatch.setattr(sys, 'argv', ['oc_search.py', *args])
+    return search.main()
+
+
+def put_original(e, backend='claude', *, damage=None):
+    def mutate(manifest, files):
+        manifest.update(created_at=MS, written_at=MS)
+        if backend == 'claude':
+            rows = queued_transcript() + [
+                *assistant('full-only', 8, {'type': 'thinking', 'thinking': 'SECRET THINKING'},
+                           {'type': 'tool_use', 'id': 'full-tool', 'name': 'Bash', 'input': {'command': 'full input'}}),
+                result(9, 'full-tool', 'SECRET OUTPUT')]
+            files[f'projects/slug/{UUID}.jsonl'] = b''.join((json.dumps(r) + '\n').encode() for r in rows)
+        else:
+            files['messages.json'] = json.dumps(e.sources.messages[SID]).encode()
+    path = original_file(e.tmp, backend, mutate=mutate)
+    key = CC if backend == 'claude' else OC
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+    target = Path(h.oc_history_settings.load().originals_dir) / h.period_for(row['created_at']) / (key.replace(':', '-') + '.tar.gz')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    path.replace(target)
+    if damage == 'gzip':
+        target.write_bytes(b'not gzip')
+    elif damage:
+        def change(items):
+            member, data = items[0 if damage == 'manifest' else 1]
+            if damage == 'manifest':
+                value = json.loads(data)
+                value['key'] = 'claude:cc-wrong'
+                data = json.dumps(value).encode()
+            else:
+                data = b'x' * len(data)
+            items[0 if damage == 'manifest' else 1] = member, data
+        rewrite_tar(target, change)
+    return target
+
+
+def test_t6_claude_tombstone_reads_history_by_id_and_key(copies, capsys):
+    for sid in (EID, CC):
+        assert asyncio.run(peek.run(peek_args(sid))) == 0
+        out = capsys.readouterr().out
+        assert 'status=trimmed' in out and "copy: History's reduced copy · trimmed 2026-10-01" in out
+        assert 'user (queued)' in out and 'uniquely findable' in out
+        assert 'no thinking or tool outputs (tool inputs as 120-character previews)' in out
+
+
+def test_t7_opencode_history_by_id_key_program_workers_and_search(copies, monkeypatch, capsys):
+    class WF:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def read_note(self, handle):
+            return 'program', '```yaml\nprogram_interface:\n  sessions:\n    - number: 1\n      opencode_session_id: ' + SID + '\n```'
+    monkeypatch.setattr(peek, 'Workflowy', WF)
+    monkeypatch.setattr(peek, 'claude_live_checker', lambda: lambda sid: False)
+    for args in (peek_args(SID), peek_args(OC), peek_args(None, program='[ap:ABC123]')):
+        assert asyncio.run(peek.run(args)) == 0
+        assert 'uniquely archived steer' in capsys.readouterr().out
+    assert run_search(monkeypatch, '--grep', 'uniquely archived steer', '--sid', OC) == 0
+    out = capsys.readouterr().out
+    assert '· History\n' in out and '1 History' in out and 'no thinking and no tool outputs' in out
+    assert 'SECRET OUTPUT' not in out
+    archived = C.archived_sessions(set())
+    oc = next(s for s in archived if s['id'] == SID)
+    oc['parentID'] = 'ses_parent'
+    from oc_common import pick_workers
+    assert pick_workers('ses_parent', [oc], 'all', {}) == [oc]
+
+
+def test_f1_absent_live_copies_use_history_on_both_backends(copies):
+    assert C.conversation(EID)['copy'] == C.conversation(SID)['copy'] == 'History'
+
+
+def test_f2_trim_between_opencode_pages_discards_partial_live_read(copies, monkeypatch):
+    entered, trimmed = threading.Event(), threading.Event()
+    monkeypatch.setattr(oc_client, 'oc_messages', lambda sid: oc_client.oc_list('/fixture', {'limit': 1}))
+    def raw(method, path, *args):
+        if 'cursor=' not in path:
+            return 200, {'data': [{'id': 'partial', 'type': 'user', 'text': 'DO NOT KEEP'}], 'cursor': {'next': 'page2'}}
+        entered.set()
+        assert trimmed.wait(10)
+        return 404, {'message': 'trimmed between pages'}
+    monkeypatch.setattr(oc_client, 'oc_raw', raw)
+    copies.con.execute('UPDATE sessions SET pruned_at=NULL WHERE key=?', (OC,))
+    answer = []
+    reader = threading.Thread(target=lambda: answer.append(C.conversation(SID)))
+    reader.start()
+    assert entered.wait(10)
+    copies.con.execute('UPDATE sessions SET pruned_at=? WHERE key=?', (MS, OC))
+    trimmed.set()
+    reader.join(10)
+    assert not reader.is_alive() and answer[0]['copy'] == 'History'
+    assert not any(m.get('id') == 'partial' for m in answer[0]['messages'])
+
+
+def test_f3_missing_history_does_not_hide_a_live_search(copies, monkeypatch, capsys):
+    settings = h.oc_history_settings.load()
+    monkeypatch.setattr(h.oc_history_settings, 'load', lambda: replace(settings, archive_path=str(copies.tmp / 'missing')))
+    assert asyncio.run(peek.run(peek_args())) == 1
+    assert "History's database is missing" in capsys.readouterr().out
+    copies.live.execute('INSERT INTO session_v2 VALUES (?,?,?,?,?,?)', ('ses_live', 'live', 'conductor', None, MS, MS))
+    copies.live.execute('INSERT INTO session_message VALUES (?,?,?,?,?,?)',
+                        ('m', 'ses_live', 'user', 0, MS, '{"text":"live phrase"}'))
+    copies.live.commit()
+    assert run_search(monkeypatch, '--grep', 'live phrase', '--opencode-only') == 0
+    out = capsys.readouterr().out
+    assert '1 live' in out and 'were NOT searched' in out
+
+
+def test_f4_no_history_row_names_each_tried_copy(copies):
+    with pytest.raises(C.CopyUnavailable, match='not-archived.*full original'):
+        C.conversation('ses_absent')
+
+
+@pytest.mark.parametrize('fault', ['version-unknown', 'body-corrupt', 'body-missing'])
+def test_f5_bad_body_default_fails_but_original_reads(copies, fault):
+    put_original(copies)
+    if fault == 'version-unknown':
+        copies.con.execute('UPDATE sessions SET archive_version=99 WHERE key=?', (CC,))
+    elif fault == 'body-missing':
+        copies.con.execute('DELETE FROM bodies WHERE key=?', (CC,))
+    else:
+        copies.con.execute("UPDATE bodies SET body=x'00' WHERE key=?", (CC,))
+    with pytest.raises(C.CopyUnavailable, match=fault + '.*full original: on disk'):
+        C.conversation(EID)
+    assert C.conversation(EID, original=True)['copy'] == 'full original'
+
+
+def test_f6_absent_original_falls_back_with_reason(copies):
+    assert 'full original unavailable: none on disk' in C.conversation(EID, original=True)['label']
+
+
+@pytest.mark.parametrize('damage', ['gzip', 'hash', 'manifest'])
+def test_f7_damaged_original_falls_back_with_reason(copies, damage):
+    put_original(copies, damage=damage)
+    read = C.conversation(EID, original=True)
+    assert read['copy'] == 'History' and 'full original unavailable: damaged:' in read['label']
+
+
+def test_f8_unreadable_and_half_written_claude_lines_are_counted(copies):
+    jsonl(copies.path, queued_transcript(), suffix=b'not json\n[]\n{"half')
+    read = C.conversation(EID)
+    assert read['copy'] == 'live' and '3 unreadable line(s) skipped' in read['label']
+    assert len(read['messages']) == 6
+
+
+def test_f9_older_history_names_its_missing_mid_turn_words(copies, monkeypatch, capsys):
+    copies.con.execute('UPDATE sessions SET archive_version=2 WHERE key=?', (CC,))
+    assert 'archive version 2: messages delivered mid-turn are missing' in C.conversation(EID)['label']
+    assert run_search(monkeypatch, '--grep', 'uniquely findable', '--claude-only') == 0
+    assert '1 History cop(ies) predate archive version 3' in capsys.readouterr().out
+
+
+def test_f10_live_wins_over_both_archived_copies_once(copies, monkeypatch, capsys):
+    put_original(copies)
+    jsonl(copies.path, queued_transcript())
+    monkeypatch.setattr(h, 'read_original', lambda *args: pytest.fail('live wins, no original read'))
+    read = C.conversation(EID, original=True)
+    assert read['copy'] == 'live' and '--original applies only' in read['label']
+    assert run_search(monkeypatch, '--grep', 'uniquely findable', '--claude-only') == 0
+    out = capsys.readouterr().out
+    assert '1 live, 0 History' in out and out.count('▶ ' + EID) == 1
+
+
+def test_f11_live_prefix_wins_over_history_prefix(copies, monkeypatch):
+    args = peek_args('ses_test1234')
+    live = {'id': 'ses_test1234_live', 'title': 'live'}
+    assert asyncio.run(peek.select_sessions(args, [live], {})) == [live]
+
+
+def test_f12_history_only_prefix_ambiguity_lists_candidates(copies):
+    info = {**copies.sources.infos[0], 'id': 'ses_test1234_other'}
+    copies.sources.infos.append(info)
+    copies.sources.messages[info['id']] = copies.sources.messages[SID]
+    h.archive(copies.con, h.Selection(all=True), sources=copies.sources, telemetry=copies.telemetry)
+    with pytest.raises(SystemExit) as error:
+        asyncio.run(peek.select_sessions(peek_args('ses_test1234'), [], {}))
+    assert 'ambiguous' in str(error.value) and SID in str(error.value) and info['id'] in str(error.value)
+
+
+def test_f13_server_unavailable_still_reads_history(copies, monkeypatch, capsys):
+    monkeypatch.setattr(peek, 'oc_sessions', lambda: (_ for _ in ()).throw(OSError('server unavailable')))
+    assert asyncio.run(peek.run(peek_args(SID))) == 0
+    out = capsys.readouterr().out
+    assert 'OpenCode unavailable' in out and "copy: History's reduced copy" in out
+
+
+def test_f14_host_unavailable_resolves_history_and_finds_live_transcript(copies, monkeypatch, capsys):
+    missing = lambda: {'sessions': [], 'status': {}, 'ok': False, 'note': 'Claude host unavailable'}
+    monkeypatch.setattr(C, 'inventory', missing)
+    monkeypatch.setattr(peek, 'claude_inventory', missing)
+    assert asyncio.run(peek.run(peek_args())) == 0
+    assert 'Claude host unavailable' in capsys.readouterr().out
+    jsonl(copies.path, queued_transcript())
+    assert run_search(monkeypatch, '--grep', 'uniquely findable', '--claude-only') == 0
+    out = capsys.readouterr().out
+    assert '1 live, 0 History' in out
+
+
+def test_f15_malformed_records_and_metadata_stay_readable(copies):
+    for record in (None, [], {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': 2}},
+                   {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': ''}}):
+        assert C.transcript_messages([record]) == []
+    copies.con.execute("UPDATE sessions SET source_json='[]'")
+    rows = C.archived_sessions(set())
+    assert {r['id'] for r in rows} == {SID, EID}
+    assert all(r['title'] and r['time']['created'] for r in rows)
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+def test_t9_original_copies_are_complete_verified_and_never_extracted(copies, monkeypatch, capsys, backend):
+    original = put_original(copies, backend)
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    sid = EID if backend == 'claude' else SID
+    assert asyncio.run(peek.run(peek_args(sid, original=True, index=False, turns=30, full=True, tools='io'))) == 0
+    out = capsys.readouterr().out
+    assert f'copy: full original · {original}' in out and 'SECRET OUTPUT' in out
+    if backend == 'claude':
+        assert 'SECRET THINKING' in out and 'user (queued)' in out
+    assert run_search(monkeypatch, '--grep', 'SECRET OUTPUT', '--sid', sid, '--original') == 0
+    out = capsys.readouterr().out
+    assert '· full original\n' in out and '--at N --original' in out
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
+
+
+def test_filters_precede_body_reads_and_tool_counts_name_copies(copies, monkeypatch, capsys):
+    reads, old = [], h.stored_turns
+    monkeypatch.setattr(h, 'stored_turns', lambda con, key: reads.append(key) or old(con, key))
+    assert run_search(monkeypatch, '--tools', '--agent', 'conductor', '--title', 'OC fixture') == 0
+    out = capsys.readouterr().out
+    assert reads == [OC] and 'Tool calls across 1 session(s) (0 live, 1 History, 0 full original):' in out
+    assert 'shell' in out
+    assert run_search(monkeypatch, '--grep', 'uniquely archived command', '--opencode-only') == 0
+    assert 'tool:shell input' in capsys.readouterr().out
+
+
+def test_history_window_has_no_fabricated_tokens_and_preserves_finish(copies, capsys):
+    read = C.conversation(SID)
+    peek.render_window(read['messages'], list(range(len(read['messages']))), 'io', None)
+    out = capsys.readouterr().out
+    assert 'tokens in=' not in out and 'cost=' not in out and 'finish=succeeded' in out
+    assert 'SECRET OUTPUT' not in out and '<shell id=' in out
+
+
+def test_one_readonly_history_connection_and_one_body_per_admitted_session(copies, monkeypatch, capsys):
+    opened, reads, old_open, old_read = [], [], h.open_archive, h.stored_turns
+    def opening(path, *, readonly=False):
+        assert readonly
+        opened.append(path)
+        return old_open(path, readonly=readonly)
+    monkeypatch.setattr(h, 'open_archive', opening)
+    monkeypatch.setattr(h, 'stored_turns', lambda con, key: reads.append(key) or old_read(con, key))
+    assert run_search(monkeypatch, '--grep', 'phrase not in any copy') == 0
+    assert len(opened) == 1 and sorted(reads) == sorted([CC, OC])
+
+
+def test_peek_continues_after_one_unreadable_selected_conversation(copies, monkeypatch, capsys):
+    async def selected(*args): return [{'id': 'ses_missing'}, {'id': EID}]
+    monkeypatch.setattr(peek, 'select_sessions', selected)
+    assert asyncio.run(peek.run(peek_args())) == 1
+    out = capsys.readouterr().out
+    assert 'not-archived' in out and "copy: History's reduced copy" in out

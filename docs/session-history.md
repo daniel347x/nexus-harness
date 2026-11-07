@@ -511,7 +511,7 @@ Archive version 3 keeps what version 2 dropped:
   Dan's), `steer` (it opens with one of `oc_steer`'s heads: `Dan rules:` /
   `Dan writes:`, `Manager-Session-NNN writes:`, `Conductor -NNN of [ap:P] writes:`,
   `worker on [ap:S] writes:` …, or the older `asks` of earlier messages,
-  `oc_history.STEER_HEAD`),
+  `oc_claude_view.STEER_HEAD`),
   `relay` (the transcript names another origin, e.g. a coordinator) or
   `task-notification`. Other attachments stay dropped. Every turn version 2 kept
   keeps its `id`; later turns' `seq` moves on by the turns inserted before them.
@@ -637,6 +637,17 @@ whole. JSON is written with ASCII escapes, so lone UTF-16 code units in cropped
 tool output survive exactly. `history status` counts them (`originals`,
 `originals_bytes`). `rebuild`, `status`'s export count, `export` and the V3 index
 read only top-level `session-history-*` files and never see this subfolder.
+
+Agents read these copies without restoring anything: `oc.sh peek` and
+`oc.sh search` read the live conversation first, fall back to History's reduced
+copy when it is gone or unreadable, and `--original` tries the verified full
+original before History whenever the live copy cannot be read; `oc.sh ask`
+refuses a target whose live copy is gone before sending, re-reads a `--wait-on`
+answer from History by the native question id, and names the copy behind every
+answer. Every session block and search summary names the copy it read — `live`,
+`History` or `full original`, with the reason when an earlier copy was
+unavailable — and the History line says what that copy lacks: no thinking or
+tool outputs, tool inputs only as 120-character previews.
 
 To bring a trimmed conversation back as live, with its native ids:
 

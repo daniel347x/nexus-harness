@@ -1534,11 +1534,55 @@ def valid_turns(turns):
     return True
 
 
+class BodyUnreadable(ValueError):
+    """A stored History body cannot be read, using the verifier's fixed reason vocabulary."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def stored_turns(con, key):
+    """Return the row and validated turns; the one agent-reader decoder, extracted from verified."""
+    row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
+    if row is None:
+        raise BodyUnreadable('not-archived')
+    stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
+    if stored is None:
+        raise BodyUnreadable('body-missing')
+    if type(row['archive_version']) is not int or not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
+        raise BodyUnreadable('version-unknown')
+    if stored['codec'] != 'zlib-json':
+        raise BodyUnreadable('body-corrupt')
+    try:
+        raw = zlib.decompress(stored['body'])
+        if hashlib.sha256(raw).hexdigest() != row['body_sha256']:
+            raise BodyUnreadable('body-corrupt')
+        turns = json.loads(raw)
+        if not valid_turns(turns) or len(turns) != row['turns']:
+            raise BodyUnreadable('body-corrupt')
+    except (ValueError, zlib.error, TypeError, UnicodeError, AttributeError, RecursionError):
+        raise BodyUnreadable('body-corrupt') from None
+    return row, turns
+
+
+def original_path(settings, row):
+    """The existing full-original path, shared by restore and read-only conversation readers."""
+    return Path(settings.originals_dir) / period_for(row['created_at']) / (row['key'].replace(':', '-') + '.tar.gz')
+
+
+def conversation_rows(con):
+    """Main-conversation metadata only; Claude subagent transcripts remain outside the CLI reader."""
+    return con.execute('''SELECT key,backend,id,kind,parent_key,title,created_at,last_at,archived_at,pruned_at,
+        archive_version,notes_json,source_json FROM sessions
+        WHERE NOT (backend='claude' AND instr(key,'/agent-') > 0) ORDER BY key''')
+
+
 # @beacon[
 #   id=opc-history@verified,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim gate: V1 row/body/known version/codec/hash/turn shape/count and parse completeness (malformed or overdeep body JSON is corrupt), V2 freshly recomputed WHOLE source witness, then V3 current-grain backup witness/hash. Fixed §3.9 reasons only, with no source error producing ok.,
+#   comment=The ONE trim gate: stored_turns preserves V1 row/body/version/codec/hash/shape/count checks, then parse completeness, the freshly recomputed WHOLE live witness and current-grain backup witness/hash; fixed reasons and results remain unchanged.,
 # ]
 def verified(key, *, con=None, settings=None, sources=None, exports=None):
     """The §3.9 (ok, reason) gate: validate the whole body and recompute the whole live witness."""
@@ -1547,23 +1591,11 @@ def verified(key, *, con=None, settings=None, sources=None, exports=None):
     if owned:
         con = open_archive(settings.archive_path, readonly=True)
     try:
-        row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
-        if row is None:
-            return False, 'not-archived'
-        stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
-        if stored is None:
-            return False, 'body-missing'
-        if type(row['archive_version']) is not int or not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
-            return False, 'version-unknown'
-        if stored['codec'] != 'zlib-json':
-            return False, 'body-corrupt'
         try:
-            raw = zlib.decompress(stored['body'])
-            if hashlib.sha256(raw).hexdigest() != row['body_sha256']:
-                return False, 'body-corrupt'
-            turns = json.loads(raw)
-            if not valid_turns(turns) or len(turns) != row['turns']:
-                return False, 'body-corrupt'
+            row, turns = stored_turns(con, key)
+        except BodyUnreadable as error:
+            return False, error.reason
+        try:
             notes = json.loads(row['notes_json']) if row['notes_json'] else {}
             if notes.get('unparsable_lines', 0):
                 return False, 'body-incomplete'
@@ -2538,7 +2570,7 @@ def _restore_claude(original, sources, host, item):
 #   id=opc-history@restore,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Restore by permanent History key from a verified read-only full original; an explicit control (§10.3) whose host reads and reinstate wait out a restart, one send, never a resend. Backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer. A recovered publication of a verified key's own period reports restored; a completed no-op reports already-restored. One result/log line, no replacement or rollback.,
+#   comment=Restore by permanent History key through shared original_path and a verified read-only original; native control semantics stay unchanged, host reads/reinstate wait out restarts, and verified keys alone reconcile trim marks and heal exports. Completed no-ops report already-restored; no replacement or rollback.,
 # ]
 def restore(con, settings, key, *, sources=None, host=None):
     """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
@@ -2556,7 +2588,7 @@ def restore(con, settings, key, *, sources=None, host=None):
             'original': None, 'detail': str(error), 'differences': [], 'not_imported': []})
     verified_keys = []
     for row in rows:
-        path = Path(settings.originals_dir) / period_for(row['created_at']) / (row['key'].replace(':', '-') + '.tar.gz')
+        path = original_path(settings, row)
         item = {'key': row['key'], 'backend': row['backend'], 'outcome': 'failed', 'original': str(path),
                 'detail': '', 'differences': [], 'not_imported': []}
         result['conversations'].append(item)

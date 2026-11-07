@@ -315,7 +315,7 @@ class PeekAndSearch(unittest.TestCase):
                                   at=None, before=3, after=5, turns=None, since=None, tools=None, crop=4000, full=False)
         with patch.object(oc_peek, "oc_sessions", side_effect=AssertionError("OpenCode listed for a cc- id")), \
              patch.object(oc_peek, "claude_inventory", return_value=claude_inventory()), \
-             patch.object(oc_peek, "claude_messages", side_effect=HISTORIES.__getitem__), \
+             patch.object(C, "_live_claude", side_effect=lambda sid: (HISTORIES[sid], 0)), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(asyncio.run(oc_peek.run(args)), 0)
         out = buf.getvalue()
@@ -331,7 +331,7 @@ class PeekAndSearch(unittest.TestCase):
             admitted = oc_search.claude_sessions(args)
         self.assertEqual(list(admitted), [WORKER])
         self.assertTrue(admitted[WORKER]["claude"])
-        with patch("oc_claude_view.messages", side_effect=HISTORIES.__getitem__):
+        with patch("oc_claude_view._live_claude", side_effect=lambda sid: (HISTORIES[sid], 0)):
             rows = list(oc_search.messages(None, [CONDUCTOR], "handed off"))
         self.assertEqual([(pos, kind) for _, pos, kind, _, _ in rows], [(3, "assistant")])
         self.assertIn(("text", "Handed off to -002.\nState saved."), list(oc_search.fields("assistant", json.loads(rows[0][4]))))
@@ -376,7 +376,7 @@ def test_t2_queued_words_have_matching_peek_and_search_indexes(capsys, monkeypat
     assert "#2" in capsys.readouterr().out
     oc_peek.render_index(msgs)
     assert "user (queued)" in capsys.readouterr().out
-    monkeypatch.setattr(C, "messages", lambda sid: msgs)
+    monkeypatch.setattr(C, "_live_claude", lambda sid: (msgs, 0))
     args = argparse.Namespace(grep="uniquely findable", regex=False, case=False, tool=None,
                               crop=220, per_session=5, max_hits=60, original=False)
     oc_search.cmd_search(None, {CONDUCTOR: {"title": "fixture", "agent": "conductor", "parent": None,

@@ -14,8 +14,9 @@ host on Dan's Max subscription), in OpenCode's own shapes, so one renderer serve
                        `native_transcript_path_expected`), as OpenCode-shaped messages, oldest first: one `assistant`
                        message per model response (text · reasoning · tool parts, each tool call carrying its result),
                        prompts and steers as `user`, background-task notifications as `synthetic`. The transcript is
-                       append-only, so a message index is a stable pin, as in OpenCode.
-  session_messages()   either backend: OpenCode's API for `ses_…`, the transcript for `cc-…`.
+                       append-only, so a message index is a stable pin within that copy, as in OpenCode.
+  conversation()       either backend, live first then History's reduced copy; --original tries the verified full
+                       original before History when no live copy can be read. Every result names its copy and limits.
 
 Observation only: nothing here sends, launches, resumes or writes. The host is never started (no host socket file at
 all = no Claude session exists); a host that does not answer is said loudly, never read as "no Claude sessions".
@@ -25,7 +26,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -333,27 +334,222 @@ def _record(execution_id: str) -> dict | None:
     return None
 
 
-def messages(execution_id: str) -> list[dict]:
-    """The whole history of one Claude session, oldest first (see transcript_messages). Raises when the transcript
-    cannot be found or read: never an empty history passed off as 'nothing said'."""
+class LiveCopyGone(RuntimeError):
+    """This conversation's live transcript is absent (still a RuntimeError for existing observers)."""
+
+
+class CopyUnavailable(RuntimeError):
+    """No requested copy is readable; the reason names the copies tried."""
+
+
+def _parse_transcript(lines):
+    """The same line parser for a live transcript and a verified original's main transcript member."""
+    records, unreadable = [], 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+            if not isinstance(value, dict):
+                unreadable += 1
+                continue
+            records.append(value)
+        except (ValueError, UnicodeError, RecursionError):
+            unreadable += 1
+    return records, unreadable
+
+
+def _live_claude(execution_id):
     record = _record(execution_id)
     path = transcript_path(execution_id, record)
     if path is None:
-        raise RuntimeError(f"{execution_id}: native transcript not found (expected "
+        raise LiveCopyGone(f"{execution_id}: native transcript not found (expected "
                            f"{(record or {}).get('native_transcript_path_expected') or 'under ~/.claude/projects'})")
-    records = []
-    with open(path, "rb") as f:
-        for line in f:
-            try:
-                records.append(json.loads(line))
-            except ValueError:
-                continue   # the newest line may be mid-write
-    return transcript_messages(records, agent=(record or {}).get("agent"))
+    try:
+        with open(path, 'rb') as source:
+            records, unreadable = _parse_transcript(source)
+    except FileNotFoundError as error:
+        raise LiveCopyGone(str(error)) from None
+    return transcript_messages(records, agent=(record or {}).get('agent')), unreadable
 
 
-def session_messages(sid: str) -> list[dict]:
-    """Either backend's history, oldest first: the native transcript for `cc-…`, OpenCode's API for `ses_…`."""
-    if is_claude_id(sid):
-        return messages(sid)
-    from oc_client import oc_messages
-    return oc_messages(sid)
+def messages(execution_id: str) -> list[dict]:
+    """One live Claude history, oldest first; absence raises LiveCopyGone, never a false empty history."""
+    return _live_claude(execution_id)[0]
+
+
+def history_messages(turns):
+    """Exactly one OpenCode-shaped message per validated History turn; #N remains its seq."""
+    out = []
+    for turn in turns:
+        origin = turn.get('origin')
+        kind = ('assistant' if turn['role'] == 'assistant' else 'synthetic'
+                if origin in ('task-notification', 'synthetic') else 'shell' if origin == 'shell' else 'user')
+        message = {'type': kind, 'time': {'created': turn['ts'] or 0}}
+        if 'id' in turn:
+            message['id'] = turn['id']
+        if 'end' in turn:
+            message['finish'] = turn['end']
+        if kind == 'assistant':
+            message['content'] = ([{'type': 'text', 'text': turn['text']}] if turn['text'] else []) + [
+                {'type': 'tool', 'name': stub['name'], 'callID': stub.get('id'), 'state': {
+                    'status': {'ok': 'completed', 'error': 'error', 'unknown': 'unknown'}[stub['status']],
+                    'input': stub['preview']}} for stub in turn.get('tools', [])]
+            if 'model' in turn or 'effort' in turn:
+                message['model'] = {key: turn[field] for key, field in (('id', 'model'), ('variant', 'effort'))
+                                    if field in turn}
+        else:
+            message['command' if kind == 'shell' else 'text'] = turn['text']
+            if kind == 'user' and origin:
+                message['origin'] = origin
+        out.append(message)
+    return out
+
+
+def _object_json(raw):
+    try:
+        value = json.loads(raw or '{}')
+        return value if isinstance(value, dict) else {}
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def _date(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime('%Y-%m-%d') if ms else '?'
+
+
+def _history_missing(settings):
+    return (f"History's database is missing at {settings.archive_path}; "
+            'oc.sh history rebuild recreates it from the monthly images')
+
+
+_UNSET = object()
+
+
+# @beacon[
+#   id=oc-claude-view@conversation,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,
+#   kind=ast,
+#   comment=The one read-only conversation router: live first then verified History turns, or live then in-memory verified full original then History with --original; every result names its copy, omissions and skipped-copy reasons. Internal search seams share one History connection without an index or cache.,
+# ]
+def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True):
+    """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
+
+    Search supplies its one read-only History connection and skips OpenCode's API for SQL-live sessions.
+    Ordinary callers use only sid and original. A failed partial live read is discarded, never merged.
+    """
+    sid = sid.split(':', 1)[1] if sid.startswith(('claude:', 'opencode:')) else sid
+    key = ('claude:' if is_claude_id(sid) else 'opencode:') + sid
+    if '/agent-' in sid:
+        raise CopyUnavailable(f'{key}: Claude subagent transcripts are not read by these tools')
+    notes = []
+    if _live:
+        try:
+            if is_claude_id(sid):
+                msgs, unreadable = _live_claude(sid)
+            else:
+                from oc_client import oc_messages
+                msgs, unreadable = oc_messages(sid), 0
+            label = 'live' + (' (--original applies only to a conversation that is no longer live)' if original else '')
+            if unreadable:
+                label += f' · {unreadable} unreadable line(s) skipped'
+            return {'sid': sid, 'key': key, 'copy': 'live', 'messages': msgs, 'label': label, 'notes': [], 'row': None}
+        except Exception as error:
+            notes.append(f'live unavailable: {error}')
+    else:
+        notes.append('live unavailable: not live-listed')
+    import oc_history as history
+    import oc_history_settings
+    settings = _settings or oc_history_settings.load()
+    owned = _history is _UNSET
+    con = None
+    try:
+        con = history.open_archive(settings.archive_path, readonly=True) if owned else _history
+        if con is None:
+            raise CopyUnavailable('not live, and ' + _history_missing(settings))
+        if owned:
+            con.execute('BEGIN')
+        row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+        if row is None:
+            raise CopyUnavailable('; '.join(notes + [f'History: {key}: not-archived', 'full original: no History row']))
+        path = history.original_path(settings, row)
+        exists = path.is_file()
+        unavailable = None
+        if original:
+            if exists:
+                try:
+                    full = history.read_original(path)
+                    unreadable = 0
+                    if row['backend'] == 'opencode':
+                        msgs = full['messages']
+                    else:
+                        member = next(n for n in full['transcripts'] if n.endswith('/' + sid[3:] + '.jsonl'))
+                        records, unreadable = _parse_transcript(full['members'][member].splitlines())
+                        msgs = transcript_messages(records, agent=full['record'].get('agent'))
+                    label = f"full original · {path} · written {_date(full['manifest'].get('written_at'))}"
+                    if unreadable:
+                        label += f' · {unreadable} unreadable line(s) skipped'
+                    return {'sid': sid, 'key': key, 'copy': 'full original', 'messages': msgs,
+                            'label': label, 'notes': notes, 'row': dict(row)}
+                except (history.OriginalUnusable, OSError, StopIteration, ValueError) as error:
+                    unavailable = f'damaged: {error}'
+            else:
+                unavailable = 'none on disk'
+            notes.append('full original unavailable: ' + unavailable)
+        try:
+            row, turns = history.stored_turns(con, key)
+        except history.BodyUnreadable as error:
+            raise CopyUnavailable('; '.join(notes + [f'History: {key}: {error.reason}',
+                                  'full original: ' + ('on disk (--original)' if exists else 'none')])) from None
+        label = "History's reduced copy" + (f' (full original unavailable: {unavailable})' if unavailable else '')
+        label += (' · trimmed ' + _date(row['pruned_at']) if row['pruned_at'] else ' · not trimmed: its live copy is missing')
+        label += ' · no thinking or tool outputs (tool inputs as 120-character previews)'
+        if row['archive_version'] < 3:
+            label += f" · archive version {row['archive_version']}: messages delivered mid-turn are missing (the full original has them)"
+        unreadable = _object_json(row['notes_json']).get('unparsable_lines', 0)
+        if unreadable:
+            label += f' · {unreadable} source line(s) were unreadable when archived'
+        label += ' · full original: ' + ('on disk (--original)' if exists else 'none')
+        return {'sid': sid, 'key': key, 'copy': 'History', 'messages': history_messages(turns),
+                'label': label, 'notes': notes, 'row': dict(row)}
+    except CopyUnavailable:
+        raise
+    except Exception as error:
+        raise CopyUnavailable('; '.join(notes + [f'History unavailable: {error}'])) from None
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def archived_sessions(live_ids, *, _history=_UNSET, _settings=None):
+    """History-only main conversations in existing session shapes; metadata only, no body decoding."""
+    import oc_history as history
+    import oc_history_settings
+    settings = _settings or oc_history_settings.load()
+    owned = _history is _UNSET
+    con = history.open_archive(settings.archive_path, readonly=True) if owned else _history
+    if con is None:
+        raise CopyUnavailable(_history_missing(settings))
+    try:
+        out = []
+        for row in history.conversation_rows(con):
+            if row['id'] in live_ids:
+                continue
+            source = _object_json(row['source_json'])
+            if row['backend'] == 'opencode':
+                session = dict(source)
+                if row['parent_key']:
+                    session['parentID'] = row['parent_key'].split(':', 1)[-1]
+            elif source.get('execution_id'):
+                session = session_of(source)
+            else:
+                session = {}
+            session['id'] = row['id']
+            session.setdefault('title', row['title'])
+            session.setdefault('time', {'created': row['created_at'], 'updated': row['last_at']})
+            session['history'] = {k: row[k] for k in ('key', 'pruned_at', 'archived_at', 'archive_version')}
+            out.append(session)
+        return out
+    finally:
+        if owned:
+            con.close()
