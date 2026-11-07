@@ -7,6 +7,8 @@ is its pure, fixtureable selection/measurement/cut owner. Bodies are self notes,
 never implicit report subtrees; selected windows do not overlap.
 ``probe_program`` supplies archive-inclusive identities without AP body reads;
 clock-only changes and growing-assignment purpose changes remain qualified.
+Changed outside sources remain useful context, not program-record triggers;
+orientation fingerprints independently retain the purpose/contract exceptions.
 
 All clocks in this module are Unix seconds. Native message clocks are converted
 from milliseconds at the reader boundary. Selection scales are soft targets:
@@ -306,13 +308,15 @@ def _card_text(card, keys):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure chronological registry and actual quick-history selection preserves whole reports Ledger and attributed decisions without promoting full-program worker sockets into legs; measures full versus delta selections and distinguishes unread sources windows and duplicate explanations.,
+#   comment=Selects chronological whole reports Ledger decisions and actual quick legs with measured full versus delta coverage; retains changed outside context in payloads while only in-program versions trigger cadence and orientation fingerprints retain purpose exceptions.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
 
     This is the public fixture seam. No hint, clock, I/O, native-session survival
     filter or rendered subtree parser participates in ordinary selection.
+    All changed sources can supply delta context, but ``changed`` means program
+    records only; the independent purpose fingerprint covers outside contracts.
     """
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
     interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
@@ -480,7 +484,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     # Disappearing from one discovery scope is not proof of new work: archive
     # relocation or a moved container can change discovery without changing a
     # source. Direct registry references above still recover those reports.
-    changed = None if previous_cut is None else bool(changed_ids)
+    # Do not spend a generation on an outside explanation alone. Keep those
+    # changed identities for selection/cuts when a build is otherwise due.
+    changed = None if previous_cut is None else any(versions[identifier]["inProgram"] for identifier in changed_ids)
     changed_reports = {item["conductor"] for item in candidates if item["class"] == "report" and item["id"] in changed_ids}
     all_size = sum(len(_render(item)) for item in candidates if item["eligible"] and item["text"] is not None)
     clocks = [clock for version in versions.values() for clock in [version["createdAt"], version["modifiedAt"]]]
@@ -867,7 +873,7 @@ def _metadata_change(before, after):
 #   id=oc-view-story@probe_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Metadata-only archive-inclusive completed recursive inventory retains unseen archive locators and known source classes for background due-ness and changed-focus research; exposes candidate changes and purpose uncertainty without AP body reads or certifying clock-only movement as progress.,
+#   comment=Metadata-only archive-inclusive inventory preserves source domains and unseen locators for background due-ness and changed-focus research; outside context cannot become program progress while purpose uncertainty and unread evidence stay qualified without body reads.,
 # ]
 async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None):
     """Cheap identities-only inventory; no node.read, scry, body or refresh calls.
@@ -884,6 +890,8 @@ async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None)
     these identities to its packet's full/partial windows rather than assuming
     the previous focus selected every body. Metadata sizes are labelled bytes;
     no note bodies (including peek's incidental Dock description) are returned.
+    Outside change witnesses remain in the inventory, not ``changedSources``;
+    an undiscovered source stays uncertain until a qualified background gather.
     """
     errors, metadata = [], []
     root = {}
@@ -935,7 +943,7 @@ async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None)
         if kind == "quick_leg" and previous_cut is not None and not any(source.get("class") == "assignment" for source in purpose):
             kind = old_nodes.get(identifier, {}).get("class") or "working"
         change = _metadata_change(old_nodes.get(identifier), version) if previous_cut is not None else None
-        if change is True:
+        if change is True and version["inProgram"]:
             changes.append(identifier)
         elif change is None:
             uncertain.append(identifier)
@@ -944,9 +952,9 @@ async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None)
                           "parent": normalized.get("parent_id"), "order": order, "completed": normalized.get("completed"),
                           "createdAt": version["createdAt"], "modifiedAt": version["modifiedAt"],
                           "selfBytes": source.get("self_bytes"), "sizeBasis": "metadata UTF-8 title plus note bytes",
-                          "nameFingerprint": version["nameFingerprint"], "fingerprint": None,
-                          "ranges": None, "full": None, "pending": True, "observed": True,
-                          "provenance": _provenance(source), "change": change})
+                           "nameFingerprint": version["nameFingerprint"], "fingerprint": None,
+                           "ranges": None, "full": None, "pending": True, "observed": True,
+                           "inProgram": version["inProgram"], "provenance": _provenance(source), "change": change})
     for identifier, before in old_nodes.items():
         if identifier not in versions:
             # Keep direct locators visible when an archive parent/mount gap
@@ -954,8 +962,8 @@ async def probe_program(program, *, wf, previous_cut=None, purpose_sources=None)
             inventory.append({"id": identifier, "handle": before.get("handle") or identifier,
                               "title": before.get("name") or "Previously observed source", "class": purpose_by_id.get(identifier, {}).get("class") or before.get("class") or "unknown",
                               "parent": before.get("parent"), "createdAt": before.get("createdAt"), "modifiedAt": before.get("modifiedAt"),
-                              "selfBytes": before.get("selfBytes"), "fingerprint": None, "ranges": None, "full": None,
-                              "pending": True, "observed": False, "change": None,
+                               "selfBytes": before.get("selfBytes"), "fingerprint": None, "ranges": None, "full": None,
+                               "pending": True, "observed": False, "change": None, "inProgram": before.get("inProgram", True),
                               "reason": "Known source absent from metadata discovery; direct handle remains available"})
             uncertain.append(identifier)
     purpose_changes, purpose_unknown = [], []

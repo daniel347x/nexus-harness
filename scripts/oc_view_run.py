@@ -551,7 +551,7 @@ def _entry_after(run, previous, account, bundle):
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one recoverable detached owner gathers or reuses sources checks actual program changes runs optional visible research then one sealed writer and publishes locally or byte-exact to a research AP before cache readiness.,
+#   comment=The one recoverable detached owner verifies unknown program-record freshness through the collector in either mode before optional visible research and one sealed writer; outside context stays available and publication remains local or byte-exact to a research AP.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time):
     """The same lifecycle in both phases. A stopped gatherer or model return is not publication readiness."""
@@ -666,6 +666,7 @@ def _research_cut(bundle, selected, previous):
 
 
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock):
+    """Resolve program-record triggers before preparing or publishing either mode's account."""
     from oc_view_cache import choose_action
     scratch = Path(run["scratch"])
     if run.get("state") == "summarizing" and not load_json(scratch / "generation.json"):
@@ -706,9 +707,12 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                     await complete_markers(cache, run, wf=wf)
                     shutil.rmtree(scratch)
                     return run
-                if run["mode"] == "research" and packet and run["kind"] != "delta" and not action.get("regather"):
+                if (run["mode"] == "research" and packet and run["kind"] != "delta" and
+                        action.get("kind") != "probe" and not action.get("regather")):
                     # New research focus: previous actual packet, a fresh
                     # identities-only list, and current context, not all AP bodies.
+                    # Unknown due-ness is not a new focus: it still needs the
+                    # collector below to distinguish program progress from context.
                     bundle = {**metadata, "text": "Fresh source identities are in the supplied inventory. Select from the previous full gathering and supplement missing/stale/partial sources.",
                               "items": [], "purposeFingerprint": previous.get("purposeFingerprint") or packet.get("purposeFingerprint"),
                               "purposeSources": packet.get("purposeSources") or [],

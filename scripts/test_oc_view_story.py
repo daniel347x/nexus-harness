@@ -559,6 +559,48 @@ def test_metadata_probe_incomplete_traversal_is_qualified_not_a_fresh_complete_i
     assert result["errors"]
 
 
+def test_outside_source_changes_remain_delta_context_not_program_triggers():
+    rows, interface = program(1)
+    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
+    outside = node(90, "EXTERN", "Shared explanation", "Earlier outside context.",
+                   parent=999, tags=["prog-human"], in_program=False)
+    before = S.select_sources([*rows, outside], interface)
+    outside.update(note="Revised outside context, not program progress.", modified_at=NOW)
+    after = S.select_sources([*rows, outside], interface, previous_cut=before["cut"], delta=True)
+    assert after["changed"] is False
+    assert after["purposeFingerprint"] == before["purposeFingerprint"]
+    version = after["cut"]["nodes"][uid(90)]
+    assert not version["inProgram"] and version["incorporated"]
+    assert version["fingerprint"] != before["cut"]["nodes"][uid(90)]["fingerprint"]
+    assert outside["note"] in after["text"]
+    rows[-1]["note"] += "\nA genuine program report continuation.\n"
+    due = S.select_sources([*rows, outside], interface, previous_cut=before["cut"], delta=True)
+    assert due["changed"] is True and outside["note"] in due["text"]
+    assert "A genuine program report continuation." in due["text"]
+
+
+def test_metadata_keeps_outside_domain_without_claiming_its_body_was_incorporated():
+    rows, interface = program(1)
+    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
+    outside = node(90, "EXTERN", "Shared explanation", "Earlier outside context.",
+                   parent=999, tags=["prog-human"], in_program=False)
+    before = S.select_sources([*rows, outside], interface)
+    outside.update(note="Revised outside context, not program progress.", modified_at=NOW)
+    observed = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, outside]),
+                                          previous_cut=before["cut"], purpose_sources=before))
+    assert observed["changed"] is False and not observed["changedSources"]
+    version = observed["cut"]["nodes"][uid(90)]
+    assert version["inProgram"] is False and version["pending"] and not version["incorporated"]
+    item = next(item for item in observed["inventory"] if item["id"] == uid(90))
+    assert item["inProgram"] is False and item["change"] is True
+    missing = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows),
+                                         previous_cut=before["cut"], purpose_sources=before))
+    locator = next(item for item in missing["inventory"] if item["id"] == uid(90))
+    assert locator["inProgram"] is False and not locator["observed"] and locator["pending"]
+    assert uid(90) not in missing["cut"]["nodes"]
+    assert uid(90) in missing["uncertainSources"] and missing["changed"] is None
+
+
 def test_gather_injects_current_unreported_material_and_cut_message_ids():
     rows, interface = program(1)
     wf = FakeWF(rows)

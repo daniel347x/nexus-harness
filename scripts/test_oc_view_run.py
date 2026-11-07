@@ -17,6 +17,7 @@ import oc_view_cache as C
 import oc_view_run as R
 import oc_view_story as T
 import oc_view_summary as S
+from test_oc_view_story import FakeWF, MetadataWF, NOW, node, program, root, uid
 
 PROGRAM = "12345678-1234-1234-1234-123456789abc"
 HANDLE = "[ap:PROGRM]"
@@ -302,6 +303,224 @@ def test_new_research_focus_receives_packet_and_identity_inventory_without_body_
     result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=no_bodies, researcher=research,
                                 writer=lambda *a, **kw: account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
     assert result["state"] == "ready" and result["answerAcknowledged"]
+
+
+class TriggerWF(FakeWF):
+    """Real collector/probe reads with isolated publication and optional metadata gaps."""
+
+    def __init__(self, rows, external, *, missing_metadata=(), metadata_omitted=()):
+        super().__init__(rows, external)
+        self.external.update({source["id"]: source for source in external})
+        self.missing_metadata, self.metadata_omitted = set(missing_metadata), set(metadata_omitted)
+        self.effects = WF()
+
+    async def call(self, family, verb, params, **kwargs):
+        if (family, verb) == ("anchor", "dock.peek"):
+            self.calls.append((family, verb, params))
+            rows = [source for source in self.rows if source["id"] not in self.metadata_omitted]
+            return await MetadataWF(rows).call(family, verb, params)
+        if (family, verb) == ("node", "ancestors") and params["node_handle"] in self.missing_metadata:
+            self.calls.append((family, verb, params))
+            raise RuntimeError("Fixture outside metadata is unavailable")
+        if verb in {"point.capture", "append_note", "complete"}:
+            return await self.effects.call(family, verb, params, **kwargs)
+        return await super().call(family, verb, params)
+
+    async def read_note_text(self, handle):
+        if handle in self.effects.notes:
+            return await self.effects.read_note_text(handle)
+        return await super().read_note_text(handle)
+
+
+def trigger_case(tmp_path, monkeypatch, *, mode="summary", packet=True, uuid_reference=False,
+                 rows=None, external=None, age=4000):
+    """A successful, clock-coherent cut followed through the production owner, not a policy stub."""
+    if rows is None:
+        rows, _ = program(3)
+        # An unchanged large report keeps later accumulated continuations on the delta path.
+        rows[4]["note"] += "Earlier program history.\n" * 6500
+        handle = uid(90) if uuid_reference else "[ap:EXTERN]"
+        rows[-1]["note"] += f"\nNavigator account: {handle}\n"
+        external = [node(90, "EXTERN", "Shared Navigator account", "Earlier outside context.",
+                         parent=999, tags=["prog-human"], in_program=False)]
+    external = external or []
+    for source in [*rows, *external]:
+        for field in ("created_at", "modified_at"):
+            if source.get(field) is not None:
+                source[field] -= 7200
+    first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
+                                        current={"text": "", "messages": [], "errors": []}))
+    cache = C.Cache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
+    key = C.account_key(uid(1), None, mode)
+    before = {"hint": None, "mode": mode, "account": account(NOW - age), "configuration": CONFIG,
+              "cut": first["cut"], "purposeFingerprint": first["purposeFingerprint"],
+              "purposeSources": first["purposeSources"], "reportVersions": first["reportVersions"],
+              "watermark": first["watermark"], "estimatedTokens": first["fullEstimatedTokens"],
+              "lastFullAt": NOW - 4000, "deltaCount": 1, "cardPurpose": R._purpose(None)}
+    cache.save_entry(key, before)
+    if packet:
+        cache.store_gathering({**first, "hint": None, "mode": mode, "gatheredAt": NOW - 4000})
+    view = row()
+    view.handle, view.card = "[ap:PROG01]", None
+    current = {"text": "Fresh native words alone are not progress.", "messages": [
+        {"id": "msg_new", "sessionId": "ses_3", "at": NOW, "text": "Fresh native words."}], "errors": []}
+    monkeypatch.setattr(T, "current_material", lambda *args: current)
+    monkeypatch.setattr(R, "result_parent", lambda *args: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    return SimpleNamespace(rows=rows, external=external, first=first, cache=cache, key=key,
+                           before=cache.load_entry(key), view=view, current=current, mode=mode,
+                           calls={"writer": [], "research": [], "quota": []})
+
+
+def observe_trigger(case, *, now=NOW, hint=None, refresh=False, effort="high", missing_metadata=(), metadata_omitted=()):
+    wf = TriggerWF(case.rows, case.external, missing_metadata=missing_metadata, metadata_omitted=metadata_omitted)
+    observed = R.observe(case.view, window(), model=CONFIG["model"], effort=effort, hint=hint, mode=case.mode,
+                         refresh=refresh, cache=case.cache, now=now, json_mode=True,
+                         live_reader=lambda *args, **kwargs: case.current,
+                         start=lambda *args: (os.getpid(), R.process_start(os.getpid())))
+
+    def write(prompt, *args, **kwargs):
+        case.calls["writer"].append(prompt)
+        return {**account(now), "effort": effort}
+
+    def quota():
+        case.calls["quota"].append(True)
+        return None, "Fake quota; no live admission"
+
+    async def research(run, sources, *, packet, **kwargs):
+        case.calls["research"].append({"sources": sources, "packet": packet})
+        # A fake gatherer can still follow real outside source reads. Its actual
+        # rendered witnesses, not the identities-only list, become incorporated.
+        actual = await T.gather_program(run["target"], wf=wf, previous_cut=case.before["cut"],
+                                        packet=packet, delta=run["kind"] == "delta", current=case.current)
+        return {"text": actual["text"], "coverage": actual["coverage"], "sessionId": "ses_fake_research",
+                "items": [{"status": "rendered", "file": {"provenance": {"cut": actual["cut"]}}}]}
+
+    run = observed.get("update")
+    result = (asyncio.run(R.owner(case.cache, run["runId"], wf=wf, researcher=research, writer=write,
+                                  quota=quota, clock=lambda: now)) if run and run["state"] not in R.TERMINAL else run)
+    return observed, result, wf
+
+
+@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("missing_metadata", [False, True], ids=["discovery-gap", "unknown-outside-metadata"])
+def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path, monkeypatch, mode, packet, missing_metadata):
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, uuid_reference=missing_metadata)
+    case.external[0].update(note="Revised outside context, with no program record change.", modified_at=NOW)
+    unavailable = [uid(90)] if missing_metadata else []
+    observed, result, wf = observe_trigger(case, missing_metadata=unavailable)
+    assert observed["at"] == case.before["account"]["at"] and observed["cached"]
+    assert result["state"] == "ready" and result.get("noGeneration") and not result.get("localPublished")
+    assert case.calls == {"writer": [], "research": [], "quota": []}
+    after = case.cache.load_entry(case.key)
+    assert after == {**case.before, "lastUseAt": NOW}
+    assert not wf.effects.calls
+    # Even the research/packet probe must settle unknown program freshness by
+    # body gathering, rather than treating it as an already authorized new focus.
+    assert any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
+    direct = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
+                                         delta=True, current=case.current))
+    changed = [identifier for identifier, version in direct["cut"]["nodes"].items()
+               if T._different(case.before["cut"]["nodes"].get(identifier), version)]
+    assert changed == [uid(90)] and direct["changed"] is False
+    version = direct["cut"]["nodes"][uid(90)]
+    assert version["inProgram"] is False and version["incorporated"]
+    assert case.external[0]["note"] in direct["text"]
+    if missing_metadata:
+        assert version["modifiedAt"] is None and version["parent"] is None
+    else:
+        assert version["modifiedAt"] == NOW and version["parent"] == uid(999)
+    packet_after = case.cache.load_gathering()
+    assert (packet_after["cut"] == case.first["cut"]) if packet else packet_after is None
+
+
+@pytest.mark.parametrize("mode", ["summary", "research"])
+def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_path, monkeypatch, mode):
+    case = trigger_case(tmp_path, monkeypatch, mode=mode)
+    case.external[0].update(note="Useful revised outside context.", modified_at=NOW)
+    _, quiet, _ = observe_trigger(case)
+    assert quiet.get("noGeneration") and not case.calls["writer"]
+    # Metadata misses the changed reports as well as the outside handle. The
+    # common owner must resolve that uncertainty, in either mode, from bodies.
+    for source in case.rows[-2:]:
+        source["note"] += "\nAccumulated program continuation.\n"
+        source["modified_at"] = NOW + 10
+    omitted = [source["id"] for source in case.rows[-2:]]
+    _, result, wf = observe_trigger(case, now=NOW + 20, metadata_omitted=omitted)
+    assert result["state"] == "ready" and result["localPublished"] and result["kind"] == "delta"
+    assert len(case.calls["writer"]) == len(case.calls["quota"]) == 1
+    prompt = case.calls["writer"][0]
+    assert prompt.count("Accumulated program continuation.") == 2
+    assert "Useful revised outside context." in prompt and case.current["text"] in prompt
+    after = case.cache.load_entry(case.key)
+    assert after["deltaCount"] == 2 and after["lastFullAt"] == case.before["lastFullAt"]
+    assert after["account"]["at"] == NOW + 20
+    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert after["cut"]["nodes"][uid(90)]["fingerprint"] != case.before["cut"]["nodes"][uid(90)]["fingerprint"]
+    assert after["cut"]["messages"]["msg_new"]["incorporated"]
+    if mode == "research":
+        assert len(case.calls["research"]) == 1 and result["answerAcknowledged"]
+        assert any(item["id"] == uid(90) and item["inProgram"] is False
+                   for item in case.calls["research"][0]["sources"]["inventory"])
+        assert "Useful revised outside context." not in case.calls["research"][0]["packet"]["text"]
+    else:
+        assert not case.calls["research"] and not wf.effects.calls
+
+
+@pytest.mark.parametrize("kind", ["skyview", "brief", "assignment"])
+@pytest.mark.parametrize("mode", ["summary", "research"])
+def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_path, monkeypatch, kind, mode):
+    if kind == "assignment":
+        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
+        external = node(90, "JOB001", "Original job", "Original contract.\n\n## Result\nEarlier work.\n",
+                        parent=999, tags=["prog-result"])
+    else:
+        rows, _ = program(1)
+        external = rows.pop(1 if kind == "skyview" else 3)
+        external["parent_id"] = uid(999)
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, rows=rows, external=[external], age=100)
+    external["note"] = external["note"].replace("Original contract.", "Changed assignment contract.") if kind == "assignment" else external["note"] + "\nChanged orientation contract.\n"
+    external["modified_at"] = NOW
+    _, result, wf = observe_trigger(case)
+    assert result["state"] == "ready" and result["localPublished"] and result["kind"] == "full" and result["regather"]
+    assert len(case.calls["writer"]) == 1 and external["note"].split("\n\n## Result")[0] in case.calls["writer"][0]
+    after = case.cache.load_entry(case.key)
+    assert after["purposeFingerprint"] != case.before["purposeFingerprint"] and after["deltaCount"] == 0
+    assert after["cut"]["nodes"][external["id"]]["inProgram"] is False
+    assert any(verb == "scry" and params.get("depth") == 0 for _, verb, params in wf.calls)
+    assert any(verb == "read" and params["node_handle"] == external["name"].split()[0] for _, verb, params in wf.calls)
+
+
+@pytest.mark.parametrize("exception", ["new-focus", "writer-change", "refresh"])
+@pytest.mark.parametrize("mode", ["summary", "research"])
+def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception, mode):
+    case = trigger_case(tmp_path, monkeypatch, mode=mode, age=100)
+    case.external[0].update(note="Outside material useful to this authorized build.", modified_at=NOW)
+    hint = "A new question" if exception == "new-focus" else None
+    effort = "medium" if exception == "writer-change" else "high"
+    _, result, _ = observe_trigger(case, hint=hint, effort=effort, refresh=exception == "refresh")
+    assert result["state"] == "ready" and result["localPublished"] and len(case.calls["writer"]) == 1
+    assert "Outside material useful to this authorized build." in case.calls["writer"][0]
+    after = case.cache.load_entry(C.account_key(uid(1), hint, mode))
+    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert after["account"]["effort"] == effort and after["hint"] == hint
+    assert result["regather"] is (exception == "refresh")
+
+
+def test_external_purpose_change_does_not_bypass_failed_attempt_hour(tmp_path, monkeypatch):
+    rows, _ = program(1)
+    external = rows.pop(1)
+    external["parent_id"] = uid(999)
+    case = trigger_case(tmp_path, monkeypatch, rows=rows, external=[external])
+    before = case.cache.load_entry(case.key)
+    before["attempt"] = {"state": "failed", "at": NOW - 10, "nextAutomaticAt": NOW + 3590, "error": "Earlier fake failure"}
+    case.cache.save_entry(case.key, before)
+    external.update(note="Changed external purpose after the failed attempt.", modified_at=NOW)
+    observed, result, wf = observe_trigger(case)
+    assert result is None and observed["status"] == "ready"
+    assert case.calls == {"writer": [], "research": [], "quota": []} and not wf.calls
+    assert case.cache.load_entry(case.key) == {**before, "lastUseAt": NOW}
+    _, refreshed, _ = observe_trigger(case, refresh=True)
+    assert refreshed["state"] == "ready" and refreshed["regather"] and len(case.calls["writer"]) == 1
 
 
 def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
