@@ -148,8 +148,11 @@ def open_tab(profile: Profile) -> None:
     command = ("$ErrorActionPreference = 'Stop'; Start-Process -FilePath " + quote(windows_path(chrome))
                + " -ArgumentList " + quote(subprocess.list2cmdline(args)))
     encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                   check=True, capture_output=True, timeout=30)
+    try:
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                       check=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"one Chrome launch attempted in {profile.directory}; dispatcher failed, outcome unknown; no retry") from error
 
 
 async def broker_status(wf) -> dict:

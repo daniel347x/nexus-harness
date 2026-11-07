@@ -143,6 +143,27 @@ def test_check_mode_reads_but_never_opens(recovery):
     assert "Default" in result and "check only" in result and not recovery
 
 
+def test_check_mode_still_resolves_profile_when_a_tab_is_connected(recovery):
+    result = asyncio.run(tab.recover(Broker(status(endpoints=True)), check=True))
+    assert "endpoint connected" in result and "Default" in result and not recovery
+
+
+def test_slow_registration_waits_without_another_launch(recovery, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(tab.time, "monotonic", lambda: now[0])
+
+    async def sleep(delay):
+        now[0] += delay
+
+    class SlowBroker:
+        async def call(self, *args):
+            return json.dumps(status(endpoints=now[0] >= 95))
+
+    monkeypatch.setattr(tab.asyncio, "sleep", sleep)
+    result = asyncio.run(tab.recover(SlowBroker()))
+    assert "registered" in result and 95 <= now[0] < 180 and len(recovery) == 1
+
+
 def test_endpoint_reappearing_during_discovery_is_noop(recovery):
     result = asyncio.run(tab.recover(Broker(status(), status(endpoints=True))))
     assert "reconnected" in result and not recovery
