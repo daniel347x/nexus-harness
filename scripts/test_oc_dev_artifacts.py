@@ -520,6 +520,9 @@ def test_project_map_paths_are_exact_and_accept_windows_spellings(clone_env, clo
     protected = form not in ("subpath", "similar_name")
     assert row["clones"][0]["status"] == ("kept" if protected else "removed")
     assert clone.exists() is protected
+    if form.startswith("windows"):
+        # An unrelated removal error must not masquerade as a Project Map match.
+        assert "named by a Project Map" in row["clones"][0]["detail"]
 
 
 def test_completed_other_program_artifact_list_still_claims_clone(clone_env, clone, capsys, monkeypatch):
