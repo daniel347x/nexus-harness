@@ -3,7 +3,7 @@ const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8');
 const A={backend:'opencode',sessionId:'ses_managerAAAA',witness:'a'.repeat(64)}, B={...A,sessionId:'ses_managerBBBB',witness:'b'.repeat(64)};
 const native='msg_123456789abcABCDEFGHIJKLMN';
-function setup({store=new Map(),lose=false,conflict=false,receiptReply=null}={}) {
+function setup({store=new Map(),lose=false,conflict=false,receiptReply=null,prepareLoss=false}={}) {
   const calls=[],records=new Map(); let fail=false;
   const storage={get length(){return store.size},key:i=>[...store.keys()][i],getItem:k=>store.get(k)??null,
     setItem:(k,v)=>{if(fail)throw Error('quota');store.set(k,v)}};
@@ -15,6 +15,7 @@ function setup({store=new Map(),lose=false,conflict=false,receiptReply=null}={})
       const saved=[...store.values()].map(v=>JSON.parse(v)).find(r=>r.operationId===body.operationId);
       assert.equal(saved.intent.original,body.original); assert.equal(saved.phase,'preparing');
       data=env({operationId:body.operationId,kind:body.kind,intent:body,nativeId:native,state:'prepared',acknowledged:false}); records.set(body.operationId,data);
+      if(prepareLoss)throw Error('lost preparation reply, execute never invoked');
     } else if (url.endsWith('/send')) {
       const saved=[...store.values()].map(v=>JSON.parse(v)).find(r=>r.operationId===body.operationId);
       assert.equal(saved.nativeId,native); assert.equal(saved.phase,'posting');
@@ -29,7 +30,7 @@ function setup({store=new Map(),lose=false,conflict=false,receiptReply=null}={})
   };
   const ctx={crypto:webcrypto,TextEncoder,Date,URLSearchParams,fetch,localStorage:storage}; vm.createContext(ctx); vm.runInContext(source,ctx);
   const create=()=>ctx.opcOpenCodeManager.create({prefix:'fixture',storage,fetch});
-  return {api:create(),create,store,calls,records,fail:()=>fail=true};
+  return {api:create(),create,store,calls,records,ctx,fail:()=>fail=true};
 }
 const fields=(target=A,original='  first 😀\nlast Ω  ')=>( {target,original,submitted:original.trim(),delivery:'steer'} );
 
@@ -65,6 +66,46 @@ test('a native first-admission conflict is never an ACK and holds only that exac
 });
 test('storage failure is before preparation or execution, never an unjournaled Send',async()=>{
   const f=setup(); f.fail(); await assert.rejects(()=>f.api.begin('send',fields()),/quota/); assert.equal(f.calls.length,0);
+});
+test('U53 lost preparation response is not a Send, records its reason and restores no hold',async()=>{
+  const f=setup({prepareLoss:true});await assert.rejects(()=>f.api.begin('send',fields()),/lost preparation reply/);
+  assert.equal(f.calls.filter(c=>c.url.endsWith('/send')).length,0);
+  assert.equal(f.api.pending(A),null,'preparation is not execute: no unresolved Send hold');
+  const saved=f.create().entries('send',A)[0];assert.equal(saved.intent.original,fields().original);
+  assert.match(saved.notSent.reason,/lost preparation reply/);assert.equal(saved.phase,'not-sent');
+  const before=f.calls.length;await f.create().execute(saved);await f.api.poll(saved);assert.equal(f.calls.length,before);
+});
+test('U53 execute request preparation failure is non-holding through reload; actual invocation/no response remains held',async()=>{
+  const f=setup(),record=await f.api.begin('send',fields());
+  vm.runInContext(`const stringify=JSON.stringify;JSON.stringify=function(value,...args){
+    if(value?.operationId && value.backend==='opencode' && !value.kind) throw Error('scheduled execute serialization failure');
+    return stringify(value,...args);
+  };`,f.ctx);
+  const out=await f.api.execute(record);
+  assert.equal(f.calls.filter(c=>c.url.endsWith('/send')).length,0);
+  assert.equal(f.api.pending(A),null,'local request preparation must not strand the conversation');
+  assert.match(out.notSent.reason,/serialization/);assert.equal(out.intent.original,fields().original);assert.equal(out.receipt.state,'prepared');
+  const reload=f.create(),count=f.calls.length;await reload.execute(reload.entries('send',A)[0]);assert.equal(reload.pending(A),null);assert.equal(f.calls.length,count);
+  const lost=setup({lose:true,receiptReply:()=>({ok:false,status:502,json:async()=>({error:'receipt unreachable'})})});
+  const pending=await lost.api.execute(await lost.api.begin('send',fields()));
+  assert.equal(lost.calls.filter(c=>c.url.endsWith('/send')).length,1);assert.equal(pending.notSent,undefined);
+  const next=lost.create();await next.execute(next.entries('send',A)[0]);
+  assert.equal(next.pending(A).operationId,pending.operationId);assert.equal(lost.calls.filter(c=>c.url.endsWith('/send')).length,1);
+});
+test('U53 checked release retains the newest receipt even when its explanation began with an older record',async()=>{
+  const f=setup(),old=await f.api.begin('send',fields());
+  f.api.save({...old,receipt:{...old.receipt,state:'uncertain',detail:'Newest exact evidence retained'}});
+  const released=f.api.release(old);
+  assert.equal(released.receipt.detail,'Newest exact evidence retained');assert.equal(released.intent.original,fields().original);
+  assert.equal(f.api.pending(A),null);
+});
+test('U53 a recovered execute read failure is not proof that an earlier execution was never posted',async()=>{
+  const f=setup({lose:true,receiptReply:()=>({ok:false,status:502,json:async()=>({error:'receipt still unavailable'})})});
+  const old=await f.api.execute(await f.api.begin('send',fields())),reload=f.create(),get=f.ctx.localStorage.getItem;
+  let first=true;f.ctx.localStorage.getItem=k=>{if(first){first=false;throw Error('scheduled recovered local read failure');}return get(k);};
+  const out=await reload.execute(old);
+  assert.equal(out.notSent,undefined);assert.equal(reload.pending(A).operationId,old.operationId);
+  assert.equal(f.calls.filter(c=>c.url.endsWith('/send')).length,1);
 });
 test('receipt target/body/id mismatch is uncertainty, never ACK or a resend',async()=>{
   const f=setup(); const r=await f.api.begin('send',fields());

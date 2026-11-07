@@ -1,13 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {pane} = require('./pane-fixture.cjs');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
 const ref = c=>c.repeat(32);
 const uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
   leafRef:ref('L'),fileEpoch:ref('E'),uuid,leafUuid:null,source:'host',scope:'main',title:'Registered Manager',
   executionId:'cc-'+uuid,generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}});
-function setup() {
-  const f=pane(), t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;
+function setup({storage}={}) {
+  const f=pane({storage}), t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;
   const live={state:'ready',owner:'live',controls_effective:{model:'claude-sonnet-5-5',effort:'high'},pending_message_uuids:[]};
   const receipts=new Map(), controls=new Map(), calls=[];
   const env=body=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,...body});
@@ -40,6 +43,100 @@ function setup() {
 const posts=f=>f.server.calls.filter(c=>c.url==='/api/claude/send');
 const controlPosts=f=>f.server.calls.filter(c=>c.url==='/api/claude/control');
 const ack=f=>{f.server.receipts.get(f.api.state.claudeSend.messageUuid).acknowledged=true;};
+const turn=()=>new Promise(resolve=>setImmediate(resolve));
+async function until(fn) { for (let i=0;i<100;i++) { if (fn()) return; await turn(); } throw Error('Named native race event was not reached'); }
+function withDrafts(f) {
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),f.ctx);
+  const get=f.ctx.document.getElementById;
+  f.ctx.document.getElementById=id=>id==='cancel-btn'?null:get(id);
+  f.box.style.setProperty=()=>{};
+  vm.runInContext("drafts=opcDrafts.create({prefix:'pane_drafts_v1',page:state.pageEpoch}); drafts.load(document.getElementById('transcript').value); shownDraft=drafts.activeId(); this.fixtureDrafts=drafts;",f.ctx);
+  return f.ctx.fixtureDrafts;
+}
+test('U53 I1 an explanation for A cannot replace uncertain staged Reply B after A ACK wakes it once',async()=>{
+  const f=setup(),original='  A exact original 😀\nfirst paragraph Ω  ',reply='  B automatic Reply 雪\nkeep exact next words  ';
+  f.box.value=original;f.api.draftChanged();f.api.saveDraft();const drafts=withDrafts(f);
+  await f.api.send();const first=f.api.state.claudeSend;
+  const staged=drafts.stage(reply),automatic=f.api.send(staged.id,true);
+  await turn();assert.equal(posts(f).length,1);assert.match(drafts.get(staged.id).note,/Reply waiting/);
+  let choose;f.ctx.opcStatusToast.confirmHeldSend=()=>new Promise(resolve=>{choose=resolve;});
+  const release=f.api.releaseClaudeSend();assert.ok(choose);
+  f.server.losePost=true;ack(f);await f.api.pollClaudeManager();await automatic;
+  const next=f.api.state.claudeSend,slot=f.api.K.claudeSend+':'+f.t.executionId+'/1';
+  assert.equal(posts(f).length,2);assert.notEqual(next.messageUuid,first.messageUuid);
+  assert.equal(next.original,reply);assert.equal(next.submitted,reply.trim());assert.equal(drafts.get(staged.id).text,reply);
+  assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);
+  choose(true);await release;
+  const saved=JSON.parse(f.storage.get(slot));
+  assert.equal(saved.messageUuid,next.messageUuid,'A confirmation must not overwrite B in the generation slot');
+  assert.equal(saved.original,reply);assert.equal(saved.submitted,reply.trim());assert.equal(saved.released,undefined);
+  assert.equal(f.api.state.claudeSends.get(f.t.executionId+'/1').messageUuid,next.messageUuid);
+  assert.equal(f.api.state.claudeSend.messageUuid,next.messageUuid);assert.equal(drafts.get(staged.id).text,reply);
+  assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(posts(f).length,2);
+  const reload=setup({storage:f.storage});reload.box.value=f.box.value;const restoredDrafts=withDrafts(reload);
+  reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.api.pendingConversationSend().messageUuid,next.messageUuid);
+  assert.equal(reload.api.pendingConversationSend().original,reply);assert.equal(restoredDrafts.get(staged.id).text,reply);
+  assert.equal(posts(reload).length,0,'reload is query-only, never the automatic Reply again');
+  assert.ok(reload.server.calls.some(c=>c.url.includes('messageUuid='+next.messageUuid)));
+  assert.equal(posts(f).filter(c=>c.body.messageUuid===first.messageUuid).length,1);
+  assert.equal(posts(f).filter(c=>c.body.messageUuid===next.messageUuid).length,1);
+});
+test('U53 I1 a receipt read for A already in flight cannot replace newer uncertain Reply B',async()=>{
+  const f=setup();f.box.value='  Exact A before old receipt Ω  ';f.api.draftChanged();f.api.saveDraft();const drafts=withDrafts(f);
+  let finishPost;f.server.afterPost=()=>new Promise(resolve=>{finishPost=resolve;});
+  const sending=f.api.send();await until(()=>finishPost);const first=f.api.state.claudeSend;
+  const originalReceipt={...f.server.receipts.get(first.messageUuid)},transport=f.ctx.fetch;let finishRead;
+  f.ctx.fetch=(url,opts)=>url.includes('/api/claude/receipt?')&&url.includes(first.messageUuid)
+    ?new Promise(resolve=>{finishRead=()=>resolve(f.server.response(f.server.env({receipt:originalReceipt})));}):transport(url,opts);
+  const staged=drafts.stage('  New uncertain Reply B 雪\nexact remaining words  '),automatic=f.api.send(staged.id,true),poll=f.api.pollClaudeManager();
+  await until(()=>finishRead);f.server.afterPost=()=>{throw Error('Scheduled B response loss');};ack(f);finishPost();await sending;await automatic;
+  assert.equal(posts(f).length,2);const next=f.api.state.claudeSend;assert.notEqual(next.messageUuid,first.messageUuid);
+  assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);finishRead();await poll;
+  const saved=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+f.t.executionId+'/1'));
+  assert.equal(saved.messageUuid,next.messageUuid,'a stale receipt writer must not replace B');assert.equal(saved.original,staged.text);
+  assert.equal(f.api.state.claudeSend.messageUuid,next.messageUuid);assert.equal(f.api.pendingConversationSend().messageUuid,next.messageUuid);
+  assert.equal(drafts.get(staged.id).text,staged.text);assert.equal(saved.released,undefined);
+  const reload=setup({storage:f.storage});reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(posts(reload).length,0);assert.equal(posts(f).length,2);
+});
+for (const ending of ['ACK','transport error']) test('U53 I1 another desktop tab release survives late '+ending+' for the same UUID',async()=>{
+  const a=setup(),original='  Exact released original 😀\nsecond paragraph Ω  ';
+  a.box.value=original;a.api.draftChanged();a.api.saveDraft();let finish;
+  a.server.afterPost=()=>new Promise(resolve=>{finish=resolve;});a.server.losePost=ending==='transport error';
+  const sending=a.api.send();await until(()=>finish);const first=a.api.state.claudeSend;
+  const b=setup({storage:a.storage});b.api.initializeClaudeJournal();await b.api.releaseClaudeSend();
+  const slot=a.api.K.claudeSend+':'+a.t.executionId+'/1',released=JSON.parse(a.storage.get(slot)).released;
+  assert.ok(released);assert.equal(b.api.pendingConversationSend(),null);
+  if (ending==='ACK') ack(a);finish();await sending;
+  const saved=JSON.parse(a.storage.get(slot));assert.deepEqual(saved.released,released);
+  assert.equal(saved.messageUuid,first.messageUuid);assert.equal(saved.original,original);assert.equal(saved.submitted,original.trim());
+  if (ending==='ACK') assert.equal(saved.receipt.acknowledged,true,'late exact receipt is retained');
+  assert.equal(a.box.value,original,'stale in-memory disposition cannot authorize clearing released words');
+  assert.equal(a.api.pendingConversationSend(),null);assert.ok(a.api.state.claudeSend.released);
+  const reload=setup({storage:a.storage});reload.box.value=original;reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.box.value,original);assert.equal(reload.api.pendingConversationSend(),null);assert.equal(posts(reload).length,0);
+  assert.equal(posts(a).length,1);assert.equal(posts(b).length,0);
+});
+for (const ending of ['ACK','transport error']) test('U53 I1 stale desktop '+ending+' adopts another tab newer uncertain UUID in storage AND local selection',async()=>{
+  const a=setup(),aText='  Originating A words 😀\nparagraph Ω  ',bText='  Other tab B exact words 雪\nparagraph β  ';
+  a.box.value=aText;a.api.draftChanged();a.api.saveDraft();let finish;
+  a.server.afterPost=()=>new Promise(resolve=>{finish=resolve;});a.server.losePost=ending==='transport error';
+  const sending=a.api.send();await until(()=>finish);const first=a.api.state.claudeSend;
+  const b=setup({storage:a.storage});b.api.initializeClaudeJournal();await b.api.releaseClaudeSend();
+  b.box.value=bText;b.api.draftChanged();b.api.saveDraft();b.server.losePost=true;await b.api.send();const next=b.api.state.claudeSend;
+  assert.notEqual(next.messageUuid,first.messageUuid);assert.equal(b.api.pendingConversationSend().messageUuid,next.messageUuid);
+  if(ending==='ACK')ack(a);finish();await sending;
+  const saved=JSON.parse(a.storage.get(a.api.K.claudeSend+':'+a.t.executionId+'/1'));
+  assert.equal(saved.messageUuid,next.messageUuid,'an older tab cannot overwrite the newer stored UUID');
+  assert.equal(a.api.state.claudeSends.get(a.t.executionId+'/1').messageUuid,next.messageUuid,'the local map adopts the current stored UUID');
+  assert.equal(a.api.state.claudeSend.messageUuid,next.messageUuid,'the selected record adopts it too');
+  assert.equal(a.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(saved.original,bText);assert.equal(saved.submitted,bText.trim());
+  assert.equal(saved.released,undefined);assert.equal(a.box.value,aText);assert.equal(a.storage.get(a.api.K.draft),bText);
+  const reload=setup({storage:a.storage});reload.box.value=bText;reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+  assert.equal(reload.api.pendingConversationSend().messageUuid,next.messageUuid);assert.equal(reload.box.value,bText);assert.equal(posts(reload).length,0);
+  assert.equal(posts(a).length,1);assert.equal(posts(b).length,1);
+});
 test('native model/thinking badge uses verified effective readback, never requested controls as applied',async()=>{
   const f=setup();f.server.live.setting_control_state='applied';await f.api.pollClaudeManager();
   assert.equal(f.el('claude-effective').textContent,'claude-sonnet-5-5 · thinking high · applied');
@@ -210,10 +307,46 @@ test('audit #3: a scheduled recovery no longer refuses Send: busy, it goes as on
   await f.api.controlClaude('interrupt');assert.equal(controlPosts(f).length,1);assert.equal(controlPosts(f)[0].body.operation,'interrupt');
   assert.equal(posts(f).length,1);
 });
-test('target/draft mutation during state check refuses before POST',async()=>{
-  for(const change of [f=>f.api.invalidateTarget(),f=>{f.api.draftChanged();f.box.value='new';},f=>f.api.state.backend='opencode']){
-    const f=setup();f.box.value='original';f.server.beforeState=()=>change(f);await f.api.send();assert.equal(posts(f).length,0);
+test('U53 target/draft revision movement after preflight journals not-sent, preserves exact words and restores no hold',async()=>{
+  for(const change of [f=>f.api.invalidateTarget(),f=>{f.box.value='new dictation 雪\n';f.api.draftChanged();f.api.saveDraft();},f=>{f.api.invalidateTarget();f.api.invalidateTarget();}]){
+    const f=setup(),original='  original 😀\nsecond paragraph  ';f.box.value=original;f.api.draftChanged();f.api.saveDraft();
+    f.server.beforeState=()=>change(f);await f.api.send();assert.equal(posts(f).length,0);
+    const op=f.api.state.claudeSend, current=f.box.value;
+    assert.ok(op,'the failure is AFTER journal preparation, not an earlier return');
+    assert.equal(op.refused,true);assert.equal(op.notSent,true);assert.equal(op.uncertain,false);
+    assert.match(op.note,/Not sent before transport: target\/draft changed/);
+    assert.equal(op.original,original);assert.equal(op.submitted,original.trim());
+    assert.ok(f.api.readOriginals().some(r=>r.text===original));
+    assert.equal(f.api.pendingConversationSend(),null);assert.equal(f.el('send-btn').disabled,false);
+    const saved=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+f.t.executionId+'/1'));
+    assert.equal(saved.notSent,true);assert.equal(saved.original,original);
+    const reload=setup({storage:f.storage});reload.box.value=reload.storage.get(reload.api.K.draft);
+    reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+    assert.equal(reload.box.value,current);assert.equal(reload.api.pendingConversationSend(),null);assert.equal(reload.el('send-btn').disabled,false);
+    assert.equal(reload.server.calls.filter(c=>c.url.includes('/receipt?')).length,0,'a proven non-send needs no host receipt');
+    assert.match(reload.el('claude-send-receipt').textContent,/not sent: target\/draft changed/);
+    await reload.api.send();assert.equal(posts(reload).length,1,'a later deliberate Send is free to use a new ID');
+    assert.notEqual(posts(reload)[0].body.messageUuid,op.messageUuid);assert.equal(posts(reload)[0].body.original,current);
   }
+});
+test('U53 request serialization is pre-transport, whereas a synchronous transport failure stays query-only through reload',async()=>{
+  const local=setup();local.box.value='  local preparation Ω\n ';local.api.saveDraft();
+  vm.runInContext(`const realStringify=JSON.stringify; JSON.stringify=function(value,...args) {
+    if (value?.messageUuid && value.targetRef) throw new Error('scheduled Send serialization failure');
+    return realStringify(value,...args);
+  };`,local.ctx);
+  await local.api.send();assert.equal(posts(local).length,0);assert.equal(local.api.state.claudeSend.notSent,true);
+  assert.match(local.el('status').textContent,/not submitted.*scheduled Send serialization failure/);
+  const restored=setup({storage:local.storage});restored.box.value=restored.storage.get(restored.api.K.draft);
+  restored.api.initializeClaudeJournal();await restored.api.pollClaudeManager();
+  assert.equal(restored.api.pendingConversationSend(),null);assert.equal(restored.box.value,'  local preparation Ω\n ');
+  const lost=setup();lost.box.value='  transport invoked, no reply Ω\n ';lost.api.saveDraft();const transport=lost.ctx.fetch;
+  lost.ctx.fetch=(url,opts)=>{if(url==='/api/claude/send'){lost.server.calls.push({url,body:JSON.parse(opts.body)});throw new Error('synchronous transport loss');}return transport(url,opts);};
+  await lost.api.send();const op=lost.api.state.claudeSend;assert.equal(posts(lost).length,1);assert.equal(op.notSent,false);assert.equal(op.uncertain,true);
+  const reload=setup({storage:lost.storage});reload.box.value=reload.storage.get(reload.api.K.draft);reload.api.initializeClaudeJournal();
+  await reload.api.pollClaudeManager();await reload.api.send();
+  assert.equal(posts(reload).length,0);assert.equal(reload.api.pendingConversationSend().messageUuid,op.messageUuid);
+  assert.equal(reload.box.value,op.original);assert.ok(reload.server.calls.some(c=>c.url.includes('messageUuid='+op.messageUuid)));
 });
 test('server busy rejection does not strand Send button; subsequent fresh explicit Send can proceed',async()=>{
   const f=setup();f.box.value='original';f.server.sendStatus=409;await f.api.send();assert.equal(f.api.state.claudeSend.refused,true);

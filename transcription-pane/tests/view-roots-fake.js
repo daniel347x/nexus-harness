@@ -16,9 +16,9 @@
       last: r.entries.length > 1 ? brief(r.entries.at(-1)) : null, note: r.note, device: r.device || null, created: r.created, visited: r.visited, saved: r.saved});
     function keep() {
       const ordered = [...db.roots].sort((a, b) => used(b) - used(a));
-      db.roots = ordered.slice(0, db.limit).concat(ordered.slice(db.limit).filter(r => r.note).slice(0, 100));
+      db.roots = ordered.slice(0, db.limit).concat(ordered.slice(db.limit).filter(r => r.note));
     }
-    const list = () => ({schemaVersion: 1, limit: db.limit, limits: [10, 20, 30, 50, 100], notedMax: 100, roots: [...db.roots].sort((a, b) => used(b) - used(a)).map(card)});
+    const list = () => ({schemaVersion: 1, limit: db.limit, limits: [10, 20, 30, 50, 100], notedMax: null, roots: [...db.roots].sort((a, b) => used(b) - used(a)).map(card)});
     function handle(method, body, key = null) {
       log.push(method === 'GET' ? (key ? {op: 'read', key} : {op: 'read'}) : copy(body));
       if (method !== 'GET') revision++;

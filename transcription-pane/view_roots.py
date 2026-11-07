@@ -5,7 +5,7 @@ Storage: the Library file from mark_path('view_roots'), with its lock in WSL
 from mark_lock('view_roots'). Mutations read strictly and publish atomically with
 read-back, without asserting E: mode bits. The browser owns root and inner-entry shapes;
 this store only checks their shape and size, orders them (the most recently used first: shown, or dug into), keeps
-at most `limit` of them plus up to NOTED_MAX older ones that carry a note (a note keeps a root), and answers each
+at most `limit` recent roots plus every older one that carries a note (recency never deletes a note), and answers each
 change with the list. One root's inner history travels whole only when it is asked for (visit, open); the list
 carries each root's card: its root, how deep its inner history goes, where it stands, its note.
 """
@@ -26,11 +26,11 @@ import mark_files
 import oc_history_settings
 LIMITS = (10, 20, 30, 50, 100)
 DEFAULT_LIMIT = 30
-NOTED_MAX = 100          # roots with a note kept beyond the limit
+NOTED_MAX = None         # compatibility metadata: null means every noted root stays, without a count cap
 ENTRIES_MAX = 50         # view-history.js MAX_ENTRIES: one root's inner history, the root included
 ROOT_BYTES = 96 * 1024   # view-history.js STORE_MAX: a root entry never outgrows its page's own store
 ENTRIES_BYTES = 128 * 1024
-NOTE_MAX = 4000
+NOTE_MAX = 16000
 HANDLE_MAX = 200
 BODY_LIMIT = 256 * 1024  # one POST
 DEVICES = ('phone', 'desktop', 'page', 'framed')
@@ -161,10 +161,10 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; inner histories/cursors/notes/use order and limits stay intact. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only (with a key, also that root's whole inner history, changing nothing: what a saved view's ★ copies) and never waits for the daemon.,
+#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; accepts 16000-character notes and keeps every noted root independently of recent display limits, preserving histories/cursors/use order. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only (with a key, also that root's whole inner history, changing nothing: what a saved view's ★ copies) and never waits for the daemon.,
 # ]
 class ViewRoots:
-    """Library roots and limit; thread + WSL locks protect strict verified mutations."""
+    """Library roots and display limit; thread + WSL locks protect notes and strict verified mutations."""
 
     def __init__(self, path=None, lock_path=None, clock=time.time):
         settings = oc_history_settings.load() if path is None or lock_path is None else None
@@ -220,9 +220,9 @@ class ViewRoots:
 
     @staticmethod
     def _keep(data):
-        """The most recently used first; past the limit, only roots with a note (up to NOTED_MAX)."""
+        """The most recently used first; past the recent display limit, keep every root with a note."""
         ordered = sorted(data['roots'], key=_used, reverse=True)
-        kept = ordered[:data['limit']] + [r for r in ordered[data['limit']:] if r['note']][:NOTED_MAX]
+        kept = ordered[:data['limit']] + [r for r in ordered[data['limit']:] if r['note']]
         data['roots'] = sorted(kept, key=_used, reverse=True)
 
     def _reply(self, data, opened=None):
@@ -303,7 +303,8 @@ class ViewRoots:
 
     def apply(self, args):
         """One change from a View page: {schemaVersion 1, op, …} → the list (and, for visit/open, that root's whole
-        inner history). ValueError for a malformed change; Missing when open or note names a root no longer listed."""
+        inner history). Notes accept NOTE_MAX characters; every change preserves older noted roots under the same locks.
+        ValueError for a malformed change; Missing when open or note names a root no longer listed."""
         if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
             raise ValueError('a change needs schemaVersion 1')
         op = args.get('op')

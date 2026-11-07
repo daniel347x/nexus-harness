@@ -119,7 +119,9 @@ between your messages and between final answers, a thinking open/close switch, T
 position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
 the same holds forward (scrolling to the bottom, ↓, **Load later messages**). ↑/↓ clicks queue:
 five quick clicks are five moves, in order. ⤒ First lands on the conversation's first message (paused): in place when
-its first row is still loaded, nothing read again, else it reopens the conversation at its first page; Following resumes only at the true newest turn. **Following lit always means pinned to
+its first row is still loaded, nothing read again, else it reopens the conversation at its first page. First and the
+other deliberate jumps replace the remembered width-reading position immediately, so a pending resize cannot return
+to the place before the jump; reopening a window discards its old anchor. Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
 **A change of the conversation column's width keeps what was being read:** a pane closed or opened, a divider dragged, the window
 resized and the column shown again are one event. Not Following, the line in the middle of the view stays in the middle
@@ -1526,8 +1528,18 @@ still unknown, not failed: its saved opening returns to the empty editor or a se
 with one nonpersistent note to check Manager Sessions before sending it or starting another Manager.
 The full launch record and any earlier evidence stay retained; no create or Send is repeated.
 Offline, authentication and server/read errors keep the same query-only observation.
-**I checked — release it** records your deliberate Send disposition after looking at the
-conversation; it keeps the original and never resends it. Exact native evidence can clear only the
+While a Send is held, **Release held Send…** is immediately clickable beside Send (on the phone,
+directly below its action row), including after reload. It opens an explanation naming the exact
+operation/message, why it is held, and what release means; **I checked — release it** records your
+deliberate disposition after looking at the conversation. It removes only this browser's hold, does
+not cancel host work or resend anything, and keeps the exact original and receipts. Checked
+release also retires that operation's page-local Send/RA&S hold while its HTTP observation
+is still outstanding, including the first message after New Manager adoption. A new ordinary Send
+or staged Reply owns its own in-flight state; the released request's late response, error or completion
+cannot retire it, replace its progress or clear the released words. A proven local
+failure before the execute transport is invoked is instead recorded as **not sent**, with its reason;
+the draft/original stay and no unresolved hold returns on reload. Preparation's `/intent` request is
+not a Send. Exact native evidence can clear only the
 unchanged same target/draft and persisted original. Desktop reload keeps its draft; the phone retains
 its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
 older work monotonically. Another target's receipt cannot clear or hold the current draft.
@@ -1651,14 +1663,23 @@ Send flushes this tab's pending draft save before journaling; a failed flush ret
 Draft clear requires the stored draft still to equal the sent original, and is itself persisted/read back before clearing the visible box. Completion is a turn
 receipt, not task acceptance or proof that background tools stopped.
 
+A failure proven before the Send transport is invoked (including a changed final draft/target
+witness after journal preparation, draft marking or request serialization) is recorded as **not sent**
+with its reason. It keeps the current draft and exact original and does not hold Send through reload.
+Transport invocation is only a possibly-posted boundary, never proof that the host received it.
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
 repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
-stays uncertain for that execution+generation, not permission to resend it. A Send still unconfirmed
-after 30 s holds the conversation's next Send with that reason in view and the way through,
-**I checked — release it**: your deliberate disposition after looking at the conversation, recorded on
-the journal entry (`released`); the original stays in ↩ originals and its receipt line, it is never
-resent, and the next Send is a new message. Old-target receipts
-remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
+stays uncertain for that execution+generation, not permission to resend it. While it holds the next
+Send, **Release held Send…** is immediately clickable beside Send, without waiting for a timer or the
+outstanding request to finish. Its pop-up names the exact message/Manager, reason and consequence,
+then offers **I checked — release it**: your deliberate disposition after looking at the conversation,
+recorded on the journal entry (`released`). It removes only the local hold, never cancels host work
+or resends; the original stays in ↩ originals and its receipt line, and the next deliberate Send is a
+new message. Late receipt evidence stays retained without clearing a released draft; receipt handlers
+reconcile the stored same-UUID disposition before draft handling, including a release from another tab.
+An explanation or receipt for an older UUID cannot replace a newer Send in the generation slot;
+staged Reply continues through the ordinary receipt/release repaint, without waiting for the explanation.
+Old-target receipts remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
 Use the host receipt/incident/raw log review in
 `docs/claude-headless-manager.md`. Preserve browser keys; no blanket storage clear or blind resend.
 
@@ -1715,7 +1736,9 @@ current behavior only.
 * **The first message.** Once the new Manager is the Send target, the pane sends it Dan's default
   first message (his Manager Sessions opener, `Manager-Session-{N}` filled in from the name) as one
   journaled Send, exactly as Send journals one (OpenCode: one journaled intent), never the draft; its
-  ACK clears, copies and records nothing. If the launch never appears, ends or fails, or another
+  ACK clears, copies and records nothing. An OpenCode first message uses the same checked local
+  release as ordinary Send: it opens Send/RA&S and wakes a waiting Reply before the old HTTP
+  response settles, without clearing an unrelated main draft. If the launch never appears, ends or fails, or another
   Manager is chosen first, its unsent text returns to the empty editor or a separate draft chip
   when the editor already holds words; the status says where to select it and Send. Waiting native
   launches keep their UUID and edited first message across desktop and phone reloads, through
@@ -3583,8 +3606,9 @@ The **inner history**, browser-style:
   opened on the other device shows up in an open list; `GET|POST /api/view/roots`, the same store, stays for `oc.sh human`
   and a page without `marks.js`; `?key=<root key>` also answers that root's whole inner history without a visit, for a
   saved view's ★), most recently used first (shown, or dug into):
-  the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
-  100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
+  the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); every root with a note stays past that,
+  without a count cap. Recency trims only unnoted roots, never notes. Each change is one op (visit, open, save, note,
+  remove, limit, or metadata-only describe) answered with the list (`notedMax: null` in both route envelopes means uncapped).
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
   back **ahead** of it (› walks it); a **card picked from the list** goes back to where that root stood (its whole inner
   history at its cursor). Each change to the inner history is saved there (after a pause, in order; before a new root and
@@ -3602,7 +3626,11 @@ The **inner history**, browser-style:
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
   with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
-  Refine and unsaved-text recovery, and saves through this root's unchanged writer. **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
+  Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
+  Save sends the whole text, and the card and reopened editor keep it whole. On desktop you can keep typing while Save
+  waits, including while another Save is queued: only the latest issued Save can close its unchanged submitted edit.
+  Newer or restored words stay in the same focused box, labelled
+  **Unsaved note edits**, for an ordinary next Save (button or Ctrl/Cmd+Enter). **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
   sources and notes, including the stored text omitted by the display cut (stored names remain 2,048 characters and
   description metadata 320; no migration). Inner-history sheet cards share the caps, wrapping names and one-line
   description/source; strip rows stay their old height, name first, with description/source secondary and details on hover.
@@ -4650,10 +4678,16 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   the same Manager; exact delivered text restored after a reload can clear too. The button stays
   disabled from the press until that Send is settled (its exact ACK, a busy Manager's steer
   delivered, a refusal, or a failure before the POST), so a second tap can never send it twice; a
-  reload restores the lock from the journal. If still stuck after about 30 seconds, look at the
-  conversation, then use **I checked — release it** below the action row, the lock's way out.
-  This conditional link records your disposition and preserves the original, making no POST; any
-  later press of Send is a genuinely new message. Unreadable journal records are shown as
+  reload restores a genuinely unresolved hold from the journal. A proven local pre-transport failure
+  records **not sent** with its reason, preserves the current draft and exact original, and restores
+  no hold. While held, **Release held Send…** is immediately available as a thumb-sized button just
+  below the action row. It opens the exact identity/reason and explains the consequence, then offers
+  **I checked — release it** after you look at the conversation. This records only your local
+disposition, preserving the original and receipts without cancelling host work or making a POST; any
+OpenCode Send/RA&S in-flight hold for that operation ends immediately, even if its HTTP reply still
+waits. A later Send keeps its own hold when the released request finishes. Another tab's native
+same-UUID release also survives late evidence without clearing the released draft. Any
+later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
 - **RA&S** (Refine or After ---, then Send) is for when you will send as soon as Refine returns: tap it,
   pick one of its two choices in the small menu that opens above the row (like ⋯'s; a tap elsewhere
@@ -4801,8 +4835,8 @@ on its own; named screenshots accompany its CDP receipt.
 frames, which virtual time does not give) with a real mouse: Show in a squeezed conversation with ★ Starred then closed, and
 reopened, a divider drag at every step, the window resized, the top row wrapping in a narrow column, a row taller than the view, a tool bar deep in its row, a row
 repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
-a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width, and
-Show with the column hidden.
+a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width,
+Show with the column hidden, and First in the same frame as a pending width change, keeping its first prompt and loaded rows.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every
@@ -5565,6 +5599,15 @@ row/label and the no-reconnect rows; the actual-markup `claude-manager.html` fix
 sleeping → reconnect → one new-generation Send, and `claude-sessions.html` the sleeping row. These are inert
 transport fixtures; Dan's actual forty-input scanning/dictation ergonomics and
 production activation remain unperformed.
+`held-send` exercises both actual shells and both Manager backends: post-preparation draft/target
+movement, draft-mark and serialization failures, non-holding reload, query-only reply loss, and
+trusted desktop clicks/phone taps through the held-Send explanation and checked release (including
+a late ACK and a same-UUID release from another actual page). It observes OpenCode Send/RA&S
+availability before an adopted first message's released HTTP request returns, then holds a distinct
+deliberate Send or the real staged Reply through the older request's completion, with independent
+main and staged drafts. An independent page reload keeps the waiting Reply manual. Node race cases
+also cover late transport errors, journal-write catches and the existing staged Reply's once-only wake.
+Its Chrome device metrics are not a native iPhone/WebKit measurement.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     python_site=$(python3 -m site --user-site)              # keep installed test dependencies visible after isolating HOME
