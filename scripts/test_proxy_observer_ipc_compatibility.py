@@ -155,11 +155,18 @@ def test_declared_revision_reuse_waits_for_split_request_not_history_and_refresh
     source = ObservationStore(tmp_path / "state", clock=lambda: when[0])
     source.health = {**source.health, "worker_state": "observing"}
     populate(source, 1619)
-    source._start_live()
     reader = ObservationStore(source.state_dir, native_root=source.native_root)
     attach(reader, source)
     try:
+        # Initial availability is setup, not the measured revision schedule.
+        # A qualified unavailable poll creates no cache; require an actual
+        # validated reply before dereferencing it. Exercise that boundary with
+        # a genuinely absent private endpoint, not a longer product timeout.
         reader._sync_live_epochs()
+        assert source.epoch not in reader.live_snapshots and "live_observation_unavailable" in reader.health["coverage"]
+        source._start_live()
+        wait_for(lambda: (reader._sync_live_epochs() or source.epoch in reader.live_snapshots),
+                 message="validated original reply before the measured revision schedule")
         previous = reader.live_snapshots[source.epoch]
         projected = []
         original_project = source._project
