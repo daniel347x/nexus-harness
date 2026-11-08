@@ -27,6 +27,7 @@ import time
 import item_keys
 import oc_history_settings
 import mark_files
+import note_saves
 
 SCHEMA = 1
 NOTE_LIMIT = 16000
@@ -184,7 +185,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations require verified preservation of malformed/non-object indexes and propagate copy failures before publishing. First evidence and retained entries stay intact; unstar retains body and normally note, while explicit delete_note clears only note/noted. Active and retained notes remain editable; no new store or retention policy.,
+#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations preserve damaged indexes and first saved bodies. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; locked note replies pair text with its revision. Ordinary unstar retains the note and no recovery record authorizes replay.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -301,8 +302,8 @@ class ItemStars:
         if path.read_bytes() != data:
             raise OSError(f'{path.name} did not read back as written')
 
-    def _change(self, change):
-        """Both locks and a strict fresh index read; verify damaged-root preservation before any change."""
+    def _change(self, change, *, reply=None, read_only=False):
+        """Both locks and a strict fresh index read; an optional reply captures the published snapshot inside them."""
         with self.lock:
             with self._sidecar():
                 self._stamp = None
@@ -310,6 +311,8 @@ class ItemStars:
                 if state == 'unreadable':
                     raise error
                 if state != 'absent' and not (state == 'ok' and isinstance(data, dict)):
+                    if read_only:
+                        raise OSError('item notes cannot be read from a damaged index')
                     mark_files.preserve_unreadable(self.index_path)
                 data = data if isinstance(data, dict) else {}
                 index = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
@@ -321,7 +324,7 @@ class ItemStars:
                     data = json.dumps({'schemaVersion': SCHEMA, **index}, ensure_ascii=False, indent=1).encode('utf-8')
                     self._publish(self.index_path, data)
                     self._stamp = None
-                return result
+                return reply(result, index) if reply is not None else result
 
     def star(self, key, capture):
         """Star `key`: (entry, how) with how 'existing', 'restored' or 'captured'. `capture()` -> (fields, body) runs
@@ -350,10 +353,12 @@ class ItemStars:
 
         return self._change(change)
 
-    def unstar(self, key, *, delete_note=False):
+    def unstar(self, key, *, delete_note=False, snapshot=False):
         """Retain an active entry/body; optionally clear note/noted in this same change (also on retained entries).
-        Ordinary unstar keeps the note exactly. True only when the index changed; no saved body is rewritten."""
+        Ordinary unstar keeps the note exactly. Combined deletion preserves its displaced note through C8 before
+        the same single index publication. snapshot answers that publication under the locks; bodies never change."""
         item_keys.parse(key)
+        request = note_saves.request('item', key, {'note': ''}) if delete_note else None
 
         def change(index):
             entry = index['stars'].pop(key, None)
@@ -361,43 +366,72 @@ class ItemStars:
             if not active:
                 entry = index['retained'].get(key)
             if entry is None or (not active and not delete_note):
-                return False, False
+                return (False, None), False
             kept = dict(entry)
+            result = None
             if delete_note:
+                result = note_saves.save(request, entry.get('note') or '', self.folder.parent / 'app-marks' / 'recovery')
                 kept.pop('note', None)
                 kept.pop('noted', None)
             changed = active or kept != entry
             if changed:
                 index['retained'][key] = kept
-            return changed, changed
+            return (changed, result), changed
 
-        return self._change(change)
+        def reply(result, index):
+            changed, saved = result
+            return self._note_reply(index, key, saved) if snapshot else changed
+        return self._change(change, reply=reply)
 
     def note(self, key, note):
-        """Set ('' clears) the note of an active or a retained (unstarred) entry, line breaks kept as \\n; False for a
-        key never saved. A retained entry's note comes back with it on re-star. `noted` (epoch seconds) is stamped
-        whenever the note's text changes and goes with it when cleared: an additive field, read by the ★ list only."""
+        """Compatible legacy delegate: normalized {note}, False for a key never saved; all saves use C8."""
+        try:
+            self.save_note(key, {'note': note})
+        except CaptureError as error:
+            if error.code == 404:
+                return False
+            raise
+        return True
+
+    def _note_reply(self, index, key, result):
+        """The note's compatible index envelope and C8 result from one locked snapshot."""
+        entry = index['stars'].get(key, index['retained'].get(key))
+        revision = note_saves.revision(self.index_path)
+        reply = {'schemaVersion': 1, 'key': key, 'entry': dict(entry) if entry else None, 'revision': revision,
+                 'stars': {k: dict(v) for k, v in index['stars'].items()},
+                 'retainedNotes': {k: v['note'] for k, v in index['retained'].items() if v.get('note')},
+                 'retainedNoted': {k: dict(v) for k, v in index['retained'].items() if v.get('note')}}
+        return note_saves.attach(reply, {key: result} if result is not None else {}, revision)
+
+    def save_note(self, key, payload):
+        """Field-only or legacy note save on the fresh active/retained entry; changes only note/noted."""
         item_keys.parse(key)
-        if not isinstance(note, str):
-            raise ValueError('a note is text')
-        note = note.replace('\r\n', '\n').replace('\r', '\n').strip()
-        if len(note) > NOTE_LIMIT:
-            raise ValueError(f'a note is at most {NOTE_LIMIT} characters')
+        request = note_saves.request('item', key, payload, normalize=note_saves.normalized)
 
         def change(index):
             name = 'stars' if key in index['stars'] else 'retained' if key in index['retained'] else None
             if name is None:
-                return False, False
+                raise CaptureError(404, 'missing', 'that item was never starred')
             entry = index[name][key]
-            if (entry.get('note') or '') == note:
-                return True, False
+            current = entry.get('note') or ''
+            result = note_saves.save(request, current, self.folder.parent / 'app-marks' / 'recovery')
+            if result['current'] == current:
+                return result, False
             updated = dict(entry)
-            if note:
-                updated['note'], updated['noted'] = note, self.clock()
+            if result['current']:
+                updated['note'], updated['noted'] = result['current'], self.clock()
             else:
                 updated.pop('note', None)
                 updated.pop('noted', None)
             index[name][key] = updated
-            return True, True
+            return result, True
 
-        return self._change(change)
+        return self._change(change, reply=lambda result, index: self._note_reply(index, key, result))
+
+    def note_versions(self, key):
+        item_keys.parse(key)
+        def read(index):
+            entry = index['stars'].get(key, index['retained'].get(key))
+            return note_saves.versions(self.folder.parent / 'app-marks' / 'recovery', 'item', key,
+                                       (entry or {}).get('note') or '', note_saves.revision(self.index_path)), False
+        return self._change(read, read_only=True)

@@ -171,6 +171,7 @@ from session_notes import SessionNotes  # noqa: E402  (session notes, independen
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
 from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
 import note_context  # noqa: E402  (a starred item's note context for the Edit Note window's Refine)
+import note_saves  # noqa: E402  (C8 field-only saves and exact recovery queries; stores own locks/publication)
 import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot Claude Code call on the subscription)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
@@ -2532,7 +2533,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._session_notes_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=GET/POST /api/session-notes behind the shared /m origin guard: SessionNotes alone reads or sets one note by its permanent session: key in session-notes.json; an empty note clears it. No liveness pruning and no star Cards universe or trim effects.,
+    #   comment=The guarded session-notes alias accepts C8 field-only and legacy note bodies through SessionNotes.save_note with its locked compatible envelope; GET key and versions=1 reads exact versions on demand. Empty notes clear only the session note and no star Cards universe or trim state changes.,
     # ]
     def _session_notes_route(self, query):
         """Shared live/History session notes; all persistence belongs to SessionNotes."""
@@ -2541,7 +2542,13 @@ class Handler(BaseHTTPRequestHandler):
             self._claude_origin()
             if self.command == 'GET':
                 if query:
-                    raise ReaderError(400, 'schema', 'session notes take no query')
+                    try:
+                        q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
+                        if set(q) != {'key', 'versions'} or q['versions'] != ['1'] or len(q['key']) != 1:
+                            raise ValueError('session notes take no query, or key= with versions=1')
+                        return self._json(200, store.note_versions(q['key'][0]))
+                    except ValueError as error:
+                        raise ReaderError(400, 'schema', str(error)) from None
                 return self._json(200, {'schemaVersion': 1, 'notes': store.all()})
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'session notes are GET or POST only')
@@ -2549,14 +2556,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(403, 'origin', 'same-origin JSON session note request only')
             args = self._bounded_json(128 * 1024)
             if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
-                    or not isinstance(args.get('key'), str) or not isinstance(args.get('note'), str)
-                    or set(args) != {'schemaVersion', 'key', 'note'}):
-                raise ReaderError(400, 'schema', 'a session note needs exactly schemaVersion 1, key and note')
+                    or not isinstance(args.get('key'), str)):
+                raise ReaderError(400, 'schema', 'a session note needs schemaVersion 1, key and note or text')
             try:
-                store.set_note(args['key'], args['note'])
+                reply = store.save_note(args['key'], {f: v for f, v in args.items() if f not in ('schemaVersion', 'key')})
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
-            return self._json(200, {'schemaVersion': 1, 'notes': store.all()})
+            return self._json(200, reply)
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except ToolError as error:
@@ -2570,7 +2576,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The existing guarded item-star route and envelopes: active index retained notes saved bodies resolve and note-context. POST unstar optionally carries note:'' to clear the note in ItemStars.unstar's same locked publication; ordinary star restore unstar and note commands retain their semantics and origin checks. No second store transaction engine or per-entry list lookup.,
+    #   comment=The guarded item-star route keeps star restore bodies resolve and context behavior; field-only and legacy notes delegate to C8 under ItemStars locks. Combined unstar plus empty note preserves displaced words in the same canonical mutation; note ACKs are locked snapshots and GET key with versions=1 queries exact recovery on demand.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: one saved copy and star/unstar/note (including atomic unstar + empty note), plus read-only lookup."""
@@ -2582,11 +2588,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
-                    allowed = ({'key'}, {'key', 'reader'}) if path.endswith('/resolve') else ({'key'}, {'rev'}, set())
+                    allowed = ({'key'}, {'key', 'reader'}) if path.endswith('/resolve') else ({'key'}, {'key', 'versions'}, {'rev'}, set())
                     if set(q) not in allowed or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                         raise ValueError()
                     if 'key' in q:
                         item_keys.parse(q['key'][0])
+                    if 'versions' in q and q['versions'] != ['1']:
+                        raise ValueError()
                     reader = json.loads(q['reader'][0]) if 'reader' in q else None
                     if reader is not None:
                         if not isinstance(reader, dict) or set(reader) != {'backend', 'address'}:
@@ -2601,6 +2609,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(400, 'schema', 'item stars take one key=, one rev= or no query; resolve also takes a destination reader') from None
                 if path.endswith('/resolve'):
                     return self._json(200, self._item_resolve(store, q['key'][0], reader))
+                if 'versions' in q:
+                    return self._json(200, store.note_versions(q['key'][0]))
                 if 'key' in q:
                     entry, state = store.get(q['key'][0])
                     if entry is None:
@@ -2634,13 +2644,15 @@ class Handler(BaseHTTPRequestHandler):
                 elif fields in ({'starred'}, {'ref', 'starred'}, {'starred', 'note'}) and args['starred'] is False:
                     if 'note' in fields and args['note'] != '':
                         raise ValueError('combined unstar only takes an empty note')
-                    store.unstar(args['key'], delete_note='note' in fields)
+                    if 'note' in fields:
+                        reply = store.unstar(args['key'], delete_note=True, snapshot=True)
+                        reply['entry'] = None  # the established combined-unstar envelope
+                        return self._json(200, reply)
+                    store.unstar(args['key'])
                     reply = {'entry': None}
-                elif fields == {'note'}:
+                elif fields & {'note', 'text'} and fields <= note_saves.FIELDS:
                     # An active or a retained (unstarred) entry; a key never saved needs its star first.
-                    if not store.note(args['key'], args['note']):
-                        raise ReaderError(404, 'missing', 'that item was never starred')
-                    reply = {'entry': store.get(args['key'])[0]}
+                    return self._json(200, store.save_note(args['key'], {f: args[f] for f in fields}))
                 else:
                     raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: true} (restore), '
                                      '{key, starred: false[, note: ""]} or {key, note}')
@@ -2664,7 +2676,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The marks layer's one route, GET/POST /api/marks/<kind> for every kind marks.KINDS declares (round-reads, sharded per conversation; view-saved, the first single-document kind; stars, showcase, bookmarks, session-notes and view-roots, the legacy marks over their unchanged stores), behind the /m origin guard with /api/pins' envelopes: unknown kind 404 missing, a GET's single-valued query or a same-origin JSON POST within the kind's body limit, addressed by the kind's shard_of; 405 method, 413 body-limit, 502 read-failure. No bespoke route per mark.,
+    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -2680,6 +2692,10 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ReaderError(400, 'schema', 'marks take single-valued query fields') from None
                 args = marks.Query({name: values[0] for name, values in q.items()})
+                if 'versions' in args:
+                    if set(args) != {'key', 'versions'} or args['versions'] != '1' or not hasattr(handler, 'note_versions'):
+                        raise ReaderError(400, 'schema', 'note versions take exactly key= and versions=1 on a note kind')
+                    return self._json(200, handler.note_versions(args['key']))
                 return self._json(200, handler.read(handler.shard_of(args), args.get('rev')))
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'marks are GET or POST only')
@@ -3097,7 +3113,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._view_roots_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST Recent roots behind the shared origin guard: GET stays store-only (GET ?key=<root key> also answers that root's whole inner history as opened, changing nothing: a saved view's ★ copies it); visit/open/save/note/remove/limit keep the existing history semantics. Describe asynchronously enriches at most 12 listed roots per browser batch using one request-local MCP connection, root-only cache SCRY or slice-group configuration, memoized and bounded to a five-second read-start budget; fail-soft metadata never touches notes/cursors/use clocks, renders or live Workflowy API reads.,
+    #   comment=The guarded Recent-roots alias keeps store-only GET and history metadata operations; C8 note/removal writes preserve exact versions without touching trails or use clocks. GET key with versions=1 queries recovery without a visit. Describe keeps its cache-only request-local metadata reader and never changes note state.,
     # ]
     def _view_roots_route(self, query):
         """View's recent roots: one shared list for every View page, read whole, changed one op at a time."""
@@ -3107,11 +3123,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET' and query:
                 try:
                     q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
-                    if set(q) != {'key'} or len(q['key']) != 1:
+                    if set(q) not in ({'key'}, {'key', 'versions'}) or len(q['key']) != 1 or ('versions' in q and q['versions'] != ['1']):
                         raise ValueError()
                 except ValueError:
                     raise ReaderError(400, 'schema', 'recent roots take no query, or one key=<root key>') from None
                 try:
+                    if 'versions' in q:
+                        return self._json(200, store.note_versions(q['key'][0]))
                     return self._json(200, store.read(q['key'][0]))
                 except ViewRootMissing as error:
                     return self._json(404, {**store.read(), 'status': 'missing', 'error': str(error)})

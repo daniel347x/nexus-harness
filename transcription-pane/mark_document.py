@@ -20,6 +20,7 @@ import threading
 import time
 
 import mark_files
+import note_saves
 import oc_history_settings
 
 SCHEMA = 1
@@ -42,7 +43,7 @@ def _stamp(path):
 #   id=opc-pane@MarkDocument,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's single-document store: one Library document per kind with thread + WSL locks. Strict writes verify preservation of malformed or another kind's document before replacing whole entries; any copy failure propagates without publication. Replies are built inside the locks; GET never copies aside and fails (502) on damaged/unreadable documents.,
+#   comment=The single-document owner keeps its thread and WSL locks strict read verified preservation and canonical format. A kind's note adapter runs inside the existing write before publication to preserve C8 evidence and field-only independence; replies pair outcomes and revision inside the lock and GET never copies damaged bytes.,
 # ]
 class MarkDocument:
     """{entity key: value} for one kind, in one Library document shared by every pane tab and device."""
@@ -55,6 +56,7 @@ class MarkDocument:
         self.valid = valid or (lambda key, value: True)  # (key, value) -> keep it on read
         self.clock = clock
         self.lock = threading.Lock()
+        self.note_adapter = None  # Installed by a note-capable kind; not another store or transaction owner.
 
     def revision(self):
         return _stamp(self.path)
@@ -86,8 +88,9 @@ class MarkDocument:
     def write(self, changes, check):
         """Apply {entity key: value | null} in one mutation: a value replaces its entry whole, null removes it. Each
         value goes through check(key, value, old, now) -> the stored value (ValueError refuses the whole change, with
-        nothing written). Answers inside the locks; unreadable bytes or failed exact-copy preservation raise OSError
-        without replacing the original document."""
+        nothing written). A note adapter runs only after every value validates, under these same locks.
+        Recovery precedes canonical publication; outcomes escape only after verified publication and snapshot.
+        Unreadable bytes or failed exact-copy preservation raise OSError without replacing the document."""
         with self.lock, mark_files.locked(self.lock_path):
             state, data, error = mark_files.read_document(self.path)
             if state == 'unreadable':
@@ -96,15 +99,32 @@ class MarkDocument:
             entries = self._entries(data) if good else {}
             now = self.clock()
             fresh = dict(entries)
+            checked = {key: check(key, value, entries.get(key), now) if value is not None else None
+                       for key, value in changes.items()}
+            results = {}
             for key, value in changes.items():
-                if value is None:
+                updated = checked[key]
+                if self.note_adapter is not None:
+                    updated, results[key] = self.note_adapter(key, value, updated, entries.get(key), now)
+                if updated is None:
                     fresh.pop(key, None)
                 else:
-                    fresh[key] = check(key, value, entries.get(key), now)
+                    fresh[key] = updated
             if state != 'absent' and not good:
                 mark_files.preserve_unreadable(self.path)
             if fresh != entries or (state != 'absent' and not good):
                 body = json.dumps({'schemaVersion': SCHEMA, 'kind': self.kind, 'entries': fresh},
                                   ensure_ascii=False, indent=1) + '\n'
                 mark_files.publish(self.path, body.encode('utf-8'))
-            return self._reply(self.revision(), fresh)
+            revision = note_saves.revision(self.path) if results else self.revision()
+            return note_saves.attach(self._reply(revision, fresh), results, revision)
+
+    def note_versions(self, key):
+        """The kind checks its key; this owner pairs canonical note and evidence under its existing locks."""
+        with self.lock, mark_files.locked(self.lock_path):
+            state, data, error = mark_files.read_document(self.path)
+            if state != 'absent' and not (state == 'ok' and self._is_document(data)):
+                raise OSError(f'{self.kind} cannot be read ({state}): {error or "not this kind’s document"}')
+            entries = self._entries(data) if state != 'absent' else {}
+            return note_saves.versions(self.path.parent / 'recovery', self.kind, key,
+                                       (entries.get(key) or {}).get('note') or '', note_saves.revision(self.path))

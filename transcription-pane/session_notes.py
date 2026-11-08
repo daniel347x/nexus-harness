@@ -1,5 +1,7 @@
 """One note per session, kept apart from the star file so a note outlives its star."""
 from oc_pins import SessionPins
+import note_saves
+import mark_files
 
 
 NOTE_LIMIT = 16000
@@ -9,7 +11,7 @@ NOTE_LIMIT = 16000
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes in the Library session-notes file with its own WSL lock: permanent session: keys only, whole multi-line text, first-note pinned_at kept across edits, noted stamped whenever the text changes, and an empty note deletes the entry. Never read by the star store, Cards, universe or trimming.,
+#   comment=Independent session notes use their existing SessionPins thread and WSL locks and unchanged notes payload. C8 preserves exact versions before replacement and returns a locked snapshot; first pinned_at stays and noted changes only with text. Legacy note normalization and empty deletion remain; no star Cards universe or trim effects.,
 # ]
 class SessionNotes(SessionPins):
     """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""
@@ -26,22 +28,39 @@ class SessionNotes(SessionPins):
             raise ValueError('a session:<session key> note key is required')
 
     def set_note(self, key, text):
-        """Set the session's note ('' or only whitespace clears it); line breaks are kept as \\n."""
+        """Legacy delegate retaining normalization and the entry-or-None return, through the common C8 saver."""
+        return self.save_note(key, {'note': text})['notes'].get(key)
+
+    def save_note(self, key, payload):
+        """Save only this session's note under its inherited locks and fresh read; ACK the published snapshot."""
         self._check_key(key)
-        if not isinstance(text, str):
-            raise ValueError('a note is text')
-        text = text.replace('\r\n', '\n').replace('\r', '\n').strip()
-        if len(text) > NOTE_LIMIT:
-            raise ValueError(f'a note is at most {NOTE_LIMIT} characters')
+        request = note_saves.request('session', key, payload, normalize=note_saves.normalized)
 
         def change(notes):
             entry = notes.get(key)
-            if not text:
-                return None, notes.pop(key, None) is not None
-            if entry is not None and entry.get('note') == text:
-                return dict(entry), False
-            # noted: when the text last changed (additive; the first note's pinned_at stays as it was).
-            notes[key] = {**(entry or {'pinned_at': self.clock()}), 'note': text, 'noted': self.clock()}
-            return dict(notes[key]), True
+            current = (entry or {}).get('note') or ''
+            result = note_saves.save(request, current, self.path.parent / 'recovery')
+            if result['current'] != current:
+                if not result['current']:
+                    notes.pop(key, None)
+                else:
+                    notes[key] = {**(entry or {'pinned_at': self.clock()}),
+                                  'note': result['current'], 'noted': self.clock()}
+                # The inherited _change owns both locks/read. Publish here so its callback can also capture
+                # revision and entries before unlocking; False prevents a second inherited publication.
+                self._write(notes)
+            reply = note_saves.attach({'schemaVersion': 1, 'notes': {k: dict(v) for k, v in notes.items()}},
+                                      {key: result}, note_saves.revision(self.path))
+            return reply, False
 
         return self._change(change)
+
+    def note_versions(self, key):
+        self._check_key(key)
+        with self.lock, self._sidecar():
+            state, data, error = mark_files.read_document(self.path)
+            if state != 'absent' and not (state == 'ok' and isinstance(data, dict)):
+                raise OSError(f'session notes cannot be read: {error or state}')
+            notes = (data or {}).get('notes') or {}
+            return note_saves.versions(self.path.parent / 'recovery', 'session', key,
+                                       (notes.get(key) or {}).get('note') or '', note_saves.revision(self.path))

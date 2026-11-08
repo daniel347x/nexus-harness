@@ -24,6 +24,7 @@ _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 import mark_files
+import note_saves
 import oc_history_settings
 LIMITS = (10, 20, 30, 50, 100)
 DEFAULT_LIMIT = 30
@@ -162,7 +163,7 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Library Recent-roots store with a WSL flock and verified damaged-root preservation before mutations. Optional locked snapshots carry list and revision together for the marks facade; aliases keep their shapes. Notes accept 16000 characters and every noted root stays beyond recent limits. describe resolves metadata outside locks then strictly merges current identities without resurrecting removals; GET never waits for the daemon.,
+#   comment=One Library Recent-roots store under its existing locks: C8 note and removal evidence precedes canonical writes without changing trails metadata devices or use clocks. Locked snapshots serve both aliases and exact versions are queried on demand; every older noted root stays. describe resolves metadata outside locks and never resurrects removals.,
 # ]
 class ViewRoots:
     """Library roots and notes; the existing thread + WSL locks also own marks-facade snapshots."""
@@ -317,7 +318,8 @@ class ViewRoots:
     def apply(self, args, *, snapshot=False):
         """One change from a View page: {schemaVersion 1, op, …} → the list (and, for visit/open, that root's whole
         inner history). Notes accept NOTE_MAX characters; every change preserves older noted roots under the same locks.
-        snapshot pairs the list with its locked file witness without changing the alias shape.
+        Note and remove operations preserve exact displaced words through C8 before the existing publication;
+        equality and retry do not rewrite the document or noted time. snapshot pairs the locked list and witness.
         ValueError for a malformed change; Missing when open or note names a root no longer listed."""
         if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
             raise ValueError('a change needs schemaVersion 1')
@@ -325,7 +327,9 @@ class ViewRoots:
         if op not in OPS:
             raise ValueError('op is visit, open, save, note, remove or limit')
         fields = set(args) - {'schemaVersion', 'op'}
-        if not OPS[op] <= fields or fields - OPS[op] - OPTIONAL.get(op, set()):
+        required = OPS[op] - {'note'} if op == 'note' else OPS[op]
+        optional = note_saves.FIELDS if op == 'note' else OPTIONAL.get(op, set())
+        if not required <= fields or fields - required - optional:
             raise ValueError(op + ' takes exactly ' + ', '.join(sorted(OPS[op] | OPTIONAL.get(op, set()))))
         key = args.get('key')
         if 'key' in OPS[op] and not (isinstance(key, str) and KEY.fullmatch(key)):
@@ -338,9 +342,8 @@ class ViewRoots:
         cursor = args.get('cursor')
         if op == 'save' and not (type(cursor) is int and 0 <= cursor < len(entries)):
             raise ValueError('cursor is an entry of that inner history')
-        note = args.get('note')
-        if op == 'note' and not (isinstance(note, str) and len(note.strip()) <= NOTE_MAX):
-            raise ValueError(f'a note is text of at most {NOTE_MAX} characters')
+        request = note_saves.request('view-roots', 'view:' + key,
+                                    {f: args[f] for f in note_saves.FIELDS if f in args}, normalize=str.strip) if op == 'note' else None
         if op == 'limit' and args['limit'] not in LIMITS:
             raise ValueError('limit is one of ' + ', '.join(map(str, LIMITS)))
         with self.lock, mark_files.locked(self.lock_path):
@@ -350,6 +353,8 @@ class ViewRoots:
             now = self.clock()
             found = next((r for r in data['roots'] if r['key'] == key), None) if key else None
             opened = None
+            note_result = None
+            changed = True
             if op == 'visit':
                 if found:
                     found['entries'][0] = _keep_metadata(found['entries'][0], root)
@@ -376,15 +381,36 @@ class ViewRoots:
             elif op == 'note':
                 if not found:
                     raise Missing('that root is no longer in the list')
-                found['note'] = note.strip()
-                found['noted'] = now
+                note_result = note_saves.save(request, found['note'], self.path.parent / 'recovery')
+                changed = note_result['current'] != found['note']
+                if changed:
+                    found['note'] = note_result['current']
+                    found['noted'] = now
             elif op == 'remove':
+                if found:
+                    request = note_saves.request('view-roots', 'view:' + key, {'note': ''})
+                    note_result = note_saves.save(request, found['note'], self.path.parent / 'recovery')
                 data['roots'] = [r for r in data['roots'] if r['key'] != key]
             else:
                 data['limit'] = args['limit']
             self._keep(data)
             if opened is not None and opened not in data['roots']:
                 opened = None  # a visit can outlive its own eviction only by a race too narrow to matter; say nothing
-            self._write(data)
-            self._cache, self._stamp = data, None
+            if changed:
+                self._write(data)
+                self._cache, self._stamp = data, None
+            if note_result is not None:
+                revision, listed = self._reply(data, opened, snapshot=True)
+                listed = note_saves.attach(listed, {'view:' + key: note_result}, revision)
+                return (revision, listed) if snapshot else listed
             return self._reply(data, opened, snapshot=snapshot)
+
+    def note_versions(self, key):
+        """Query even a removed root's recovery without visiting it or copying damaged canonical bytes."""
+        if not isinstance(key, str) or not KEY.fullmatch(key):
+            raise ValueError('a root key is required')
+        with self.lock, mark_files.locked(self.lock_path):
+            data = self._read(checked=True)
+            found = next((r for r in data['roots'] if r['key'] == key), None)
+            return note_saves.versions(self.path.parent / 'recovery', 'view-roots', 'view:' + key,
+                                       found['note'] if found else '', note_saves.revision(self.path))

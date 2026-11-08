@@ -1176,7 +1176,7 @@ handling; no cross-origin OPTIONS grant; no-store):
   outright. Both views use this one store, with no Cards, live-universe or trim effect and no liveness pruning.
 - `GET /api/session-notes` — `{schemaVersion:1,notes:{"session:KEY":{pinned_at:<epoch seconds>,note:<text>}}}` from
   `SessionNotes` in the Library's `app-marks/session-notes.json`, with its WSL lock. `POST /api/session-notes` takes
-  exactly `{schemaVersion:1,key,note:<text>}`; only `session:` keys are valid; at most 16,000 characters, line breaks
+  `{schemaVersion:1,key,note:<text>}` or the field-only note-save grammar below; only `session:` keys are valid; legacy notes are at most 16,000 characters, line breaks
   kept (CRLF stored as LF), outer whitespace trimmed. An edit keeps the first `pinned_at`; an empty note deletes the
   entry. Same `/m` origin policy as stars; no query or confirmation. No star, Cards, live-universe or trim effect and
   no liveness pruning.
@@ -1195,7 +1195,7 @@ handling; no cross-origin OPTIONS grant; no-store):
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
   `retained`; adding `note:""` to that unstar clears its note and `noted` in the same locked index publication, including
   when already retained. Its saved body, original star time and other metadata stay; this is one request, not two calls.
-  `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
+  `{schemaVersion:1,key,note}` or the field-only note-save grammar below sets the note of an active or a retained entry (legacy multi-line notes have CRLF stored as LF,
   outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred; the entry's
   `noted` is stamped whenever the note's text changes and goes with it). Every index reply (GET and POST) carries `stars`,
   `retainedNotes` and, additively, `retainedNoted`: the retained entries that carry a note, whole index entries as
@@ -1237,10 +1237,10 @@ handling; no cross-origin OPTIONS grant; no-store):
   The second shape, **single-document kinds** (`marks.DocumentKind` over `mark_document.MarkDocument`; contract in the
   marks spec's §16): one permanent Library document per kind, `GET [?rev=R]` answering
   `{schemaVersion:1,kind,revision,entries:{"<entity key>":<value>}}` (or `unchanged`), `POST {schemaVersion:1,set:{"<entity
-  key>":<value>|null}}` (1–100 keys; a value replaces its entry whole, `null` removes it) answering the same; keys from
+   key>":<value>|null}}` (1–100 keys; ordinary values replace their entries, `null` removes them) answering the same; keys from
   the one entity grammar (`marks.ENTITY`: `program:`, `session:`, `item:`, `view:<root key>`). The first is
   **`view-saved`**, View's saved views (`app-marks/view-saved.json`, lock `view-saved.json.lock`): `view:<root key>` →
-  `{entries, cursor, note, device, saved, noted}`, the trail checked as Recent roots checks one, the note ≤ 16,000
+   `{entries, cursor, note, device, saved, noted}`, with field-only note values also accepted; `whole:true` in a submitted value explicitly requests a whole Save again or Undo and is never stored. The trail is checked as Recent roots checks one, the note ≤ 16,000
   characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
   **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
   change to its file, format or lock, answering the same envelope (revision = the legacy file's `mtime_ns-size`; an
@@ -1256,7 +1256,22 @@ handling; no cross-origin OPTIONS grant; no-store):
   through the store's own method. The Programs rows (desktop and phone, live and 📦 History) read and write ★, 📌, 🔖 and
   📝 only through these kinds (`sessions.js` `adoptMarks`, one cadence for all four), and View its Recent roots. The routes
   above (`/api/pins`, `/api/showcase`, `/api/bookmarks`, `/api/session-notes`, `/api/view/roots`) still answer exactly as
-  before, as aliases: a page not yet reloaded still uses them, and `oc.sh human` writes Recent roots' visits.
+   before, as aliases: a page not yet reloaded still uses them, and `oc.sh human` writes Recent roots' visits.
+  Note saves accept `{base?,text,operationId?,retry?}` beside the existing alias key/schema fields, as a marks `set` value,
+  or beside Recent roots' `op:'note',key`. They answer `outcome` (`applied`, `merged` or `keptBoth`), `current`, optional
+  `keptVersionId` and a locked `snapshotRevision`, plus the existing envelope (multi-key sets carry per-key `noteSaves`).
+  Modern `text`/`base` strings are exact, with the existing 16,000-character current-note allowance; legacy `{note}` keeps
+  its normalization (item/session CRLF/CR to LF and outer trim; Recent roots outer trim; saved views exact). Equality
+  writes nothing; an unchanged base applies directly. Otherwise an explicit retry keeps current, while an ordinary
+  divergent or missing-base save preserves displaced words before applying incoming or an unambiguous non-overlap line
+  merge. Overlap, ambiguous alignment, delete versus edit or a merge over the allowance keeps exact versions separately.
+  Recovery uses `app-marks/recovery/<kind>/<sha256(entityKey)>/<percent-encoded operationId>.json` under the existing store
+  lock (`kind`: `item`, `session`, `view-saved`, `view-roots`); missing IDs are server-allocated. It contains exact submitted,
+  displaced and base evidence, never cropped or expired, and never authorizes replay. Publication/read-back failure is
+  reported, even if canonical replacement may have happened. `GET ?key=K&versions=1` on these same aliases or note kinds
+  reads exact distinct versions and `evidence` on demand, with `versionCount` and `snapshotRevision`; no polling or extra
+  per-entry request. K is the existing item/session key, a `view:` entity key for saved views, or the native Recent-root key.
+  Distinct current/submitted/displaced/base strings count once each. Version presentation belongs to the later editor work.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -3759,7 +3774,12 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
-  independent.
+   independent. Note-only saves submit `{text}` and cannot replace a concurrent trail/cursor/device/saved time. Save again,
+   ★ and Undo explicitly submit `whole:true` through the same kind. For an old, untagged whole value on an existing entry,
+   changed note text with carried `saved`/`noted` stamps takes note-only precedence, retaining the newest trail. An old,
+   unreloaded Save again with those identical ambiguous bytes receives that same treatment: the server cannot infer its
+   intent. A missing entry still accepts whole creation/Undo. Removing a saved view or Recent root, and combined item
+   unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
 - Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
   `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
   shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
