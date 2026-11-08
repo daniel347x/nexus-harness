@@ -1226,10 +1226,14 @@ handling; no cross-origin OPTIONS grant; no-store):
   while R matches); `GET ?session=<session key>[&rev=R]` answers the same for a conversation not on screen (the Programs
   rows' unread counts, `marks.js` `peek`; exactly one of `of` and `session`); `POST {schemaVersion:1,session,set:{"<item key>":true|false|null}}` (1–2000 keys of that session,
   `null` removes the entry: Undo; body ≤ 512 KiB) answers the same reply. One Library file per conversation,
-  `app-marks/round-reads/<sha256 of session key>.json`, plus `since.json`, the baseline written once by the first
-  request (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. An unreadable or
-  unparseable file answers a GET 502 (the page keeps its state); a write fails on unreadable bytes and copies
-  unparseable ones aside. No cap, expiry or confirmation; never read by trimming, Cards or the universe.
+  `app-marks/round-reads/<sha256 of session key>.json`, plus `since.json`, the baseline written once on first
+  installation (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. Baseline loss
+  recovers existing last-good or readable preserved evidence, never a recreation-time baseline; genuinely unknown
+  `since` stays `null` with the existing page default. Replies capture entries, baseline and revision together under
+  the existing locks. An unreadable or unparseable shard answers a GET 502 (the page keeps its state); a write fails
+  on unreadable bytes and requires a verified exact copy of malformed or wrong-root bytes before replacement.
+  Copy failure is an I/O failure, not a saved write. Copies have unique `.unreadable-…` names and use the shared
+  fsync/replace/read-back publication discipline. No cap, expiry or confirmation; never read by trimming, Cards or the universe.
   The second shape, **single-document kinds** (`marks.DocumentKind` over `mark_document.MarkDocument`; contract in the
   marks spec's §16): one permanent Library document per kind, `GET [?rev=R]` answering
   `{schemaVersion:1,kind,revision,entries:{"<entity key>":<value>}}` (or `unchanged`), `POST {schemaVersion:1,set:{"<entity
@@ -3688,7 +3692,8 @@ The **inner history**, browser-style:
   the Manager Library, with its lock in WSL `lock_dir`), read and changed by View through the marks layer's `view-roots`
   kind (`opcMarks.kind('view-roots')` over `/api/marks/view-roots`, on marks.js's shared ten-second cadence, so a root
   opened on the other device shows up in an open list; `GET|POST /api/view/roots`, the same store, stays for `oc.sh human`
-  and a page without `marks.js`; `?key=<root key>` also answers that root's whole inner history without a visit, for a
+  and a page without `marks.js`; the marks kind pairs its list and revision under that store's existing locks.
+  `?key=<root key>` also answers that root's whole inner history without a visit, for a
   saved view's ★), most recently used first (shown, or dug into):
   the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); every root with a note stays past that,
   without a count cap. Recency trims only unnoted roots, never notes. Each change is one op (visit, open, save, note,

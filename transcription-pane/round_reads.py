@@ -12,10 +12,13 @@ is in WSL lock_dir. Mutations follow mark_files: the store's thread lock, then t
 A read never copies anything aside: an unreadable or unparseable shard fails it (ReadFailure). A shard is named by the
 SHA-256 of its session key, and only the one a request addresses is ever opened, so Syncthing copies, temp files and
 since.json are never read as one. No cap, expiry or liveness pruning; trimming, Cards and the universe never construct it.
+The baseline is created only on an evidence-free first installation. Loss recovers the existing last-good tuple or
+readable preserved baseline bytes; unknown stays None. Replies hold the existing since and shard flocks together.
 """
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
@@ -42,11 +45,15 @@ def shard_name(session):
     return hashlib.sha256(session.encode('utf-8')).hexdigest() + '.json'
 
 
-def _stamp(path):
-    """A file's change witness (mtime_ns-size); '0' while it is absent or cannot be looked at."""
+def _stamp(path, *, strict=False):
+    """mtime_ns-size, or '0' for absence; locked snapshots propagate other stat errors."""
     try:
         stat = Path(path).stat()
+    except FileNotFoundError:
+        return '0'
     except OSError:
+        if strict:
+            raise
         return '0'
     return f'{stat.st_mtime_ns}-{stat.st_size}'
 
@@ -86,10 +93,10 @@ def _reads(session, data):
 #   id=opc-pane@RoundReads,
 #   slice_labels=opc-pane,opc-rounds,opc-marks,
 #   kind=ast,
-#   comment=The round-reads store (the marks layer's first kind): one Library shard per conversation named by the SHA-256 of its session key, holding only Dan's explicit read/unread entries by reply item key, plus the once-written since baseline. U4 discipline: thread lock then WSL flock, strict fresh read, unparseable copied aside then empty, publish only a change; a GET never copies aside and fails (502) on an unreadable or unparseable shard.,
+#   comment=Explicit read/unread shards in the existing Library with thread + since/shard WSL locks. Damaged shards require verified preservation before replacement; replies capture entries/baseline/revision under those same locks. since recovers last-good or preserved baseline evidence on demand and leaves unknown loss as None, never recreation-now; GET fails on damaged shards without copying them.,
 # ]
 class RoundReads:
-    """{session: {item key: {read, at}}} by explicit tap only, and `since`; shared by every pane tab and device."""
+    """Explicit item marks and their known baseline, with coherent locked replies shared by every pane device."""
 
     def __init__(self, folder=None, lock_dir=None, *, clock=time.time):
         settings = oc_history_settings.load() if folder is None or lock_dir is None else None
@@ -115,30 +122,61 @@ class RoundReads:
         """The shard's change witness, a '.', and since.json's ('0' for an absent file)."""
         return _stamp(self.path(session)) + '.' + _stamp(self.since_path)
 
-    def since(self):
-        """The baseline in epoch seconds, written once (server clock) by the first call that finds it absent or
-        unparseable (copied aside first); None while since.json cannot be read or written, and then nothing is written."""
-        stamp = _stamp(self.since_path)
-        if stamp != '0' and stamp == self._since[0]:
-            return self._since[1]
+    @contextmanager
+    def _baseline(self):
+        """Hold the existing baseline owners through a reply; always take its flock before a shard's."""
+        with self.lock:
+            first = not (self.lock_dir / 'since.lock').exists()
+            with mark_files.locked(self.lock_dir / 'since.lock'):
+                yield self._since_snapshot(first)
+
+    # @beacon[
+    #   id=opc-pane@RoundReads._since_snapshot,
+    #   slice_labels=opc-marks,opc-rounds,
+    #   kind=ast,
+    #   comment=Under the existing baseline locks recover the earliest known last-good/preserved value before restoring since.json; verify damaged bytes before replacement. Only an evidence-free first installation uses the clock; unreadable/unknown loss stays honest without a new store or scan on the healthy path.,
+    # ]
+    def _since_snapshot(self, first):
+        """Return (witness, baseline) under self.lock + since.lock; never advance known evidence on loss."""
         state, data, _ = mark_files.read_document(self.since_path)
+        value = _since_value(data) if state == 'ok' else None
+        stamp = _stamp(self.since_path, strict=value is not None)
+        known = self._since
+        if value is not None and (known[1] is None or value <= known[1]):
+            self._since = (stamp, value)
+            return self._since
+        # Recovery is demand-only. These are the existing copy-aside files, not another baseline store.
+        for saved in self.folder.glob('since.json.unreadable-*'):
+            saved_state, saved_data, _ = mark_files.read_document(saved)
+            saved_value = _since_value(saved_data) if saved_state == 'ok' else None
+            if saved_value is not None and (known[1] is None or saved_value < known[1]):
+                known = (_stamp(saved, strict=True), saved_value)
         if state == 'unreadable':
-            return None
-        if state == 'ok' and _since_value(data) is not None:
-            self._since = (stamp, _since_value(data))
-            return self._since[1]
-        with self.lock, mark_files.locked(self.lock_dir / 'since.lock'):
-            state, data, _ = mark_files.read_document(self.since_path)
-            if state == 'unreadable':
-                return None
-            value = _since_value(data) if state == 'ok' else None
-            if value is None:
-                if state != 'absent':
-                    mark_files.preserve_unreadable(self.since_path)
-                value = self.clock()
-                body = json.dumps({'schemaVersion': SCHEMA, 'since': value}) + '\n'
-                mark_files.publish(self.since_path, body.encode('utf-8'))
-            self._since = (_stamp(self.since_path), value)
+            # Cannot replace bytes we cannot preserve. A known witness still means what it meant before the I/O loss.
+            if known[1] is not None:
+                self._since = known
+            return known if known[1] is not None else (stamp, None)
+        value = known[1]
+        if value is None:
+            try:
+                empty = not any(self.folder.iterdir())
+            except FileNotFoundError:
+                empty = True
+            except OSError:
+                empty = False
+            if state != 'absent' or not first or not empty:
+                return stamp, None
+            value = self.clock()  # Only the first installation, not recovery from damage or disappearance.
+        if state != 'absent':
+            mark_files.preserve_unreadable(self.since_path)
+        body = json.dumps({'schemaVersion': SCHEMA, 'since': value}) + '\n'
+        mark_files.publish(self.since_path, body.encode('utf-8'))
+        self._since = (_stamp(self.since_path, strict=True), value)
+        return self._since
+
+    def since(self):
+        """The first-installation baseline or recovered evidence; None for unknown loss, OSError for failed repair."""
+        with self._baseline() as (_, value):
             return value
 
     def _reply(self, session, since, revision, reads):
@@ -149,24 +187,25 @@ class RoundReads:
         """The GET reply {schemaVersion, kind, session, since, revision, reads}; {…, revision, unchanged: true} while
         `rev` still matches. An absent shard reads as empty; an unreadable or unparseable one raises ReadFailure."""
         self.check_session(session)
-        since = self.since()
         path = self.path(session)
-        revision = self.revision(session)
-        if rev is not None and rev == revision:
-            return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'revision': revision, 'unchanged': True}
-        state, data, error = mark_files.read_document(path)
-        if state == 'absent':
-            reads = {}
-        elif state == 'ok' and _is_shard(path, data):
-            reads = _reads(session, data)
-        else:
-            raise ReadFailure(f'read state cannot be read ({state}): {error or "not this conversation’s document"}')
-        return self._reply(session, since, revision, reads)
+        with self._baseline() as (baseline_revision, since), mark_files.locked(self.lock_path(session)):
+            state, data, error = mark_files.read_document(path)
+            if state == 'absent':
+                reads = {}
+            elif state == 'ok' and _is_shard(path, data):
+                reads = _reads(session, data)
+            else:
+                raise ReadFailure(f'read state cannot be read ({state}): {error or "not this conversation’s document"}')
+            revision = _stamp(path, strict=True) + '.' + baseline_revision
+            if rev is not None and rev == revision:
+                return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'revision': revision, 'unchanged': True}
+            return self._reply(session, since, revision, reads)
 
     def write(self, session, changes):
         """Apply {item key: true | false | null} (null removes the explicit entry: Undo) in one mutation and return
         the GET reply for the new document. 1 to MAX_KEYS keys, each of this session; `at` is the server's time on
-        each changed entry. Unreadable bytes fail it unchanged (OSError)."""
+        each changed entry. Unreadable bytes or failed preservation raise OSError. Baseline and shard witnesses are
+        captured with the entries while the existing baseline and shard locks still hold."""
         self.check_session(session)
         if not isinstance(changes, dict) or not 1 <= len(changes) <= MAX_KEYS:
             raise ValueError(f'set takes 1 to {MAX_KEYS} item keys')
@@ -176,7 +215,7 @@ class RoundReads:
             if value is not None and type(value) is not bool:
                 raise ValueError('each value is true, false or null')
         path = self.path(session)
-        with self.lock, mark_files.locked(self.lock_path(session)):
+        with self._baseline() as (baseline_revision, since), mark_files.locked(self.lock_path(session)):
             state, data, error = mark_files.read_document(path)
             if state == 'unreadable':
                 raise error
@@ -198,4 +237,4 @@ class RoundReads:
                 body = json.dumps({'schemaVersion': SCHEMA, 'session': session, 'reads': reads},
                                   ensure_ascii=False, indent=1) + '\n'
                 mark_files.publish(path, body.encode('utf-8'))
-        return self._reply(session, self.since(), self.revision(session), reads)
+            return self._reply(session, since, _stamp(path, strict=True) + '.' + baseline_revision, reads)

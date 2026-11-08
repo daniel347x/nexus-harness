@@ -365,6 +365,32 @@ class StoreTests(unittest.TestCase):
         again.describe(change('describe', keys=['node:ap:ROOT01']), metadata)
         self.assertEqual(calls, [('node', '[ap:ROOT01]')], 'success is stored; no second read')
 
+    def test_u03_snapshot_is_optional_alias_shape_and_noop_metadata_stays_unchanged(self):
+        revision, visited = self.store.apply(change('visit', key='node:ap:ROOT01', root=node('[ap:ROOT01]')), snapshot=True)
+        stat = self.path.stat()
+        self.assertEqual(revision, f'{stat.st_mtime_ns}-{stat.st_size}')
+        self.assertNotIn('revision', visited)
+        self.assertEqual(self.store.read('node:ap:ROOT01'), visited)
+        self.assertEqual(self.store.read('node:ap:ROOT01', snapshot=True), (revision, visited))
+        revision, described = self.store.describe(change('describe', keys=['node:ap:ROOT01']),
+                                                  lambda *_: ('New name', 'Description'), snapshot=True)
+        before = self.path.read_bytes()
+        self.assertEqual(self.store.describe(change('describe', keys=['node:ap:ROOT01']),
+                                             lambda *_: self.fail('already enriched'), snapshot=True),
+                         (revision, described))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_u03_snapshot_get_failure_retains_last_good_cache_and_never_copies(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        good = self.store.read(snapshot=True)
+        cache = self.store._cache
+        self.path.write_bytes(b'["wrong root words"]')
+        with self.assertRaises(OSError):
+            self.store.read(snapshot=True)
+        self.assertIs(self.store._cache, cache)
+        self.assertEqual(list(self.path.parent.glob(self.path.name + '.unreadable-*')), [])
+        self.assertTrue(good[1]['roots'])
+
     def test_metadata_targets_node_uuid_dock_group_estate_and_other_parcels(self):
         uuid = '3f3754e2-1111-4222-8333-444455556666'
         pick = lambda value, kind='parcel': {'selection': {'value': value, 'kind': kind}}
