@@ -2696,8 +2696,9 @@ If a write or its read-back fails, the complete new record stays in this page's 
 Replacing that memory-only tuple does not drop the only full original or an unresolved parked result; those words stay
 in this page's Recovery until a verified owner holds them, including when a later write succeeds, and the next input or
 Save can verify them. Putting that original into the current box with Undo or Recovery, then correcting the wording,
-is not itself a verified transfer: Escape and reopen in the same page still show the exact original, and the next
-input or Save can verify it. Existing input/Save opportunities retry; Save is never refused because local storage failed. Escape still closes and
+is not itself a verified transfer, and neither is another record's editable unverified current copy. Undo, then
+Recovery on the retained original and on the other current copy, corrections of both, Escape and reopen in the same
+page still show the exact original, and the next input or Save can verify it without dropping the corrected words. Existing input/Save opportunities retry; Save is never refused because local storage failed. Escape still closes and
 names memory-only recovery honestly. A reload or process loss cannot recover words for which every durable write failed.
 Desktop and phone origins recover independently; this is not synchronization. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
 entry, a whole read's 📝/✎ close that full view) runs once Save has succeeded, never on Cancel, Escape or a failure.
@@ -5011,7 +5012,7 @@ read started before the save unable to bring the old note back, nor one sent whi
 clearing it) and RA&S's outline on the session row (a dim line for a first note, through a redraw, the done cue, a failure). `note-editor` checks the window
  alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close;
  owned recovery adds scheduled two-owner Save/Cancel and exact-delete interleavings, explicit Restore followed by a
- newer source version, legacy own-base restoration, late Save/background acknowledgements after replacement, acknowledgement-before-input after close/reopen, never-durable original and parked replacement through a later successful write, using that never-durable original through Undo or Recovery and correcting it before storage returns, pane
+ newer source version, legacy own-base restoration, late Save/background acknowledgements after replacement, acknowledgement-before-input after close/reopen, never-durable original and parked replacement through a later successful write, using that never-durable original through Undo or Recovery and correcting it before storage returns, successive Recovery use of the retained original and the other current copy before either correction, pane
  reload and view changes, durable pre-transform originals/parked results, honest quota failure and independent origins.
  The Node `edit-records.test.cjs` also faults read-back, order-index races/orphan discovery, immutable tuple publication,
  failed adoption, opaque identity delimiters, exact witnesses and protected retirement; old-editor behavioral failures

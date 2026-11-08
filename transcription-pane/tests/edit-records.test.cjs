@@ -294,6 +294,48 @@ test('U06 W2 never-durable original survives use as current text, a correction a
   assert.ok(A.read().some(entry => entry.record.text === corrected + ' kept'), 'the correction was dropped to keep the original');
 });
 
+test('U06 W2 never-durable original survives successive Recovery holders before its first verified transfer', () => {
+  const original = 'Full dictated original with alpha detail\n ';
+  const firstCorrection = 'Full dictated original with corrected detail\n ';
+  const secondCorrection = 'Full dictated original with second correction detail\n ';
+  const holds = (entry, text) => [entry.record.text, entry.record.original, entry.record.parked].includes(text);
+  const f = fixture();
+  f.storage.fail();
+  const A = f.owner('A');
+  const dictated = A.begin(fields(original));
+  assert.equal(dictated.outcome, 'memoryOnly');
+  assert.equal(records(f.storage).length, 0, 'the original was durable before the failing transform');
+  const transformed = A.transition(dictated.record.id, { text: 'R1 transformed words', original });
+  const undone = A.transition(transformed.record.id, { text: original, original: 'R1 transformed words' });
+  assert.equal(undone.record.text, original);
+  const retained = A.read({ key: 'session:fixture' }).find(entry => entry.record.id !== undone.record.id && entry.record.original === original);
+  assert.ok(retained, 'Undo did not retain the snapshot whose original Recovery can use');
+  const used = A.transition(retained.record.id, { text: original, original: retained.record.text });
+  assert.equal(used.record.text, original);
+  assert.equal(used.witness, null);
+  const corrected = A.transition(used.record.id, { text: firstCorrection });
+  assert.equal(corrected.record.text, firstCorrection);
+  const other = A.read().find(entry => entry.record.id !== corrected.record.id && entry.record.text === original);
+  assert.ok(other, 'the other exact current copy was not still recoverable before it was corrected');
+  const restored = A.transition(other.record.id, { text: secondCorrection });
+  assert.equal(restored.record.text, secondCorrection);
+  const after = A.read({ key: 'session:fixture' });
+  assert.ok(after.some(entry => holds(entry, original)), 'successive Recovery use erased the only full original before verification');
+  assert.ok(after.some(entry => entry.record.text === firstCorrection), 'the first correction was dropped to keep the original');
+  assert.ok(after.some(entry => entry.record.text === secondCorrection), 'the second correction was dropped to keep the original');
+  assert.equal(records(f.storage).length, 0, 'a durable owner appeared while writes were still failing');
+  f.storage.recover();
+  const verified = A.transition(restored.record.id, { text: secondCorrection + ' kept' });
+  assert.equal(verified.outcome, 'kept');
+  const durable = A.read().find(entry => holds(entry, original));
+  assert.ok(durable && durable.outcome === 'kept', 'input did not establish verified recovery for the only full original');
+  assert.equal(f.storage.getItem(durable.witness.key), durable.witness.value);
+  assert.ok([JSON.parse(durable.witness.value).text, JSON.parse(durable.witness.value).original, JSON.parse(durable.witness.value).parked].includes(original));
+  const verifiedRead = A.read();
+  assert.ok(verifiedRead.some(entry => entry.record.text === secondCorrection + ' kept'), 'the later correction was dropped to keep the original');
+  assert.ok(verifiedRead.some(entry => entry.record.text === firstCorrection), 'the earlier correction was dropped when storage returned');
+});
+
 test('U06 W2 unresolved parked words survive a later successful write that introduces a different parked result', () => {
   const f = fixture();
   f.storage.fail();
