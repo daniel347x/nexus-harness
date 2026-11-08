@@ -55,6 +55,7 @@ const CONTEXT_PROFILE_DATA = [
   { "name": "Gemini 3.8", "match": "gemini-3\\.8", "handoff": 0.60, "land_by": 0.65 },
   { "name": "GLM-5.3", "match": "glm-5\\.3", "handoff": 0.60, "land_by": 0.65 },
   { "name": "Kimi K3", "match": "kimi-k3", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Kimi K3.1 Pro (Kimi Code plan)", "match": "k3\\.1-pro", "handoff": 0.60, "land_by": 0.65 },
   { "name": "Qwen 3.8 Max", "match": "qwen3\\.8", "handoff": 0.60, "land_by": 0.65 },
   { "name": "fallback (a model with no row of its own)", "match": ".*", "handoff": 0.60, "land_by": 0.65, "fallback": true }
 ]

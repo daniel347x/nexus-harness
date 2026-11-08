@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """oc_payload_proxy.py — the PAYLOAD EXTENSION FOR OPENCODE: a local, transparent, rewriting proxy
-between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot). Stdlib only (runs
+between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot, Kimi Code). Stdlib only (runs
 on WSL's python3). Docs: [ap:NN279Q] (this proxy) ·
 [ap:MCC7MG] (the package manager it serves). ⚠️ When something misbehaves, check Dan's TypingMind Payload Extension
 (docs + source) first — it has solved the same class of problems (key order, cache hygiene, headers, keep-alive).
@@ -15,8 +15,9 @@ breakpoints, sizes, key order) is logged, so no more guessing at what OpenCode s
 Wire-up: each provider's V2 `settings.baseURL` in config/opencode.json (installed by the restart script) points here.
 Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
 prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
-…/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1). Headers (API keys etc.)
-pass through untouched; responses, including SSE streams, are relayed byte-for-byte.
+…/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1, kimi-code-plan-global →
+…/kimi/coding/v1). Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
+streams, are relayed byte-for-byte.
 
 REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): native core/src/session/runner/retry.ts allows
 10 retries, 2 s exponential with jitter and a 10 s per-gap cap, Retry-After up to 15 min, at most 3 timeout retries.
@@ -26,6 +27,12 @@ relayed, is retried with exponential backoff (5 s, doubling, each wait capped at
 retry-after / retry-after-ms honoured). Only after the last retry does the error reach OpenCode. Safe because no byte
 has been sent to the client yet; the request body is buffered. OpenCode's headerTimeout must exceed the total backoff
 (config/opencode.json sets one hour for every provider). If OpenCode hangs up mid-wait, the retries stop.
+KIMI CODE (route `kimi`, Dan's subscription) is the one exception: its 429 body is read first (kimi_429_kind). Only
+Moonshot's two transient 429s ("We're receiving too many requests", "The engine is currently overloaded") and its 5xx
+are retried, on a short budget (`route_max_retries`, 5 retries ≈ 2.5 min); a refused connection keeps the full one.
+Every other Kimi 429 — the risk-control "concurrent request limit" (Dan's stop sign), a used-up quota, anything
+unrecognized — is passed to OpenCode at once, unchanged but for an added `x-should-retry: false`, so OpenCode does not
+retry it either and the seat's fallback takes over; nobody hammers an account under review.
 Exact exchange/attempt retry state and relay-ending facts are served at GET /_proxy/status[?session=ses_…], with a
 legacy sessions retry projection. The sole relay hands already-forwarded bytes off to stream_observation.py for
 Responses accounting and exact native-event observation. Observation never owns or controls a model connection.
@@ -70,8 +77,10 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
   fold_effort_updates (on) OpenAI /v1/responses: remove OpenCode V2's `configuration_update` input items (a mid-session
                       thinking-level change, which the ChatGPT plan rejects with a 400 that breaks the session for good)
                       and set the top-level reasoning.effort to the last one's level (transform_responses_body).
-  retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses}: the
-                      429 backoff above. features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
+  retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses,
+                      route_max_retries}: the 429 backoff above; route_max_retries caps the retries of an upstream
+                      status per route (default {"kimi": 5}). features.json may override any key (e.g.
+                      {"retry": {"max_retries": 12}}).
 
 Never modifies a body it cannot parse; on any transform error the ORIGINAL bytes are forwarded. If the proxy
 is down, Anthropic calls fail loudly in OpenCode (connection refused) — nothing silent.
@@ -82,7 +91,7 @@ Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.a
 """
 from __future__ import annotations
 
-import argparse, array, email.utils, errno, hashlib, json, os, select, signal, socket, ssl, struct, sys, threading, time
+import argparse, array, email.utils, errno, hashlib, json, os, select, signal, socket, ssl, struct, sys, threading, time, zlib
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -98,7 +107,8 @@ DUMP_DIR = STATE_DIR / "dumps"
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
-                  "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529]}
+                  "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529],
+                  "route_max_retries": {"kimi": 5}}
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
             "conductor_cache_ttl": "1h",
             "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
@@ -138,9 +148,16 @@ ROUTES = {
     "google": "https://generativelanguage.googleapis.com",
     "xai": "https://api.x.ai",
     "moonshotai": "https://api.moonshot.ai",
+    "kimi": "https://api.kimi.ai",           # Kimi Code (provider kimi-code-plan-global), Dan's subscription
 }
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
+
+# Kimi Code's 429s (its Error Reference, read 2026-11-08): only these two are transient. The rest are account-side:
+# the risk-control "You've reached your concurrent request limit" and the quota / credit / Extra Usage limits.
+KIMI_TRANSIENT_429 = ("receiving too many requests", "engine is currently overloaded")
+KIMI_RISK_CONTROL_429 = "concurrent request limit"
+KIMI_429_PEEK = 65536          # an error body is small; the rest, if any, is still relayed
 
 
 def route(path: str) -> tuple[str, str, str]:
@@ -177,6 +194,49 @@ def parse_retry_after(headers) -> float | None:
     except Exception:  # noqa: BLE001
         return None
     return None
+
+
+# @beacon[
+#   id=opc@kimi_429_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Kimi Code's 429 rule: only Moonshot's two transient 429s are retried (short budget); the risk-control concurrent-request limit (Dan's stop sign) and every quota or unrecognized 429 pass to OpenCode at once with x-should-retry false.,
+# ]
+def kimi_429_kind(body: bytes, encoding: str | None) -> str:
+    """Classify a Kimi Code 429 by its message: 'transient' (retry), 'risk_control' (the concurrent request limit:
+    Dan's stop sign), 'account_limit' (quota, credit or Extra Usage, or a message we don't know) or 'unreadable'
+    (no body, or one we cannot decode). Only 'transient' is retried; the stop sign wins over everything else."""
+    enc = (encoding or "").strip().lower()
+    try:
+        if enc in ("", "identity"):
+            raw = body
+        elif enc in ("gzip", "x-gzip"):
+            raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body)   # tolerates a body cut at the peek
+        elif enc == "deflate":
+            raw = zlib.decompressobj(zlib.MAX_WBITS if body[:1] == b"\x78" else -zlib.MAX_WBITS).decompress(body)
+        else:
+            raw = b""                                                       # br / zstd: not in the stdlib
+        text = raw.decode("utf-8", "replace").lower()
+    except Exception:  # noqa: BLE001  (a corrupt body)
+        text = ""
+    if KIMI_RISK_CONTROL_429 in text:
+        return "risk_control"
+    if any(k in text for k in KIMI_TRANSIENT_429):
+        return "transient"
+    return "account_limit" if text.strip() else "unreadable"
+
+
+class _Prefixed:
+    """A response body whose first bytes were already read (to classify it): those first, then the rest."""
+
+    def __init__(self, head: bytes, resp):
+        self.head, self.resp = head, resp
+
+    def read1(self, n: int) -> bytes:
+        if self.head:
+            out, self.head = self.head, b""
+            return out
+        return self.resp.read1(n) if hasattr(self.resp, "read1") else self.resp.read(n)
 
 
 # ------------------------------------------------------------------------------------ retry state (for oc_seat wait)
@@ -352,7 +412,7 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress.,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi route a non-transient 429 is relayed at once with x-should-retry false (kimi_429_kind).,
 # ]
 class Relay(BaseHTTPRequestHandler):
     """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""
@@ -422,8 +482,9 @@ class Relay(BaseHTTPRequestHandler):
         cfg = FEATURES["retry"]
         retryable = set(int(s) for s in cfg.get("statuses") or [])
         max_retries = int(cfg.get("max_retries", 0)) if cfg.get("enabled") else 0
+        status_retries = min(max_retries, int((cfg.get("route_max_retries") or {}).get(name, max_retries)))
         conn_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
-        status = None; attempt = 0; conn = None; history: list = []
+        status = None; attempt = 0; conn = None; history: list = []; head = b""; stop = None
         edge = "connect"; upstream_eof = False; terminator_written = False
         try:
             while True:
@@ -431,7 +492,7 @@ class Relay(BaseHTTPRequestHandler):
                 witness.attempt(attempt)
                 conn = conn_cls(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S,
                                 **({"context": ssl.create_default_context()} if upstream.scheme == "https" else {}))
-                err = None; resp = None
+                err = None; resp = None; head = b""; stop = None
                 try:
                     conn.request(self.command, up_path, body=body or None, headers=headers)
                     resp = conn.getresponse()
@@ -440,19 +501,26 @@ class Relay(BaseHTTPRequestHandler):
                 code = resp.status if resp is not None else None
                 if resp is not None:
                     witness.response(code, resp.getheaders())
-                failed = err is not None or code in retryable
-                if failed and attempt <= max_retries:
+                if name == "kimi" and code == 429:
+                    head = resp.read(KIMI_429_PEEK)
+                    kind = kimi_429_kind(head, dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding"))
+                    summary["kimi_429"] = kind
+                    if kind != "transient":
+                        stop = kind
+                failed = err is not None or (code in retryable and stop is None)
+                if failed and attempt <= (max_retries if err is not None else status_retries):
                     retry_after = parse_retry_after(resp.getheaders()) if resp is not None else None
                     detail = repr(err) if err is not None else (resp.read(2000).decode("utf-8", "replace") if resp else "")
                     conn.close()
                     wait = backoff_s(attempt, cfg, retry_after)
+                    limit = max_retries if err is not None else status_retries
                     history.append({"status": code, "error": repr(err) if err else None, "wait_s": round(wait, 1),
                                     "exchange_id": witness.base["exchange_id"], "proxy_attempt": attempt})
                     set_state(witness, phase="backoff", route=name, model=summary.get("model"), attempt=attempt,
-                              max_retries=max_retries, last_status=code, last_error=(type(err).__name__ if err else "upstream_status"),
+                              max_retries=limit, last_status=code, last_error=(type(err).__name__ if err else "upstream_status"),
                               next_try_at=time.time() + wait, started_at=t0)
                     print(f"[proxy] {name} {summary.get('model')} session={sess} → {code or repr(err)}; retry "
-                          f"{attempt}/{max_retries} in {wait:.0f}s", flush=True)
+                          f"{attempt}/{limit} in {wait:.0f}s", flush=True)
                     deadline = time.time() + wait
                     while time.time() < deadline:
                         if self._client_gone():
@@ -468,20 +536,27 @@ class Relay(BaseHTTPRequestHandler):
             status = resp.status
             if history:
                 set_state(witness, phase=("recovered" if status not in retryable else "gave_up"), route=name,
-                          model=summary.get("model"), attempt=attempt, max_retries=max_retries,
+                          model=summary.get("model"), attempt=attempt, max_retries=status_retries,
                           last_status=status, next_try_at=None)
+            if stop:
+                print(f"[proxy] {name} {summary.get('model')} session={sess} → 429 {stop}"
+                      f"{' (concurrent request limit: RISK CONTROL, Dan’s stop sign)' if stop == 'risk_control' else ''}; "
+                      f"passed to OpenCode at once, not retried (x-should-retry: false)", flush=True)
+            reader = _Prefixed(head, resp) if head else resp
             edge = "headers"
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
-                if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
+                if k.lower() in HOP_BY_HOP or k.lower() == "content-length" or (stop and k.lower() == "x-should-retry"):
                     continue
                 self.send_header(k, v)
+            if stop:
+                self.send_header("x-should-retry", "false")     # OpenCode's own retry honours it (AIError.isRetryable)
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self.end_headers()
             while True:
                 edge = "read"
-                chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)   # as data arrives → SSE flows
+                chunk = reader.read1(65536) if hasattr(reader, "read1") else reader.read(4096)   # as data arrives → SSE flows
                 if not chunk:
                     upstream_eof = True
                     break

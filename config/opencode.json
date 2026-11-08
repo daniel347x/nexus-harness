@@ -89,6 +89,13 @@
         "chunkTimeout": 3600000
       }
     },
+    "kimi-code-plan-global": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/kimi/coding/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
     "openrouter": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/openrouter/api/v1",
