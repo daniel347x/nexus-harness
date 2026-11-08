@@ -20,6 +20,127 @@ import oc_view
 import workflowy_invocation as I
 
 
+# @beacon[
+#   id=observer-budget-real@native-observation,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Records delegated real adapter initialize reopen and send attempts under one inherited observer cap without changing transport replies or framing; native callers supply their private endpoint and independent accepted work.,
+# ]
+async def observe_recovery(factory, handle, cap, *, client=None, initialize=False):
+    """Observe actual adapter owners; no outer timeout or replacement response.
+
+    A supplied client is already open on the old native generation. Otherwise
+    the actual context manager owns initialization and session cleanup. This
+    helper records facts only; the existing observer signal remains unchanged.
+    """
+    wf = client or factory()
+    rows, originals = [], {}
+    for name in ('_open_once', '_reopen', '_send_tool'):
+        original = getattr(wf, name)
+        originals[name] = original
+
+        async def delegated(*args, _name=name, _original=original, **kwargs):
+            budget = I.current_observation_budget()
+            row = {'owner': _name, 'started': time.monotonic(),
+                   'deadline': budget.deadline if budget else None}
+            if _name == '_send_tool':
+                row.update(family=args[0], arguments=args[1])
+            rows.append(row)
+            try:
+                value = await _original(*args, **kwargs)
+                if _name == '_send_tool':
+                    row['reply'] = I.as_dict(value)
+                return value
+            except BaseException as error:
+                row.update(error_type=type(error).__name__, error=str(error))
+                raise
+            finally:
+                row['completed'] = time.monotonic()
+
+        setattr(wf, name, delegated)
+    started = time.monotonic()
+    budget = I.ObservationBudget(started + cap)
+    prior = I.current_observation_budget()
+    outcome, value = None, None
+    try:
+        with I.observer_recovery_budget(budget):
+            # Nest deliberately under the same absolute deadline, not cap + cap.
+            with I.observer_recovery_budget(I.current_observation_budget()):
+                if client is None:
+                    async with wf:
+                        value = await wf.read_note_text(handle)
+                elif initialize:
+                    await I.connect_with_retry(wf._open_once)
+                else:
+                    value = await wf.read_note_text(handle)
+        outcome = 'returned'
+    except I.ObservationBudgetExpired:
+        outcome = 'observer-expired'
+    finally:
+        for name, original in originals.items():
+            setattr(wf, name, original)
+    return {'cap_s': cap, 'started': started, 'deadline': budget.deadline,
+            'elapsed_s': time.monotonic() - started, 'outcome': outcome,
+            'value': value, 'attempts': rows,
+            'context_restored': I.current_observation_budget() is prior}
+
+
+def socket_observation(handle, cap):
+    """The real watch/read_socket consumer; holders are explicitly inert here."""
+    lines = []
+    started = time.monotonic()
+    prior = I.current_observation_budget()
+    code = W.watch(handle, cap, read=lambda: W.read_socket(handle), holders=lambda: [], out=lines.append)
+    return {'exit': code, 'lines': lines, 'elapsed_s': time.monotonic() - started,
+            'context_restored': I.current_observation_budget() is prior,
+            'holders': 'Inert empty fixture, not a native host observation'}
+
+
+def verify_native_observers(record):
+    """Require real refusals/reopens and UNKNOWN separately from work/exit proof."""
+    socket = record['socket']
+    assert socket['exit'] == 5 and 'UNKNOWN' in '\n'.join(socket['lines'])
+    assert 'call `' in '\n'.join(socket['lines']) and socket['context_restored']
+    assert record['accepted_work_still_held']
+    for phase in ('drain', 'outage'):
+        for kind, row in record[phase].items():
+            assert row['outcome'] == 'observer-expired', (phase, kind, row)
+            assert row['context_restored'] and row['elapsed_s'] >= row['cap_s']
+            assert row['attempts'] and all(item['deadline'] == row['deadline'] for item in row['attempts'])
+            # Finite in-flight setup can finish after cap; no NEW attempt may start.
+            assert all(item['started'] < row['deadline'] for item in row['attempts'])
+            if phase == 'drain':
+                assert any(I.tool_error(item.get('reply')).get('code') == 'restarting'
+                           for item in row['attempts'])
+            else:
+                assert any(item['owner'] == '_open_once' and item.get('error_type')
+                           for item in row['attempts']), (kind, row)
+                if kind.endswith('-reopen'):
+                    assert any(item['owner'] == '_reopen' for item in row['attempts'])
+    assert record['unbounded']['context_unbounded']
+    assert record['unbounded']['answer'] and record['unbounded']['completed_after_expiry']
+    assert record['outage_witness']['connection_refused']
+    return record
+
+
+@pytest.mark.parametrize('kind', ['http', 'sdk'])
+def test_recorded_adapter_observation_expires_without_replacing_transport(monkeypatch, kind):
+    """Replay construction for the native recorder, not native drain evidence."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'private-fixture')
+    factory = oc_common.WorkflowyHTTP if kind == 'http' else lambda: oc_view.Workflowy(lightweight=True)
+    with private_peer('socket') as (url, state):
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
+        row = asyncio.run(observe_recovery(factory, 'private-root', .3))
+        assert row['outcome'] == 'observer-expired' and row['context_restored']
+        assert row['elapsed_s'] >= row['cap_s']
+        assert all(item['deadline'] == row['deadline'] and item['started'] < row['deadline']
+                   for item in row['attempts'])
+        assert sum(item['owner'] == '_send_tool' for item in row['attempts']) == 1
+        assert state['faulted'] and state['launches'] == 0
+        assert I.current_observation_budget() is None
+
+
 @contextmanager
 def private_peer(surface):
     state = {"refuse_until": 0, "faulted": False, "requests": [], "initializes": 0, "refusals": 0,
