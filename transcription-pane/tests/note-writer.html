@@ -249,8 +249,8 @@
     // test_note_writer.py reaches the real Handler and writer for each init witness; here only HTTP is inert.
     E.configure({sheet:true});context=()=>json(200,ctx);
     for(const witness of ['missing','null','API key','unknown']){
-      openItem('My exact words\n\nAccepted block A\n\n---\n\nAccepted block B');
-      const before=box().value,n=writes.length;type(before);tap($('.opc-note-write'));await writesReach(n+1);
+      openItem('Saved note before my edits');
+      const before='My exact words\n\nAccepted block A\n\n---\n\nAccepted block B',n=writes.length;type(before);tap($('.opc-note-write'));await writesReach(n+1);
       reply(null,502,{schemaVersion:1,status:'route',error:'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'});await sleep(10);
       check('phone '+witness+' route error: no output picker or save, exact note and accepted blocks stay editable and saved as a device draft',editor().dataset.layout==='sheet'&&box().value===before&&!box().readOnly&&
         !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'{}').text===before);

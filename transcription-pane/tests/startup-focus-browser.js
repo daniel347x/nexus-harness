@@ -95,15 +95,20 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
         const button = e.d.getElementById('send-btn'); button.disabled = false; button.focus(); button.click();
         await until(() => e.probe.requests.some(r => r.url === '/api/send') && !e.state.sending, 'ordinary Send');
         record('ordinary Send returns focus after its own button disable, without a new choice', e.d.activeElement === e.main && e.main.value === ''); e.frame.remove(); });
-      await attempt('ordinary Refine button', async () => { const e = await boot({saved: false}); e.w.localStorage.setItem('pane_claude_no_context_v1', 'true');
+      await attempt('ordinary Refine button', async () => { const e = await boot({saved: false}), omit = e.d.getElementById('native-no-context'); omit.checked = true; omit.dispatchEvent(new e.w.Event('change', {bubbles: true}));
         const button = e.d.getElementById('refine-btn'); button.focus(); button.click(); await until(() => e.probe.models.length === 1, 'ordinary Refine');
         e.probe.models[0]('Cleaned words.'); await until(() => e.main.value === 'Cleaned words.', 'Refine result');
         record('ordinary Refine returns focus after replacing its own button, without a new choice', e.d.activeElement === e.main); e.frame.remove(); });
       await attempt('new deliberate focus', async () => { const e = await boot(), input = e.d.createElement('input'); e.d.body.append(input); input.focus(); input.value = 'settings'; input.setSelectionRange(3, 3); await e.finish();
         input.ownerDocument.execCommand('insertText', false, 'X'); record('a newer uncovered deliberate input keeps its focus, text and caret', e.d.activeElement === input && input.value === 'setXtings' && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
       await attempt('two independent tabs', async () => { const a = await boot(), b = await boot(), ba = await open(a, 'reply'), bb = await open(b, 'reply');
-        ba.value = 'A words'; bb.value = 'B words'; ba.setSelectionRange(1, 1); bb.setSelectionRange(2, 2); await b.finish(); await a.finish();
-        record('two independent editor pages retain their own Reply focus and carets in reversed completion order', a.d.activeElement === ba && b.d.activeElement === bb && ba.selectionStart === 1 && bb.selectionStart === 2 && a.main.value === 'MAIN WORDS KEPT' && b.main.value === 'MAIN WORDS KEPT'); a.frame.remove(); b.frame.remove(); });
+        ba.value = 'A words'; ba.dispatchEvent(new a.w.Event('input', {bubbles: true})); ba.setSelectionRange(1, 1);
+        bb.value = 'B words'; bb.dispatchEvent(new b.w.Event('input', {bubbles: true})); bb.focus(); bb.setSelectionRange(2, 2);
+        let lateA = 0, lateB = 0; a.main.addEventListener('focus', () => lateA++); b.main.addEventListener('focus', () => lateB++);
+        const before = {a: observe(a, ba), b: observe(b, bb)}; await b.finish(); await a.finish();
+        record('two independent editor pages retain their own Reply carets; neither late main focuses and the chosen page keeps focus in reversed completion order',
+          lateA === 0 && lateB === 0 && b.d.activeElement === bb && ba.value === 'A words' && bb.value === 'B words' && ba.selectionStart === 1 && bb.selectionStart === 2 && a.main.value === 'MAIN WORDS KEPT' && b.main.value === 'MAIN WORDS KEPT',
+          {before, after: {a: observe(a, ba), b: observe(b, bb)}, lateA, lateB}); a.frame.remove(); b.frame.remove(); });
       await attempt('renewal', async () => { const old = await boot(); old.frame.remove(); const e = await boot(), box = await open(e, 'reply'); box.value = 'renewed words'; box.setSelectionRange(3, 3);
         old.probe.held[0].release('generation'); await e.finish(); record('a replacement pane keeps its visible Reply and words when the retired validation returns', e.d.activeElement === box && box.value === 'renewed words' && box.selectionStart === 3 && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
     } else {
