@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from runon_detector import RunOnDetector, apply_replacements, main, protected_mask, validate_spaces
+from runon_detector import RunOnDetector, apply_replacements, main, merge_full_field, protected_mask, validate_spaces
 
 
 @pytest.fixture
@@ -323,3 +323,48 @@ def test_cli_clean_is_silent_and_hits_are_not_refusals(tmp_path, capsys):
     note.write_text("Paused at20:51:35.")
     assert main([str(note), "--vocabulary", str(vocabulary)]) == 0
     assert json.loads(capsys.readouterr().out)["triggered"] is True
+
+
+# The ordinary-Sol whole-field repair gate: inserted ASCII spaces only, kept in prose,
+# dropped inside hard atoms; any other change refuses the repair.
+@pytest.mark.parametrize("original,repaired,expected", [
+    ("Theconductorreportsays theunitlanded.", "The conductor report says the unit landed.", "The conductor report says the unit landed."),
+    ("Briefs/Navigators/ConductorReports/U02", "Briefs / Navigators / Conductor Reports / U02", "Briefs / Navigators / Conductor Reports / U02"),
+    ("Purposeunderstood:preservetheexactwords", "Purpose understood: preserve the exact words", "Purpose understood: preserve the exact words"),
+    ("ran at20:51:35 on main2fad9b4", "ran at 20:51:35 on main 2fad9b4", "ran at 20:51:35 on main 2fad9b4"),
+    ("follow to-do[ap:MC2MWN] now", "follow to-do [ap:MC 2MWN] now", "follow to-do [ap:MC2MWN] now"),
+    ("see /mnt/e/repo/file.py and ses_e5304fe9", "see /mnt/e/re po/file.py and ses_e530 4fe9", "see /mnt/e/repo/file.py and ses_e5304fe9"),
+    ("id 3f3754e2-1234-5678-9abc-def012345678 ok", "id 3f3754e2-1234-5678-9abc-def 012345678 ok", "id 3f3754e2-1234-5678-9abc-def012345678 ok"),
+    ("```python\nnextstep = 1\n```", "```python\nnext step = 1\n```", "```python\nnextstep = 1\n```"),
+    ("```yaml\nnext_step: theunitlanded\n```", "```yaml\nnext_step: the unit landed\n```", "```yaml\nnext_step: the unit landed\n```"),
+    ("closedFrontier: theunitlanded", "closed Frontier: the unit landed", "closedFrontier: the unit landed"),
+    ("a **bold**word", "a ** bold** word", "a **bold**word"),  # Markdown markers stay exact, both flanks
+    ("keep  spacing", "keep   spacing", "keep  spacing"),
+])
+def test_whole_field_gate_keeps_prose_spaces_and_drops_atom_interiors(original, repaired, expected):
+    merged = merge_full_field(original, repaired)
+    assert merged is not None
+    assert merged["text"] == expected
+
+
+@pytest.mark.parametrize("original,repaired", [
+    ("Plain text", "Plain text!"),
+    ("Plain text\n", "Plain text"),
+    ("glued words", "Glued words"),
+    ("a b", "ab"),
+    ("text", "```\ntext\n```"),
+    ("text", None),
+])
+def test_whole_field_gate_refuses_any_non_space_change(original, repaired):
+    assert merge_full_field(original, repaired) is None
+
+
+def test_whole_field_bridge_keeps_each_original_when_refused(capsys, monkeypatch, tmp_path):
+    vocabulary = tmp_path / "words.json"
+    vocabulary.write_text(json.dumps({"the": 20}))
+    request = {"full": [["theunit landed", "the unit landed"], ["keep", "kept"]]}
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(request)))
+    assert main(["--bridge", "--vocabulary", str(vocabulary)]) == 0
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert results[0] == {"valid": True, "text": "the unit landed", "inserted": 1, "dropped": 0}
+    assert results[1] == {"valid": False, "text": "keep", "inserted": 0, "dropped": 0}
