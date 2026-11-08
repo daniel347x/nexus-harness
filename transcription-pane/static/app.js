@@ -1448,9 +1448,9 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. When RA&S passes a holder, the focus captured after the synchronous button replacement is recorded there so the following Send does not recapture a newer field. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
-async function refine(mode, passage) {
+async function refine(mode, passage, chainFocus) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
@@ -1481,6 +1481,7 @@ async function refine(mode, passage) {
     showRefineRunning(ctrl);
   }
   const focused = document.activeElement; // replacing the Refine button may itself have blurred it
+  if (chainFocus) chainFocus.element = focused; // RA&S's later Send keeps this witness; a completion is not a new choice
   const t0 = Date.now();
   let doneLabel = null, outcome = 'failed';
   try {
@@ -1573,7 +1574,7 @@ function showCost(cost, estimated, ms, cache) {
 //   id=opc-pane@showRefineView,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Read the current whole/budgeted context as Refine would (not an older cached selection), then show chat/draft surroundings or the exact Full prompt from refineRequest; open at the end and send nothing.,
+//   comment=Read the current whole/budgeted context as Refine would (not an older cached selection), then show chat/draft surroundings or the exact Full prompt from refineRequest; open at the end and send nothing. If Reply or either note host covers the page when that read finishes, the native modal is not published, so its implicit focus cannot take the newer editor. Uncovered View still opens, including a missing context.,
 // ]
 async function showRefineView() {
   const ctx = await refreshContext(false);
@@ -1581,6 +1582,8 @@ async function showRefineView() {
   const missing = state.backend === 'claude' ? (noContext ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
   const { full, a, b, usingSel, target } = refineSelection($('transcript'));
   const request = refineRequest(full, a, b, usingSel, ctx), p = getProvider();
+  // showModal inerts the page and focuses the close button. An editor chosen while this read waited must keep the next words.
+  if (windowOverBox()) return;
   $('ctx-dialog').showModal(); // Escape closes a modal dialog natively.
   opcRefineView.render($('ctx-body'), {
     mode: state.refineViewMode, history: ctx ? ctx.text : null, historyNote: missing,
@@ -1931,7 +1934,7 @@ function placeNewBox(choicesSlot, here = false) {
 //   id=opc-pane@openNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Opens the existing New Manager form and reads its suggested name and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page.,
+//   comment=Opens the existing New Manager form and reads its suggested name and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page. The parallel default-first-message fill does not replace a destination edited during that read.,
 // ]
 async function openNewManager(here = false) {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
@@ -2104,13 +2107,16 @@ function managerOrder() {
 // Dan's default first messages (GET/POST /api/claude/first-messages): one saved copy for desktop and phone, read
 // fresh for every launch (the last good copy if that read fails); fill puts them in the form's editor.
 async function loadFirstMessages(fill = false) {
+  const managerBox = fill ? nm('claude-first-manager') : null, subBox = fill ? nm('claude-first-sub') : null;
+  const managerBefore = managerBox ? managerBox.value : undefined, subBefore = subBox ? subBox.value : undefined;
   let data;
   try { data = await claudeRequest('/api/claude/first-messages'); }
   catch (e) { if (state.firstMessages && !fill) return state.firstMessages; throw e; }
   if (typeof data?.manager !== 'string' || typeof data.subSession !== 'string') throw new Error('first-message reply schema invalid');
   state.firstMessages = data;
-  if (fill && nm('claude-first-manager')) nm('claude-first-manager').value = data.manager;
-  if (fill && nm('claude-first-sub')) nm('claude-first-sub').value = data.subSession;
+  // Untouched during this read, including a reopen, still receives the saved default. Words typed meanwhile stay, caret included.
+  if (managerBox && managerBox.value === managerBefore) managerBox.value = data.manager;
+  if (subBox && subBox.value === subBefore) subBox.value = data.subSession;
   return data;
 }
 async function saveFirstMessages(restore) {
@@ -2136,7 +2142,7 @@ async function newManagerOpening(name) {
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. Late defaults leave a newer parent or form-document focus and any open Reply/note editor alone. here = opened from the conversation's top row, the box under that row (placeNewBox).,
+//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. An empty or new-name check from before the first-message read does not replace words typed during that read, or move the caret that edit chose. Late defaults leave a newer parent or form-document focus and any open Reply/note editor alone. Untouched opening still fills and focuses as before. here = opened from the conversation's top row, the box under that row (placeNewBox).,
 // ]
 async function openNewSub(here = false) {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
@@ -2154,12 +2160,18 @@ async function openNewSub(here = false) {
   }
   nm('claude-new-sub-title').textContent = 'Sub-session '+next.id+' of '+next.parent;
   const box = nm('claude-new-sub-text');
-  if (form.dataset.name !== next.name || !box.value.trim()) {
-    try { box.value = managerOrder().opening((await loadFirstMessages()).subSession, next.name); }
+  const fillOpening = form.dataset.name !== next.name || !box.value.trim();
+  let keptNewerOpening = false;
+  if (fillOpening) {
+    const before = box.value;
+    try {
+      const opening = managerOrder().opening((await loadFirstMessages()).subSession, next.name);
+      if (box.value === before) box.value = opening; else keptNewerOpening = true;
+    }
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
   }
   form.dataset.name = next.name;
-  if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) {
+  if (!keptNewerOpening && !windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) {
     box.focus?.(); try { box.setSelectionRange(box.value.length, box.value.length); } catch (_) { /* focus is enough */ }
   }
   // OpenCode already chosen (this page load): its catalog is read again; a failed read keeps its own status in view.
@@ -3088,10 +3100,11 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host.,
+//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host. A Refine & Send continuation passes the focus witness captured when Refine started and does not recapture a newer field as permission to return to the transcript. Native Claude and integrated OpenCode adapters still have no focus return.,
 // ]
-async function send(which, automatic = false) {
-  let focused = document.activeElement;
+async function send(which, automatic = false, chainFocus) {
+  const chained = chainFocus !== undefined;
+  let focused = chained ? chainFocus : document.activeElement;
   if (automatic && (!drafts || !drafts.get(which))) return; // never fall back to the main box for a removed staged reply
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
@@ -3140,7 +3153,7 @@ async function send(which, automatic = false) {
   let draftSavedAtSend = true; if (!drafts || draftId === drafts.activeId()) { clearTimeout(draftTimer); draftSavedAtSend = saveDraft(); }
   state.sending = true;
   $('send-btn').disabled = true;
-  if (!automatic) focused = document.activeElement; // ordinary Send has not awaited yet; its disable may blur the button
+  if (!automatic && !chained) focused = document.activeElement; // ordinary Send has not awaited yet; its disable may blur the button
   try {
     try {
       const active = (await oc('GET', '/api/session/active')).data || {};
@@ -3182,12 +3195,13 @@ async function send(which, automatic = false) {
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
 // ]
 async function refineAndSend(passage) {
   // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
   const id = drafts ? drafts.activeId() : undefined;
-  if (await refine('send', passage) === 'applied') await send(id);
+  const chainFocus = {};
+  if (await refine('send', passage, chainFocus) === 'applied') await send(id, false, chainFocus.element);
 }
 // RA&S's pop-up, the phone's kind: a click on RA&S opens its two choices (while a Refine runs that click cancels it, as
 // before); a choice runs refineAndSend at once if RA&S is available, as the button itself would. A click outside, Escape

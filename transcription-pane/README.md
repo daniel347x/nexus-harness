@@ -1751,7 +1751,9 @@ current behavior only.
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
   **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
-  `{letter}` the sub-session letter, `{name}` the whole name.
+  `{letter}` the sub-session letter, `{name}` the whole name. A saved default that arrives after that
+   box is already open does not replace words typed into it meanwhile; an untouched box still receives the saved text,
+   and reopening a sub-session keeps text already in its opening box.
 * **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) starts the next
   sub-session of the newest primary in Manager Sessions: its number is the highest listed, its
   letter the one after the highest letter that number already has (`a` when none; a skipped letter
@@ -1862,7 +1864,10 @@ and only once Refine has applied its result does the ordinary Send send the whol
 to. A failed or canceled Refine, a changed target, or text edited meanwhile sends nothing and keeps the text; the
 status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
 Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
-and holds one pane-activity lease across both steps. The phone's RA&S is the same (see *Phone Manager page*).
+and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
+the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
+Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
+The phone's RA&S is the same (see *Phone Manager page*).
 
 ### Several drafts, each refining in the background (desktop and phone)
 
@@ -2670,8 +2675,11 @@ its single column in the frame.
 Slow saved-target validation at startup, moving to the current Manager, and a Send or Refine finishing underneath
 leave Reply, the page's item-note editor and the sessions frame's note editor in charge of their own focus and caret.
 They also leave a newer focused control alone. An ordinary uncovered startup still focuses the main draft; there is
-no extra startup wait or focus owner. The existing New Manager and sub-session forms likewise leave a newer focus
-alone when their suggested defaults arrive, including a control in the sessions document.
+no extra startup wait or focus owner. A context View whose read finishes while Reply or either note host is open
+does not publish that dialog over the newer editor; an uncovered View still opens, including when context is missing.
+The existing New Manager and sub-session forms likewise leave a newer focus alone when their suggested defaults arrive,
+including a control in the sessions document. A default that arrives after the form is open does not replace words
+typed into that destination meanwhile, or the caret that edit chose; an untouched box still receives the saved text.
 
 On the phone every note box (items, calls, sessions, saved views, Recent roots and notes with no subject) has **⌨** in its
 reserved lower-right column while the keyboard is down: the main draft's end-caret, scroll-to-end and synchronous tap-focus
@@ -5010,7 +5018,10 @@ Its shared `startup-focus-browser.js` traces and `note-editor` execute the actua
 validation is held, then open Reply, an item note or a framed session note and insert subsequent words through the
 actual active editing document. They record the parent/frame focus and exact carets, failed validation, changed
 generation, replacement pane, two independent editor pages and unrelated background RA&S, plus uncovered startup
-and newer deliberate focus controls. `startup-focus.test.cjs` and `send.test.cjs` cover the existing async owners;
+and newer deliberate focus controls. `u08-chain-focus` holds a context View, the actual sessions-form default reads
+and main-box Refine & Send, then checks that a newer editor's words and caret survive; uncovered View, untouched
+defaults and ordinary Send remain controls. It is isolated Chrome, not native iPhone/WebKit, Wispr or cold real data.
+`startup-focus.test.cjs` and `send.test.cjs` cover the existing async owners;
 `test_note_writer.py` drives missing/null/nonliteral/valid witnesses through both fake CLI timing paths and the real
 injectable HTTP route. `note-writer` keeps the phone's exact input and accepted blocks on those route errors.
 These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or cold-real-data assurance.
