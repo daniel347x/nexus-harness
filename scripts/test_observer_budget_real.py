@@ -7,6 +7,7 @@ none is signed-in native Claude or a provider inference turn.
 """
 import argparse
 import asyncio
+from contextvars import ContextVar
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -103,11 +104,201 @@ def socket_observation(handle, cap):
     code = W.watch(handle, cap, read=lambda: W.read_socket(handle), holders=lambda: [], out=lines.append)
     return {'exit': code, 'lines': lines, 'elapsed_s': time.monotonic() - started,
             'context_restored': I.current_observation_budget() is prior,
-            'holders': 'Inert empty fixture, not a native host observation'}
+             'holders': 'Inert empty fixture, not a native host observation'}
+
+
+# @beacon[
+#   id=observer-budget-real@consumer-observations,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Drives the unchanged map and socket consumers on real private adapters; only map launch is redirected to an inert admitted fixture job while durable status sentinel metadata and recovery remain real. Records expiry separately from semantic completion.,
+# ]
+class NativeConsumerObservations:
+    """Original consumer seams, not a second observer or semantic job implementation."""
+    def __init__(self, handle):
+        self.handle = handle
+        self.case = ContextVar('native_consumer_case', default='unselected')
+        self.rows, self.tasks = {}, {}
+
+    def __enter__(self):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        owner = self
+
+        class Peer(oc_common.WorkflowyHTTP):
+            def __init__(self):
+                super().__init__()
+                self.case = owner.case.get()
+
+            async def call(self, family, verb, params=None, **kwargs):
+                row = owner.rows[self.case]
+                if (family, verb) == ('beacon', 'map.refresh'):
+                    assert I.current_observation_budget() is None
+                    row['launches'] += 1
+                    row['invocation_id'] = kwargs['invocation_id']
+                    reply = await self._rpc('tools/call', {'name': 'd2_observer_job', 'arguments': {
+                        'mode': 'completed' if self.case == 'sentinel' else 'held'}})
+                    text = I.result_text(reply)
+                    row['launch_reply'] = text
+                    row['job_id'] = json.loads(text)['job_id']
+                    return text
+                budget = I.current_observation_budget()
+                attempt = {'family': family, 'verb': verb, 'params': params,
+                           'started': time.monotonic(), 'deadline': budget.deadline if budget else None}
+                row['attempts'].append(attempt)
+                try:
+                    text = await super().call(family, verb, params, **kwargs)
+                    attempt['reply'] = text
+                    if ((self.case == 'known-job' and verb == 'job.status')
+                            or (self.case == 'sentinel' and verb == 'resolve')):
+                        row['_ready'].set()
+                    return text
+                except I.ObservationBudgetExpired:
+                    attempt['expired'] = True
+                    raise
+                finally:
+                    attempt['completed'] = time.monotonic()
+
+        def output(*args, **kwargs):
+            owner.rows[owner.case.get()]['lines'].append(' '.join(str(arg) for arg in args))
+
+        self.patches = ExitStack()
+        self.patches.enter_context(patch.object(M, 'Workflowy', Peer))
+        self.patches.enter_context(patch.object(M, 'print', output, create=True))
+        # Test observation frequency only; the actual consumer still owns its one budget.
+        self.patches.enter_context(patch.object(M, 'SENTINEL_POLL_S', .05))
+        return self
+
+    def __exit__(self, *args):
+        self.patches.close()
+
+    async def run_map(self, case, cap):
+        token = self.case.set(case)
+        row = self.rows.setdefault(case, {'launches': 0, 'lines': [], 'attempts': [], '_ready': asyncio.Event()})
+        started = time.monotonic()
+        prior = I.current_observation_budget()
+        try:
+            row['exit'] = await M.main(argparse.Namespace(
+                node=self.handle, mode='file', repo_path=None, no_probe=True,
+                expect_symbol='c137_private_absent_sentinel', timeout=cap, poll=.05, dry_run=False))
+            row.update(elapsed_s=time.monotonic() - started, cap_s=cap,
+                       context_restored=I.current_observation_budget() is prior)
+            return row
+        finally:
+            self.case.reset(token)
+
+    async def start(self):
+        """Reach real running-job and terminal/sentinel observations before the cut."""
+        for case in ('known-job', 'sentinel'):
+            self.rows[case] = {'launches': 0, 'lines': [], 'attempts': [], '_ready': asyncio.Event()}
+            self.tasks[case] = asyncio.create_task(self.run_map(case, 3.0))
+        for case, task in self.tasks.items():
+            ready = asyncio.create_task(self.rows[case]['_ready'].wait())
+            try:
+                await asyncio.wait((ready, task), return_when=asyncio.FIRST_COMPLETED)
+                assert ready.done(), (case, task.result())
+            finally:
+                if not ready.done():
+                    ready.cancel()
+                await asyncio.gather(ready, return_exceptions=True)
+
+    async def finish(self):
+        await asyncio.gather(*self.tasks.values())
+        await self.run_map('pre-launch', .35)
+        return {case: {key: value for key, value in row.items() if not key.startswith('_')}
+                for case, row in self.rows.items()}
+
+    def socket_cases(self):
+        """Inert session listing and note prelude; real SDK metadata/recheck recovery."""
+        import oc_seat
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        records = {}
+        for case in ('metadata', 'recheck'):
+            attempts, reads, lines = [], [], []
+            prior = I.current_observation_budget()
+            started = time.monotonic()
+            budget = I.ObservationBudget(started + .35)
+
+            class Peer(oc_view.Workflowy):
+                def __init__(self, **kwargs):
+                    super().__init__(lightweight=True)
+
+                async def _send_tool(self, family, arguments):
+                    current = I.current_observation_budget()
+                    attempts.append({'family': family, 'arguments': arguments, 'started': time.monotonic(),
+                                     'deadline': current.deadline if current else None})
+                    return await super()._send_tool(family, arguments)
+
+            def recheck(remaining):
+                reads.append({'remaining': remaining, 'deadline': I.current_observation_budget().deadline})
+                W.socket_created(self.handle)
+
+            output = StringIO()
+            with patch.object(oc_common, 'Workflowy', Peer), I.observer_recovery_budget(budget):
+                if case == 'metadata':
+                    with patch.object(oc_seat, '_socket_sessions', return_value=([], True, {}, 'Inert listing')):
+                        with patch.object(oc_seat, '_socket_pick', return_value=None), redirect_stdout(output):
+                            code = oc_seat.socket_wait(self.handle, .35)
+                    lines = output.getvalue().splitlines()
+                else:
+                    code = W.watch(self.handle, .35, read=lambda: 'Inert working note prelude',
+                                   holders=lambda: [], poll=.01, recheck=recheck, out=lines.append)
+            records[case] = {'exit': code, 'lines': lines, 'attempts': attempts, 'rechecks': reads,
+                             'deadline': budget.deadline, 'cap_s': .35, 'elapsed_s': time.monotonic() - started,
+                             'context_restored': I.current_observation_budget() is prior}
+        return records
+
+
+def verify_native_consumer_extensions(record):
+    """Require actual completed SDK reopen and native consumer dispositions, not cap fiction."""
+    complete = record['sdk_completion']
+    row = complete['observation']
+    assert row['outcome'] == 'returned' and row['context_restored']
+    assert row['value'] == complete['expected_answer'] and complete['context_closed']
+    assert complete['after_generation'] > complete['before_generation']
+    assert complete['identity']['daemon']['instance_id'] == record['successor']['daemon']['instance_id']
+    assert complete['identity']['pid'] == record['successor']['pid']
+    assert any(item['owner'] == '_reopen' and 'error_type' not in item for item in row['attempts'])
+    assert any(item['owner'] == '_open_once' and 'error_type' not in item for item in row['attempts'])
+    sends = [item for item in row['attempts'] if item['owner'] == '_send_tool']
+    assert len(sends) >= 2 and any(item.get('not_sent') or item.get('transport_loss') for item in sends[:-1])
+    assert I.result_text(sends[-1]['reply']) == complete['expected_answer']
+    keys = [item['arguments']['params']['_nexus']['invocation_id'] for item in sends]
+    assert len(set(keys)) == 1
+    assert all(item['deadline'] == row['deadline'] and item['started'] < row['deadline'] for item in row['attempts'])
+    maps = record['maps']
+    for case, data in maps.items():
+        text = '\n'.join(data['lines'])
+        assert data['context_restored'] and data['elapsed_s'] >= data['cap_s']
+        assert data['launches'] == (0 if case == 'pre-launch' else 1)
+        assert all(item['deadline'] and item['started'] < item['deadline'] for item in data['attempts'])
+        if case == 'known-job':
+            assert data['exit'] == M.EXIT_TIMEOUT and data['job_id'] in text
+            assert 'still running detached' in text and 'do NOT re-fire' in text and 'FAILED' not in text
+            assert any(json.loads(item.get('reply', '{}')).get('status') == 'running'
+                       for item in data['attempts'] if item['verb'] == 'job.status')
+        elif case == 'sentinel':
+            assert data['exit'] == 0 and 'job completed' in text and 'WARNING' in text and 'FAILED' not in text
+            assert any(json.loads(item.get('reply', '{}')).get('status') == 'completed'
+                       for item in data['attempts'] if item['verb'] == 'job.status')
+            assert any(item['verb'] == 'resolve' for item in data['attempts'])
+        else:
+            assert case == 'pre-launch' and data['exit'] == M.EXIT_TIMEOUT and 'no launch occurred' in text
+    for case, data in record['sockets'].items():
+        assert data['exit'] == 5 and 'UNKNOWN' in '\n'.join(data['lines']) and data['context_restored']
+        assert data['elapsed_s'] >= data['cap_s'] and data['attempts']
+        assert all(item['deadline'] == data['deadline'] and item['started'] < data['deadline']
+                   for item in data['attempts'])
+        assert all(item['arguments']['verb'] == 'point.read' for item in data['attempts'])
+        if case == 'recheck':
+            assert len(data['rechecks']) == 1 and data['rechecks'][0]['deadline'] == data['deadline']
+    return record
 
 
 def verify_native_observers(record):
-    """Require original work/successor facts; a late session rejection permits no late reopen."""
+    """Require original work; optional extended consumers need an actual completed SDK reopen."""
     socket = record['socket']
     assert socket['exit'] == 5 and 'UNKNOWN' in '\n'.join(socket['lines'])
     assert 'call `' in '\n'.join(socket['lines']) and socket['context_restored']
@@ -171,10 +362,12 @@ def verify_native_observers(record):
     witness = record['outage_witness']
     assert witness.get('connection_refused') or witness.get('connection_timed_out')
     assert record['finalization_witness']
+    if 'consumer_extensions' in record:
+        verify_native_consumer_extensions(record['consumer_extensions'])
     return record
 
 
-@pytest.mark.parametrize('framing', ['connect-error', 'late-framing', 'late-session-rejection'])
+@pytest.mark.parametrize('framing', ['connect-error', 'late-framing', 'late-session-rejection', 'consumer-completion'])
 def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
     """Synthetic detector construction; actual native outcomes remain separate."""
     from copy import deepcopy
@@ -213,9 +406,39 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
     if framing == 'late-session-rejection':
         record['outage']['sdk-reopen']['attempts'] = [{
             'owner': '_send_tool', 'started': 10.0, 'completed': 11.0, 'deadline': deadline,
-            'not_sent': True, 'rpc_errors': [{'type': 'mcp.shared.exceptions.MCPError',
-                'error': {'code': -32600, 'message': 'Session not found'}}]}]
+             'not_sent': True, 'rpc_errors': [{'type': 'mcp.shared.exceptions.MCPError',
+                 'error': {'code': -32600, 'message': 'Session not found'}}]}]
+    if framing == 'consumer-completion':
+        record['consumer_extensions'] = consumer_extension_fixture()
     verify_native_observers(record)
+    if framing == 'consumer-completion':
+        for change in ('missing-reopen', 'late-attempt', 'new-key', 'wrong-successor', 'expiry-is-failure',
+                       'second-launch', 'sentinel-is-failure', 'pre-launch-refire', 'metadata-done', 'recheck-deadline'):
+            broken = deepcopy(record)
+            extension = broken['consumer_extensions']
+            complete = extension['sdk_completion']['observation']
+            if change == 'missing-reopen':
+                complete['attempts'] = [row for row in complete['attempts'] if row['owner'] != '_reopen']
+            elif change == 'late-attempt':
+                complete['attempts'][-1]['started'] = complete['deadline'] + 1
+            elif change == 'new-key':
+                complete['attempts'][-1]['arguments']['params']['_nexus']['invocation_id'] = 'wrong-key'
+            elif change == 'wrong-successor':
+                extension['sdk_completion']['identity']['pid'] = 99
+            elif change == 'expiry-is-failure':
+                extension['maps']['known-job']['exit'] = M.EXIT_FAILED
+            elif change == 'second-launch':
+                extension['maps']['known-job']['launches'] = 2
+            elif change == 'sentinel-is-failure':
+                extension['maps']['sentinel']['exit'] = M.EXIT_FAILED
+            elif change == 'pre-launch-refire':
+                extension['maps']['pre-launch']['launches'] = 1
+            elif change == 'metadata-done':
+                extension['sockets']['metadata']['exit'] = 0
+            else:
+                extension['sockets']['recheck']['rechecks'][0]['deadline'] += 1
+            with pytest.raises(AssertionError):
+                verify_native_observers(broken)
     if framing == 'late-session-rejection':
         for change in ('late-reopen', 'application-code', 'early-rejection'):
             broken = deepcopy(record)
@@ -335,7 +558,8 @@ def test_broken_pipe_expiry_closes_its_context_before_a_fresh_observer(monkeypat
 @contextmanager
 def private_peer(surface):
     state = {"refuse_until": 0, "faulted": False, "requests": [], "initializes": 0, "refusals": 0,
-             "deletes": 0, "launches": 0, "initialize_gate": None, "reply_gate": None}
+             "deletes": 0, "launches": 0, "initialize_gate": None, "reply_gate": None,
+             'consumer_draining': False, 'fixture_jobs': {}, 'sdk_stale_once': False}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -388,6 +612,23 @@ def private_peer(surface):
                 assert method == "tools/call"
                 family = request["params"]["name"]
                 args = request["params"]["arguments"]
+                if family == 'd2_observer_job':
+                    job_id = 'observer-fixture-' + ('a' if args['mode'] == 'held' else 'b') * 32
+                    payload = {'success': True, 'job_id': job_id,
+                               'status': 'running' if args['mode'] == 'held' else 'completed'}
+                    state['fixture_jobs'][job_id] = payload
+                    self.answer(200, {'jsonrpc': '2.0', 'id': request['id'], 'result': {
+                        'content': [{'type': 'text', 'text': json.dumps(payload)}]}})
+                    return
+                if state['consumer_draining']:
+                    self.answer(200, {'jsonrpc': '2.0', 'id': request['id'], 'result': I.error_result({
+                        'code': 'restarting', 'outcome': 'not_sent', 'retryable': True, 'retry_after': .01})})
+                    return
+                if state['sdk_stale_once'] and (family, args['verb']) == ('node', 'read'):
+                    state['sdk_stale_once'] = False
+                    self.answer(404, {'jsonrpc': '2.0', 'id': None,
+                                     'error': {'code': -32600, 'message': 'Session not found'}})
+                    return
                 if surface == 'stale' and not state['faulted'] and (family, args['verb']) == ('node', 'read'):
                     state['faulted'] = True
                     self.answer(404, {'jsonrpc': '2.0', 'id': None,
@@ -395,7 +636,7 @@ def private_peer(surface):
                     return
                 if state['reply_gate'] is not None and (family, args['verb']) == ('node', 'read'):
                     assert state['reply_gate'].wait(2), "private read response was not released"
-                fault = (family, args["verb"]) == (("node", "read") if surface == "socket" else ("system", "job.status"))
+                fault = surface in ('socket', 'map') and (family, args["verb"]) == (("node", "read") if surface == "socket" else ("system", "job.status"))
                 if fault and not state["faulted"]:
                     state["faulted"] = True
                     state["refuse_until"] = time.monotonic() + .8
@@ -408,6 +649,10 @@ def private_peer(surface):
                         payload["job_id"] = "carto-refresh-folder-abc12345"
                     elif (family, args["verb"]) == ("node", "read"):
                         payload["note"] = "working"
+                    elif surface == 'consumer' and args['verb'] == 'job.status':
+                        payload = state['fixture_jobs'][args['params']['job_id']]
+                    elif surface == 'consumer' and args['verb'] == 'resolve':
+                        payload['match_count'] = 0
                     value = {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}
             self.answer(200, {"jsonrpc": "2.0", "id": request["id"], "result": value}, session=method == "initialize")
 
@@ -421,6 +666,74 @@ def private_peer(surface):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def consumer_extension_fixture():
+    """Synthetic detector input, never native completion evidence."""
+    from copy import deepcopy
+    identity = {'pid': 2, 'daemon': {'instance_id': 'successor'}}
+    answer = 'complete original note'
+    attempts = [
+        {'owner': '_send_tool', 'started': 1.0, 'deadline': 90.0, 'not_sent': True,
+         'arguments': {'params': {'_nexus': {'invocation_id': 'one-key'}}}},
+        {'owner': '_reopen', 'started': 2.0, 'deadline': 90.0},
+        {'owner': '_open_once', 'started': 2.1, 'deadline': 90.0},
+        {'owner': '_send_tool', 'started': 3.0, 'deadline': 90.0,
+         'arguments': {'params': {'_nexus': {'invocation_id': 'one-key'}}},
+         'reply': {'content': [{'type': 'text', 'text': answer}]}}]
+    def mapped(case):
+        return {'exit': 0 if case == 'sentinel' else 5, 'cap_s': .35, 'elapsed_s': .36,
+                'context_restored': True, 'launches': 0 if case == 'pre-launch' else 1,
+                'job_id': 'fixture-job', 'lines': [
+                    'no launch occurred' if case == 'pre-launch' else
+                    'WARNING job completed' if case == 'sentinel' else
+                    'fixture-job still running detached; do NOT re-fire'],
+                'attempts': [{'family': 'system', 'verb': 'job.status', 'started': 1.0, 'deadline': 2.0,
+                              'reply': json.dumps({'status': 'completed' if case == 'sentinel' else 'running'})},
+                             {'family': 'beacon', 'verb': 'resolve', 'started': 1.1, 'deadline': 2.0}]}
+    socket = {'exit': 5, 'lines': ['UNKNOWN; call rearm'], 'cap_s': .35, 'elapsed_s': .36,
+              'context_restored': True, 'deadline': 2.0, 'attempts': [{
+                  'started': 1.0, 'deadline': 2.0, 'arguments': {'verb': 'point.read'}}],
+              'rechecks': [{'deadline': 2.0}]}
+    return {'sdk_completion': {'observation': {'outcome': 'returned', 'context_restored': True,
+                    'value': answer, 'deadline': 90.0, 'attempts': attempts},
+                'expected_answer': answer, 'context_closed': True, 'before_generation': 1,
+                'after_generation': 2, 'identity': deepcopy(identity)}, 'successor': identity,
+            'maps': {case: mapped(case) for case in ('known-job', 'sentinel', 'pre-launch')},
+            'sockets': {case: deepcopy(socket) for case in ('metadata', 'recheck')}}
+
+
+def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, record_property):
+    """Portable construction of the native consumer driver; no native job or latency credit."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'private-consumer-fixture')
+    with private_peer('consumer') as (url, state):
+        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        async def run():
+            # Target metadata recovery rather than lazy SDK import overrun. The
+            # native scenario already has independent SDK sessions open here.
+            async with oc_view.Workflowy(lightweight=True):
+                pass
+            with NativeConsumerObservations('private-root') as owner:
+                await owner.start()
+                state['consumer_draining'] = True
+                maps, sockets = await asyncio.gather(owner.finish(), asyncio.to_thread(owner.socket_cases))
+            state['consumer_draining'] = False
+            async with oc_view.Workflowy(lightweight=True) as peer:
+                expected = await peer.read_note_text('private-root')
+                before = peer._session_generation
+                state['sdk_stale_once'] = True
+                observation = await observe_recovery(None, 'private-root', 5.0, client=peer)
+                after = peer._session_generation
+            result = consumer_extension_fixture()
+            result.update(maps=maps, sockets=sockets)
+            result['sdk_completion'].update(observation=observation, expected_answer=expected,
+                before_generation=before, after_generation=after, context_closed=peer._client is None)
+            return verify_native_consumer_extensions(result)
+        result = asyncio.run(run())
+        assert state['launches'] == 0 and len(state['fixture_jobs']) == 2
+        record_property('consumer_construction', json.dumps(result))
+        record_property('scope', 'Portable scripted peer and real adapters; native job storage and successor identity remain separate.')
 
 
 @pytest.mark.parametrize('kind', ['http', 'sdk', 'fastmcp'])
