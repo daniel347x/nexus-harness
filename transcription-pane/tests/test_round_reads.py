@@ -306,6 +306,14 @@ class RoundReadsStore(unittest.TestCase):
         assert not store.since_path.exists()
         assert store.since() == 1000.0  # The living owner's last-good evidence can still repair it.
 
+    def test_u03_a_later_valid_baseline_cannot_advance_known_evidence(self):
+        assert self.store.since() == 1000.0
+        later = b'{"schemaVersion":1,"since":9999}\n'
+        self.store.since_path.write_bytes(later)
+        assert self.store.since() == 1000.0
+        assert json.loads(self.store.since_path.read_bytes())['since'] == 1000.0
+        assert [p.read_bytes() for p in self.store.folder.glob('since.json.unreadable-*')] == [later]
+
     def test_u03_existing_marks_without_baseline_are_honest_unknown_on_restart(self):
         store = self.store
         path = store.path(SESSION)
@@ -381,6 +389,21 @@ class RoundReadsStore(unittest.TestCase):
         with self.assertRaises(ReadFailure):
             self.store.read(SESSION, self.store.revision(SESSION))
 
+    def test_u03_snapshot_stat_failure_is_not_a_zero_revision_success(self):
+        store = self.store
+        store.write(SESSION, {key('msg_a'): True})
+        path, stat = store.path(SESSION), Path.stat
+        def denied(target, *args, **kwargs):
+            if target == path:
+                raise PermissionError('snapshot stat unavailable')
+            return stat(target, *args, **kwargs)
+        with mock.patch.object(Path, 'stat', denied):
+            with self.assertRaises(PermissionError):
+                store.read(SESSION)
+            with self.assertRaises(PermissionError):
+                store.write(SESSION, {key('msg_b'): True})
+        assert set(json.loads(path.read_bytes())['reads']) == {key('msg_a'), key('msg_b')}
+
     def test_u03_write_reply_uses_one_locked_committed_snapshot(self):
         """Writer B starts inside A's publication; it finishes at A's last flock release, before A returns."""
         store = self.store
@@ -391,6 +414,8 @@ class RoundReadsStore(unittest.TestCase):
         main, depth, started, done, failures, snapshots = threading.get_ident(), [0], [False], threading.Event(), [], []
         def second():
             try:
+                with round_reads.mark_files.locked(other.lock_dir / 'since.lock'):
+                    round_reads.mark_files.publish(other.since_path, b'{"schemaVersion":1,"since":42}\n')
                 other.write(SESSION, {key('msg_b'): False})
             except BaseException as error:
                 failures.append(error)
@@ -427,6 +452,7 @@ class RoundReadsStore(unittest.TestCase):
         assert reply['since'] == 1000.0
         final = store.read(SESSION)
         assert final['revision'] != revision and set(final['reads']) == {key('msg_a'), key('msg_b')}
+        assert final['since'] == 42
 
     def test_u03_get_revision_and_entries_share_the_same_locked_read(self):
         store = self.store

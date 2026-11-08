@@ -391,6 +391,20 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(list(self.path.parent.glob(self.path.name + '.unreadable-*')), [])
         self.assertTrue(good[1]['roots'])
 
+    def test_u03_snapshot_stat_failure_is_not_an_empty_success(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        stat = pathlib.Path.stat
+        def denied(target, *args, **kwargs):
+            if target == self.path:
+                raise PermissionError('snapshot stat unavailable')
+            return stat(target, *args, **kwargs)
+        with patch.object(pathlib.Path, 'stat', denied):
+            with self.assertRaises(PermissionError):
+                self.store.read(snapshot=True)
+            with self.assertRaises(PermissionError):
+                self.store.apply(change('limit', limit=10), snapshot=True)
+        self.assertTrue(self.store.read()['roots'])
+
     def test_metadata_targets_node_uuid_dock_group_estate_and_other_parcels(self):
         uuid = '3f3754e2-1111-4222-8333-444455556666'
         pick = lambda value, kind='parcel': {'selection': {'value': value, 'kind': kind}}
