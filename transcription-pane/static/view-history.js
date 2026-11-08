@@ -449,18 +449,39 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note. Save and background RA&S pass full text to saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the equally sized inline card box and native focus. Saved-view notes remain independent.,
+    //   comment=A Recent-root note on the phone opens the page's shared Edit Note window. Save and background RA&S pass the captured base, exact text and operation id for this root's key through the existing roots writer. Desktop or no editor retains the inline card box, its own base, and native focus. Saved-view notes remain independent.,
     // ]
+    function noteApi() {
+      if (globalThis.opcNoteEditor?.registerVersions) return globalThis.opcNoteEditor;
+      try { return globalThis.parent?.opcNoteEditor || null; } catch (_) { return null; }
+    }
+    function rootVersions(key) {
+      const route = globalThis.opcMarks?.kind?.('view-roots') ? '/api/marks/view-roots' : '/api/view/roots';
+      return fetch(route + '?' + new URLSearchParams({key, versions: '1'}), {cache: 'no-store', credentials: 'same-origin'}).then(async response => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !Array.isArray(data?.versions)) throw new Error(data?.error || 'versions unavailable');
+        return data;
+      });
+    }
+    function savedVersions(vkey) {
+      return saved.lookup({key: vkey, versions: '1'}).then(reply => {
+        if (!reply?.ok || !Array.isArray(reply.data?.versions)) throw new Error(reply?.error || 'versions unavailable');
+        return reply.data;
+      });
+    }
     function startNote(key) {
       const card = cards().find(c => c.key === key); if (!card) return;
       const ed = device === 'phone' ? (() => { try { return editor?.() || null; } catch (_) { return null; } })() : null;
       if (ed?.open) {
-        const t = rootText(card.root || {handle: key}, false);
-        // The editor (including background RA&S) keeps this key and passes its whole buffer, not the later current root.
-        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: 'recent-root:' + key,
-          save: text => saveNote({key, text})});
+        const t = rootText(card.root || {handle: key}, false), noteKey = 'recent-root:' + key;
+        const versions = () => rootVersions(key);
+        ed.registerVersions?.(noteKey, versions);
+        // The editor (including background RA&S) keeps this key and passes its captured edit, not the later current root.
+        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: noteKey,
+          save: (text, capture) => saveNote({key, text: capture?.text ?? text, base: capture?.base, operationId: capture?.operationId, retry: capture?.retry, fromEditor: true}),
+          versions});
       }
-      outer.editing = {key, text: card.note || ''}; paintPanel(true);
+      outer.editing = {key, text: card.note || '', base: card.note || ''}; paintPanel(true);
       const area = $('roots-list')?.querySelector?.('textarea');
       area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
     }
@@ -468,26 +489,51 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNoteSave,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Captures each Recent-root Save's key and full text before yielding and queues its listing prerequisite and note together through the existing ordered writer. Only the latest issued Save can settle that same unchanged inline edit; older ACKs preserve restored words and the original textarea and focus even with another Save queued. The separate saved-view branch remains independent.,
+    //   comment=Captures each Recent-root or saved-view Save's key, exact text, base and operation id before yielding and queues its listing prerequisite and note together through the existing ordered writer. A resend after an unacknowledged attempt reuses that id with retry. Only the latest issued Save can settle that same unchanged inline edit; older ACKs preserve restored words and the original textarea and focus. No slice of modern text. The saved-view branch stays field-only.,
     // ]
+    function rootOperationId() {
+      try { if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID(); } catch (_) { /* no UUID */ }
+      return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+    }
+    function operationFor(editing, text) {
+      if (typeof editing.operationId === 'string' && editing.operationId) return {operationId: editing.operationId, retry: editing.retry === true};
+      if (editing.unacked && editing.unacked.text === text) return {operationId: editing.unacked.operationId, retry: true};
+      return {operationId: rootOperationId(), retry: false};
+    }
+    function noteFields(text, base, operation) {
+      return {text, ...(typeof base === 'string' ? {base} : {}), operationId: operation.operationId, ...(operation.retry ? {retry: true} : {})};
+    }
     async function saveNote(editing = outer.editing) {
       if (!editing) return false;
       if (editing.saved) {
         const vkey = savedKey(editing.key), now = saved?.get(vkey);
-        const ok = now ? await saved.set(vkey, {text: editing.text.slice(0, SAVED_NOTE_MAX)}) : false;
+        if (!now) { paintPanel(); return false; }
+        const text = editing.text, operation = operationFor(editing, text);
+        const ok = await saved.set(vkey, noteFields(text, typeof editing.base === 'string' ? editing.base : (now.note || ''), operation));
         if (ok && outer.editing === editing) outer.editing = null;
-        paintPanel(!!ok); return !!ok;
+        paintPanel(!!ok);
+        const result = saved.noteResult?.()?.[vkey];
+        if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') noteApi()?.noteAvailability?.(vkey);
+        return !!ok;
       }
       // Capture this Save before any await; the inline input listener can keep changing the edit object meanwhile.
-      const {key, text} = editing, submission = {};
-      editing.submission = submission;  // only the latest issued Save owns settlement of this edit, not an older text match
+      const {key, text} = editing, fromEditor = editing.fromEditor === true, operation = operationFor(editing, text), submission = {operationId: operation.operationId, text};
+      if (!fromEditor) editing.submission = submission;  // only the latest issued Save owns settlement of this edit
+      const base = typeof editing.base === 'string' ? editing.base : (fromEditor ? undefined : '');
       // Enqueue listing and note together before yielding: a later Save cannot overtake this note while listing waits.
       if (!outer.list.some(c => c.key === key)) { const snap = snapshot(); if (snap?.key === key) void writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
-      const reply = await writeOuter({op: 'note', key, note: text});
+      const reply = await writeOuter({op: 'note', key, ...noteFields(text, base, operation)});
+      const received = !!reply && (reply.ok !== false || reply.status > 0);
+      if (!fromEditor) {
+        if (!received) editing.unacked = {operationId: operation.operationId, text};
+        else if (editing.unacked?.operationId === operation.operationId) editing.unacked = null;
+      }
       if (reply?.ok !== false && reply?.data?.schemaVersion === 1) {
-        const settled = outer.editing === editing && editing.submission === submission && editing.text === text;
+        const settled = !fromEditor && outer.editing === editing && editing.submission === submission && editing.text === text;
         if (settled) outer.editing = null;
-        paintPanel(settled); return true;
+        paintPanel(settled);
+        if (reply.data.keptVersionId || reply.data.outcome === 'keptBoth' || reply.data.outcome === 'merged') noteApi()?.noteAvailability?.('recent-root:' + key);
+        return true;
       }
       paintPanel(); return false;
     }
@@ -613,10 +659,15 @@ const opcViewHistory = (() => {
       const ed = (() => { try { return editor?.() || null; } catch (_) { return null; } })();
       if (ed?.open) {
         const t = rootText(savedCard(key, value)?.root || {handle: key}, false);
-        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey,
-          save: text => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved'); return saved.set(vkey, {text}); }});
+        const versions = () => savedVersions(vkey);
+        ed.registerVersions?.(vkey, versions);
+        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey, versions,
+          save: (text, capture) => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved');
+            const fields = capture && typeof capture.text === 'string' ? noteFields(capture.text, capture.base, {operationId: capture.operationId, retry: capture.retry === true})
+              : noteFields(text, now.note || '', operationFor({}, text));
+            return saved.set(vkey, fields); }});
       }
-      outer.editing = {key, text: value.note || '', saved: true}; paintPanel(true);
+      outer.editing = {key, text: value.note || '', base: value.note || '', saved: true}; paintPanel(true);
       const area = $('roots-list')?.querySelector?.('textarea');
       area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
       return true;
@@ -779,6 +830,12 @@ const opcViewHistory = (() => {
       const editing = outer.editing?.key === card.key;
       if (editing) box.append(noteEditor());
       else if (card.note) { const note = el('div', 'g-rcard-note'); note.append(noteBody(card.note)); box.append(note); }
+      const versionKey = card.isSaved ? savedKey(card.key) : 'recent-root:' + card.key;
+      const versionText = noteApi()?.versionLabel?.(noteApi()?.versionState?.(versionKey));
+      if (!editing && versionText) {
+        const versions = el('button', 'opc-note-versions-btn', versionText); versions.type = 'button'; versions.dataset.act = 'versions';
+        versions.title = 'Exact kept versions of this note'; box.append(versions);
+      }
       const foot = el('div', 'g-rcard-foot');
       const meta = (card.isSaved ? [t.source, digText(card), card.here ? 'root showing now' : null, card.saved ? 'saved ' + whenText(card.saved) : null, DEVICE[card.device] || null]
         : [t.source, digText(card), card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
@@ -993,7 +1050,7 @@ const opcViewHistory = (() => {
         if (inNote(event)) return;
         const h = hit(event); if (!h || h.what === 'typing') return;
         const key = h.card.dataset.key, isSaved = h.card.dataset.saved === 'true';
-        if (h.what === 'note') { if (isSaved) noteSaved(key); else startNote(key); }
+        if (h.what === 'note' || h.what === 'versions') { if (isSaved) noteSaved(key); else startNote(key); }
         else if (h.what === 'save') void saveNote();
         else if (h.what === 'cancel') cancelNote();
         else if (h.what === 'remove') void removeRoot(key);
@@ -1021,6 +1078,7 @@ const opcViewHistory = (() => {
     wire2();
     // Saved views change here or on the other device (marks.js's cadence): the open list, the cards' ★ and ⋯'s item follow.
     saved?.subscribe?.(() => { paintSaveItem(); paintOuter(); });
+    noteApi()?.subscribeVersions?.(() => paintOuter());
     // Recent roots change on the other device too: a store on the marks layer (view-roots, marks.js's cadence) hands every
     // newer list here, as a read's answer would be.
     roots?.subscribe?.(reply => accept(reply));

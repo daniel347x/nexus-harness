@@ -37,7 +37,7 @@
     return new Promise(resolve=>S.order.push({key:JSON.parse(init.body).key,send:()=>resolve(frozen)}));
   };
   const answer=(S,url,init)=>{
-    if(S.holdNote&&init?.method==='POST'&&'note' in JSON.parse(init.body))return S.holdNote.then(()=>route(S,url,init));
+    if(S.holdNote&&init?.method==='POST'&&(/"note"|"text"/.test(init.body)))return S.holdNote.then(()=>route(S,url,init));
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
     const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
@@ -60,7 +60,7 @@
     }
     const body=JSON.parse(init.body);S.posts.push(body);
     if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
-    if('note' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;return ok(reply(body.key));}
     if(body.starred===false){if(S.stars[body.key]){S.retained[body.key]=S.stars[body.key];delete S.stars[body.key];S.rev++;}return ok(reply(body.key));}
     if(S.stars[body.key])return ok({...reply(body.key),saved:'existing'});
     if(S.retained[body.key]){S.stars[body.key]=S.retained[body.key];delete S.retained[body.key];S.rev++;return ok({...reply(body.key),saved:'restored'});}
@@ -145,12 +145,12 @@
       await open(peer);await open(message);const list=host.querySelector('.opc-stars-items');list.scrollTop=48;
       const top=list.scrollTop,posts=S.posts.length,shownFilter=host.querySelector('.opc-stars-filter').value;edit(message);type('um refine and save this');
       editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
-      const closed=!editor()&&folded(message)&&isOpen(peer)&&list.scrollTop===top&&S.posts.length===posts&&host.querySelector('.opc-stars-filter').value===shownFilter;
+      const closed=!editor()&&!folded(message)&&isOpen(peer)&&list.scrollTop===top&&S.posts.length===posts&&host.querySelector('.opc-stars-filter').value===shownFilter;
       const why=JSON.stringify({editor:!!editor(),status:editor()?.querySelector('.opc-note-status')?.textContent,folded:folded(message),peer:isOpen(peer),top,now:list.scrollTop,posts:S.posts.length-posts});
       await until(()=>held.length,'RA&S refine '+why);const asked=held[0].options.user.includes('um refine and save this');held[0].resolve({text:'Refined **and** saved.'});
       await until(()=>note(message)?.innerText.replace(/\n+$/,'')==='Refined and saved.','RA&S save');
-      record(prefix+': RA&S from the Note closes the window at once and folds just that entry (afterSave, as though saved); the refined note then lands under its head '+
-        JSON.stringify({closed,why,asked,post:S.posts.at(-1)}),closed&&asked&&S.posts.at(-1)?.key===message&&S.posts.at(-1).note==='Refined **and** saved.'&&
+      record(prefix+': RA&S from the Note closes the window at once; afterSave waits for that acknowledgement, then folds just that entry; the refined note then lands under its head '+
+        JSON.stringify({closed,why,asked,post:S.posts.at(-1)}),closed&&asked&&S.posts.at(-1)?.key===message&&S.posts.at(-1).text==='Refined **and** saved.'&&
         folded(message)&&note(message)?.querySelector('strong')?.textContent==='and'&&isOpen(peer)&&!EW.opcNoteEditor.pending().length);
     }catch(e){record(prefix+': RA&S from the Note: '+(e.message || e),false);}
     // The pending outline (the Edit Note window's status, painted by listItem): from the close until the save lands the
@@ -291,7 +291,7 @@
          }
           const posts=S.posts.length,n=questions.length;choose(key,'.opc-stars-note-delete');await until(()=>!api.noteOf(key),'deleted note');
          check(prefix+': '+(key===message?'starred entry keeps its star, note and Delete button gone':'noted, unstarred entry leaves the 📝 group')+' after one confirm and empty write',
-           questions.length===n+1&&S.posts.length===posts+1&&S.posts.at(-1).key===key&&S.posts.at(-1).note===''&&S.bodies[key]===copy&&
+           questions.length===n+1&&S.posts.length===posts+1&&S.posts.at(-1).key===key&&S.posts.at(-1).text===''&&S.bodies[key]===copy&&
            (key===message?api.isStarred(key)&&!!item(key)&&!note(key)&&!item(key).querySelector('.opc-stars-note-delete'):!api.isStarred(key)&&!item(key)&&!host.querySelector('.opc-stars-group')));
        }
        await api.saveNote(message,'Delete from the editor');await open(message);edit(message);type('unsaved edits');
@@ -299,7 +299,7 @@
        check(prefix+': Note → Delete cancelled leaves the editor and note intact',!!editor()&&editor().querySelector('textarea').value==='unsaved edits'&&S.posts.length===before&&api.noteOf(message)==='Delete from the editor');
        confirmed=true;editor().querySelector('.opc-note-delete').click();await until(()=>!editor(),'editor deleted');
        check(prefix+': Note → Delete saves empty text, clears the draft, closes and folds just its entry, star kept',
-         S.posts.length===before+1&&S.posts.at(-1).note===''&&!api.noteOf(message)&&api.isStarred(message)&&folded(message)&&isOpen(peer)&&
+         S.posts.length===before+1&&S.posts.at(-1).text===''&&!api.noteOf(message)&&api.isStarred(message)&&folded(message)&&isOpen(peer)&&
          !EW.localStorage.getItem('opc_note_draft_v1:'+message)&&questions.every(q=>q==='Delete this note?'));
      }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
@@ -570,7 +570,7 @@
       editor().querySelector('textarea').value='Edited from the menu';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
       editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'menu note saved');await sleep(20);
       record(prefix+': Edit note opens the Edit Note window on the closed entry with no question; Save keeps it closed with its new note',
-        opened&&S.posts.at(-1).key===keys.noted&&S.posts.at(-1).note==='Edited from the menu'&&api.noteOf(keys.noted)==='Edited from the menu'&&item(keys.noted).dataset.open!=='true');
+        opened&&S.posts.at(-1).key===keys.noted&&S.posts.at(-1).text==='Edited from the menu'&&api.noteOf(keys.noted)==='Edited from the menu'&&item(keys.noted).dataset.open!=='true');
       await choose(keys.plain,'.opc-stars-menu-note');const blank=!!editor()&&editor().querySelector('textarea').value==='';editor().querySelector('.opc-note-cancel').click();await sleep(10);
       record(prefix+': Add note opens the same window, empty; Cancel changes nothing',blank&&!editor()&&!api.noteOf(keys.plain));
       // Delete note: always asked, here in This conversation too; declined changes nothing; accepted, the empty-text save.
@@ -578,7 +578,7 @@
       const kept=writes()===n&&api.noteOf(keys.noted)==='Edited from the menu'&&questions.at(-1)==='Delete this note?';
       answer=true;n=writes();await choose(keys.noted,'.opc-stars-menu-delete');await until(()=>!api.noteOf(keys.noted),'menu delete');await sleep(10);
       record(prefix+': Delete note asks Delete this note?; declined nothing, accepted one empty-note write; the menu then offers Add note and no Delete',
-        kept&&writes()===n+1&&S.posts.at(-1).note===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy|⤢ Large view|Remove star and delete note');
+        kept&&writes()===n+1&&S.posts.at(-1).text===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy|⤢ Large view|Remove star and delete note');
       // Remove star in This conversation: no question; it stays, dimmed, and ☆ Star again (no question) restores it exactly.
       questions.length=0;n=writes();await choose(keys.plain,'.opc-stars-menu-star');await until(()=>!api.isStarred(keys.plain),'menu unstar');await sleep(10);
       const dimmed=item(keys.plain)?.dataset.unstarred==='true'&&labels(keys.plain).startsWith('Add note|☆ Star again')&&questions.length===0&&S.posts.at(-1).starred===false;
@@ -832,7 +832,7 @@
     const notePosts=PS.posts.length;editor().querySelector('.opc-note-save').click();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
     const shownNote=item(userKey).querySelector('.opc-stars-note');
     check('phone: Save posts the note once, multi-line, and the entry shows it whole on two lines ['+JSON.stringify(shownNote.textContent)+']',PS.posts.length===notePosts+1&&
-      PS.posts.at(-1).note==='ask about flaky tests\nand the retry count'&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count'&&
+      PS.posts.at(-1).text==='ask about flaky tests\nand the retry count'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count'&&
       shownNote.querySelector('.opc-stars-note-text').dataset.rendering==='markdown'&&!item(userKey).querySelector('.opc-stars-head .opc-stars-note')&&
       shownNote.getBoundingClientRect().height>25);
     // A note's Markdown in the list: a heading and a list; its link opens in a new tab and never toggles the entry; a plain
@@ -865,7 +865,7 @@
     after.querySelector('.opc-stars-note-edit').click();await sleep(20);
     editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
     editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
-    check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).note==='ask about flaky tests\nand the retry count\n\nstill open'&&
+    check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).text==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
     // B: leaving the ★ view and coming back keeps the unstarred noted item, under 📝 Noted, not starred (after the stars), with

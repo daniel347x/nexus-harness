@@ -246,7 +246,7 @@
     check('Save writes only the saved view\'s note (trail and saved time kept); its card shows it rendered as Markdown; Recent roots\' note of A is untouched',
       same(fx.saved.entries[VA].entries,concurrent.entries)&&fx.saved.entries[VA].saved===concurrent.saved&&fx.saved.entries[VA].device==='desktop'&&Number.isFinite(fx.saved.entries[VA].noted)&&
       cardOf(P,A).querySelector('.g-rcard-note li')&&recentA.note==='');
-    check('the real editor submitted text only, never its stale trail or stamps',same(fx.saved.log.filter(r=>r.method==='POST').at(-1).body.set[VA],{text:'## Saved note\n\n- its own line'}));
+    check('the real editor submitted field-only note intent with its base and operation id, never its stale trail or stamps',(()=>{const sent=fx.saved.log.filter(r=>r.method==='POST').at(-1).body.set[VA];return sent.text==='## Saved note\n\n- its own line'&&sent.base==='Recent note: why A mattered'&&typeof sent.operationId==='string'&&!sent.entries&&!sent.whole&&!sent.saved&&!sent.noted;})());
     check('Save again declares whole-view intent on the existing marks route',explicitAgain);
     hist.saved.show('all');await until(()=>cardOf(P,A)&&!cardOf(P,A).dataset.saved,'All');
     hist.startNote(A);document.querySelector('.opc-note-editor textarea').value='Recent note, rewritten';document.querySelector('.opc-note-editor .opc-note-save').click();await until(()=>!document.querySelector('.opc-note-editor'),'Recent note rewritten');await settled(P);
@@ -332,7 +332,7 @@
         await until(()=>!ed.host.querySelector(embed==='phone'?'.opc-note-editor':'.g-rnote textarea'),embed+' long Save');
         await v.hist.settled();
         const posted=fx.rootNotes.filter(r=>r.embed===embed).at(-1)?.body;
-        record('root_note_4001_and_16000_exact: '+embed+' '+length+' exact POST and store',posted?.key===A&&posted.note===text&&fx.roots.db.roots.find(r=>r.key===A)?.note===text);
+        record('root_note_4001_and_16000_exact: '+embed+' '+length+' exact POST and store',posted?.key===A&&posted.text===text&&fx.roots.db.roots.find(r=>r.key===A)?.note===text);
         v=await recent(embed);
         const renderer=v.w.opcMessageMarkdown;v.w.opcMessageMarkdown=undefined;
         v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
@@ -350,11 +350,11 @@
       check(embed+': slow Recent-root Save keeps its buffer, no saved state before ACK',ed.box.isConnected&&ed.box.value===text&&fx.roots.db.roots.find(r=>r.key===A).note===before);
       fx.failRootNotes=true;fx.holdRootNotes=false;fx.heldRootNotes.shift().resolve();
       await until(()=>/publication failed|Not saved/.test((embed==='phone'?document.querySelector('.opc-note-status'):v.g('roots-status'))?.textContent),embed+' failed Save');
-      check(embed+': failed Recent-root Save keeps the latest 16000 characters and does not claim success',ed.box.isConnected&&ed.box.value===text&&fx.roots.db.roots.find(r=>r.key===A).note===before&&fx.rootNotes.at(-1).body.note===submitted);
+      check(embed+': failed Recent-root Save keeps the latest 16000 characters and does not claim success',ed.box.isConnected&&ed.box.value===text&&fx.roots.db.roots.find(r=>r.key===A).note===before&&fx.rootNotes.at(-1).body.text===submitted);
       fx.failRootNotes=false;ed.save();await v.hist.settled();
       await until(()=>fx.roots.db.roots.find(r=>r.key===A).note===text,embed+' retry saved');
       if(embed==='phone')await until(()=>!document.querySelector('.opc-note-editor'),'retry closed');
-      check(embed+': retry uses the same full-text saver',fx.rootNotes.at(-1).body.note===text);
+      check(embed+': retry uses the same full-text saver',fx.rootNotes.at(-1).body.text===text);
     }
     // F1: submit S, type N through the actual inline input listener while S's response is held, then ACK only S.
     // Keep observations even on old bytes; an editor dismissed by S makes the subsequent Save-N leg unobserved.
@@ -370,7 +370,7 @@
       await until(()=>fx.heldRootNotes.length,'F1 held '+dispatch);
       input(latest);ed.box.focus();ed.box.setSelectionRange(latest.length,latest.length);
       const held=fx.heldRootNotes.shift(),observed={length,dispatch,key:A,submittedLength:submitted.length,latestLength:latest.length,
-        requestIsSubmitted:held.body.key===A&&held.body.note===submitted,storeUnchangedBeforeAck:fx.roots.db.roots.find(r=>r.key===A).note===before,
+        requestIsSubmitted:held.body.key===A&&held.body.text===submitted,storeUnchangedBeforeAck:fx.roots.db.roots.find(r=>r.key===A).note===before,
         editableWhileHeld:ed.box.isConnected&&!ed.box.disabled&&!ed.box.readOnly&&ed.box.value===latest};
       fx.holdRootNotes=false;held.resolve();await v.hist.settled();
       const active=cardOf(v,A)?.querySelector('textarea');
@@ -383,7 +383,7 @@
       if(active){
         // Do not reconstruct a lost N on old bytes: this ordinary Save must use the surviving editor itself.
         ed.save();await v.hist.settled();
-        observed.followupPostIsLatest=fx.rootNotes.at(-1).body.key===A&&fx.rootNotes.at(-1).body.note===latest;
+        observed.followupPostIsLatest=fx.rootNotes.at(-1).body.key===A&&fx.rootNotes.at(-1).body.text===latest;
         observed.followupSettled=!cardOf(v,A)?.querySelector('textarea');
         v=await recent('desktop');ed=beginNote(v);
         observed.reloadReeditIsLatest=ed.box.value===latest&&fx.roots.db.roots.find(r=>r.key===A).note===latest;
@@ -413,12 +413,12 @@
       const observed={dispatch,key:A,submittedA,submittedB,beforeAck:observe(),
         capturedA:copy(heldA.body),requestsWhileAHeld:copy(fx.rootNotes.slice(requestsBefore)),followupObserved:false};
       record('F1 queued '+dispatch+': Save A is captured, Save B waits in order, and restored A stays editable before ACK',
-        heldA.body.key===A&&heldA.body.note===submittedA&&fx.rootNotes.length===requestsBefore+1&&
+        heldA.body.key===A&&heldA.body.text===submittedA&&fx.rootNotes.length===requestsBefore+1&&
         observed.beforeAck.stored===before&&observed.beforeAck.buffer===submittedA&&observed.beforeAck.sameEdit&&observed.beforeAck.editable);
       heldA.resolve();await until(()=>fx.heldRootNotes.length,'queued F1 Save B');
       const heldB=fx.heldRootNotes.shift();observed.capturedB=copy(heldB.body);observed.afterA=observe();
       record('F1 queued '+dispatch+': ACK A publishes only A and the queued request captures full B on the same key',
-        heldB.body.key===A&&heldB.body.note===submittedB&&observed.afterA.stored===submittedA&&fx.rootNotes.length===requestsBefore+2);
+        heldB.body.key===A&&heldB.body.text===submittedB&&observed.afterA.stored===submittedA&&fx.rootNotes.length===requestsBefore+2);
       fx.holdRootNotes=false;heldB.resolve();await v.hist.settled();observed.afterBoth=observe();
       const kept=observed.afterBoth;
       record('F1 queued '+dispatch+': both ACKs leave stored B and exact restored A in the same focused editable box with its caret and unsaved distinction',
@@ -431,7 +431,7 @@
         observed.followupSettled=!cardOf(v,A)?.querySelector('textarea');
         v=await recent('desktop');ed=beginNote(v);observed.reloadedText=ed.box.value;
         record('F1 queued '+dispatch+': ordinary surviving-editor Save A settles, then fresh reload/re-edit returns all 16000 characters',
-          observed.followupRequest.key===A&&observed.followupRequest.note===submittedA&&observed.followupSettled&&
+          observed.followupRequest.key===A&&observed.followupRequest.text===submittedA&&observed.followupSettled&&
           observed.reloadedText===submittedA&&fx.roots.db.roots.find(r=>r.key===A).note===submittedA);
         ed.cancel();
       }
@@ -461,7 +461,7 @@
         await until(()=>held.length&&!document.querySelector('.opc-note-editor'),'root RA&S away');
         await v.api.openHandle('[ap:OTHER1]');await settled(v);await flushed(v);
         held[0].resolve({text});
-        await until(()=>fx.rootNotes.at(-1)?.body.note===text&&fx.roots.db.roots.find(r=>r.key===A)?.note===text,'root background saved');
+        await until(()=>fx.rootNotes.at(-1)?.body.text===text&&fx.roots.db.roots.find(r=>r.key===A)?.note===text,'root background saved');
         check('root background RA&S saves all 16000 to its captured key after pane/generation changes',fx.rootNotes.at(-1).body.key===A&&fx.roots.db.roots.find(r=>r.key==='node:ap:OTHER1').note==='');
       }finally{window.opcRefineCore=realCore;localStorage.removeItem('refine_anthropic_api_key');}
     }

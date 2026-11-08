@@ -56,7 +56,8 @@
         Object.assign(r, {entries, cursor: body.cursor, saved: t, device: body.device || r.device});
       } else if (body.op === 'note') {
         if (!found) return {status: 404, body: {...list(), status: 'missing', error: 'that root is no longer in the list'}};
-        found.note = String(body.note).trim();
+        // Modern text is exact. Legacy note keeps the store's outer trim.
+        found.note = 'text' in body ? String(body.text) : String(body.note ?? '').trim();
       } else if (body.op === 'remove') db.roots = db.roots.filter(r => r.key !== body.key);
       else if (body.op === 'limit') db.limit = body.limit;
       else return {status: 400, body: {schemaVersion: 1, status: 'schema', error: 'op is visit, open, save, note, remove or limit'}};
@@ -83,7 +84,7 @@
       if (method === 'GET') r = handle('GET', null, key);
       else if (body?.set) {
         for (const [k, v] of Object.entries(body.set)) {
-          r = handle('POST', v === null ? {op: 'remove', key: k.slice(5)} : {op: 'note', key: k.slice(5), note: v.note});
+          r = handle('POST', v === null ? {op: 'remove', key: k.slice(5)} : {op: 'note', key: k.slice(5), ...v});
           if (r.status !== 200) break;
         }
       } else r = handle('POST', body);

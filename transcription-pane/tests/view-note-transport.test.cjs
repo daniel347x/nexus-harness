@@ -40,7 +40,14 @@ test('U04 saved note editor sends only captured key and text after a different t
   assert.equal(open.text, 'opened note');
   f.values.set(f.vkey, {...f.values.get(f.vkey), entries: [{handle: '[ap:OTHER1]'}], device: 'desktop', saved: 99});
   await open.save('submitted words');
-  assert.deepEqual(f.calls, [{key: f.vkey, value: {text: 'submitted words'}}]);
+  const sent = f.calls[0];
+  assert.equal(sent.key, f.vkey);
+  assert.equal(sent.value.text, 'submitted words');
+  assert.equal(sent.value.base, 'opened note');
+  assert.equal(typeof sent.value.operationId, 'string');
+  assert.equal(sent.value.retry, undefined);
+  assert.equal(sent.value.entries, undefined);
+  assert.equal(sent.value.whole, undefined);
 });
 
 test('U04 saved inline fallback also sends text only, not a cached whole entry', async () => {
@@ -48,7 +55,13 @@ test('U04 saved inline fallback also sends text only, not a cached whole entry',
   f.hist.saved.note(f.key);
   f.hist.outer.editing.text = 'inline submitted words';
   await f.hist.saveNote();
-  assert.deepEqual(f.calls, [{key: f.vkey, value: {text: 'inline submitted words'}}]);
+  const sent = f.calls[0];
+  assert.equal(sent.key, f.vkey);
+  assert.equal(sent.value.text, 'inline submitted words');
+  assert.equal(sent.value.base, 'opened note');
+  assert.equal(typeof sent.value.operationId, 'string');
+  assert.equal(sent.value.entries, undefined);
+  assert.equal(sent.value.whole, undefined);
 });
 
 test('U04 Save again, first star and Undo explicitly carry whole intent on the existing kind', async () => {
