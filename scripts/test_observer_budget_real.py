@@ -104,7 +104,156 @@ def socket_observation(handle, cap):
     code = W.watch(handle, cap, read=lambda: W.read_socket(handle), holders=lambda: [], out=lines.append)
     return {'exit': code, 'lines': lines, 'elapsed_s': time.monotonic() - started,
             'context_restored': I.current_observation_budget() is prior,
-             'holders': 'Inert empty fixture, not a native host observation'}
+              'holders': 'Inert empty fixture, not a native host observation'}
+
+
+# @beacon[
+#   id=observer-budget-real@semantic-map-observations,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Drives the unchanged map consumer and adapters against genuine private Cartographer jobs; records one deliberately discarded adapter answer or an unparsed launch followed by real active-list adoption and actual symbol resolution without replacing job bodies status finalizers or cache publication.,
+# ]
+class SemanticMapObservations:
+    """A recording and delivery-fault fixture, never a semantic launch substitute."""
+    def __init__(self):
+        self.case = ContextVar('semantic_map_case', default=None)
+        self.rows, self.tasks = {}, {}
+
+    def __enter__(self):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        owner = self
+
+        class Peer(oc_common.WorkflowyHTTP):
+            def __init__(self):
+                super().__init__()
+                self.case = owner.case.get()
+
+            async def _send_tool(self, family, arguments):
+                row = owner.rows[self.case]
+                budget = I.current_observation_budget()
+                attempt = {'family': family, 'arguments': arguments, 'started': time.monotonic(),
+                           'deadline': budget.deadline if budget else None}
+                row['wire_attempts'].append(attempt)
+                try:
+                    reply = await super()._send_tool(family, arguments)
+                    attempt['reply'] = I.as_dict(reply)
+                    if (self.case == 'lost' and family == 'beacon' and arguments['verb'] == 'map.refresh'
+                            and not row.get('discarded_answer')):
+                        # Deliberate delivery loss AFTER actual adapter framing.
+                        # This is not an unobserved TCP reset or an unparsed reply.
+                        row['discarded_answer'] = I.as_dict(reply)
+                        attempt['discarded_before_recovery_owner'] = True
+                        raise ConnectionResetError('C143 deliberate launch-answer delivery loss after framing')
+                    return reply
+                except BaseException as error:
+                    attempt.update(error_type=type(error).__name__, transport_loss=I.transport_loss(error))
+                    raise
+                finally:
+                    attempt['completed'] = time.monotonic()
+
+            async def call(self, family, verb, params=None, **kwargs):
+                row = owner.rows[self.case]
+                budget = I.current_observation_budget()
+                item = {'family': family, 'verb': verb, 'params': params,
+                        'deadline': budget.deadline if budget else None, 'started': time.monotonic()}
+                row['calls'].append(item)
+                try:
+                    text = await super().call(family, verb, params, **kwargs)
+                    item['reply'] = text
+                    if (family, verb) == ('beacon', 'map.refresh'):
+                        row['launches'] += 1
+                        row['invocation_id'] = kwargs['invocation_id']
+                        row['launch_reply'] = text
+                        row['job_id'] = M._find_job_id(M._j(text))
+                        if self.case == 'adopt':
+                            row['unparsed_delivery'] = 'C143 deliberately unparsed launch delivery'
+                            return row['unparsed_delivery']
+                    if family == 'system' and verb == 'job.status' and params.get('job_id'):
+                        if M._j(text).get('status') not in M.TERMINAL_OK | M.TERMINAL_BAD:
+                            row['_ready'].set()
+                    return text
+                finally:
+                    item['completed'] = time.monotonic()
+
+        def output(*args, **kwargs):
+            owner.rows[owner.case.get()]['lines'].append(' '.join(map(str, args)))
+
+        self.patches = ExitStack()
+        self.patches.enter_context(patch.object(M, 'Workflowy', Peer))
+        self.patches.enter_context(patch.object(M, 'print', output, create=True))
+        self.patches.enter_context(patch.object(M, 'SENTINEL_POLL_S', .1))
+        return self
+
+    def __exit__(self, *args):
+        self.patches.close()
+
+    async def run(self, case, handle, symbol, cap):
+        token = self.case.set(case)
+        row = self.rows[case]
+        prior = I.current_observation_budget()
+        started = time.monotonic()
+        try:
+            row['exit'] = await M.main(argparse.Namespace(node=handle, mode='file', repo_path=None,
+                no_probe=True, expect_symbol=symbol, timeout=cap, poll=.1, dry_run=False))
+            row.update(context_restored=I.current_observation_budget() is prior,
+                       elapsed_s=time.monotonic() - started, cap_s=cap)
+            return row
+        finally:
+            self.case.reset(token)
+
+    async def start(self, case, handle, symbol, cap=180):
+        self.rows[case] = dict(handle=handle, symbol=symbol, launches=0, lines=[], calls=[],
+                               wire_attempts=[], _ready=asyncio.Event())
+        task = self.tasks[case] = asyncio.create_task(self.run(case, handle, symbol, cap))
+        ready = asyncio.create_task(self.rows[case]['_ready'].wait())
+        try:
+            await asyncio.wait((ready, task), return_when=asyncio.FIRST_COMPLETED)
+            assert ready.done(), ('real job did not remain active', case, task.result())
+        finally:
+            if not ready.done():
+                ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
+        return self.rows[case]
+
+    async def finish(self, case):
+        await self.tasks[case]
+        return {key: value for key, value in self.rows[case].items() if not key.startswith('_')}
+
+
+def verify_semantic_map_observations(rows):
+    """Require actual keyed recovery, active-list adoption and resolved symbols separately."""
+    assert set(rows) == {'lost', 'adopt', 'failed'}
+    for case, row in rows.items():
+        assert row['launches'] == 1 and row['job_id'] and row['context_restored']
+        sends = [item for item in row['wire_attempts']
+                 if item['family'] == 'beacon' and item['arguments']['verb'] == 'map.refresh']
+        carriers = [item['arguments']['params']['_nexus'] for item in sends]
+        assert all(item['invocation_id'] == row['invocation_id'] for item in carriers)
+        assert all(item['deadline'] is None for item in sends)
+        assert [item['intent'] for item in carriers] == (['invoke', 'recover'] if case == 'lost' else ['invoke'])
+        text = '\n'.join(row['lines'])
+        if case == 'lost':
+            assert sends[0]['discarded_before_recovery_owner'] and sends[0]['transport_loss']
+            assert M._find_job_id(row['discarded_answer']) == row['job_id']
+            assert M._find_job_id(M._j(row['launch_reply'])) == row['job_id']
+            meta = sends[-1]['reply']['_meta']['workflowy-nexus/invocation']
+            assert meta['replayed'] and meta['retained']
+        elif case == 'adopt':
+            assert 'ADOPTED the active job ' + row['job_id'] in text
+            listed = [M._j(item['reply']) for item in row['calls']
+                      if item['verb'] == 'job.status' and not item['params'].get('job_id')]
+            assert any(candidate.get('job_id') == row['job_id'] and candidate.get('root_uuid') == row['handle']
+                       for reply in listed for key in ('detached_jobs', 'in_memory_jobs') for candidate in reply.get(key, []))
+        if case != 'failed':
+            assert row['exit'] == 0 and 'sentinel resolved yes' in text
+            assert any(item['verb'] == 'resolve' and M._j(item.get('reply', '')).get('match_count', 0) >= 1
+                       for item in row['calls'])
+        else:
+            assert row['exit'] == M.EXIT_FAILED and 'FAILED' in text and row['job_id'] in text
+            assert any(item['verb'] == 'job.status' and M._j(item.get('reply', '')).get('status') == 'failed'
+                       for item in row['calls'])
+    return rows
 
 
 # @beacon[
@@ -595,7 +744,8 @@ def test_broken_pipe_expiry_closes_its_context_before_a_fresh_observer(monkeypat
 def private_peer(surface):
     state = {"refuse_until": 0, "faulted": False, "requests": [], "initializes": 0, "refusals": 0,
              "deletes": 0, "launches": 0, "initialize_gate": None, "reply_gate": None,
-             'consumer_draining': False, 'fixture_jobs': {}, 'sdk_stale_once': False, 'resolve_delay': 0}
+             'consumer_draining': False, 'fixture_jobs': {}, 'sdk_stale_once': False, 'resolve_delay': 0,
+             'semantic_receipts': {}, 'semantic_release': set()}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -648,6 +798,42 @@ def private_peer(surface):
                 assert method == "tools/call"
                 family = request["params"]["name"]
                 args = request["params"]["arguments"]
+                if surface == 'semantic-consumer':
+                    # Scripted receipt peer only. Native qualification uses
+                    # actual Cartographer admission, work and durable answers.
+                    params, verb = args.get('params', {}), args['verb']
+                    payload = {'success': True}
+                    meta = None
+                    if (family, verb) == ('beacon', 'map.refresh'):
+                        carrier = params['_nexus']
+                        key = carrier['invocation_id']
+                        if key not in state['semantic_receipts']:
+                            assert carrier['intent'] == 'invoke'
+                            state['launches'] += 1
+                            state['semantic_receipts'][key] = {
+                                'job_id': 'carto-refresh-file-' + str(state['launches']).zfill(8),
+                                'root_uuid': params['node_handle'], 'created_at': __import__('datetime').datetime.now(
+                                    __import__('datetime').timezone.utc).isoformat()}
+                        payload.update(state['semantic_receipts'][key])
+                        meta = {I.META_KEY: {'protocol': 1, 'invocation_id': key, 'state': 'completed',
+                            'replayed': carrier['intent'] == 'recover', 'retained': True}}
+                    elif (family, verb) == ('system', 'job.status'):
+                        if params.get('job_id'):
+                            job = next(row for row in state['semantic_receipts'].values() if row['job_id'] == params['job_id'])
+                            case = job['root_uuid']
+                            payload.update(job, status=('failed' if case == 'failed' else 'completed')
+                                if case in state['semantic_release'] else 'running')
+                        else:
+                            payload['detached_jobs'] = list(state['semantic_receipts'].values())
+                    elif (family, verb) == ('beacon', 'resolve'):
+                        payload['match_count'] = 1
+                    elif (family, verb) == ('node', 'read'):
+                        payload['note'] = 'Path: private.py'
+                    value = {'content': [{'type': 'text', 'text': json.dumps(payload)}], 'structuredContent': payload}
+                    if meta:
+                        value['_meta'] = meta
+                    self.answer(200, {'jsonrpc': '2.0', 'id': request['id'], 'result': value})
+                    return
                 if family == 'd2_observer_job':
                     job_id = 'observer-fixture-' + ('a' if args['mode'] == 'held' else 'b') * 32
                     payload = {'success': True, 'job_id': job_id,
@@ -779,6 +965,26 @@ def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, reco
         assert state['launches'] == 0 and len(state['fixture_jobs']) == 2
         record_property('consumer_construction', json.dumps(result))
         record_property('scope', 'Portable scripted peer and real adapters; native job storage and successor identity remain separate.')
+
+
+def test_semantic_map_consumer_delegates_keyed_recovery_adoption_and_terminal_failure(monkeypatch, record_property):
+    """Real adapters and consumer, but a scripted peer, not semantic job execution."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'private-semantic-fixture')
+    with private_peer('semantic-consumer') as (url, state):
+        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        async def run():
+            rows = {}
+            with SemanticMapObservations() as owner:
+                for case in ('lost', 'adopt', 'failed'):
+                    await owner.start(case, case, 'private_' + case, cap=10)
+                    state['semantic_release'].add(case)
+                    rows[case] = await owner.finish(case)
+            return verify_semantic_map_observations(rows)
+        rows = asyncio.run(run())
+        assert state['launches'] == 3 and len(state['semantic_receipts']) == 3
+        record_property('semantic_consumer_record', json.dumps(rows))
+        record_property('scope', 'Scripted receipt peer and actual adapter recovery; actual semantic bodies are qualified separately.')
 
 
 @pytest.mark.parametrize('kind', ['http', 'sdk', 'fastmcp'])
