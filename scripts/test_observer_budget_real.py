@@ -107,7 +107,7 @@ def socket_observation(handle, cap):
 
 
 def verify_native_observers(record):
-    """Require capped recovery beside an original accepted answer and separate successor."""
+    """Require original work/successor facts; a late session rejection permits no late reopen."""
     socket = record['socket']
     assert socket['exit'] == 5 and 'UNKNOWN' in '\n'.join(socket['lines'])
     assert 'call `' in '\n'.join(socket['lines']) and socket['context_restored']
@@ -129,9 +129,19 @@ def verify_native_observers(record):
                            for item in row['attempts'])
             else:
                 opens = [item for item in row['attempts'] if item['owner'] == '_open_once']
-                assert opens and any(item.get('error_type') or item['completed'] >= row['deadline']
-                                     for item in opens), (kind, row)
-                if kind.endswith('-reopen'):
+                if not opens and kind == 'sdk-reopen':
+                    # The stale-session reply itself can consume the cap. An
+                    # ensuing reopen would then violate the observer contract.
+                    assert len(row['attempts']) == 1
+                    rejected = row['attempts'][0]
+                    assert rejected['owner'] == '_send_tool' and rejected.get('not_sent')
+                    assert rejected['completed'] >= row['deadline']
+                    assert rejected.get('rpc_errors') == [{'type': 'mcp.shared.exceptions.MCPError',
+                        'error': {'code': -32600, 'message': 'Session not found'}}]
+                else:
+                    assert opens and any(item.get('error_type') or item['completed'] >= row['deadline']
+                                         for item in opens), (kind, row)
+                if kind.endswith('-reopen') and opens:
                     assert any(item['owner'] == '_reopen' for item in row['attempts'])
     assert record['unbounded']['context_unbounded']
     assert record['unbounded']['answer'] and record['unbounded']['completed_after_expiry']
@@ -164,7 +174,7 @@ def verify_native_observers(record):
     return record
 
 
-@pytest.mark.parametrize('framing', ['connect-error', 'late-framing'])
+@pytest.mark.parametrize('framing', ['connect-error', 'late-framing', 'late-session-rejection'])
 def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
     """Synthetic detector construction; actual native outcomes remain separate."""
     from copy import deepcopy
@@ -200,7 +210,24 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
               'typed_drain_reply': I.error_result({'code': 'restarting'})}
     for kind in ('http-reopen', 'sdk-reopen'):
         record['outage'][kind]['attempts'].append({'owner': '_reopen', 'started': 10.0, 'deadline': deadline})
+    if framing == 'late-session-rejection':
+        record['outage']['sdk-reopen']['attempts'] = [{
+            'owner': '_send_tool', 'started': 10.0, 'completed': 11.0, 'deadline': deadline,
+            'not_sent': True, 'rpc_errors': [{'type': 'mcp.shared.exceptions.MCPError',
+                'error': {'code': -32600, 'message': 'Session not found'}}]}]
     verify_native_observers(record)
+    if framing == 'late-session-rejection':
+        for change in ('late-reopen', 'application-code', 'early-rejection'):
+            broken = deepcopy(record)
+            rejected = broken['outage']['sdk-reopen']['attempts'][0]
+            if change == 'late-reopen':
+                broken['outage']['sdk-reopen']['attempts'].append({'owner': '_reopen', 'started': 11.0, 'deadline': deadline})
+            elif change == 'application-code':
+                rejected['rpc_errors'][0]['error']['code'] = -32602
+            else:
+                rejected['completed'] = 10.1
+            with pytest.raises(AssertionError):
+                verify_native_observers(broken)
     broken = deepcopy(record)
     broken['outage']['http-initialize']['attempts'][0].pop('error_type', None)
     broken['outage']['http-initialize']['attempts'][0]['completed'] = 10.1
