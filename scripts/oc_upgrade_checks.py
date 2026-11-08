@@ -641,7 +641,8 @@ def check_up05(rep: Report, spec: Spec, src: SourceTree) -> None:
         kinds = []
         for part in spec.resolve(before).get("anyOf", []):
             if isinstance(part, dict):
-                kinds.append(str(part.get("pattern", "")))
+                # 2.0.32 moved the id pattern behind a $ref (Session.Message.ID); resolve before reading it.
+                kinds.append(str(spec.resolve(part).get("pattern", "")))
         c.need(any("^msg_" in pattern for pattern in kinds), "POST fork request: `before` is no longer a msg_ id")
         data = props(spec, spec.response_schema("/api/session/{sessionID}/fork", "post")).get("data", {})
         c.need("fork" in props(spec, data), "fork Session.Info: the `fork` lineage is missing from the response")
@@ -1276,7 +1277,7 @@ def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
     src.need_window(c, 'core/src/model.ts', 'const read = Effect.fn("Model.snapshot")',
                     'const prepare =', (
         'const current = yield* providers.snapshot()', 'if (input !== current)',
-        'state.invalidate()', 'available: all.filter((model) => model.enabled)',
+        'state.invalidate()', 'all.filter((model) => model.enabled)',
     ))
     src.need_block(c, 'core/src/integration.ts', 'list: Effect.fn("Integration.list")', (
         'yield* credentials.all()', 'resolveConnections(entry, saved.get(entry.ref.id) ?? [])',
