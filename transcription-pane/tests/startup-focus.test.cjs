@@ -95,3 +95,37 @@ for (const covering of ['reply', 'item note', 'session note', 'new focus', 'none
     assert.equal(focuses, covering === 'none' ? 1 : 0); assert.equal(f.ctx.document.activeElement, chosen);
   });
 }
+
+function launchFormFixture() {
+  const document = {activeElement: {id: 'body'}}, elements = new Map(), pending = hold();
+  const nm = id => {
+    if (!elements.has(id)) elements.set(id, {value: '', dataset: {}, ownerDocument: document, focuses: 0,
+      focus() { this.focuses++; document.activeElement = this; }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }});
+    return elements.get(id);
+  };
+  const context = vm.createContext({document, nm, $: () => ({}), state: {backend: 'claude'},
+    placeNewBox() {}, isClaudeManager: () => false, newManagerStatus() {},
+    loadFirstMessages: () => pending.promise.then(() => ({subSession: 'First message'})), claudeRequest: () => pending.promise.then(() => ({})),
+    managerOrder: () => ({nextSub: () => ({id: '2-a', parent: '2', name: 'Manager-Session-2-a'}), opening: text => text}), newManagerRuntime() {}});
+  vm.runInContext(['windowOverBox', 'openNewManager', 'openNewSub'].map(owner).join('\n'), context);
+  return {document, nm, context, pending};
+}
+for (const name of ['openNewManager', 'openNewSub']) {
+  for (const covering of ['item note', 'new focus', 'framed focus', 'none']) {
+    test(name + ': delayed form opening preserves ' + covering, async () => {
+      const f = launchFormFixture(), childDocument = {activeElement: {id: 'old child field'}};
+      if (covering === 'framed focus') {
+        f.nm('claude-new-manager-form').ownerDocument = childDocument;
+        f.nm('claude-new-sub-form').ownerDocument = childDocument;
+      }
+      const done = f.context[name]();
+      const field = f.nm(name === 'openNewManager' ? 'claude-new-name' : 'claude-new-sub-text');
+      assert.equal(field.focuses, 0, 'the real form owner is suspended before its focus');
+      if (covering === 'item note') f.context.opcNoteEditor = {isOpen: () => true};
+      if (covering === 'new focus') f.document.activeElement = {id: 'new input'};
+      if (covering === 'framed focus') childDocument.activeElement = {id: 'new child input'};
+      f.pending.release(); await done;
+      assert.equal(field.focuses, covering === 'none' ? 1 : 0);
+    });
+  }
+}

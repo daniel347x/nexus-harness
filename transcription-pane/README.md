@@ -2670,7 +2670,8 @@ its single column in the frame.
 Slow saved-target validation at startup, moving to the current Manager, and a Send or Refine finishing underneath
 leave Reply, the page's item-note editor and the sessions frame's note editor in charge of their own focus and caret.
 They also leave a newer focused control alone. An ordinary uncovered startup still focuses the main draft; there is
-no extra startup wait or focus owner.
+no extra startup wait or focus owner. The existing New Manager and sub-session forms likewise leave a newer focus
+alone when their suggested defaults arrive, including a control in the sessions document.
 
 On the phone every note box (items, calls, sessions, saved views, Recent roots and notes with no subject) has **⌨** in its
 reserved lower-right column while the keyboard is down: the main draft's end-caret, scroll-to-end and synchronous tap-focus

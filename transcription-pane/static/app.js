@@ -1013,12 +1013,12 @@ async function currentManagerSelected(info) {
 //   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. Completion leaves an open Reply or either note host and any newer focused control alone. It undoes nothing the older Manager already received.,
 // ]
 async function moveToCurrentManager() {
-  const focused = document.activeElement;
   const view = state.managerMove ? null : olderManagerView();
   if (!view?.choice || !view.info.sendable) return;
   const {choice, info, verdict} = view;
   let id = drafts ? drafts.activeId() : null, staged = null;
   state.managerMove = verdict; renderOlderManager();
+  const focused = document.activeElement; // after the moving button's own synchronous disable/blur
   try {
     if (choice.kind === 'sent') { staged = drafts.stage(choice.text); id = staged.id; olderMoved().add(choice.id); }
     const text = choice.kind === 'go' ? null : draftText(id);
@@ -1451,7 +1451,6 @@ function restoreRefineButton(label) {
 //   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
 async function refine(mode, passage) {
-  const focused = document.activeElement;
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
@@ -1481,6 +1480,7 @@ async function refine(mode, passage) {
     box.readOnly = true; $('send-btn').disabled = true;
     showRefineRunning(ctrl);
   }
+  const focused = document.activeElement; // replacing the Refine button may itself have blurred it
   const t0 = Date.now();
   let doneLabel = null, outcome = 'failed';
   try {
@@ -1927,11 +1927,18 @@ function placeNewBox(choicesSlot, here = false) {
     if (node && typeof slot?.appendChild === 'function' && node.parentNode !== slot) slot.appendChild(node);
   }
 }
+// @beacon[
+//   id=opc-pane@openNewManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Opens the existing New Manager form and reads its suggested name and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page.,
+// ]
 async function openNewManager(here = false) {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
   if (nm('claude-new-sub-form')) nm('claude-new-sub-form').hidden = true;
   placeNewBox('claude-new-choices-slot', here);
   form.hidden = false;
+  const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
   newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
     'A fresh conversation with today’s Manager prompt; its first message goes out when it is ready. The current Manager keeps running untouched.');
@@ -1943,7 +1950,7 @@ async function openNewManager(here = false) {
     if (typeof d.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = d.effort;
   } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
   if (nm('manager-new-runtime')?.value === 'opencode') await newManagerRuntime();
-  nm('claude-new-name').focus?.();
+  if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) nm('claude-new-name').focus?.();
 }
 // @beacon[
 //   id=opc-pane@newManagerRuntime,
@@ -2129,7 +2136,7 @@ async function newManagerOpening(name) {
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. here = opened from the conversation's top row, the box under that row (placeNewBox).,
+//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. Late defaults leave a newer parent or form-document focus and any open Reply/note editor alone. here = opened from the conversation's top row, the box under that row (placeNewBox).,
 // ]
 async function openNewSub(here = false) {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
@@ -2139,6 +2146,7 @@ async function openNewSub(here = false) {
   if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
   placeNewBox('claude-new-sub-choices-slot', here);
   form.hidden = false;
+  const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   if (!next) {
     nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = '';
     return newManagerStatus(names.some(n => managerOrder()?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
@@ -2151,7 +2159,9 @@ async function openNewSub(here = false) {
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
   }
   form.dataset.name = next.name;
-  box.focus?.(); try { box.setSelectionRange(box.value.length, box.value.length); } catch (_) { /* focus is enough */ }
+  if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) {
+    box.focus?.(); try { box.setSelectionRange(box.value.length, box.value.length); } catch (_) { /* focus is enough */ }
+  }
   // OpenCode already chosen (this page load): its catalog is read again; a failed read keeps its own status in view.
   if (nm('manager-new-runtime')?.value === 'opencode' && !await newManagerRuntime()) return;
   newManagerStatus('Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
@@ -3081,7 +3091,7 @@ async function controlClaude(operation,value) {
 //   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host.,
 // ]
 async function send(which, automatic = false) {
-  const focused = document.activeElement;
+  let focused = document.activeElement;
   if (automatic && (!drafts || !drafts.get(which))) return; // never fall back to the main box for a removed staged reply
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
@@ -3130,6 +3140,7 @@ async function send(which, automatic = false) {
   let draftSavedAtSend = true; if (!drafts || draftId === drafts.activeId()) { clearTimeout(draftTimer); draftSavedAtSend = saveDraft(); }
   state.sending = true;
   $('send-btn').disabled = true;
+  if (!automatic) focused = document.activeElement; // ordinary Send has not awaited yet; its disable may blur the button
   try {
     try {
       const active = (await oc('GET', '/api/session/active')).data || {};

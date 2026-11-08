@@ -11,8 +11,8 @@ posts it here; this module runs the installed Claude Code CLI once and answers t
 - the login is the account selected for new work (``accounts.capture_selection``, under the account-switch gate: a
   switch in progress refuses with 409 instead of racing it), applied to a sanitized environment
   (``launch.sanitize_environment`` drops every API key, auth token, provider switch and base URL, so there is no API-key
-   route to fall back to); the CLI's init frame must report the literal ``apiKeySource: 'none'``, no tools and no MCP servers, else the
-  process is stopped and the call refused;
+  route to fall back to); the CLI's init frame must report the literal ``apiKeySource: 'none'``, no tools and no MCP
+  servers, else the process is stopped and the call refused;
 - a time limit (TIME_LIMIT): the process group is killed when it passes, when the page goes away (``gone``: its Cancel or
   a closed window ends the request's connection), or on any failure; nothing outlives the request.
 """
@@ -212,5 +212,5 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=CLI, 
             'seconds': round(clock() - started, 1), 'durationMs': result.get('duration_ms'),
             'usage': {key: usage.get(key) for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
                                                       'cache_creation_input_tokens')},
-             'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
+            'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
                       'mcpServers': len(init.get('mcp_servers') or [])}}

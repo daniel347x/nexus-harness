@@ -39,6 +39,8 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
         generation: target.generation, uuid: target.uuid, source: 'host', role: 'Manager', capabilities: target.capabilities, lifecycle: 'live',
         liveState: {native_session_state: 'idle', primary_turn_open: false, owner: 'live', pending_message_uuids: []}});
       if (url.startsWith('/api/item-stars/note-context')) return json({schemaVersion: 1, kind: 'message', item: 'Fixture subject', history: '', after: ''});
+      if (url === '/oc/api/session/active') return json({data: {}});
+      if (url === '/api/send') return json({data: {id: 'fixture-send'}, thinking: 'unchanged'});
       if (url.startsWith('https://openrouter.ai/')) return new Promise(resolve => probe.models.push(text => resolve(json({choices: [{finish_reason: 'stop', message: {content: text}}]}))));
       throw Error('No live IO: ' + url);
     };
@@ -89,6 +91,14 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     if (group === 'reply') {
       await attempt('Reply startup', () => trace('reply'));
       await attempt('uncovered startup', async () => { const e = await boot(); await e.finish(); record('ordinary uncovered startup focuses the main draft', e.d.activeElement === e.main && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
+      await attempt('ordinary Send button', async () => { const e = await boot({saved: false}); e.state.backend = 'opencode'; e.state.target = {id: 'ses_focus001', title: 'Fixture', agent: 'manager'};
+        const button = e.d.getElementById('send-btn'); button.disabled = false; button.focus(); button.click();
+        await until(() => e.probe.requests.some(r => r.url === '/api/send') && !e.state.sending, 'ordinary Send');
+        record('ordinary Send returns focus after its own button disable, without a new choice', e.d.activeElement === e.main && e.main.value === ''); e.frame.remove(); });
+      await attempt('ordinary Refine button', async () => { const e = await boot({saved: false}); e.w.localStorage.setItem('pane_claude_no_context_v1', 'true');
+        const button = e.d.getElementById('refine-btn'); button.focus(); button.click(); await until(() => e.probe.models.length === 1, 'ordinary Refine');
+        e.probe.models[0]('Cleaned words.'); await until(() => e.main.value === 'Cleaned words.', 'Refine result');
+        record('ordinary Refine returns focus after replacing its own button, without a new choice', e.d.activeElement === e.main); e.frame.remove(); });
       await attempt('new deliberate focus', async () => { const e = await boot(), input = e.d.createElement('input'); e.d.body.append(input); input.focus(); input.value = 'settings'; input.setSelectionRange(3, 3); await e.finish();
         input.ownerDocument.execCommand('insertText', false, 'X'); record('a newer uncovered deliberate input keeps its focus, text and caret', e.d.activeElement === input && input.value === 'setXtings' && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
       await attempt('two independent tabs', async () => { const a = await boot(), b = await boot(), ba = await open(a, 'reply'), bb = await open(b, 'reply');
