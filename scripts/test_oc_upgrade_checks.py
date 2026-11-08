@@ -590,9 +590,11 @@ def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
     assert "__oc_upgrade_fails__" not in result.stdout
 
 
+@pytest.mark.parametrize('local', [False, True])
 @pytest.mark.parametrize('rollback', [False, True])
-def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_path, rollback):
-    """A refused connection permits both shell routes: scratch HOME/binary, real Manager check, stub restart."""
+def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_path, rollback, local):
+    """A refused connection permits both shell routes: scratch HOME/binary, real Manager check, stub restart.
+    With --binary the given file (reporting the wanted version) replaces the binary and the installer is never run."""
     home = fake_home(tmp_path, current='2.0.24', target='2.0.25')
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
@@ -624,6 +626,13 @@ esac
         state.mkdir(parents=True)
         (state / 'history.tsv').write_text('now\t2.0.23\t2.0.24\tupgrade\n')
         args = ['--rollback']
+    want = '2.0.23' if rollback else '2.0.25'
+    if local:
+        kept = tmp_path / 'kept-opencode'
+        kept.write_text(f'#!/usr/bin/env bash\ncase "$1" in\n--version) echo {want} ;;\n'
+                        f'api) printf \'{{"data":{{"version":"{want}"}}}}\\n\' ;;\nesac\n')
+        kept.chmod(0o755)
+        args += ['--binary', str(kept)]
     with socket.socket() as service, socket.socket() as probe:
         service.bind(('127.0.0.1', 0))
         probe.bind(('127.0.0.1', 0))
@@ -633,8 +642,11 @@ esac
         result = subprocess.run(['bash', str(repo / 'scripts/oc_upgrade.sh'), *args], env=env,
                                 cwd=repo, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert log.read_text().splitlines() == [
-        'manager-check --check-managers', 'upgrade ' + ('2.0.23' if rollback else '2.0.25'), 'restart --warm']
+    installer = [] if local else ['upgrade ' + want]
+    assert log.read_text().splitlines() == ['manager-check --check-managers', *installer, 'restart --warm']
+    if local:
+        assert binary.read_text() == kept.read_text()
+        assert f'binary is {want}' in result.stdout and f'the service reports {want}' in result.stdout
     assert 'No OpenCode service is running (connection refused).' in result.stdout
 
 

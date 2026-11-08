@@ -5,6 +5,9 @@
 #   bash scripts/oc_upgrade.sh [VERSION]           # check → upgrade → restart → smoke test
 #   bash scripts/oc_upgrade.sh --rollback          # back to the version before the last upgrade (same major only)
 #   --force                                        # upgrade even though a contract check failed
+#   --binary PATH                                  # install this already-downloaded binary (its --version must be
+#                                                  # the target) instead of `opencode upgrade`; with --rollback, the
+#                                                  # kept previous binary (upstream deletes old releases)
 #
 # VERSION defaults to the newest vX.Y.Z tag of the running major version (anomalyco/opencode). From Windows:
 #   wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_upgrade.sh --check"
@@ -62,17 +65,21 @@ SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/sr
 # packages/ai/src carries the effort pipeline, and protocol/openapi.json is the schema the contract is checked against.
 REQUIRED_SOURCES="packages/ai/src packages/schema/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
 
-CHECK_ONLY=0; ROLLBACK=0; FORCE=0; TARGET=""
+CHECK_ONLY=0; ROLLBACK=0; FORCE=0; TARGET=""; LOCAL_BIN=""; WANT_BIN=0
 for a in "$@"; do
+  if [ "$WANT_BIN" = 1 ]; then LOCAL_BIN="$a"; WANT_BIN=0; continue; fi
   case "$a" in
     --check) CHECK_ONLY=1 ;;
     --rollback) ROLLBACK=1 ;;
     --force) FORCE=1 ;;
+    --binary) WANT_BIN=1 ;;
+    --binary=*) LOCAL_BIN="${a#--binary=}" ;;
     -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     v*|[0-9]*) TARGET="${a#v}" ;;
     *) echo "unknown argument: $a"; exit 2 ;;
   esac
 done
+[ "$WANT_BIN" = 1 ] && { echo "--binary needs a path"; exit 2; }
 
 say() { printf '%s\n' "$*"; }
 ok() { printf '  ✅ %s\n' "$*"; }
@@ -86,6 +93,20 @@ major="${current%%.*}"
 
 busy_check() {
   python3 "$REPO/scripts/opencode_server.py" --check-managers || exit 3
+}
+
+# Put version $1 at $BIN: OpenCode's own installer, or (--binary) the given file once it reports that version,
+# copied beside $BIN and renamed over it, so the running service keeps its old inode until the restart.
+install_binary() {
+  local want="$1" got
+  if [ -z "$LOCAL_BIN" ]; then
+    "$BIN" upgrade "$want" --method curl > "$STATE/upgrade.log" 2>&1
+    return
+  fi
+  got="$("$LOCAL_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -1)"
+  [ "$got" = "$want" ] || { echo "--binary $LOCAL_BIN reports '${got:-nothing}', not $want" > "$STATE/upgrade.log"; return 1; }
+  cp "$LOCAL_BIN" "$BIN.new.$$" && chmod 755 "$BIN.new.$$" && mv -f "$BIN.new.$$" "$BIN" \
+    && echo "installed $LOCAL_BIN ($got) at $BIN" > "$STATE/upgrade.log"
 }
 
 restart_and_smoke() {
@@ -108,7 +129,7 @@ if [ "$ROLLBACK" = 1 ]; then
   say "Rolling back: $current → $prev"
   busy_check
   mkdir -p "$STATE"
-  "$BIN" upgrade "$prev" --method curl > "$STATE/upgrade.log" 2>&1 || { tail -20 "$STATE/upgrade.log"; say "❌ opencode upgrade $prev failed"; exit 1; }
+  install_binary "$prev" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $prev failed"; exit 1; }
   printf '%s\t%s\t%s\trollback\n' "$(date -Is)" "$current" "$prev" >> "$HISTORY"
   restart_and_smoke "$prev"
   [ "$FAILS" = 0 ] && say "✅ rolled back to $prev" || say "⚠️ rolled back, but $FAILS smoke check(s) failed"
@@ -288,7 +309,7 @@ fi
 busy_check
 mkdir -p "$STATE"
 say ""; say "── upgrade $current → $TARGET ──"
-"$BIN" upgrade "$TARGET" --method curl > "$STATE/upgrade.log" 2>&1 || { tail -20 "$STATE/upgrade.log"; say "❌ opencode upgrade failed; nothing restarted (log: $STATE/upgrade.log)"; exit 1; }
+install_binary "$TARGET" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $TARGET failed; nothing restarted (log: $STATE/upgrade.log)"; exit 1; }
 say "  upgraded (installer log: $STATE/upgrade.log)"
 printf '%s\t%s\t%s\tupgrade\n' "$(date -Is)" "$current" "$TARGET" >> "$HISTORY"
 FAILS=0
