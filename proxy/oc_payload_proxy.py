@@ -541,6 +541,10 @@ class Relay(BaseHTTPRequestHandler):
                 set_state(witness, phase=("recovered" if status not in retryable else "gave_up"), route=name,
                           model=summary.get("model"), attempt=attempt, max_retries=status_retries,
                           last_status=status, next_try_at=None)
+            if name == "kimi":   # Kimi Code's quota shows only in its Console: keep whatever its replies say about it
+                summary["kimi_headers"] = {k.lower(): v for k, v in resp.getheaders()
+                                           if any(w in k.lower() for w in ("limit", "quota", "usage", "remaining", "reset"))}
+                summary["kimi_header_names"] = sorted({k.lower() for k, _ in resp.getheaders()})
             if stop:
                 print(f"[proxy] {name} {summary.get('model')} session={sess} → 429 {stop}"
                       f"{' (concurrent request limit: RISK CONTROL, Dan’s stop sign)' if stop == 'risk_control' else ''}; "

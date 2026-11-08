@@ -247,6 +247,24 @@ def test_kimi_transient_429_then_success_and_opencodes_user_agent_reaches_moonsh
         up.close()
 
 
+def test_kimi_reply_headers_about_quota_are_logged(run_proxy, monkeypatch):
+    up = Upstream([429], error_body=KIMI_QUOTA, error_headers={"X-RateLimit-Remaining": "0", "X-Request-Id": "r1"})
+    records = []
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        assert post_kimi(base)[0] == 429
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:   # the record is written just after the reply's last byte
+            time.sleep(0.02)
+        rec = records[0]
+        assert rec["kimi_429"] == "account_limit" and rec["kimi_headers"] == {"x-ratelimit-remaining": "0"}
+        assert "x-request-id" in rec["kimi_header_names"] and rec["user_agent"] == OPENCODE_UA
+    finally:
+        up.close()
+
+
 def test_backoff_schedule_and_retry_after():
     cfg = proxy.RETRY_DEFAULTS
     waits = [proxy.backoff_s(n, cfg, None) for n in range(1, 11)]
