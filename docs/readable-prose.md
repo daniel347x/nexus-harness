@@ -53,17 +53,19 @@ Targeted offline check: `node --test scripts/test_readable_prose.mjs`.
 ## GPT context targets
 
 The single GPT row in `plugins/context-status.ts` advises primary sessions to
-hand off at 45% and workers to land by 50% of their real window (392,400 and
-436,000 tokens on the 872K plan window). `oc_common.context_profile`, seat resume
+hand off at 65% and workers to land by 70% of their real window (566,800 and
+610,400 tokens on the 872K plan window). `oc_common.context_profile`, seat resume
 and the Claude host read that same table; there is no second GPT target constant.
 Other model profiles and explicit argument/launch target overrides are unchanged.
 These are advisory targets: finish the coherent piece in hand, not a new refusal,
 context truncation or forced compaction.
 
-Lower context alone did not cure the frozen writing task, even at 45%. With the
-prose instruction and medium verbosity it reduces exposure to the long-history
-failure, but residual number/citation joins remain possible. This is not a hard
-safe boundary or a claim that a provider/model emission bug is eliminated.
+Lower context alone did not cure the frozen writing task, even at 45%: the writer
+instruction, the late reminder and medium verbosity are what remove the long glued
+runs. With the strong rule and reminder, the frozen task at nominal 70% (provider
+input about 68.9%) produced no five-word monster in 36 replies, against 11 of 36
+under the previous rule. Shorter joins remain possible. This is not a hard safe
+boundary or a claim that a provider/model emission bug is eliminated.
 
 Install through the same `--activate` command. The tool's profile table hot-loads
 for existing sessions; script callers read it from disk. A session already given
