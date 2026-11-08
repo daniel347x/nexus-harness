@@ -181,14 +181,15 @@ class DocumentKind:
 #   id=opc-marks@ViewSavedKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Saved-view notes extend MarkDocument's existing locked publication with C8 field-only saves and exact versions. Explicit whole writes retain Save again and Undo; untagged stamped legacy changed-note values take note-only precedence and cannot roll back a newer trail. No second store or inferred intent.,
+#   comment=Saved-view notes extend MarkDocument's existing locked publication with C8 field-only saves and exact versions. Explicit whole writes retain Save again and Undo; untagged stamped legacy note values take note-only precedence including equality and cannot roll back a newer trail. Ambiguous old deliberate Save again has the same cost. No second store or inferred intent.,
 # ]
 class ViewSavedKind(DocumentKind):
     """`view-saved`: View's saved views, keyed view:<root key>, one per root. Each is a frozen copy of a root's whole
     inner history (its trail) and cursor, with Dan's own note: {entries, cursor, note, device?} from the page, plus
     `saved` (server time of the trail's last change: the ★ or a Save again) and `noted` (of the note's), which a page
     sends to restore a view (Undo). Field-only notes never replace a trail; whole:true marks intentional whole
-    writes. Untagged stamped changed-note legacy values take note-only precedence on an existing entry.
+    writes. Untagged stamped legacy values take note-only precedence on an existing entry, including equality:
+    an old deliberate Save again with identical bytes may not recapture its trail. Intent cannot be inferred.
     Missing entries retain whole creation/Undo. Never trimmed or counted with Recent roots."""
 
     name, mark, forms = 'view-saved', 'view_saved', frozenset({'view'})
@@ -241,11 +242,11 @@ class ViewSavedKind(DocumentKind):
         return fresh
 
     def _note_change(self, key, value, checked, old, now):
-        """Adapt under MarkDocument's actual lock; old stamped changed-note payloads cannot replace a trail."""
+        """Adapt under the actual document lock; stamped legacy notes, equal or changed, never replace a trail."""
         current = (old or {}).get('note') or ''
         field_only = self._note_only(value)
         legacy_note = (value is not None and not field_only and old is not None and 'whole' not in value
-                       and value.get('note', '') != current and bool({'saved', 'noted'} & set(value)))
+                       and bool({'saved', 'noted'} & set(value)))
         payload = value if field_only else {'note': value.get('note', '') if value is not None else ''}
         result = note_saves.save(note_saves.request(self.name, key, payload), current, self.store.path.parent / 'recovery')
         if value is None:

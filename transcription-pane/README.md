@@ -3774,11 +3774,15 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
-   independent. Note-only saves submit `{text}` and cannot replace a concurrent trail/cursor/device/saved time. Save again,
-   ★ and Undo explicitly submit `whole:true` through the same kind. For an old, untagged whole value on an existing entry,
-   changed note text with carried `saved`/`noted` stamps takes note-only precedence, retaining the newest trail. An old,
-   unreloaded Save again with those identical ambiguous bytes receives that same treatment: the server cannot infer its
-   intent. A missing entry still accepts whole creation/Undo. Removing a saved view or Recent root, and combined item
+   independent. Note-only saves submit `{text}` and project that note onto the complete saved copy while pending, so its
+   card, Save again and Unstar/Undo remain usable. Wire command fields never become saved-entry state; queued changes stay
+   ordered over replies and refreshes, and only the server stamps times. A note cannot replace a concurrent trail/cursor/device/saved time.
+   Save again, ★ and Undo explicitly submit `whole:true` through the same kind. For an old, untagged whole value on an
+   existing entry, carried `saved`/`noted` stamps take note-only precedence whether the note differs or is equal, retaining
+   the newest trail; equal text is a note no-op, not whole-write permission. An old, unreloaded deliberate Save again with
+   those identical ambiguous bytes may therefore not recapture its trail, including on equality. Its successful reply
+   does not prove that trail update: the server cannot infer intent. A missing entry still accepts whole creation/Undo.
+   Removing a saved view or Recent root, and combined item
    unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
 - Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
   `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)

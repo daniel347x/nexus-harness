@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
@@ -578,6 +579,156 @@ def test_saved_view_whole_remove_and_Undo_preserve_note_and_original_times(saved
     assert pane.request({**was, 'entries': was['entries'] + [{'handle': '[ap:LATER1]'}], 'cursor': 1, 'whole': True})[0] == 200
     status, again = pane.request({**was, 'whole': True})
     assert status == 200 and again['entries'][backend.key]['entries'] == was['entries']
+
+
+@pytest.mark.parametrize('via', ['route', 'direct-document'])
+@pytest.mark.parametrize('text', [A, B], ids=['equal-note', 'changed-note'])
+def test_saved_stamped_legacy_precedence_includes_equality_and_old_Save_again_cost(saved_pane, via, text):
+    """Identical old Note Save / deliberate Save again bytes cannot reveal intent, including equal note text."""
+    pane, backend = saved_pane, saved_pane.backend
+    key, other = backend.key, backend.key_for('Y')
+    initial = pane.request()[1]['entries']
+    cached = copy.deepcopy(initial[key])
+    legacy = {**cached, 'note': text}
+
+    def write(value):
+        if via == 'route':
+            status, reply = pane.request(value, actor='old-note')
+            assert status == 200
+            return reply
+        return backend.store.write({key: value}, backend.adapter.check)
+
+    held, release = threading.Event(), threading.Event()
+    original = server.Handler._bounded_json
+    def read(handler, limit):
+        body = original(handler, limit)
+        if handler.server is pane.httpd and handler.headers.get('X-U04-Actor') == 'old-note':
+            held.set()
+            assert release.wait(10)
+        return body
+
+    with patch.object(server.Handler, '_bounded_json', read):
+        thread = pending = None
+        if via == 'route':
+            thread, pending = start(lambda: write(legacy))
+        try:
+            if thread is not None:
+                assert held.wait(5), 'the old request must be captured before the independently saved trail'
+            backend.now = 200.0
+            moved = {**cached, 'entries': cached['entries'] + [{'handle': '[ap:NEWT21]'}],
+                     'cursor': 1, 'device': 'desktop', 'whole': True}
+            status, newest = pane.request(moved)
+            assert status == 200
+            before, witness = backend.path.read_bytes(), newest['snapshotRevision']
+            # The modern field-only equality is the opposite control on both real owning paths.
+            modern = write({'text': A}) if via == 'direct-document' else pane.request({'text': A})[1]
+            assert modern['entries'] == newest['entries']
+            assert modern['snapshotRevision'] == witness and backend.path.read_bytes() == before
+            backend.now = 300.0
+        finally:
+            release.set()
+        result = finish(thread, pending) if thread is not None else write(legacy)
+
+    final = result['entries'][key]
+    assert result['outcome'] == ('applied' if text == A else 'keptBoth') and result['current'] == text
+    assert final == {**newest['entries'][key], 'note': text, 'noted': 100.0 if text == A else 300.0}
+    assert result['entries'][other] == initial[other]
+    if text == A:
+        assert backend.path.read_bytes() == before and result['snapshotRevision'] == witness
+    # Compatibility cost: this exact successful old deliberate Save again does NOT recapture its cached trail,
+    # even on equality. A 200/applied response is not proof of a legacy trail update; no intent is reconstructed.
+    assert final['entries'] != legacy['entries'] and final['saved'] == 200.0 and final['device'] == 'desktop'
+    assert {A, text} <= exact_versions(backend.versions())
+    if text == A:
+        assert backend.versions()['evidence'] == []
+
+    # Explicit current whole intent still recaptures that very same old trail, through either owner.
+    backend.now = 400.0
+    explicit = write({**legacy, 'whole': True})
+    restored = explicit['entries'][key]
+    assert restored == {**cached, 'note': text, 'saved': 400.0, 'noted': final['noted']}
+    assert explicit['entries'][other] == initial[other]
+    assert not (set(restored) & {'text', 'base', 'operationId', 'retry', 'whole'})
+    # Removal and missing-entry legacy creation/Undo retain their whole meanings and supplied timestamps.
+    if via == 'route':
+        assert pane.request(raw_body={'schemaVersion': 1, 'set': {key: None}})[0] == 200
+    else:
+        backend.store.write({key: None}, backend.adapter.check)
+    backend.now = 500.0
+    undone = write(restored)
+    assert undone['entries'][key] == restored and undone['entries'][other] == initial[other]
+
+
+@pytest.mark.parametrize('mode', ['save-again', 'undo', 'queued-note', 'note-failure'])
+def test_saved_pending_note_actual_client_preserves_complete_actions(saved_pane, tmp_path, mode):
+    """Actual marks + View callers, real HTTP Handler/store; the successful note ACK is held after publication."""
+    pane, backend = saved_pane, saved_pane.backend
+    backend.now = 500.0
+    publish = mark_files.publish
+    def fail_note(path, body):
+        if mode == 'note-failure' and Path(path) == backend.path and b'client submitted words' in body:
+            raise OSError('injected saved-note publication failure')
+        return publish(path, body)
+    with patch.object(mark_files, 'publish', fail_note):
+        process = subprocess.run(['node', str(Path(__file__).parent / 'fixtures/view-saved-pending.cjs'),
+                                  f'http://127.0.0.1:{pane.httpd.server_address[1]}', mode],
+                                 cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=25)
+    assert process.returncode == 0, process.stderr + process.stdout
+    line = next(line for line in process.stdout.splitlines() if line.startswith('SAVED_PENDING_RESULT '))
+    result = json.loads(line.removeprefix('SAVED_PENDING_RESULT '))
+    # Kept in pytest's owned temporary data for a failing assertion; receipts retain the native JSON in stdout.
+    (tmp_path / f'pending-{mode}.json').write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+    print('SAVED_PENDING_RESULT ' + json.dumps(result, ensure_ascii=False))
+    assert result['initialCards'] == 2
+    assert result['pending'] == {**result['initial'], 'note': 'client submitted words 🌱'}
+    assert result['pendingCards'] == 2 and result['otherPending'] == result['otherInitial']
+    assert result['pendingCard']['count'] == len(result['initial']['entries'])
+    assert result['pendingCard']['note'] == 'client submitted words 🌱'
+    assert result['pendingCard']['cursor'] == result['initial']['cursor']
+    assert result['pendingCard']['saved'] == result['initial']['saved']
+    published = result['publishedWhileHeld']['entries'][backend.key]
+    assert published == (result['initial'] if mode == 'note-failure' else
+                         {**result['initial'], 'note': 'client submitted words 🌱', 'noted': 500.0})
+    assert result['pendingAfterRefresh'] == {**result['publishedLatest']['entries'][backend.key],
+                                             'note': 'client submitted words 🌱'}
+    if mode == 'queued-note':
+        assert result['pendingAfterRefresh']['device'] == 'desktop'
+        assert result['pendingAfterRefresh']['entries'][-1]['handle'] == '[ap:DESK21]'
+    assert result['busy'] == [], 'the background note did not disable the existing whole actions'
+    final = json.loads(backend.path.read_text())['entries']
+    assert final == result['current']['entries'] and final[backend.key_for('Y')] == result['otherInitial']
+    assert not (set(final[backend.key]) & {'text', 'base', 'operationId', 'retry', 'whole'})
+    posts = [r for r in result['records'] if r['method'] == 'POST']
+    if mode == 'note-failure':
+        assert result['noteOk'] is False and result['intentOk'] is None
+        assert [r['status'] for r in posts] == [502]
+        assert final[backend.key] == result['initial']
+        assert result['settledProjection'] == result['initial'] and result['settledCard']['note'] == A
+        assert result['error'] == 'view-saved store write failed', 'the actual route reports an honest public I/O error'
+        assert any('not saved' in message for message in result['notices'])
+        return
+    assert result['noteOk'] is True and result['intentOk'] is True
+    assert all(r['status'] == 200 for r in posts)
+    assert 'client submitted words 🌱' in exact_versions(backend.versions())
+    if mode == 'undo':
+        assert result['removedImmediately'] is True and result['capturedUndo']['value'] == result['pendingAfterRefresh']
+        assert [r['body']['set'][backend.key] for r in posts] == [
+            {'text': 'client submitted words 🌱'}, None, {**result['pendingAfterRefresh'], 'whole': True}]
+        assert final[backend.key] == result['pendingAfterRefresh'], 'Undo restores its complete captured copy and supplied times'
+    else:
+        expected_note = 'later queued note 🌿' if mode == 'queued-note' else 'client submitted words 🌱'
+        assert [entry['handle'] for entry in result['intendedTrail']] == ['[ap:NOTEX1]', '[ap:CLIENT2]']
+        assert final[backend.key]['entries'] == result['intendedTrail']
+        assert final[backend.key]['cursor'] == 1 and final[backend.key]['note'] == expected_note
+        assert final[backend.key]['saved'] == 500.0 and final[backend.key]['noted'] == 500.0
+        whole = posts[1]['body']['set'][backend.key]
+        assert whole['whole'] is True and not (set(whole) & {'text', 'base', 'operationId', 'retry'})
+        assert result['queuedProjection']['entries'] == result['intendedTrail']
+        assert result['queuedAfterRefresh'] == result['queuedProjection']
+        if mode == 'queued-note':
+            assert result['laterNoteOk'] is True and len(posts) == 3
+            assert posts[2]['body']['set'][backend.key] == {'text': expected_note}
+            assert result['queuedProjection']['note'] == expected_note
 
 
 def test_K3_N6_actual_lost_HTTP_reply_then_later_writer_and_retry(pane):
