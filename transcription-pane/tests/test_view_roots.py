@@ -89,6 +89,36 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((reply['limit'], reply['limits'], reply['notedMax']), (30, list(LIMITS), NOTED_MAX))
         self.assertFalse(self.path.exists(), 'a read never writes')
 
+    def test_u03_wrong_roots_are_verified_aside_before_replacement(self):
+        self.path.parent.mkdir(parents=True)
+        for damaged in (b'{broken words\xff', b'["root note words"]', b'null', b'"words"'):
+            self.path.write_bytes(damaged)
+            reply = self.store.apply(change('limit', limit=10))
+            self.assertEqual(reply['roots'], [])
+            self.assertEqual(reply['limit'], 10)
+            copies = list(self.path.parent.glob(self.path.name + '.unreadable-*'))
+            self.assertEqual(copies[-1].parent, self.path.parent)
+            self.assertIn(damaged, [p.read_bytes() for p in copies])
+
+    def test_u03_failed_preservation_keeps_original_and_metadata_write_fails(self):
+        self.path.parent.mkdir(parents=True)
+        read_bytes = pathlib.Path.read_bytes
+        for damaged in (b'{recoverable words\xff', b'["root note words"]'):
+            for failure in (PermissionError, FileNotFoundError):
+                for operation in (lambda: self.store.apply(change('limit', limit=10)),
+                                  lambda: self.store.describe(change('describe', keys=['node:ap:ROOT01']),
+                                                              lambda *args: ('name', 'description'))):
+                    self.path.write_bytes(damaged)
+                    def denied(target):
+                        if target == self.path:
+                            raise failure('copy source unavailable')
+                        return read_bytes(target)
+                    with self.subTest(damaged=damaged, failure=failure), patch.object(pathlib.Path, 'read_bytes', denied):
+                        with self.assertRaises(failure):
+                            operation()
+                    self.assertEqual(self.path.read_bytes(), damaged)
+                    self.assertEqual(list(self.path.parent.glob(self.path.name + '.unreadable-*')), [])
+
     def test_visit_creates_then_keeps_the_inner_history_and_returns_it(self):
         reply = self.visit('node:ap:ROOT01', '[ap:ROOT01]')
         self.assertEqual([r['key'] for r in reply['roots']], ['node:ap:ROOT01'])

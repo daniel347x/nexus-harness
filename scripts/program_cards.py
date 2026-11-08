@@ -359,7 +359,7 @@ def _retain_precision(parts, previous, modified=None):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict previous-card reads and verified atomic publication; cache-only healing never overwrites newer data, resume stamps remain exact, and display reads stay cheap. No polling or liveness fetching.,
+#   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict previous-card reads and verified atomic publication; failed preservation propagates even for a missing copy source. Cache-only healing never overwrites newer data, resume stamps remain exact, and display reads stay cheap. No polling or liveness fetching.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
@@ -367,7 +367,8 @@ class ProgramCards:
     Local methods use CORE/[ap:CORE]; write/sync also accept a root UUID. The
     folder and lock_dir default together through the one settings loader to the
     Library cards folder and its WSL lock folder. Mutations read strictly and
-    publish atomically with read-back; E: mode bits are never asserted.
+    publish atomically with read-back; failed preservation is an I/O failure,
+    not an absent card. E: mode bits are never asserted.
     """
 
     def __init__(self, folder=None, lock_dir=None, *, clock=time.time, warn=_warn):
@@ -412,29 +413,29 @@ class ProgramCards:
             os.close(fd)
 
     def load(self, root, *, strict=False):
-        """Copy a cached display card, or read strictly inside a mutation's flock."""
+        """Copy a cached display card, or read strictly; every preservation failure propagates."""
         path = self._path(root)
         with self._cache_lock:
             try:
                 stat = path.stat()
                 stamp = stat.st_mtime_ns, stat.st_size, stat.st_ino
                 cached = self._cache.get(path)
-                if strict or cached is None or cached[0] != stamp:
-                    state, card, error = mark_files.read_document(path)
-                    if strict and state == 'unreadable':
-                        raise error
-                    if strict and state == 'unparseable':
-                        mark_files.preserve_unreadable(path)
-                    if state != 'ok' or not isinstance(card, dict):
-                        self._cache.pop(path, None)
-                        return None
-                    self._cache[path] = stamp, card
-                return deepcopy(self._cache[path][1])
             except OSError as error:
                 self._cache.pop(path, None)
                 if strict and not isinstance(error, FileNotFoundError):
                     raise
                 return None
+            if strict or cached is None or cached[0] != stamp:
+                state, card, error = mark_files.read_document(path)
+                if strict and state == 'unreadable':
+                    raise error
+                if strict and state == 'unparseable':
+                    mark_files.preserve_unreadable(path)
+                if state != 'ok' or not isinstance(card, dict):
+                    self._cache.pop(path, None)
+                    return None
+                self._cache[path] = stamp, card
+            return deepcopy(self._cache[path][1])
 
     def all(self, cores=None):
         """Local only; callers normally select their program stars first."""

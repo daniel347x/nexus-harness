@@ -162,6 +162,26 @@ class RoundReadsStore(unittest.TestCase):
         store.write(SESSION, {key('msg_a'): True})
         assert [json.loads(p.read_text())['session'] for p in store.folder.glob('*.unreadable-*')] == [OTHER]
 
+    def test_u03_failed_preservation_keeps_shard_and_since_bytes(self):
+        store = self.store
+        store.write(SESSION, {key('msg_a'): True})
+        read_bytes = Path.read_bytes
+        for path, operation in ((store.path(SESSION), lambda: store.write(SESSION, {key('msg_b'): True})),
+                                (store.since_path, store.since)):
+            original = path.read_bytes()
+            for failure in (PermissionError, FileNotFoundError):
+                path.write_bytes(b'{recoverable words\xff')
+                def denied(target):
+                    if target == path:
+                        raise failure('copy source unavailable')
+                    return read_bytes(target)
+                with self.subTest(path=path.name, failure=failure), mock.patch.object(Path, 'read_bytes', denied):
+                    with self.assertRaises(failure):
+                        operation()
+                assert path.read_bytes() == b'{recoverable words\xff'
+                assert not list(store.folder.glob(path.name + '.unreadable-*'))
+            path.write_bytes(original)
+
     def test_invalid_entries_are_dropped_on_read(self):
         store = self.store
         path = store.path(SESSION)

@@ -42,7 +42,7 @@ def _stamp(path):
 #   id=opc-pane@MarkDocument,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's single-document store (the second shape beside the sharded RoundReads): one permanent Library document per kind, {schemaVersion, kind, entries: {entity key: value}}, its path and WSL lock from the settings loader. read(rev) answers the envelope or unchanged; write(changes, check) replaces or (null) removes whole entries in one mutation. U4 discipline: thread lock then flock, strict fresh read, unparseable or another kind's document copied aside then empty, publish only a change; a GET never copies aside and fails (502) on an unreadable or unparseable document.,
+#   comment=The marks layer's single-document store: one Library document per kind with thread + WSL locks. Strict writes verify preservation of malformed or another kind's document before replacing whole entries; any copy failure propagates without publication. Replies are built inside the locks; GET never copies aside and fails (502) on damaged/unreadable documents.,
 # ]
 class MarkDocument:
     """{entity key: value} for one kind, in one Library document shared by every pane tab and device."""
@@ -86,7 +86,8 @@ class MarkDocument:
     def write(self, changes, check):
         """Apply {entity key: value | null} in one mutation: a value replaces its entry whole, null removes it. Each
         value goes through check(key, value, old, now) -> the stored value (ValueError refuses the whole change, with
-        nothing written). Answers the GET reply for the new document; unreadable bytes fail it unchanged (OSError)."""
+        nothing written). Answers inside the locks; unreadable bytes or failed exact-copy preservation raise OSError
+        without replacing the original document."""
         with self.lock, mark_files.locked(self.lock_path):
             state, data, error = mark_files.read_document(self.path)
             if state == 'unreadable':

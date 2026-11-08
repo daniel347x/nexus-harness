@@ -634,6 +634,56 @@ def test_c4_previous_card_is_read_strictly(tmp_path, monkeypatch, operation, pro
         assert len(saved) == 1 and saved[0].read_bytes() == before
 
 
+@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
+def test_c5_strict_load_preserve_copy_failure_propagates_and_display_stays_fail_soft(tmp_path, copy_error):
+    cards, wf = store(tmp_path), Workflowy()
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    path = cards.folder / f'{CORE}.json'
+    path.write_bytes(b'{broken')
+    before = path.read_bytes()
+    assert cards.load(CORE) is None  # Display fails soft and never copies.
+    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    read_bytes = Path.read_bytes
+
+    def refuse(self, *args, **kwargs):
+        if self == path:
+            raise copy_error('copy denied')
+        return read_bytes(self, *args, **kwargs)
+
+    with patch.object(Path, 'read_bytes', refuse):
+        with pytest.raises(copy_error, match='copy denied'):
+            cards.load(CORE, strict=True)
+    assert read_bytes(path) == before
+    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    assert cards.load(CORE, strict=True) is None  # The opposite control copies the exact bytes.
+    saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    assert len(saved) == 1 and saved[0].read_bytes() == before
+
+
+@pytest.mark.parametrize('operation', ['write', 'sync', 'resume'])
+@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
+def test_c6_preserve_copy_failure_propagates_through_mutations(tmp_path, monkeypatch, operation, copy_error):
+    cards, wf = store(tmp_path), Workflowy()
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    path = cards.folder / f'{CORE}.json'
+    path.write_bytes(b'{broken')
+    before = path.read_bytes()
+    change = {'write': lambda: run(cards.write(wf, ROOT, by='M', purpose='Changed')),
+              'sync': lambda: run(cards.sync(wf, ROOT)), 'resume': lambda: cards.resume(ROOT)}[operation]
+    read_bytes = Path.read_bytes
+
+    def refuse(self, *args, **kwargs):
+        if self == path:
+            raise copy_error('copy denied')
+        return read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_bytes', refuse)
+    with pytest.raises(copy_error, match='copy denied'):
+        change()
+    assert read_bytes(path) == before
+    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+
+
 def test_stopped_seal_is_dans_answer_and_completed_string_equals_true():
     kwargs = {'live': False, 'quiet_since': AT, 'mark': None}
     halt = card_for_group(**parts(result='Ask', state='halted'),

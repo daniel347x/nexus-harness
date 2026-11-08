@@ -127,22 +127,19 @@ class RoundReads:
         if state == 'ok' and _since_value(data) is not None:
             self._since = (stamp, _since_value(data))
             return self._since[1]
-        try:
-            with self.lock, mark_files.locked(self.lock_dir / 'since.lock'):
-                state, data, _ = mark_files.read_document(self.since_path)
-                if state == 'unreadable':
-                    return None
-                value = _since_value(data) if state == 'ok' else None
-                if value is None:
-                    if state != 'absent':
-                        mark_files.preserve_unreadable(self.since_path)
-                    value = self.clock()
-                    body = json.dumps({'schemaVersion': SCHEMA, 'since': value}) + '\n'
-                    mark_files.publish(self.since_path, body.encode('utf-8'))
-                self._since = (_stamp(self.since_path), value)
-                return value
-        except OSError:
-            return None
+        with self.lock, mark_files.locked(self.lock_dir / 'since.lock'):
+            state, data, _ = mark_files.read_document(self.since_path)
+            if state == 'unreadable':
+                return None
+            value = _since_value(data) if state == 'ok' else None
+            if value is None:
+                if state != 'absent':
+                    mark_files.preserve_unreadable(self.since_path)
+                value = self.clock()
+                body = json.dumps({'schemaVersion': SCHEMA, 'since': value}) + '\n'
+                mark_files.publish(self.since_path, body.encode('utf-8'))
+            self._since = (_stamp(self.since_path), value)
+            return value
 
     def _reply(self, session, since, revision, reads):
         return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'since': since,

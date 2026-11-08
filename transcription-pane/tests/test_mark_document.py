@@ -134,6 +134,23 @@ class MarkDocumentStore(unittest.TestCase):
         assert self.store.path.read_bytes() == before
         assert not list(self.store.path.parent.glob('*.unreadable-*'))
 
+    def test_u03_failed_preservation_never_replaces_damaged_bytes(self):
+        path = self.store.path
+        path.parent.mkdir(parents=True)
+        read_bytes = Path.read_bytes
+        for damaged in (b'{broken words\xff', b'["wrong root words"]'):
+            for failure in (PermissionError, FileNotFoundError):
+                path.write_bytes(damaged)
+                def denied(target):
+                    if target == path:
+                        raise failure('copy source unavailable')
+                    return read_bytes(target)
+                with self.subTest(damaged=damaged, failure=failure), mock.patch.object(Path, 'read_bytes', denied):
+                    with self.assertRaises(failure):
+                        self.store.write({KEY: {'n': 2}}, stamped)
+                assert path.read_bytes() == damaged
+                assert not list(path.parent.glob(path.name + '.unreadable-*'))
+
 
 class EntityGrammar(unittest.TestCase):
     def test_the_forms(self):

@@ -161,7 +161,7 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; accepts 16000-character notes and keeps every noted root independently of recent display limits, preserving histories/cursors/use order. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only (with a key, also that root's whole inner history, changing nothing: what a saved view's ★ copies) and never waits for the daemon.,
+#   comment=One Library Recent-roots store with a WSL flock and verified preservation of malformed/non-object JSON before strict mutations; copy failures propagate without replacement. Accepts 16000-character notes and keeps every noted root beyond recent limits. describe resolves metadata outside locks then strictly merges current identities without resurrecting removals. GET stays display-only and never waits for the daemon.,
 # ]
 class ViewRoots:
     """Library roots and display limit; thread + WSL locks protect notes and strict verified mutations."""
@@ -188,7 +188,7 @@ class ViewRoots:
             state, raw, error = mark_files.read_document(self.path)
             if strict and state == 'unreadable':
                 raise error
-            if strict and state == 'unparseable':
+            if strict and state != 'absent' and not (state == 'ok' and isinstance(raw, dict)):
                 mark_files.preserve_unreadable(self.path)
             try:
                 if isinstance(raw, dict):
