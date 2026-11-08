@@ -656,7 +656,7 @@ def test_bash_check_keeps_the_existing_checks(tmp_path):
     for expected in ("guard: tool.ts triggers execute.after",
                      'tool "shell" (the guard tail-stubs it)',
                      "seats and chatgpt-cache-affinity: a fork's prompt-cache key is its source's",
-                     "mcp-fetch-timeout: mcp/oauth.ts is loaded only by dynamic import",
+                     "MCP: OpenCode sends MCP requests with timeout: false itself",
                      'ChatGPT plan: "Sign in with ChatGPT" still sends model calls to api.openai.com',
                       'openai-usage-tap: metadata-only hook/public native observation dependencies'):
         assert expected in result.stdout, expected

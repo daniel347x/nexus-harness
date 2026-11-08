@@ -26,10 +26,10 @@
 #          session.context, model.list, mcp.transform
 #        · seats: a fork's prompt-cache key is its source's (session/affinity.ts), so top-level bases share it;
 #          plugins/chatgpt-cache-affinity.ts copies the same rule
-#        · mcp-fetch-timeout: mcp/oauth.ts (the MCP transport's fetch) is loaded only by dynamic import, so the
-#          global fetch it captures is the plugin's wrapper (installed at plugin setup, before the first MCP connect);
-#          a static import would capture Bun's own fetch first and bring back the ~6-minute limit on silent MCP calls.
-#          The live proof is scripts/oc_mcp_silence_test.py 600 (survives with the plugin, dies without)
+#        · MCP silence: since 2.2 mcp/oauth.ts sends MCP with Bun's timeout: false itself, through FetchHttpClient.Fetch
+#          (captured before plugin setup, so mcp-fetch-timeout's global wrapper no longer sees MCP traffic). Before
+#          2.2, oauth.ts was loaded only by dynamic import, so the global fetch it captured was the plugin's wrapper.
+#          The live proof is scripts/oc_mcp_silence_test.py 600 (a silent 600 s call must survive)
 #        · the ChatGPT plan's prompt cache (plugins/chatgpt-cache-affinity.ts): the "Sign in with ChatGPT" route still
 #          sends model calls to api.openai.com (provider/chatgpt.ts), and the session hook "model.request" still hands
 #          plugins the request's headers and base URL (plugin/src/promise/session.ts). OpenAI routes this route's
@@ -218,7 +218,10 @@ grep -q 'session.parentID ?? session.fork?.sessionID ?? session.id' "$P/core/src
   && ok "seats and chatgpt-cache-affinity: a fork's prompt-cache key is its source's, a subagent's its parent's" \
   || bad "seats: session/affinity.ts changed — re-check that forks still share their base's prompt-cache key, and update the copy of the rule in plugins/chatgpt-cache-affinity.ts"
 
-if grep -q 'import("./oauth.js")' "$P/core/src/mcp/client.ts" 2>/dev/null \
+if grep -qF 'fetch(url, { ...init, timeout: false }' "$P/core/src/mcp/oauth.ts" 2>/dev/null; then
+  # 2.2+: MCP fetches through FetchHttpClient.Fetch, captured before plugin setup (proved live 11-08).
+  ok "MCP: OpenCode sends MCP requests with timeout: false itself (mcp/oauth.ts); mcp-fetch-timeout's fetch wrapper does not see them"
+elif grep -q 'import("./oauth.js")' "$P/core/src/mcp/client.ts" 2>/dev/null \
    && ! grep -rqE '^import .*from "(\./|\.\./mcp/)oauth(\.js)?"' "$P/core/src" 2>/dev/null; then
   ok "mcp-fetch-timeout: mcp/oauth.ts is loaded only by dynamic import, after plugin setup (the wrapper reaches MCP)"
 else
