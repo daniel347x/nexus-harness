@@ -111,7 +111,7 @@ def socket_observation(handle, cap):
 #   id=observer-budget-real@consumer-observations,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Drives unchanged consumers on private adapters with inert fixture launches; finishes the independent sentinel observation before arming the known-job cap so slow real framing cannot spend that cap before drain. Retains raw status replies and one WSL cut clock without cancelling framing or work.,
+#   comment=Drives unchanged consumers on private adapters with inert launches and independent caller budgets; finishes sentinel framing before arming known-job observation whose selected native cap includes unchanged CIM controller construction. Retains raw status replies and causal drain identity without cancelling framing or work.,
 # ]
 class NativeConsumerObservations:
     """Original consumer seams and raw wire evidence, not another recovery or job implementation."""
@@ -202,11 +202,12 @@ class NativeConsumerObservations:
         finally:
             self.case.reset(token)
 
-    async def start(self, cap=3.0):
-        """Finish sentinel framing first, then start the independent known-job observation."""
+    async def start(self, cap=3.0, known_cap=None):
+        """Independent caller caps include their real preludes; no running budget is renewed."""
         for case in ('sentinel', 'known-job'):
             self.rows[case] = {'launches': 0, 'lines': [], 'attempts': [], 'wire_attempts': [], '_ready': asyncio.Event()}
-            self.tasks[case] = asyncio.create_task(self.run_map(case, cap))
+            selected_cap = known_cap if case == 'known-job' and known_cap is not None else cap
+            self.tasks[case] = asyncio.create_task(self.run_map(case, selected_cap))
             task = self.tasks[case]
             if case == 'sentinel':
                 await task
