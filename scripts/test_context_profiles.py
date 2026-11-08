@@ -1,6 +1,6 @@
 """test_context_profiles.py — the context_status profile table (plugins/context-status.ts, Manager-Session-150).
 
-Every model the cast uses gets its own row (never the fallback); GPT hands off at 65% and lands by 70%, other models
+Every model the cast uses gets its own row (never the fallback); GPT hands off at 45% and lands by 50%, other models
 retain 60% / 65%, and Grok keeps its already-cut window target; no row carries a token price line (the plan's
 872K is a config limit, not a number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads the same
 table.
@@ -65,7 +65,7 @@ class ContextProfiles(unittest.TestCase):
                 if r["match"] == "grok-4":
                     self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.9, 500000))
                 elif r["match"].startswith("gpt-"):
-                    self.assertEqual((r["handoff"], r["land_by"]), (0.65, 0.70))
+                    self.assertEqual((r["handoff"], r["land_by"]), (0.45, 0.50))
                 else:
                     self.assertEqual((r["handoff"], r["land_by"]), (0.60, 0.65))
 
@@ -75,8 +75,8 @@ class ContextProfiles(unittest.TestCase):
             self.assertFalse(p.get("fallback"), mid)
             self.assertNotIn("window", p, "the plan's 872K is a config limit, never a number in the table")
             self.assertNotIn("note", p)
-            self.assertAlmostEqual(profile_target(p, 872000, worker=False), 0.65)
-            self.assertAlmostEqual(profile_target(p, 872000, worker=True), 0.70)
+            self.assertAlmostEqual(profile_target(p, 872000, worker=False), 0.45)
+            self.assertAlmostEqual(profile_target(p, 872000, worker=True), 0.50)
         self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 872000), 0.65)
         self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 1_000_000, worker=False), 0.60)
 
@@ -95,7 +95,7 @@ class ContextProfiles(unittest.TestCase):
             oc_seat.catalog_window = lambda provider, model: 872000 if "gpt" in model else 0   # no live server in tests
             _, win, lb = oc_seat.seat_context([], "gpt-6.1-sol", provider_id="openai")
             self.assertEqual(win, 872000)
-            self.assertAlmostEqual(lb, 0.70)
+            self.assertAlmostEqual(lb, 0.50)
             _, win, lb = oc_seat.seat_context([], "claude-opus-5-5", target=0.40)
             self.assertEqual((win, lb), (1_000_000, 0.40))
             _, win, lb = oc_seat.seat_context([], "grok-4.7", land_by=0.5)

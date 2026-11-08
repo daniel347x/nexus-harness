@@ -1119,8 +1119,8 @@ class OccupancyTests(ManagerTest):
         self.assertEqual(context["measuredAt"], int((NOW - 5) * 1000))
         self.assertIn(f"/api/session/{SID}/context", self.proto.gets)
         self.assertIn("input + cache read + cache write + output + reasoning", context["basis"])
-        # GPT's maintained context profile hands off at 65%, not the fallback's 60%.
-        self.assertEqual(context["handoff"], 0.65)
+        # GPT's maintained context profile hands off at 45%, not the fallback's 60%.
+        self.assertEqual(context["handoff"], 0.45)
 
     def test_session_cumulative_tokens_are_never_the_context(self):
         self.proto.sessions[SID]["tokens"] = {"input": 999_999_999, "output": 888_888_888,
