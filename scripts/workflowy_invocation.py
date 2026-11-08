@@ -171,10 +171,11 @@ async def _recovery_sleep(delay):
 
 
 def _leaves(exc):
+    """Unwrap task groups/causes, but keep an adapter's current-request evidence."""
     nested = getattr(exc, "exceptions", None)
     if nested:
         return [leaf for item in nested for leaf in _leaves(item)]
-    if isinstance(exc, (TransportFailure, RPCFailure)):
+    if isinstance(exc, (TransportFailure, RPCFailure)) or as_dict(getattr(exc, "error", None)):
         return [exc]  # an adapter's classification outranks the parser/socket cause
     if exc.__cause__ is not None:
         return _leaves(exc.__cause__)
@@ -196,7 +197,12 @@ def _not_sent_one(exc):
     if type(exc).__name__ in {"ConnectError", "ConnectTimeout", "PoolTimeout"}:
         return True
     error = as_dict(getattr(exc, "error", None))
-    return error.get("code") == -32600 and error.get("message", "").lower() == "session terminated"
+    # SDKs can preserve the server's JSON-RPC rejection instead of synthesizing
+    # "Session terminated" from HTTP 404. Require the invalid-request envelope,
+    # not an application/tool error or an exception merely quoting these words.
+    message = error.get("message")
+    return (error.get("code") == -32600 and isinstance(message, str)
+            and message.lower() in {"session terminated", "session not found"})
 
 
 def transport_loss(exc):
@@ -244,10 +250,14 @@ async def connect_with_retry(open_once):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Both adapters retain one invocation key across recovery; an inherited observer deadline bounds only added retry sleeps/reconnects/sends and never an in-flight call or the unbounded semantic launch.,
+#   comment=Both adapters keep one key and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
-    """One keyed call; bound added observer recovery only, never execution or framing."""
+    """One key across session rejection/loss; bound added recovery, never framing.
+
+    A rejection describes only its current attempt; it cannot clear an earlier
+    possible send or turn sticky recover intent back into invoke.
+    """
     key = invocation_id or mint_invocation_id()
     params = deepcopy(params)  # bind the invocation before any await or caller mutation
     client.last_invocation_id = key
@@ -268,7 +278,8 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
             raise
         except Exception as exc:
             # Resource/prompt-style errors can also arrive from an MCP peer.
-            rpc_error = as_dict(getattr(exc, "error", None))
+            leaves = _leaves(exc)
+            rpc_error = as_dict(getattr(leaves[0], "error", None)) if len(leaves) == 1 else {}
             data = rpc_error.get("data")
             if isinstance(data, dict) and data.get("code") in {"restarting", "upstream_outcome_unknown", "invocation_key_conflict"}:
                 result = error_result(data)
