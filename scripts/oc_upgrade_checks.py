@@ -797,13 +797,12 @@ def check_up08(rep: Report, src: SourceTree) -> None:
 
 def check_up09(rep: Report, src: SourceTree) -> None:
     c = rep.check(
-        "UP-09", "SOURCE", "affinity rule used by the request path + companion plugin parity",
+        "UP-09", "SOURCE", "affinity rule used by the request path",
         "U core/src/session/affinity.ts:6–8, model-request.ts request headers; oc_upgrade.sh's existing affinity "
-        "check; plugins/chatgpt-cache-affinity.ts",
-        "core/src/session/affinity.ts get; core/src/session/model-request.ts request headers/promptCacheKey; "
-        "plugins/chatgpt-cache-affinity.ts affinity rule",
-        "the direct fork→source affinity is no longer used for the request's cache key/headers, or our plugin's copy "
-        "of the rule drifted — review both upstream and the plugin together",
+        "check",
+        "core/src/session/affinity.ts get; core/src/session/model-request.ts request headers/promptCacheKey",
+        "the direct fork→source affinity is no longer used for the request's cache key/headers — review upstream "
+        "(the seats' fork cache and the ChatGPT plan's native session-id, UP-11, rely on it)",
         "source evidence only; live reuse (both percentages) is §10; recursive root affinity is not required or "
         "demanded",
     )
@@ -823,11 +822,6 @@ def check_up09(rep: Report, src: SourceTree) -> None:
         '"x-opencode-session": affinity',
         "promptCacheKey:",
     ))
-    src.need_in(c, "plugins/chatgpt-cache-affinity.ts", (
-        "session?.parentID ?? session?.fork?.sessionID ?? session?.id",
-        '"model.request"',
-        '{ providerID: "openai" }',
-    ), root="repo")
 
 
 # ───────────────────────────── UP-10: plugin hook fields and request construction ─────────────────────────────
@@ -839,11 +833,11 @@ def check_up09(rep: Report, src: SourceTree) -> None:
 #   comment=UP-10 checks mutable metadata-only model.request fields and session.get, and that the hook's headers reach the plain request object, prepareRequest's merge and the HTTP transport; no usage-tap dependency on replaceable HTTP responses remains.,
 # ]
 def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
-    """Check metadata/affinity hook fields and hook-result → request.headers → wire, not a retired body-hook contract."""
+    """Check metadata hook fields and hook-result → request.headers → wire, not a retired body-hook contract."""
     c = rep.check(
         "UP-10", "SCHEMA+SOURCE", "mutable model.request metadata headers/baseURL and session.get",
         "U plugin/src/promise/session.ts SessionModelRequest/SessionDomain, public Session.Info, model-request.ts "
-        "hook application; companion affinity/usage-tap hook bodies",
+        "hook application; companion usage-tap hook bodies",
         "plugin/src/promise/session.ts interfaces + SessionDomain; core/src/session/model-request.ts hook application; "
         "ai/src/route/{client,transport/http}.ts request headers",
         "a plugin hook lost a field our plugins consume (sessionID/agent/model/kind, mutable headers/baseURL, "
@@ -1015,12 +1009,12 @@ PROXY_ORIGIN = "http://127.0.0.1:4097"
 def check_up11(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-11", "SOURCE", "ChatGPT route/proxy/cache compatibility; external cache retention",
-        "U core/src/plugin/provider/chatgpt.ts route; companion ROUTES/config provider mapping and "
-        "plugins/chatgpt-cache-affinity.ts direct/proxy predicate",
-        "core/src/plugin/provider/chatgpt.ts resource/baseURL; proxy/oc_payload_proxy.py ROUTES; "
-        "config/opencode.json openai baseURL; plugins/chatgpt-cache-affinity.ts official()",
-        "the official route, our proxy mapping and the affinity plugin no longer agree about where the ChatGPT "
-        "plan's traffic goes — review both the candidate and our route wiring (not an exact-version ban)",
+        "U core/src/plugin/provider/chatgpt.ts route and native session-id; companion ROUTES/config provider mapping",
+        "core/src/plugin/provider/chatgpt.ts resource/baseURL and model.request session-id; "
+        "proxy/oc_payload_proxy.py ROUTES; config/opencode.json openai baseURL",
+        "the official route and our proxy mapping no longer agree about where the ChatGPT plan's traffic goes, or "
+        "OpenCode no longer sends the session-id the plan's prompt cache keys on (our affinity plugin is retired) — "
+        "review the candidate and our route wiring (not an exact-version ban)",
         "--check cannot prove OpenAI honours session-id or retains cache; §10 requires real first-call counter "
         "evidence, and no plan TTL/write inference is testable or promised",
     )
@@ -1035,17 +1029,12 @@ def check_up11(rep: Report, src: SourceTree) -> None:
     config = src.read("config/opencode.json", root="repo") or ""
     c.need(f'"baseURL": "{PROXY_ORIGIN}/openai/v1"' in config,
            f'config/opencode.json: openai provider baseURL is no longer "{PROXY_ORIGIN}/openai/v1"')
-    plugin = src.read("plugins/chatgpt-cache-affinity.ts", root="repo") or ""
-    c.need('const OFFICIAL_ORIGIN = "https://api.openai.com"' in plugin,
-           'plugins/chatgpt-cache-affinity.ts: OFFICIAL_ORIGIN no longer "https://api.openai.com"')
-    c.need(f'const PROXY_ORIGIN = "{PROXY_ORIGIN}"' in plugin,
-           f"plugins/chatgpt-cache-affinity.ts: PROXY_ORIGIN no longer {PROXY_ORIGIN}")
-    c.need('const PROXY_OPENAI_PREFIX = "/openai/"' in plugin,
-           'plugins/chatgpt-cache-affinity.ts: PROXY_OPENAI_PREFIX no longer "/openai/"')
-    c.need("u.origin === OFFICIAL_ORIGIN" in plugin,
-           "plugins/chatgpt-cache-affinity.ts: official() no longer recognizes the official origin")
-    c.need('u.origin === PROXY_ORIGIN && (u.pathname + "/").startsWith(PROXY_OPENAI_PREFIX)' in plugin,
-           "plugins/chatgpt-cache-affinity.ts: official() no longer recognizes the proxy's /openai/ route")
+    # The plan routes its prompt cache by session-id. OpenCode sets it itself on the ChatGPT login, whatever the
+    # baseURL (so through the proxy too); this is what retired plugins/chatgpt-cache-affinity.ts.
+    src.need_window(c, "core/src/plugin/provider/chatgpt.ts", '"model.request",', "{ providerID },", (
+        "if (!chatgpt) return",
+        'evt.headers["session-id"] = session ? SessionAffinity.get(session) : evt.sessionID',
+    ))
 
 
 # ───────────────────────────── UP-12: first-turn variant/effective effort ─────────────────────────────
@@ -1283,6 +1272,17 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         "const base: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)",
         "return base(url, init)"))
     src.need_in(c, "core/src/mcp/index.ts", (
+        "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
+    src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(", "const watch =", (
+        "run(client).pipe(", 'error._tag === "MCP.SessionExpiredError"',
+        "state.client ? run(state.client) : Effect.fail(error)",
+    ))
+    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
+        "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
+        "target.entry.connection.recovering(target.client, call)",
+    ))
+
+
 # @beacon[
 #   id=oc-upgrade@check_up17,
 #   slice_labels=opc-basic,
@@ -1314,17 +1314,6 @@ def check_up17(rep: Report, src: SourceTree) -> None:
     src.need_window(c, "core/src/mcp/client.ts", "const describe = (error: unknown) => {", "const isTransient", (
         '"code" in error && typeof error.code === "string"',
         "return detail && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message",
-    ))
-
-
-        "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
-    src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(", "const watch =", (
-        "run(client).pipe(", 'error._tag === "MCP.SessionExpiredError"',
-        "state.client ? run(state.client) : Effect.fail(error)",
-    ))
-    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
-        "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
-        "target.entry.connection.recovering(target.client, call)",
     ))
 
 
@@ -1416,7 +1405,6 @@ def run(packages: Path, repo: Path) -> Report:
         spec = Spec({})
     check_up03(rep, spec)
     check_up04(rep, spec, src)
-    check_up17(rep, src)
     check_up05(rep, spec, src)
     check_up06(rep, src)
     check_up07(rep, spec, src)
@@ -1428,6 +1416,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up12(rep, src)
     check_up13(rep, spec, src)
     check_up14(rep, src)
+    check_up17(rep, src)
     check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     return rep

@@ -39,7 +39,7 @@ FIXTURE = REPO / "scripts" / "fixtures" / "upgrade_source" / "candidate"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6/packages")
-LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
+LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
               "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "WR-01")
@@ -518,51 +518,21 @@ def test_up11_local_route_mutation_fails(tmp_path):
         dest = repo / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO / rel, dest)
-    plugin = repo / "plugins/chatgpt-cache-affinity.ts"
-    plugin.write_text(plugin.read_text().replace('const PROXY_OPENAI_PREFIX = "/openai/"',
-                                                 'const PROXY_OPENAI_PREFIX = "/openai-extra/"'))
+    proxy = repo / "proxy/oc_payload_proxy.py"
+    proxy.write_text(proxy.read_text().replace('"openai": "https://api.openai.com"', '"openai": "https://api.openai.example"'))
     output = run_checker(FIXTURE, repo=repo).stdout
     assert row_marks(output)["UP-11"] == "❌", output
-    assert "chatgpt-cache-affinity" in output
+    assert "ROUTES openai" in output
 
 
-# ───────────────────────────── UP-11 inert URL cases ─────────────────────────────
-
-def test_up11_inert_url_cases_cover_direct_and_proxy_routes():
-    """The plugin's documented rule, exercised over inert URLs (no network, no plugin load)."""
-    plugin = (REPO / "plugins/chatgpt-cache-affinity.ts").read_text()
-    official = re.search(r'const OFFICIAL_ORIGIN = "(.*?)"', plugin).group(1)
-    proxy = re.search(r'const PROXY_ORIGIN = "(.*?)"', plugin).group(1)
-    prefix = re.search(r'const PROXY_OPENAI_PREFIX = "(.*?)"', plugin).group(1)
-    assert (official, proxy, prefix) == ("https://api.openai.com", "http://127.0.0.1:4097", "/openai/")
-
-    def recognized(base_url):
-        if base_url is None:
-            return True
-        from urllib.parse import urlsplit
-        try:
-            parts = urlsplit(base_url)
-        except ValueError:
-            return False
-        origin = f"{parts.scheme}://{parts.netloc}"
-        if origin == official:
-            return True
-        return origin == proxy and (parts.path + "/").startswith(prefix)
-
-    cases = {
-        None: True,
-        "https://api.openai.com/v1": True,
-        "https://api.openai.com": True,
-        f"{proxy}/openai/v1": True,
-        f"{proxy}/openai": True,
-        f"{proxy}/openai-extra/v1": False,
-        f"{proxy}/anthropic/v1": False,
-        "https://api.anthropic.com/v1": False,
-        "https://api.openai.com.evil.example/v1": False,
-        "not a url": False,
-    }
-    for url, expected in cases.items():
-        assert recognized(url) is expected, url
+def test_up11_native_session_id_is_required(tmp_path):
+    """The ChatGPT plan's prompt cache relies on OpenCode's own session-id since the affinity plugin retired."""
+    packages = mutated_source(tmp_path, "core/src/plugin/provider/chatgpt.ts",
+                              'evt.headers["session-id"] = session ? SessionAffinity.get(session) : evt.sessionID',
+                              'evt.headers["x-other"] = evt.sessionID')
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-11"] == "❌", output
+    assert "session-id" in output
 
 
 # ───────────────────────────── the real script, inertly ─────────────────────────────
@@ -660,7 +630,8 @@ def test_bash_check_keeps_the_existing_checks(tmp_path):
     result = run_upgrade(home, "--check", "2.0.24")
     for expected in ("guard: tool.ts triggers execute.after",
                      'tool "shell" (the guard tail-stubs it)',
-                     "seats and chatgpt-cache-affinity: a fork's prompt-cache key is its source's",
+                     "seats and the ChatGPT plan's session-id: a fork's prompt-cache key is its source's",
+                     "ChatGPT plan: OpenCode sets the session-id header the plan's prompt cache keys on",
                      "MCP: OpenCode sends MCP requests with timeout: false itself",
                      'ChatGPT plan: "Sign in with ChatGPT" still sends model calls to api.openai.com',
                       'openai-usage-tap: metadata-only hook/public native observation dependencies'):

@@ -24,18 +24,16 @@
 #        · the tool names the guard lists: "shell" (tail stub) and "read" (exempt)
 #        · the plugin API our plugins call: tool.hook("execute.after") and tool.transform, session.get and
 #          session.context, model.list, mcp.transform
-#        · seats: a fork's prompt-cache key is its source's (session/affinity.ts), so top-level bases share it;
-#          plugins/chatgpt-cache-affinity.ts copies the same rule
+#        · seats: a fork's prompt-cache key is its source's (session/affinity.ts), so top-level bases share it
 #        · MCP silence: since 2.2 mcp/oauth.ts sends MCP with Bun's timeout: false itself, through FetchHttpClient.Fetch
 #          (captured before plugin setup, so mcp-fetch-timeout's global wrapper no longer sees MCP traffic). Before
 #          2.2, oauth.ts was loaded only by dynamic import, so the global fetch it captured was the plugin's wrapper.
 #          The live proof is scripts/oc_mcp_silence_test.py 600 (a silent 600 s call must survive)
-#        · the ChatGPT plan's prompt cache (plugins/chatgpt-cache-affinity.ts): the "Sign in with ChatGPT" route still
-#          sends model calls to api.openai.com (provider/chatgpt.ts), and the session hook "model.request" still hands
-#          plugins the request's headers and base URL (plugin/src/promise/session.ts). OpenAI routes this route's
-#          prompt cache by the `session-id` header, which OpenCode sends itself only for the Codex logins; our plugin
-#          sets it to the session's affinity. The live proof is scripts/oc_cache_check.py (turns after the first, and
-#          every fork's first turn, read from the cache)
+#        · the ChatGPT plan's prompt cache: the "Sign in with ChatGPT" route still sends model calls to api.openai.com
+#          (provider/chatgpt.ts) and sets the `session-id` header, by which OpenAI routes this route's prompt cache,
+#          to the session's affinity; the session hook "model.request" still hands plugins the request's headers and
+#          base URL (plugin/src/promise/session.ts; the usage tap). The live proof is scripts/oc_cache_check.py (turns
+#          after the first, and every fork's first turn, read from the cache)
 #        · openai-usage-tap: metadata-only model.request and scoped public-native observation (UP-16);
 #          the proxy alone observes Responses bodies; no replaceable HTTP-response dependency remains
 #   2b. runs the §9 dependency contract (scripts/oc_upgrade_checks.py) in the SAME contract section: reference-resolved
@@ -215,8 +213,8 @@ grep -q 'readonly transform' "$P/plugin/src/promise/mcp.ts" 2>/dev/null \
   && ok "plugin API: mcp.transform (mcp-fetch-timeout's server list)" || bad "plugin API: mcp.transform changed (plugin/src/promise/mcp.ts)"
 
 grep -q 'session.parentID ?? session.fork?.sessionID ?? session.id' "$P/core/src/session/affinity.ts" 2>/dev/null \
-  && ok "seats and chatgpt-cache-affinity: a fork's prompt-cache key is its source's, a subagent's its parent's" \
-  || bad "seats: session/affinity.ts changed — re-check that forks still share their base's prompt-cache key, and update the copy of the rule in plugins/chatgpt-cache-affinity.ts"
+  && ok "seats and the ChatGPT plan's session-id: a fork's prompt-cache key is its source's, a subagent's its parent's" \
+  || bad "seats: session/affinity.ts changed — re-check that forks still share their base's prompt-cache key"
 
 if grep -qF 'fetch(url, { ...init, timeout: false }' "$P/core/src/mcp/oauth.ts" 2>/dev/null; then
   # 2.2+: MCP fetches through FetchHttpClient.Fetch, captured before plugin setup (proved live 11-08).
@@ -234,21 +232,22 @@ SESSION_API="$P/plugin/src/promise/session.ts"
 if grep -qF '"chatgpt-token-sharing"' "$CHATGPT" 2>/dev/null \
    && grep -qF 'const resource = "https://api.openai.com/v1"' "$CHATGPT" 2>/dev/null \
    && grep -qF 'baseURL: resource' "$CHATGPT" 2>/dev/null; then
-  ok 'ChatGPT plan: "Sign in with ChatGPT" still sends model calls to api.openai.com (where chatgpt-cache-affinity acts)'
+  ok 'ChatGPT plan: "Sign in with ChatGPT" still sends model calls to api.openai.com'
 else
   bad 'ChatGPT plan: the "Sign in with ChatGPT" route changed (core/src/plugin/provider/chatgpt.ts): check its base URL'
-  note "  against plugins/chatgpt-cache-affinity.ts, which sets the session-id header only on requests bound for api.openai.com."
+  note "  against the proxy's openai route (proxy/oc_payload_proxy.py ROUTES) and config/opencode.json's openai baseURL."
 fi
 if grep -qF '"model.request": SessionModelRequest' "$SESSION_API" 2>/dev/null \
    && grep -qF 'headers: Record<string, string>' "$SESSION_API" 2>/dev/null \
    && grep -qF 'baseURL?: string' "$SESSION_API" 2>/dev/null; then
-  ok 'plugin API: session.hook("model.request") with the request headers and base URL (chatgpt-cache-affinity)'
+  ok 'plugin API: session.hook("model.request") with the request headers and base URL (openai-usage-tap)'
 else
-  bad 'plugin API: the "model.request" session hook changed (plugin/src/promise/session.ts): chatgpt-cache-affinity'
-  note "  may no longer set the session-id header, and the plan's prompt cache would then hit only by luck."
+  bad 'plugin API: the "model.request" session hook changed (plugin/src/promise/session.ts): openai-usage-tap'
+  note "  may no longer stamp the proxy's observation headers."
 fi
-grep -qF 'session-id' "$CHATGPT" 2>/dev/null \
-  && note 'provider/chatgpt.ts mentions session-id now: OpenCode may send it on this route itself. chatgpt-cache-affinity leaves an existing header alone; confirm with scripts/oc_cache_check.py before retiring it'
+grep -qF 'evt.headers["session-id"]' "$CHATGPT" 2>/dev/null \
+  && ok "ChatGPT plan: OpenCode sets the session-id header the plan's prompt cache keys on (provider/chatgpt.ts)" \
+  || bad "ChatGPT plan: provider/chatgpt.ts no longer sets session-id: the plan's prompt cache may hit only by luck (scripts/oc_cache_check.py)"
 note 'openai-usage-tap: metadata-only hook/public native observation dependencies are checked by UP-10/UP-16 (no HTTP body hook)'
 
 say ""; say "── dependency contract (§9): reference-resolved schema + SOURCE checks (not candidate execution) ──"
