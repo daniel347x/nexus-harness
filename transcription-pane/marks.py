@@ -21,7 +21,6 @@ import threading
 from bookmarks import Bookmarks
 import item_keys
 import mark_document
-import mark_files
 from oc_pins import SessionPins
 import round_reads
 from session_notes import NOTE_LIMIT, SessionNotes
@@ -385,11 +384,11 @@ class SessionNotesKind(PinsKind):
 #   id=opc-marks@ViewRootsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=View's Recent roots as the view-roots kind over the unchanged view-roots.json: GET answers every listed card keyed view:<root key>, most recently used first, beside limit/limits/notedMax (null: all noted roots stay); ?key adds its whole inner history without a visit. POST set notes through the store's shared 16000-character contract or removes a root; history ops and describe delegate to the same locked store, answered with the same envelope.,
+#   comment=Recent roots over the unchanged Library store: GET and POST set/op/describe use the store's locked list/revision snapshots, never a later stat on an older list. Cards are keyed view:<root key> with limit/limits/notedMax (null: every noted root stays); ?key adds its inner history without a visit. Notes use the shared 16000-character contract; aliases keep their existing shapes.,
 # ]
 class ViewRootsKind(LegacyKind):
     """`view-roots`: View's Recent roots, each root's card keyed `view:<root key>` (Recent roots' own root key), whose
-    root notes are its marks; the list's order, display limit, uncapped noted roots and metadata are the store's own."""
+    root notes are its marks; the existing store owns list order, notes, metadata and coherent revision snapshots."""
 
     name, forms = 'view-roots', frozenset({'view'})
     body_limit = view_roots.BODY_LIMIT
@@ -423,45 +422,47 @@ class ViewRootsKind(LegacyKind):
         return out
 
     def read(self, shard, rev):
-        revision = mark_document._stamp(self.store.path)
-        if shard is None and rev is not None and rev == revision:
-            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
-        state, data, error = mark_files.read_document(self.store.path)
-        if state in ('unreadable', 'unparseable') or (state == 'ok' and not isinstance(data, dict)):
-            raise MarkError(502, 'read-failure', f'view-roots cannot be read ({state}): {error or "not a JSON object"}')
         try:
-            return self.envelope(revision, self.store.read(shard))
+            revision, listed = self.store.read(shard, snapshot=True)
+            if shard is None and rev is not None and rev == revision:
+                return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+            return self.envelope(revision, listed)
+        except OSError as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
         except view_roots.Missing as error:
             raise MarkError(404, 'missing', str(error)) from None
 
-    def prepare(self, key, value):
+    def prepare(self, key, value, *, snapshot=False):
         self.form(key)
         root = key[len('view:'):]
         if not view_roots.KEY.fullmatch(root):
             raise ValueError('a view:<root key> is required')
         if value is None:
-            return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root})
+            return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root}, snapshot=snapshot)
         note = value.get('note') if isinstance(value, dict) else None
         # Both the set facade and direct op use the store's one note-length contract, never a shorter caller limit.
         if not isinstance(note, str) or len(note.strip()) > view_roots.NOTE_MAX:
             raise ValueError(f'a root note is {{note: text of at most {view_roots.NOTE_MAX} characters}}, or null to remove the root')
-        return lambda: self.store.apply({'schemaVersion': 1, 'op': 'note', 'key': root, 'note': note})
+        return lambda: self.store.apply({'schemaVersion': 1, 'op': 'note', 'key': root, 'note': note}, snapshot=snapshot)
 
     def write(self, shard, body):
-        if 'op' not in body:
-            return super().write(shard, body)
+        """Keep per-op legacy mutations; return the last op's own locked snapshot, not a post-lock reread/stat."""
         try:
-            if body.get('op') == 'describe':
+            if 'op' not in body:
+                changes = [self.prepare(key, value, snapshot=True) for key, value in body['set'].items()]
+                for change in changes:
+                    revision, listed = change()
+            elif body.get('op') == 'describe':
                 if self.metadata is None:
                     raise ValueError('describe needs the pane server’s metadata reader')
-                listed = self.store.describe(body, self.metadata())
+                revision, listed = self.store.describe(body, self.metadata(), snapshot=True)
             else:
-                listed = self.store.apply(body)
+                revision, listed = self.store.apply(body, snapshot=True)
         except view_roots.Missing as error:
             raise MarkError(404, 'missing', str(error)) from None
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
-        return self.envelope(mark_document._stamp(self.store.path), listed)
+        return self.envelope(revision, listed)
 
 
 KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, StarsKind, ShowcaseKind, BookmarksKind,

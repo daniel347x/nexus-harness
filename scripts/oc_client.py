@@ -453,8 +453,10 @@ def msg_error(m: dict) -> str:
 
 
 def who(m: dict) -> str:
-    """'user' · 'assistant (agent)' · the message type for the rest."""
+    """User with its delivered origin, assistant with its agent, or the other message type."""
     t = msg_type(m)
     if t == "assistant":
         return f"assistant ({m.get('agent')})" if m.get("agent") else "assistant"
+    if t == "user" and m.get("origin"):
+        return f"user ({m['origin']})"
     return t

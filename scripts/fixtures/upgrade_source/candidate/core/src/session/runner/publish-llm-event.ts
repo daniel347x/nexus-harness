@@ -1,5 +1,8 @@
-// Verbatim selected regions · upstream v2.0.24 e7a34f09
+// ── excerpt · packages/core/src/session/runner/publish-llm-event.ts lines 121–145 · upstream v2.2.6 dc2ffcf ──
   const startAssistant = Effect.fnUntraced(function* () {
+    if (stepStarted) return assistantMessageID
+    const snapshot = input.pendingSnapshot ? yield* input.pendingSnapshot : undefined
+    // Check again after the await, so the check and the mark below never straddle a yield.
     if (stepStarted) return assistantMessageID
     stepStarted = true
     yield* bus.publish(SessionEvent.Step.Started, {
@@ -7,7 +10,7 @@
       agent: input.agent,
       model: input.model,
       assistantMessageID,
-      snapshot: input.snapshot,
+      snapshot,
       started: input.started,
     })
     return assistantMessageID
@@ -20,23 +23,35 @@
       assistantMessageID: yield* startAssistant(),
     })
   })
-  const providerState = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]
-
-  const text = fragments(
-    "text",
-    (_textID, value, ordinal, state) =>
-      Effect.gen(function* () {
-        yield* bus.publish(SessionEvent.Text.Ended, {
-          sessionID: input.sessionID,
-          assistantMessageID: yield* currentAssistantMessageID(),
-          ordinal,
-          text: value,
-          state,
-        })
-      }),
-// ... omitted text delta publisher ...
-  const reasoning = fragments(
-
+  const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]
+// ── excerpt · packages/core/src/session/runner/publish-llm-event.ts lines 231–256 · upstream v2.2.6 dc2ffcf ──
+  const contentFragments = (name: string, events: typeof SessionEvent.Text | typeof SessionEvent.Reasoning) =>
+    fragments(
+      name,
+      (_id, value, ordinal, native) =>
+        Effect.gen(function* () {
+          yield* bus.publish(events.Ended, {
+            sessionID: input.sessionID,
+            assistantMessageID: yield* currentAssistantMessageID(),
+            ordinal,
+            text: value,
+            native,
+          })
+        }),
+      (_id, value, ordinal) =>
+        Effect.gen(function* () {
+          yield* bus.publish(events.Delta, {
+            sessionID: input.sessionID,
+            assistantMessageID: yield* currentAssistantMessageID(),
+            ordinal,
+            delta: value,
+          })
+        }),
+      true,
+    )
+  const text = contentFragments("text", SessionEvent.Text)
+  const reasoning = contentFragments("reasoning", SessionEvent.Reasoning)
+// ── excerpt · packages/core/src/session/runner/publish-llm-event.ts lines 285–310 · upstream v2.2.6 dc2ffcf ──
   const startToolInput = Effect.fnUntraced(function* (event: {
     readonly id: string
     readonly name: string
@@ -61,11 +76,12 @@
     })
     return tool
   })
-  const endToolInput = Effect.fnUntraced(function* (
 
+  const endToolInput = Effect.fnUntraced(function* (
+// ── excerpt · packages/core/src/session/runner/publish-llm-event.ts lines 392–411 · upstream v2.2.6 dc2ffcf ──
   const publishStepFailure = Effect.fnUntraced(function* (details?: {
     readonly cost?: Money.USD
-    readonly tokens?: ReturnType<typeof SessionUsage.tokens>
+    readonly tokens?: TokenUsage.Info
     readonly snapshot?: Snapshot.ID
     readonly files?: readonly RelativePath[]
   }) {
@@ -77,25 +93,26 @@
       error: stepFailure,
       finish: stepSettlement?.finish === "content-filter" ? stepSettlement.finish : undefined,
       rawFinish: stepSettlement?.rawFinish,
-      providerState: stepSettlement?.providerState,
+      native: stepSettlement?.native,
       ...details,
     })
   })
-  const failUnsettledTools = Effect.fn("SessionRunner.failUnsettledTools")(
 
+  const failUnsettledTools = Effect.fn("SessionRunner.failUnsettledTools")(
+// ── excerpt · packages/core/src/session/runner/publish-llm-event.ts lines 436–447 · upstream v2.2.6 dc2ffcf ──
       case "reasoning-start":
         outputStarted = true
-        const startedReasoningOrdinal = yield* reasoning.start(event.id, providerState(event.providerMetadata))
+        const startedReasoningOrdinal = yield* reasoning.start(event.id, native(event.providerMetadata))
         yield* publishPendingDeltas()
         yield* bus.publish(SessionEvent.Reasoning.Started, {
           sessionID: input.sessionID,
           assistantMessageID: yield* startAssistant(),
           ordinal: startedReasoningOrdinal,
-          state: providerState(event.providerMetadata),
+          native: native(event.providerMetadata),
         })
         return
       case "reasoning-delta":
-
+// ── excerpt · packages/core/src/session/runner/publish-llm-event.ts lines 473–492 · upstream v2.2.6 dc2ffcf ──
       case "tool-call": {
         outputStarted = true
         const tool = tools.get(event.id) ?? (yield* startToolInput(event))
@@ -111,7 +128,7 @@
           id: event.id,
           input: asRecord(event.input),
           executed: tool.providerExecuted,
-          state: providerState(event.providerMetadata),
+          native: native(event.providerMetadata),
         })
         return
       }

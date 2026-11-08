@@ -85,15 +85,14 @@ def test_a_known_exhausted_status_and_the_utilization_lines_still_refuse_a_new_s
                                now=NOW, out=lambda _: None)
 
 
-def test_a_follow_up_only_warns_on_the_quota_lines_but_overage_refuses_both():
-    """Dan's ruling: the quota guard refuses new seats only. Real property kept: no overage billing."""
+def test_a_follow_up_only_warns_on_the_quota_lines_and_overage_itself_is_not_a_refusal():
+    """Weekly warning semantics remain; subscription extra usage is permitted."""
     lines = []
     oc_backend.quota_guard(Host([frame("rejected", util=0.99)]), role="worker", settings=settings(), now=NOW,
                            out=lines.append, follow_up=True)
     assert any("never refused for quota" in line for line in lines)
-    with pytest.raises(oc_backend.SeatError, match="overage"):
-        oc_backend.quota_guard(Host([frame("allowed", overage=True)]), role="worker", settings=settings(),
-                               now=NOW, out=lambda _: None, follow_up=True)
+    oc_backend.quota_guard(Host([frame("allowed", overage=True)]), role="worker", settings=settings(),
+                           now=NOW, out=lambda _: None, follow_up=True)
 
 
 # ---------------------------------------------------------------- #5 a Claude start never needs OpenCode

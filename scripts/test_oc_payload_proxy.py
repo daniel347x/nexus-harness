@@ -29,8 +29,10 @@ _spec.loader.exec_module(proxy)
 class Upstream:
     """A fake provider: answers `script` statuses in order (repeating the last), then streams an SSE body on 200."""
 
-    def __init__(self, script: list[int], retry_after: str | None = None):
+    def __init__(self, script: list[int], retry_after: str | None = None, error_body: bytes = b'{"error":"rate limited"}',
+                 error_headers: dict | None = None):
         self.script = list(script); self.calls: list[str] = []; self.retry_after = retry_after
+        self.error_body = error_body; self.error_headers = error_headers or {}; self.seen_headers: list[list] = []
         up = self
 
         class H(BaseHTTPRequestHandler):
@@ -42,7 +44,7 @@ class Upstream:
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 self.rfile.read(n)
-                up.calls.append(self.path)
+                up.calls.append(self.path); up.seen_headers.append(list(self.headers.items()))
                 code = up.script[min(len(up.calls) - 1, len(up.script) - 1)]
                 if code == 200:
                     self.send_response(200); self.send_header("Content-Type", "text/event-stream")
@@ -51,10 +53,12 @@ class Upstream:
                         self.wfile.write(f"{len(part):X}\r\n".encode() + part + b"\r\n"); self.wfile.flush()
                     self.wfile.write(b"0\r\n\r\n")
                 else:
-                    msg = b'{"error":"rate limited"}'
+                    msg = up.error_body
                     self.send_response(code)
                     if up.retry_after is not None:
                         self.send_header("retry-after", up.retry_after)
+                    for k, v in up.error_headers.items():
+                        self.send_header(k, v)
                     self.send_header("Content-Length", str(len(msg))); self.end_headers(); self.wfile.write(msg)
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -142,7 +146,131 @@ def test_route_mapping():
     assert proxy.route("/openrouter/api/v1/chat/completions")[0] == "openrouter"
     assert proxy.route("/openrouter/api/v1/chat/completions")[2] == "/api/v1/chat/completions"
     assert proxy.route("/openai/v1/responses")[1] == "https://api.openai.com"
+    assert proxy.route("/kimi/coding/v1/chat/completions") == ("kimi", "https://api.kimi.ai", "/coding/v1/chat/completions")
     assert proxy.route("/v1/messages") == ("anthropic", proxy.DEFAULT_UPSTREAM, "/v1/messages")
+
+
+def test_every_proxied_provider_in_the_config_has_its_route():
+    """A new provider needs both halves: its config baseURL through the proxy and a ROUTES entry for its prefix.
+    xai is direct by design: on Dan's Grok subscription OAuth, a quota 429 must reach OpenCode at once, not after the
+    proxy's ~25-minute backoff, and OpenCode's own xAI WebSocket transport cannot pass through the proxy."""
+    config = json.loads((ROOT / "config" / "opencode.json").read_text(encoding="utf-8"))
+    for provider, block in config["providers"].items():
+        if provider == "xai":
+            assert "baseURL" not in block["settings"], "xai goes direct to OpenCode's own api.x.ai endpoint"
+            assert block["settings"]["headerTimeout"] == block["settings"]["chunkTimeout"] == 3600000
+            continue
+        url = block["settings"]["baseURL"]
+        assert url.startswith("http://127.0.0.1:4097/"), provider
+        assert block["settings"]["headerTimeout"] == block["settings"]["chunkTimeout"] == 3600000, provider
+        name, origin, _ = proxy.route(url.split("4097", 1)[1])
+        assert name == ("anthropic" if provider == "anthropic" else url.split("/")[3]), provider
+    assert config["providers"]["kimi-code-plan-global"]["settings"]["baseURL"] == "http://127.0.0.1:4097/kimi/coding/v1"
+
+
+KIMI_RISK = (b'{"error":{"message":"You\'ve reached your concurrent request limit. Please wait for your ongoing requests '
+             b'to finish and try again.","type":"rate_limit_reached_error"}}')
+KIMI_QUOTA = (b'{"error":{"message":"You\'ve reached your 5-hour usage limit. Your quota will reset when the current '
+              b'5-hour window ends.","type":"rate_limit_reached_error"}}')
+KIMI_BUSY = b'{"error":{"message":"We\'re receiving too many requests at the moment. Please wait a moment and try again."}}'
+KIMI_OVERLOAD = b'{"error":{"message":"The engine is currently overloaded, please try again later"}}'
+OPENCODE_UA = "opencode/latest/2.2.6/opencode"
+
+
+def post_kimi(base: str, session: str = "ses_kimi"):
+    req = urllib.request.Request(base + "/kimi/coding/v1/chat/completions",
+                                 data=json.dumps({"model": "k3.1-pro", "reasoning_effort": "max",
+                                                  "prompt_cache_key": "ses_kimi"}).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "x-opencode-session-id": session,
+                                          "User-Agent": OPENCODE_UA, "Authorization": "Bearer synthetic-key"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def test_kimi_429_kinds():
+    import gzip
+    k = proxy.kimi_429_kind
+    assert k(KIMI_RISK, None) == "risk_control"
+    assert k(gzip.compress(KIMI_RISK), "gzip") == "risk_control"
+    assert k(gzip.compress(KIMI_RISK)[:40], "gzip") in ("risk_control", "account_limit", "unreadable")   # cut: never transient
+    assert k(zlib_deflate(KIMI_RISK), "deflate") == "risk_control"
+    assert k(KIMI_QUOTA, "identity") == "account_limit"
+    assert k(b'{"error":{"message":"Your credit balance is insufficient."}}', None) == "account_limit"
+    assert k(KIMI_BUSY, None) == "transient" and k(gzip.compress(KIMI_OVERLOAD), "gzip") == "transient"
+    assert k(b"", None) == "unreadable" and k(b"\x00garbage", "br") == "unreadable"
+    assert k(b"not gzip", "gzip") == "unreadable"
+
+
+def zlib_deflate(data: bytes) -> bytes:
+    import zlib
+    return zlib.compress(data)
+
+
+@pytest.mark.parametrize("body,kind", [(KIMI_RISK, "risk_control"), (KIMI_QUOTA, "account_limit"), (b"", "unreadable")])
+def test_kimi_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false(run_proxy, monkeypatch, body, kind):
+    """Dan's stop sign (and every other non-transient Kimi 429): one upstream call, the body unchanged, and
+    x-should-retry: false so OpenCode's own retry does not send it again either."""
+    up = Upstream([429], retry_after="0", error_body=body, error_headers={"x-should-retry": "true"})
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        code, headers, got = post_kimi(base)
+        assert code == 429 and len(up.calls) == 1 and got == body
+        assert headers.get_all("x-should-retry") == ["false"]                      # the upstream's "true" replaced
+        assert "ses_kimi" not in proxy.status_payload("ses_kimi")["sessions"]          # never entered a backoff
+    finally:
+        up.close()
+
+
+@pytest.mark.parametrize("body", [KIMI_BUSY, KIMI_OVERLOAD])
+def test_kimi_transient_429_keeps_a_short_backoff_then_passes_unchanged(run_proxy, monkeypatch, body):
+    up = Upstream([429], retry_after="0", error_body=body)
+    try:
+        base = run_proxy(up.origin, route_max_retries={"kimi": 2})
+        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        code, headers, got = post_kimi(base, session="ses_kimi_busy")
+        assert code == 429 and len(up.calls) == 3 and got == body                 # 2 retries, not the general 10
+        assert headers.get_all("x-should-retry") is None
+        s = proxy.status_payload("ses_kimi_busy")["sessions"]["ses_kimi_busy"]
+        assert s["phase"] == "gave_up" and s["max_retries"] == 2
+    finally:
+        up.close()
+
+
+def test_kimi_transient_429_then_success_and_opencodes_user_agent_reaches_moonshot_unchanged(run_proxy, monkeypatch):
+    up = Upstream([429, 200], retry_after="0", error_body=KIMI_OVERLOAD)
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        code, _, got = post_kimi(base)
+        assert code == 200 and b"data: one" in got and up.calls == ["/coding/v1/chat/completions"] * 2
+        for seen in up.seen_headers:
+            assert [v for k, v in seen if k.lower() == "user-agent"] == [OPENCODE_UA]   # one, byte-identical
+            assert [v for k, v in seen if k.lower() == "authorization"] == ["Bearer synthetic-key"]
+    finally:
+        up.close()
+
+
+def test_kimi_reply_headers_about_quota_are_logged(run_proxy, monkeypatch):
+    up = Upstream([429], error_body=KIMI_QUOTA, error_headers={"X-RateLimit-Remaining": "0", "X-Request-Id": "r1"})
+    records = []
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        assert post_kimi(base)[0] == 429
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:   # the record is written just after the reply's last byte
+            time.sleep(0.02)
+        rec = records[0]
+        assert rec["kimi_429"] == "account_limit" and rec["kimi_headers"] == {"x-ratelimit-remaining": "0"}
+        assert "x-request-id" in rec["kimi_header_names"] and rec["user_agent"] == OPENCODE_UA
+        assert rec["model"] == "k3.1-pro" and rec["reasoning_effort"] == "max" and rec["prompt_cache_key"] is True
+    finally:
+        up.close()
 
 
 def test_backoff_schedule_and_retry_after():
@@ -388,6 +516,13 @@ def test_private_request_headers_stripped_without_polluting_response_headers(mon
     assert ("x-oc-observe-response", "not-hop-by-hop") in relay.sent_headers
     assert "x-oc-observe-schema" not in proxy.HOP_BY_HOP
     assert records[0]["call_id"] == headers["x-oc-observe-call-id"]
+
+
+def test_the_forwarded_user_agent_is_logged_exactly_as_sent(monkeypatch, tmp_path):
+    store = proxy.ObservationStore(tmp_path)
+    relay, upstream, records = memory_relay(monkeypatch, store, headers={"user-agent": OPENCODE_UA})
+    relay._forward()
+    assert upstream.requests[0][1]["headers"]["user-agent"] == OPENCODE_UA == records[0]["user_agent"]
 
 
 def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_invention(monkeypatch, tmp_path):

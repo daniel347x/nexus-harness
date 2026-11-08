@@ -453,6 +453,58 @@ def test_p5_unparseable_mutation_preserves_bytes_without_lineage(tmp_path):
     assert 'lineage' not in json.loads(path.read_text())
 
 
+@pytest.mark.parametrize('operation', ['set', 'mark', 'remove_many', 'restore'])
+@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
+def test_p8_preserve_copy_failure_propagates_and_leaves_damaged_bytes(tmp_path, monkeypatch, operation, copy_error):
+    path = tmp_path / 'stars.json'
+    before = b'{"schemaVersion":1,"pins":{"program:ABC123":{"pinned_at":1}}'
+    path.write_bytes(before)
+    pins = SessionPins(path)
+    assert pins.all() == {}  # Display is fail-soft and never copies.
+    assert not list(tmp_path.glob('stars.json.unreadable-*'))
+    change = {'set': lambda: pins.set('program:NEW001'),
+              'mark': lambda: pins.mark('program:ABC123', 'keep'),
+              'remove_many': lambda: pins.remove_many(['program:ABC123']),
+              'restore': lambda: pins.restore({'program:NEW001': {'pinned_at': 2}})}[operation]
+    read_bytes = Path.read_bytes
+
+    def refuse(self, *args, **kwargs):
+        if self == path:
+            raise copy_error('copy denied')
+        return read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_bytes', refuse)
+    with pytest.raises(copy_error, match='copy denied'):
+        change()
+    assert read_bytes(path) == before
+    assert not list(tmp_path.glob('stars.json.unreadable-*'))
+
+
+@pytest.mark.parametrize('root', [b'[]', b'"root"', b'42'])
+def test_p9_wrong_json_root_is_preserved_before_a_strict_mutation(tmp_path, root):
+    path = tmp_path / 'stars.json'
+    path.write_bytes(root)
+    pins = SessionPins(path)
+    assert pins.all() == {}  # A non-object root displays as empty, with no copy.
+    assert not list(tmp_path.glob('stars.json.unreadable-*'))
+    pins.set('program:ABC123')
+    saved = list(tmp_path.glob('stars.json.unreadable-*'))
+    assert len(saved) == 1 and saved[0].read_bytes() == root
+    assert 'program:ABC123' in json.loads(path.read_text())['pins']
+
+
+def test_p10_preserved_bytes_retain_retained_and_lineage_text_exactly(tmp_path):
+    path = tmp_path / 'stars.json'
+    before = (b'{"schemaVersion":1,"pins":{"program:ABC123":{"pinned_at":1}},'
+              b'"retained":{"program:DEF456":{"pinned_at":2,"mark":"keep"}},'
+              b'"lineage":{"from":"cutover","at":3.5,"extra":["verbatim"]},')
+    path.write_bytes(before)
+    pins = SessionPins(path)
+    pins.set('program:NEW001')
+    saved = list(tmp_path.glob('stars.json.unreadable-*'))
+    assert len(saved) == 1 and saved[0].read_bytes() == before
+
+
 def test_p6_data_fchmod_failure_is_tolerated(tmp_path, monkeypatch):
     path = tmp_path / 'library' / 'stars.json'
     pins = SessionPins(path)

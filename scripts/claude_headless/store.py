@@ -173,6 +173,10 @@ class Store:
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS quota_checks(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS watch_coverage(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS watch_notices(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS observations(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS observer_recoveries(sid TEXT, rid TEXT, body TEXT NOT NULL,
@@ -548,12 +552,32 @@ class Store:
         return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
 
     def records(self, table, sid=None):
-        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries'):
+        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries',
+                         'watch_coverage', 'watch_notices'):
             raise ValueError('unsupported projection table')
         sql, args = f'SELECT body FROM {table}', ()
         if sid is not None:
             sql, args = sql + ' WHERE sid=?', (sid,)
         return [json.loads(row[0]) for row in self.db.execute(sql, args)]
+
+    def next_watch_revision(self):
+        """Monotonic ownership revisions survive a damaged projection; gaps are harmless, reuse is not."""
+        row = self.db.execute("SELECT value FROM meta WHERE key='watch_revision'").fetchone()
+        if row:
+            revision = int(row[0]) + 1
+        else:
+            # Seed a pre-counter store, including notice revisions if the state projection is damaged.
+            revisions = [0]
+            for table in ('watch_coverage', 'watch_notices'):
+                for raw in self.db.execute(f'SELECT body FROM {table}'):
+                    try:
+                        revisions.append(int(json.loads(raw[0]).get('revision', 0)))
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+            revision = max(revisions) + 1
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('watch_revision', ?)", (str(revision),))
+        self.commit()
+        return revision
 
     def incidents(self, cursor=None, sid=None, limit=100):
         # The ONE feed uses ordinary durable cursors and therefore composes with replay/raw.

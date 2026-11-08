@@ -197,6 +197,58 @@ class LibraryStores(unittest.TestCase):
         messages.set({'manager': 'New'})
         self.assertEqual(next(self.root.glob('broken-messages.json.unreadable-*')).read_bytes(), b'{broken')
 
+    def test_nm5_names_preserve_copy_failure_propagates_and_display_is_fail_soft(self):
+        for copy_error in (PermissionError, FileNotFoundError):
+            with self.subTest(copy_error=copy_error.__name__):
+                path = self.root / f'names-{copy_error.__name__}.json'
+                names = SessionNames(path)
+                before = b'{broken'
+                path.write_bytes(before)
+                self.assertEqual(names.all(), {})  # Display is fail-soft and never copies.
+                self.assertEqual(list(path.parent.glob(path.name + '.unreadable-*')), [])
+                read_bytes = Path.read_bytes
+
+                def refuse(target, *args, **kwargs):
+                    if target == path:
+                        raise copy_error('copy denied')
+                    return read_bytes(target, *args, **kwargs)
+
+                with patch.object(Path, 'read_bytes', refuse):
+                    with self.assertRaises(copy_error):
+                        names.set(NEW, 'Changed')
+                self.assertEqual(read_bytes(path), before)
+                self.assertEqual(list(path.parent.glob(path.name + '.unreadable-*')), [])
+                names.set(NEW, 'Changed')  # The opposite control copies the exact bytes.
+                saved = list(path.parent.glob(path.name + '.unreadable-*'))
+                self.assertEqual((len(saved), saved[0].read_bytes()), (1, before))
+                self.assertEqual(names.get(NEW), 'Changed')
+
+    def test_nm6_first_messages_preserve_copy_failure_propagates_and_display_is_fail_soft(self):
+        for copy_error in (PermissionError, FileNotFoundError):
+            with self.subTest(copy_error=copy_error.__name__):
+                path = self.root / f'messages-{copy_error.__name__}.json'
+                messages = FirstMessages(path)
+                before = b'{broken'
+                path.write_bytes(before)
+                self.assertEqual(messages.get()['manager'], DEFAULT_FIRST_MESSAGES['manager'])
+                self.assertEqual(list(path.parent.glob(path.name + '.unreadable-*')), [])
+                read_bytes = Path.read_bytes
+
+                def refuse(target, *args, **kwargs):
+                    if target == path:
+                        raise copy_error('copy denied')
+                    return read_bytes(target, *args, **kwargs)
+
+                with patch.object(Path, 'read_bytes', refuse):
+                    with self.assertRaises(copy_error):
+                        messages.set({'manager': 'Changed'})
+                self.assertEqual(read_bytes(path), before)
+                self.assertEqual(list(path.parent.glob(path.name + '.unreadable-*')), [])
+                messages.set({'manager': 'Changed'})  # The opposite control copies the exact bytes.
+                saved = list(path.parent.glob(path.name + '.unreadable-*'))
+                self.assertEqual((len(saved), saved[0].read_bytes()), (1, before))
+                self.assertEqual(messages.get()['manager'], 'Changed')
+
 
 class NamesAndDefaults(unittest.TestCase):
     def setUp(self):

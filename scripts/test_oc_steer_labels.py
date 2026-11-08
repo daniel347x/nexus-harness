@@ -1,10 +1,10 @@
 """The label grammar every steer carries (oc_steer.compose · voice · compose_manager), offline: each sender row composed,
 then parsed back through the one App regex (LABEL_HEAD at the start, LABEL_TAIL at the end) and through History's
-reader (oc_history.queued_origin), so the Manager App, History and the senders can never drift apart. Labels written
+reader (oc_claude_view.queued_message), so the Manager App, History and the senders can never drift apart. Labels written
 with the older non-ruling verb `asks` still parse, as non-ruling messages from the same senders."""
 import pytest
 
-import oc_history
+import oc_claude_view
 import oc_managers
 import oc_steer
 
@@ -76,7 +76,8 @@ def test_every_sender_row_round_trips_through_the_app_regex(message, sender, kin
         assert tail["relay"].startswith("Manager-Session-")
     body = message[head.end():tail.start()]
     assert ("line one\nline two" if "line one" in message else TEXT) in body
-    assert oc_history.queued_origin({}, message) == "steer"                    # History reads every head as a steer
+    assert oc_claude_view.queued_message({'type': 'attachment', 'attachment': {
+        'type': 'queued_command', 'prompt': message}})['origin'] == "steer"
 
 
 def test_the_exact_strings():
@@ -113,13 +114,15 @@ def test_older_asks_labels_still_parse_as_non_ruling(message, sender, kind, dan,
     assert head and tail, message
     assert (head["sender"], head["kind"], head["dan"]) == (sender, kind, dan), message
     assert "rules" not in (head["kind"], head["dan"]) and tail["reply"] == reply
-    assert oc_history.queued_origin({}, message) == "steer"
+    assert oc_claude_view.queued_message({'type': 'attachment', 'attachment': {
+        'type': 'queued_command', 'prompt': message}})['origin'] == "steer"
 
 
 def test_history_still_reads_dan_s_own_messages_as_his():
     for text in ("slow down, please", "Dan said: carry on", "Conductor said hi", "worker on it: asks: x",
                  "worker on it: writes: x", "Dan wrote: carry on"):
-        assert oc_history.queued_origin({}, text) == "queued"
+        assert oc_claude_view.queued_message({'type': 'attachment', 'attachment': {
+            'type': 'queued_command', 'prompt': text}})['origin'] == "queued"
 
 
 def test_who_may_rule_whom():

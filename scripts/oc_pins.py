@@ -21,7 +21,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one Library star store with its lock in WSL: strict fresh mutations preserve unreadable bytes and lineage through verified atomic publication. Active pins alone reach readers; program Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. standing reports whether R4 can trust the store; Showcase and Bookmarks opt out of retention, and SessionNotes opts in only to keep whole entries on read.,
+#   comment=The one Library star store with its WSL lock: strict mutations verify preservation of malformed or non-object JSON before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -37,7 +37,7 @@ class SessionPins:
     a currently active key keeps its newer fields. Every mutation holds ``self.lock`` and then an
     exclusive flock in WSL (never beside the Library file, which is atomically
     replaced and read back) and reads strictly inside it. I/O errors fail the
-    mutation; unparseable bytes are preserved aside before starting empty.
+    mutation; malformed or non-object JSON is verified aside before starting empty.
     The cut-over's lineage is carried unchanged. Display reads stay mtime/size cached and accept any
     ``schemaVersion``; there is no cap, expiry, gate or confirmation.
     """
@@ -62,7 +62,7 @@ class SessionPins:
             raise ValueError('a session:<session key> or program:<CORE> pin key is required')
 
     def _read(self, strict=False):
-        """Cached display read, or a fresh invariant-4 read inside a mutation's locks."""
+        """Cached display read, or a strict fresh read requiring verified preservation of damaged roots."""
         try:
             stat = self.path.stat()
         except OSError as error:
@@ -78,9 +78,9 @@ class SessionPins:
             state, data, error = mark_files.read_document(self.path)
             if strict and state == 'unreadable':
                 raise error
-            if strict and state == 'unparseable':
-                mark_files.preserve_unreadable(self.path)
             parsed = state == 'ok' and isinstance(data, dict)
+            if strict and state != 'absent' and not parsed:
+                mark_files.preserve_unreadable(self.path)
             document = data if parsed else {}
             pins = document.get(self._payload)
             self._cache = {key: (dict(value) if self._retain_programs else {'pinned_at': value['pinned_at']})

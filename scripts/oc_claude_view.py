@@ -14,8 +14,9 @@ host on Dan's Max subscription), in OpenCode's own shapes, so one renderer serve
                        `native_transcript_path_expected`), as OpenCode-shaped messages, oldest first: one `assistant`
                        message per model response (text · reasoning · tool parts, each tool call carrying its result),
                        prompts and steers as `user`, background-task notifications as `synthetic`. The transcript is
-                       append-only, so a message index is a stable pin, as in OpenCode.
-  session_messages()   either backend: OpenCode's API for `ses_…`, the transcript for `cc-…`.
+                       append-only, so a message index is a stable pin within that copy, as in OpenCode.
+  conversation()       either backend, live first then History's reduced copy; --original tries the verified full
+                       original before History when no live copy can be read. Every result names its copy and limits.
 
 Observation only: nothing here sends, launches, resumes or writes. The host is never started (no host socket file at
 all = no Claude session exists); a host that does not answer is said loudly, never read as "no Claude sessions".
@@ -25,7 +26,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,6 +35,11 @@ PROJECTS = Path.home() / ".claude" / "projects"
 _CANONICAL = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool-calls", "max_tokens": "length"}
 BACKGROUND_REASONS = ("background task", "wake-up turn is due")
+STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')
+# The current oc_steer sender vocabulary, moved from History without relabelling stored turns.
+STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
+                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+) (?:writes|asks|rules)"
+                        r"(?:, under \[ap:[A-Z0-9]+\])?|Dan (?:writes|asks|rules)): ")
 
 _records: dict[str, dict] = {}   # the newest inventory's host records by id, for messages() and phase notes
 
@@ -182,7 +188,7 @@ def _result_text(content) -> str:
 #   id=oc-claude-view@transcript_messages,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native Claude Code transcript records → OpenCode-shaped messages: one assistant per model response (blocks merged by message id, tool results attached to their calls, finish/completed from stop_reason), prompts/steers as user, task notifications as synthetic; meta and sidechain records skipped.,
+#   comment=Native transcript records to OpenCode-shaped messages: split assistant blocks stay at their first position and tool results attach to their calls; prompts and delivered mid-turn words use the one queued_message recognition, task notifications are synthetic, and meta/sidechain/bookkeeping records stay skipped.,
 # ]
 def transcript_messages(records, agent: str | None = None) -> list[dict]:
     """Parsed transcript records (oldest first) → OpenCode-shaped messages that oc_client's msg_* helpers read.
@@ -191,8 +197,8 @@ def transcript_messages(records, agent: str | None = None) -> list[dict]:
     interleaved with the results of tools already running, so they are merged by id at the response's first position.
     A tool_result record is not a message of its own (OpenCode keeps a tool's output in its call): it completes its
     call. A user record that is not a tool result is a prompt or a steer (`user`), or a background-task notification
-    (`synthetic`: an incoming return, like a worker's in OpenCode). Attachments, API request records, queue
-    bookkeeping, meta and sidechain records are not conversation."""
+    (`synthetic`: an incoming return, like a worker's in OpenCode). Delivered queued attachments are conversation;
+    other attachments, API request records, queue bookkeeping, meta and sidechain records are not."""
     out: list[dict] = []
     responses: dict[str, dict] = {}
     calls: dict[str, dict] = {}
@@ -254,7 +260,45 @@ def transcript_messages(records, agent: str | None = None) -> list[dict]:
             notice = origin.get("kind") == "task-notification" or r.get("turnOrigin") == "task_notification"
             out.append({"id": r.get("uuid"), "type": "synthetic" if notice else "user", "time": {"created": at},
                         "text": text})
+        else:
+            queued = queued_message(r)
+            if queued:
+                out.append({"id": queued['source_uuid'] or r.get('uuid'),
+                            "type": "synthetic" if queued['origin'] == 'task-notification' else "user",
+                            "time": {"created": at}, "text": queued['text'], "origin": queued['origin']})
     return out
+
+
+# @beacon[
+#   id=oc-claude-view@queued_message,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,
+#   kind=ast,
+#   comment=The one scripts-side recognition of a delivered queued attachment: text and native input id with History's unchanged task-notification then relay then steer then queued origin precedence; no queue bookkeeping.,
+# ]
+def queued_message(record):
+    """A delivered Claude attachment → {text, origin, source_uuid}, else None.
+
+    History, the live reader and telemetry share this exact pre-U5 recognition and sender vocabulary.
+    Filtering meta and sidechain records remains each caller's existing responsibility.
+    """
+    if not isinstance(record, dict) or record.get('type') != 'attachment':
+        return None
+    queued = record.get('attachment')
+    if not isinstance(queued, dict) or queued.get('type') != 'queued_command':
+        return None
+    text = _result_text(queued.get('prompt'))
+    if not text:
+        return None
+    origin = queued.get('origin') if isinstance(queued.get('origin'), dict) else {}
+    if queued.get('commandMode') == 'task-notification' or origin.get('kind') == 'task-notification':
+        kind = 'task-notification'
+    elif origin.get('kind'):
+        kind = 'relay'
+    else:
+        kind = 'steer' if text.startswith(STEER_PREFIXES) or STEER_HEAD.match(text) else 'queued'
+    source = queued.get('source_uuid')
+    return {'text': text, 'origin': kind,
+            'source_uuid': source if isinstance(source, str) and 0 < len(source) <= 256 else None}
 
 
 def transcript_path(execution_id: str, record: dict | None = None) -> Path | None:
@@ -290,27 +334,288 @@ def _record(execution_id: str) -> dict | None:
     return None
 
 
-def messages(execution_id: str) -> list[dict]:
-    """The whole history of one Claude session, oldest first (see transcript_messages). Raises when the transcript
-    cannot be found or read: never an empty history passed off as 'nothing said'."""
+class LiveCopyGone(RuntimeError):
+    """This conversation's live transcript is absent (still a RuntimeError for existing observers)."""
+
+
+class CopyUnavailable(RuntimeError):
+    """No requested copy is readable; the reason names the copies tried."""
+
+
+def _parse_transcript(lines):
+    """The same line parser for a live transcript and a verified original's main transcript member."""
+    records, unreadable = [], 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+            if not isinstance(value, dict):
+                unreadable += 1
+                continue
+            records.append(value)
+        except (ValueError, UnicodeError, RecursionError):
+            unreadable += 1
+    return records, unreadable
+
+
+def _live_claude(execution_id):
     record = _record(execution_id)
     path = transcript_path(execution_id, record)
     if path is None:
-        raise RuntimeError(f"{execution_id}: native transcript not found (expected "
+        raise LiveCopyGone(f"{execution_id}: native transcript not found (expected "
                            f"{(record or {}).get('native_transcript_path_expected') or 'under ~/.claude/projects'})")
-    records = []
-    with open(path, "rb") as f:
-        for line in f:
+    try:
+        with open(path, 'rb') as source:
+            records, unreadable = _parse_transcript(source)
+    except FileNotFoundError as error:
+        raise LiveCopyGone(str(error)) from None
+    return transcript_messages(records, agent=(record or {}).get('agent')), unreadable
+
+
+def messages(execution_id: str) -> list[dict]:
+    """One live Claude history, oldest first; absence raises LiveCopyGone, never a false empty history."""
+    return _live_claude(execution_id)[0]
+
+
+def history_messages(turns):
+    """Exactly one OpenCode-shaped message per validated History turn; #N remains its seq."""
+    out = []
+    for turn in turns:
+        origin = turn.get('origin')
+        kind = ('assistant' if turn['role'] == 'assistant' else 'synthetic'
+                if origin in ('task-notification', 'synthetic') else 'shell' if origin == 'shell' else 'user')
+        message = {'type': kind, 'time': {'created': turn['ts'] or 0}}
+        if 'id' in turn:
+            message['id'] = turn['id']
+        if 'end' in turn:
+            message['finish'] = turn['end']
+        if kind == 'assistant':
+            message['content'] = ([{'type': 'text', 'text': turn['text']}] if turn['text'] else []) + [
+                {'type': 'tool', 'name': stub['name'], 'callID': stub.get('id'), 'state': {
+                    'status': {'ok': 'completed', 'error': 'error', 'unknown': 'unknown'}[stub['status']],
+                    'input': stub['preview']}} for stub in turn.get('tools', [])]
+            if 'model' in turn or 'effort' in turn:
+                message['model'] = {key: turn[field] for key, field in (('id', 'model'), ('variant', 'effort'))
+                                    if field in turn}
+        else:
+            message['command' if kind == 'shell' else 'text'] = turn['text']
+            if kind == 'user' and origin:
+                message['origin'] = origin
+        out.append(message)
+    return out
+
+
+def _object_json(raw):
+    try:
+        value = json.loads(raw or '{}')
+        return value if isinstance(value, dict) else {}
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def _date(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime('%Y-%m-%d') if ms else '?'
+
+
+def _history_missing(settings):
+    return (f"History's database is missing at {settings.archive_path}; "
+            'oc.sh history rebuild recreates it from the monthly images')
+
+
+_UNSET = object()
+
+
+# @beacon[
+#   id=oc-claude-view@conversation,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,
+#   kind=ast,
+#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Literal search hands snapshot-acquired bytes and needed columns to the same History continuation in bounded transient workers, retaining the complete row on the reader for the returned result. All validation and ordered accounting remain; proven misses skip only unrendered mapping and label stats. No persistent store index or cache.,
+# ]
+def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True, _prefilter=None, _submit=None):
+    """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
+
+    Search supplies its one read-only History connection and skips OpenCode's API for SQL-live sessions.
+    Ordinary callers use only sid and original. A failed partial live read is discarded, never merged.
+    Its private literal-miss path returns no matches, but only after full body validation; no block can
+    use that path's unrendered label. Regex, case-sensitive, original and ordinary reads keep the full path.
+    A private submitter can finish a literal search read off-reader, after this reader acquires its row/body
+    from the same snapshot. Only validation/label columns cross the worker boundary; the submitter restores
+    the complete acquired row on its result. Ordinary callers still receive the complete synchronous result.
+    """
+    sid = sid.split(':', 1)[1] if sid.startswith(('claude:', 'opencode:')) else sid
+    key = ('claude:' if is_claude_id(sid) else 'opencode:') + sid
+    if '/agent-' in sid:
+        raise CopyUnavailable(f'{key}: Claude subagent transcripts are not read by these tools')
+    notes = []
+    if _live:
+        try:
+            if is_claude_id(sid):
+                msgs, unreadable = _live_claude(sid)
+            else:
+                from oc_client import oc_messages
+                msgs, unreadable = oc_messages(sid), 0
+            label = 'live' + (' (--original applies only to a conversation that is no longer live)' if original else '')
+            if unreadable:
+                label += f' · {unreadable} unreadable line(s) skipped'
+            return {'sid': sid, 'key': key, 'copy': 'live', 'messages': msgs, 'label': label, 'notes': [], 'row': None}
+        except Exception as error:
+            notes.append(f'live unavailable: {error}')
+    else:
+        notes.append('live unavailable: not live-listed')
+    import oc_history as history
+    import oc_history_settings
+    settings = _settings or oc_history_settings.load()
+    owned = _history is _UNSET
+    con = None
+    try:
+        con = history.open_archive(settings.archive_path, readonly=True) if owned else _history
+        if con is None:
+            raise CopyUnavailable('not live, and ' + _history_missing(settings))
+        if owned:
+            con.execute('BEGIN')
+        row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+        if row is None:
+            raise CopyUnavailable('; '.join(notes + [f'History: {key}: not-archived', 'full original: no History row']))
+        if _submit is not None and not original:
+            stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
+            complete = dict(row)
+            needed = {k: complete[k] for k in ('key', 'backend', 'created_at', 'pruned_at', 'archive_version',
+                                               'notes_json', 'body_sha256', 'turns')}
+            return _submit(_history_copy, sid, key, needed, settings, notes, _prefilter=_prefilter,
+                           _stored=dict(stored) if stored is not None else None, _complete_row=complete)
+        return _history_copy(sid, key, row, settings, notes, original=original, _prefilter=_prefilter, _history=con)
+    except CopyUnavailable:
+        raise
+    except Exception as error:
+        raise CopyUnavailable('; '.join(notes + [f'History unavailable: {error}'])) from None
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def _history_copy(sid, key, row, settings, notes, *, original=False, _prefilter=None, _history=None, _stored=_UNSET):
+    """The router's one History continuation, synchronous or handed off with snapshot-acquired bytes.
+
+    Workers receive only ordinary row/body values, never a SQLite connection. stored_turns remains the
+    only decoder and validator; full originals and all ordinary readers keep the synchronous route.
+    """
+    import oc_history as history
+    body_args = {} if _stored is _UNSET else {'_stored': _stored}
+    try:
+        turns, body_error, misses = None, None, []
+        def inspect_text(raw):
+            """Prove only safe JSON-text misses; all body validation still follows in stored_turns."""
+            # Escapes can hide a literal character, and JSON's other accepted encodings contain NULs.
+            if '\\u' in _prefilter or b'\\u' in raw or b'\x00' in raw:
+                misses.append(False)
+                return
+            if _prefilter.isascii():
+                if _prefilter.encode('ascii').lower() in raw.lower():
+                    misses.append(False)
+                    return
+                # These are the four non-ASCII equivalents of ASCII letters under Python IGNORECASE.
+                # Other UTF-8 text cannot turn an ASCII literal miss into a match.
+                if not any(c in raw for c in (b'\xc4\xb0', b'\xc4\xb1', b'\xc5\xbf', b'\xe2\x84\xaa')):
+                    misses.append(True)
+                    return
             try:
-                records.append(json.loads(line))
-            except ValueError:
-                continue   # the newest line may be mid-write
-    return transcript_messages(records, agent=(record or {}).get("agent"))
+                misses.append(re.search(re.escape(_prefilter), raw.decode('utf-8'), re.IGNORECASE) is None)
+            except UnicodeError:
+                misses.append(False)
+        if not original:
+            try:
+                row, turns = history.stored_turns(_history, key, _row=row,
+                    _inspect_text=inspect_text if _prefilter is not None else None, **body_args)
+            except history.BodyUnreadable as error:
+                body_error = error
+            if body_error is None and misses and misses[0]:
+                return {'sid': sid, 'key': key, 'copy': 'History', 'messages': [],
+                        'label': 'History', 'notes': notes, 'row': dict(row)}
+        path = history.original_path(settings, row)
+        exists = path.is_file()
+        unavailable = None
+        if original:
+            if exists:
+                try:
+                    full = history.read_original(path)
+                    unreadable = 0
+                    if row['backend'] == 'opencode':
+                        msgs = full['messages']
+                    else:
+                        member = next(n for n in full['transcripts'] if n.endswith('/' + sid[3:] + '.jsonl'))
+                        records, unreadable = _parse_transcript(full['members'][member].splitlines())
+                        msgs = transcript_messages(records, agent=full['record'].get('agent'))
+                    label = f"full original · {path} · written {_date(full['manifest'].get('written_at'))}"
+                    if unreadable:
+                        label += f' · {unreadable} unreadable line(s) skipped'
+                    return {'sid': sid, 'key': key, 'copy': 'full original', 'messages': msgs,
+                            'label': label, 'notes': notes, 'row': dict(row)}
+                except (history.OriginalUnusable, OSError, StopIteration, ValueError) as error:
+                    unavailable = f'damaged: {error}'
+            else:
+                unavailable = 'none on disk'
+            notes.append('full original unavailable: ' + unavailable)
+        try:
+            if body_error is not None:
+                raise body_error
+            if original:
+                row, turns = history.stored_turns(_history, key, _row=row)
+        except history.BodyUnreadable as error:
+            raise CopyUnavailable('; '.join(notes + [f'History: {key}: {error.reason}',
+                                  'full original: ' + ('on disk (--original)' if exists else 'none')])) from None
+        label = "History's reduced copy" + (f' (full original unavailable: {unavailable})' if unavailable else '')
+        label += (' · trimmed ' + _date(row['pruned_at']) if row['pruned_at'] else ' · not trimmed: its live copy is missing')
+        label += ' · no thinking or tool outputs (tool inputs as 120-character previews)'
+        if row['archive_version'] < 3:
+            label += f" · archive version {row['archive_version']}: messages delivered mid-turn are missing (the full original has them)"
+        unreadable = _object_json(row['notes_json']).get('unparsable_lines', 0)
+        if unreadable:
+            label += f' · {unreadable} source line(s) were unreadable when archived'
+        label += ' · full original: ' + ('on disk (--original)' if exists else 'none')
+        return {'sid': sid, 'key': key, 'copy': 'History', 'messages': history_messages(turns),
+                'label': label, 'notes': notes, 'row': dict(row)}
+    except CopyUnavailable:
+        raise
+    except Exception as error:
+        raise CopyUnavailable('; '.join(notes + [f'History unavailable: {error}'])) from None
 
 
-def session_messages(sid: str) -> list[dict]:
-    """Either backend's history, oldest first: the native transcript for `cc-…`, OpenCode's API for `ses_…`."""
-    if is_claude_id(sid):
-        return messages(sid)
-    from oc_client import oc_messages
-    return oc_messages(sid)
+def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _prefix=False):
+    """History-only main conversations in existing shapes; narrow ids before source-record hydration.
+
+    Peek may try an exact id before its unchanged full-inventory resolver fallback. Search may push its
+    literal id-prefix filter into the metadata query. Both remain metadata only, with no body decoding.
+    """
+    import oc_history as history
+    import oc_history_settings
+    settings = _settings or oc_history_settings.load()
+    owned = _history is _UNSET
+    con = history.open_archive(settings.archive_path, readonly=True) if owned else _history
+    if con is None:
+        raise CopyUnavailable(_history_missing(settings))
+    try:
+        out = []
+        if _sid is not None and not _prefix and is_claude_id(_sid) and not _CANONICAL.fullmatch(_sid[3:]):
+            return out  # Noncanonical Claude handles still need the ordinary prefix/ambiguity resolver.
+        for row in history.conversation_rows(con, sid=_sid, prefix=_prefix):
+            if row['id'] in live_ids:
+                continue
+            source = _object_json(row['source_json'])
+            if row['backend'] == 'opencode':
+                session = dict(source)
+                if row['parent_key']:
+                    session['parentID'] = row['parent_key'].split(':', 1)[-1]
+            elif source.get('execution_id'):
+                session = session_of(source)
+            else:
+                session = {}
+            session['id'] = row['id']
+            session.setdefault('title', row['title'])
+            session.setdefault('time', {'created': row['created_at'], 'updated': row['last_at']})
+            session['history'] = {k: row[k] for k in ('key', 'pruned_at', 'archived_at', 'archive_version')}
+            out.append(session)
+        return out
+    finally:
+        if owned:
+            con.close()

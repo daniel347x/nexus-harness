@@ -232,7 +232,13 @@ def test_cli_live_root_only_on_explicit_snapshot_path(args, monkeypatch, capsys)
                     '--raw-root', args.raw_root, '--source', 'rows', '--out', str(Path(args.out_dir) / 'bad.jsonl')])
 
 
-def test_snapshot_outputs_cannot_point_at_state_root(args):
-    args.out_dir = args.store
-    with pytest.raises(ValueError, match='private scratch'):
-        proof.live_read_only(args)
+def test_snapshot_outputs_must_stay_in_private_scratch(args):
+    # Input/output overlap is not the contract; the resolved private-output prefix is.
+    # This candidate is outside that prefix regardless of pytest's basetemp, and
+    # TemporaryDirectory also removes any outputs an unexpected acceptance creates.
+    with tempfile.TemporaryDirectory(prefix='rows-outside-private-', dir='/tmp') as outside:
+        out_dir = Path(outside) / 'snapshot'
+        assert not out_dir.resolve().is_relative_to(Path('/tmp/opencode').resolve())
+        args.out_dir = str(out_dir)
+        with pytest.raises(ValueError, match='private scratch'):
+            proof.live_read_only(args)

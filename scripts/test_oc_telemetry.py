@@ -574,6 +574,8 @@ def claude_records():
         {"type": "user", "isMeta": True, "timestamp": "2026-10-19T10:00:00Z", "message": {"content": "meta"}},
         asst("m1", [{"type": "tool_use", "id": "t1", "name": "mcp__workflowy__node",
                      "input": {"verb": "read", "params": {"node_handle": "[ap:ABC123]"}}}], u, "2026-10-19T10:00:05Z"),
+        {"type": "attachment", "timestamp": "2026-10-19T10:00:05Z", "attachment": {
+            "type": "queued_command", "prompt": "Dan's mid-turn words\nsecond line", "source_uuid": "q1"}},
         asst("m1", [{"type": "tool_use", "id": "t2", "name": "Read",
                      "input": {"file_path": "/mnt/e/__daniel347x/__Dan_Root/__repos/p/src/a.py"}}],
              {**u, "output_tokens": 40}, "2026-10-19T10:00:06Z"),
@@ -592,6 +594,11 @@ def claude_records():
         {"type": "user", "timestamp": "2026-10-19T10:01:30Z", "origin": {"kind": "task-notification"},
          "message": {"content": "<task-notification>helper done</task-notification>"}},
         {"type": "user", "timestamp": "2026-10-19T10:02:00Z", "message": {"content": "Dan rules: keep going"}},
+        {"type": "attachment", "timestamp": "2026-10-19T10:02:01Z", "attachment": {
+            "type": "queued_command", "prompt": "Dan rules: queued steer", "source_uuid": "q2"}},
+        {"type": "attachment", "timestamp": "2026-10-19T10:02:02Z", "attachment": {
+            "type": "queued_command", "prompt": "<task-notification>queued done</task-notification>",
+            "commandMode": "task-notification", "origin": {"kind": "task-notification"}}},
         asst("m3", [{"type": "text", "text": "done"}], {**u, "cache_read_input_tokens": 2500}, "2026-10-19T10:03:00Z"),
     ]
 
@@ -602,6 +609,7 @@ def test_claude_parser_matches_oc_claude_view_indexes_and_usage():
     for r in recs:
         p.feed(r)
     view = oc_claude_view.transcript_messages(recs)
+    assert len(p.steps) == 9 and T.EXTRACT_VERSION == 18
     assert [s["k"] for s in p.steps] == [m["type"] for m in view]
     for s, m in zip(p.steps, view):
         if s["k"] == "assistant":
@@ -610,7 +618,11 @@ def test_claude_parser_matches_oc_claude_view_indexes_and_usage():
             assert [c["tool"] for c in s["calls"]] == [T.norm_tool(x["name"]) for x in m["content"] if x["type"] == "tool"]
     first = p.steps[1]["calls"]
     assert first[0]["head"].startswith("[name:") and first[0]["srole"] == "IMPLEMENTER" and first[1]["out_len"] == 6
-    assert p.steps[2]["calls"][0]["ok"] is False
+    assert p.steps[3]["calls"][0]["ok"] is False
+    for s, m in zip(p.steps, view):
+        assert s["i"] == view.index(m) and s["t"] == m["time"]["created"]
+        if s["k"] != "assistant":
+            assert s["text"] == m["text"][:2000]
 
 
 def test_load_claude_is_incremental_and_waits_for_a_complete_line(tmp_path):
@@ -670,6 +682,18 @@ def test_cache_round_trip(tmp_path, monkeypatch):
     assert T.cache_get("ses_abc")["steps"] == [{"i": 0}]
     monkeypatch.setattr(T, "EXTRACT_VERSION", T.EXTRACT_VERSION + 1)
     assert T.cache_get("ses_abc") is None          # an older extraction format is never reused
+
+
+def test_t4_v17_cache_is_reparsed_with_delivered_messages(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "telemetry")
+    path = tmp_path / "native.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in claude_records()))
+    with monkeypatch.context() as old:
+        old.setattr(T, "EXTRACT_VERSION", 17)
+        T.cache_put("cc-test", {"backend": "claude", "steps": [{"i": 0}], "offset": path.stat().st_size})
+    assert T.EXTRACT_VERSION == 18 and T.cache_get("cc-test") is None
+    parsed, how = T.load_claude(path, T.cache_get("cc-test"))
+    assert how == "read" and len(parsed["steps"]) == 9
 
 
 # ------------------------------------------------------------------------------------------------ refreezing

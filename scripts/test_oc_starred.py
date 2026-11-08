@@ -47,6 +47,16 @@ def rows(data):
     return {row['core']: row for g in data['groups'] for row in g['programs']}
 
 
+def test_running_result_is_current_progress_even_when_not_live(env, capsys):
+    env.seed('PROG01', state='running')
+    env.seed('OWED01', state='running', owed='Dan: review the pause')
+    assert cli.main(['--json']) == 0
+    found = rows(json.loads(capsys.readouterr().out))
+    assert (found['PROG01']['group'], found['PROG01']['reason'], found['PROG01']['live']) == (
+        'running', 'running', False)
+    assert (found['OWED01']['group'], found['OWED01']['reason']) == ('needs_you', 'owed')
+
+
 def test_fallback_uses_shared_rule_including_tucked_stars(env, capsys):
     env.seed('RUN001')
     env.seed('DONE01', state='done', owed='none')

@@ -66,10 +66,10 @@ def valid_name(value):
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Display-only names in the Library with a WSL flock: set/forget read strictly and publish atomically with read-back; display reads stay mtime-cached. Names never grant identity or Send authority.,
+#   comment=Display-only names in the Library with a WSL flock: set/forget read strictly, propagate failed damaged-byte preservation and publish atomically with read-back; display reads stay mtime-cached. Names never grant identity or Send authority.,
 # ]
 class SessionNames:
-    """Durable Library display names; thread + WSL locks serialize strict mutations."""
+    """Durable Library display names; locked mutations propagate failed preservation before publication."""
 
     def __init__(self, path=None, lock_path=None):
         settings = oc_history_settings.load() if path is None or lock_path is None else None
@@ -159,10 +159,10 @@ DEFAULT_FIRST_MESSAGES = {
 #   id=opc-pane@FirstMessages,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved first messages for new Managers/sub-sessions in the Library with their own WSL flock and strict verified mutations; display reads fall back to built-ins and empty/default text removes an override. Desktop and phone share the same templates.,
+#   comment=Saved first messages for new Managers/sub-sessions in the Library with their own WSL flock and strict verified mutations; damaged-byte copy failures propagate before publication. Display reads fall back to built-ins and empty/default text removes an override. Desktop and phone share the same templates.,
 # ]
 class FirstMessages:
-    """Dan's Library first-message templates with a WSL flock, shared by every pane page."""
+    """Shared Library first-message templates; strict mutations require verified damaged-byte preservation."""
 
     KINDS = tuple(DEFAULT_FIRST_MESSAGES)
 

@@ -89,6 +89,36 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((reply['limit'], reply['limits'], reply['notedMax']), (30, list(LIMITS), NOTED_MAX))
         self.assertFalse(self.path.exists(), 'a read never writes')
 
+    def test_u03_wrong_roots_are_verified_aside_before_replacement(self):
+        self.path.parent.mkdir(parents=True)
+        for damaged in (b'{broken words\xff', b'["root note words"]', b'null', b'"words"'):
+            self.path.write_bytes(damaged)
+            reply = self.store.apply(change('limit', limit=10))
+            self.assertEqual(reply['roots'], [])
+            self.assertEqual(reply['limit'], 10)
+            copies = list(self.path.parent.glob(self.path.name + '.unreadable-*'))
+            self.assertEqual(copies[-1].parent, self.path.parent)
+            self.assertIn(damaged, [p.read_bytes() for p in copies])
+
+    def test_u03_failed_preservation_keeps_original_and_metadata_write_fails(self):
+        self.path.parent.mkdir(parents=True)
+        read_bytes = pathlib.Path.read_bytes
+        for damaged in (b'{recoverable words\xff', b'["root note words"]'):
+            for failure in (PermissionError, FileNotFoundError):
+                for operation in (lambda: self.store.apply(change('limit', limit=10)),
+                                  lambda: self.store.describe(change('describe', keys=['node:ap:ROOT01']),
+                                                              lambda *args: ('name', 'description'))):
+                    self.path.write_bytes(damaged)
+                    def denied(target):
+                        if target == self.path:
+                            raise failure('copy source unavailable')
+                        return read_bytes(target)
+                    with self.subTest(damaged=damaged, failure=failure), patch.object(pathlib.Path, 'read_bytes', denied):
+                        with self.assertRaises(failure):
+                            operation()
+                    self.assertEqual(self.path.read_bytes(), damaged)
+                    self.assertEqual(list(self.path.parent.glob(self.path.name + '.unreadable-*')), [])
+
     def test_visit_creates_then_keeps_the_inner_history_and_returns_it(self):
         reply = self.visit('node:ap:ROOT01', '[ap:ROOT01]')
         self.assertEqual([r['key'] for r in reply['roots']], ['node:ap:ROOT01'])
@@ -334,6 +364,46 @@ class StoreTests(unittest.TestCase):
         again = ViewRoots(self.path)
         again.describe(change('describe', keys=['node:ap:ROOT01']), metadata)
         self.assertEqual(calls, [('node', '[ap:ROOT01]')], 'success is stored; no second read')
+
+    def test_u03_snapshot_is_optional_alias_shape_and_noop_metadata_stays_unchanged(self):
+        revision, visited = self.store.apply(change('visit', key='node:ap:ROOT01', root=node('[ap:ROOT01]')), snapshot=True)
+        stat = self.path.stat()
+        self.assertEqual(revision, f'{stat.st_mtime_ns}-{stat.st_size}')
+        self.assertNotIn('revision', visited)
+        self.assertEqual(self.store.read('node:ap:ROOT01'), visited)
+        self.assertEqual(self.store.read('node:ap:ROOT01', snapshot=True), (revision, visited))
+        revision, described = self.store.describe(change('describe', keys=['node:ap:ROOT01']),
+                                                  lambda *_: ('New name', 'Description'), snapshot=True)
+        before = self.path.read_bytes()
+        self.assertEqual(self.store.describe(change('describe', keys=['node:ap:ROOT01']),
+                                             lambda *_: self.fail('already enriched'), snapshot=True),
+                         (revision, described))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_u03_snapshot_get_failure_retains_last_good_cache_and_never_copies(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        good = self.store.read(snapshot=True)
+        cache = self.store._cache
+        self.path.write_bytes(b'["wrong root words"]')
+        with self.assertRaises(OSError):
+            self.store.read(snapshot=True)
+        self.assertIs(self.store._cache, cache)
+        self.assertEqual(list(self.path.parent.glob(self.path.name + '.unreadable-*')), [])
+        self.assertTrue(good[1]['roots'])
+
+    def test_u03_snapshot_stat_failure_is_not_an_empty_success(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        stat = pathlib.Path.stat
+        def denied(target, *args, **kwargs):
+            if target == self.path:
+                raise PermissionError('snapshot stat unavailable')
+            return stat(target, *args, **kwargs)
+        with patch.object(pathlib.Path, 'stat', denied):
+            with self.assertRaises(PermissionError):
+                self.store.read(snapshot=True)
+            with self.assertRaises(PermissionError):
+                self.store.apply(change('limit', limit=10), snapshot=True)
+        self.assertTrue(self.store.read()['roots'])
 
     def test_metadata_targets_node_uuid_dock_group_estate_and_other_parcels(self):
         uuid = '3f3754e2-1111-4222-8333-444455556666'

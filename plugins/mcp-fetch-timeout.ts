@@ -1,34 +1,30 @@
 /**
- * mcp-fetch-timeout.ts — OpenCode plugin: no five-minute timeout on MCP calls.
+ * mcp-fetch-timeout.ts — OpenCode plugin: no fetch idle timeout on MCP calls, and Workflowy invocation identity.
  *
  * THE PROBLEM ([ap:TCQ45Q]). OpenCode is a compiled Bun executable, and Bun's `fetch` gives up on
  * any request that stays silent for about six minutes (Bun 1.4.2: 360–380 s) unless the request
- * passes Bun's own `timeout: false`. OpenCode passes it on model calls (core/src/aisdk.ts), not on
- * MCP: the remote MCP transport (core/src/mcp/client.ts) uses `McpOAuth.loggedFetch`, built on the
- * plain global `fetch`. So a call to a remote MCP server (the Workflowy daemon) that is silent for
- * longer fails with "The operation timed out." and its reply is lost.
+ * passes Bun's own `timeout: false`. Before OpenCode 2.2, MCP requests did not pass it, so a call to
+ * the Workflowy daemon that was silent for longer failed with "The operation timed out." and its
+ * reply was lost.
  *
- * THE FIX. mcp/oauth.ts takes `const base = fetch` when the module is first evaluated, and every
- * importer loads it with a dynamic `import("./oauth.js")` at the first remote MCP connect, which
- * comes after plugin setup. So the wrapper installed here on `globalThis.fetch` is the fetch MCP
- * uses. Verified live (scripts/oc_mcp_silence_test.py): a remote MCP request silent
- * for 600 s succeeded with this plugin and failed at 366 s without it. The wrapper adds
- * `timeout: false` ONLY when:
- *   (a) the request is MCP traffic: its URL is the `url` of a `type: "remote"` MCP server
- *       (collected through the mcp domain), OR it carries the `mcp-protocol-version` header the
- *       MCP spec requires on every request after `initialize`; and
- *   (b) the caller did not set a `timeout` of its own.
- * Everything else (provider calls, webfetch, OAuth) passes through untouched. A server's
- * `timeout.execution` (config/opencode.json, 1 h) still bounds a call to a dead server: it is
- * the SDK's request timer, independent of fetch.
+ * BEFORE 2.2: THE FETCH SEAM. mcp/oauth.ts took `const base = fetch` at its first dynamic import,
+ * after plugin setup, so the wrapper installed here on `globalThis.fetch` was the fetch MCP used
+ * (scripts/oc_mcp_silence_test.py: 600 s survived with this plugin, 366 s failed without). It adds
+ * `timeout: false` ONLY to MCP traffic (the `url` of a `type: "remote"` MCP server, collected
+ * through the mcp domain, or a request carrying `mcp-protocol-version`) whose caller set no
+ * `timeout` of its own; everything else passes through untouched. It also learns each MCP session's
+ * Workflowy capability from `initialize` and retries only not-sent requests or lookups of an
+ * already-keyed invocation; execute.after keeps an unresolved key for an identical model re-issue.
+ * The wrapper is installed once per process (a Symbol.for key on globalThis); another plugin
+ * instance only adds its URLs. A hot reload over the earlier timeout-only wrapper extends its state
+ * without replacing the callable core already captured, which stays unkeyed until a restart.
  *
- * The wrapper is installed once per process (a Symbol.for key on globalThis); a second plugin
- * instance (another location) only adds its URLs. This file also owns Workflowy invocation identity:
- * execute.before changes the input core executes; the fetch seam learns initialize capabilities and
- * retries only not-sent requests or lookups of an already-keyed invocation. execute.after keeps an
- * unresolved key for an identical model re-issue when core cannot finish transport recovery.
- * A hot reload over the earlier timeout-only wrapper extends its state without replacing the
- * callable core already captured; that transport stays unkeyed until a normal OpenCode restart.
+ * FROM 2.2. OpenCode sends MCP requests with `timeout: false` itself, through the
+ * `FetchHttpClient.Fetch` the MCP service reads before plugin setup (core/src/mcp/index.ts), so the
+ * wrapper sees no MCP traffic: capability learning, keyed recovery and adoption do not run
+ * ([ap:UNAZ5W]). execute.before still injects the Workflowy key into the input core runs, and 2.2's
+ * session-expiry reconnect re-runs a call with that key. The not-sent retry lives at the tool layer
+ * instead: a tools.transform wraps every workflowy_* tool's execute (retryNotSent).
  */
 
 const STATE_KEY = Symbol.for("opencode-companion.mcp-fetch-timeout")
@@ -146,6 +142,34 @@ function pause(seconds: number, signal?: AbortSignal | null): Promise<void> {
 function refusedConnection(error: any): boolean {
   // A reset, timeout or generic TypeError is NOT no-send evidence.
   return [error?.code, error?.cause?.code].some((code) => code === "ECONNREFUSED" || code === "ConnectionRefused")
+}
+
+// Pauses before each tool-layer retry: at most ten attempts, about 90 s in all (a daemon restart).
+export const NOT_SENT_DELAYS_S = [1, 2, 4, 8, 15, 15, 15, 15, 15]
+// OpenCode 2.2's whole message when the call's own connection was refused: no TCP connection, so no
+// byte was sent. A reset or closed connection, a timeout, "Connection closed: …" or a server marked
+// not connected may have been sent, or says nothing certain, and never matches.
+const NOT_SENT_MESSAGE = /^MCP tool "[^"]+" on server "workflowy" failed: ECONNREFUSED: Unable to connect\. Is the computer able to access the url\?$/
+
+// @beacon[
+//   id=oc-workflowy@retryNotSent,
+//   slice_labels=opc-basic,
+//   kind=ast,
+//   comment=OpenCode 2.2's Workflowy not-sent retry, wrapped onto every workflowy_* execute by a tools.transform: re-runs the same input (same _nexus key) only after OpenCode's exact connection-refused failure, at most ten attempts over about 90 s; every other failure, and an aborted call, passes through unchanged.,
+// ]
+export function retryNotSent(id: string, execute: (input: any, context: any) => Promise<any>) {
+  return async (input: any, context: any) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await execute(input, context)
+      } catch (error: any) {
+        const delay = NOT_SENT_DELAYS_S[attempt]
+        if (delay === undefined || context?.signal?.aborted || !NOT_SENT_MESSAGE.test(String(error?.message))) throw error
+        console.warn(`${id}: connection refused, nothing sent; the same call again in ${delay}s (retry ${attempt + 1} of ${NOT_SENT_DELAYS_S.length})`)
+        await pause(delay, context?.signal)
+      }
+    }
+  }
 }
 
 function unknownReply(id: any, invocation: Invocation): Response {
@@ -319,7 +343,7 @@ function install(): WrapperState {
 //   role=McpFetchTimeoutPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Preserves timeout:false and unresolved logical-key adoption across overlapping hook bindings; only conclusive hook delivery ends adoption and sibling cleanup cannot resurrect or evict a live key. Captured legacy wrappers still require process replacement.,
+//   comment=Preserves legacy fetch timeout:false and unresolved-key adoption across overlapping hook bindings; on OpenCode 2.2, execute.before still keys calls and the tool transform installs retryNotSent while fetch recovery and adoption are inactive. Captured legacy wrappers require process replacement.,
 // ]
 const McpFetchTimeoutPlugin = {
   id: "opencode-companion.mcp-fetch-timeout",
@@ -384,6 +408,18 @@ const McpFetchTimeoutPlugin = {
             if (name === "workflowy") state.workflowy.add(key)
           }
         }
+      }
+    })
+    // OpenCode 2.2 registers MCP tools through this editor before plugin transforms run, and every
+    // rebuild re-adds them, so each rebuild wraps fresh Workflowy executors exactly once. A failure
+    // here must never break the tool registry: the calls then simply run unwrapped.
+    if (typeof ctx.tool.transform === "function") await ctx.tool.transform((editor: any) => {
+      try {
+        for (const tool of editor.list()) {
+          if (FAMILY_TOOL.test(tool.id)) editor.update(tool.id, (value: any) => { value.execute = retryNotSent(tool.id, value.execute) })
+        }
+      } catch (error: any) {
+        console.warn(`Workflowy not-sent retry not installed: ${error?.message ?? error}`)
       }
     })
   },

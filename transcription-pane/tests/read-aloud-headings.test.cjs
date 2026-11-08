@@ -59,7 +59,8 @@ test('the default system prompt strongly requests short ##/### section headings 
   assert.match(s, /find the real\s+topic changes yourself/);
   assert.match(s, /A LABEL IS SHORT AND PLAIN: a few words \(one to four is typical\), no sentence, no question, no ending\s+punctuation/);
   assert.match(s, /Name the topic, not the action \("The rewrite"/);
-  assert.match(s, /DON'T OVERDO IT: no heading over just a sentence or two/);      // never one per paragraph
+  assert.ok(s.includes('When there is clearly more than one genuinely distinct topic, a topic of only one or two sentences may have its own section.'));
+  assert.doesNotMatch(s, /no heading over just a sentence or two/);             // distinct short topics are allowed
   assert.match(s, /never one for every paragraph, never a heading with\s+no section under it/);
   assert.match(s, /no heading at all on a short single-topic message/);
   assert.match(s, /A long single-topic message should\s+still carry one `##` heading for its one topic/);
@@ -197,6 +198,21 @@ test('the generated request carries the new defaults and both part wrappers unch
   const one = f.api.request({ text: 'A short message.' });
   assert.doesNotMatch(one.user, /SPOKEN SO FAR|REST OF THE MESSAGE/);
   assert.equal(one.system, f.readAloudSystem);
+});
+
+test('U58 S1: bounded frames recover active headings from the full prefix, including ancestor closures, without changing defaults', () => {
+  const f = boot();
+  const prefix = '## Closed section\n\n### Closed subsection\n\nOld prose.\n\n# A new root\n\n## Active section\n\n### Active subsection\n\n' +
+    'Earlier prose stays saved but is outside the recent tail. '.repeat(100);
+  const request = f.api.request({ text: 'Current prose.', sourceChars: 16001, spokenBefore: prefix, messageAfter: 'Raw future. '.repeat(400) });
+  const frame = block(request.user, 'spoken-before');
+  assert.match(frame, /^Active headings \(already read\):\n## Active section\n### Active subsection\n/);
+  assert.doesNotMatch(frame, /Closed section|Closed subsection|# A new root/);
+  assert.equal(frame.split('Recent spoken text (tail only):\n')[1], prefix.slice(-3000));
+  assert.equal(block(request.user, 'message-after').length, 2000);
+  assert.equal(f.api.continueHeadings('## Active section\n\n### Active subsection\n\nMore prose.', prefix), 'More prose.');
+  assert.equal(request.system, f.readAloudSystem);
+  assert.deepEqual(f.store.writes, []);
 });
 
 test('a saved pre-heading override still wins, with no migration write', () => {

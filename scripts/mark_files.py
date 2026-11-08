@@ -7,7 +7,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 
 
@@ -33,19 +32,29 @@ def read_document(path):
         return 'unparseable', None, error
 
 
+# @beacon[
+#   id=mark_files@preserve_unreadable,
+#   slice_labels=opc-history,opc-marks,
+#   kind=ast,
+#   comment=Returns a collision-resistant same-folder copy only after fsync/replace/exact read-back; any failed preservation raises OSError before a caller can replace damaged bytes.,
+# ]
 def preserve_unreadable(path):
-    """Keep unparseable bytes beside their file, reporting a failed copy without blocking."""
+    """Return a verified exact-copy path, or raise OSError; the source is never replaced here."""
     path = Path(path)
+    data = path.read_bytes()
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    saved = path.with_name(path.name + '.unreadable-' + stamp)
+    fd, name = tempfile.mkstemp(prefix=path.name + '.unreadable-' + stamp + '-', dir=path.parent)
+    saved = Path(name)
     try:
-        data = path.read_bytes()
-        with saved.open('xb') as stream:
-            stream.write(data)
+        os.close(fd)
+        publish(saved, data)
         return saved
-    except OSError as error:
-        print(f'Could not preserve {path} as {saved}: {error}', file=sys.stderr)
-        return None
+    except OSError:
+        try:
+            saved.unlink()
+        except OSError:
+            pass
+        raise
 
 
 # @beacon[

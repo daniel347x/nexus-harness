@@ -3,6 +3,7 @@ view-roots), each over its existing store with no change to its file. Twin pane 
 every change goes through the old route on one and the kind on the other, and the two files must stay byte-identical,
 while a GET never changes a byte and the old routes answer as before."""
 import scratch_settings  # Must precede every project import (including server's lazy stores).
+from contextlib import contextmanager
 import http.client
 import json
 from pathlib import Path
@@ -12,11 +13,13 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import marks
+import mark_files
 import server
 from bookmarks import Bookmarks
 from oc_pins import SessionPins
@@ -126,6 +129,114 @@ class Twins(unittest.TestCase):
     def kind(self, kind, rev=None, pane=None):
         route = f'/api/marks/{kind}' + (f'?rev={quote(rev, safe="")}' if rev is not None else '')
         return (pane or self.new).request(route)
+
+
+class CoherentViewRootSnapshots(unittest.TestCase):
+    """A second real store writer starts inside publish/read, never as two sequential API calls."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir='/tmp/opencode')
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / 'view-roots.json'
+        self.lock = Path(folder.name) / 'locks' / 'view-roots.json.lock'
+        self.store = ViewRoots(self.path, self.lock, clock=lambda: 1000.0)
+        self.other = ViewRoots(self.path, self.lock, clock=lambda: 2000.0)
+        self.kind = marks.ViewRootsKind(self.store, metadata=lambda: lambda *args: ('New name', 'Description'))
+        self.key = 'node:ap:ROOTA1'
+        self.store.apply(op('visit', key=self.key, root=root('[ap:ROOTA1]')))
+
+    def interleave_write(self, body):
+        locked, publish = mark_files.locked, mark_files.publish
+        main, started, done, failures, committed = threading.get_ident(), [False], threading.Event(), [], []
+        def second():
+            try:
+                self.other.apply(op('note', key=self.key, note='B words after A committed'))
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+        worker = threading.Thread(target=second)
+        @contextmanager
+        def scheduled(lock):
+            with locked(lock):
+                yield
+            if threading.get_ident() == main and started[0]:
+                assert done.wait(3), 'B should finish after A releases its existing flock'
+        def publishing(target, body):
+            publish(target, body)
+            if target == self.path and threading.get_ident() == main:
+                committed.append((marks.mark_document._stamp(self.path), json.loads(self.path.read_bytes())))
+                if not started[0]:
+                    started[0] = True
+                    worker.start()
+        with patch.object(mark_files, 'locked', scheduled), patch.object(mark_files, 'publish', publishing):
+            reply = self.kind.write(None, body)
+        worker.join(3)
+        assert done.is_set() and not failures
+        revision, document = committed[0]
+        expected = self.kind.envelope(revision, self.store._reply(document))
+        assert reply == expected
+        final = self.kind.read(None, None)
+        assert final['revision'] != reply['revision']
+        assert final['entries']['view:' + self.key]['note'] == 'B words after A committed'
+
+    def test_u03_direct_op_reply_captures_its_own_committed_witness(self):
+        self.interleave_write(op('note', key=self.key, note='A words'))
+
+    def test_u03_set_reply_captures_the_last_ops_locked_snapshot(self):
+        self.interleave_write(kind_set({'view:' + self.key: {'note': 'A words'}}))
+
+    def test_u03_describe_reply_captures_its_own_committed_witness(self):
+        self.interleave_write(op('describe', keys=[self.key]))
+
+    def test_u03_get_entries_and_revision_are_one_locked_snapshot(self):
+        first = self.kind.read(None, None)
+        locked, read_document = mark_files.locked, mark_files.read_document
+        main, depth, started, done, failures = threading.get_ident(), [0], [False], threading.Event(), []
+        def second():
+            try:
+                self.other.apply(op('note', key=self.key, note='B words'))
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+        worker = threading.Thread(target=second)
+        @contextmanager
+        def scheduled(lock):
+            if threading.get_ident() != main:
+                with locked(lock):
+                    yield
+                return
+            with locked(lock):
+                depth[0] += 1
+                try:
+                    yield
+                finally:
+                    depth[0] -= 1
+            if started[0] and depth[0] == 0:
+                assert done.wait(3)
+        def reading(target):
+            if target == self.path and threading.get_ident() == main and not started[0]:
+                started[0] = True
+                worker.start()
+                if depth[0] == 0:  # The old facade's revision was already taken, without its store flock.
+                    assert done.wait(3)
+            return read_document(target)
+        with patch.object(mark_files, 'locked', scheduled), patch.object(mark_files, 'read_document', reading):
+            reply = self.kind.read(None, None)
+        worker.join(3)
+        assert done.is_set() and not failures
+        assert reply == first
+        assert self.kind.read(None, None)['entries']['view:' + self.key]['note'] == 'B words'
+
+    def test_u03_conditional_get_does_not_hide_damage_or_copy_it(self):
+        for damaged in (b'{broken words', b'["wrong root words"]'):
+            self.path.write_bytes(damaged)
+            with self.assertRaises(marks.MarkError) as failure:
+                self.kind.read(None, marks.mark_document._stamp(self.path))
+            assert (failure.exception.code, failure.exception.status) == (502, 'read-failure')
+            assert self.path.read_bytes() == damaged
+            assert not list(self.path.parent.glob(self.path.name + '.unreadable-*'))
 
 
 class PinKinds(Twins):

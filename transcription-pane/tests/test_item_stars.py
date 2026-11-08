@@ -213,6 +213,39 @@ class Store(unittest.TestCase):
         for name, body in bodies.items():
             self.assertEqual((self.store.bodies / name).read_bytes(), body)
 
+    def test_u03_wrong_roots_are_preserved_without_changing_saved_bodies(self):
+        self.store.star(self.key, self.capture())
+        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
+        for n, damaged in enumerate((b'[]', b'null', b'"saved note words"')):
+            self.store.index_path.write_bytes(damaged)
+            self.store._stamp = None
+            self.assertEqual(self.store.all(), {})  # Legacy display parsing never mutates a wrong root.
+            self.key = 'item:' + OC + '@msg_new' + str(n)
+            self.store.star(self.key, self.capture('new words'))
+            copies = list(self.store.folder.glob('index.json.unreadable-*'))
+            self.assertIn(damaged, [p.read_bytes() for p in copies])
+        for name, body in bodies.items():
+            self.assertEqual((self.store.bodies / name).read_bytes(), body)
+
+    def test_u03_failed_preservation_never_publishes_index_or_body(self):
+        self.store.star(self.key, self.capture())
+        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
+        read_bytes = Path.read_bytes
+        for damaged in (b'{recoverable note words\xff', b'["wrong root words"]'):
+            for failure in (PermissionError, FileNotFoundError):
+                self.store.index_path.write_bytes(damaged)
+                self.store._stamp = None
+                def denied(target):
+                    if target == self.store.index_path:
+                        raise failure('copy source unavailable')
+                    return read_bytes(target)
+                with self.subTest(damaged=damaged, failure=failure), patch.object(Path, 'read_bytes', denied):
+                    with self.assertRaises(failure):
+                        self.store.star(self.key, self.capture('must not publish'))
+                self.assertEqual(self.store.index_path.read_bytes(), damaged)
+                self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
+                self.assertEqual(list(self.store.folder.glob('index.json.unreadable-*')), [])
+
     def test_star_saves_body_read_back_and_is_idempotent(self):
         entry, how = self.store.star(self.key, self.capture('x' * 50000))
         self.assertEqual(how, 'captured')

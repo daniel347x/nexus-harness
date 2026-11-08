@@ -45,6 +45,7 @@ SOURCE_HASH = hashlib.sha256(b"the message that was rewritten").hexdigest()
 PARAGRAPHS = ["A" * 150, "B" * 150, "C" * 150]
 TEXT = "\n\n".join(PARAGRAPHS)
 PAYLOAD = b"ID3\x03\x00\x00\x00" + b"mp3" * 16000
+REPLACEMENT_PAYLOAD = b"ID3\x03\x00\x00\x00" + b"replacement generation audio" * 900
 
 
 def sentences(count, width=80):
@@ -112,6 +113,11 @@ def fixed_config(**overrides):
     data = {**ra.DEFAULTS, "api_key": "offline-fixture-not-a-key", "voice_id": "voice-fixture", "chunk_chars": 300}
     data.update(overrides)
     return FakeConfig(data)
+
+
+def generation_of(saved):
+    """The snapshot a player captures from one saved result: its createdAt and sourceHash."""
+    return {"createdAt": saved["item"]["createdAt"], "sourceHash": saved["item"]["sourceHash"]}
 
 
 class ChunkTests(unittest.TestCase):
@@ -948,6 +954,203 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((error.exception.code, error.exception.status), (413, "too-large"))
         self.assertFalse((self.root / "items").exists(), "a refused save writes no item")
 
+    def test_u58_w2_pinned_matching_generation_serves_fresh_cache_and_refetch(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        keys_before = set(store._read(saved["id"]))
+        fresh = store.audio(saved["id"], 0, generation=generation)
+        self.assertEqual((fresh[0], fresh[1]), (PAYLOAD, False))
+        self.assertEqual(fresh[2], ra.mp3_seconds(len(PAYLOAD), "mp3_44100_128"))
+        self.assertEqual(store.audio(saved["id"], 0, generation=generation), (PAYLOAD, True, fresh[2]))
+        self.assertEqual(len(self.voice.calls), 1)
+        # Same-generation refetch: only this test's MP3 is gone, so the same captured part speaks again.
+        (store._audio_dir(saved["id"]) / "0.mp3").unlink()
+        refetched = store.audio(saved["id"], 0, generation=generation)
+        self.assertEqual((refetched[0], refetched[1]), (PAYLOAD, False))
+        self.assertEqual(len(self.voice.calls), 2)
+        self.assertEqual(set(store._read(saved["id"])), keys_before, "the captured generation is never stored")
+
+    def test_u58_w2_pinned_old_generation_refuses_same_source_replacement_before_request(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        self.voice.payload = REPLACEMENT_PAYLOAD
+        replaced = store.save(dict(KEY), SOURCE_HASH, "The replacement generation says entirely different words.")
+        self.assertEqual(replaced["item"]["sourceHash"], generation["sourceHash"])
+        self.assertNotEqual(replaced["item"]["createdAt"], generation["createdAt"])
+        # Uncached replacement: the old pin never synthesizes replacement words under the captured text.
+        with self.assertRaises(ra.ReadAloudError) as caught:
+            store.audio(saved["id"], 0, generation=generation)
+        self.assertEqual((caught.exception.code, caught.exception.status), (409, "replaced"))
+        self.assertEqual(self.voice.calls, [])
+        self.assertFalse((store._audio_dir(saved["id"]) / "0.mp3").exists())
+        # The replacement's own pin succeeds: the same call shape, a different generation snapshot.
+        current = store.audio(saved["id"], 0, generation=generation_of(replaced))
+        self.assertEqual((current[0], current[1]), (REPLACEMENT_PAYLOAD, False))
+        # Cached replacement: the old pin must not answer with the new bytes either.
+        with self.assertRaises(ra.ReadAloudError) as caught:
+            store.audio(saved["id"], 0, generation=generation)
+        self.assertEqual((caught.exception.code, caught.exception.status), (409, "replaced"))
+        self.assertEqual(len(self.voice.calls), 1)
+        self.assertEqual((store._audio_dir(saved["id"]) / "0.mp3").read_bytes(), REPLACEMENT_PAYLOAD)
+        self.assertEqual(store.get(dict(KEY))["item"]["text"], replaced["item"]["text"])
+        self.assertEqual(len(list((self.root / "items").glob("*.json"))), 1, "no second store was written")
+
+    def test_u58_w2_pinned_created_at_matching_but_source_hash_mismatched_is_replaced(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        self.assertEqual(store.audio(saved["id"], 0, generation=generation)[0:2], (PAYLOAD, False))
+        wrong_hash = "0" * 64 if generation["sourceHash"] != "0" * 64 else "1" * 64
+        with self.assertRaises(ra.ReadAloudError) as caught:
+            store.audio(saved["id"], 0, generation={**generation, "sourceHash": wrong_hash})
+        self.assertEqual((caught.exception.code, caught.exception.status), (409, "replaced"))
+        self.assertEqual(len(self.voice.calls), 1, "a cached part: the mismatched hash never synthesizes")
+        self.assertEqual(store.audio(saved["id"], 0, generation=generation)[1], True)
+
+    def test_u58_w2_pinned_old_generation_cannot_return_an_already_cached_replacement(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        self.voice.payload = REPLACEMENT_PAYLOAD
+        replacement = store.save(dict(KEY), SOURCE_HASH, "Already cached replacement words.")
+        store.audio(replacement["id"], 0)  # another supported unpinned caller cached the new result
+        with self.assertRaises(ra.ReadAloudError) as caught:
+            store.audio(saved["id"], 0, generation=generation)
+        self.assertEqual((caught.exception.code, caught.exception.status), (409, "replaced"))
+        self.assertEqual(len(self.voice.calls), 1)
+        self.assertEqual(store.audio(replacement["id"], 0, generation=generation_of(replacement))[0:2],
+                         (REPLACEMENT_PAYLOAD, True))
+
+    def test_u58_w2_same_generation_append_keeps_the_captured_prefix_usable(self):
+        store = self.store()
+        first = store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[0], run="run-u58w2", segment=0, done=False)
+        generation = generation_of(first)
+        captured = store.audio(first["id"], 0, generation=generation)
+        self.assertEqual((captured[0], captured[1]), (PAYLOAD, False))
+        appended = store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[1] + "\n\n" + PARAGRAPHS[2],
+                              run="run-u58w2", segment=1, done=True)
+        self.assertEqual(appended["item"]["createdAt"], generation["createdAt"])
+        self.assertEqual(appended["item"]["sourceHash"], generation["sourceHash"])
+        self.assertIs(appended["item"]["chunks"][0]["cached"], True)
+        kept = store.audio(first["id"], 0, generation=generation)
+        self.assertEqual((kept[0], kept[1]), (PAYLOAD, True), "an appended pass never invalidates the prefix")
+        self.assertEqual(len(self.voice.calls), 1)
+
+    def test_u58_w2_pinned_replacement_during_held_synthesis_is_replaced(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = FakeVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        outcome = []
+
+        def fetch():
+            try:
+                outcome.append(store.audio(saved["id"], 0, generation=generation))
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                outcome.append(exc)
+
+        thread = threading.Thread(target=fetch, name="u58-w2-held")
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5), "the pinned synthesis never started")
+            replacement_text = "Replacement words committed while the old part was still synthesizing."
+            store.save(dict(KEY), SOURCE_HASH, replacement_text)
+        finally:
+            gate.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], ra.ReadAloudError)
+        self.assertEqual((outcome[0].code, outcome[0].status), (409, "replaced"))
+        self.assertEqual(len(voice.calls), 1)
+        self.assertFalse((store._audio_dir(saved["id"]) / "0.mp3").exists())
+        self.assertEqual(store.get(dict(KEY))["item"]["text"], replacement_text)
+
+    def test_u58_w2_pinned_replacement_while_waiting_on_flight_lock_never_returns_cached_replacement(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = FakeVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        outcomes = []
+
+        def fetch(label):
+            try:
+                outcomes.append((label, store.audio(saved["id"], 0, generation=generation)))
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                outcomes.append((label, exc))
+
+        waiting = threading.Event()
+
+        class ObservedFlight:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "u58-w2-prefetch":
+                    waiting.set()
+                self.lock.acquire()
+
+            def __exit__(self, *args):
+                self.lock.release()
+
+        store.flights[(saved["id"], 0)] = ObservedFlight()
+        player = threading.Thread(target=fetch, args=("player",), name="u58-w2-player")
+        prefetch = threading.Thread(target=fetch, args=("prefetch",), name="u58-w2-prefetch")
+        player.start()
+        self.assertTrue(started.wait(5), "the first pinned synthesis never started")
+        prefetch.start()
+        try:
+            self.assertTrue(waiting.wait(5), "the second request reached the occupied flight lock")
+            store.save(dict(KEY), SOURCE_HASH, "Replacement words committed before the waiting request wakes.")
+            path = store._audio_dir(saved["id"]) / "0.mp3"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(REPLACEMENT_PAYLOAD)  # the other device already cached this replacement part
+        finally:
+            gate.set()
+        player.join(10)
+        prefetch.join(10)
+        self.assertFalse(player.is_alive() or prefetch.is_alive())
+        self.assertEqual(sorted(label for label, _ in outcomes), ["player", "prefetch"])
+        for label, result in outcomes:
+            with self.subTest(label=label):
+                self.assertIsInstance(result, ra.ReadAloudError)
+                self.assertEqual((result.code, result.status), (409, "replaced"))
+        self.assertEqual(len(voice.calls), 1)
+        self.assertEqual(path.read_bytes(), REPLACEMENT_PAYLOAD, "the old synthesis never overwrote the new MP3")
+
+    def test_u58_w2_generation_schema_and_old_unpinned_callers_stay_compatible(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        bad = [[], "pinned", 1, {}, {"createdAt": generation["createdAt"]}, {"sourceHash": SOURCE_HASH},
+               {**generation, "extra": "x"},
+               {"createdAt": True, "sourceHash": SOURCE_HASH},
+               {"createdAt": None, "sourceHash": SOURCE_HASH},
+               {"createdAt": "now", "sourceHash": SOURCE_HASH},
+               {"createdAt": float("nan"), "sourceHash": SOURCE_HASH},
+               {"createdAt": float("inf"), "sourceHash": SOURCE_HASH},
+               {"createdAt": generation["createdAt"], "sourceHash": SOURCE_HASH.upper()},
+               {"createdAt": generation["createdAt"], "sourceHash": "abc"},
+               {"createdAt": generation["createdAt"], "sourceHash": 7}]
+        for pinned in bad:
+            with self.subTest(generation=pinned), self.assertRaises(ra.ReadAloudError) as caught:
+                store.audio(saved["id"], 0, generation=pinned)
+            self.assertEqual((caught.exception.code, caught.exception.status), (400, "schema"))
+        self.assertEqual(self.voice.calls, [])
+        # Old two-argument callers and an explicit None stay unpinned and cache normally.
+        first = store.audio(saved["id"], 0)
+        self.assertEqual((first[0], first[1]), (PAYLOAD, False))
+        second = store.audio(saved["id"], 1, None)
+        self.assertEqual((second[0], second[1]), (PAYLOAD, False))
+        self.assertEqual(store.audio(saved["id"], 0)[1], True)
+        self.assertEqual(store.cue("Today, 4:35 PM.")[1], False)
+        self.assertEqual(store.cue("Today, 4:35 PM.")[1], True)
+        self.assertEqual(store.audio(saved["id"], 0, generation=generation)[1], True)
+
 
 class NativeContextCutTests(unittest.TestCase):
     """ClaudeReader.context(..., before=uuid): only the records before the clicked one."""
@@ -1586,6 +1789,129 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/read-aloud/other")[0], 404)
         self.assertEqual(self.request("GET", "/api/read-aloud/audio")[0], 405)
         self.assertEqual(self.request("DELETE", "/api/read-aloud/item")[0], 405)
+
+    def test_u58_w2_route_pinned_audio_is_fresh_then_cached_with_the_usual_headers(self):
+        saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
+        body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation_of(saved)}
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual(code, 200)
+        self.assertEqual(data, PAYLOAD)
+        self.assertEqual(headers["Content-Type"], "audio/mpeg")
+        self.assertEqual(headers["Content-Length"], str(len(PAYLOAD)))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Read-Aloud-Cached"], "0")
+        self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(PAYLOAD), "mp3_44100_128")))
+        again = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((again[0], again[1]["X-Read-Aloud-Cached"], again[2]), (200, "1", PAYLOAD))
+        legacy = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
+        unpinned = self.request("POST", "/api/read-aloud/audio", legacy)
+        self.assertEqual((unpinned[0], unpinned[1]["X-Read-Aloud-Cached"], unpinned[2]), (200, "1", PAYLOAD))
+        self.assertEqual(len(self.voice.calls), 1)
+
+    def test_u58_w2_route_old_generation_cannot_receive_replacement_bytes_before_or_after_caching(self):
+        saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation}
+        first = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((first[0], first[2]), (200, PAYLOAD))
+        self.voice.payload = REPLACEMENT_PAYLOAD
+        replaced = self.store.save(dict(KEY), SOURCE_HASH, "The replacement generation says entirely different words.")
+        self.assertEqual(replaced["item"]["sourceHash"], generation["sourceHash"])
+        self.assertNotEqual(replaced["item"]["createdAt"], generation["createdAt"])
+        # Uncached replacement: the old captured generation gets 409, never replacement audio.
+        code, _, data = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertIsInstance(data, dict)
+        self.assertEqual((code, data["status"]), (409, "replaced"))
+        self.assertNotEqual(data, REPLACEMENT_PAYLOAD)
+        self.assertEqual(len(self.voice.calls), 1, "the old pin never pays for replacement synthesis")
+        # The replacement's own generation request succeeds with its bytes.
+        current_body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation_of(replaced)}
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", current_body)
+        self.assertEqual((code, headers["X-Read-Aloud-Cached"], data), (200, "0", REPLACEMENT_PAYLOAD))
+        # Cached replacement: the old captured generation still gets 409, not the new MP3.
+        code, _, data = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertIsInstance(data, dict)
+        self.assertEqual((code, data["status"]), (409, "replaced"))
+        self.assertEqual(len(self.voice.calls), 2)
+        legacy = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+        self.assertEqual((legacy[0], legacy[1]["X-Read-Aloud-Cached"], legacy[2]), (200, "1", REPLACEMENT_PAYLOAD))
+        self.assertEqual(len(self.voice.calls), 2)
+
+    def test_u58_w2_route_pinned_replacement_during_held_synthesis_reports_replaced(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = FakeVoice(gate=gate, started=started)
+        store = ra.ReadAloudStore(self.root, config=fixed_config(), voice=voice, clock=Clock())
+        self.httpd.read_aloud = store
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation_of(saved)}
+        replies = []
+
+        def fetch():
+            try:
+                replies.append(self.request("POST", "/api/read-aloud/audio", body))
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                replies.append(exc)
+
+        thread = threading.Thread(target=fetch, name="u58-w2-route-held")
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5), "the pinned route synthesis never started")
+            replacement_text = "Replacement words committed while the route's old part was synthesizing."
+            store.save(dict(KEY), SOURCE_HASH, replacement_text)
+        finally:
+            gate.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(replies), 1)
+        self.assertNotIsInstance(replies[0], BaseException)
+        code, _, data = replies[0]
+        self.assertIsInstance(data, dict)
+        self.assertEqual((code, data["status"]), (409, "replaced"))
+        self.assertNotEqual(data, PAYLOAD)
+        self.assertEqual(len(voice.calls), 1)
+        self.assertFalse((store._audio_dir(saved["id"]) / "0.mp3").exists())
+        self.assertEqual(store.get(dict(KEY))["item"]["text"], replacement_text)
+
+    def test_u58_w2_route_old_generation_cannot_return_an_already_cached_replacement(self):
+        saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        self.voice.payload = REPLACEMENT_PAYLOAD
+        replacement = self.store.save(dict(KEY), SOURCE_HASH, "Already cached replacement words.")
+        self.store.audio(replacement["id"], 0)
+        code, _, data = self.request("POST", "/api/read-aloud/audio", {
+            "schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation})
+        self.assertIsInstance(data, dict, "cached replacement bytes are not an old-generation success")
+        self.assertEqual((code, data["status"]), (409, "replaced"))
+        self.assertEqual(len(self.voice.calls), 1)
+
+    def test_u58_w2_route_generation_schema_and_same_origin_rules(self):
+        saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation}
+        bad_generations = [None, [], "pinned", {}, {"createdAt": generation["createdAt"]},
+                           {"sourceHash": generation["sourceHash"]}, {**generation, "extra": 1},
+                           {"createdAt": True, "sourceHash": SOURCE_HASH},
+                           {"createdAt": "now", "sourceHash": SOURCE_HASH},
+                           {"createdAt": generation["createdAt"], "sourceHash": SOURCE_HASH.upper()},
+                           {"createdAt": generation["createdAt"], "sourceHash": "abc"},
+                           {"createdAt": generation["createdAt"], "sourceHash": 7}]
+        for pinned in bad_generations:
+            with self.subTest(generation=pinned):
+                code, _, data = self.request("POST", "/api/read-aloud/audio", {**body, "generation": pinned})
+                self.assertEqual((code, data["status"]), (400, "schema"), data)
+        self.assertEqual(self.voice.calls, [])
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((code, data, headers["X-Read-Aloud-Cached"]), (200, PAYLOAD, "0"))
+        for headers in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"},
+                        {"Sec-Fetch-Site": "same-site"}):
+            with self.subTest(headers=headers):
+                code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers=headers)
+                self.assertEqual((code, data["status"]), (403, "origin"), data)
+        code, _, data = self.request("POST", "/api/read-aloud/audio?x=1", body)
+        self.assertEqual((code, data["status"]), (403, "origin"), data)
+        code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers={"Content-Type": "text/plain"})
+        self.assertEqual((code, data["status"]), (403, "origin"), data)
+        self.assertEqual(len(self.voice.calls), 1)
 
 
 if __name__ == "__main__":

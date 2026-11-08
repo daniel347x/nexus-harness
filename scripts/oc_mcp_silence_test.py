@@ -3,22 +3,27 @@
 
 Bun's fetch gives up on a request silent for about six minutes (Bun 1.4.2: 360-380 s) unless it passes
 `timeout: false`, which plugins/mcp-fetch-timeout.ts adds to MCP traffic. Run with 600 after an OpenCode upgrade
-that touches the MCP transport: A must end `connected`, B `failed` ("The operation timed out."). ~12 minutes.
+that touches the MCP transport: A must end `connected`. Before OpenCode 2.2, B (no plugin) ends `failed` ("The
+operation timed out."); from 2.2 OpenCode sends MCP requests with `timeout: false` itself, so B survives too, and
+the question is A's "wrapper saw" line: Workflowy invocation identity's not-sent retry needs the wrapper to see
+MCP traffic. ~12 minutes.
 
 Two throwaway `opencode serve` instances (own homes, own passwords), each with ONE remote MCP server: a tiny
 Streamable-HTTP MCP server written here that answers `initialize` at once and then stays completely silent on
 `tools/list` for SILENCE seconds before answering. Instance A has our mcp-fetch-timeout plugin installed (plus a
-probe line that logs every request the wrapper handles); instance B has no plugin. The dummy server logs, per
-request, when the client hung up (if it did) and whether its late reply could be written.
+probe line that logs every request the wrapper sees, and whether its caller had already set `timeout`); instance B
+has no plugin. The dummy server logs, per request, when the client hung up (if it did) and whether its late reply
+could be written.
 
 No model, no live service touched, nothing installed. Run from WSL: python3 scripts/oc_mcp_silence_test.py [SILENCE]
+(OPENCODE_BIN=/path/to/opencode tests another binary, such as an upgrade candidate.)
 """
 import base64, json, os, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SILENCE = int(sys.argv[1]) if len(sys.argv) > 1 else 330
-BINARY = Path.home() / '.opencode/bin/opencode'
+BINARY = Path(os.environ.get('OPENCODE_BIN') or Path.home() / '.opencode/bin/opencode')
 REPO = Path('/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion')
 T0 = time.monotonic()
 
@@ -122,9 +127,12 @@ def start_instance(tag, port, mcp_port, with_plugin):
     if with_plugin:
         src = (REPO / 'plugins/mcp-fetch-timeout.ts').read_text()
         probe_log = root / 'wrapper-hits.log'
-        src = src.replace('        state.hits++',
-                          '        state.hits++\n'
-                          f'        require("fs").appendFileSync({json.dumps(str(probe_log))}, `hit ${{key}} ${{Date.now()}}\\n`)')
+        anchor = '    const key = normalize(requestUrl(input) ?? "")\n'
+        assert anchor in src, 'probe anchor missing from plugins/mcp-fetch-timeout.ts'
+        src = src.replace(anchor, anchor +
+                          '    if ((key && state.urls.has(key)) || hasMcpHeader(input, init))\n'
+                          f'      require("fs").appendFileSync({json.dumps(str(probe_log))}, '
+                          '`saw ${key} timeout=${init?.timeout} ${Date.now()}\\n`)\n', 1)
         (cfg / 'plugins/mcp-fetch-timeout.ts').write_text(src)
     password = secrets.token_urlsafe(16)
     env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
@@ -173,7 +181,7 @@ def main():
         time.sleep(10)
     for tag, (port, root, proc, pw) in insts.items():
         hits = root / 'wrapper-hits.log'
-        log(f'{tag}: wrapper hits: ' + (hits.read_text().strip().replace('\n', ' | ') if hits.exists() else 'none (file absent)'))
+        log(f'{tag}: wrapper saw: ' + (hits.read_text().strip().replace('\n', ' | ') if hits.exists() else 'none (file absent)'))
         try:
             tools = api(port, pw, '/api/mcp', 20)
             log(f'{tag}: final /api/mcp {json.dumps(tools)[:400]}')

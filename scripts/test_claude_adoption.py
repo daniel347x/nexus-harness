@@ -1310,6 +1310,15 @@ def cli(run, stubborn=False):
                 data = base64.b64decode(request['data'])
                 if b'task_started' in data:
                     tasks = [{'task_id': 'doorbell', 'run_id': 'run-1'}]
+                # A later initialize must report the state the stand-in just emitted. Otherwise
+                # adoption ordering makes this fake say running after its own idle frame.
+                for raw_event in data.splitlines():
+                    try:
+                        event = json.loads(raw_event)
+                    except (ValueError, UnicodeDecodeError):
+                        continue  # tests also emit deliberately partial/malformed native bytes
+                    if isinstance(event, dict) and event.get('type') == 'system' and event.get('subtype') == 'session_state_changed':
+                        state = event['state']
                 os.write(2 if request.get('stderr') else 1, data)
             elif subtype == 'fixture_mute':
                 mute.update(request['subtypes'])

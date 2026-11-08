@@ -24,11 +24,11 @@ async function run({ used = 0, model = "gpt-6.1-sol-fast", parentID, metadata = 
   return { ...result, tool, verdict: result.content.split("\n").find((line) => line.startsWith("verdict: ")) }
 }
 
-test("GPT hands off at 45% and lands by 50% of its real window, with no price line", async () => {
+test("GPT hands off at 65% and lands by 70% of its real window, with no price line", async () => {
   const result = await run({ used: 200000 })
   assert.match(result.verdict, /^verdict: OK:/)
-  assert.equal(result.metadata.thresholdTokens, Math.round(872000 * 0.45))
-  assert.equal(result.metadata.threshold, 0.45)
+  assert.equal(result.metadata.thresholdTokens, Math.round(872000 * 0.65))
+  assert.equal(result.metadata.threshold, 0.65)
   assert.equal(result.metadata.overThreshold, false)
   assert.equal(result.metadata.remainingTokens, 672000)
   assert.deepEqual(Object.keys(result.metadata).sort(), [
@@ -41,7 +41,7 @@ test("GPT hands off at 45% and lands by 50% of its real window, with no price li
     assert.doesNotMatch(text, /272|price line|cost-target|REVIEW\/JUDGMENT|threshold:0\.50|FIRST\/new dispatch/)
   }
   for (const parentID of [undefined, "ses_parent"]) {
-    const target = parentID ? 0.50 : 0.45
+    const target = parentID ? 0.70 : 0.65
     const below = await run({ parentID, used: 300000 })
     assert.match(below.verdict, /^verdict: OK:/)
     const at = await run({ parentID, used: Math.round(872000 * target) })
@@ -67,19 +67,19 @@ test("explicit/stamped targets beat the profile, the argument first", async () =
     assert.match(invalidArgument.metadata.thresholdSource, /metadata.context_target/)
   }
   const invalidOverrides = await run({ used: 320000, args: { threshold: 2 }, metadata: { context_target: "invalid" } })
-  assert.equal(invalidOverrides.metadata.threshold, 0.45)
+  assert.equal(invalidOverrides.metadata.threshold, 0.65)
   assert.match(invalidOverrides.verdict, /^verdict: OK:/)
 })
 
 test("the target follows the true window", async () => {
-  const at = await run({ used: 360000, args: { window_override: 800000 } })
+  const at = await run({ used: 520000, args: { window_override: 800000 } })
   assert.match(at.verdict, /^verdict: HANDOFF:/)
-  assert.equal(at.metadata.thresholdTokens, 360000)
+  assert.equal(at.metadata.thresholdTokens, 520000)
   assert.equal(at.metadata.windowSource, "window_override(arg)")
 })
 
 test("other model defaults retain their targets and ordinary advice", async () => {
-  for (const model of ["claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "qwen3.8", "unknown-model", "grok-4.7"]) {
+  for (const model of ["claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "k3.1-pro", "qwen3.8", "unknown-model", "grok-4.7"]) {
     for (const parentID of [undefined, "ses_parent"]) {
       const grok = model.startsWith("grok")
       const window = grok ? 500000 : 1000000

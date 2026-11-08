@@ -1,0 +1,490 @@
+"""Fake-only Boom research adapter checks; no native/model/Workflowy calls.
+
+Run through WSL pytest, selecting this file. Temporary paths and logs are owned
+by the runner's TMPDIR; no live source, account cache or seat-base map is written.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_view_research as research
+
+
+def run_record(tmp_path, **changes):
+    return {"runId": "research-test-run", "target": "[ap:TARGET]", "program": "01234567-89ab-cdef-0123-456789abcdef",
+            "title": "Gapless handoff", "mode": "research", "hint": None, "kind": "full", "regather": False,
+            "scratch": str(tmp_path), "result": "[ap:ANSWER]", "previous": {},
+            "configuration": {"model": "sealed-writer", "effort": "high", "policy": "story-v2"}, **changes}
+
+
+def source_bundle(**changes):
+    return {"text": "Purpose and SkyView\nWhole historical report\nWhole Ledger and Curation\n",
+            "inventory": [{"handle": "[ap:REPORT]", "class": "report", "windows": [[1, 20]], "modifiedAt": 123}],
+            "items": [{"handle": "[ap:REPORT]", "class": "report", "text": "Whole historical report", "modifiedAt": 123}],
+            "coverage": {"status": "complete", "missing": [], "omissions": ["Redundant old account"]},
+            "cut": {"nodes": {"report": 123}}, "registry": [{"number": 1}],
+            "purposeFingerprint": "purpose-version", "watermark": {"conductor": 1},
+            "currentText": "Current Conductor's newest unpublished work.", **changes}
+
+
+class FakeWF:
+    def __init__(self, replies=None):
+        self.calls, self.prompt = [], None
+        self.replies = replies or {}
+
+    async def call(self, family, verb, params=None):
+        params = dict(params or {})
+        self.calls.append((family, verb, params))
+        if (family, verb) == ("anchor", "point.capture"):
+            self.prompt = params["content"]
+            return json.dumps({"success": True, "detail": {"ap_id": "[ap:GATHER]"}})
+        locator = params.get("node_handle", params.get("root_handle", family + "." + verb))
+        reply = self.replies.get(locator, self.replies.get((family, verb), "[name: not editable] Source\n\nActual source body."))
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+def output_manifest(prompt):
+    return Path(next(line.removeprefix("Output manifest: ") for line in prompt.splitlines()
+                     if line.startswith("Output manifest: ")))
+
+
+def fake_native(monkeypatch, wf, manifest=None, waits=(0,), allocation_check=None):
+    launches, observations = [], []
+    native_id = "ses_ACTUAL_NATIVE_ID"
+
+    def start(**kwargs):
+        launches.append(kwargs)
+        print(f"⚡ QUICK WORKER {native_id} · quick-sol61-high (openai/gpt-6.1-sol · high) · socket [ap:GATHER]", flush=True)
+        if allocation_check:
+            allocation_check(native_id)
+        if manifest is not None:
+            text = manifest(wf.prompt) if callable(manifest) else manifest
+            output_manifest(wf.prompt).write_text(text, encoding="utf-8")
+        print("Native prompt delivery is acknowledged.")
+        return native_id
+
+    statuses = iter(waits)
+
+    def wait(sid, max_s):
+        observations.append((sid, max_s))
+        print("Native wait diagnostic.")
+        return next(statuses)
+
+    usage = {"gatherer": {"sessionId": native_id, "status": "available", "input": 42, "cost": 0.25},
+             "helpers": [{"sessionId": "ses_HELPER", "status": "partial", "input": None}]}
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    monkeypatch.setattr(research.seat, "wait_any", wait)
+    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: usage)
+    monkeypatch.setattr(research.pack, "warm", lambda *a, **k: pytest.fail("A render-only research adapter must not park a seat."))
+    return launches, observations, usage
+
+
+def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_is_quiet(tmp_path, monkeypatch, capsys):
+    wf, events = FakeWF(), []
+
+    async def progress(**updates):
+        events.append(updates)
+
+    def check(native_id):
+        assert any(event.get("sessionId") == native_id for event in events)
+        assert not any(event.get("phase") in ("ready", "publishing", "summarizing") for event in events)
+
+    baseline = tmp_path / "selected-baseline.txt"
+    launches, waits, usage = fake_native(monkeypatch, wf, f"file {baseline}\n", waits=(2, 2, 0), allocation_check=check)
+    result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=progress))
+    assert launches == [{"agent": "quick-sol61-high", "socket": "[ap:GATHER]", "model": "openai/gpt-6.1-sol#high",
+                         "variant": "high", "program": None, "parent_seat": None, "lookup_conductor": False,
+                         "map_handles": [], "title": "Boom research · Gapless handoff"}]
+    assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
+    assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:ANSWER]",
+                                                     "name": "🔬 Boom research · Gapless handoff",
+                                                     "content": wf.prompt, "ap_id": "auto"})]
+    assert result["sessionId"] == "ses_ACTUAL_NATIVE_ID"
+    assert result["usage"] == usage
+    assert "sealed" not in result["usage"]
+    assert result["gatheringAction"] == "regather"
+    assert "Whole historical report" in result["text"]
+    assert "Whole Ledger and Curation" in result["text"]
+    assert capsys.readouterr() == ("", "")
+    assert "Native wait diagnostic." in (tmp_path / "gatherer.log").read_text()
+    assert events[-1]["phase"] == "rendering"  # A stopped gatherer is not a published account.
+    assert wf.prompt.count(str(tmp_path / "research-manifest.txt")) == 1
+
+
+def test_same_key_delta_approves_one_prepared_file_without_rereading_changed_aps(tmp_path, monkeypatch):
+    wf = FakeWF()
+    run = run_record(tmp_path, kind="delta", hint="What remains?",
+                     previous={"mode": "research", "hint": "What remains?", "account": "Previous model-written base.",
+                               "cut": {"nodes": {"old": 90}}})
+    prepared = tmp_path / "prepared-delta.txt"
+    fake_native(monkeypatch, wf, f"file {prepared}\n")
+    bundle = source_bundle(text="Changed AP 1\nChanged AP 2\nCurrent overlay\n")
+    result = asyncio.run(research.gather_research(run, bundle, wf=wf))
+    assert prepared.read_text() == bundle["text"]
+    assert not (tmp_path / "selected-baseline.txt").exists()
+    assert result["manifest"] == f"file {prepared}\n"
+    assert result["gatheringAction"] == "supplement"
+    assert "Read this prepared update once." in wf.prompt
+    assert "Do not redo the research" in wf.prompt
+    assert "noticeably improve the context" in wf.prompt
+    assert all((family, verb) == ("anchor", "point.capture") for family, verb, _ in wf.calls)
+    dependency = result["dependencies"][0]
+    assert dependency["sha256"] == hashlib.sha256(bundle["text"].encode()).hexdigest()
+    assert dependency["provenance"]["cut"] == bundle["cut"]
+    assert result["coverage"]["omissions"] == ["Redundant old account"]
+
+
+@pytest.mark.parametrize(("stored_hint", "requested_hint"), [(None, "Question"), ("Question", None), ("A", "B")])
+def test_changed_hint_all_directions_supply_packet_fresh_identities_and_current_focus(tmp_path, stored_hint, requested_hint):
+    packet = {"text": "Prior selected actual bodies.", "hint": stored_hint,
+              "manifest": "ap [ap:OLDAP1]\n", "items": [{"handle": "[ap:OLDAP1]", "full": False, "windows": [[8, 12]],
+                                                            "text": "DO NOT REPEAT LARGE SOURCE IN CATALOGUE"}],
+              "coverage": {"status": "partial", "omissions": ["Other focus omitted older plan."]}}
+    inventory = [{"handle": "[ap:OLDAP1]", "windows": [[1, 40]], "text": "DO NOT PUT AP BODY IN INVENTORY"},
+                 {"handle": "[ap:NEWAP1]", "note": "DO NOT PUT NOTE IN INVENTORY", "class": "plan",
+                  "nested": {"body": "DO NOT PUT NESTED BODY IN INVENTORY", "modifiedAt": 333}}]
+    result = research.prepare_research(run_record(tmp_path, kind="focus", hint=requested_hint),
+                                       source_bundle(inventory=inventory), packet=packet)
+    assert result["changedHint"] is True
+    assert Path(result["packetPath"]).read_text() == packet["text"]
+    fresh = Path(result["inventoryPath"]).read_text()
+    assert "DO NOT PUT" not in fresh
+    assert "NEWAP1" in fresh and "modifiedAt" in fresh
+    assert json.loads((tmp_path / "previous-gathering.json").read_text())["manifest"] == packet["manifest"]
+    assert "DO NOT REPEAT" not in (tmp_path / "previous-gathering.json").read_text()
+    assert Path(result["currentPath"]).read_text() == source_bundle()["currentText"]
+    assert "coverage correspondence" in result["prompt"]
+    assert "fill missing, stale or insufficient sources" in result["prompt"]
+    assert "none to hint, hint to none, and hint A to hint B" in result["prompt"]
+    assert result["prompt"].rstrip().endswith(json.dumps(requested_hint))
+
+
+def test_different_shared_gathering_hint_keeps_prepared_delta_and_exposes_correspondence_inputs(tmp_path):
+    run = run_record(tmp_path, kind="delta", hint="A", previous={"mode": "research", "hint": "A", "account": "Base A"})
+    result = research.prepare_research(run, source_bundle(), packet={"hint": "B", "text": "Gathering for B", "manifest": "ap B"})
+    assert result["sameKeyDelta"] and result["changedHint"]
+    assert Path(result["baselinePath"]).name == "prepared-delta.txt"
+    assert "one manifest line" in result["prompt"]
+    assert "Fresh identities-only inventory" in result["prompt"]
+    assert "previous-gathering.txt" in result["prompt"]
+    assert "does not erase this account's own research history" in result["prompt"]
+
+
+def test_same_hint_new_messages_do_not_invalidate_reusable_packet_and_refresh_does_regather(tmp_path):
+    packet = {"hint": None, "text": "Useful earlier bodies", "manifest": "ap [ap:OLDAP1]"}
+    reuse = research.prepare_research(run_record(tmp_path), source_bundle(currentText="A newer native message"), packet=packet)
+    assert reuse["packetPath"] is not None and not reuse["changedHint"]
+    assert "New Conductor messages do not invalidate reusable packet material" in reuse["prompt"]
+    refresh = research.prepare_research(run_record(tmp_path / "refresh", regather=True), source_bundle(), packet=packet)
+    assert refresh["packetPath"] is None
+    assert "explicitly regathers from current sources" in refresh["prompt"]
+    assert "Useful earlier bodies" not in refresh["prompt"]
+
+
+def test_prompt_allows_useful_supplement_outside_sources_and_recorded_questions_not_final_writing(tmp_path):
+    prompt = research.prepare_research(run_record(tmp_path), source_bundle())["prompt"]
+    for phrase in ("APs anywhere", "archived handles and line windows", "repository files/code", "native session histories",
+                   "Follow maps and slices", "observed revisions/hashes", "current Conductor", "ask '[ap:TARGET]'",
+                   "recorded Q&A", "No steers, rulings", "do not draft the final answer", "you do not publish an account",
+                   "<saved file>.provenance.json", "node.search has no output_file", "read quota or total research deadline"):
+        assert phrase in prompt
+    assert "no new context cap" in prompt
+
+
+def test_per_item_systemexit_and_exception_are_gaps_without_weakening_oc_pack(tmp_path):
+    file = tmp_path / "actual.txt"
+    file.write_text("Real saved body with a beginning and end.", encoding="utf-8")
+    wf = FakeWF({"[ap:BAD001]": SystemExit("missing archived source"), "[ap:BAD002]": RuntimeError("read connection lost")})
+    manifest = f"ap [ap:BAD001]\nap [ap:BAD002]\nfile {file}\nap [ap:GOOD01]\n"
+    result = asyncio.run(research.render_manifest(manifest, wf=wf, coverage={"status": "complete", "omissions": ["Intentionally redundant"]}))
+    assert [item["status"] for item in result["items"]] == ["missing", "missing", "rendered", "rendered"]
+    assert result["coverage"]["status"] == "partial"
+    assert len(result["coverage"]["missing"]) == 2
+    assert result["coverage"]["omissions"] == ["Intentionally redundant"]
+    assert "Real saved body with a beginning and end." in result["text"]
+    assert "Actual source body." in result["text"]
+    assert "Research source gap" in result["text"]
+    with pytest.raises(SystemExit, match="missing archived source"):
+        asyncio.run(research.pack.render_items([("ap", "[ap:BAD001]", "")], wf=research._ResearchReads(wf)))
+
+
+def test_ack_only_generic_render_is_gap_and_saved_body_requires_explicit_file_item(tmp_path):
+    saved = tmp_path / "saved-report.txt"
+    saved.write_text("ACTUAL SAVED SOURCE BODY", encoding="utf-8")
+    ack = json.dumps({"success": True, "output_file": str(saved), "path_record": {"requested": str(saved)},
+                      "message": "ACKNOWLEDGEMENT IS NOT THE BODY"})
+    wf = FakeWF({("glimpse", "run"): ack})
+    params = {"root_handle": "[ap:SOURCE]", "output_file": str(saved)}
+    first = asyncio.run(research.render_manifest("render glimpse run " + json.dumps(params), wf=wf))
+    assert "ACTUAL SAVED SOURCE BODY" not in first["text"]
+    assert "ACKNOWLEDGEMENT IS NOT THE BODY" not in first["text"]
+    assert first["items"][0]["status"] == "missing"
+    assert first["dependencies"][0]["params"] == params
+    combined = asyncio.run(research.render_manifest("render glimpse run " + json.dumps(params) + f"\nfile {saved}\n", wf=wf))
+    assert "ACTUAL SAVED SOURCE BODY" in combined["text"]
+    assert "ACKNOWLEDGEMENT IS NOT THE BODY" not in combined["text"]
+    assert combined["coverage"]["selectedItems"] == 1
+
+
+def test_whole_aps_opt_out_of_guard_windows_are_preserved_and_archives_stay_labelled():
+    archived = ("⚠️⚠️⚠️ ARCHIVED NODE: Served read-only from export file archive-001.json.\n"
+                "[name: not editable] 📦 [ap:OLDAP1] Earlier plan\n1 | Earlier beginning\n2 | Earlier outcome")
+    wf = FakeWF({"[ap:OLDAP1]": archived, "[ap:WINDOW]": "17 | Selected beginning\n18 | Selected end"})
+    window = {"node_handle": "[ap:WINDOW]", "start_line": 17, "end_line": 18, "with_line_numbers": True}
+    manifest = "ap [ap:OLDAP1]\nrender node read " + json.dumps(window) + '\nrender node read {"node_handle":"[ap:WHOLE1]"}\n'
+    result = asyncio.run(research.render_manifest(manifest, wf=wf))
+    assert wf.calls[0][2] == {"node_handle": "[ap:OLDAP1]", "max_lines": 0}
+    assert wf.calls[1][2] == window
+    assert wf.calls[2][2] == {"node_handle": "[ap:WHOLE1]", "max_lines": 0}
+    assert archived in result["text"]
+    assert "17 | Selected beginning\n18 | Selected end" in result["text"]
+    assert result["items"][0]["archived"] is True
+    assert result["items"][0]["full"] is True
+    assert result["items"][1]["full"] is False
+    assert result["items"][1]["windows"] == [{"family": "node", "verb": "read", "start_line": 17, "end_line": 18}]
+    assert result["coverage"]["trimmed"] is True
+    assert "archive-001.json" in result["dependencies"][0]["archiveOrigin"]
+    assert result["dependencies"][1]["params"] == window
+
+
+def test_saved_query_params_paging_provenance_and_exact_file_hash_are_preserved(tmp_path):
+    saved = tmp_path / "saved-search.txt"
+    body = 'PAGINATION ACTIVE\n[ap:FOUND1]\n19 | matching evidence\nhas_more: true\n'
+    saved.write_text(body, encoding="utf-8")
+    provenance = {"family": "node", "verb": "search", "params": {"root_handle": "[ap:OUTSIDE]", "query": "handoff",
+                                                                 "offset": 0, "max_matches": 1, "include_archives": True},
+                  "pagination": {"has_more": True, "next_offset": 1, "pages": [0]},
+                  "archiveOrigin": "earlier-exports.json", "modifiedAt": None}
+    Path(str(saved) + ".provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
+    result = asyncio.run(research.render_manifest(f"note Saved outside query, incomplete first page\nfile {saved}\n"))
+    assert body.rstrip() in result["text"]
+    assert result["dependencies"][0]["provenance"] == provenance
+    assert result["dependencies"][0]["sha256"] == hashlib.sha256(body.encode()).hexdigest()
+    assert result["items"][0]["pagination"]["next_offset"] == 1
+    assert result["coverage"]["status"] == "partial"
+    assert not result["coverage"]["missing"]  # Partial paging is not a failed body read.
+    assert result["coverage"]["gaps"]
+
+
+def test_direct_saved_query_report_keeps_response_paging_and_original_read_parameters():
+    report = json.dumps({"text": "Actual matching lines", "has_more": True, "next_offset": 12})
+    wf = FakeWF({("node", "search"): report})
+    params = {"root_handle": "[ap:SOURCE]", "query": "trajectory", "offset": 10, "max_matches": 2}
+    result = asyncio.run(research.render_manifest("render node search " + json.dumps(params), wf=wf))
+    assert "Actual matching lines" in result["text"]
+    assert result["dependencies"][0]["params"] == params
+    assert result["dependencies"][0]["pagination"] == {"has_more": True, "next_offset": 12}
+    assert result["coverage"]["status"] == "partial"
+
+
+def test_guard_stubs_are_not_bodies_and_real_head_tail_reads_keep_partial_coverage():
+    wf = FakeWF({"[ap:STUB01]": '{"read_guard":{"max_lines":400,"total_lines":900}}',
+                 "[ap:PART01]": "1 | Actual beginning\n ... | ... 500 lines not shown; read a window\n900 | Actual end"})
+    result = asyncio.run(research.render_manifest("ap [ap:STUB01]\nap [ap:PART01]\n", wf=wf))
+    assert result["items"][0]["status"] == "missing"
+    assert '"total_lines":900' not in result["text"]
+    assert result["items"][1]["status"] == "partial"
+    assert "Actual beginning" in result["text"] and "Actual end" in result["text"]
+    assert result["coverage"]["status"] == "partial"
+
+
+def test_saved_acknowledgement_file_does_not_become_evidence(tmp_path):
+    saved = tmp_path / "ack.json"
+    saved.write_text('{"success":true,"output_file":"/absolute/report.txt","message":"ACK ONLY"}', encoding="utf-8")
+    result = asyncio.run(research.render_manifest(f"file {saved}\n"))
+    assert result["items"][0]["status"] == "missing"
+    assert "ACK ONLY" not in result["text"]
+    assert result["dependencies"][0]["sha256"] == hashlib.sha256(saved.read_bytes()).hexdigest()
+
+
+def test_source_file_hash_distinguishes_raw_bytes_from_lf_rendered_body(tmp_path):
+    saved = tmp_path / "windows-source.txt"
+    raw = "First α\r\nLast β\r\n".encode("utf-8")
+    saved.write_bytes(raw)
+    result = asyncio.run(research.render_manifest(f"file {saved}\n"))
+    dependency = result["dependencies"][0]
+    assert dependency["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert dependency["hashMatchesRendered"] is True
+    assert dependency["renderedSha256"] == hashlib.sha256("First α\nLast β\n".encode()).hexdigest()
+    assert "First α\nLast β" in result["text"]
+    assert result["coverage"]["status"] == "complete"
+
+
+def test_selected_packet_source_coverage_survives_inherited_file_provenance(tmp_path):
+    packet = tmp_path / "packet.txt"
+    packet.write_text("Still useful actual bodies.", encoding="utf-8")
+    old_coverage = {"status": "partial", "missing": ["An unread archive"], "omissions": ["A deliberate old cut"]}
+    Path(str(packet) + ".provenance.json").write_text(json.dumps({"coverage": old_coverage}))
+    result = asyncio.run(research.render_manifest(f"file {packet}\n", coverage={"status": "complete", "missing": []}))
+    assert result["coverage"]["status"] == "partial"
+    assert result["coverage"]["missing"] == ["An unread archive"]
+    assert result["coverage"]["omissions"] == ["A deliberate old cut"]
+    assert result["coverage"]["trimmed"] is True
+    assert result["coverage"]["sourceCoverages"] == [old_coverage]
+
+
+def test_saved_complete_paging_receipt_does_not_mislabel_earlier_pages_in_collected_report(tmp_path):
+    saved = tmp_path / "all-pages.txt"
+    saved.write_text("PAGINATION ACTIVE\nFirst page has_more: true\nLast page has_more: false\n", encoding="utf-8")
+    Path(str(saved) + ".provenance.json").write_text(json.dumps({"pagination": {"has_more": False, "pages": [0, 5, 10]}}))
+    result = asyncio.run(research.render_manifest(f"file {saved}\n"))
+    assert result["coverage"]["status"] == "complete"
+    assert result["items"][0]["pagination"]["pages"] == [0, 5, 10]
+
+
+def test_manifest_maps_then_skyview_then_ordered_items_use_existing_parser_and_compose():
+    wf = FakeWF()
+    result = asyncio.run(research.render_manifest("text Last source\nskyview [ap:SKY001]\nmap [ap:MAP001]\n", wf=wf))
+    assert [(row["kind"], row["locator"]) for row in result["items"]] == [
+        ("ap", "[ap:MAP001]"), ("ap", "[ap:SKY001]"), ("text", "Last source")]
+    assert "CONTENTS: 3 section(s)" in result["text"]
+    assert "NOTE: Project Map" in result["text"]
+    assert "NOTE: SkyView" in result["text"]
+    assert result["coverage"]["characters"] == len(result["text"])
+    assert result["coverage"]["bytes"] == len(result["text"].encode())
+    assert result["coverage"]["estimatedTokens"] == (len(result["text"]) + 3) // 4
+
+
+def test_native_usage_excludes_copied_turns_keeps_unknown_amounts_and_separates_helpers(monkeypatch):
+    def message(mid, at, tokens, cost=None):
+        return {"id": mid, "type": "assistant", "time": {"created": at}, "tokens": tokens, **({"cost": cost} if cost is not None else {})}
+
+    complete = {"input": 10, "output": 2, "reasoning": 1, "cache": {"read": 7, "write": 0}}
+    sessions = {"ses_G": {"id": "ses_G", "time": {"created": 100},
+                           "metadata": {"model": "openai/gpt-6.1-sol", "variant": "high"}},
+                "ses_H": {"id": "ses_H", "time": {"created": 200}, "metadata": {"parent_seat": "ses_G"}}}
+    histories = {"ses_G": [message("copied", 50, complete, 9), message("own", 101, complete, 0.2)],
+                 "ses_H": [message("helper-own", 201, {"input": 3})]}
+    monkeypatch.setattr(research.common, "oc_session", lambda sid: sessions[sid])
+    monkeypatch.setattr(research.common, "oc_messages", lambda sid: histories[sid])
+    monkeypatch.setattr(research.common, "oc_sessions", lambda: list(sessions.values()))
+    usage = research._collect_native_usage("ses_G")
+    assert usage["gatherer"]["status"] == "available"
+    assert usage["gatherer"]["input"] == 10 and usage["gatherer"]["cost"] == 0.2
+    assert usage["gatherer"]["inheritedTurnsExcluded"] == 1
+    assert usage["gatherer"]["account"] is None  # Configured model is not a verified provider account.
+    assert usage["helpers"][0]["status"] == "partial"
+    assert usage["helpers"][0]["input"] == 3
+    assert usage["helpers"][0]["cost"] is None and usage["helpers"][0]["cache_read"] is None
+    assert "sealed" not in usage
+
+
+def test_missing_native_accounting_is_not_a_verified_zero(monkeypatch):
+    monkeypatch.setattr(research.common, "oc_session", lambda sid: {"id": sid})
+    monkeypatch.setattr(research.common, "oc_messages", lambda sid: [])
+    usage = research._session_usage("ses_MISSING")
+    assert usage["status"] == "unavailable" and usage["cost"] is None and usage["input"] is None
+    assert "timestamp unavailable" in usage["error"]
+
+
+def test_absent_manifest_is_readable_failure_with_recovery_not_an_approval(tmp_path, monkeypatch):
+    wf, events = FakeWF(), []
+    fake_native(monkeypatch, wf, manifest=None)
+    with pytest.raises(research.ResearchError, match="stopped without a nonempty manifest") as failure:
+        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=lambda **kw: events.append(kw)))
+    details = failure.value.details
+    assert details["sessionId"] == "ses_ACTUAL_NATIVE_ID" and details["gathererSocket"] == "[ap:GATHER]"
+    assert details["manifestPath"] == str(tmp_path / "research-manifest.txt")
+    assert Path(details["logPath"]).is_file() and Path(details["baselinePath"]).is_file()
+    assert details["usage"]["gatherer"]["input"] == 42
+    assert events[-1]["gathererRecovery"]["sessionId"] == "ses_ACTUAL_NATIVE_ID"
+    assert events[-1]["usage"] == details["usage"]
+    assert not any(event.get("phase") in ("ready", "publishing", "rendering") for event in events)
+    assert all(verb == "point.capture" for _, verb, _ in wf.calls)
+
+
+def test_failed_send_after_native_allocation_keeps_actual_id_immediately(tmp_path, monkeypatch):
+    wf, events = FakeWF(), []
+
+    def start(**kwargs):
+        print("⚡ QUICK WORKER ses_ALLOCATED · quick-sol61-high", flush=True)
+        assert events[-1]["sessionId"] == "ses_ALLOCATED"
+        raise SystemExit("Prompt delivery outcome is unknown; do not duplicate launch.")
+
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {"gatherer": {"sessionId": sid, "status": "unavailable"}, "helpers": []})
+    with pytest.raises(research.ResearchError, match="delivery outcome is unknown") as failure:
+        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=lambda **kw: events.append(kw)))
+    assert failure.value.details["sessionId"] == "ses_ALLOCATED"
+    assert failure.value.details["gathererSocket"] == "[ap:GATHER]"
+
+
+def test_native_unknown_never_means_gatherer_or_answer_ready(tmp_path, monkeypatch):
+    wf = FakeWF()
+    fake_native(monkeypatch, wf, f"file {tmp_path / 'selected-baseline.txt'}\n", waits=(5,))
+    with pytest.raises(research.ResearchError, match="native wait exit 5") as failure:
+        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
+    assert failure.value.details["nativeWaitExit"] == 5
+    assert failure.value.details["sessionId"] == "ses_ACTUAL_NATIVE_ID"
+
+
+def test_explicit_collect_existing_reuses_recorded_seat_and_manifest_without_rewriting_inputs(tmp_path, monkeypatch):
+    initial = research.prepare_research(run_record(tmp_path, kind="delta", previous={"mode": "research", "hint": None}),
+                                        source_bundle(text="Original prepared source bodies.\n"),
+                                        packet={"hint": None, "text": "Original previous gathering", "manifest": "ap [ap:OLDAP1]"})
+    manifest_file = Path(initial["manifestPath"])
+    manifest_file.write_text(f"file {initial['baselinePath']}\n", encoding="utf-8")
+    inputs = {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
+    run = run_record(tmp_path, kind="delta", previous={"mode": "research", "hint": None}, resumeGatherer=True,
+                     sessionId="ses_RECORDED", gathererSocket="[ap:EXISTS]", manifestPath=initial["manifestPath"],
+                     logPath=initial["logPath"], gathererInputs={key: value for key, value in initial.items() if key != "prompt"})
+    monkeypatch.setattr(research, "prepare_research", lambda *a, **kw: pytest.fail("An existing gatherer's inputs must not be rewritten."))
+    monkeypatch.setattr(research.seat, "start_quick", lambda **kw: pytest.fail("Collect-existing must not launch another native seat."))
+    waits, statuses = [], iter((2, 0))
+
+    def wait(sid, max_s):
+        waits.append((sid, max_s))
+        return next(statuses)
+
+    monkeypatch.setattr(research.seat, "wait_any", wait)
+    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {"gatherer": {"sessionId": sid, "status": "partial"}, "helpers": []})
+    wf = FakeWF()
+    result = asyncio.run(research.gather_research(run, source_bundle(text="New body must not overwrite in-use files."), wf=wf))
+    assert wf.calls == []  # The existing child socket is not captured again.
+    assert waits == [("ses_RECORDED", 540), ("ses_RECORDED", 540)]
+    assert result["sessionId"] == "ses_RECORDED" and result["gathererSocket"] == "[ap:EXISTS]"
+    assert "Original prepared source bodies." in result["text"]
+    assert "New body must not overwrite" not in result["text"]
+    assert result["artifacts"]["resumeGatherer"] is True
+    assert all(path.read_bytes() == body for path, body in inputs.items())
+
+
+def test_collect_existing_requires_explicit_complete_identities_and_never_guesses(tmp_path):
+    with pytest.raises(research.ResearchError, match="recorded seat, socket and manifest identities"):
+        asyncio.run(research.gather_research(run_record(tmp_path, resumeGatherer=True, sessionId="ses_RECORDED"),
+                                            source_bundle(), wf=FakeWF()))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stale_native_id_alone_does_not_adopt_previous_full_owed_cycle(tmp_path, monkeypatch):
+    wf = FakeWF()
+    launches, _, _ = fake_native(monkeypatch, wf, f"file {tmp_path / 'selected-baseline.txt'}\n")
+    run = run_record(tmp_path, resumeGatherer=False, sessionId="ses_EARLIER_CYCLE", gathererSocket="[ap:OLDSEAT]", regather=True)
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert len(launches) == 1
+    assert result["sessionId"] == "ses_ACTUAL_NATIVE_ID"
+    assert result["gathererSocket"] == "[ap:GATHER]"
+    assert result["artifacts"]["resumeGatherer"] is False
+
+
+def test_invalid_manifest_is_readable_and_does_not_invent_default_selection():
+    with pytest.raises(research.ResearchError, match="could not be parsed") as failure:
+        asyncio.run(research.render_manifest("an-invented-item [ap:SOURCE]"))
+    assert failure.value.details["manifest"] == "an-invented-item [ap:SOURCE]"
+
+
+def test_packet_reuse_and_useful_supplement_have_distinct_gathering_actions(tmp_path):
+    prepared = {"sameKeyDelta": False, "packetPath": str(tmp_path / "packet.txt")}
+    reused = [{"kind": "file", "locator": prepared["packetPath"], "status": "rendered"}]
+    assert research._gathering_action({}, prepared, reused) == "reuse"
+    assert research._gathering_action({}, prepared, reused + [{"kind": "ap", "locator": "[ap:EXTRA1]", "status": "rendered"}]) == "supplement"
+    assert research._gathering_action({"regather": True}, prepared, reused) == "regather"

@@ -1,5 +1,4 @@
-// Verbatim v2.0.24 excerpts, e7a34f09; unrelated declarations elided.
-interface ToolHooks {
+// ── excerpt · packages/plugin/src/promise/tool.ts lines 39–67 · upstream v2.2.6 dc2ffcf ──
   readonly "execute.before": {
     tool: string
     readonly sessionID: Session.ID
@@ -29,4 +28,3 @@ interface ToolHooks {
 
 export interface ToolDomain {
   readonly transform: Transform<ToolEditor>
-}

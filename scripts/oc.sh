@@ -7,8 +7,8 @@
 #   bash …/oc.sh                      # lists the scripts
 #
 # ‹name› is the script without its oc_ prefix and .py (oc_view.py → view); the full file name works too.
-# It picks a Python that has fastmcp and points the Workflowy client at the Windows-side daemon (_oc_wsl_env.sh,
-# the same setup oc_seat.sh uses), then runs the script from YOUR working directory, so relative paths
+# Workflowy-backed commands pick a Python with fastmcp and use the Windows daemon setup (_oc_wsl_env.sh).
+# Database/telemetry/search and unambiguous peek-by-id reads need no Workflowy setup. Scripts keep YOUR working directory, so relative paths
 # (--file steer.md) mean what you meant. On Windows, run the .py files directly instead.
 set -euo pipefail
 _OC_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,8 +23,34 @@ _OC_NAME="${1%.py}"; _OC_NAME="${_OC_NAME#oc_}"; shift
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
 [ -f "$_OC_SCRIPT" ] || { echo "oc.sh: no script oc_${_OC_NAME}.py in $_OC_HERE (run oc.sh with no arguments for the list)" >&2; exit 2; }
 
-# DB submission and telemetry are stdlib-only and need neither the OpenCode server nor Workflowy credentials.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ]; then
+# Recognise only complete, known peek options with exactly one --sid and no positional program.
+# Unrecognised or ambiguous arguments keep the ordinary setup and argparse's existing behaviour.
+_OC_FAST_PEEK=0
+if [ "$_OC_NAME" = "peek" ] && (
+  sid_count=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --sid)
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != -* ]] || exit 1
+        sid_count=$((sid_count + 1)); shift 2 ;;
+      --sid=*)
+        [ -n "${1#--sid=}" ] && [[ "${1#--sid=}" != -* ]] || exit 1
+        sid_count=$((sid_count + 1)); shift ;;
+      --index|--original|--regex|--full) shift ;;
+      --worker|--grep|--at|--before|--after|--turns|--since|--tools|--crop)
+        [ "$#" -ge 2 ] && [[ "$2" != -* ]] || exit 1
+        shift 2 ;;
+      --worker=*|--grep=*|--at=*|--before=*|--after=*|--turns=*|--since=*|--tools=*|--crop=*) shift ;;
+      *) exit 1 ;;
+    esac
+  done
+  [ "$sid_count" -eq 1 ]
+); then
+  _OC_FAST_PEEK=1
+fi
+
+# These readers use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_FAST_PEEK" -eq 1 ]; then
   exec "${OC_PY:-python3}" -X utf8 "$_OC_SCRIPT" "$@"
 fi
 

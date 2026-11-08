@@ -184,7 +184,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations and verified publication preserve first evidence and retained entries. Unstar retains entry/body and normally its note; explicit delete_note clears only note/noted in the same index publication. Active and retained notes remain editable and retained_noted feeds the shared list; no new store or retention policy.,
+#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations require verified preservation of malformed/non-object indexes and propagate copy failures before publishing. First evidence and retained entries stay intact; unstar retains body and normally note, while explicit delete_note clears only note/noted. Active and retained notes remain editable; no new store or retention policy.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -209,11 +209,8 @@ class ItemStars:
             return self._cache
         stamp = (stat.st_mtime_ns, stat.st_size)
         if stamp != self._stamp:
-            try:
-                data = json.loads(self.index_path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                data = {}
-            data = data if isinstance(data, dict) else {}
+            state, data, _ = mark_files.read_document(self.index_path)
+            data = data if state == 'ok' and isinstance(data, dict) else {}
             self._cache = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
                                   if item_keys.valid(key) and isinstance(entry, dict)
                                   and type(entry.get('pinned_at')) in (int, float)}
@@ -305,14 +302,14 @@ class ItemStars:
             raise OSError(f'{path.name} did not read back as written')
 
     def _change(self, change):
-        """Both locks and a strict fresh index read; preserve unparseable bytes, then publish only a change."""
+        """Both locks and a strict fresh index read; verify damaged-root preservation before any change."""
         with self.lock:
             with self._sidecar():
                 self._stamp = None
                 state, data, error = mark_files.read_document(self.index_path)
                 if state == 'unreadable':
                     raise error
-                if state == 'unparseable':
+                if state != 'absent' and not (state == 'ok' and isinstance(data, dict)):
                     mark_files.preserve_unreadable(self.index_path)
                 data = data if isinstance(data, dict) else {}
                 index = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()

@@ -688,11 +688,57 @@ and `Supervisor.consider_recovery` cancels one scheduled earlier. Dan's next Sen
 Conductors, seats and workers keep the one journaled automatic continuation. Adoption is not continuation:
 an adopted Manager simply keeps running, and the host sends it protocol replies and readbacks only.
 
-Labelled notifications are exceptions, not continuations: the lifecycle's observer-switch/explicit-notify
-outcome and specific post-stop failure/recovery notice use the current-Manager reconnect/exact-receipt
+Labelled notifications are exceptions, not continuations: watch-coverage ownership/fallback notices
+(below), the lifecycle's observer-switch/explicit-notify outcome and specific post-stop failure/recovery
+notice use the appropriate current-primary/current-Manager reconnect/exact-receipt
 path (below). They carry no original input and ask the Manager to inspect current work and coordinate
 Conductors at existing program authority. Generic crash, interrupt, restart and
 weekly-window Manager continuations stay banned; the host never decides to switch accounts.
+
+### Watch coverage coordination
+
+`watch_coordination.WatchCoordination` attaches to `Supervisor.tick`: one throttled,
+non-blocking observation task, not a daemon, agent, per-session loop or program scanner.
+`watch_coverage` and `watch_notices` persist election reconciliation, conversation/generation,
+page, completed check, actual timer PID/start witness, next wake, ownership revision, action
+obligation and exact notice submissions/receipts using the existing Store transactions.
+
+`watch_status` is read-only (also `health.watch_coordination.coverage`). `watch_update` accepts
+the explicit CLI hooks: `starting`, `arm`, `wake`, `progress`, `stop`, `close` and primary `ack`.
+`oc.sh session sub --watch` publishes starting after creating the page; only the real
+`oc.sh timer … --watch --session NNN-x --page HANDLE` process, after a completed sweep,
+registers coverage. Each re-arm registers its actual deadline, including faster quota cadence.
+The ordinary timer has no coverage policy. CLI mode details: [REFERENCE](REFERENCE.md#watch-coverage-and-the-primarys-check-in).
+
+The newest open `#mgr-watch` page is always elected by `oc_managers.current_watch`; health
+is separate: **starting · covering · overdue · stopped · unknown**. Idle with a witnessed
+timer is normal. Missing/unproved timers, unreadable state and different process generations
+never count as healthy. The observer runs at most once a minute; a wake or explicit checking
+progress has 10 minutes' grace. Deadlines judge coverage, not process death, and authorize
+no signal, kill, restart or program halt. `Supervisor.proved_loss` publishes watch loss while
+preserving every existing Manager recovery exclusion. A superseded registration stays stopped
+even if its page is later re-elected; it needs a fresh check and timer.
+
+On coverage takeover/fallback and primary changes, one factual **WATCH COVERAGE NOTICE**
+re-resolves `oc_managers.current_target(..., primary=True)` at send time, never
+`QuotaWake.current_manager` and never the inbox. Claude delivery reuses native reconnect and
+exact `NativeSession.send` receipts, with a final admission check under the command lock after
+readiness. OpenCode delivery reuses the caller-chosen native prompt ID and exact inbox/history
+evidence. Lost replies reconcile the retained ID/body; admitted notices are never retargeted
+or blindly replayed. A missing primary leaves the obligation durable for the next primary.
+An exact receipt proved never delivered (withheld, or released before any write intent) remains
+as evidence and permits a new factual attempt with a fresh UUID. Possible/unknown effects stay
+uncertain and visible, never replayed. Primary conversation/generation changes get a new
+obligation revision; an action acknowledgment suppresses pending notices for that revision.
+Healthy quiet watching sends no primary turn, including after a sound warm adoption.
+
+The primary reads current coverage before acting. Covering: stop only its own check-in and
+self-started quota timers. Fallback: check immediately and restore its own loops using the last
+successful check, with quota cadence judged under [ap:XLM018]. No `quota50.py`, no stop of
+another session's timer, and no retirement of a deliberately requested faster stall loop.
+After acting it acknowledges the current revision with `oc.sh timer --coverage-ack REV`;
+delivery alone never clears the visible obligation. A notice is not completed recovery or a
+zero-second failover promise; unavailable infrastructure or a busy primary still has latency.
 
 ### Usage-limit lockout: halted, never resumed automatically
 
@@ -1505,7 +1551,10 @@ a Claude row's level, and refuses while a Conductor of either backend still runs
 `oc_peek` and `oc_search` read Claude sessions as they read OpenCode ones (`scripts/oc_claude_view.py`): one
 `list` gives every record as a session with its launch-label links and the host's live status (`busy`, `bg-wait`
 for background tasks only, `starting`, `recovering`, `unknown`), and each session's native Claude Code transcript
-(`native_transcript_path_expected`) gives its history in OpenCode's message shapes.
+(`native_transcript_path_expected`) gives its history in OpenCode's message shapes, including the words delivered
+mid-turn (`user (queued)`, `user (steer)`, a task notification as a synthetic message), from the live transcript
+and from the same transcript inside a full original; a trimmed session's live transcript is gone, so the reader
+falls through to History's reduced copy (or its full original with `--original`) and names the copy read.
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`

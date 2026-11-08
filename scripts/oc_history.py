@@ -39,6 +39,7 @@ sys.dont_write_bytecode = True
 
 import oc_client
 import oc_history_settings
+from oc_claude_view import queued_message
 import oc_seal_ledger
 from claude_headless.host import list_program, list_recency
 from claude_headless.settlement import owner_proved_gone
@@ -55,13 +56,6 @@ from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
 # end-of-turn marker (`end`) and notices (origin synthetic). An older row is copied again once (cheap_match), and
 # valid_turns accepts every shape, so V1 and V2 bodies stay valid where no source is left.
 SCHEMA_VERSION, ARCHIVE_VERSION = 2, 3
-STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')   # oc_steer.compose's relay prefixes (asks: older)
-# Every head oc_steer.compose writes (its LABEL_HEAD, kept equal by test_oc_steer_labels): Dan's relay, a Manager's own
-# words, a Conductor's, a worker's, lead seat's or helper's, any other session's; the verb `rules`, `writes`, or the
-# older `asks` of earlier messages. Not imported: History stays light.
-STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
-                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+) (?:writes|asks|rules)"
-                        r"(?:, under \[ap:[A-Z0-9]+\])?|Dan (?:writes|asks|rules)): ")
 NOTICE_LABEL = 1000                              # characters of an OpenCode notice History keeps: its wake label
 SESSION_TYPES = (
     ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
@@ -120,12 +114,18 @@ def stamp_ms(value):
 
 
 def open_archive(path, *, readonly=False):
-    """Open/migrate the writer schema, or read an existing archive without migration (absent = None)."""
+    """Open/migrate the writer schema, or read an existing archive without migration (absent = None).
+
+    Read-only connections let SQLite map existing main-file pages on demand, avoiding a filesystem
+    read per page on mounted drives. SQLite still reads committed WAL pages and owns snapshot isolation;
+    this is a per-connection access path, not immutable mode, a body cache or a persistent setting.
+    """
     path = Path(path) if str(path) != ':memory:' else ':memory:'
     if readonly:
         if not path.exists():
             return None
         con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, isolation_level=None)
+        con.execute('PRAGMA mmap_size=268435456')
     else:
         if path != ':memory:':
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -274,20 +274,6 @@ def note_unknown(reduced, kind):
     counts[key] = counts.get(key, 0) + 1
 
 
-def queued_origin(queued, text):
-    """Who sent a Claude message delivered into a running turn, as far as the transcript tells: a queued task
-    notification; a relay (an origin the transcript names, e.g. a coordinating agent's message to its subagent); an
-    oc_steer steer (its label head: `Dan rules:` / `Dan writes:`, `Manager-Session-NNN writes:`, `Conductor -NNN of
-    [ap:P] writes:`, `worker on [ap:S] writes:` …, `asks` in earlier messages, STEER_HEAD); else `queued`, a prompt sent
-    while the agent was busy (on a Manager, Dan's own message)."""
-    origin = queued.get('origin') if isinstance(queued.get('origin'), dict) else {}
-    if queued.get('commandMode') == 'task-notification' or origin.get('kind') == 'task-notification':
-        return 'task-notification'
-    if origin.get('kind'):
-        return 'relay'
-    return 'steer' if text.startswith(STEER_PREFIXES) or STEER_HEAD.match(text) else 'queued'
-
-
 def notice_label(text):
     """An OpenCode notice's wake label, never its output: the opening tag (`<shell … command="…">`, `<subagent …
     description="…">`, which may span lines) through the `>` that ends a line, else the first line; at most
@@ -303,7 +289,7 @@ def notice_label(text):
 #   id=opc-history@reduce_claude,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. V2 keeps each turn's native id (an assistant turn's provider message id, a user turn's record uuid) and each stub's toolu_ id, the ☆ item keys' parts. V3 keeps every message delivered into a running turn (a queued_command attachment: Dan's while the agent was busy, a steer, a relay, a queued task notification) as a user turn with its queued_origin and the input's own uuid (source_uuid, the id the host's live rows star it by); other attachments stay dropped. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
+#   comment=The one archive Claude reducer: file-order prompts and answers with split response ids and tool input previews/status/child links, never thinking or outputs. V3 delivered attachments call the shared queued_message recognition and retain unchanged native input ids, origin precedence and body bytes; parse counts, native forks and TurnLedger facts stay unchanged.,
 # ]
 def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
     """Reduce one JSONL transcript; TurnLedger is used only for its existing display facts."""
@@ -407,20 +393,14 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
                 elif '[Request interrupted by user]' in value['text']:
                     value['origin'] = 'interrupt'
                 add_turn(reduced, value)
-        elif kind == 'attachment' and isinstance(record.get('attachment'), dict) and (
-                record['attachment'].get('type') == 'queued_command'):
+        elif (queued := queued_message(record)) is not None:
             # V3: a message delivered into the running turn; its id is the input's own uuid (the host's live row's),
             # else the record's should a turn here already carry it.
-            queued, prompt = record['attachment'], record['attachment'].get('prompt')
-            text = prompt if isinstance(prompt, str) else '\n'.join(
-                b['text'] for b in prompt if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str)
-            ) if isinstance(prompt, list) else ''
-            if text:
-                source = queued.get('source_uuid')
-                ident = source if native_id(source) and all(t.get('id') != source for t in reduced.turns) else record.get('uuid')
-                value = turn('user', stamp, text, ident)
-                value['origin'] = queued_origin(queued, text)
-                add_turn(reduced, value)
+            source = queued['source_uuid']
+            ident = source if source and all(t.get('id') != source for t in reduced.turns) else record.get('uuid')
+            value = turn('user', stamp, queued['text'], ident)
+            value['origin'] = queued['origin']
+            add_turn(reduced, value)
         elif kind == 'cost-state':
             cost = record.get('totalCostUSD')
             reduced.cost = cost if type(cost) in (int, float) else None
@@ -1560,11 +1540,79 @@ def valid_turns(turns):
     return True
 
 
+class BodyUnreadable(ValueError):
+    """A stored History body cannot be read, using the verifier's fixed reason vocabulary."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+_UNSET_BODY = object()
+
+
+def stored_turns(con, key, *, _row=None, _inspect_text=None, _stored=_UNSET_BODY):
+    """Return the row and validated turns through the one decoder, with every verifier check intact.
+
+    The router may reuse its row from the same read transaction and inspect the hash-checked JSON text
+    before parsing to narrow later search work. Neither private seam skips parsing, shape or count checks,
+    and the returned row/turns are unchanged, including on a literal miss. Search may hand off a row and
+    compressed body acquired on its one read snapshot; this same decoder still performs every check.
+    """
+    row = _row if _row is not None else con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
+    if row is None:
+        raise BodyUnreadable('not-archived')
+    stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone() if _stored is _UNSET_BODY else _stored
+    if stored is None:
+        raise BodyUnreadable('body-missing')
+    if type(row['archive_version']) is not int or not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
+        raise BodyUnreadable('version-unknown')
+    if stored['codec'] != 'zlib-json':
+        raise BodyUnreadable('body-corrupt')
+    try:
+        raw = zlib.decompress(stored['body'])
+        if hashlib.sha256(raw).hexdigest() != row['body_sha256']:
+            raise BodyUnreadable('body-corrupt')
+        if _inspect_text is not None:
+            _inspect_text(raw)
+        turns = json.loads(raw)
+        if not valid_turns(turns) or len(turns) != row['turns']:
+            raise BodyUnreadable('body-corrupt')
+    except (ValueError, zlib.error, TypeError, UnicodeError, AttributeError, RecursionError):
+        raise BodyUnreadable('body-corrupt') from None
+    return row, turns
+
+
+def original_path(settings, row):
+    """The existing full-original path, shared by restore and read-only conversation readers."""
+    return Path(settings.originals_dir) / period_for(row['created_at']) / (row['key'].replace(':', '-') + '.tar.gz')
+
+
+def conversation_rows(con, *, sid=None, prefix=False):
+    """Main-conversation metadata, optionally narrowed before source records are fetched.
+
+    Exact ids use the existing backend/id index; search prefixes keep Python's case-sensitive startswith
+    rule without SQL wildcard interpretation. No body is read; Claude subagents remain outside the reader.
+    """
+    sql = '''SELECT key,backend,id,kind,parent_key,title,created_at,last_at,archived_at,pruned_at,
+        archive_version,notes_json,source_json FROM sessions
+        WHERE NOT (backend='claude' AND instr(key,'/agent-') > 0)'''
+    params = ()
+    if sid is not None:
+        if prefix:
+            sql += ' AND substr(id,1,?)=?'
+            params = (len(sid), sid)
+        else:
+            sql += ' AND backend=? AND id=?'
+            params = ('claude' if sid.startswith('cc-') else 'opencode', sid)
+    return con.execute(sql + ' ORDER BY key', params)
+
+
 # @beacon[
 #   id=opc-history@verified,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim gate: V1 row/body/known version/codec/hash/turn shape/count and parse completeness (malformed or overdeep body JSON is corrupt), V2 freshly recomputed WHOLE source witness, then V3 current-grain backup witness/hash. Fixed §3.9 reasons only, with no source error producing ok.,
+#   comment=The ONE trim gate: stored_turns preserves V1 row/body/version/codec/hash/shape/count checks, then parse completeness, the freshly recomputed WHOLE live witness and current-grain backup witness/hash; fixed reasons and results remain unchanged.,
 # ]
 def verified(key, *, con=None, settings=None, sources=None, exports=None):
     """The §3.9 (ok, reason) gate: validate the whole body and recompute the whole live witness."""
@@ -1573,23 +1621,11 @@ def verified(key, *, con=None, settings=None, sources=None, exports=None):
     if owned:
         con = open_archive(settings.archive_path, readonly=True)
     try:
-        row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
-        if row is None:
-            return False, 'not-archived'
-        stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
-        if stored is None:
-            return False, 'body-missing'
-        if type(row['archive_version']) is not int or not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
-            return False, 'version-unknown'
-        if stored['codec'] != 'zlib-json':
-            return False, 'body-corrupt'
         try:
-            raw = zlib.decompress(stored['body'])
-            if hashlib.sha256(raw).hexdigest() != row['body_sha256']:
-                return False, 'body-corrupt'
-            turns = json.loads(raw)
-            if not valid_turns(turns) or len(turns) != row['turns']:
-                return False, 'body-corrupt'
+            row, turns = stored_turns(con, key)
+        except BodyUnreadable as error:
+            return False, error.reason
+        try:
             notes = json.loads(row['notes_json']) if row['notes_json'] else {}
             if notes.get('unparsable_lines', 0):
                 return False, 'body-incomplete'
@@ -2564,7 +2600,7 @@ def _restore_claude(original, sources, host, item):
 #   id=opc-history@restore,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Restore by permanent History key from a verified read-only full original; an explicit control (§10.3) whose host reads and reinstate wait out a restart, one send, never a resend. Backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer. A recovered publication of a verified key's own period reports restored; a completed no-op reports already-restored. One result/log line, no replacement or rollback.,
+#   comment=Restore by permanent History key through shared original_path and a verified read-only original; native control semantics stay unchanged, host reads/reinstate wait out restarts, and verified keys alone reconcile trim marks and heal exports. Completed no-ops report already-restored; no replacement or rollback.,
 # ]
 def restore(con, settings, key, *, sources=None, host=None):
     """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
@@ -2582,7 +2618,7 @@ def restore(con, settings, key, *, sources=None, host=None):
             'original': None, 'detail': str(error), 'differences': [], 'not_imported': []})
     verified_keys = []
     for row in rows:
-        path = Path(settings.originals_dir) / period_for(row['created_at']) / (row['key'].replace(':', '-') + '.tar.gz')
+        path = original_path(settings, row)
         item = {'key': row['key'], 'backend': row['backend'], 'outcome': 'failed', 'original': str(path),
                 'detail': '', 'differences': [], 'not_imported': []}
         result['conversations'].append(item)

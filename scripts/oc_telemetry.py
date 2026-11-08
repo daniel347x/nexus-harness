@@ -80,13 +80,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from oc_claude_usage import read_host  # noqa: E402  — the host database, read-only, without the Store's migrations
-from oc_claude_view import transcript_path  # noqa: E402  — where a cc- session's native transcript lives
+from oc_claude_view import transcript_path, queued_message  # noqa: E402 — shared delivery recognition and path
 from oc_search import DB as OC_DB  # noqa: E402  — OpenCode's database
 from oc_search import to_wsl_path  # noqa: E402
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 17          # retained refresh identities, detached timeout tails, terminal UTC clocks and joins
+EXTRACT_VERSION = 18          # delivered mid-turn messages share the live reader's indexes and recognition
 CACHE_IDLE_SECONDS = 7 * 24 * 3600   # regenerable parses, not conversation retention
 CACHE_SWEEP_SECONDS = 6 * 3600
 CACHE_TOUCH_SECONDS = 3600           # also spares newly published/in-use entries from a sweep
@@ -487,7 +487,8 @@ class ClaudeParser:
     """Native transcript records → compact steps, incrementally, with exactly oc_claude_view.transcript_messages'
     message boundaries (so #N is oc_peek's index): one assistant step per model response (blocks merged by message id,
     usage counters taken at their maximum), tool results completing their calls, prompts/steers as user, task
-    notifications as synthetic; meta and sidechain records skipped. Its state (steps, open responses, calls still
+    notifications as synthetic, including delivered attachments through queued_message; meta and sidechain skipped.
+    Its state (steps, open responses, calls still
     awaiting a result) survives in the cache, so a repeat call parses only the bytes appended since."""
 
     def __init__(self, state: dict | None = None):
@@ -539,6 +540,12 @@ class ClaudeParser:
             notice = origin.get("kind") == "task-notification" or r.get("turnOrigin") == "task_notification"
             self.steps.append({"i": len(self.steps), "k": "synthetic" if notice else "user", "t": at,
                                "text": (text or "")[:2000]})
+        else:
+            queued = queued_message(r)
+            if queued:
+                self.steps.append({"i": len(self.steps),
+                                   "k": "synthetic" if queued['origin'] == 'task-notification' else "user",
+                                   "t": at, "text": queued['text'][:2000]})
 
     def state(self) -> dict:
         return {"steps": self.steps, "mids": self.mids, "pending": self.pending, "usage": self.usage}

@@ -134,6 +134,49 @@ class MarkDocumentStore(unittest.TestCase):
         assert self.store.path.read_bytes() == before
         assert not list(self.store.path.parent.glob('*.unreadable-*'))
 
+    def test_u03_failed_preservation_never_replaces_damaged_bytes(self):
+        path = self.store.path
+        path.parent.mkdir(parents=True)
+        read_bytes = Path.read_bytes
+        for damaged in (b'{broken words\xff', b'["wrong root words"]'):
+            for failure in (PermissionError, FileNotFoundError):
+                path.write_bytes(damaged)
+                def denied(target):
+                    if target == path:
+                        raise failure('copy source unavailable')
+                    return read_bytes(target)
+                with self.subTest(damaged=damaged, failure=failure), mock.patch.object(Path, 'read_bytes', denied):
+                    with self.assertRaises(failure):
+                        self.store.write({KEY: {'n': 2}}, stamped)
+                assert path.read_bytes() == damaged
+                assert not list(path.parent.glob(path.name + '.unreadable-*'))
+
+    def test_u03_publication_fault_reports_failure_and_keeps_verified_original_evidence(self):
+        path = self.store.path
+        path.parent.mkdir(parents=True)
+        damaged = b'{recoverable saved note words\xff'
+        publish, read_bytes = mark_document.mark_files.publish, Path.read_bytes
+        for fault in ('fsync', 'replace', 'readback'):
+            path.write_bytes(damaged)
+            def denied(*args):
+                raise OSError('injected canonical ' + fault)
+            def failing(target, body):
+                if target != path:
+                    return publish(target, body)
+                if fault == 'readback':
+                    with mock.patch.object(Path, 'read_bytes', lambda p: b'wrong' if p == path else read_bytes(p)):
+                        return publish(target, body)
+                with mock.patch.object(mark_document.mark_files.os, fault, denied):
+                    return publish(target, body)
+            with self.subTest(fault=fault), mock.patch.object(mark_document.mark_files, 'publish', failing):
+                with self.assertRaises(OSError):
+                    self.store.write({KEY: {'n': 2}}, stamped)
+            copies = list(path.parent.glob(path.name + '.unreadable-*'))
+            assert all(p.read_bytes() == damaged for p in copies) and copies
+            if fault != 'readback':
+                assert path.read_bytes() == damaged  # Before replace, the canonical original remains too.
+            assert not list(path.parent.glob('.*.tmp'))
+
 
 class EntityGrammar(unittest.TestCase):
     def test_the_forms(self):

@@ -1,0 +1,892 @@
+"""Offline story, source-cut and native-hour cases; no live Workflowy/model calls."""
+import asyncio
+from copy import deepcopy
+import json
+import math
+import sqlite3
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+import yaml
+
+import oc_view_story as S
+
+
+NOW = 1_794_000_000
+
+
+def uid(number):
+    return str(UUID(int=number))
+
+
+def node(number, core, title, note="", *, parent=1, tags=(), created=None, modified=None, **extra):
+    return {"id": uid(number), "name": f"[ap:{core}] {title}" + "".join(" #" + tag for tag in tags),
+            "parent_id": uid(parent) if parent is not None else None, "note": note,
+            "created_at": NOW - 5000 if created is None else created,
+            "modified_at": NOW - 1000 if modified is None else modified, "completed": False, **extra}
+
+
+def root(interface=None, *, policy=None, quick=None):
+    data = {"program_interface": interface or {"sessions": []}}
+    if policy is not None:
+        data["policy"] = policy
+    if quick is not None:
+        data["quick_state"] = quick
+    note = "```yaml\n" + yaml.safe_dump(data, sort_keys=False, allow_unicode=True) + "```\n"
+    return node(1, "PROG01", "Program: understand the whole journey", note, parent=None)
+
+
+def program(count=3):
+    registry = [{"number": number, "opencode_session_id": f"ses_{number}", "state": "handed_off",
+                 "report": f"[ap:RP{number:04d}]", "briefs": "[ap:BRIEF1]" if number < count else ["[ap:BRIEF1]", "[ap:BRIEF2]"]}
+                for number in reversed(range(1, count + 1))]
+    interface = {"seed": {"skyview": {"handle": "[ap:SKY001]"}}, "sessions": registry}
+    rows = [root(interface), node(2, "SKY001", "SkyView", "Dan wants perspective before the tip."),
+            node(3, "BRIEF1", "First Brief", "The actual assignment."),
+            node(4, "BRIEF2", "Current Brief", "Explain what remains.")]
+    rows.extend(node(100 + number, f"RP{number:04d}", f"Report {number}",
+                     f"REPORT BODY {number}\n\n## Dated continuation\nCONTINUATION BODY {number}\n",
+                     tags=["prog-report--expand"], created=NOW - 10000 + number, modified=NOW - 100 + number)
+                for number in range(1, count + 1))
+    return rows, interface
+
+
+def native(mid, at, text, kind="assistant"):
+    return {"id": mid, "type": kind, "time": {"created": at * 1000},
+            "content": [{"type": "text", "text": text}] if kind == "assistant" else [], "text": text}
+
+
+def scry(rows):
+    children = {}
+    for source in rows:
+        if source.get("parent_id") is not None:
+            children.setdefault(source["parent_id"], []).append(source)
+
+    def branch(source):
+        return {**source, "children_status": "complete", "children": [branch(child) for child in children.get(source["id"], [])]}
+
+    first = rows[0]
+    return {"root": first, "children": [branch(child) for child in children.get(first["id"], [])],
+            "node_count": len(rows), "export_root_children_status": "complete"}
+
+
+class FakeWF:
+    def __init__(self, rows, external=(), *, reply=None, failures=None):
+        self.rows = rows
+        self.reply = scry(rows) if reply is None else reply
+        self.external = {row["ap_id"] if row.get("ap_id") else row["name"].split()[0]: row for row in external}
+        self.external.update({rows[0]["name"].split()[0]: rows[0]})
+        self.calls = []
+        self.failures = failures or {}
+
+    async def call(self, family, verb, params):
+        self.calls.append((family, verb, params))
+        if family == "node" and verb == "scry":
+            return json.dumps(self.reply)
+        if family == "node" and verb == "ancestors":
+            row = self.external[params["node_handle"]]
+            return json.dumps({"rows": [{key: value for key, value in row.items() if key != "note"}]})
+        raise AssertionError((family, verb, params))
+
+    async def read_note_text(self, handle):
+        self.calls.append(("node", "read", {"node_handle": handle, "max_lines": 0}))
+        if handle in self.failures:
+            raise RuntimeError(self.failures[handle])
+        row = self.external[handle]
+        banner = "⚠️⚠️⚠️ ARCHIVED NODE · fixture archive\n" if row.get("archived") else ""
+        return banner + row["name"] + "\n" + row["note"]
+
+
+def gather(rows, *, interface=None, **kwargs):
+    wf = kwargs.pop("wf", None) or FakeWF(rows)
+    return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current={"text": "", "messages": [], "errors": []}, **kwargs)), wf
+
+
+def test_complete_numeric_registry_does_not_depend_on_native_survival_and_reports_are_whole():
+    rows, interface = program(12)
+    result = S.select_sources(rows, interface, sessions=[{"id": "ses_12"}])
+    assert [entry["number"] for entry in result["registry"]] == list(range(1, 13))
+    reports = [item for item in result["items"] if item["class"] == "report"]
+    assert [item["conductor"] for item in reports] == list(range(1, 13))
+    assert all(item["full"] for item in reports)
+    for number in range(1, 13):
+        assert result["text"].count(f"REPORT BODY {number}\n") == 1
+        assert result["text"].count(f"CONTINUATION BODY {number}\n") == 1
+    assert result["watermark"] == {"conductor": 12, "report": "[ap:RP0012]", "modifiedAt": NOW - 88}
+    assert len(result["reportVersions"]) == 12
+    assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
+    assert result["text"].index("SkyView") < result["text"].index("REPORT BODY 1\n")
+    assert "Now:" not in result["text"]
+
+
+def test_shared_parser_normalizes_scalar_list_briefs_both_bindings_and_reservations():
+    cc = "cc-12345678-1234-1234-1234-123456789012"
+    interface = {"sessions": [{"number": "10", "execution": {"backend": "claude", "id": cc}, "briefs": "[ap:BRIEF1]"},
+                              {"number": "2", "opencode_session_id": "ses_old", "briefs": ["ap:BRIEF1"]},
+                              {"number": 11, "opencode_session_id": None, "state": "registered"}]}
+    result = S.select_sources([root(interface), node(3, "BRIEF1", "Brief", "read this")], interface)
+    assert [entry["number"] for entry in result["registry"]] == [2, 10, 11]
+    assert result["registry"][1]["backend"] == "claude"
+    assert result["registry"][1]["sessionId"] == cc
+    assert result["registry"][2]["reservation"]
+    assert result["watermark"]["conductor"] is None
+    assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
+
+
+def test_recursive_completed_and_child_dock_decisions_retain_attribution_and_modification_time():
+    rows, interface = program(3)
+    rows += [node(20, "SCOPE1", "Unit 2, the gapless proxy handoff", tags=["prog-unit", "wfy-ns--local"], completed=True),
+             node(21, "DEC001", "DECISION: redesign the proxy", "Conductor -002 ruled: keep the original proof.",
+                  parent=20, tags=["prog-decision--expand"], completed=True, created=NOW - 3000, modified=NOW - 20),
+             node(22, "DEC002", "DECISION: later repair", "Evidence: [ap:RP0003]", parent=20,
+                  tags=["prog-decision"], created=NOW - 2500),
+             node(23, "DEC003", "DECISION: interval attribution", "No uniform author field.", parent=20,
+                  tags=["prog-decision"], created=NOW - 3500),
+             node(24, "DEC004", "DECISION: legacy uncertainty", "An older unassigned ruling.", parent=20,
+                  tags=["prog-decision"], created=NOW - 20000)]
+    sessions = [{"id": f"ses_{number}", "time": {"created": (NOW - 5000 + number * 1000) * 1000}} for number in range(1, 4)]
+    result = S.select_sources(rows, interface, sessions=sessions)
+    decisions = {item["id"]: item for item in result["items"] if item["class"] == "decision"}
+    assert decisions[uid(21)]["conductor"] == 2
+    assert decisions[uid(21)]["modifiedAt"] == NOW - 20
+    assert decisions[uid(21)]["createdAt"] == NOW - 3000
+    assert decisions[uid(22)]["conductor"] == 3
+    assert decisions[uid(23)]["conductor"] == 1
+    assert "uncertain" in decisions[uid(23)]["attribution"]
+    assert decisions[uid(24)]["conductor"] is None
+    assert "unassigned" in decisions[uid(24)]["attribution"]
+    assert all(item["full"] for item in decisions.values())
+    assert "Unit 2, the gapless proxy handoff" in result["text"]
+
+
+def test_decisions_can_be_attributed_by_a_report_pointer_to_the_decision():
+    rows, interface = program(2)
+    rows[-1]["note"] += "\nRuling and reason: [ap:DEC001]\n"
+    rows += [node(21, "DEC001", "A ruling", "A decision with no author field.", tags=["prog-decision"])]
+    decision = next(item for item in S.select_sources(rows, interface)["items"] if item["class"] == "decision")
+    assert decision["conductor"] == 2
+    assert decision["attribution"] == "report evidence reference"
+
+
+def test_reference_normalization_preserves_the_ap_prefix_and_deduplicates_identity():
+    assert S._references("[AP:human1], [ap:HUMAN1] and [ap:NAV001]") == ["[ap:HUMAN1]", "[ap:NAV001]"]
+
+
+def test_whole_ledger_including_curation_and_conflicting_stale_overlays_is_carried_without_adjudication():
+    rows, interface = program(1)
+    ledger = "# Ledger\n| item | state |\n| L1 | open |\n\n## Curation\nL1 discharged after certification.\n"
+    rows += [node(30, "LEDGER", "Ledger", ledger),
+             node(31, "STATE1", "ConductorState", "```yaml\nconductor_state:\n  pending_halt: provider recovery\n```\n")]
+    rows[-3]["note"] += "\nProvider recovered; the unit is certified.\n"
+    result = S.select_sources(rows, interface, card={"result": {"text": "HALT on provider recovery", "at": NOW - 10000}})
+    assert next(item for item in result["items"] if item["class"] == "ledger")["text"] == ledger
+    assert "L1 discharged after certification." in result["text"]
+    assert "HALT on provider recovery" in result["text"]
+    assert "newer evidence and later Ledger dispositions" in result["text"]
+
+
+def test_long_master_spec_selects_actual_plan_windows_and_preserves_scope_chain_names():
+    rows, interface = program(2)
+    spec = ("# MasterSpec\n\n## Original prompt\n" + "obsolete copied prompt " * 6000 +
+            "\n## Purpose\nThe useful purpose.\n\n## Waves and units\n"
+            "### Wave 1, reliable visibility\nUnit 2, the gapless proxy handoff; depends on Unit 1.\n"
+            "### Important chain\nThe repair chain prevents a gap and ended with a proved handoff.\n")
+    rows += [node(40, "MASTER", "MasterSpec", spec, tags=["prog-spec--expand"]),
+             node(41, "CHAIN1", "Chain 3, repair the gap", "Reason: retain the original proof. Outcome: certified.", tags=["prog-chain"])]
+    result = S.select_sources(rows, interface)
+    selected = next(item for item in result["items"] if item["id"] == uid(40))
+    assert not selected["full"]
+    assert "obsolete copied prompt" not in selected["text"]
+    assert "Wave 1, reliable visibility" in selected["text"]
+    assert "depends on Unit 1" in selected["text"]
+    assert "Outcome: certified." in result["text"]
+    assert result["coverage"]["trimmed"]
+    assert result["cut"]["nodes"][uid(40)]["omissions"]
+    assert "Selected windows:" in result["text"]
+
+
+def test_quick_assignment_and_actual_result_order_keep_partial_as_one_piece():
+    rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"},
+                 quick={"state": "done", "result": "[ap:LEG003]", "history_summary": "Three actual pieces, not waves."}),
+            node(2, "JOB001", "Original job", "# Task\nThe original assignment.\n\n## Purpose\nMake the journey visible.\n\n## Result\nFirst piece landed.\n", tags=["prog-result"], created=NOW - 100),
+            node(3, "LEG002", "Second piece", "Second assignment.\n\n## PARTIAL\nSame piece interrupted.\n\n## Result\nSame piece finished.\n", tags=["prog-result"], created=NOW - 300),
+            node(4, "LEG003", "Third piece", "Third assignment.\n\n## Result\nLast piece landed.\n", tags=["prog-result"], created=NOW - 500)]
+    result = S.select_sources(rows, {})
+    assert [item["id"] for item in result["items"] if item["class"] == "quick_leg"] == [uid(2), uid(3), uid(4)]
+    assert result["text"].count("The original assignment.") == 1
+    assert result["text"].count("First piece landed.") == 1
+    assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
+    assert result["quick"]["state"] == "done"
+    assert result["watermark"]["conductor"] is None
+    assert not any(item["class"] in {"report", "ledger", "scope"} for item in result["items"])
+    ranges = [window for item in result["items"] if item["id"] == uid(2) for window in item["ranges"]]
+    assert ranges[0][1] < ranges[1][0]
+
+
+def test_full_program_worker_results_are_supporting_notes_not_invented_quick_legs_or_ledgers():
+    rows, interface = program(2)
+    rows += [node(20, "WORK01", "IMPLEMENTER · Ledger repair worker", "A large unreferenced worker prompt. " * 15000, tags=["prog-result"]),
+             node(21, "WORK02", "Audit of MasterSpec", "This is an audit socket, not the current plan.")]
+    result = S.select_sources(rows, interface)
+    assert not any(item["class"] == "quick_leg" for item in result["items"])
+    assert not any(item["id"] == uid(20) for item in result["items"])
+    assert next(item for item in result["inventory"] if item["id"] == uid(20))["class"] == "working"
+    assert next(item for item in result["inventory"] if item["id"] == uid(21))["class"] == "working"
+
+
+def test_legacy_fallback_is_qualified_and_self_bodies_are_not_duplicated_by_ancestors():
+    rows = [root(), node(2, "WORK01", "Working notes", "A container's own explanation."),
+            node(3, "WORK02", "Nested observation", "Unique nested self body.", parent=2)]
+    result = S.select_sources(rows, {})
+    assert result["text"].count("Unique nested self body.") == 1
+    assert result["text"].count("A container's own explanation.") == 1
+    assert "No numeric Conductor registry" in result["text"]
+    assert result["coverage"]["status"] == "complete"
+
+
+def test_human_selection_keeps_report_decision_and_navigator_explanations_not_every_worker_child():
+    rows, interface = program(1)
+    rows[-1]["note"] += "\nFor the human: [ap:HUMAN1]\nNavigator account: [ap:NAV001]\n"
+    rows += [node(20, "HUMAN1", "For the human", "Why the plan changed.", parent=101, tags=["prog-human"]),
+             node(21, "NAV001", "Navigator account", "The gap's reason and outcome.", tags=["prog-human"]),
+             node(22, "WORKER", "Unrelated worker", "An unrelated prompt."),
+             node(23, "HUMAN2", "For the human", "Every worker child must not enter.", parent=22, tags=["prog-human"])]
+    result = S.select_sources(rows, interface)
+    human = [item["id"] for item in result["items"] if item["class"] == "human"]
+    assert human == [uid(20), uid(21)]
+    assert any(item["id"] == uid(23) for item in result["coverage"]["omissions"])
+    assert "Every worker child must not enter." not in result["text"]
+
+
+def test_exact_unicode_rendered_measurements_and_identities_only_inventory():
+    rows, interface = program(1)
+    rows[-1]["note"] += "\né 🧭 e\u0301 中文\u2028Unicode separators are source text.\n"
+    result = S.select_sources(rows, interface, card={"purpose": {"text": "Read é and 🧭.", "at": NOW}})
+    assert result["coverage"]["characters"] == len(result["text"])
+    assert result["coverage"]["bytes"] == len(result["text"].encode("utf-8"))
+    assert result["coverage"]["estimatedTokens"] == math.ceil(len(result["text"]) / 4)
+    assert result["coverage"]["bytes"] > result["coverage"]["characters"]
+    for metric in ("characters", "bytes"):
+        assert (sum(value["selected"][metric] for key, value in result["measurements"].items() if key != "framing")
+                + result["measurements"]["framing"][metric]) == result["coverage"][metric]
+    assert all("text" not in item and "note" not in item for item in result["inventory"])
+    assert rows[-1]["note"] not in json.dumps(result["inventory"], ensure_ascii=False)
+    report = next(item for item in result["items"] if item["class"] == "report")
+    assert result["measurements"]["report"]["selected"]["bytes"] == len(S._render(report).encode("utf-8"))
+
+
+def test_soft_selection_drops_working_fallback_before_any_original_report_or_current_overlay():
+    rows, interface = program(2)
+    rows[4]["note"] = "Original trajectory.\n" + "primary evidence " * 30000
+    rows += [node(40, "WORK01", "Unreferenced scratch", "Repeated prompt " * 30000),
+             node(41, "STATE1", "ConductorState", "Current tip is intact.")]
+    result = S.select_sources(rows, interface)
+    assert [item["conductor"] for item in result["items"] if item["class"] == "report"] == [1, 2]
+    assert "Original trajectory." in result["text"]
+    assert "Current tip is intact." in result["text"]
+    assert "Repeated prompt " not in result["text"]
+    assert result["estimatedTokens"] > result["selectionTargetTokens"]
+    assert any(item["id"] == uid(40) and "soft input target" in item["reason"] for item in result["coverage"]["omissions"])
+
+
+def test_delta_sees_an_old_continuation_even_at_a_coarse_clock_tie_and_keeps_whole_ledger():
+    rows, interface = program(3)
+    rows += [node(30, "LEDGER", "Ledger", "Old cell.\n\n## Curation\nThe later fate settles it.\n")]
+    before = S.select_sources(rows, interface)
+    changed = deepcopy(rows)
+    changed[4]["note"] += "\nA newly appended continuation of old Conductor -001.\n"
+    delta = S.select_sources(changed, interface, previous_cut=before["cut"], delta=True)
+    assert delta["changed"] is True
+    assert [item["conductor"] for item in delta["items"] if item["class"] == "report"] == [1]
+    assert "CONTINUATION BODY 1" in delta["text"]
+    assert "A newly appended continuation" in delta["text"]
+    assert "The later fate settles it." in delta["text"]
+    assert delta["cut"]["nodes"][uid(102)]["incorporated"]
+    assert before["cut"]["nodes"][uid(101)]["modifiedAt"] == delta["cut"]["nodes"][uid(101)]["modifiedAt"]
+    assert before["cut"]["nodes"][uid(101)]["fingerprint"] != delta["cut"]["nodes"][uid(101)]["fingerprint"]
+
+
+def test_cut_ignores_movement_only_and_tracks_completion_without_invented_clocks():
+    rows, interface = program(1)
+    before = S.select_sources(rows, interface)
+    moved = deepcopy(rows)
+    moved[-1].update(parent_id=uid(999), modified_at=NOW)
+    result = S.select_sources(moved, interface, previous_cut=before["cut"])
+    assert result["changed"] is False
+    moved[-1]["completed"] = True
+    assert S.select_sources(moved, interface, previous_cut=before["cut"])["changed"] is True
+    moved[-1].update(created_at=None, modified_at=None)
+    version = S.select_sources(moved, interface)["cut"]["nodes"][uid(101)]
+    assert version["createdAt"] is None and version["modifiedAt"] is None
+    assert version["fingerprint"]
+
+
+def test_unread_pending_is_distinct_from_deliberately_omitted_sources():
+    rows, interface = program(1)
+    rows += [node(40, "UNREAD", "Working note not read", None),
+             node(41, "HUMAN1", "Unreferenced worker account", "This was deliberately not selected.", tags=["prog-human"])]
+    result = S.select_sources(rows, interface)
+    assert result["coverage"]["status"] == "partial"
+    assert result["cut"]["nodes"][uid(40)]["pending"] is True
+    assert result["cut"]["nodes"][uid(40)]["incorporated"] is False
+    assert result["cut"]["nodes"][uid(41)]["pending"] is False
+    assert result["cut"]["nodes"][uid(41)]["deliberatelyOmitted"]
+    assert any(item["id"] == uid(40) for item in result["coverage"]["missing"])
+    assert any(item["id"] == uid(41) for item in result["coverage"]["omissions"])
+
+
+def test_purpose_fingerprint_ignores_card_stamps_and_appended_quick_result_not_assignment_edits():
+    rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"}),
+            node(2, "JOB001", "Job", "Assignment contract.\n\n## Result\nFirst result.\n", tags=["prog-result"])]
+    first = S.select_sources(rows, {}, card={"purpose": {"text": "Perspective.", "at": NOW - 1000}})
+    rows[1]["note"] += "\n## PARTIAL\nLater work on the same piece.\n"
+    second = S.select_sources(rows, {}, card={"purpose": {"text": "Perspective.", "at": NOW}})
+    assert first["purposeFingerprint"] == second["purposeFingerprint"]
+    rows[1]["note"] = rows[1]["note"].replace("Assignment contract.", "Changed assignment contract.")
+    assert first["purposeFingerprint"] != S.select_sources(rows, {}, card={"purpose": {"text": "Perspective."}})["purposeFingerprint"]
+
+
+def test_background_gather_is_one_complete_cached_program_read_with_no_unchanged_report_gets():
+    rows, interface = program(12)
+    result, wf = gather(rows)
+    assert result["program"] == uid(1)
+    assert result["gatheringAction"] == "regather"
+    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
+    assert len([item for item in result["items"] if item["class"] == "report"]) == 12
+    assert result["watermark"]["modifiedAt"] is not None
+
+
+def test_archived_registry_handle_missing_discovery_is_read_whole_and_labelled():
+    rows, interface = program(2)
+    archived = rows.pop()
+    archived.update(archived=True, archive_file="fixture.json", parent_id=uid(888))
+    wf = FakeWF(rows, external=[archived])
+    result, _ = gather(rows, wf=wf)
+    report = next(item for item in result["items"] if item["conductor"] == 2 and item["class"] == "report")
+    assert report["id"] == archived["id"]
+    assert report["text"] == archived["note"]
+    assert report["provenance"]["kind"] == "archive"
+    assert "(archived)" in result["text"]
+    assert result["watermark"] == {"conductor": 2, "report": "[ap:RP0002]", "modifiedAt": archived["modified_at"]}
+    assert any(family == "node" and verb == "read" and params.get("max_lines") == 0 for family, verb, params in wf.calls)
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_external_reference_prefers_complete_cached_self_note_and_preserves_archive_origin(archived):
+    rows, _ = program(2)
+    external = rows.pop()
+    external["note"] = "\n  Exact leading spaces.\n" + "Whole report line.\n" * 500 + "The final continuation.\n"
+    banner = "⚠️⚠️⚠️ ARCHIVED NODE: fixture archive" if archived else None
+
+    class CachedWF(FakeWF):
+        async def call(self, family, verb, params):
+            if verb == "scry" and params.get("depth") == 0:
+                self.calls.append((family, verb, params))
+                assert params["size_limit"] == 1
+                reply = {"success": True, "root": external, "children": [],
+                         "export_root_children_status": "truncated_by_max_nodes"}
+                if banner:
+                    reply.update(archive_warning=banner, archived=[{"uuid": external["id"], "archive_file": "fixture.json"}])
+                return json.dumps(reply)
+            return await super().call(family, verb, params)
+
+    wf = CachedWF(rows, external=[external])
+    result, _ = gather(rows, wf=wf)
+    report = next(item for item in result["items"] if item["class"] == "report" and item["conductor"] == 2)
+    assert report["full"] and report["text"] == external["note"]
+    assert report["provenance"]["kind"] == ("archive" if archived else "live-cache")
+    if archived:
+        assert report["provenance"]["_archive_banner"] == banner
+        assert report["provenance"]["archive_origin"][0]["archive_file"] == "fixture.json"
+        assert "(archived)" in result["text"]
+    assert not any(verb == "read" for _, verb, _ in wf.calls)
+    assert result["coverage"]["status"] == "complete"
+
+
+def test_cached_reference_wrong_identity_does_not_substitute_for_missing_canonical_metadata():
+    rows, _ = program(2)
+    external = rows.pop()
+
+    class NoMetadataWF(FakeWF):
+        async def call(self, family, verb, params):
+            if verb == "ancestors":
+                raise RuntimeError("Metadata unavailable")
+            return await super().call(family, verb, params)
+
+    result, wf = gather(rows, wf=NoMetadataWF(rows, external=[external]))
+    assert result["coverage"]["status"] == "partial"
+    assert result["reportVersions"]["2"]["pending"]
+    assert result["reportVersions"]["2"]["id"] is None
+    assert any(verb == "read" for _, verb, _ in wf.calls)
+
+
+def test_missing_archived_report_follows_its_linked_human_and_navigator_explanations():
+    rows, interface = program(2)
+    archived = rows.pop()
+    archived.update(archived=True, archive_path="fixture.json", parent_id=uid(888))
+    archived["note"] += "\nFor the human: [ap:HUMAN1]\n"
+    human = node(20, "HUMAN1", "For the human", "A useful explanation.\nNavigator account: [ap:NAV001]\n",
+                 parent=102, tags=["prog-human"], archived=True)
+    navigator = node(21, "NAV001", "Navigator account", "The reason the repair changed direction.",
+                     tags=["prog-human"], archived=True)
+    result, wf = gather(rows, wf=FakeWF(rows, external=[archived, human, navigator]))
+    assert "A useful explanation." in result["text"]
+    assert "The reason the repair changed direction." in result["text"]
+    assert all(item["provenance"]["kind"] == "archive" for item in result["items"] if item["id"] in {uid(20), uid(21)})
+    reads = [params["node_handle"] for family, verb, params in wf.calls if (family, verb) == ("node", "read")]
+    assert reads == ["[ap:RP0002]", "[ap:HUMAN1]", "[ap:NAV001]"]
+
+
+def test_outside_context_does_not_recursively_import_another_program_history():
+    rows, _ = program(2)
+    rows[-1]["note"] += "\nWorking notes: [ap:OTHER1]\n"
+    outside = node(80, "OTHER1", "Another program's report", "Context that remains available.\nFor the human: [ap:OTHER2]\n",
+                   tags=["prog-report"])
+    other_human = node(81, "OTHER2", "Other human", "Not this program's explanatory chain.", tags=["prog-human"])
+    result, wf = gather(rows, wf=FakeWF(rows, external=[outside, other_human]))
+    assert "Context that remains available." in result["text"]
+    assert uid(80) in result["cut"]["nodes"]
+    assert not result["cut"]["nodes"][uid(80)]["programRecord"]
+    assert not any(params.get("node_handle") == "[ap:OTHER2]" or params.get("root_handle") == "[ap:OTHER2]"
+                   for _, _, params in wf.calls)
+    assert result["coverage"]["status"] == "complete"
+
+
+def test_directly_recovered_untagged_registry_report_still_follows_human_explanations():
+    rows, _ = program(2)
+    archived = rows.pop()
+    archived.update(archived=True, parent_id=uid(888))
+    archived["name"] = "[ap:RP0002] Untagged historical self note"
+    archived["note"] += "\nFor the human: [ap:HUMAN1]\n"
+    human = node(80, "HUMAN1", "Historical explanation", "Why this report changed the plan.", tags=["prog-human"], archived=True)
+    result, _ = gather(rows, wf=FakeWF(rows, external=[archived, human]))
+    assert "Why this report changed the plan." in result["text"]
+    assert result["cut"]["nodes"][archived["id"]]["programRecord"]
+
+
+def test_exact_report_human_body_duplicate_is_omitted_before_the_primary_report():
+    rows, interface = program(1)
+    body = rows[-1]["note"]
+    rows[-1]["note"] += "\nFor the human: [ap:HUMAN1]\n"
+    rows += [node(20, "HUMAN1", "For the human", body, parent=101, tags=["prog-human"])]
+    result = S.select_sources(rows, interface)
+    assert result["text"].count("REPORT BODY 1\n") == 1
+    assert not any(item["id"] == uid(20) for item in result["items"])
+    assert any(item["id"] == uid(20) and "Exact explanatory body" in item["reason"] for item in result["coverage"]["omissions"])
+
+
+def test_missing_archived_report_is_pending_not_an_empty_healthy_source():
+    rows, interface = program(2)
+    rows.pop()
+    result, _ = gather(rows)
+    assert result["coverage"]["status"] == "partial"
+    assert result["reportVersions"]["2"]["pending"]
+    assert not result["reportVersions"]["2"]["incorporated"]
+    assert result["watermark"]["conductor"] == 2 and result["watermark"]["modifiedAt"] is None
+    assert any(item.get("handle") == "[ap:RP0002]" for item in result["coverage"]["missing"])
+
+
+def test_guarded_incomplete_scry_is_not_parsed_as_complete_and_qualified_root_survives():
+    rows, interface = program(1)
+    incomplete = scry(rows)
+    incomplete["export_root_children_status"] = "truncated"
+    result, wf = gather(rows, wf=FakeWF(rows, reply=incomplete))
+    assert result["coverage"]["status"] == "partial"
+    assert "Complete cached program inventory unavailable" in result["text"]
+    assert result["program"] == uid(1)
+    assert len([call for call in wf.calls if call[:2] == ("node", "scry") and call[2].get("depth") is None]) == 1
+    assert not any(verb in {"cache.refresh", "map.refresh"} for _, verb, _ in wf.calls)
+
+
+def test_direct_guard_stub_is_pending_but_normal_output_file_prose_is_not_a_guard():
+    rows, interface = program(1)
+    external = rows.pop()
+    external["note"] = "1 | first\n… [420 lines elided; read offset 20 limit 400]\n500 | last"
+    result, _ = gather(rows, wf=FakeWF(rows, external=[external]))
+    assert result["coverage"]["status"] == "partial"
+    assert "420 lines elided" not in result["text"]
+    assert not S._guarded("Use [output_file] for a saved artifact, not an evidence body.")
+    with pytest.raises(RuntimeError, match="Artifact acknowledgement"):
+        S._json_reply_if_object('{"mode":"file","output_file":"fixture.txt"}')
+
+
+def test_packet_reuse_and_mechanical_supplement_require_exact_identity_version_and_windows():
+    rows, interface = program(2)
+    first, _ = gather(rows)
+    reused, _ = gather(rows, packet=first)
+    assert reused["gatheringAction"] == "reuse"
+    partial = deepcopy(first)
+    partial["items"] = [item for item in partial["items"] if item["id"] != uid(101)]
+    supplemented, _ = gather(rows, packet=partial)
+    assert supplemented["gatheringAction"] == "supplement"
+    assert any(item["id"] == uid(101) and item["full"] for item in supplemented["items"])
+    changed = deepcopy(rows)
+    changed[4]["note"] += "New continuation.\n"
+    updated, _ = gather(changed, packet=first)
+    assert updated["gatheringAction"] == "supplement"
+    assert "New continuation." in updated["text"]
+    regathered, _ = gather(rows, packet=first, regather=True)
+    assert regathered["gatheringAction"] == "regather"
+
+
+def test_delta_gather_reuses_complete_cached_inventory_not_live_gets_for_old_reports():
+    rows, interface = program(4)
+    first, _ = gather(rows)
+    rows[4]["note"] += "New old-report continuation.\n"
+    delta, wf = gather(rows, previous_cut=first["cut"], delta=True)
+    assert [item["conductor"] for item in delta["items"] if item["class"] == "report"] == [1]
+    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
+
+
+def test_full_estimate_remains_large_when_a_due_delta_is_small():
+    rows, interface = program(4)
+    rows[4]["note"] += "Whole historical report " * 10000
+    first = S.select_sources(rows, interface)
+    rows[7]["note"] += "A small new continuation.\n"
+    result = S.select_sources(rows, interface, previous_cut=first["cut"], delta=True)
+    assert result["estimatedTokens"] < S.SMALL_TOKENS
+    assert result["fullEstimatedTokens"] > S.SMALL_TOKENS
+    assert result["fullEstimatedTokens"] == S.select_sources(rows, interface)["estimatedTokens"]
+    assert result["fullSelection"]["characters"] > result["coverage"]["characters"]
+
+
+class MetadataWF:
+    def __init__(self, rows, *, incomplete=False):
+        self.rows, self.calls, self.incomplete = rows, [], incomplete
+
+    async def call(self, family, verb, params):
+        self.calls.append((family, verb, params))
+        if (family, verb) == ("anchor", "dock.peek"):
+            metadata = []
+            for source in self.rows[1:]:
+                normalized = S.inventory_row(source)
+                metadata.append({key: value for key, value in normalized.items() if key != "note"})
+            first = S.inventory_row(self.rows[0])
+            return json.dumps({"success": True, "rows": metadata, "count": len(metadata), "recursive": True,
+                               "descend_policy": "all", "selection": {"completed_excluded": int(self.incomplete)},
+                               "description": "INCIDENTAL ROOT DESCRIPTION MUST NOT BE RETURNED",
+                               "root_metrics": {"self_bytes": first["self_bytes"]}})
+        if (family, verb) == ("node", "ancestors"):
+            first = self.rows[0]
+            return json.dumps({"rows": [{key: value for key, value in first.items() if key != "note"}]})
+        raise AssertionError("The metadata probe must not collect an AP body")
+
+
+def test_metadata_probe_returns_fresh_identities_including_completed_archive_docks_without_bodies():
+    rows, interface = program(2)
+    rows += [node(20, "SCOPE1", "Unit 2, a named scope", "SECRET SCOPE BODY", tags=["prog-unit", "wfy-ns--local"], completed=True),
+             node(21, "DEC001", "Archived ruling", "SECRET ARCHIVED BODY", parent=20, tags=["prog-decision"], archived=True)]
+    first = S.select_sources(rows, interface)
+    wf = MetadataWF(rows)
+    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=wf, previous_cut=first["cut"], purpose_sources=first["purposeSources"]))
+    assert result["program"] == uid(1)
+    assert result["changed"] is False and result["purposeChanged"] is False
+    assert {item["id"] for item in result["inventory"]} == {row["id"] for row in rows}
+    assert any(item["id"] == uid(20) and item["completed"] for item in result["inventory"])
+    assert any(item["id"] == uid(21) and item["provenance"]["kind"] == "archive" for item in result["inventory"])
+    serialized = json.dumps(result)
+    assert "SECRET" not in serialized and "INCIDENTAL ROOT DESCRIPTION" not in serialized
+    assert all("text" not in item and "note" not in item for item in result["inventory"])
+    assert wf.calls[0] == ("anchor", "dock.peek", {"dock_handle": "[ap:PROG01]", "recursive": True,
+                                                   "descend_policy": "all", "include_completed": True,
+                                                   "include_archives": True, "detail": "full"})
+    assert not any(verb in {"read", "scry", "cache.refresh", "map.refresh"} for _, verb, _ in wf.calls)
+
+
+def test_metadata_probe_flags_brief_content_candidates_but_quick_assignment_changes_are_uncertain():
+    rows, interface = program(1)
+    first = S.select_sources(rows, interface)
+    rows[3]["note"] += "Changed Brief contract."
+    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows), previous_cut=first["cut"], purpose_sources=first))
+    assert result["changed"] is True and result["purposeChanged"] is True
+    assert uid(4) in result["purposeChangedSources"]
+    quick_rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"}),
+                  node(2, "JOB001", "Job", "Original assignment.\n\n## Result\nOne result.\n", tags=["prog-result"])]
+    before = S.select_sources(quick_rows, {})
+    quick_rows[1]["note"] += "Appended Result is not a new assignment.\n"
+    probe = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(quick_rows), previous_cut=before["cut"], purpose_sources=before))
+    assert probe["changed"] is True
+    assert probe["purposeChanged"] is None
+    assert probe["purposeUncertainSources"] == [uid(2)]
+
+
+def test_metadata_probe_clock_only_move_is_unknown_not_certified_progress_and_gaps_stay_visible():
+    rows, interface = program(2)
+    first = S.select_sources(rows, interface)
+    rows[-1].update(modified_at=NOW, parent_id=uid(999))
+    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows), previous_cut=first["cut"], purpose_sources=first))
+    assert result["changed"] is None
+    assert uid(102) in result["uncertainSources"]
+    rows.pop()
+    gap = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows), previous_cut=first["cut"], purpose_sources=first))
+    absent = next(item for item in gap["inventory"] if item["id"] == uid(102))
+    assert not absent["observed"] and absent["pending"]
+    assert absent["handle"] == "[ap:RP0002]"
+    assert gap["coverage"]["status"] == "partial"
+    assert gap["changed"] is None
+
+
+def test_metadata_probe_incomplete_traversal_is_qualified_not_a_fresh_complete_inventory():
+    rows, interface = program(1)
+    result = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows, incomplete=True)))
+    assert result["changed"] is None and result["purposeChanged"] is None
+    assert result["coverage"]["status"] == "partial"
+    assert result["errors"]
+
+
+def test_outside_source_changes_remain_delta_context_not_program_triggers():
+    rows, interface = program(1)
+    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
+    outside = node(90, "EXTERN", "Shared explanation", "Earlier outside context.",
+                   parent=999, tags=["prog-human"], in_program=False)
+    before = S.select_sources([*rows, outside], interface)
+    outside.update(note="Revised outside context, not program progress.", modified_at=NOW)
+    after = S.select_sources([*rows, outside], interface, previous_cut=before["cut"], delta=True)
+    assert after["changed"] is False
+    assert after["purposeFingerprint"] == before["purposeFingerprint"]
+    version = after["cut"]["nodes"][uid(90)]
+    assert not version["inProgram"] and version["incorporated"]
+    assert version["fingerprint"] != before["cut"]["nodes"][uid(90)]["fingerprint"]
+    assert outside["note"] in after["text"]
+    rows[-1]["note"] += "\nA genuine program report continuation.\n"
+    due = S.select_sources([*rows, outside], interface, previous_cut=before["cut"], delta=True)
+    assert due["changed"] is True and outside["note"] in due["text"]
+    assert "A genuine program report continuation." in due["text"]
+
+
+def test_metadata_keeps_outside_domain_without_claiming_its_body_was_incorporated():
+    rows, interface = program(1)
+    rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
+    outside = node(90, "EXTERN", "Shared explanation", "Earlier outside context.",
+                   parent=999, tags=["prog-human"], in_program=False)
+    before = S.select_sources([*rows, outside], interface)
+    outside.update(note="Revised outside context, not program progress.", modified_at=NOW)
+    observed = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, outside]),
+                                          previous_cut=before["cut"], purpose_sources=before))
+    assert observed["changed"] is False and not observed["changedSources"]
+    version = observed["cut"]["nodes"][uid(90)]
+    assert version["inProgram"] is False and version["pending"] and not version["incorporated"]
+    item = next(item for item in observed["inventory"] if item["id"] == uid(90))
+    assert item["inProgram"] is False and item["change"] is True
+    missing = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows),
+                                         previous_cut=before["cut"], purpose_sources=before))
+    locator = next(item for item in missing["inventory"] if item["id"] == uid(90))
+    assert locator["inProgram"] is False and not locator["observed"] and locator["pending"]
+    assert uid(90) not in missing["cut"]["nodes"]
+    assert uid(90) in missing["uncertainSources"] and missing["changed"] is None
+
+
+@pytest.mark.parametrize("kind", ["registry-report", "actual-job"])
+def test_primary_record_ownership_is_distinct_from_discovery_and_metadata_incorporation(kind):
+    if kind == "registry-report":
+        rows, interface = program(1)
+        record = rows.pop()
+    else:
+        rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
+        interface = {}
+        record = node(90, "JOB001", "Actual external job", "Assignment.\n\n## Result\nWork.\n", parent=999)
+    record.update(parent_id=uid(999), in_program=False)
+    before = S.select_sources([*rows, record], interface)
+    assert before["cut"]["nodes"][record["id"]]["inProgram"] is False
+    assert before["cut"]["nodes"][record["id"]]["programRecord"] is True
+    record["note"] += "A program continuation, not a new assignment.\n"
+    record["modified_at"] = NOW
+    observed = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF([*rows, record]),
+                                          previous_cut=before["cut"], purpose_sources=before))
+    assert observed["changed"] is True and record["id"] in observed["changedSources"]
+    version = observed["cut"]["nodes"][record["id"]]
+    assert version["programRecord"] is True and version["inProgram"] is False
+    assert version["pending"] and not version["incorporated"] and version["fingerprint"] is None
+    missing = asyncio.run(S.probe_program("[ap:PROG01]", wf=MetadataWF(rows),
+                                         previous_cut=before["cut"], purpose_sources=before))
+    locator = next(item for item in missing["inventory"] if item["id"] == record["id"])
+    assert locator["programRecord"] is True and locator["inProgram"] is False
+    assert locator["pending"] and not locator["observed"] and record["id"] not in missing["cut"]["nodes"]
+
+
+def test_gather_injects_current_unreported_material_and_cut_message_ids():
+    rows, interface = program(1)
+    wf = FakeWF(rows)
+    current = {"text": "The current Conductor is working beyond the last report.",
+               "messages": [{"id": "msg_current", "sessionId": "ses_2", "at": NOW, "text": "Unreported work."}], "errors": []}
+    result = asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current=current))
+    assert result["text"].endswith(current["text"])
+    assert result["cut"]["messages"]["msg_current"]["at"] == NOW
+    assert result["cut"]["messages"]["msg_current"]["incorporated"]
+
+
+def test_recent_reads_the_whole_hour_not_newest_five_or_400_and_converts_native_clocks():
+    registry = [{"number": 1, "opencode_session_id": "ses_old"}, {"number": 2, "opencode_session_id": "ses_current"}]
+    sources = {"ses_old": [native(f"old_{number}", NOW - 3000 + number, f"old text {number}") for number in range(50)],
+               "ses_current": [native(f"current_{number}", NOW - 2000 + number, f"current text {number}") for number in range(550)]}
+    sources["ses_current"] += [native("too_old", NOW - 3601, "not in the hour"), native("future", NOW + 1, "future"),
+                               native("user", NOW - 10, "user text", "user")]
+    calls = []
+
+    def read(sid, *, since):
+        calls.append((sid, since))
+        return sources[sid]
+
+    result = S.recent_messages({}, registry=registry, now=NOW, read_messages=read, budget=200000)
+    assert calls == [("ses_old", NOW - 3600), ("ses_current", NOW - 3600)]
+    assert len(result["messages"]) == 600
+    assert result["messages"][0]["at"] == NOW - 3000
+    assert result["messages"][-1]["at"] == NOW - 1451
+    assert result["messages"][-1]["conductor"] == 2
+    assert result["omittedMessages"] == result["omittedBytes"] == 0
+    assert result["asOf"] == NOW and result["since"] == NOW - 3600
+
+
+def test_recent_deduplicates_ids_and_includes_quick_primary_not_helpers():
+    members = [{"id": "ses_primary", "metadata": {"kind": "seat", "socket": "[ap:SOCKET]"}, "time": {"updated": NOW * 1000}},
+               {"id": "ses_helper", "metadata": {"kind": "helper"}, "time": {"updated": (NOW + 1) * 1000}}]
+    row = {"entry": SimpleNamespace(members=members, conductors=[], numbers={}),
+           "quick": {"worker_sessions": ["ses_primary"], "active_socket": "[ap:SOCKET]"}}
+    registry = [{"number": 1, "opencode_session_id": "ses_old"}, {"number": 2, "opencode_session_id": "ses_new"}]
+    calls = []
+
+    def read(sid):
+        calls.append(sid)
+        return [native("shared", NOW - 200, "A copied message."), native(sid, NOW - 100, f"Own words from {sid}.")]
+
+    result = S.recent_messages(row, registry=registry, now=NOW, read_messages=read)
+    assert calls == ["ses_old", "ses_new", "ses_primary"]
+    assert [message["id"] for message in result["messages"]].count("shared") == 1
+    assert any(message["sessionId"] == "ses_primary" and message["conductor"] is None for message in result["messages"])
+    assert not any("ses_helper" in message["sessionId"] for message in result["messages"])
+
+
+def test_recent_total_utf8_budget_includes_frames_and_retains_newest_chronological_suffix():
+    messages = [native(f"m_{number:03d}", NOW - 1000 + number, f"HEAD {number} " + "é🧭" * 500 + f" TAIL {number}") for number in range(40)]
+    result = S.recent_messages({}, registry=[{"number": 7, "opencode_session_id": "ses_current"}], now=NOW,
+                               read_messages=lambda sid: messages)
+    assert len(result["text"].encode("utf-8")) <= S.RECENT_BYTES
+    assert result["messages"][-1]["id"] == "m_039"
+    assert [message["at"] for message in result["messages"]] == sorted(message["at"] for message in result["messages"])
+    ids = [int(message["id"].split("_")[1]) for message in result["messages"]]
+    assert ids == list(range(ids[0], 40))
+    assert result["omittedMessages"] == 40 - len(result["messages"])
+    assert result["omittedBytes"] > 0
+    assert "UTF-8 source bytes" in result["text"]
+
+
+def test_large_individual_recent_message_keeps_head_and_tail_with_exact_omitted_source_bytes():
+    text = "KEEP THE HEAD 🧭 " + "é" * 10000 + " KEEP THE TAIL 中文"
+    result = S.recent_messages({}, registry=[{"number": 1, "opencode_session_id": "ses_current"}], now=NOW,
+                               read_messages=lambda sid: [native("giant", NOW - 10, text)], budget=2000)
+    assert len(result["text"].encode("utf-8")) <= 2000
+    assert len(result["messages"]) == 1 and result["messages"][0]["cropped"]
+    shown = result["messages"][0]["text"]
+    assert shown.startswith("KEEP THE HEAD 🧭 ")
+    assert shown.endswith(" KEEP THE TAIL 中文")
+    match = S.re.search(r"\n… \[omitted (\d+) UTF-8 bytes from the middle\] …\n", shown)
+    head, tail = shown[:match.start()], shown[match.end():]
+    expected = len(text.encode("utf-8")) - len((head + tail).encode("utf-8"))
+    assert result["omittedBytes"] == int(match[1]) == expected
+    assert result["omittedMessages"] == 0
+
+
+def test_recent_missing_native_sources_are_errors_not_old_messages_or_ap_reads():
+    def read(sid):
+        if sid == "ses_missing":
+            raise OSError("native history unavailable")
+        return [native("old", NOW - 7200, "Do not relabel an old message.")]
+
+    result = S.recent_messages({}, registry=[{"number": 1, "opencode_session_id": "ses_missing"},
+                                             {"number": 2, "opencode_session_id": "ses_old"}], now=NOW, read_messages=read)
+    assert not result["messages"]
+    assert result["errors"] and "ses_missing" in result["text"]
+    assert "Do not relabel an old message." not in result["text"]
+    assert result["omittedMessages"] == 0
+
+
+def test_recent_unknown_clock_is_a_named_gap_not_an_old_message_relabelled_now():
+    message = {"id": "missing_clock", "type": "assistant", "content": [{"type": "text", "text": "Unknown clock text."}]}
+    result = S.recent_messages({}, registry=[{"number": 1, "opencode_session_id": "ses_one"}], now=NOW,
+                               read_messages=lambda sid: [message])
+    assert not result["messages"]
+    assert "missing_clock" in result["errors"][0]
+    assert "Unknown clock text." not in result["text"]
+
+
+def test_recent_since_account_does_not_hide_existence_of_hour_messages():
+    source = [native("before", NOW - 1000, "Before account."), native("after", NOW - 100, "After account.")]
+    result = S.recent_messages({}, registry=[{"number": 1, "opencode_session_id": "ses_one"}], now=NOW,
+                               since_account=NOW - 500, read_messages=lambda sid: source)
+    assert [message["id"] for message in result["messages"]] == ["before", "after"]
+    assert "1 hour message(s) predate" in result["text"]
+
+
+def test_current_generation_material_is_uncropped_and_keeps_current_turn_even_when_old():
+    text = "CURRENT HEAD " + "🧭" * 30000 + " CURRENT TAIL"
+    source = [native("older_history", NOW - 10000, "Unneeded old transcript."),
+              native("incoming", NOW - 9000, "Current turn starts", "user"),
+              native("old_current", NOW - 8000, "The current turn began before the live hour."),
+              native("new_current", NOW - 100, text)]
+    row = {"registry": [{"number": 1, "opencode_session_id": "ses_one"}], "now": NOW,
+           "read_messages": lambda sid: source}
+    result = S.current_material(row)
+    assert [message["id"] for message in result["messages"]] == ["old_current", "new_current"]
+    assert text in result["text"]
+    assert len(result["text"].encode("utf-8")) > S.RECENT_BYTES
+    assert "Unneeded old transcript." not in result["text"]
+    assert all(not message["cropped"] for message in result["messages"])
+
+
+def test_current_and_recent_exclude_known_copied_fork_history_before_native_birth():
+    source = [native("copied", NOW - 1000, "Copied Manager discussion, not the worker's own update."),
+              native("own", NOW - 100, "The worker's own current update.")]
+    row = {"quick": {"worker_sessions": ["ses_primary"]}, "now": NOW,
+           "sessions": [{"id": "ses_primary", "time": {"created": (NOW - 500) * 1000}, "metadata": {"kind": "seat"}}],
+           "read_messages": lambda sid: source}
+    current = S.current_material(row)
+    recent = S.recent_messages(row, now=NOW, read_messages=lambda sid: source)
+    assert [message["id"] for message in current["messages"]] == ["own"]
+    assert [message["id"] for message in recent["messages"]] == ["own"]
+    assert "Copied Manager discussion" not in current["text"] + recent["text"]
+
+
+def test_native_hour_reader_uses_database_time_filter_without_a_limit(monkeypatch):
+    database = sqlite3.connect(":memory:")
+    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer)")
+    for number in range(550):
+        message = native(f"m_{number}", NOW - 2000 + number, str(number))
+        database.execute("insert into session_message values (?, ?, ?, ?, ?)",
+                         ("ses_one", "assistant", message["time"]["created"], json.dumps(message), number))
+    old = native("old", NOW - 7200, "not recent")
+    database.execute("insert into session_message values (?, ?, ?, ?, ?)",
+                     ("ses_one", "assistant", old["time"]["created"], json.dumps(old), -1))
+    statements = []
+    database.set_trace_callback(statements.append)
+    import oc_view_now
+    monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
+    messages = S._native_messages("ses_one", since=NOW - 3600)
+    assert len(messages) == 550
+    assert messages[0]["id"] == "m_0" and messages[-1]["id"] == "m_549"
+    select = next(statement for statement in statements if statement.lower().startswith("select"))
+    assert "time_created >=" in select
+    assert "limit" not in select.lower()
+    database.close()
+
+
+def test_native_api_fallback_pages_full_history_instead_of_newest_message_scan(monkeypatch):
+    import oc_client
+    import oc_view_now
+
+    def unavailable():
+        raise OSError("database unavailable")
+
+    source = [native(f"m_{number}", NOW - 2000 + number, str(number)) for number in range(550)]
+    calls = []
+    monkeypatch.setattr(oc_view_now, "_connect", unavailable)
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: calls.append(sid) or source)
+    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda *args, **kwargs: pytest.fail("newest-N API must not run"))
+    assert len(S._native_messages("ses_one", since=NOW - 3600)) == 550
+    assert calls == ["ses_one"]
+
+
+def test_successful_collection_prints_nothing(capsys):
+    rows, interface = program(1)
+    gather(rows)
+    assert capsys.readouterr().out == ""

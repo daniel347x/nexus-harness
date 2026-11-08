@@ -20,8 +20,9 @@ of hundreds of API reads: *was `webfetch` ever called? which seats ran `ssh-gpu1
 Each hit prints `#N` = the message's position in the session (oldest first), the same index `oc_peek --at` takes, and
 each session block ends with the oc_peek command that opens it. Run it like every oc_* script, through `oc.sh` (from
 Windows it re-runs itself inside WSL, where the database lives: ~/.local/share/opencode/opencode.db). Read-only: it
-opens the database with mode=ro and never writes, sends or pushes to the modal. Sessions deleted through OpenCode are
-gone from the database too, so they cannot be found. (Built Manager-Session-146.)
+opens the database with mode=ro and never writes, sends or pushes to the modal. History-only main conversations use
+the same filters, with History's verified reduced copy as fallback, or its verified full original with --original.
+Copies and reduced-copy omissions are named; nothing is restored, extracted, indexed or cached.
 
 Claude Code sessions (`cc-…`: Conductors, seats, quick workers and helpers on the Claude host, Managers too) are
 searched alongside: the host's `list` (one call) gives their titles, agents and times for the same filters, and each
@@ -77,7 +78,26 @@ def connect() -> sqlite3.Connection:
     return sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
 
 
-def claude_sessions(args: argparse.Namespace) -> dict[str, dict]:
+def admits(session, args, since=None):
+    """One metadata filter for live and History-only sessions, applied before any body read."""
+    title, agent = session.get('title') or '', session.get('agent') or ''
+    sid = (args.sid or '').split(':', 1)[-1]
+    return not (sid and not session['id'].startswith(sid)
+                or args.program and args.program.strip() not in title
+                or args.title and args.title.lower() not in title.lower()
+                or args.agent and agent != args.agent
+                or since is not None and ((session.get('time') or {}).get('updated') or 0) < since)
+
+
+def session_info(session):
+    md = session.get('metadata') or {}
+    return {'title': session.get('title') or '', 'agent': session.get('agent') or '',
+            'parent': session.get('parentID') or md.get('parent_seat') or md.get('conductor_sid'),
+            'created': (session.get('time') or {}).get('created'),
+            'claude': session['id'].startswith('cc-'), 'history': session.get('history')}
+
+
+def claude_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]:
     """The Claude host's sessions the same filters admit, in sessions()'s shape (one host `list`, any age)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from oc_claude_view import inventory
@@ -87,38 +107,24 @@ def claude_sessions(args: argparse.Namespace) -> dict[str, dict]:
     since = since_ms(args.since) if args.since else None
     admitted = {}
     for s in found["sessions"]:
-        title, agent = s.get("title") or "", s.get("agent") or ""
-        if args.sid and not s["id"].startswith(args.sid):
-            continue
-        if args.program and args.program.strip() not in title:
-            continue
-        if args.title and args.title.lower() not in title.lower():
-            continue
-        if args.agent and agent != args.agent:
-            continue
-        if since is not None and ((s.get("time") or {}).get("updated") or 0) < since:
-            continue
-        md = s.get("metadata") or {}
-        admitted[s["id"]] = {"title": title, "agent": agent, "parent": md.get("parent_seat") or md.get("conductor_sid"),
-                             "created": (s.get("time") or {}).get("created"), "claude": True}
+        if _live_ids is not None:
+            _live_ids.add(s['id'])
+        if admits(s, args, since):
+            admitted[s['id']] = session_info(s)
     return admitted
 
 
 def sessions(con: sqlite3.Connection, args: argparse.Namespace) -> dict[str, dict]:
     """The sessions the filters admit: id → {title, agent, parent, created}."""
-    where, params = [], []
-    if args.sid:
-        where.append("id like ?"); params.append(args.sid + "%")
-    if args.program:
-        where.append("instr(title, ?) > 0"); params.append(args.program.strip())
-    if args.title:
-        where.append("instr(lower(title), lower(?)) > 0"); params.append(args.title)
-    if args.agent:
-        where.append("agent = ?"); params.append(args.agent)
-    if args.since:
-        where.append("time_updated >= ?"); params.append(since_ms(args.since))
-    sql = "select id, title, agent, parent_id, time_created from session_v2" + (" where " + " and ".join(where) if where else "")
-    return {r[0]: {"title": r[1] or "", "agent": r[2] or "", "parent": r[3], "created": r[4]} for r in con.execute(sql, params)}
+    since = since_ms(args.since) if args.since else None
+    admitted = {}
+    for sid, title, agent, parent, created, updated in con.execute(
+            'SELECT id,title,agent,parent_id,time_created,time_updated FROM session_v2'):
+        session = {'id': sid, 'title': title, 'agent': agent, 'parentID': parent,
+                   'time': {'created': created, 'updated': updated}}
+        if admits(session, args, since):
+            admitted[sid] = session_info(session)
+    return admitted
 
 
 def fields(mtype: str, data: dict):
@@ -133,7 +139,8 @@ def fields(mtype: str, data: dict):
         elif kind == "tool":
             name = c.get("name") or "?"
             st = c.get("state") or {}
-            yield f"tool:{name} input", json.dumps(st.get("input"), ensure_ascii=False) if st.get("input") is not None else ""
+            inp = st.get('input')
+            yield f"tool:{name} input", inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False) if inp is not None else ""
             out = "".join(x.get("text", "") for x in st.get("content") or [] if isinstance(x, dict))
             out = out or str((st.get("metadata") or {}).get("output") or "")
             if st.get("error"):
@@ -158,47 +165,219 @@ def matcher(args: argparse.Namespace):
     return rx
 
 
-def claude_rows(sid: str) -> list[tuple[str, int, str]]:
-    """One Claude session's history as (type, created, data JSON) rows, oldest first (the transcript, read once)."""
-    from oc_claude_view import messages as claude_messages
-    try:
-        return [(m["type"], (m.get("time") or {}).get("created") or 0, json.dumps(m, separators=(",", ":")))
-                for m in claude_messages(sid)]
-    except Exception as e:  # noqa: BLE001 — one unreadable transcript never stops the search
-        print(f"(note: {sid}: history unavailable: {str(e)[:160]})")
-        return []
+def claude_rows(sid: str, *, original=False, _decoded=False, **kwargs):
+    """One shared copy read; private workers may defer it, while ordinary/default rows stay JSON text."""
+    from oc_claude_view import conversation
+    read = conversation(sid, original=original, **kwargs)
+    if not isinstance(read, dict):
+        return read, None
+    return read, [(m['type'], (m.get('time') or {}).get('created') or 0,
+                   m if _decoded else json.dumps(m, separators=(',', ':')))
+                  for m in read['messages']]
 
 
-def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None):
+_UNSET = object()
+
+
+def copy_notes(accounting):
+    """One run's copy limitations/failures, once each, for both text and tool-count output."""
+    counts = accounting['copies']
+    if counts['History']:
+        print("(note: History's reduced copy keeps no thinking and no tool outputs, and tool inputs only as "
+              f"120-character previews; --original searches the full originals of those {counts['History']} conversation(s).)")
+    if accounting.get('history_error'):
+        print(f"(note: History is unavailable ({accounting['history_error']}): conversations that are no longer live were NOT searched.)")
+    if accounting['failed']:
+        print(f"(note: {len(accounting['failed'])} conversation(s) could not be read (" +
+              '; '.join(accounting['failed']) + '): not searched.)')
+    if accounting['older']:
+        print(f"(note: {accounting['older']} History cop(ies) predate archive version 3: their mid-turn messages "
+              'are only in the full originals (--original).)')
+
+
+def _accounting():
+    return {'copies': collections.Counter(), 'failed': [], 'older': 0}
+
+
+def _history_worker_init():
+    """Carry the archiver's no-bytecode-write behavior into spawn, before repository job imports."""
+    sys.dont_write_bytecode = True
+
+
+def _history_executor():
+    """Transient CPU workers, without inherited SQLite connections or repository bytecode writes."""
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    return ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context('spawn'),
+                               initializer=_history_worker_init)
+
+
+_HISTORY_BATCH_SIZE = 16
+_HISTORY_PENDING = 64
+_HISTORY_PIPELINE_MIN = 4096
+
+
+def _history_batch(reads):
+    """Amortize process transport, keeping each existing router continuation and failure separate."""
+    out = []
+    for call, args, kwargs in reads:
+        try:
+            out.append(call(*args, **kwargs))
+        except Exception as error:
+            out.append(error)
+    return out
+
+
+def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *, admitted=None, original=False,
+             _history=_UNSET, accounting=None, _decoded=False):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
-    A literal search narrows rows in SQL first (instr on the raw JSON); the position is still the true one."""
-    for sid in sids:
-        if sid.startswith("cc-"):
-            for pos, (mtype, created, data) in enumerate(claude_rows(sid)):
-                if prefilter is None or prefilter in data.lower():
-                    yield sid, pos, mtype, created, data
-            continue
-        rows = con.execute("select type, time_created, data from session_message where session_id=? order by seq, time_created, id",
-                           (sid,)).fetchall()
+    Literal searches prefilter JSON text before parsing searchable rows, without changing positions.
+    History still validates each whole admitted body once; proven misses skip only unrendered work.
+    Private literal renderers batch bounded snapshot-acquired bodies through the same router continuation.
+    SQLite stays on this thread; results/errors are consumed in admission order and workers always drain.
+    Smaller admitted History workloads avoid process startup and keep the synchronous route. This is an
+    execution cutover only: every admitted copy is still read and validated. Default JSON rows, original
+    reads and nonliteral callers also keep their synchronous behavior."""
+    from concurrent.futures import Future
+    import oc_history as history
+    import oc_history_settings
+    from oc_claude_view import conversation, CopyUnavailable
+    settings = oc_history_settings.load()
+    owned = _history is _UNSET
+    archive = None
+    pool = None
+    pending = collections.deque()
+    queued = []
+    parallel = (_decoded and prefilter is not None and not original
+                and sum(bool((admitted or {}).get(sid, {}).get('history')) for sid in sids) >= _HISTORY_PIPELINE_MIN)
+    accounting = accounting if accounting is not None else _accounting()
+    def flush():
+        nonlocal pool
+        if not queued:
+            return
+        batch = queued[:]
+        queued.clear()
+        try:
+            if pool is None:
+                pool = _history_executor()
+            completed = pool.submit(_history_batch, [(call, args, kw) for _, call, args, kw, _ in batch])
+        except Exception as error:
+            for future, _, _, _, _ in batch:
+                future.set_exception(CopyUnavailable(f'History unavailable: {error}'))
+            return
+        def deliver(done):
+            try:
+                outcomes = done.result()
+            except BaseException as error:
+                for future, _, _, _, _ in batch:
+                    future.set_exception(CopyUnavailable(f'History unavailable: {error}'))
+            else:
+                for (future, _, _, _, complete), outcome in zip(batch, outcomes):
+                    if isinstance(outcome, Exception):
+                        future.set_exception(outcome)
+                    else:
+                        if complete is not None:
+                            outcome['row'] = complete
+                        future.set_result(outcome)
+        completed.add_done_callback(deliver)
+    def submit(call, *args, _complete_row=None, **kw):
+        future = Future()
+        queued.append((future, call, args, kw, _complete_row))
+        if len(queued) >= _HISTORY_BATCH_SIZE:
+            flush()
+        return future
+    def receive(sid, read, rows):
+        session = (admitted or {}).get(sid, {})
+        try:
+            if isinstance(read, Exception):
+                raise read
+            if isinstance(read, Future):
+                read = read.result()
+                rows = [(m['type'], (m.get('time') or {}).get('created') or 0, m) for m in read['messages']]
+        except (CopyUnavailable, OSError, sqlite3.Error) as error:
+            key = ('claude:' if sid.startswith('cc-') else 'opencode:') + sid
+            accounting['failed'].append(f'{key}: {error}')
+            return
+        session['copy'] = read['copy']
+        session['copy_label'] = read['label']
+        accounting['copies'][read['copy']] += 1
+        if read['copy'] == 'History' and read['row']['archive_version'] < 3:
+            accounting['older'] += 1
         for pos, (mtype, created, data) in enumerate(rows):
-            if prefilter is not None and prefilter not in data.lower():
-                continue
-            yield sid, pos, mtype, created, data
+            if isinstance(data, dict) or prefilter is None or '\\u' in data or re.search(re.escape(prefilter), data, re.IGNORECASE):
+                yield sid, pos, mtype, created, data
+    try:
+        try:
+            archive = history.open_archive(settings.archive_path, readonly=True) if owned else _history
+            if archive is None:
+                accounting['history_error'] = f"History's database is missing at {settings.archive_path}"
+            elif owned:
+                archive.execute('BEGIN')
+        except Exception as error:
+            accounting['history_error'] = str(error)
+        for sid in sids:
+            session = (admitted or {}).get(sid, {})
+            try:
+                if sid.startswith('cc-'):
+                    read, rows = claude_rows(sid, original=original, _history=archive, _settings=settings,
+                                             _prefilter=prefilter, _decoded=_decoded,
+                                             _submit=submit if parallel else None)
+                elif session.get('history'):
+                    read = conversation(sid, original=original, _history=archive, _settings=settings, _live=False,
+                                        _prefilter=prefilter, _submit=submit if parallel else None)
+                    rows = None if isinstance(read, Future) else [
+                        (m['type'], (m.get('time') or {}).get('created') or 0,
+                         m if _decoded else json.dumps(m, separators=(',', ':'))) for m in read['messages']]
+                else:
+                    rows = con.execute('SELECT type,time_created,data FROM session_message WHERE session_id=? '
+                                       'ORDER BY seq,time_created,id', (sid,)).fetchall()
+                    read = {'copy': 'live', 'label': 'live', 'row': None}
+            except (CopyUnavailable, OSError, sqlite3.Error) as error:
+                read, rows = error, None
+            pending.append((sid, read, rows))
+            if not isinstance(read, Future):
+                # Do not buffer live SQL/native bodies behind further reads.
+                flush()
+                while pending:
+                    yield from receive(*pending.popleft())
+            elif len(pending) >= _HISTORY_PENDING:
+                flush()
+                # Free a whole transport batch, not one slot: one-at-a-time draining would turn
+                # every subsequent submission back into a single-item process message.
+                for _ in range(min(_HISTORY_BATCH_SIZE, len(pending))):
+                    yield from receive(*pending.popleft())
+        flush()
+        while pending:
+            yield from receive(*pending.popleft())
+    finally:
+        try:
+            try:
+                flush()
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
+        finally:
+            if owned and archive is not None:
+                archive.close()
 
 
-def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool) -> None:
+def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool, *, original=False, _history=_UNSET,
+              accounting=None) -> None:
+    """Count tools from SQL JSON or existing copy-message dicts without encoding dicts just to parse them."""
     counts, where, agents = collections.Counter(), collections.defaultdict(set), collections.defaultdict(collections.Counter)
-    for sid in admitted:
-        if sid.startswith("cc-"):
-            rows = [(data,) for mtype, _, data in claude_rows(sid) if mtype == "assistant"]
-        else:
-            rows = con.execute("select data from session_message where session_id=? and type='assistant'", (sid,))
-        for (data,) in rows:
-            for c in json.loads(data).get("content") or []:
-                if c.get("type") == "tool":
-                    n = c.get("name") or "?"
-                    counts[n] += 1; where[n].add(sid); agents[n][admitted[sid]["agent"]] += 1
-    print(f"Tool calls across {len(admitted)} session(s):\n")
+    accounting = accounting if accounting is not None else _accounting()
+    for sid, _, mtype, _, data in messages(con, list(admitted), None, admitted=admitted, original=original,
+                                          _history=_history, accounting=accounting, _decoded=True):
+        if mtype != 'assistant':
+            continue
+        decoded = data if isinstance(data, dict) else json.loads(data)
+        for c in decoded.get("content") or []:
+            if c.get("type") == "tool":
+                n = c.get("name") or "?"
+                counts[n] += 1; where[n].add(sid); agents[n][admitted[sid]["agent"]] += 1
+    copies = accounting['copies']
+    print(f"Tool calls across {sum(copies.values())} session(s) ({copies['live']} live, {copies['History']} History, "
+          f"{copies['full original']} full original):\n")
     for n, k in counts.most_common():
         line = f"  {n:38} {k:7} calls in {len(where[n]):4} sessions"
         if by_agent:
@@ -206,9 +385,12 @@ def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool
         print(line)
     if not counts:
         print("  (none)")
+    copy_notes(accounting)
 
 
-def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argparse.Namespace) -> None:
+def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argparse.Namespace, *, _history=_UNSET,
+               accounting=None) -> None:
+    """Render fields and stable indexes from existing dicts or narrowed SQL JSON, retaining escaped tool names."""
     rx = matcher(args)
     tool = args.tool
     prefilter = None
@@ -217,12 +399,17 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
         if prefilter is not None and json.dumps(args.grep)[1:-1].lower() != prefilter:
             prefilter = None   # characters JSON escapes (quotes, newlines, non-ASCII) would not match the raw row
     if tool and prefilter is None and rx is None:
-        prefilter = f'"name":"{tool.lower()}"'
+        encoded_tool = json.dumps(tool).lower()
+        if '\\u' not in encoded_tool:
+            prefilter = '"name":' + encoded_tool
     order = sorted(admitted, key=lambda s: admitted[s]["created"] or 0)
     total, shown_sessions, per = 0, 0, collections.Counter()
     current = None
-    for sid, pos, mtype, created, raw in messages(con, order, prefilter):
-        data = json.loads(raw)
+    stopped = False
+    accounting = accounting if accounting is not None else _accounting()
+    for sid, pos, mtype, created, raw in messages(con, order, prefilter, admitted=admitted,
+            original=getattr(args, 'original', False), _history=_history, accounting=accounting, _decoded=True):
+        data = raw if isinstance(raw, dict) else json.loads(raw)
         for label, text in fields(mtype, data):
             if tool and not label.startswith(f"tool:{tool} "):
                 continue
@@ -239,26 +426,35 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
                 per[sid] += 1
                 continue
             if total >= args.max_hits:
-                print(f"\n… stopped at --max-hits {args.max_hits}; narrow with --program / --since / --tool, or raise it.")
-                return
+                stopped = True
+                continue
             if current != sid:
                 if current is not None:
-                    footer(current, per[current], args)
+                    footer(current, per[current], args, admitted[current]['copy'])
                 s = admitted[sid]
                 kind = ("Claude Code" + (f" ← {s['parent'][:11]}" if s["parent"] else "")) if s.get("claude") else \
                     "child" if s["parent"] else "top-level"
-                print(f"\n▶ {sid} · {s['title'][:90]} · {s['agent'] or '?'} · {kind} · {day(s['created'])}")
+                print(f"\n▶ {sid} · {s['title'][:90]} · {s['agent'] or '?'} · {kind} · {day(s['created'])} · {s['copy']}")
+                if s['copy_label'] != s['copy']:
+                    print(f"   copy: {s['copy_label']}")
                 current = sid; shown_sessions += 1
-            print(f"   #{pos} {day(created)[11:]} [{mtype}/{label}] {hit}")
+            from oc_client import who
+            role = who({**data, 'type': mtype}) if mtype == 'user' else mtype
+            print(f"   #{pos} {day(created)[11:]} [{role}/{label}] {hit}")
             per[sid] += 1; total += 1
     if current is not None:
-        footer(current, per[current], args)
-    print(f"\n{total} hit(s) shown in {shown_sessions} session(s), out of {len(admitted)} session(s) searched.")
+        footer(current, per[current], args, admitted[current]['copy'])
+    if stopped:
+        print(f"\n… stopped at --max-hits {args.max_hits}; narrow with --program / --since / --tool, or raise it.")
+    copies = accounting['copies']
+    print(f"\n{total} hit(s) shown in {shown_sessions} session(s), out of {sum(copies.values())} session(s) searched: "
+          f"{copies['live']} live, {copies['History']} History, {copies['full original']} full original.")
+    copy_notes(accounting)
 
 
-def footer(sid: str, hits: int, args: argparse.Namespace) -> None:
+def footer(sid: str, hits: int, args: argparse.Namespace, copy='live') -> None:
     more = f" (+{hits - args.per_session} more in this session)" if hits > args.per_session else ""
-    print(f"   ⇒ oc.sh peek --sid {sid} --at N{more}")
+    print(f"   ⇒ oc.sh peek --sid {sid} --at N" + (' --original' if copy == 'full original' else '') + more)
 
 
 # @beacon[
@@ -266,9 +462,10 @@ def footer(sid: str, hits: int, args: argparse.Namespace) -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search every session at once (text, reasoning, tool inputs and outputs) or count tool calls: OpenCode's from its database, Claude Code's from the host list and native transcripts (oc_claude_view), read-only; re-runs itself in WSL from Windows. Manager-Session-146.,
+#   comment=Search live and History-only main conversations with id-prefix metadata narrowing and one read snapshot per SQLite store. Large literal History workloads batch bounded transport to transient workers through the shared router and decoder; smaller workloads avoid process startup without skipping reads. SQLite stays on the reader and outputs/failures stay ordered. Every body is fully validated and --original stays synchronous. No restore or persistent store index or cache.,
 # ]
 def main() -> int:
+    """Search admitted sessions in one read snapshot per SQLite store, with complete copy accounting."""
     ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database) and Claude Code (the host's transcripts); read-only.")
     ap.add_argument("--grep", help="text to find in messages: text, reasoning, tool inputs and outputs, user/system")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")
@@ -280,7 +477,8 @@ def main() -> int:
     ap.add_argument("--title", help="sessions whose title contains this text")
     ap.add_argument("--agent", help="sessions run as this agent (conductor = a conductor since Manager-Session-149, build before it; manager = a Manager Session)")
     ap.add_argument("--since", help="sessions active in the last 30m / 6h / 7d")
-    ap.add_argument("--sid", help="one session id, or a unique prefix (ses_… or cc-…)")
+    ap.add_argument("--sid", help="session id/prefix (ses_… or cc-…), or History key opencode:ses_… / claude:cc-…")
+    ap.add_argument('--original', action='store_true', help='live first, otherwise one verified full original read per admitted conversation before History (about 0.1–0.25 s each)')
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--claude-only", action="store_true", help="search only Claude Code sessions (cc-…)")
     only.add_argument("--opencode-only", action="store_true", help="search only OpenCode sessions (ses_…)")
@@ -294,18 +492,54 @@ def main() -> int:
         return rerun_in_wsl()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    con = connect()
-    admitted = {} if args.claude_only or (args.sid or "").startswith("cc-") else sessions(con, args)
-    if not args.opencode_only and not (args.sid or "").startswith("ses_"):
-        admitted.update(claude_sessions(args))
-    if not admitted:
-        print("No session matches those filters.")
-        return 1
-    if args.tools:
-        cmd_tools(con, admitted, args.by_agent)
-    else:
-        cmd_search(con, admitted, args)
-    return 0
+    if args.sid and args.sid.startswith(('claude:', 'opencode:')):
+        args.sid = args.sid.split(':', 1)[1]
+    con = None
+    archive = None
+    accounting = _accounting()
+    try:
+        if not args.claude_only:
+            con = connect()
+            con.execute('BEGIN')  # One snapshot avoids per-session lock/pager reopening as well as admission/body drift.
+        live_ids = {r[0] for r in con.execute('SELECT id FROM session_v2')} if con else set()
+        admitted = {} if args.claude_only or (args.sid or '').startswith('cc-') else sessions(con, args)
+        if not args.opencode_only and not (args.sid or '').startswith('ses_'):
+            admitted.update(claude_sessions(args, _live_ids=live_ids))
+        import oc_history as history
+        import oc_history_settings
+        from oc_claude_view import archived_sessions
+        settings = oc_history_settings.load()
+        try:
+            archive = history.open_archive(settings.archive_path, readonly=True)
+            if archive is None:
+                raise RuntimeError(f"History's database is missing at {settings.archive_path}")
+            archive.execute('BEGIN')
+            since = since_ms(args.since) if args.since else None
+            for session in archived_sessions(live_ids, _history=archive, _settings=settings,
+                                             _sid=args.sid or None, _prefix=True):
+                sid = session['id']
+                if (args.claude_only or (args.sid or '').startswith('cc-')) and not sid.startswith('cc-'):
+                    continue
+                if (args.opencode_only or (args.sid or '').startswith('ses_')) and sid.startswith('cc-'):
+                    continue
+                if admits(session, args, since):
+                    admitted[sid] = session_info(session)
+        except Exception as error:
+            accounting['history_error'] = str(error)
+        if not admitted:
+            print('No session matches those filters.')
+            copy_notes(accounting)
+            return 1
+        if args.tools:
+            cmd_tools(con, admitted, args.by_agent, original=args.original, _history=archive, accounting=accounting)
+        else:
+            cmd_search(con, admitted, args, _history=archive, accounting=accounting)
+        return 0
+    finally:
+        if archive is not None:
+            archive.close()
+        if con is not None:
+            con.close()
 
 
 if __name__ == "__main__":

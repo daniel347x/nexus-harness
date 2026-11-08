@@ -170,6 +170,24 @@ def test_done_defaults_owed_none_and_full_requires_state():
         pc.replace_parts(parts(), result='Not yet stopped', by='C', at=AT, state_seen={'value': 'running'})
 
 
+def test_explicit_running_is_progress_and_inferred_running_still_refuses():
+    progress = pc.replace_parts(parts(), result='Still going.', state='running', by='Conductor -001', at=AT + 120)
+    assert progress['result']['state'] == 'running' and progress['result']['text'] == 'Still going.'
+    assert progress['owed']['items'] == []
+    note = pc.render_note(progress).replace(' · running', ' · Running')
+    assert '· Running' in note and pc.parse_note(note)['result']['state'] == 'running'
+    kept = pc.replace_parts(parts(result='Ask', state='halted', owed='Dan: answer — Which?'),
+                            result='Quota recovered.', state='running', by='C', at=AT + 180)
+    assert kept['result']['state'] == 'running' and kept['owed']['items'] == ['Dan: answer — Which?']
+    cleared = pc.replace_parts(kept, result='Quota recovered.', state='running', owed='none', by='C', at=AT + 181)
+    assert cleared['owed']['items'] == []
+    overridden = pc.replace_parts(parts(), result='Still going.', state='running', by='C', at=AT,
+                                 state_seen={'value': 'halted', 'question': 'Which?'})
+    assert overridden['result']['state'] == 'running' and overridden['owed']['items'] == []
+    with pytest.raises(ValueError, match='Result needs'):
+        pc.replace_parts(parts(), result='Not yet stopped', by='C', at=AT, state_seen={'value': 'running'})
+
+
 @pytest.mark.parametrize('key', ['purpose', 'result', 'owed'])
 def test_limits_per_part(key):
     def change(n):
@@ -230,6 +248,24 @@ def test_done_and_halted_outrank_liveness(live):
     kwargs = {'live': live, 'quiet_since': 0, 'sealed': False, 'mark': None}
     assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
     assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
+
+
+@pytest.mark.parametrize('live', [True, False, None])
+def test_current_running_result_is_progress_not_a_stop(live):
+    kwargs = {'live': live, 'quiet_since': 0, 'sealed': False, 'mark': None}
+    card = card_for_group(**parts(result='Still going.', state='running'))
+    # A running Result is progress, not a verdict: quiet past the grace it is stuck, as with no Result.
+    assert pc.group(card, **kwargs) == (('needs_you', 'stuck') if live is False else ('running', 'running'))
+    assert pc.group(card, **{**kwargs, 'quiet_since': None}) == ('running', 'running')
+    assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
+    assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
+    owed = card_for_group(**parts(result='Still going.', state='running', owed='Dan: review'))
+    assert pc.group(owed, **kwargs) == ('needs_you', 'owed')
+    assert pc.group(card, **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
+    assert pc.group(card, **{**kwargs, 'sealed': True}) == ('forgettable', 'sealed completed')
+    superseded = card_for_group(**parts(result='Still going.', state='running'), resumed_at=AT + 61)
+    assert pc.group(superseded, live=live, quiet_since=None, sealed=False, mark=None) == (
+        'running', 'resumed; previous Result superseded')
 
 
 def test_group_precedence_seal_owed_keep_question_and_no_card():
@@ -632,6 +668,56 @@ def test_c4_previous_card_is_read_strictly(tmp_path, monkeypatch, operation, pro
         change()
         saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
         assert len(saved) == 1 and saved[0].read_bytes() == before
+
+
+@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
+def test_c5_strict_load_preserve_copy_failure_propagates_and_display_stays_fail_soft(tmp_path, copy_error):
+    cards, wf = store(tmp_path), Workflowy()
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    path = cards.folder / f'{CORE}.json'
+    path.write_bytes(b'{broken')
+    before = path.read_bytes()
+    assert cards.load(CORE) is None  # Display fails soft and never copies.
+    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    read_bytes = Path.read_bytes
+
+    def refuse(self, *args, **kwargs):
+        if self == path:
+            raise copy_error('copy denied')
+        return read_bytes(self, *args, **kwargs)
+
+    with patch.object(Path, 'read_bytes', refuse):
+        with pytest.raises(copy_error, match='copy denied'):
+            cards.load(CORE, strict=True)
+    assert read_bytes(path) == before
+    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    assert cards.load(CORE, strict=True) is None  # The opposite control copies the exact bytes.
+    saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+    assert len(saved) == 1 and saved[0].read_bytes() == before
+
+
+@pytest.mark.parametrize('operation', ['write', 'sync', 'resume'])
+@pytest.mark.parametrize('copy_error', [PermissionError, FileNotFoundError])
+def test_c6_preserve_copy_failure_propagates_through_mutations(tmp_path, monkeypatch, operation, copy_error):
+    cards, wf = store(tmp_path), Workflowy()
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    path = cards.folder / f'{CORE}.json'
+    path.write_bytes(b'{broken')
+    before = path.read_bytes()
+    change = {'write': lambda: run(cards.write(wf, ROOT, by='M', purpose='Changed')),
+              'sync': lambda: run(cards.sync(wf, ROOT)), 'resume': lambda: cards.resume(ROOT)}[operation]
+    read_bytes = Path.read_bytes
+
+    def refuse(self, *args, **kwargs):
+        if self == path:
+            raise copy_error('copy denied')
+        return read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_bytes', refuse)
+    with pytest.raises(copy_error, match='copy denied'):
+        change()
+    assert read_bytes(path) == before
+    assert not list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
 
 
 def test_stopped_seal_is_dans_answer_and_completed_string_equals_true():

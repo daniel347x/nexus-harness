@@ -3569,15 +3569,18 @@ def _socket_quota() -> str | None:
 #   id=oc-seat@socket_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Socket doorbell chooses its existing session/subagent/note owner under one absolute observer recovery budget including initial metadata and handover; expiry is UNKNOWN with rearm never completion; restore the context on every exit.,
+#   comment=Recognizes a typed boom run before native-session routing, then keeps the existing session/subagent/note owners under one absolute observer recovery budget including initial metadata and handover; expiry is UNKNOWN with rearm, never completion.,
 # ]
 def socket_wait(socket: str, max_s: int, superseded=None) -> int:
-    """Use one absolute recovery budget from setup through watch/recheck, never an execution timeout."""
+    """Typed boom publication first, then the established socket cases under one absolute observer recovery budget."""
     from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, current_observation_budget,
                                       observer_recovery_budget)
     budget = current_observation_budget() or ObservationBudget(time.monotonic() + max_s, clock=time.monotonic)
-    label = socket = oc_socket_wait.canonical(socket)
+    label = socket = oc_socket_wait.canonical(socket)        # `ap:JOB`, `[ap:job]` … all match the sessions' `[ap:JOB]`
     with observer_recovery_budget(budget):
+        typed = oc_socket_wait.boom_wait(socket, budget.remaining(), superseded=superseded, hint=SEAT_HINT)
+        if typed is not None:
+            return typed
         listing = _socket_sessions(label) if budget.remaining() > 0 else ([], False, {}, None)
         picked = (_socket_pick(label, socket, listing, max(0, int(budget.remaining())), superseded)
                   if budget.remaining() > 0 else None)

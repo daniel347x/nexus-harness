@@ -1,44 +1,33 @@
-// Verbatim v2.0.24 excerpts, e7a34f09; unrelated declarations elided.
-      const recovering = <A, E extends Error>(
-        name: ServerName,
-        entry: ServerEntry,
-        connection: McpClient.Connection,
-        run: (connection: McpClient.Connection) => Effect.Effect<A, E>,
-      ) =>
-        run(connection).pipe(
-          Effect.catchIf(
-            // The client module is loaded lazily, so match the tagged error by tag rather than class.
-            (error) => "_tag" in error && error._tag === "MCP.SessionExpiredError",
-            (error) =>
-              recover(name, entry, connection).pipe(
-                Effect.flatMap(() => (entry.client ? run(entry.client) : Effect.fail(error))),
-              ),
-          ),
-        )
-
-      const loadCatalog = (name: ServerName, entry: ServerEntry, connection: McpClient.Connection) =>
-
+// ── excerpt · packages/core/src/mcp/index.ts lines 209–209 · upstream v2.2.6 dc2ffcf ──
+      const fetch = yield* FetchHttpClient.Fetch
+// ── excerpt · packages/core/src/mcp/index.ts lines 273–273 · upstream v2.2.6 dc2ffcf ──
+                    Effect.provideService(FetchHttpClient.Fetch, fetch),
+// ── excerpt · packages/core/src/mcp/index.ts lines 810–837 · upstream v2.2.6 dc2ffcf ──
         callTool: Effect.fn("MCP.callTool")(function* (input) {
-          const target = yield* requireServer(input.server)
-          yield* target.entry.startup.await
-          if (!target.entry.client)
-            return yield* new ToolCallError({
-              server: target.name,
-              tool: input.name,
-              message: unavailable(target.name, target.entry.status),
-            })
-          const result = yield* recovering(target.name, target.entry, target.entry.client, (connection) =>
-            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID }),
-          ).pipe(
+          const server = ServerName.make(input.server)
+          const call = (connection: McpClient.Connection) =>
+            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })
+          const failed = (owner: string) =>
             Effect.mapError(
-              (error) =>
+              (error: Error) =>
                 new ToolCallError({
-                  server: target.name,
+                  server,
                   tool: input.name,
-                  message: `MCP tool "${input.name}" on server "${target.name}" failed: ${error.message}`,
+                  message: `MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`,
                 }),
-            ),
-          )
-          return { ...result, server: target.name, tool: input.name }
+            )
+          // An attached client owns the tools it lists, even when a configured server shares its name, and
+          // owns its name outright when no configured server has it.
+          const client = attached.get(server)?.at(-1)
+          if (client && (client.tools.some((tool) => tool.name === input.name) || !entries.has(server)))
+            return yield* call(client.client).pipe(failed("client"))
+          const target = yield* connected(server)
+          if (!target.client)
+            return yield* new ToolCallError({
+              server,
+              tool: input.name,
+              message: unavailable(server, target.entry.status),
+            })
+          return yield* target.entry.connection.recovering(target.client, call).pipe(failed("server"))
         }),
         instructions: Effect.fn("MCP.instructions")(function* () {

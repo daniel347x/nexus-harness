@@ -12,6 +12,7 @@ carries each root's card: its root, how deep its inner history goes, where it st
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import re
@@ -161,10 +162,10 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; accepts 16000-character notes and keeps every noted root independently of recent display limits, preserving histories/cursors/use order. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only (with a key, also that root's whole inner history, changing nothing: what a saved view's ★ copies) and never waits for the daemon.,
+#   comment=One Library Recent-roots store with a WSL flock and verified damaged-root preservation before mutations. Optional locked snapshots carry list and revision together for the marks facade; aliases keep their shapes. Notes accept 16000 characters and every noted root stays beyond recent limits. describe resolves metadata outside locks then strictly merges current identities without resurrecting removals; GET never waits for the daemon.,
 # ]
 class ViewRoots:
-    """Library roots and display limit; thread + WSL locks protect notes and strict verified mutations."""
+    """Library roots and notes; the existing thread + WSL locks also own marks-facade snapshots."""
 
     def __init__(self, path=None, lock_path=None, clock=time.time):
         settings = oc_history_settings.load() if path is None or lock_path is None else None
@@ -174,21 +175,24 @@ class ViewRoots:
         self.lock = threading.Lock()
         self._cache, self._stamp = None, None
 
-    def _read(self, strict=False):
+    def _read(self, strict=False, *, checked=False):
+        """Cached legacy display, strict mutation, or a fresh checked GET that never preserves damaged bytes."""
         try:
             stat = self.path.stat()
         except OSError as error:
-            if strict and not isinstance(error, FileNotFoundError):
+            if (strict or checked) and not isinstance(error, FileNotFoundError):
                 raise
             self._cache, self._stamp = {'limit': DEFAULT_LIMIT, 'roots': []}, None
             return self._cache
         stamp = (stat.st_mtime_ns, stat.st_size)
-        if strict or stamp != self._stamp or self._cache is None:
+        if strict or checked or stamp != self._stamp or self._cache is None:
             data = {'limit': DEFAULT_LIMIT, 'roots': []}
             state, raw, error = mark_files.read_document(self.path)
+            if checked and state != 'absent' and not (state == 'ok' and isinstance(raw, dict)):
+                raise OSError(f'view-roots cannot be read ({state}): {error or "not a JSON object"}')
             if strict and state == 'unreadable':
                 raise error
-            if strict and state == 'unparseable':
+            if strict and state != 'absent' and not (state == 'ok' and isinstance(raw, dict)):
                 mark_files.preserve_unreadable(self.path)
             try:
                 if isinstance(raw, dict):
@@ -225,7 +229,8 @@ class ViewRoots:
         kept = ordered[:data['limit']] + [r for r in ordered[data['limit']:] if r['note']]
         data['roots'] = sorted(kept, key=_used, reverse=True)
 
-    def _reply(self, data, opened=None):
+    def _reply(self, data, opened=None, *, snapshot=False):
+        """Build the alias reply, optionally paired with its file witness while the caller holds both locks."""
         def card(root):
             entries, cursor = root['entries'], root['cursor']
             at = entries[cursor] if cursor else None
@@ -238,30 +243,38 @@ class ViewRoots:
         if opened is not None:
             out['opened'] = {'key': opened['key'], 'entries': copy.deepcopy(opened['entries']), 'cursor': opened['cursor'],
                              'note': opened['note']}
-        return out
+        if not snapshot:
+            return out
+        try:
+            stat = self.path.stat()
+            revision = f'{stat.st_mtime_ns}-{stat.st_size}'
+        except FileNotFoundError:
+            revision = '0'
+        return revision, out
 
-    def read(self, key=None):
+    def read(self, key=None, *, snapshot=False):
         """The list; with a key, also that root's whole inner history as `opened`, changing nothing (no visit, no
-        order): what a saved view's ★ copies. Missing when that root is not listed."""
+        order): what a saved view's ★ copies. snapshot pairs the checked list and revision under both existing locks.
+        Missing when that root is not listed."""
         if key is not None and not (isinstance(key, str) and KEY.fullmatch(key)):
             raise ValueError('a root key is required')
-        with self.lock:
-            data = self._read()
+        with self.lock, mark_files.locked(self.lock_path) if snapshot else nullcontext():
+            data = self._read(checked=snapshot)
             if key is None:
-                return self._reply(data)
+                return self._reply(data, snapshot=snapshot)
             found = next((r for r in data['roots'] if r['key'] == key), None)
             if found is None:
                 raise Missing('that root is no longer in the list')
-            return self._reply(data, found)
+            return self._reply(data, found, snapshot=snapshot)
 
     # @beacon[
     #   id=opc-pane@ViewRoots.describe,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Metadata-only backfill for up to 12 listed roots: snapshot identities under the thread lock, resolve cache/config outside it, then strictly reread under thread + WSL locks and merge only name/description/version through verified publication. Keeps notes/history/use order and never resurrects removals.,
+    #   comment=Metadata-only backfill: snapshot identities, resolve cache/config outside locks, then strictly merge only name/description/version under thread + WSL locks. Keeps notes/history/use order, never resurrects removals and can return the matching revision with its locked reply.,
     # ]
-    def describe(self, args, read_metadata):
-        """Resolve cache-only metadata fail-soft; merge under the WSL flock with a strict fresh read."""
+    def describe(self, args, read_metadata, *, snapshot=False):
+        """Resolve metadata outside locks; strictly merge and optionally capture the reply's revision inside them."""
         if not isinstance(args, dict) or set(args) != {'schemaVersion', 'op', 'keys'} or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1 or args.get('op') != 'describe':
             raise ValueError('describe takes exactly schemaVersion 1, op and keys')
         keys = args['keys']
@@ -299,11 +312,12 @@ class ViewRoots:
             if changed:
                 self._write(data)
                 self._cache, self._stamp = data, None
-            return self._reply(data)
+            return self._reply(data, snapshot=snapshot)
 
-    def apply(self, args):
+    def apply(self, args, *, snapshot=False):
         """One change from a View page: {schemaVersion 1, op, …} → the list (and, for visit/open, that root's whole
         inner history). Notes accept NOTE_MAX characters; every change preserves older noted roots under the same locks.
+        snapshot pairs the list with its locked file witness without changing the alias shape.
         ValueError for a malformed change; Missing when open or note names a root no longer listed."""
         if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
             raise ValueError('a change needs schemaVersion 1')
@@ -373,4 +387,4 @@ class ViewRoots:
                 opened = None  # a visit can outlive its own eviction only by a race too narrow to matter; say nothing
             self._write(data)
             self._cache, self._stamp = data, None
-            return self._reply(data, opened)
+            return self._reply(data, opened, snapshot=snapshot)

@@ -1,11 +1,13 @@
 """round-reads: the sharded read/unread store under U4's discipline, with a scratch Library and WSL lock home only."""
 import scratch_settings  # Must precede every project import.
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -162,6 +164,26 @@ class RoundReadsStore(unittest.TestCase):
         store.write(SESSION, {key('msg_a'): True})
         assert [json.loads(p.read_text())['session'] for p in store.folder.glob('*.unreadable-*')] == [OTHER]
 
+    def test_u03_failed_preservation_keeps_shard_and_since_bytes(self):
+        store = self.store
+        store.write(SESSION, {key('msg_a'): True})
+        read_bytes = Path.read_bytes
+        for path, operation in ((store.path(SESSION), lambda: store.write(SESSION, {key('msg_b'): True})),
+                                (store.since_path, store.since)):
+            original = path.read_bytes()
+            for failure in (PermissionError, FileNotFoundError):
+                path.write_bytes(b'{recoverable words\xff')
+                def denied(target):
+                    if target == path:
+                        raise failure('copy source unavailable')
+                    return read_bytes(target)
+                with self.subTest(path=path.name, failure=failure), mock.patch.object(Path, 'read_bytes', denied):
+                    with self.assertRaises(failure):
+                        operation()
+                assert path.read_bytes() == b'{recoverable words\xff'
+                assert not list(store.folder.glob(path.name + '.unreadable-*'))
+            path.write_bytes(original)
+
     def test_invalid_entries_are_dropped_on_read(self):
         store = self.store
         path = store.path(SESSION)
@@ -228,18 +250,253 @@ class RoundReadsStore(unittest.TestCase):
         assert store.since_path.read_bytes() == before
         assert sorted(p.name for p in store.folder.iterdir()) == ['since.json']
 
-    def test_an_unparseable_since_is_copied_aside_and_written_now(self):
+    def test_an_unknown_damaged_since_stays_unknown_without_recreation(self):
         store = self.store
         store.since_path.parent.mkdir(parents=True)
         for bad in ('{broken', '[]', '{"schemaVersion": 1, "since": "yesterday"}', '{"since": true}'):
             store.since_path.write_text(bad)
             self.clock.now += 1
             fresh = RoundReads(clock=self.clock)
-            assert fresh.since() == self.clock.now
-            assert json.loads(store.since_path.read_text()) == {'schemaVersion': 1, 'since': self.clock.now}
-            copies = list(store.folder.glob('since.json.unreadable-*'))
-            assert [p.read_text() for p in copies] == [bad]
-            copies[0].unlink()  # The copy's name has one-second precision.
+            assert fresh.since() is None
+            assert fresh.read(SESSION)['since'] is None
+            assert store.since_path.read_text() == bad
+            assert not list(store.folder.glob('since.json.unreadable-*'))  # No replacement needs a copy.
+
+    def test_u03_known_since_survives_damage_absence_and_reload(self):
+        store = self.store
+        assert store.since() == 1000.0
+        self.clock.now = 9999.0
+        for damaged in (b'{broken baseline', b'[]', b'{"since":true}', None):
+            if damaged is None:
+                store.since_path.unlink()
+            else:
+                store.since_path.write_bytes(damaged)
+            assert store.since() == 1000.0
+            assert json.loads(store.since_path.read_text())['since'] == 1000.0
+            assert RoundReads(clock=self.clock).since() == 1000.0
+            if damaged is not None:
+                assert damaged in [p.read_bytes() for p in store.folder.glob('since.json.unreadable-*')]
+
+    def test_u03_restart_recovers_earliest_verified_preserved_since(self):
+        store = self.store
+        assert store.since() == 1000.0
+        saved = round_reads.mark_files.preserve_unreadable(store.since_path)
+        assert json.loads(saved.read_bytes())['since'] == 1000.0
+        for suffix, raw in [('old', b'{"since":42}'), ('new', b'{"since":2000}'),
+                            ('broken', b'{'), ('bool', b'{"since":true}'), ('negative', b'{"since":-1}')]:
+            (store.folder / ('since.json.unreadable-' + suffix)).write_bytes(raw)
+        self.clock.now = 9999.0
+        for damaged in (b'{lost baseline', None):
+            if damaged is None:
+                store.since_path.unlink()
+            else:
+                store.since_path.write_bytes(damaged)
+            fresh = RoundReads(clock=self.clock)
+            assert fresh.since() == 42
+            assert fresh.read(SESSION)['since'] == 42
+            assert json.loads(store.since_path.read_text())['since'] == 42
+
+    def test_u03_lost_since_without_evidence_never_uses_recreation_clock(self):
+        store = self.store
+        assert store.since() == 1000.0
+        store.since_path.unlink()
+        fresh = RoundReads(clock=lambda: self.fail('loss must not use the clock'))
+        assert fresh.since() is None  # Existing since.lock distinguishes a prior installation, even without shards.
+        assert fresh.read(SESSION)['since'] is None
+        assert not store.since_path.exists()
+        assert store.since() == 1000.0  # The living owner's last-good evidence can still repair it.
+
+    def test_u03_a_later_valid_baseline_cannot_advance_known_evidence(self):
+        assert self.store.since() == 1000.0
+        later = b'{"schemaVersion":1,"since":9999}\n'
+        self.store.since_path.write_bytes(later)
+        assert self.store.since() == 1000.0
+        assert json.loads(self.store.since_path.read_bytes())['since'] == 1000.0
+        assert [p.read_bytes() for p in self.store.folder.glob('since.json.unreadable-*')] == [later]
+
+    def test_u03_existing_marks_without_baseline_are_honest_unknown_on_restart(self):
+        store = self.store
+        path = store.path(SESSION)
+        path.parent.mkdir(parents=True)
+        reads = {key('msg_old'): {'read': False, 'at': 5}}
+        path.write_text(json.dumps({'session': SESSION, 'reads': reads}))
+        fresh = RoundReads(clock=lambda: self.fail('existing marks are not a first installation'))
+        reply = fresh.read(SESSION)
+        assert reply['since'] is None and reply['reads'] == reads
+        assert not fresh.since_path.exists()
+
+    def test_u03_unreadable_since_keeps_known_evidence_without_replacement(self):
+        store = self.store
+        assert store.since() == 1000.0
+        store.since_path.write_bytes(b'{unreadable changed baseline')
+        read_document = round_reads.mark_files.read_document
+        def denied(path):
+            if path == store.since_path:
+                return 'unreadable', None, PermissionError('baseline unavailable')
+            return read_document(path)
+        with mock.patch.object(round_reads.mark_files, 'read_document', denied):
+            assert store.since() == 1000.0
+            reply = store.write(SESSION, {key('msg_explicit'): False})
+            assert reply['since'] == 1000.0 and reply['reads'][key('msg_explicit')]['read'] is False
+            assert RoundReads(clock=self.clock).since() is None  # No evidence in this new owner's memory or on disk.
+        assert store.since_path.read_bytes() == b'{unreadable changed baseline'
+        assert store.since() == 1000.0
+
+    def test_u03_unreadable_since_recovers_preserved_evidence_without_overwrite(self):
+        store = self.store
+        assert store.since() == 1000.0
+        saved = round_reads.mark_files.preserve_unreadable(store.since_path)
+        fresh = RoundReads(clock=self.clock)
+        read_document = round_reads.mark_files.read_document
+        def denied(path):
+            if path == fresh.since_path:
+                return 'unreadable', None, PermissionError('baseline unavailable')
+            return read_document(path)
+        before = fresh.since_path.read_bytes()
+        with mock.patch.object(round_reads.mark_files, 'read_document', denied):
+            assert fresh.since() == 1000.0
+        assert fresh.since_path.read_bytes() == before
+        saved.unlink()
+        fresh.since_path.unlink()
+        assert fresh.since() == 1000.0  # Recovered evidence became the existing last-good tuple, not another store.
+
+    def test_u03_failed_since_repair_is_io_failure_not_unknown_success(self):
+        store = self.store
+        assert store.since() == 1000.0
+        store.since_path.write_bytes(b'{known damaged baseline')
+        publish = round_reads.mark_files.publish
+        def failed(path, body):
+            if path == store.since_path:
+                raise OSError('baseline publication failed')
+            return publish(path, body)
+        with mock.patch.object(round_reads.mark_files, 'publish', failed):
+            with self.assertRaisesRegex(OSError, 'baseline publication failed'):
+                store.write(SESSION, {key('msg_must_not_publish'): True})
+        assert store.since_path.read_bytes() == b'{known damaged baseline'
+        assert not store.path(SESSION).exists()
+        assert [p.read_bytes() for p in store.folder.glob('since.json.unreadable-*')] == [b'{known damaged baseline']
+        assert store.since() == 1000.0
+
+    def test_u03_failed_first_baseline_publication_is_not_success(self):
+        with mock.patch.object(round_reads.mark_files, 'publish', side_effect=OSError('baseline publication failed')):
+            with self.assertRaisesRegex(OSError, 'baseline publication failed'):
+                self.store.since()
+        assert not self.store.since_path.exists()
+
+    def test_u03_conditional_get_never_hides_a_damaged_shard(self):
+        self.store.write(SESSION, {key('msg_a'): True})
+        self.store.path(SESSION).write_bytes(b'[]')
+        with self.assertRaises(ReadFailure):
+            self.store.read(SESSION, self.store.revision(SESSION))
+
+    def test_u03_snapshot_stat_failure_is_not_a_zero_revision_success(self):
+        store = self.store
+        store.write(SESSION, {key('msg_a'): True})
+        path, stat = store.path(SESSION), Path.stat
+        def denied(target, *args, **kwargs):
+            if target == path:
+                raise PermissionError('snapshot stat unavailable')
+            return stat(target, *args, **kwargs)
+        with mock.patch.object(Path, 'stat', denied):
+            with self.assertRaises(PermissionError):
+                store.read(SESSION)
+            with self.assertRaises(PermissionError):
+                store.write(SESSION, {key('msg_b'): True})
+        assert set(json.loads(path.read_bytes())['reads']) == {key('msg_a'), key('msg_b')}
+
+    def test_u03_write_reply_uses_one_locked_committed_snapshot(self):
+        """Writer B starts inside A's publication; it finishes at A's last flock release, before A returns."""
+        store = self.store
+        store.since()
+        other = RoundReads(clock=lambda: 2000.0)
+        path = store.path(SESSION)
+        locked, publish = round_reads.mark_files.locked, round_reads.mark_files.publish
+        main, depth, started, done, failures, snapshots = threading.get_ident(), [0], [False], threading.Event(), [], []
+        def second():
+            try:
+                with round_reads.mark_files.locked(other.lock_dir / 'since.lock'):
+                    round_reads.mark_files.publish(other.since_path, b'{"schemaVersion":1,"since":42}\n')
+                other.write(SESSION, {key('msg_b'): False})
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+        worker = threading.Thread(target=second)
+        @contextmanager
+        def scheduled(lock):
+            if threading.get_ident() != main:
+                with locked(lock):
+                    yield
+                return
+            with locked(lock):
+                depth[0] += 1
+                try:
+                    yield
+                finally:
+                    depth[0] -= 1
+            if started[0] and depth[0] == 0:
+                assert done.wait(3), 'second writer could not finish after A released its flocks'
+        def publishing(target, body):
+            publish(target, body)
+            if target == path and threading.get_ident() == main:
+                snapshots.append((store.revision(SESSION), json.loads(path.read_bytes())))
+                if not started[0]:
+                    started[0] = True
+                    worker.start()
+        with mock.patch.object(round_reads.mark_files, 'locked', scheduled), mock.patch.object(round_reads.mark_files, 'publish', publishing):
+            reply = store.write(SESSION, {key('msg_a'): True})
+        worker.join(3)
+        assert done.is_set() and not failures
+        revision, document = snapshots[0]
+        assert reply['revision'] == revision and reply['reads'] == document['reads']
+        assert reply['since'] == 1000.0
+        final = store.read(SESSION)
+        assert final['revision'] != revision and set(final['reads']) == {key('msg_a'), key('msg_b')}
+        assert final['since'] == 42
+
+    def test_u03_get_revision_and_entries_share_the_same_locked_read(self):
+        store = self.store
+        first = store.write(SESSION, {key('msg_a'): True})
+        other = RoundReads(clock=lambda: 2000.0)
+        path = store.path(SESSION)
+        locked, read_document = round_reads.mark_files.locked, round_reads.mark_files.read_document
+        main, depth, started, done, failures = threading.get_ident(), [0], [False], threading.Event(), []
+        def second():
+            try:
+                other.write(SESSION, {key('msg_b'): False})
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+        worker = threading.Thread(target=second)
+        @contextmanager
+        def scheduled(lock):
+            if threading.get_ident() != main:
+                with locked(lock):
+                    yield
+                return
+            with locked(lock):
+                depth[0] += 1
+                try:
+                    yield
+                finally:
+                    depth[0] -= 1
+            if started[0] and depth[0] == 0:
+                assert done.wait(3)
+        def reading(target):
+            if target == path and threading.get_ident() == main and not started[0]:
+                started[0] = True
+                worker.start()
+                if depth[0] == 0:  # Old GET had already taken its revision, with no flock left around the read.
+                    assert done.wait(3)
+            return read_document(target)
+        with mock.patch.object(round_reads.mark_files, 'locked', scheduled), mock.patch.object(round_reads.mark_files, 'read_document', reading):
+            reply = store.read(SESSION)
+        worker.join(3)
+        assert done.is_set() and not failures
+        assert reply == first
+        final = store.read(SESSION)
+        assert final['revision'] != reply['revision'] and key('msg_b') in final['reads']
 
     def test_the_revision_follows_the_shard_and_since(self):
         store = self.store

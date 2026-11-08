@@ -15,26 +15,26 @@ const event = (value, tool = "workflowy_node") => ({ tool, input: value, session
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const original = "The scheduleddesktop check is stilltoverify."
 const fixed = "The scheduled desktop check is still to verify."
-const replacements = [{ field: 0, run: "scheduleddesktop", spaced: "scheduled desktop" },
-  { field: 0, run: "stilltoverify", spaced: "still to verify" }]
+// The whole-field gate, simulated: ASCII spaces added and nothing else, else the original.
+const spacesOnly = (before, after) => typeof after === "string" && after.replaceAll(" ", "") === before.replaceAll(" ", "")
 
 async function fixture(options = {}) {
-  const toolHooks = {}, sessionHooks = {}, alerts = [], calls = [], warnings = []
+  const toolHooks = {}, sessionHooks = {}, alerts = [], calls = [], warnings = [], gated = []
   const ctx = {
     session: { hook: async (name, callback) => { sessionHooks[name] = callback },
       context: async () => ({ data: [{ id: "msg_one", model: { providerID: "openai", id: "gpt-6.1-sol-fast" } }] }) },
     tool: { hook: async (name, callback) => { toolHooks[name] = callback } },
   }
-  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: JSON.stringify(replacements) } }
+  const generate = async (prompt, signal) => { calls.push({ prompt, signal }); return options.generate ? options.generate(prompt, signal) : { text: fixed } }
   await setupSafeguard(ctx, {
     cleanup: false, // Tap-only fixtures stay explicit; cleanup cases opt in below.
-    bridge: async (request) => "replacements" in request
-      ? { valid: Array.isArray(request.replacements) && (!request.replacements.length || JSON.stringify(request.replacements) === JSON.stringify(replacements)),
-          texts: request.replacements.length ? [fixed] : request.texts }
+    bridge: async (request) => "full" in request
+      ? (gated.push(request.full), { results: request.full.map(([before, after]) =>
+          spacesOnly(before, after) ? { valid: true, text: after } : { valid: false, text: before }) })
       : { results: request.texts.map((text) => ({ triggered: text.includes("scheduleddesktop"), excerpt: text })) },
     alert: async (payload) => { alerts.push(payload) }, warn: (message) => warnings.push(message), decisions: new Map(), ...options, generate,
   })
-  return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, ctx }
+  return { before: toolHooks["execute.before"], after: toolHooks["execute.after"], model: sessionHooks["model.request"], alerts, calls, warnings, gated, ctx }
 }
 
 test("one optional default export; permanent tap and live-qualified cleanup on", () => {
@@ -145,7 +145,7 @@ test("hot-load exact-message model fallback and labelled test routing", async ()
   assert.equal(f.alerts[0].model.id, "gpt-6.1-sol-fast")
 })
 
-test("cleanup is one stateless exact-model call, validated before execution substitution", async () => {
+test("cleanup is one stateless whole-field call per detected field, gated before execution substitution", async () => {
   const f = await fixture({ cleanup: true })
   const value = input("append_note", { text: original, node_handle: "target", separator: "EXACT", _nexus: { invocation_id: "key" } })
   const e = event(value)
@@ -155,15 +155,32 @@ test("cleanup is one stateless exact-model call, validated before execution subs
   assert.equal(e.input.params.separator, "EXACT")
   assert.deepEqual(e.input.params._nexus, { invocation_id: "key" })
   assert.equal(f.calls.length, 1)
-  assert.ok(f.calls[0].prompt.includes(original))
-  assert.ok(f.calls[0].prompt.includes('"field":0'))
-    assert.ok(CLEANUP_INSTRUCTION.includes("never rewritten fields"))
-    assert.ok(CLEANUP_INSTRUCTION.includes("one rejected entry does not discard valid entries"))
+  const prompt = JSON.parse(f.calls[0].prompt)
+  assert.equal(prompt.field, original)
+  assert.equal(prompt.field_type, "text")
+  assert.deepEqual(f.gated, [[[original, fixed]]], "the answer goes through the whole-field gate")
+  assert.ok(CLEANUP_INSTRUCTION.includes("Return the COMPLETE repaired field"))
+  assert.equal(CLEANUP_MODEL.id, "gpt-6.1-sol")
   assert.equal(f.alerts.length, 1)
 })
 
-test("false alarms return an empty replacement list and leave original arguments byte exact", async () => {
-  const f = await fixture({ cleanup: true, generate: async () => ({ text: "[]" }) })
+test("only detected fields are sent, each on its own and all at once", async () => {
+  let open = 0, peak = 0
+  const f = await fixture({ cleanup: true, generate: async (prompt) => {
+    open++; peak = Math.max(peak, open); await tick(); open--
+    return { text: JSON.parse(prompt).field.replace("scheduleddesktop", "scheduled desktop") }
+  } })
+  const nodes = [{ name: "Clean title", note: "first scheduleddesktop note" }, { name: "Another", note: "second scheduleddesktop note" }]
+  const e = event(input("point.capture", { parent_handle: "p", nodes }), "workflowy_anchor")
+  await f.before(e)
+  assert.equal(f.calls.length, 2, "two detected notes, never the clean titles")
+  assert.equal(peak, 2, "the repairs run in parallel")
+  assert.deepEqual(e.input.params.nodes.map((node) => node.note), ["first scheduled desktop note", "second scheduled desktop note"])
+  assert.deepEqual(e.input.params.nodes.map((node) => node.name), ["Clean title", "Another"])
+})
+
+test("an unchanged answer is a no-op and leaves original arguments byte exact", async () => {
+  const f = await fixture({ cleanup: true, generate: async () => ({ text: original }) })
   const value = input("append_note", { text: original })
   const e = event(value)
   await f.before(e)
@@ -171,9 +188,9 @@ test("false alarms return an empty replacement list and leave original arguments
   assert.equal(f.calls.length, 1)
 })
 
-test("provider errors, invalid output, validator failures and a deadline all fail open once", async () => {
-  for (const generate of [async () => { throw new Error("Provider refused") }, async () => ({ text: "not JSON" }),
-    async () => ({ text: JSON.stringify(["Changed content"]) }), async () => ({ text: JSON.stringify([{ field: 0, run: "absent", spaced: "ab sent" }]) })]) {
+test("provider errors, changed content and a deadline all fail open once", async () => {
+  for (const generate of [async () => { throw new Error("Provider refused") },
+    async () => ({ text: "The scheduled desktop check is still to verify!" }), async () => ({ text: "```\n" + fixed + "\n```" })]) {
     const f = await fixture({ cleanup: true, generate })
     const value = input("append_note", { text: original }), e = event(value)
     await f.before(e)
@@ -186,7 +203,7 @@ test("provider errors, invalid output, validator failures and a deadline all fai
   await f.before(e)
   assert.equal(e.input, value)
   assert.equal(f.calls[0].signal.aborted, true, "the deadline cancels the provider fetch")
-  finish({ text: JSON.stringify(replacements) }); await tick()
+  finish({ text: fixed }); await tick()
   assert.equal(e.input, value, "a late answer never mutates an already released call")
   assert.equal(f.calls.length, 1)
 })
@@ -244,28 +261,38 @@ test("a fail-open decision is also retained, and hot-load reuse cannot change an
   assert.equal(reloaded.calls.length, 0)
 })
 
-test("real cleanup transport uses the active key, one exact-model POST, no retry and the caller abort signal", async () => {
-  const ctx = { integration: { connection: { active: async (provider) => { assert.equal(provider, "openrouter"); return { id: "active" } },
-    resolve: async (connection) => { assert.equal(connection.id, "active"); return { type: "key", key: "inert-test-key" } } } } }
+test("real cleanup transport uses the active ChatGPT-plan login, one ordinary-Sol Responses POST, no retry and the caller abort signal", async () => {
+  const ctx = { integration: { connection: { active: async (provider) => { assert.equal(provider, "openai"); return { id: "active" } },
+    resolve: async (connection) => { assert.equal(connection.id, "active"); return { type: "oauth", access: "inert-test-token" } } } } }
   const controller = new AbortController()
   let calls = 0
+  const sse = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""))
   const send = async (url, request) => {
     calls++
-    assert.equal(url, "https://openrouter.ai/api/v1/chat/completions")
+    assert.equal(url, "https://api.openai.com/v1/responses")
     assert.equal(request.signal, controller.signal)
-    assert.equal(request.headers.Authorization, "Bearer inert-test-key")
+    assert.equal(request.headers.Authorization, "Bearer inert-test-token")
     const body = JSON.parse(request.body)
-    assert.equal(body.model, CLEANUP_MODEL.id)
-    assert.deepEqual(body.messages, [{ role: "system", content: CLEANUP_INSTRUCTION }, { role: "user", content: "Whole prompt" }])
-    assert.equal(body.response_format, undefined, "no optional schema-routing feature is required")
-    assert.equal(body.reasoning.enabled, false)
-    return Response.json({ choices: [{ message: { content: "[]" } }], usage: { total_tokens: 4 } })
+    assert.equal(body.model, "gpt-6.1-sol", "ordinary Sol, never a Fast tier")
+    assert.equal(body.reasoning.effort, "xhigh")
+    assert.equal(body.instructions, CLEANUP_INSTRUCTION)
+    assert.equal(body.store, false)
+    assert.deepEqual(body.tools, [])
+    assert.equal(body.input[0].content[0].text, "Whole prompt")
+    return sse([{ type: "response.output_text.delta", delta: "Repaired" },
+      { type: "response.completed", response: { status: "completed", usage: { total_tokens: 4 },
+        output: [{ type: "reasoning" }, { type: "message", content: [{ type: "output_text", text: "Repaired field" }] }] } }])
   }
   const result = await cleanupText(ctx, "Whole prompt", controller.signal, send)
-  assert.equal(result.text, "[]")
+  assert.equal(result.text, "Repaired field")
   assert.equal(calls, 1)
   await assert.rejects(() => cleanupText(ctx, "Whole prompt", controller.signal, async () => { calls++; return new Response("", { status: 429 }) }))
   assert.equal(calls, 2, "one failed HTTP call is never retried")
+  await assert.rejects(() => cleanupText(ctx, "Whole prompt", controller.signal,
+    async () => sse([{ type: "response.incomplete", response: { status: "incomplete", output: [] } }])), /incomplete/)
+  const keyOnly = { integration: { connection: { active: async () => ({ id: "a" }), resolve: async () => ({ type: "key", key: "k" }) } } }
+  await assert.rejects(() => cleanupText(keyOnly, "Whole prompt", controller.signal, send), /ChatGPT-plan login/)
+  assert.equal(calls, 2, "no request without the plan login")
 })
 
 test("actual Python bridge and validator, with Unicode offsets and fenced YAML", async () => {
@@ -295,6 +322,20 @@ test("actual Python bridge and validator, with Unicode offsets and fenced YAML",
     assert.equal(protectedOnly.valid, true)
     assert.equal(protectedOnly.texts[0], "`scheduleddesktop`")
     assert.equal(protectedOnly.dropped.length, 1)
+    // The whole-field gate: spaces only, kept in prose, dropped inside hard atoms.
+    const gate = run({ full: [
+      [before, before.replaceAll("scheduleddesktop", "scheduled desktop")],
+      ["see [ap:ABC123] now", "see [ap:ABC 123] now"],
+      ["Plain text", "Plain text!"],
+      ["Plain text\n", "Plain text"],
+    ] }).results
+    assert.equal(gate[0].valid, true)
+    assert.equal(gate[0].text, before.replaceAll("scheduleddesktop", "scheduled desktop"))
+    assert.equal(gate[1].valid, true)
+    assert.equal(gate[1].text, "see [ap:ABC123] now", "a space inside a handle is dropped")
+    assert.equal(gate[1].dropped, 1)
+    assert.deepEqual([gate[2].valid, gate[2].text], [false, "Plain text"], "any non-space change refuses the repair")
+    assert.deepEqual([gate[3].valid, gate[3].text], [false, "Plain text\n"], "a lost newline refuses the repair")
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -310,9 +351,6 @@ test("the real invocation transport sends the validated payload and keeps it acr
       { input: JSON.stringify(payload), encoding: "utf8", timeout: 5000 }))
     const bad = "The check ran at20:51:35 on main2fad9b4; follow to-do[ap:MC2MWN]."
     const good = "The check ran at 20:51:35 on main 2fad9b4; follow to-do [ap:MC2MWN]."
-    const answer = [{ field: 0, run: "at20:51:35", spaced: "at 20:51:35" },
-      { field: 0, run: "main2fad9b4", spaced: "main 2fad9b4" },
-      { field: 0, run: "to-do[ap:MC2MWN]", spaced: "to-do [ap:MC2MWN]" }]
     for (const capable of [true, false]) for (const stringParams of [false, true]) {
       delete globalThis[stateKey]
       const sent = [], hooks = { "execute.before": [], "execute.after": [] }, decisions = new Map()
@@ -336,7 +374,7 @@ test("the real invocation transport sends the validated payload and keeps it acr
       const capturedFetch = globalThis.fetch
       await capturedFetch(url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize" }) })
       const options = { cleanup: true, bridge, decisions, alert: async () => {}, warn: (message) => warnings.push(message),
-        generate: async () => { calls++; return { text: JSON.stringify(answer) } } }
+        generate: async () => { calls++; return { text: good } } }
       await setupSafeguard(ctx, options)
       const params = { node_handle: "target", text: bad, separator: "EXACT" }
       const raw = input("append_note", stringParams ? JSON.stringify(params) : params)

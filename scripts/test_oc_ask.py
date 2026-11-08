@@ -14,6 +14,8 @@ import oc_claude
 import oc_claude_view
 import oc_seat
 import oc_steer
+from test_oc_copies import copies, EID, SID
+from test_oc_history import archive_env, isolated_settings, oc_error
 
 IDLE = {"execution_id": "cc-1", "role": "worker", "owner": "host", "state": "ready", "generation": 1,
         "native_session_state": "idle", "socket": "[ap:SOCK1]", "agent": "quick-haiku55-high"}
@@ -65,6 +67,7 @@ def test_own_turn_answer_is_the_receipt_result_and_is_recorded(claude, capsys):
     assert claude.sent[0][1].startswith("Dan's question (relayed by Manager-Session-250). A question only:")
     assert claude.recorded[0]["worker_socket"] == "[ap:SOCK1]" and claude.recorded[0]["name"].startswith("💬 Q&A · ")
     assert "17 × 23 = 391." in claude.recorded[0]["body"] and "[ap:QA0001]" in out
+    assert out.splitlines()[0].endswith(' · live') and ' · live · ' in claude.recorded[0]['body']
 
 
 def test_mid_turn_answer_is_the_first_reply_after_delivery_not_the_job_end(claude, capsys):
@@ -193,3 +196,41 @@ def test_a_manager_refusal_names_the_steer_that_asks_one(claude, capsys):
     claude.record = {**IDLE, "role": "Manager"}
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 4 and "oc.sh steer --manager --asks" in out and not claude.sent
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+def test_t10_gone_live_target_is_refused_before_any_send(copies, claude, capsys, monkeypatch, backend):
+    def forbidden(*args, **kwargs):
+        pytest.fail('a gone conversation must not be sent, resumed or restored')
+    for module, name in ((oc_claude, 'follow_up'), (oc_claude, 'steer'), (oc_steer, 'claude_send'),
+                         (oc_ask, 'oc_prompt')):
+        monkeypatch.setattr(module, name, forbidden)
+    claude.record = {**IDLE, 'execution_id': EID, 'archived': {'at': 1790858096789}}
+    monkeypatch.setattr(oc_ask, 'oc_session', lambda sid: (_ for _ in ()).throw(oc_error(404)))
+    code, out = run(capsys, EID if backend == 'claude' else SID, '--file', claude.question)
+    assert code == 4 and 'is no longer live: trimmed on 2026-10-01' in out
+    assert "History's reduced copy remains; full original: none" in out and 'Nothing sent' in out
+    assert 'oc.sh peek --sid' in out and not claude.sent
+
+
+@pytest.mark.parametrize('backend,mid,expected', [('claude', 'input-3', 'second block'),
+                                                ('opencode', 'ask-1', 'answer from History')])
+def test_t10_rewait_after_trim_finds_native_id_and_records_the_copy(copies, claude, capsys, monkeypatch,
+                                                                  backend, mid, expected):
+    claude.record = {**IDLE, 'execution_id': EID, 'archived': {'at': 1790858096789}}
+    claude.asker = {**WORKER, 'socket': '[ap:ASKER1]'}
+    monkeypatch.setattr(oc_ask, 'oc_session', lambda sid: (_ for _ in ()).throw(oc_error(404)))
+    code, out = run(capsys, EID if backend == 'claude' else SID, '--wait-on', mid, '--max', 0)
+    assert code == 0 and expected in out and not claude.sent
+    assert out.splitlines()[0].endswith(" · History's reduced copy (trimmed 2026-10-01)")
+    kept = claude.recorded[0]
+    assert kept['worker_socket'] == '[ap:ASKER1]' and "History's reduced copy (trimmed 2026-10-01)" in kept['body']
+    assert '**Question:**' in kept['body'] and 'uniquely' in kept['body']
+
+
+@pytest.mark.parametrize('mid', ['missing-id', 'notice-1'])
+def test_t10_history_question_missing_or_no_reply_needs_attention(copies, claude, capsys, monkeypatch, mid):
+    monkeypatch.setattr(oc_ask, 'oc_session', lambda sid: (_ for _ in ()).throw(oc_error(404)))
+    code, out = run(capsys, SID, '--wait-on', mid, '--max', 0)
+    assert code == 4 and 'NEEDS ATTENTION' in out and "History's reduced copy" in out
+    assert f'oc.sh peek --sid {SID} --index' in out and not claude.sent

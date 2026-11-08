@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import pytest
 
@@ -62,16 +64,95 @@ def test_mf5_publish_tolerates_fchmod(tmp_path, monkeypatch):
     assert path.read_bytes() == b'{}'
 
 
-def test_mf6_preserve_bytes_name_and_nonblocking_failure(tmp_path, monkeypatch, capsys):
+def test_mf6_preserve_bytes_name_and_io_failure(tmp_path, monkeypatch):
     path = tmp_path / 'marks.json'
     path.write_bytes(b'{broken\xff')
     saved = mark_files.preserve_unreadable(path)
-    assert re.fullmatch(r'marks\.json\.unreadable-\d{8}T\d{6}Z', saved.name)
+    assert re.fullmatch(r'marks\.json\.unreadable-\d{8}T\d{6}Z-[\w-]+', saved.name)
     assert saved.parent == path.parent
     assert saved.read_bytes() == path.read_bytes() == b'{broken\xff'
     monkeypatch.setattr(Path, 'read_bytes', lambda *args: (_ for _ in ()).throw(PermissionError('denied')))
-    assert mark_files.preserve_unreadable(path) is None
-    assert 'Could not preserve' in capsys.readouterr().err
+    with pytest.raises(PermissionError, match='denied'):
+        mark_files.preserve_unreadable(path)
+
+
+def test_u03_preserve_same_second_and_concurrent_copies(tmp_path, monkeypatch):
+    class FrozenDateTime:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 11, 7, 12, 0, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(mark_files, 'datetime', FrozenDateTime)
+    path = tmp_path / 'marks.json'
+    path.write_bytes(b'first damaged words\xff')
+    first = mark_files.preserve_unreadable(path)
+    path.write_bytes(b'second damaged words\xfe')
+    second = mark_files.preserve_unreadable(path)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        copies = list(pool.map(lambda _: mark_files.preserve_unreadable(path), range(16)))
+    assert len(set([first, second, *copies])) == 18
+    assert first.read_bytes() == b'first damaged words\xff'
+    assert all(p.read_bytes() == path.read_bytes() == b'second damaged words\xfe' for p in [second, *copies])
+    assert all('20261107T120000Z' in p.name for p in [first, second, *copies])
+
+
+@pytest.mark.parametrize('fault', ['source', 'allocate', 'write', 'fsync', 'replace', 'readback', 'readback_io'])
+def test_u03_preservation_fault_never_changes_source(tmp_path, monkeypatch, fault):
+    path = tmp_path / 'marks.json'
+    damaged = b'{recoverable words\xff'
+    path.write_bytes(damaged)
+    read_bytes, fdopen = Path.read_bytes, mark_files.os.fdopen
+
+    def denied(*args, **kwargs):
+        raise OSError('injected ' + fault)
+
+    if fault == 'source':
+        monkeypatch.setattr(Path, 'read_bytes', lambda self: denied() if self == path else read_bytes(self))
+    elif fault == 'allocate':
+        monkeypatch.setattr(mark_files.tempfile, 'mkstemp', denied)
+    elif fault == 'write':
+        class BrokenStream:
+            def __init__(self, fd, mode):
+                self.stream = fdopen(fd, mode)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                self.stream.close()
+            def fileno(self):
+                return self.stream.fileno()
+            def write(self, data):
+                self.stream.write(data[:3])
+                denied()
+        monkeypatch.setattr(mark_files.os, 'fdopen', BrokenStream)
+    elif fault in ('fsync', 'replace'):
+        monkeypatch.setattr(mark_files.os, fault, denied)
+    else:
+        monkeypatch.setattr(Path, 'read_bytes', lambda self: read_bytes(self) if self == path else
+                            (denied() if fault == 'readback_io' else b'wrong copy'))
+    with pytest.raises(OSError):
+        mark_files.preserve_unreadable(path)
+    assert read_bytes(path) == damaged
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['marks.json']
+
+
+def test_u03_preservation_uses_verified_publication_and_drvfs_tolerance(tmp_path, monkeypatch):
+    path = tmp_path / 'marks.json'
+    path.write_bytes(b'[]\n')
+    events, fsync, replace = [], os.fsync, os.replace
+    monkeypatch.setattr(os, 'fchmod', lambda *args: (_ for _ in ()).throw(OSError('DrvFs modes')))
+    def synced(fd):
+        events.append('fsync')
+        return fsync(fd)
+    def replaced(source, destination):
+        assert Path(source).parent == path.parent == Path(destination).parent
+        assert Path(source).read_bytes() == b'[]\n'
+        events.append('replace')
+        return replace(source, destination)
+    monkeypatch.setattr(os, 'fsync', synced)
+    monkeypatch.setattr(os, 'replace', replaced)
+    saved = mark_files.preserve_unreadable(path)
+    assert events == ['fsync', 'replace']
+    assert saved.read_bytes() == path.read_bytes() == b'[]\n'
 
 
 def test_mf7_lock_home_and_modes(tmp_path, monkeypatch):

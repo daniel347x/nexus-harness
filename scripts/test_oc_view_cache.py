@@ -1,0 +1,572 @@
+"""Offline cache/cadence tests with fake clocks and owned temporary roots only."""
+from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import oc_view_cache as vc
+
+
+NOW = 1_800_000_000.0
+OLD = NOW - vc.IDLE_SECONDS - 100
+PROGRAM = "01234567-89ab-cdef-0123-456789abcdef"
+CONFIG = {"model": "claude-opus-5-5", "effort": "high", "policy": vc.POLICY}
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    monkeypatch.setattr(vc.time, "time", lambda: NOW)
+
+
+@pytest.fixture
+def cache(tmp_path):
+    return vc.Cache(PROGRAM, tmp_path / "cache", tmp_path / "scratch")
+
+
+def account(*, at=NOW - vc.HOUR, hint=None, mode="summary", configuration=None, **extra):
+    config = deepcopy(CONFIG if configuration is None else configuration)
+    return {"program": PROGRAM, "hint": hint, "mode": mode,
+            "account": {"status": "ready", "text": "FOR\n\nThe story so far.\n\nSTATUS\nReady.",
+                        "at": at, "model": config.get("model"), "effort": config.get("effort"),
+                        "seconds": 3.5, "usage": {"input": 123}},
+            "configuration": config, "cut": {"nodes": ["observed"]},
+            "purposeFingerprint": "purpose-v1", "watermark": {"conductor": 3},
+            "lastFullAt": at, "deltaCount": 0, "estimatedTokens": 100_000,
+            "lastUseAt": at, **extra}
+
+
+def save_account(cache, *, hint=None, mode="summary", **kwargs):
+    key = vc.account_key(cache.program_uuid, hint, mode)
+    cache.save_entry(key, account(hint=hint, mode=mode, **kwargs))
+    return key
+
+
+def packet(*, text="A self-contained gathering.\n", last_use=OLD, **extra):
+    return {"text": text, "at": OLD, "lastUseAt": last_use, "hint": None,
+            "mode": "summary", "policy": vc.POLICY,
+            "sources": [{"handle": "source", "full": True, "hash": "known"}], **extra}
+
+
+def process_start():
+    text = Path(f"/proc/{os.getpid()}/stat").read_text()
+    return text[text.rindex(")") + 2:].split()[19]
+
+
+def make_run(cache, run_id, *, state="ready", last_use=OLD, **extra):
+    receipt = {"state": state, "lastUseAt": last_use, **extra}
+    cache.save_run(run_id, receipt)
+    path = cache.scratch / run_id
+    path.mkdir(parents=True)
+    (path / "run.json").write_text(json.dumps(cache.load_run(run_id)), encoding="utf-8")
+    (path / "prepared.txt").write_text("Owned prepared evidence.", encoding="utf-8")
+    return path
+
+
+def idle_program(cache):
+    cache.save_program({"lastUseAt": OLD, "fallback": "do not relabel"})
+    cache.store_gathering(packet())
+    key = save_account(cache, at=OLD, lastUseAt=OLD)
+    return key
+
+
+def test_exact_unicode_hint_identity_and_fixed_utf8_key():
+    hint = '  Why\nNow: unchanged\u2028\u2029 café 雪 "quoted"  '
+    assert vc.effective_hint(hint) == hint
+    expected = hashlib.sha256(json.dumps([PROGRAM, hint, "research"], ensure_ascii=False,
+                                         separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert vc.account_key(PROGRAM, hint, "research") == expected
+    assert len(expected) == 64
+    assert vc.account_key(PROGRAM, hint, "research") != vc.account_key(PROGRAM, hint.strip(), "research")
+    assert vc.account_key(PROGRAM, hint, "research") != vc.account_key(PROGRAM, hint, "summary")
+    assert vc.account_key(PROGRAM, "Question", "summary") != vc.account_key(PROGRAM, "question", "summary")
+    assert vc.account_key(PROGRAM, "a b", "summary") != vc.account_key(PROGRAM, "a  b", "summary")
+
+
+@pytest.mark.parametrize("hint", [None, "", " \t\n\r", "\u2028\u2029"])
+def test_effectively_unhinted_keys_share_identity(hint):
+    assert vc.effective_hint(hint) is None
+    assert vc.account_key(PROGRAM, hint, "summary") == vc.account_key(PROGRAM, None, "summary")
+
+
+def test_default_roots_and_account_path(monkeypatch, tmp_path):
+    assert vc.ROOT == Path.home() / ".local/state/opencode-companion/view-summaries/v2"
+    assert vc.SCRATCH == Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-research")
+    monkeypatch.setattr(vc, "ROOT", tmp_path / "cache")
+    monkeypatch.setattr(vc, "SCRATCH", tmp_path / "scratch")
+    store = vc.Cache(PROGRAM)
+    assert store.directory == tmp_path / "cache" / PROGRAM
+    assert store.account_path("key") == store.directory / "accounts/key/entry.json"
+    assert store.run_path("run") == store.directory / "runs/run"
+
+
+def test_requested_account_beats_newer_fallback_and_keeps_writer_provenance(cache):
+    requested = save_account(cache, hint="My question", mode="research", at=NOW - 600,
+                             configuration={**CONFIG, "model": "earlier-model", "effort": "medium"})
+    save_account(cache, at=NOW)
+    key, entry = cache.display(requested)
+    assert key == requested and entry["hint"] == "My question" and entry["mode"] == "research"
+    assert entry["configuration"]["model"] == entry["account"]["model"] == "earlier-model"
+    assert entry["account"]["at"] == NOW - 600
+    assert vc.choose_action(entry, CONFIG, now=NOW)["kind"] == "focus"
+    # Writer properties are compatibility/provenance, not logical key inputs.
+    assert requested == vc.account_key(PROGRAM, "My question", "research")
+
+
+def test_unhinted_ordinary_fallback_beats_newer_research_and_cold_failed_entry(cache):
+    ordinary = save_account(cache, at=NOW - 10_000)
+    save_account(cache, hint="Another question", mode="research", at=NOW)
+    requested = vc.account_key(PROGRAM, "New question", "research")
+    cache.save_entry(requested, {"hint": "New question", "mode": "research",
+                                 "attempt": {"state": "failed", "at": NOW}})
+    key, entry = cache.display(requested)
+    assert key == ordinary and entry["hint"] is None and entry["mode"] == "summary"
+    assert entry["account"]["at"] == NOW - 10_000
+    assert cache.load_entry(requested)["attempt"]["state"] == "failed"
+
+
+def test_newest_usable_other_fallback_keeps_actual_focus_label(cache):
+    save_account(cache, hint="Old question", mode="research", at=NOW - 100)
+    newest = save_account(cache, hint="Newer question", mode="research", at=NOW)
+    empty = vc.account_key(PROGRAM, None, "summary")
+    cache.save_entry(empty, {"hint": None, "mode": "summary", "account": {"status": "ready", "text": " \n"}})
+    key, entry = cache.display("missing")
+    assert key == newest and entry["hint"] == "Newer question" and entry["mode"] == "research"
+    entry["account"]["text"] = "Mutating a read does not mutate storage."
+    assert cache.load_entry(newest)["account"]["text"] != entry["account"]["text"]
+
+
+def test_empty_cache_and_run_receipt_round_trip(cache, capsys):
+    assert cache.display("missing") == (None, None)
+    assert cache.load_program() == {} and cache.load_gathering() is None
+    assert cache.load_entry("missing") is None and cache.load_run("missing") is None
+    assert cache.runs() == []
+    cache.save_run("one", {"state": "launching", "requestedKey": "key", "configuration": CONFIG,
+                           "ownerPid": os.getpid(), "ownerStart": process_start()})
+    receipt = cache.load_run("one")
+    assert receipt["program"] == PROGRAM and receipt["runId"] == "one" and receipt["state"] == "launching"
+    assert cache.runs() == [receipt]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_program_and_run_locks_are_flock_and_compose_with_saves(cache):
+    other = vc.Cache(PROGRAM, cache.root, cache.scratch)
+    with cache.lock():
+        cache.save_program({"lastUseAt": NOW})
+        with pytest.raises(BlockingIOError):
+            with other.lock(blocking=False):
+                pytest.fail("A second program flock was admitted.")
+        with other.lock("run-one", blocking=False):
+            other.save_run("one", {"state": "gathering"})
+    with other.lock(blocking=False):
+        assert other.load_program()["lastUseAt"] == NOW
+
+
+def test_atomic_publications_use_unique_temps_and_failure_preserves_old_entry(cache, monkeypatch):
+    made = []
+    original_temp = vc.mark_files.tempfile.mkstemp
+    original_replace = vc.mark_files.os.replace
+
+    def temp(*args, **kwargs):
+        fd, path = original_temp(*args, **kwargs)
+        made.append(path)
+        return fd, path
+
+    monkeypatch.setattr(vc.mark_files.tempfile, "mkstemp", temp)
+    key = save_account(cache)
+    old = cache.load_entry(key)
+    cache.save_entry(key, {**old, "lastUseAt": NOW})
+    current = cache.load_entry(key)
+    assert len(made) == 2 and made[0] != made[1]
+
+    def failed_replace(source, target):
+        if Path(target) == cache.account_path(key):
+            raise OSError("Injected atomic replacement failure.")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(vc.mark_files.os, "replace", failed_replace)
+    with pytest.raises(OSError, match="Injected atomic"):
+        cache.save_entry(key, {**current, "account": {"text": "Never published."}})
+    assert cache.load_entry(key) == current
+    assert not any(Path(path).exists() for path in made)
+
+
+@pytest.mark.parametrize("broken", [b"not json", b"\xff", b"[]", b'{"account": []}', b'{"configuration": []}', b'{"hint": 4}'])
+def test_damaged_entries_are_misses_without_hiding_a_usable_fallback(cache, broken):
+    ordinary = save_account(cache)
+    bad = cache.account_path("damaged")
+    bad.parent.mkdir(parents=True)
+    bad.write_bytes(broken)
+    assert cache.load_entry("damaged") is None
+    assert cache.display("damaged")[0] == ordinary
+    assert set(cache.entries()) == {ordinary}
+
+
+def test_explicit_read_error_is_a_miss_but_write_error_propagates(cache, monkeypatch):
+    key = save_account(cache)
+    original = Path.read_text
+
+    def denied(path, *args, **kwargs):
+        if path == cache.account_path(key):
+            raise PermissionError("Injected unreadable entry.")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    assert cache.load_entry(key) is None
+    monkeypatch.setattr(vc.mark_files, "publish", lambda *_: (_ for _ in ()).throw(OSError("No cache space.")))
+    with pytest.raises(OSError, match="No cache space"):
+        cache.save_program({"lastUseAt": NOW})
+
+
+def test_unreadable_storage_lock_is_a_read_miss_not_a_successful_save(cache, monkeypatch):
+    def denied(*_args, **_kwargs):
+        raise PermissionError("The cache directory is unreadable.")
+
+    monkeypatch.setattr(cache, "_storage", denied)
+    assert cache.load_entry("key") is cache.load_run("run") is cache.load_gathering() is None
+    assert cache.display("key") == (None, None)
+    assert cache.entries() == cache.load_program() == {} and cache.runs() == []
+    with pytest.raises(PermissionError):
+        cache.save_entry("key", account())
+
+
+def test_shared_packet_replacement_survives_scratch_deletion(cache):
+    source = cache.scratch / "old-run" / "evidence.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("Actual rendered text, including 雪.\n", encoding="utf-8")
+    cache.store_gathering(packet(text=source.read_text(encoding="utf-8"), servedHint="Question A"))
+    source.unlink()
+    assert cache.load_gathering()["text"] == "Actual rendered text, including 雪.\n"
+    cache.store_gathering(packet(text="Replacement full gathering.\n", hint="Question B", mode="research"))
+    loaded = cache.load_gathering()
+    assert loaded["text"] == "Replacement full gathering.\n" and loaded["hint"] == "Question B"
+    assert (cache.directory / "gathering.md").read_text() == loaded["text"]
+    assert "text" not in json.loads((cache.directory / "gathering.json").read_text())
+    assert len(list(cache.directory.glob("gathering*"))) == 2
+
+
+def test_partial_or_damaged_packet_cannot_be_presented_as_coherent(cache, monkeypatch):
+    cache.store_gathering(packet())
+    (cache.directory / "gathering.md").write_text("Different bytes.")
+    assert cache.load_gathering() is None
+    original = vc._publish_json
+
+    def fail_metadata(path, value):
+        if path.name == "gathering.json":
+            raise OSError("Injected metadata write failure.")
+        return original(path, value)
+
+    monkeypatch.setattr(vc, "_publish_json", fail_metadata)
+    with pytest.raises(OSError, match="metadata write"):
+        cache.store_gathering(packet(text="New text with no acknowledged metadata."))
+    assert cache.load_gathering() is None
+
+
+def test_touch_updates_only_request_use_and_keeps_generation_provenance(cache):
+    key = save_account(cache, at=OLD, lastUseAt=OLD)
+    cache.store_gathering(packet())
+    cache.save_program({"lastUseAt": OLD, "fallback": key, "source": "metadata"})
+    original = cache.load_entry(key)
+    cache.touch(key, now=NOW)
+    assert cache.load_entry(key) == {**original, "lastUseAt": NOW}
+    assert cache.load_program() == {"program": PROGRAM, "lastUseAt": NOW, "fallback": key, "source": "metadata"}
+    assert cache.load_gathering()["lastUseAt"] == NOW
+    assert cache.load_gathering()["at"] == OLD
+
+
+@pytest.mark.parametrize("age", [0, 100, vc.HOUR - 0.001])
+def test_reports_continuations_quick_legs_and_other_program_changes_wait_inside_hour(age):
+    entry = account(at=NOW - age)
+    result = vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)
+    assert result["kind"] is None and result["regather"] is False
+    assert result["nextAutomaticAt"] == entry["account"]["at"] + vc.HOUR
+
+
+@pytest.mark.parametrize("age", [vc.HOUR, 2 * vc.HOUR, vc.DAY * 10])
+def test_no_changes_means_no_call_whatever_account_age(age):
+    result = vc.choose_action(account(at=NOW - age, lastFullAt=OLD, deltaCount=3), CONFIG,
+                              {"changed": False}, now=NOW)
+    assert result["kind"] is None and result["nextAutomaticAt"] is None
+
+
+def test_message_and_outside_dependency_changes_are_not_program_triggers():
+    result = vc.choose_action(account(at=OLD), CONFIG,
+                              {"changed": False, "messagesChanged": True, "externalChanged": True,
+                               "savedQueryChanged": True}, now=NOW)
+    assert result["kind"] is None
+
+
+@pytest.mark.parametrize("probe", [None, {}, {"changed": None}])
+def test_unknown_freshness_after_hour_requests_probe_not_a_model_full(probe):
+    result = vc.choose_action(account(at=OLD, deltaCount=3, estimatedTokens=100), CONFIG, probe, now=NOW)
+    assert result["kind"] == "probe" and not result["regather"]
+
+
+def test_missing_or_incompatible_account_is_focus_not_forced_regather():
+    for entry in (None, {}, {"attempt": {"state": "failed", "at": NOW - vc.HOUR}},
+                  account(at=NOW, configuration={**CONFIG, "model": "another-model"}),
+                  account(at=NOW, configuration={**CONFIG, "effort": "medium"})):
+        result = vc.choose_action(entry, CONFIG, {"changed": False}, now=NOW)
+        assert result["kind"] == "focus" and not result["regather"]
+
+
+@pytest.mark.parametrize("state,quota", [("failed", False), ("refused", True), ("quota-refused", False)])
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("exception", ["missing", "configuration", "purpose", "policy"])
+def test_failed_attempt_hour_precedes_cold_config_and_purpose_exceptions(state, quota, cold, exception):
+    entry = {} if cold else account(at=OLD, lastFullAt=OLD, deltaCount=3)
+    entry["attempt"] = {"state": state, "at": NOW - 100, "nextAutomaticAt": NOW + 3500,
+                        "error": "The last attempt failed.", "quotaRefused": quota}
+    probe = {"changed": True}
+    config = dict(CONFIG)
+    if exception == "configuration":
+        config["model"] = "new-model"
+    elif exception == "purpose":
+        probe["purposeChanged"] = True
+    elif exception == "policy":
+        probe["policyChanged"] = True
+    before = deepcopy(entry)
+    result = vc.choose_action(entry, config, probe, now=NOW)
+    assert result["kind"] is None and result["nextAutomaticAt"] == NOW + 3500
+    assert entry == before
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_explicit_refresh_overrides_failed_hour_and_regathers(cold):
+    entry = {} if cold else account(at=NOW)
+    entry["attempt"] = {"state": "failed", "at": NOW, "quotaRefused": True}
+    result = vc.choose_action(entry, CONFIG, {"changed": False}, refresh=True, now=NOW)
+    assert result["kind"] == "full" and result["regather"] and result["nextAutomaticAt"] is None
+
+
+def test_failed_hour_boundary_allows_retry_without_moving_successful_state():
+    entry = account(at=NOW - 7200, deltaCount=2, lastFullAt=NOW - 8000)
+    entry["attempt"] = {"state": "failed", "at": NOW - vc.HOUR}
+    before = deepcopy(entry)
+    assert vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)["kind"] == "delta"
+    assert entry == before
+    assert vc.choose_action({"attempt": entry["attempt"]}, CONFIG, now=NOW)["kind"] == "focus"
+
+
+@pytest.mark.parametrize("probe", [{"purposeChanged": True}, {"policyChanged": True}])
+def test_purpose_and_policy_regather_even_inside_successful_hour(probe):
+    result = vc.choose_action(account(at=NOW), CONFIG, probe, now=NOW)
+    assert result["kind"] == "full" and result["regather"]
+
+
+def test_semantic_policy_change_regathers_but_unrelated_head_does_not():
+    entry = account(at=NOW, configuration={**CONFIG, "policy": "older-collection-policy"})
+    assert vc.choose_action(entry, CONFIG, {"changed": False}, now=NOW)["regather"]
+    entry = account(at=NOW, configuration={**CONFIG, "head": "old-head"})
+    assert vc.choose_action(entry, {**CONFIG, "head": "new-head"}, now=NOW)["kind"] is None
+
+
+@pytest.mark.parametrize("count,kind,regather", [(0, "delta", False), (1, "delta", False),
+                                                  (2, "delta", False), (3, "full", True)])
+def test_three_successful_deltas_then_next_due_full(count, kind, regather):
+    result = vc.choose_action(account(deltaCount=count), CONFIG, {"changed": True}, now=NOW)
+    assert result["kind"] == kind and result["regather"] == regather
+
+
+@pytest.mark.parametrize("last_full,kind", [(NOW - vc.DAY + 1, "delta"), (NOW - vc.DAY, "full")])
+def test_full_age_only_selects_full_for_due_new_program_material(last_full, kind):
+    result = vc.choose_action(account(lastFullAt=last_full), CONFIG, {"changed": True}, now=NOW)
+    assert result["kind"] == kind and result["regather"] == (kind == "full")
+    assert vc.choose_action(account(lastFullAt=last_full, at=NOW - 100), CONFIG,
+                            {"changed": True}, now=NOW)["kind"] is None
+
+
+@pytest.mark.parametrize("tokens,kind", [(500, "full"), (32_000, "full"), (32_001, "delta")])
+def test_small_due_full_can_reuse_and_supplement(tokens, kind):
+    result = vc.choose_action(account(), CONFIG, {"changed": True, "estimatedTokens": tokens}, now=NOW)
+    assert result["kind"] == kind and not result["regather"]
+
+
+def test_small_estimate_falls_back_to_entry_and_drift_still_regathers():
+    assert vc.choose_action(account(estimatedTokens=1000), CONFIG, {"changed": True}, now=NOW)["kind"] == "full"
+    result = vc.choose_action(account(deltaCount=3, estimatedTokens=1000), CONFIG, {"changed": True}, now=NOW)
+    assert result["kind"] == "full" and result["regather"]
+
+
+@pytest.mark.parametrize("delta,kind", [(99_999, "delta"), (100_000, "full"), (150_000, "full")])
+def test_uneconomic_delta_uses_full_without_invented_ratio(delta, kind):
+    result = vc.choose_action(account(), CONFIG, {"changed": True, "deltaTokens": delta}, now=NOW)
+    assert result["kind"] == kind and not result["regather"]
+
+
+def test_access_to_program_b_globally_cleans_abandoned_a_and_protects_fallback(cache):
+    fallback = idle_program(cache)
+    expired = save_account(cache, hint="Old question", mode="research", at=OLD + 20, lastUseAt=OLD)
+    scratch = make_run(cache, "terminal-run", ownerPid=os.getpid(), ownerStart=process_start())
+    other = vc.Cache("program-b", cache.root, cache.scratch)
+    other.touch(now=NOW)
+    assert cache.load_gathering() is None
+    assert not cache.run_path("terminal-run").exists() and not scratch.exists()
+    assert cache.load_entry(expired) is None
+    assert cache.display("missing")[0] == fallback
+    assert cache.load_entry(fallback)["mode"] == "summary"
+
+
+def test_cleanup_protects_newest_other_when_no_unhinted_fallback_exists(cache):
+    cache.save_program({"lastUseAt": OLD})
+    older = save_account(cache, hint="Old", mode="research", at=OLD - 20, lastUseAt=OLD)
+    newest = save_account(cache, hint="Actual research question", mode="research", at=OLD, lastUseAt=OLD)
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["accounts"] == 1 and counts["errors"] == 0
+    assert cache.load_entry(older) is None
+    key, displayed = cache.display("missing")
+    assert key == newest and displayed["hint"] == "Actual research question" and displayed["mode"] == "research"
+
+
+def test_cleanup_can_expire_a_damaged_entry_without_removing_fallback(cache):
+    fallback = idle_program(cache)
+    damaged = cache.account_path("damaged")
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"Not an account.")
+    os.utime(damaged, (OLD, OLD))
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["accounts"] == 1 and not damaged.parent.exists()
+    assert cache.display("missing")[0] == fallback
+
+
+def test_last_cache_use_not_generation_or_source_age_controls_packet_expiry(cache):
+    idle_program(cache)
+    cache.touch(now=NOW)
+    assert cache.load_gathering()["at"] == OLD
+    assert vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)["gatherings"] == 0
+    cache.save_program({"lastUseAt": OLD})
+    cache.store_gathering(packet(at=NOW, last_use=OLD))
+    # Generation is fresh, but the program/packet has not been requested.
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["gatherings"] == 1 and cache.load_gathering() is None
+
+
+def test_account_expiry_uses_its_own_last_use_not_the_program_request(cache):
+    fallback = idle_program(cache)
+    old_focus = save_account(cache, hint="Unused focus", at=NOW, lastUseAt=OLD)
+    used_focus = save_account(cache, hint="Recently used focus", at=OLD, lastUseAt=NOW)
+    cache.save_program({"lastUseAt": NOW})
+    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert cache.load_entry(old_focus) is None
+    assert cache.load_entry(used_focus) is not None and cache.load_entry(fallback) is not None
+    assert cache.load_gathering() is not None
+
+
+def test_global_sweep_is_throttled_and_another_sweeper_never_waits(cache):
+    idle_program(cache)
+    first = vc.cache_sweep(cache.root, cache.scratch, now=NOW)
+    assert first["gatherings"] == 1
+    cache.store_gathering(packet())
+    assert vc.cache_sweep(cache.root, cache.scratch, now=NOW + 10)["gatherings"] == 0
+    with vc._flock(cache.root / ".sweep.lock"):
+        assert vc.cache_sweep(cache.root, cache.scratch, now=NOW + vc.SWEEP_SECONDS, force=True)["gatherings"] == 0
+    assert vc.cache_sweep(cache.root, cache.scratch, now=NOW + vc.SWEEP_SECONDS)["gatherings"] == 1
+
+
+def test_sweep_does_not_hold_one_descriptor_per_historical_run(cache, monkeypatch):
+    idle_program(cache)
+    for index in range(12):
+        cache.save_run(f"run-{index}", {"state": "failed", "lastUseAt": OLD})
+    original = vc._flock
+    active = peak = 0
+
+    @contextmanager
+    def measured(path, blocking=True):
+        nonlocal active, peak
+        with original(path, blocking) as fd:
+            run_lock = path.name.startswith("run-")
+            active += int(run_lock)
+            peak = max(peak, active)
+            try:
+                yield fd
+            finally:
+                active -= int(run_lock)
+
+    monkeypatch.setattr(vc, "_flock", measured)
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["runs"] == 12 and counts["errors"] == 0
+    assert peak == 1
+
+
+def test_lifetime_run_lock_preserves_packet_accounts_and_scratch(cache):
+    idle_program(cache)
+    focus = save_account(cache, hint="Used by active update", at=OLD, lastUseAt=OLD)
+    scratch = make_run(cache, "active-run", state="gathering")
+    with cache.lock("run-active-run"):
+        counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+        assert all(counts[kind] == 0 for kind in ("gatherings", "accounts", "runs", "scratch", "errors"))
+        assert scratch.exists() and cache.load_gathering() is not None and cache.load_entry(focus) is not None
+    # A stale active label without a surviving witness is abandoned work.
+    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert not scratch.exists() and cache.load_gathering() is None
+
+
+@pytest.mark.parametrize("reader", ["owner", "waiter"])
+def test_exact_positive_owner_or_waiter_preserves_active_files_and_packet(cache, reader):
+    idle_program(cache)
+    facts = ({"ownerPid": os.getpid(), "ownerStart": process_start()} if reader == "owner"
+             else {"waiters": [{"pid": os.getpid(), "start": process_start()}]})
+    state = "publishing" if reader == "owner" else "ready"
+    scratch = make_run(cache, "witnessed-run", state=state, **facts)
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["runs"] == counts["scratch"] == counts["gatherings"] == 0
+    assert scratch.exists() and cache.load_run("witnessed-run") is not None
+
+
+@pytest.mark.parametrize("facts", [{"ownerPid": os.getpid()}, {"ownerPid": os.getpid(), "ownerStart": "wrong"}])
+def test_pid_alone_or_recycled_process_is_not_active(cache, facts):
+    idle_program(cache)
+    scratch = make_run(cache, "lost-run", state="summarizing", **facts)
+    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert not scratch.exists() and cache.load_run("lost-run") is None
+
+
+def test_busy_program_claim_preserves_its_run_and_scratch(cache):
+    idle_program(cache)
+    scratch = make_run(cache, "claimed-run", state="launching")
+    with cache.lock():
+        assert vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)["scratch"] == 0
+        assert scratch.exists() and cache.load_gathering() is not None
+
+
+def test_global_sweep_covers_orphan_scratch_and_keeps_active_or_recent_readers(cache):
+    cache.scratch.mkdir(parents=True)
+    for name in ("abandoned", "recent", "reader", "locked", "no-receipt"):
+        path = cache.scratch / name
+        path.mkdir()
+        (path / "prepared.txt").write_text("Owned scratch.")
+        if name != "no-receipt":
+            receipt = {"runId": name, "state": "failed", "lastUseAt": NOW if name == "recent" else OLD}
+            if name == "reader":
+                receipt["waiters"] = [{"pid": os.getpid(), "start": process_start()}]
+            (path / "run.json").write_text(json.dumps(receipt))
+        os.utime(path, (OLD, OLD))
+    durable = cache.root.parent / "durable-answer.md"
+    durable.write_text("Not runtime garbage.")
+    with vc._flock(cache.scratch / "locked" / "run.lock"):
+        counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["scratch"] == 2
+    assert not (cache.scratch / "abandoned").exists() and not (cache.scratch / "no-receipt").exists()
+    assert all((cache.scratch / name).exists() for name in ("recent", "reader", "locked"))
+    assert durable.read_text() == "Not runtime garbage."
+
+
+def test_scratch_only_active_receipt_preserves_its_program_packet(cache):
+    idle_program(cache)
+    path = cache.scratch / "scratch-only"
+    path.mkdir(parents=True)
+    (path / "run.json").write_text(json.dumps({"program": PROGRAM, "state": "rendering", "lastUseAt": OLD,
+                                               "ownerPid": os.getpid(), "ownerStart": process_start()}))
+    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert path.exists() and cache.load_gathering() is not None
+
+
+def test_single_damaged_packet_component_is_counted_and_silent(cache, capsys):
+    cache.save_program({"lastUseAt": OLD})
+    (cache.directory / "gathering.md").write_text("Abandoned packet component.")
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["gatherings"] == 1 and counts["errors"] == 0
+    assert capsys.readouterr() == ("", "")
