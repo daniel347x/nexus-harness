@@ -1010,9 +1010,10 @@ async function currentManagerSelected(info) {
 //   id=opc-pane@moveToCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. It undoes nothing the older Manager already received.,
+//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. Completion leaves an open Reply or either note host and any newer focused control alone. It undoes nothing the older Manager already received.,
 // ]
 async function moveToCurrentManager() {
+  const focused = document.activeElement;
   const view = state.managerMove ? null : olderManagerView();
   if (!view?.choice || !view.info.sendable) return;
   const {choice, info, verdict} = view;
@@ -1032,7 +1033,7 @@ async function moveToCurrentManager() {
     status('Not moved to Manager-Session-' + verdict.current + ': ' + e.message + ' · your words are kept', 'err');
   } finally {
     state.managerMove = null; renderOlderManager();
-    if (!globalThis.opcReply?.isOpen?.()) $('transcript').focus({preventScroll: true});
+    if (!windowOverBox() && document.activeElement === focused) $('transcript').focus({preventScroll: true});
   }
 }
 
@@ -1447,9 +1448,10 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Result focus leaves Reply, either note host and a newer focused control alone. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
 async function refine(mode, passage) {
+  const focused = document.activeElement;
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
@@ -1525,7 +1527,7 @@ async function refine(mode, passage) {
       let draftSaved = true;
       if (here()) {
         box.value = next; draftChanged();
-        if (!windowOverBox()) box.focus({ preventScroll: true });  // a reply view or Edit Note window over the box keeps its own focus, and the dictation
+        if (!windowOverBox() && document.activeElement === focused) box.focus({ preventScroll: true });
         box.setSelectionRange(a, a + cleaned.length);
         draftSaved = saveDraft();
       } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
@@ -3076,9 +3078,10 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus unless a reply view covers the box.,
+//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus only while unchanged and uncovered by Reply or either note host.,
 // ]
 async function send(which, automatic = false) {
+  const focused = document.activeElement;
   if (automatic && (!drafts || !drafts.get(which))) return; // never fall back to the main box for a removed staged reply
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
@@ -3160,7 +3163,7 @@ async function send(which, automatic = false) {
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox()) box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox() && document.activeElement === focused) box.focus(); }
   } finally { if (automatic) replySends.delete(draftId); }
 }
 
@@ -3510,7 +3513,14 @@ sendOpeningOpenCode = paneActivity('send', sendOpeningOpenCode);
 moveToCurrentManager = paneActivity('send', moveToCurrentManager);
 resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);
 
+// @beacon[
+//   id=opc-pane@main,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Starts the desktop editor and existing target recovery and polling. After saved-target validation, focuses the main draft only if no Reply or local/framed note covers it and focus has not moved since startup; no extra wait or focus owner.,
+// ]
 async function main() {
+  const focused = document.activeElement;
   wire();
   initializeClaudeJournal();
   await initializeTargetState();
@@ -3522,7 +3532,7 @@ async function main() {
   pollClaudeManager();
   setInterval(pollClaudeManager,2000);
   setInterval(() => { if (state.target && !state.refineAbort) refreshContext(false); }, 30000);
-  $('transcript').focus();
+  if (!windowOverBox() && document.activeElement === focused) $('transcript').focus();
   // Also allow a cold OpenCode page to switch to Claude while that service is
   // unavailable: all native timers are already running, and these are independent.
   if (state.backend !== 'claude') { void loadSessions(); void pollWatcher(); }
