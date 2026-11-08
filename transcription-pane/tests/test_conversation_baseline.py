@@ -162,13 +162,14 @@ class ConversationBackendBaseline(unittest.TestCase):
                         durable.append(data.decode('utf-8', errors='replace'))
                 retained_a = contains_exact_words(durable, a)
                 status, versions = self.request(route + '?' + urlencode({'key': key, 'versions': '1'}))
-                self.assertEqual(status, 200)
-                self.assertEqual(versions['entityKey'], key)
-                self.assertTrue({a, b} <= {v['text'] for v in versions['versions']}, identity)
-                self.assertEqual(reply_a[1]['current'], a)
-                self.assertEqual(reply_b[1]['current'], b)
-                self.assertNotEqual(reply_a[1]['snapshotRevision'], reply_b[1]['snapshotRevision'])
-                self.assertTrue(retained_a, identity)
+                with self.subTest(identity=identity):
+                    self.assertTrue(retained_a, identity)  # Also discriminates the original valid legacy routes.
+                    self.assertEqual(status, 200)
+                    self.assertEqual(versions['entityKey'], key)
+                    self.assertTrue({a, b} <= {v['text'] for v in versions['versions']}, identity)
+                    self.assertEqual(reply_a[1]['current'], a)
+                    self.assertEqual(reply_b[1]['current'], b)
+                    self.assertNotEqual(reply_a[1]['snapshotRevision'], reply_b[1]['snapshotRevision'])
                 probes.append({'id': 'MN5-' + identity, 'source': 'real Handler + production stores',
                     'schedule': self.schedule, 'base': base, 'A': a, 'B': b, 'replyA': reply_a, 'replyB': reply_b,
                     'current': current(), 'A_exact_version_durable': retained_a,

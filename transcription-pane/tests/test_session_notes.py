@@ -97,6 +97,7 @@ class SessionNotesStore(unittest.TestCase):
         store.clock = lambda: 2
         # noted: when the text last changed (an unchanged save above keeps it: idempotence).
         assert store.set_note(KEY, '  two\r\nthree\rfour\n') == {'pinned_at': 1, 'note': 'two\nthree\nfour', 'noted': 2}
+        assert {'one', '  two\r\nthree\rfour\n', 'two\nthree\nfour'} <= {v['text'] for v in store.note_versions(KEY)['versions']}
 
 
     def test_the_limit_and_the_type(self):

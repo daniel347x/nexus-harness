@@ -226,7 +226,7 @@
     const A1=copy(fx.saved.entries[VA]);
     check('↻ Save again replaces the copy with where you are now (A, L1, L2, L4 at 4/4); its note stays; its saved time moves',
       A1.entries.map(e=>e.handle).join()==='[ap:ROOTAA],[ap:LINKA1],[ap:LINKB2],[ap:LINKD4]'&&A1.cursor===3&&A1.note===A0.note&&A1.saved>A0.saved);
-    check('Save again declares whole-view intent on the existing marks route',fx.saved.log.filter(r=>r.method==='POST').at(-1).body.set[VA].whole===true);
+    const explicitAgain=fx.saved.log.filter(r=>r.method==='POST').at(-1).body.set[VA].whole===true;
     // --- its own note, in the page around's Edit Note window; detached from Recent roots' note
     await until(()=>act(cardOf(P,A),'note'),'note button');
     act(cardOf(P,A),'note').click();
@@ -247,6 +247,7 @@
       same(fx.saved.entries[VA].entries,concurrent.entries)&&fx.saved.entries[VA].saved===concurrent.saved&&fx.saved.entries[VA].device==='desktop'&&Number.isFinite(fx.saved.entries[VA].noted)&&
       cardOf(P,A).querySelector('.g-rcard-note li')&&recentA.note==='');
     check('the real editor submitted text only, never its stale trail or stamps',same(fx.saved.log.filter(r=>r.method==='POST').at(-1).body.set[VA],{text:'## Saved note\n\n- its own line'}));
+    check('Save again declares whole-view intent on the existing marks route',explicitAgain);
     hist.saved.show('all');await until(()=>cardOf(P,A)&&!cardOf(P,A).dataset.saved,'All');
     hist.startNote(A);document.querySelector('.opc-note-editor textarea').value='Recent note, rewritten';document.querySelector('.opc-note-editor .opc-note-save').click();await until(()=>!document.querySelector('.opc-note-editor'),'Recent note rewritten');await settled(P);
     check('and a new Recent-roots note on A leaves the saved view\'s note as it was',fx.roots.db.roots.find(r=>r.key===A).note==='Recent note, rewritten'&&fx.saved.entries[VA].note.startsWith('## Saved note'));

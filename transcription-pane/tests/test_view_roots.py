@@ -189,6 +189,8 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(next(r for r in self.store.read()['roots'] if r['key'] == 'node:ap:NOTED1')['note'], 'the grouped screenshots')
         self.store.apply(change('note', key='node:ap:NOTED1', note='   '))
         self.assertNotIn('node:ap:NOTED1', [r['key'] for r in self.store.read()['roots']], 'a cleared note no longer keeps it')
+        versions = {v['text'] for v in self.store.note_versions('node:ap:NOTED1')['versions']}
+        self.assertTrue({'the grouped screenshots', '  the grouped screenshots  ', '   ', ''} <= versions)
 
     def test_root_note_4001_and_16000_exact(self):
         key = 'node:ap:NOTED1'
@@ -216,6 +218,21 @@ class StoreTests(unittest.TestCase):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps({'schemaVersion': 1, 'limit': 10, 'roots': noted + plain}))
         return {r['key']: r['note'] for r in noted}
+
+    def test_note_equality_and_retry_do_not_trim_an_unpublished_legacy_list(self):
+        notes = self.noted_fixture()  # A CLI may have published more unnoted roots than the display limit.
+        revision, before = self.store.read(snapshot=True)
+        raw = self.path.read_bytes()
+        key = next(iter(notes))
+        for payload in ({'text': notes[key]}, {'base': 'old', 'text': 'submitted retry', 'retry': True, 'operationId': 'retry'}):
+            reply = self.store.apply(change('note', key=key, **payload))
+            self.assertEqual(reply['roots'], before['roots'])
+            self.assertEqual(reply['snapshotRevision'], revision)
+            self.assertEqual(self.path.read_bytes(), raw)
+        # Opposite control: an actual changed note still publishes the existing retention rule.
+        reply = self.store.apply(change('note', key=key, base=notes[key], text='changed note'))
+        self.assertEqual(len(reply['roots']), 135)
+        self.assertNotEqual(reply['snapshotRevision'], revision)
 
     def test_noted_roots_beyond_100_survive_every_apply(self):
         cases = [change('visit', key='node:ap:NEW001', root=node('[ap:NEW001]')),

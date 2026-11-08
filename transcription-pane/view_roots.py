@@ -163,7 +163,7 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Library Recent-roots store under its existing locks: C8 note and removal evidence precedes canonical writes without changing trails metadata devices or use clocks. Locked snapshots serve both aliases and exact versions are queried on demand; every older noted root stays. describe resolves metadata outside locks and never resurrects removals.,
+#   comment=One Library Recent-roots owner under its existing locks: C8 evidence precedes note/removal publication without changing trails metadata devices or use clocks. Equality and retry neither publish nor trim an unpublished list. Locked snapshots serve both aliases and on-demand versions; older noted roots stay and describe never resurrects removals.,
 # ]
 class ViewRoots:
     """Library roots and notes; the existing thread + WSL locks also own marks-facade snapshots."""
@@ -393,7 +393,8 @@ class ViewRoots:
                 data['roots'] = [r for r in data['roots'] if r['key'] != key]
             else:
                 data['limit'] = args['limit']
-            self._keep(data)
+            if changed:
+                self._keep(data)
             if opened is not None and opened not in data['roots']:
                 opened = None  # a visit can outlive its own eviction only by a race too narrow to matter; say nothing
             if changed:
