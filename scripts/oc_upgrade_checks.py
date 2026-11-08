@@ -52,6 +52,7 @@ REQUIRED_SOURCE_FILES = (
     "core/src/mcp/connection.ts",
     "core/src/mcp/index.ts",
     "core/src/mcp/oauth.ts",
+    "core/src/tool/mcp.ts",
     "core/src/provider.ts",
     "core/src/model.ts",
     "core/src/integration.ts",
@@ -1282,6 +1283,40 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         "const base: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)",
         "return base(url, init)"))
     src.need_in(c, "core/src/mcp/index.ts", (
+# @beacon[
+#   id=oc-upgrade@check_up17,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=UP-17 guards the seam of mcp-fetch-timeout's tool-layer not-sent retry on OpenCode 2.2: MCP tools registered through the tool editor, the promise adapter's update keeping a replaced execute, and the failure-message chain its exact connection-refused match reads.,
+# ]
+def check_up17(rep: Report, src: SourceTree) -> None:
+    c = rep.check(
+        "UP-17", "SOURCE", "Workflowy not-sent retry at the tool layer",
+        "mcp-fetch-timeout's retryNotSent (OpenCode 2.2: the fetch wrapper sees no MCP traffic)",
+        "core/src/tool/mcp.ts; plugin/src/promise/adapter.ts; core/src/mcp/{index,client}.ts",
+        "a refused Workflowy call may no longer be retried (the wrap is not applied or the refusal no longer "
+        "matches), never retried wrongly; review the plugin's NOT_SENT_MESSAGE and its wrap before upgrading",
+        "source only: Bun's ECONNREFUSED text and the transform order are runtime facts, pinned by "
+        "scripts/test_workflowy_notsent_retry.mjs and shown on a throwaway 2.2.6 server",
+    )
+    src.need_window(c, "core/src/tool/mcp.ts", "yield* tools.transform((editor) => {", "Effect.forkScoped", (
+        "editor.add({", "options: { namespace: namespace(tool.server)", "execute: (input, context) =>",
+        '"MCP.ToolCallError": (error) => new ToolFailure({ message: error.message })',
+    ))
+    src.need_window(c, "plugin/src/promise/adapter.ts", "host.tool.transform((editor) =>", "remove: editor.remove,", (
+        "update: (id, update) =>", "execute: promiseExecutor(tool.execute)",
+        "executePromiseTool(value, input, context)",
+    ))
+    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
+        'message: `MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`',
+        '.recovering(target.client, call).pipe(failed("server"))',
+    ))
+    src.need_window(c, "core/src/mcp/client.ts", "const describe = (error: unknown) => {", "const isTransient", (
+        '"code" in error && typeof error.code === "string"',
+        "return detail && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message",
+    ))
+
+
         "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
     src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(", "const watch =", (
         "run(client).pipe(", 'error._tag === "MCP.SessionExpiredError"',
@@ -1381,6 +1416,7 @@ def run(packages: Path, repo: Path) -> Report:
         spec = Spec({})
     check_up03(rep, spec)
     check_up04(rep, spec, src)
+    check_up17(rep, src)
     check_up05(rep, spec, src)
     check_up06(rep, src)
     check_up07(rep, spec, src)

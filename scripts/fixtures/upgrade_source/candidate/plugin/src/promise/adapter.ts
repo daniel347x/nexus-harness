@@ -48,3 +48,32 @@ const rpcFromEffect = Effect.fn("Plugin.Rpc.fromEffect")(function* (host: HostRp
               ),
           },
           experimental: {
+// ── excerpt · packages/plugin/src/promise/adapter.ts lines 516–543 · upstream v2.2.6 dc2ffcf ──
+                host.tool.transform((editor) =>
+                  callback({
+                    list: () => editor.list().map((tool) => ({ ...tool, execute: promiseExecutor(tool.execute) })),
+                    get: (id) => {
+                      const tool = editor.get(id)
+                      return tool ? { ...tool, execute: promiseExecutor(tool.execute) } : undefined
+                    },
+                    namespace: editor.namespace,
+                    add: (tool: Info) =>
+                      editor.add({
+                        ...tool,
+                        execute: (input, context) => executePromiseTool(tool, input, context),
+                      }),
+                    update: (id, update) =>
+                      editor.update(id, (tool) => {
+                        const value: Info = {
+                          ...tool,
+                          execute: promiseExecutor(tool.execute),
+                        }
+                        update(value)
+                        Object.assign(tool, value, {
+                          output: value.output,
+                          options: value.options,
+                          execute: (input: Parameters<Info["execute"]>[0], context: Tool.Context) =>
+                            executePromiseTool(value, input, context),
+                        })
+                      }),
+                    remove: editor.remove,

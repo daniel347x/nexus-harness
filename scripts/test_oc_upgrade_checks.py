@@ -42,7 +42,7 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6/
 LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-15", "UP-16", "WR-01")
+              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "WR-01")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -478,6 +478,11 @@ def test_workflowy_hook_bypass_reaches_upgrade_exit4(tmp_path):
     ("protocol/src/groups/session.ts", "Schema.Record(Session.ID, SessionActive)",
      "Schema.Record(Session.ID, Schema.Unknown)", "UP-04"),
     ("core/src/session/projector.ts", "time_created: row.time_created", "time_created: event.created", "UP-06"),
+    # The tool-layer not-sent retry's seam and the refusal message it matches.
+    ("plugin/src/promise/adapter.ts", "executePromiseTool(value, input, context)",
+     "promiseExecutor(tool.execute)(input, context)", "UP-17"),
+    ("core/src/mcp/index.ts", 'on ${owner} "${server}" failed: ${error.message}',
+     'on ${owner} "${server}" failed (${error.message})', "UP-17"),
 ])
 def test_source_mutation_fails_its_group(tmp_path, rel, old, new, uid):
     output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout

@@ -17,6 +17,16 @@ hook-local in-flight adoption across plugin replacement is not qualified here.
 Use `--warm` for that process replacement, or the default guarded restart when a quiet restart is intended;
 neither is a hot-reload guarantee.
 
+**On OpenCode 2.2** the MCP service sends through a fetch it captures before plugin setup, so the fetch wrapper
+described below sees no MCP traffic: its capability learning, refused-connection retry, receipt recovery and
+adoption do not run (to-do [ap:UNAZ5W]). `tool.execute.before` still keys every call, and core's session-expiry
+reconnect re-runs a call with that key. The not-sent retry lives at the tool layer instead: a `tool.transform`
+wraps each Workflowy family tool's `execute` (`retryNotSent`) and re-runs the same input, so the same key, only
+when the failure is exactly OpenCode's connection-refused message (no TCP connection, so nothing was sent), at
+most ten attempts over about 90 s. A reset or closed connection, a timeout or any other failure may have been
+sent and reaches the model unchanged. Checks: `node --test scripts/test_workflowy_notsent_retry.mjs`; upgrade
+SOURCE group UP-17 guards the seam and the message chain the match reads.
+
 For the eight Workflowy family tools, `tool.execute.before` replaces the **input core actually runs** with a copy
 carrying `params._nexus = {protocol: 1, invocation_id: "nxi1-<UUIDv4>", intent: "invoke"}`. The key belongs to the
 session, assistant message and provider tool-call id, not to the arguments. Two intentional identical calls have
