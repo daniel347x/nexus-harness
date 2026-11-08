@@ -2,7 +2,8 @@
  * A physical version is written once. A verified successor can retire its own predecessors, never another tab's.
  * original and parked are full strings (null means absent); unique originals and unresolved results are protected,
  * including when no durable version has ever held them. Replacing that memory tuple keeps those words until a
- * verified recovery owner has them. Total write failure is still not a promise that a reload can recover them.
+ * verified recovery owner has them. Moving them into the next unverified current text is not that transfer.
+ * Total write failure is still not a promise that a reload can recover them.
  * The editor owns UI/jobs; this module alone owns persisted note edits and their memory-only counterparts. */
 (function (root) {
   'use strict';
@@ -23,7 +24,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. Failed persistence or unreadable storage keeps the complete memory record; a never-durable original or parked string is retained in that memory until a verified recovery owner holds those exact words, including when a later write succeeds. Clear never treats an unavailable read as verified removal. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. Failed persistence or unreadable storage keeps the complete memory record; a never-durable original or parked string is retained in that memory until a verified recovery owner holds those exact words, including when a later write succeeds. Equality with the next unverified current text is not that transfer. Clear never treats an unavailable read as verified removal. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -166,11 +167,14 @@
       return stored().some(entry => entry.record.id !== exceptId && words(entry.record).includes(text));
     }
     // A never-durable tuple is the only copy of its original and parked words. Snapshot it before replacement.
+    // The next current text is not a verified owner: Undo or Recovery can put the original there and the next
+    // input can replace it. Only the next protected fields, or another record, already hold those words.
     // A later successful publish verifies that snapshot; until then read() still returns it from this page's memory.
     function retainUnverified(state, next) {
       if (state.kept || state.witness) return;
       const previous = state.record;
-      const missing = protectedWords(previous).filter(text => !words(next).includes(text) && !heldElsewhere(text, previous.id));
+      const carried = [next.original, next.parked].filter(text => text != null);
+      const missing = protectedWords(previous).filter(text => !carried.includes(text) && !heldElsewhere(text, previous.id));
       if (!missing.length) return;
       let id;
       do { id = String(random()); } while (live.has(id) || keys().some(key => key.startsWith(prefix + component(id) + '~')));

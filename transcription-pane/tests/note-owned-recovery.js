@@ -143,6 +143,57 @@
         await sleep(5);
         assert(entries(storage, 'session:memory').some(entry => entry.record.original === 'First complete dictated original\n ' || entry.record.text === 'First complete dictated original\n '), 'input did not verify the only full original');
       });
+      const lifetimeOriginal = 'Full dictated original with alpha detail\n ';
+      const lifetimeCorrected = 'Full dictated original with corrected detail\n ';
+      const recoveryPreviews = actor => [...actor.d.querySelectorAll('.opc-note-recovery pre')].map(node => node.textContent);
+      const openFreshRecovery = async actor => {
+        const surface = actor.node('.opc-note-recovery');
+        assert(surface && !surface.hidden, 'Recovery is not mounted');
+        surface.open = false;
+        surface.open = true;
+        await until(() => recoveryPreviews(actor).length, 'newly mounted Recovery did not paint');
+        return recoveryPreviews(actor);
+      };
+      const originalLifetime = async (name, useOriginal) => scenario(name, async () => {
+        const storage = H.makeStorage(), A = await mount(storage);
+        A.open('session:lifetime', 'saved base');
+        storage.fail();
+        A.type(lifetimeOriginal);
+        A.tap('.opc-note-refine');
+        await until(() => A.calls.length === 1, 'lifetime Refine');
+        A.calls[0].resolve({ text: 'R1 transformed words' });
+        await sleep(5);
+        assert(A.box().value === 'R1 transformed words', 'the transform did not become current');
+        assert(!entries(storage, 'session:lifetime').length, 'the original was durable before it was used');
+        const before = await openFreshRecovery(A);
+        assert(before.includes(lifetimeOriginal), 'Recovery did not expose the exact original before use');
+        if (useOriginal) {
+          const button = [...A.d.querySelectorAll('.opc-note-recovery button')].find(node => node.textContent === 'Use original' && node.parentElement.querySelector('pre')?.textContent === lifetimeOriginal);
+          assert(button, 'Recovery has no Use original control for the exact original');
+          button.click();
+        } else {
+          assert(A.node('.opc-note-undo') && !A.node('.opc-note-undo').hidden, 'Undo is not offered');
+          A.tap('.opc-note-undo');
+        }
+        await sleep(5);
+        assert(A.box().value === lifetimeOriginal, 'the existing control did not put the exact original into the current box');
+        A.type(lifetimeCorrected);
+        assert(A.box().value === lifetimeCorrected, 'the correction did not land');
+        A.escape();
+        A.open('session:lifetime', 'saved base');
+        const after = await openFreshRecovery(A);
+        assert(after.includes(lifetimeOriginal), 'Escape/reopen lost the exact full original: ' + JSON.stringify(after));
+        assert(!entries(storage, 'session:lifetime').some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(lifetimeOriginal)), 'a durable owner appeared while writes were still failing');
+        storage.recover();
+        A.type(lifetimeCorrected + ' kept');
+        await sleep(5);
+        const durable = entries(storage, 'session:lifetime').find(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(lifetimeOriginal));
+        assert(durable && storage.getItem(durable.physical) === durable.value, 'input did not publish a verified recovery tuple holding the exact original');
+        const stored = JSON.parse(durable.value);
+        assert([stored.text, stored.original, stored.parked].includes(lifetimeOriginal), 'the stored witness does not hold the exact original');
+      });
+      await originalLifetime('W2 never-durable original survives Undo into current text, a correction, Escape and a later input', false);
+      await originalLifetime('W2 never-durable original survives Recovery Use original, a correction, Escape and a later input', true);
       await scenario('W2 never-durable parked words stay on the recovery surface when a later write succeeds', async () => {
         const storage = H.makeStorage(), A = await mount(storage);
         A.open('session:parked', 'saved base');

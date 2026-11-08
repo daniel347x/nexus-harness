@@ -258,6 +258,42 @@ test('U06 W2 never-durable original survives a later memory replacement and a ve
   assert.equal(f.storage.getItem(originalOwner.witness.key), originalOwner.witness.value);
 });
 
+test('U06 W2 never-durable original survives use as current text, a correction and a later verified input', () => {
+  const original = 'Full dictated original with alpha detail\n ';
+  const corrected = 'Full dictated original with corrected detail\n ';
+  const f = fixture();
+  f.storage.fail();
+  const A = f.owner('A');
+  const dictated = A.begin(fields(original));
+  assert.equal(dictated.outcome, 'memoryOnly');
+  assert.equal(dictated.witness, null);
+  assert.equal(records(f.storage).length, 0, 'the original was durable before the failing transform');
+  const transformed = A.transition(dictated.record.id, { text: 'R1 transformed words', original });
+  assert.equal(transformed.outcome, 'memoryOnly');
+  assert.equal(transformed.record.original, original);
+  // The existing Undo/recovery swap. Current text holding O is not a verified transfer.
+  const used = A.transition(transformed.record.id, { text: original, original: 'R1 transformed words' });
+  assert.equal(used.outcome, 'memoryOnly');
+  assert.equal(used.record.text, original);
+  assert.equal(used.witness, null);
+  const edited = A.transition(used.record.id, { text: corrected });
+  assert.equal(edited.outcome, 'memoryOnly');
+  assert.equal(edited.record.text, corrected);
+  assert.equal(edited.record.original, 'R1 transformed words');
+  const held = A.read({ key: 'session:fixture' });
+  const memoryOwner = held.find(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(original));
+  assert.ok(memoryOwner, 'using the original as current text then correcting it erased the only full original');
+  assert.equal(records(f.storage).length, 0, 'a durable owner appeared while writes were still failing');
+  f.storage.recover();
+  const verified = A.transition(edited.record.id, { text: corrected + ' kept' });
+  assert.equal(verified.outcome, 'kept');
+  const durable = A.read().find(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(original));
+  assert.ok(durable && durable.outcome === 'kept', 'input did not establish verified recovery for the only full original');
+  assert.equal(f.storage.getItem(durable.witness.key), durable.witness.value);
+  assert.ok([JSON.parse(durable.witness.value).text, JSON.parse(durable.witness.value).original, JSON.parse(durable.witness.value).parked].includes(original));
+  assert.ok(A.read().some(entry => entry.record.text === corrected + ' kept'), 'the correction was dropped to keep the original');
+});
+
 test('U06 W2 unresolved parked words survive a later successful write that introduces a different parked result', () => {
   const f = fixture();
   f.storage.fail();
