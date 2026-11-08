@@ -119,6 +119,9 @@ def verify_native_observers(record):
                     assert any(item['owner'] == '_reopen' for item in row['attempts'])
     assert record['unbounded']['context_unbounded']
     assert record['unbounded']['answer'] and record['unbounded']['completed_after_expiry']
+    assert record['unbounded']['answer'] == record['unbounded']['expected_answer']
+    assert record['unbounded']['identity']['pid'] == record['successor']['pid']
+    assert record['unbounded']['identity']['daemon']['instance_id'] == record['successor']['daemon']['instance_id']
     assert record['outage_witness']['connection_refused']
     return record
 
