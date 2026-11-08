@@ -70,7 +70,8 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       constantly, keep cache_ttl. A Manager request takes manager_cache_ttl first.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
-                      per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
+                      per-block char sizes of the LAST user message, status, latency, the forwarded User-Agent.
+                      Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
   raw_arguments       (off) opt-in session-selected raw function-argument event ring, off-path only;
                       docs/raw-argument-capture.md documents configuration, exact bytes and the disk bound.
@@ -475,6 +476,8 @@ class Relay(BaseHTTPRequestHandler):
         headers["Host"] = upstream.netloc
         if body:
             headers["Content-Length"] = str(len(body))
+        # The client identity exactly as forwarded (Moonshot treats a changed one as a violation): logged, never altered.
+        summary["user_agent"] = next((v for k, v in headers.items() if k.lower() == "user-agent"), None)
         sess = self.headers.get("x-opencode-session-id") or "-"
         observer = self.server.observation_store
         witness = observer.open_exchange(headers=self.headers, session=sess, route=name, model=summary.get("model"),

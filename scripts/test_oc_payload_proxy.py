@@ -492,6 +492,13 @@ def test_private_request_headers_stripped_without_polluting_response_headers(mon
     assert records[0]["call_id"] == headers["x-oc-observe-call-id"]
 
 
+def test_the_forwarded_user_agent_is_logged_exactly_as_sent(monkeypatch, tmp_path):
+    store = proxy.ObservationStore(tmp_path)
+    relay, upstream, records = memory_relay(monkeypatch, store, headers={"user-agent": OPENCODE_UA})
+    relay._forward()
+    assert upstream.requests[0][1]["headers"]["user-agent"] == OPENCODE_UA == records[0]["user_agent"]
+
+
 def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_invention(monkeypatch, tmp_path):
     store = proxy.ObservationStore(tmp_path / "proxy", usage_dir=tmp_path / "usage")
     monkeypatch.setitem(proxy.FEATURES, "log_summary", False)
