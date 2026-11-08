@@ -165,6 +165,144 @@ def test_budget_signal_is_not_reclassified_as_a_transport_error(clock):
     assert len(client.sent) == 1 and client.reopens == 0 and clock.sleeps == []
 
 
+def rpc_exception(code, message, data=None, wrapping='direct'):
+    from mcp.shared.exceptions import MCPError
+    error = MCPError(code, message, data)
+    if wrapping == 'group':
+        return ExceptionGroup('SDK task group', [error])
+    if wrapping == 'cause':
+        outer = RuntimeError('SDK task failed')
+        outer.__cause__ = error
+        return outer
+    return error
+
+
+@pytest.mark.parametrize('wrapping', ['direct', 'cause', 'group'])
+def test_structured_session_rejection_spends_only_the_original_observer_budget(clock, wrapping):
+    client = Client([rpc_exception(-32600, 'Session not found', wrapping=wrapping)])
+    with bounded(clock, .25), pytest.raises(I.ObservationBudgetExpired):
+        asyncio.run(I.call_with_recovery(client, 'node', 'read'))
+    assert clock.sleeps == [.25] and clock.now == .25
+    assert len(client.sent) == 1 and client.reopens == 0
+    assert I.current_observation_budget() is None
+    ordinary = Client([rpc_exception(-32600, 'Session not found'), ok()])
+    assert asyncio.run(I.call_with_recovery(ordinary, 'node', 'read')) == ok()
+    assert ordinary.sent[0] == ordinary.sent[1] and ordinary.reopens == 1
+
+
+@pytest.mark.parametrize('first', ['stale', 'lost'])
+def test_session_rejection_and_later_refusal_keep_nonread_uncertainty_sticky(clock, first):
+    stale, lost = rpc_exception(-32600, 'Session not found'), ConnectionResetError('possible write')
+    advice = I.error_result({'code': 'restarting', 'outcome': 'not_sent', 'retryable': True, 'retry_after': 7})
+    client = Client(([stale, lost] if first == 'stale' else [lost, stale]) +
+                    [ConnectionRefusedError('successor not listening'), advice, ok()])
+    params = {'node_handle': 'private', 'text': 'once'}
+    assert asyncio.run(I.call_with_recovery(client, 'node', 'append_note', params,
+                                          invocation_id='one-logical-write')) == ok()
+    carriers = [args['params']['_nexus'] for args in client.sent]
+    assert {c['invocation_id'] for c in carriers} == {'one-logical-write'}
+    assert [c['intent'] for c in carriers] == (['invoke', 'invoke', 'recover', 'recover', 'recover']
+                                              if first == 'stale' else ['invoke'] + ['recover'] * 4)
+    assert clock.sleeps == [1, 2, 4, 7] and client.reopens == 4
+    assert params == {'node_handle': 'private', 'text': 'once'}
+    assert I.current_observation_budget() is None
+
+
+@pytest.mark.parametrize('ending', ['rollback', 'forbidden'])
+def test_stale_recovery_never_becomes_unkeyed_on_incapable_or_refusing_peer(clock, ending):
+    client = Client([ConnectionResetError('accepted write answer lost'),
+                     rpc_exception(-32600, 'Session not found'),
+                     I.error_result({'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"})])
+
+    async def reopen(generation=None):
+        client.reopens += 1
+        if ending == 'rollback' and client.reopens == 2:
+            client._invocation_capable = False
+
+    client._reopen = reopen
+    with pytest.raises(I.OutcomeUnknown) as caught:
+        asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id='uncertain-write'))
+    assert caught.value.error['outcome'] == 'unknown'
+    assert caught.value.error['invocation_id'] == 'uncertain-write'
+    carriers = [args['params']['_nexus'] for args in client.sent]
+    assert [c['intent'] for c in carriers] == ['invoke'] + ['recover'] * (1 if ending == 'rollback' else 2)
+    assert {c['invocation_id'] for c in carriers} == {'uncertain-write'}
+
+
+@pytest.mark.parametrize('code', ['upstream_outcome_unknown', 'invocation_key_conflict'])
+def test_stale_session_recovery_terminal_answer_is_conclusive_without_resend(clock, code):
+    final = I.error_result({'code': code, 'retryable': False, 'invocation_id': 'uncertain-write',
+                            'outcome': 'unknown' if code == 'upstream_outcome_unknown' else 'not_sent'})
+    client = Client([ConnectionResetError('accepted write answer lost'),
+                     rpc_exception(-32600, 'Session not found'), final])
+    assert asyncio.run(I.call_with_recovery(client, 'node', 'append_note',
+                                          invocation_id='uncertain-write')) is final
+    assert client.last_result is final and client.reopens == 2
+    carriers = [args['params']['_nexus'] for args in client.sent]
+    assert [c['intent'] for c in carriers] == ['invoke', 'recover', 'recover']
+    assert {c['invocation_id'] for c in carriers} == {'uncertain-write'}
+
+
+@pytest.mark.parametrize('seam', ['nested-reopen', 'late-send', 'late-reopen'])
+def test_structured_session_recovery_does_not_renew_deadline_or_add_postcap_work(clock, seam):
+    client = Client([rpc_exception(-32600, 'Session not found'), ok()])
+    budget = I.ObservationBudget(1.25, clock=clock)
+    opened = []
+
+    async def reopen(generation=None):
+        client.reopens += 1
+        assert I.current_observation_budget() is budget
+        if seam == 'late-reopen':
+            clock.now += 10  # existing finite setup is not cancelled at the cap
+            return
+
+        async def refuse():
+            opened.append((clock.now, I.current_observation_budget().deadline))
+            raise ConnectionRefusedError('private successor dark')
+        await I.connect_with_retry(refuse)
+
+    client._reopen = reopen
+    if seam == 'late-send':
+        async def send(family, args):
+            client.sent.append(args)
+            clock.now += 10
+            raise rpc_exception(-32600, 'Session not found')
+        client._send_tool = send
+    with I.observer_recovery_budget(budget), pytest.raises(I.ObservationBudgetExpired):
+        asyncio.run(I.call_with_recovery(client, 'node', 'read'))
+    assert len(client.sent) == 1 and I.current_observation_budget() is None
+    assert clock.sleeps == ([] if seam == 'late-send' else [1, .25] if seam == 'nested-reopen' else [1])
+    assert opened == ([(1, 1.25)] if seam == 'nested-reopen' else [])
+    assert client.reopens == (0 if seam == 'late-send' else 1)
+
+
+@pytest.mark.parametrize('wrapping', ['direct', 'cause', 'group'])
+@pytest.mark.parametrize('code', ['restarting', 'upstream_outcome_unknown', 'invocation_key_conflict'])
+def test_wrapped_structured_advice_and_terminal_outcomes_keep_their_meaning(clock, wrapping, code):
+    data = {'code': code, 'outcome': 'not_sent' if code != 'upstream_outcome_unknown' else 'unknown',
+            'retryable': code == 'restarting', 'retry_after': 30, 'invocation_id': 'original'}
+    error = rpc_exception(-32000, 'structured peer response', data, wrapping)
+    # The response's own envelope outranks an older connect failure in its cause.
+    for leaf in I._leaves(error):
+        leaf.__cause__ = ConnectionRefusedError('earlier attempt, not this response')
+    client = Client([error, ok()])
+    with bounded(clock, .25):
+        if code == 'restarting':
+            with pytest.raises(I.ObservationBudgetExpired):
+                asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id='original'))
+            assert clock.sleeps == [.25] and clock.now == .25
+        else:
+            answer = asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id='original'))
+            assert I.tool_error(answer) == data and client.last_result is answer
+            assert clock.sleeps == []
+    assert len(client.sent) == 1 and client.reopens == 0 and I.current_observation_budget() is None
+    if code == 'restarting':
+        ordinary = Client([error, ok()])
+        assert asyncio.run(I.call_with_recovery(ordinary, 'node', 'append_note',
+                                              invocation_id='original')) == ok()
+        assert clock.sleeps == [.25, 30] and ordinary.sent[0] == ordinary.sent[1]
+
+
 class MapClient:
     def __init__(self, clock, stage):
         self.clock, self.stage, self.calls = clock, stage, []

@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,14 +27,16 @@ import workflowy_invocation as I
 #   id=observer-budget-real@native-observation,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Records delegated adapter attempts and the existing owner's transport classification under one inherited cap without changing replies or framing; native callers close expired contexts and supply independent old sessions and accepted work.,
+#   comment=Records delegated adapter attempts structured RPC error envelopes and current transport classifications under one inherited cap without replacing replies or framing; native callers retain independent sessions and accepted work.,
 # ]
 async def observe_recovery(factory, handle, cap, *, client=None, initialize=False):
     """Observe actual adapter owners; no outer timeout or replacement response.
 
     A supplied client is already open on the old native generation. Otherwise
     the actual context manager owns initialization and session cleanup. This
-    helper records facts only; the existing observer signal remains unchanged.
+    helper records facts only, including structured errors through task wrappers;
+    the existing observer signal remains unchanged. It cannot reconstruct errors
+    omitted from an earlier native run.
     """
     wf = client or factory()
     rows, originals = [], {}
@@ -55,7 +58,11 @@ async def observe_recovery(factory, handle, cap, *, client=None, initialize=Fals
                 return value
             except BaseException as error:
                 row.update(error_type=type(error).__name__, error=str(error),
-                           transport_loss=I.transport_loss(error), not_sent=I.not_sent(error))
+                           transport_loss=I.transport_loss(error), not_sent=I.not_sent(error),
+                           rpc_errors=[{'type': type(leaf).__module__ + '.' + type(leaf).__name__,
+                                        'error': I.as_dict(getattr(leaf, 'error', None))}
+                                       for leaf in I._leaves(error)
+                                       if I.as_dict(getattr(leaf, 'error', None))])
                 raise
             finally:
                 row['completed'] = time.monotonic()
@@ -237,7 +244,7 @@ def test_broken_pipe_expiry_closes_its_context_before_a_fresh_observer(monkeypat
 @contextmanager
 def private_peer(surface):
     state = {"refuse_until": 0, "faulted": False, "requests": [], "initializes": 0, "refusals": 0,
-             "deletes": 0, "launches": 0}
+             "deletes": 0, "launches": 0, "initialize_gate": None, "reply_gate": None}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -268,6 +275,8 @@ def private_peer(surface):
             method = request["method"]
             if method == "initialize":
                 state["initializes"] += 1
+                if state["initializes"] > 1 and state["initialize_gate"] is not None:
+                    assert state["initialize_gate"].wait(2), "private initialize was not released"
                 if time.monotonic() < state["refuse_until"]:
                     state["refusals"] += 1
                     self.answer(503, {"error": "private successor not ready"})
@@ -288,6 +297,13 @@ def private_peer(surface):
                 assert method == "tools/call"
                 family = request["params"]["name"]
                 args = request["params"]["arguments"]
+                if surface == 'stale' and not state['faulted'] and (family, args['verb']) == ('node', 'read'):
+                    state['faulted'] = True
+                    self.answer(404, {'jsonrpc': '2.0', 'id': None,
+                                      'error': {'code': -32600, 'message': 'Session not found'}})
+                    return
+                if state['reply_gate'] is not None and (family, args['verb']) == ('node', 'read'):
+                    assert state['reply_gate'].wait(2), "private read response was not released"
                 fault = (family, args["verb"]) == (("node", "read") if surface == "socket" else ("system", "job.status"))
                 if fault and not state["faulted"]:
                     state["faulted"] = True
@@ -314,6 +330,60 @@ def private_peer(surface):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize('kind', ['http', 'sdk', 'fastmcp'])
+@pytest.mark.parametrize('seam', ['stale-reopen', 'inflight-read'])
+def test_actual_adapter_stale_reopen_and_inflight_framing_keep_observer_only_cap(monkeypatch, kind, seam, record_property):
+    """Portable finite HTTP framing, not a Windows restart or a latency claim."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'private-fixture-not-a-credential')
+    # Accelerate only the provider's recovery sleep, not the SDK or HTTP framing.
+    async def recovery_sleep(delay):
+        await asyncio.sleep(0)
+    monkeypatch.setattr(I, 'asyncio', SimpleNamespace(sleep=recovery_sleep))
+    factory = oc_common.WorkflowyHTTP if kind == 'http' else lambda: oc_view.Workflowy(lightweight=kind == 'sdk')
+    expected = json.dumps({'success': True, 'note': 'working'})  # the peer's complete original answer
+    with private_peer('stale' if seam == 'stale-reopen' else 'slow-read') as (url, state):
+        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+
+        async def run():
+            async with factory() as wf:
+                gate = threading.Event()
+                state['initialize_gate' if seam == 'stale-reopen' else 'reply_gate'] = gate
+                release = threading.Timer(.6, gate.set)
+                release.start()
+                try:
+                    row = await observe_recovery(None, 'private-root', .25, client=wf)
+                finally:
+                    gate.set()
+                    release.cancel()
+                    release.join(timeout=2)
+            assert I.current_observation_budget() is None
+            # A separate ordinary context remains unbounded and gets real peer data.
+            async with factory() as ordinary:
+                assert await ordinary.read_note_text('private-root') == expected
+            return row
+
+        row = asyncio.run(run())
+        assert row['context_restored'] and row['elapsed_s'] >= row['cap_s']
+        sends = [item for item in row['attempts'] if item['owner'] == '_send_tool']
+        assert len(sends) == 1 and sends[0]['started'] < row['deadline']
+        if seam == 'stale-reopen':
+            assert row['outcome'] == 'observer-expired' and sends[0]['not_sent']
+            opens = [item for item in row['attempts'] if item['owner'] == '_open_once']
+            assert len(opens) == 1 and opens[0]['started'] < row['deadline'] <= opens[0]['completed']
+            if kind != 'http':
+                assert sends[0]['rpc_errors'] == [{'type': 'mcp.shared.exceptions.MCPError',
+                                                  'error': {'code': -32600, 'message': 'Session not found'}}]
+            assert state['faulted']
+        else:
+            assert row['outcome'] == 'returned' and row['value'] == expected
+            assert sends[0]['completed'] >= row['deadline'] and 'error_type' not in sends[0]
+        assert all(item['deadline'] == row['deadline'] for item in row['attempts'])
+        assert sum(request['method'] == 'tools/call' for _, request in state['requests']) == 2
+        record_property('portable_observation', json.dumps(row))
+        record_property('proof_limit', 'Private portable peer; accelerated provider sleep; no native or performance acceptance.')
 
 
 @pytest.mark.parametrize("kind", ["http", "sdk", "fastmcp"])

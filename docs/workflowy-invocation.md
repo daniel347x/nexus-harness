@@ -59,6 +59,14 @@ it. Invocation/adoption memory lives for the OpenCode process, not across an Ope
 or job loss, and is not needed by the identity protocol. Synthetic sessionless cases are covered, not a real
 stateless-daemon qualification; do not treat that fixture as permission to toggle the live daemon.
 
+The script-side `WorkflowyHTTP` and SDK `Workflowy` clients share `workflowy_invocation.py`.
+An exact JSON-RPC invalid-request (`-32600`) session rejection, including `Session not found`,
+reopens the session under the same key. It proves only that attempt was rejected: any earlier
+possibly sent attempt keeps `recover` intent. A tool/application error or matching words alone
+are not this rejection. Scoped observer budgets retain one absolute deadline across recovery,
+including nested initialization; they never cancel in-flight framing or ordinary unbounded calls.
+Portable adapter checks do not qualify native restart recovery or successor startup time.
+
 Checks: `node --test scripts/test_workflowy_invocation.mjs`, targeted `scripts/test_oc_upgrade_checks.py` and
 `scripts/test_opencode_server.py`. Upgrade SOURCE group UP-14 guards the consumed hook input, after-hook identity
 and lazy global-fetch seam; SOURCE checks are not a replacement for matching-binary qualification.
