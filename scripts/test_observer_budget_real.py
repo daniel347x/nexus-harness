@@ -27,10 +27,10 @@ import workflowy_invocation as I
 #   id=observer-budget-real@native-observation,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Records delegated adapter attempts structured RPC error envelopes and current transport classifications under one inherited cap without replacing replies or framing; native callers retain independent sessions and accepted work.,
+#   comment=Records delegated adapter attempts structured RPC envelopes and transport classifications under one inherited cap or an explicitly unbounded original call; native callers retain independent sessions and accepted work without replacing replies or framing.,
 # ]
 async def observe_recovery(factory, handle, cap, *, client=None, initialize=False):
-    """Observe actual adapter owners; no outer timeout or replacement response.
+    """Observe actual adapter owners; cap None leaves the original call unbounded.
 
     A supplied client is already open on the old native generation. Otherwise
     the actual context manager owns initialization and session cleanup. This
@@ -69,7 +69,7 @@ async def observe_recovery(factory, handle, cap, *, client=None, initialize=Fals
 
         setattr(wf, name, delegated)
     started = time.monotonic()
-    budget = I.ObservationBudget(started + cap)
+    budget = I.ObservationBudget(started + cap) if cap is not None else None
     prior = I.current_observation_budget()
     outcome, value = None, None
     try:
@@ -89,7 +89,7 @@ async def observe_recovery(factory, handle, cap, *, client=None, initialize=Fals
     finally:
         for name, original in originals.items():
             setattr(wf, name, original)
-    return {'cap_s': cap, 'started': started, 'deadline': budget.deadline,
+    return {'cap_s': cap, 'started': started, 'deadline': budget.deadline if budget else None,
             'elapsed_s': time.monotonic() - started, 'outcome': outcome,
             'value': value, 'attempts': rows,
             'context_restored': I.current_observation_budget() is prior}
@@ -107,7 +107,7 @@ def socket_observation(handle, cap):
 
 
 def verify_native_observers(record):
-    """Require actual attempts/finite framing, UNKNOWN and independent work/identity."""
+    """Require capped recovery beside an original accepted answer and separate successor."""
     socket = record['socket']
     assert socket['exit'] == 5 and 'UNKNOWN' in '\n'.join(socket['lines'])
     assert 'call `' in '\n'.join(socket['lines']) and socket['context_restored']
@@ -137,8 +137,27 @@ def verify_native_observers(record):
     assert record['unbounded']['answer'] and record['unbounded']['completed_after_expiry']
     assert record['unbounded']['completed'] > max(row['deadline'] for row in record['drain'].values())
     assert record['unbounded']['answer'] == record['unbounded']['expected_answer']
-    assert record['unbounded']['identity']['pid'] == record['successor']['pid']
-    assert record['unbounded']['identity']['daemon']['instance_id'] == record['successor']['daemon']['instance_id']
+    ordinary = record['unbounded']
+    assert ordinary['identity']['pid'] == record['old_identity']['pid']
+    assert ordinary['identity']['daemon']['instance_id'] == record['old_identity']['instance_id']
+    assert record['successor']['pid'] != record['old_identity']['pid']
+    assert record['successor']['daemon']['instance_id'] != record['old_identity']['instance_id']
+    assert record['successor']['daemon']['commit'] == record['old_identity']['daemon']['commit']
+    observation = ordinary['observation']
+    assert observation['cap_s'] is observation['deadline'] is None
+    assert observation['context_restored'] and observation['outcome'] == 'returned'
+    assert observation['value'] == ordinary['answer']
+    sends = [row for row in observation['attempts'] if row['owner'] == '_send_tool']
+    assert len(sends) == 1 and not I.tool_error(sends[0]['reply'])
+    assert I.result_text(sends[0]['reply']) == ordinary['expected_answer']
+    assert all(row['deadline'] is None for row in observation['attempts'])
+    assert ordinary['context_closed']
+    original = record['original_read_witness']
+    assert original['pid'] == record['old_identity']['pid']
+    assert original['entered_qpc'] < record['old_drain_qpc'] < original['released_qpc']
+    assert original['lifecycle_entered']['phase'] == 'running'
+    assert original['lifecycle_released']['phase'] == 'draining'
+    assert original['lifecycle_released']['active_work'] > 0
     witness = record['outage_witness']
     assert witness.get('connection_refused') or witness.get('connection_timed_out')
     assert record['finalization_witness']
@@ -158,13 +177,23 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
     drain = deepcopy(row)
     drain['attempts'] = [{'owner': '_send_tool', 'started': 10.02, 'deadline': deadline,
                          'reply': I.error_result({'code': 'restarting'})}]
-    identity = {'pid': 2, 'daemon': {'instance_id': 'successor'}}
+    identity = {'pid': 1, 'daemon': {'instance_id': 'old', 'commit': 'product'}}
+    original = 'original note'
+    observation = {'cap_s': None, 'deadline': None, 'context_restored': True,
+                   'outcome': 'returned', 'value': original, 'attempts': [
+                       {'owner': '_send_tool', 'deadline': None,
+                        'reply': {'content': [{'type': 'text', 'text': original}]}}]}
     record = {'socket': {'exit': 5, 'lines': ['UNKNOWN; call `rearm`'], 'context_restored': True},
               'accepted_work_still_held': True, 'drain': {'http': drain, 'sdk': deepcopy(drain)},
               'outage': {kind: deepcopy(row) for kind in ('http-initialize', 'sdk-initialize', 'http-reopen', 'sdk-reopen')},
-              'unbounded': {'context_unbounded': True, 'answer': 'original note', 'expected_answer': 'original note',
-                            'completed_after_expiry': True, 'completed': 12.0, 'identity': identity},
-              'successor': identity, 'outage_witness': {'connection_timed_out': True},
+              'unbounded': {'context_unbounded': True, 'answer': original, 'expected_answer': original,
+                            'completed_after_expiry': True, 'completed': 12.0, 'identity': identity,
+                            'context_closed': True, 'observation': observation},
+              'old_identity': {'pid': 1, 'instance_id': 'old', 'daemon': identity['daemon']},
+              'successor': {'pid': 2, 'daemon': {'instance_id': 'successor', 'commit': 'product'}},
+              'old_drain_qpc': 2.0, 'original_read_witness': {'pid': 1, 'entered_qpc': 1.0, 'released_qpc': 3.0,
+                  'lifecycle_entered': {'phase': 'running'}, 'lifecycle_released': {'phase': 'draining', 'active_work': 2}},
+              'outage_witness': {'connection_timed_out': True},
               'finalization_witness': 'Synthetic atexit path, not an OS-exit witness',
               'drain_cleanup': {'http_closed': True, 'sdk_closed': True},
               'client_lifetimes': {'drain': {'http': 1, 'sdk': 2}, 'outage': {'http': 3, 'sdk': 4}},
@@ -189,6 +218,41 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
     broken['unbounded']['completed'] = 10.0
     with pytest.raises(AssertionError):
         verify_native_observers(broken)
+    for mutate in ('answer', 'resend', 'deadline', 'origin', 'admission', 'release', 'successor'):
+        broken = deepcopy(record)
+        if mutate == 'answer':
+            broken['unbounded']['observation']['value'] = 'replacement answer'
+        elif mutate == 'resend':
+            broken['unbounded']['observation']['attempts'] *= 2
+        elif mutate == 'deadline':
+            broken['unbounded']['observation']['deadline'] = 11.0
+        elif mutate == 'origin':
+            broken['unbounded']['identity'] = deepcopy(broken['successor'])
+        elif mutate == 'admission':
+            broken['original_read_witness']['entered_qpc'] = 2.5
+        elif mutate == 'release':
+            broken['original_read_witness']['released_qpc'] = 1.5
+        else:
+            broken['successor']['daemon']['commit'] = 'wrong product'
+        with pytest.raises(AssertionError):
+            verify_native_observers(broken)
+
+
+def test_unbounded_recorder_returns_the_complete_original_answer(monkeypatch):
+    """Actual private adapter framing with cap None; not a native acceptance claim."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'private-fixture')
+    with private_peer('ordinary') as (url, state):
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        async def run():
+            async with oc_common.WorkflowyHTTP() as peer:
+                row = await observe_recovery(None, 'private-root', None, client=peer)
+            assert peer._http.sock is None
+            return row
+        row = asyncio.run(run())
+        assert row['value'] == json.dumps({'success': True, 'note': 'working'})
+        assert row['deadline'] is row['cap_s'] is None and row['context_restored']
+        assert len(row['attempts']) == 1 and row['attempts'][0]['deadline'] is None
+        assert state['launches'] == 0
 
 
 @pytest.mark.parametrize('kind', ['http', 'sdk'])
