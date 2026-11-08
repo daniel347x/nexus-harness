@@ -230,7 +230,7 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a current running Result is progress not a stop, and liveness never overrides a current verdict.,
+#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
@@ -241,8 +241,9 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     quick done-without-Result fall back to unjudged only after the applicable
     Owed/Keep/completed-seal rules. A current running Result is progress, not a
     stop: Owed, Keep and a completed seal still outrank it, and a Result older
-    than resumed_at stays superseded. Unknown liveness never proves a death,
-    and it never overrules a current done, halted or running Result.
+    than resumed_at stays superseded; like no current Result, it turns stuck
+    once the program is quiet past the grace. Unknown liveness never proves a
+    death, and liveness never overrules a current done or halted Result.
     """
     outcome = 'completed' if sealed is True else (sealed or None)
     if outcome == 'stopped':
@@ -276,6 +277,9 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     if sealed:
         return 'forgettable', 'sealed completed'
     if result and result.get('state') == 'running':
+        # Progress, not a verdict: a program quiet past the grace is stuck, as with no current Result.
+        if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
+            return 'needs_you', 'stuck'
         return 'running', 'running'
     return 'unjudged', 'done without a Result' if done_without_result else 'not yet judged'
 

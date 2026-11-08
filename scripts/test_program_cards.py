@@ -254,7 +254,9 @@ def test_done_and_halted_outrank_liveness(live):
 def test_current_running_result_is_progress_not_a_stop(live):
     kwargs = {'live': live, 'quiet_since': 0, 'sealed': False, 'mark': None}
     card = card_for_group(**parts(result='Still going.', state='running'))
-    assert pc.group(card, **kwargs) == ('running', 'running')
+    # A running Result is progress, not a verdict: quiet past the grace it is stuck, as with no Result.
+    assert pc.group(card, **kwargs) == (('needs_you', 'stuck') if live is False else ('running', 'running'))
+    assert pc.group(card, **{**kwargs, 'quiet_since': None}) == ('running', 'running')
     assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
     assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
     owed = card_for_group(**parts(result='Still going.', state='running', owed='Dan: review'))

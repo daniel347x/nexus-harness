@@ -159,10 +159,11 @@ program missing its Result can still owe Dan something. Otherwise, in order:
 5. Done with explicit Owed none, or a completed seal: forgettable.
 6. Current Result `running`: **running** (current progress, not a stop). Owed,
    Keep and a completed seal still outrank it. A Result older than `resumed_at`
-   is still step 1.
+   is still step 1. Like no current Result, it becomes needs_you / stuck once
+   the program is quiet past the grace.
 7. Otherwise unjudged.
 
-Liveness cannot overrule a current done/halted/running Result. `sealed` means a
+Liveness cannot overrule a current done/halted Result. `sealed` means a
 **completed** seal read from the existing local seal ledger. A seal does not
 short-circuit the no-current-Result/resume rule, Owed, halt or Keep.
 
