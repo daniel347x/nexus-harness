@@ -111,7 +111,7 @@ def socket_observation(handle, cap):
 #   id=observer-budget-real@consumer-observations,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Drives unchanged map and socket consumers on real private adapters; only launch redirects to an inert admitted job. Retains raw delegated status replies and one WSL cut clock so known-job expiry must actually cross drain rather than finish during slow pre-cut sentinel framing.,
+#   comment=Drives unchanged consumers on private adapters with inert fixture launches; finishes the independent sentinel observation before arming the known-job cap so slow real framing cannot spend that cap before drain. Retains raw status replies and one WSL cut clock without cancelling framing or work.,
 # ]
 class NativeConsumerObservations:
     """Original consumer seams and raw wire evidence, not another recovery or job implementation."""
@@ -202,12 +202,15 @@ class NativeConsumerObservations:
         finally:
             self.case.reset(token)
 
-    async def start(self, cap=15.0):
-        """Reach the real status/sentinel prelude, retaining time for observation through drain."""
-        for case in ('known-job', 'sentinel'):
+    async def start(self, cap=3.0):
+        """Finish sentinel framing first, then start the independent known-job observation."""
+        for case in ('sentinel', 'known-job'):
             self.rows[case] = {'launches': 0, 'lines': [], 'attempts': [], 'wire_attempts': [], '_ready': asyncio.Event()}
             self.tasks[case] = asyncio.create_task(self.run_map(case, cap))
-        for case, task in self.tasks.items():
+            task = self.tasks[case]
+            if case == 'sentinel':
+                await task
+                continue
             ready = asyncio.create_task(self.rows[case]['_ready'].wait())
             try:
                 await asyncio.wait((ready, task), return_when=asyncio.FIRST_COMPLETED)
@@ -267,7 +270,7 @@ class NativeConsumerObservations:
 
 
 def verify_native_consumer_extensions(record):
-    """Require completed SDK recovery and raw known-job rejection after the actual WSL cut witness."""
+    """Require completed SDK recovery and raw known-job refusal for the exact actual drain ID."""
     complete = record['sdk_completion']
     row = complete['observation']
     assert row['outcome'] == 'returned' and row['context_restored']
@@ -294,9 +297,14 @@ def verify_native_consumer_extensions(record):
             assert 'still running detached' in text and 'do NOT re-fire' in text and 'FAILED' not in text
             assert any(json.loads(item.get('reply', '{}')).get('status') == 'running'
                        for item in data['attempts'] if item['verb'] == 'job.status')
-            assert any(item['started'] >= record['drain_observed_monotonic']
-                       and item['arguments']['verb'] == 'job.status'
+            assert record['expected_restart_id']
+            # A request can enter just before admission closes and return typed
+            # refusal before the WSL file poll notices the cut. The daemon's
+            # matching restart ID, not that later poll, is the causal witness.
+            assert any(item['arguments']['verb'] == 'job.status'
                        and I.tool_error(item.get('reply')).get('code') == 'restarting'
+                       and I.tool_error(item.get('reply')).get('outcome') == 'not_sent'
+                       and I.tool_error(item.get('reply')).get('restart_id') == record['expected_restart_id']
                        for item in data['wire_attempts'])
             assert all(item['started'] < item['deadline'] for item in data['wire_attempts'])
         elif case == 'sentinel':
@@ -383,6 +391,7 @@ def verify_native_observers(record):
     assert witness.get('connection_refused') or witness.get('connection_timed_out')
     assert record['finalization_witness']
     if 'consumer_extensions' in record:
+        assert record['consumer_extensions']['expected_restart_id'] == I.tool_error(record['typed_drain_reply'])['restart_id']
         verify_native_consumer_extensions(record['consumer_extensions'])
     return record
 
@@ -430,11 +439,12 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
                  'error': {'code': -32600, 'message': 'Session not found'}}]}]
     if framing == 'consumer-completion':
         record['consumer_extensions'] = consumer_extension_fixture()
+        record['typed_drain_reply'] = I.error_result({'code': 'restarting', 'restart_id': 'synthetic-drain'})
     verify_native_observers(record)
     if framing == 'consumer-completion':
         for change in ('missing-reopen', 'late-attempt', 'new-key', 'wrong-successor', 'expiry-is-failure',
                        'second-launch', 'sentinel-is-failure', 'pre-launch-refire', 'metadata-done', 'recheck-deadline',
-                       'no-drain-status', 'status-before-cut'):
+                       'no-drain-status', 'wrong-restart'):
             broken = deepcopy(record)
             extension = broken['consumer_extensions']
             complete = extension['sdk_completion']['observation']
@@ -461,7 +471,7 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
             elif change == 'no-drain-status':
                 extension['maps']['known-job']['wire_attempts'] = []
             else:
-                extension['drain_observed_monotonic'] = 99.0
+                extension['expected_restart_id'] = 'unrelated-drain'
             with pytest.raises(AssertionError):
                 verify_native_observers(broken)
     if framing == 'late-session-rejection':
@@ -584,7 +594,7 @@ def test_broken_pipe_expiry_closes_its_context_before_a_fresh_observer(monkeypat
 def private_peer(surface):
     state = {"refuse_until": 0, "faulted": False, "requests": [], "initializes": 0, "refusals": 0,
              "deletes": 0, "launches": 0, "initialize_gate": None, "reply_gate": None,
-             'consumer_draining': False, 'fixture_jobs': {}, 'sdk_stale_once': False}
+             'consumer_draining': False, 'fixture_jobs': {}, 'sdk_stale_once': False, 'resolve_delay': 0}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -647,7 +657,8 @@ def private_peer(surface):
                     return
                 if state['consumer_draining']:
                     self.answer(200, {'jsonrpc': '2.0', 'id': request['id'], 'result': I.error_result({
-                        'code': 'restarting', 'outcome': 'not_sent', 'retryable': True, 'retry_after': .01})})
+                        'code': 'restarting', 'outcome': 'not_sent', 'retryable': True, 'retry_after': .01,
+                        'restart_id': 'private-scripted-drain'})})
                     return
                 if state['sdk_stale_once'] and (family, args['verb']) == ('node', 'read'):
                     state['sdk_stale_once'] = False
@@ -677,6 +688,7 @@ def private_peer(surface):
                     elif surface == 'consumer' and args['verb'] == 'job.status':
                         payload = state['fixture_jobs'][args['params']['job_id']]
                     elif surface == 'consumer' and args['verb'] == 'resolve':
+                        time.sleep(state['resolve_delay'])
                         payload['match_count'] = 0
                     value = {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}
             self.answer(200, {"jsonrpc": "2.0", "id": request["id"], "result": value}, session=method == "initialize")
@@ -714,7 +726,7 @@ def consumer_extension_fixture():
                     'WARNING job completed' if case == 'sentinel' else
                     'fixture-job still running detached; do NOT re-fire'],
                 'wire_attempts': [{'started': 1.5, 'deadline': 2.0, 'arguments': {'verb': 'job.status'},
-                                   'reply': I.error_result({'code': 'restarting'})}],
+                                   'reply': I.error_result({'code': 'restarting', 'outcome': 'not_sent', 'restart_id': 'synthetic-drain'})}],
                 'attempts': [{'family': 'system', 'verb': 'job.status', 'started': 1.0, 'deadline': 2.0,
                               'reply': json.dumps({'status': 'completed' if case == 'sentinel' else 'running'})},
                              {'family': 'beacon', 'verb': 'resolve', 'started': 1.1, 'deadline': 2.0}]}
@@ -722,7 +734,8 @@ def consumer_extension_fixture():
               'context_restored': True, 'deadline': 2.0, 'attempts': [{
                   'started': 1.0, 'deadline': 2.0, 'arguments': {'verb': 'point.read'}}],
               'rechecks': [{'deadline': 2.0}]}
-    return {'drain_observed_monotonic': 1.4, 'sdk_completion': {'observation': {'outcome': 'returned', 'context_restored': True,
+    return {'drain_observed_monotonic': 1.4, 'expected_restart_id': 'synthetic-drain',
+            'sdk_completion': {'observation': {'outcome': 'returned', 'context_restored': True,
                     'value': answer, 'deadline': 90.0, 'attempts': attempts},
                 'expected_answer': answer, 'context_closed': True, 'before_generation': 1,
                 'after_generation': 2, 'identity': deepcopy(identity)}, 'successor': identity,
@@ -730,10 +743,12 @@ def consumer_extension_fixture():
             'sockets': {case: deepcopy(socket) for case in ('metadata', 'recheck')}}
 
 
-def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, record_property):
-    """Portable construction of the native consumer driver; no native job or latency credit."""
+@pytest.mark.parametrize('slow_sentinel', [False, True])
+def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, record_property, slow_sentinel):
+    """Real private frames; slow sentinel setup cannot consume the independent known-job cap."""
     monkeypatch.setattr(oc_view, '_token', lambda: 'private-consumer-fixture')
     with private_peer('consumer') as (url, state):
+        state['resolve_delay'] = .6 if slow_sentinel else 0
         monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
         monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
         async def run():
@@ -742,7 +757,7 @@ def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, reco
             async with oc_view.Workflowy(lightweight=True):
                 pass
             with NativeConsumerObservations('private-root') as owner:
-                await owner.start(cap=3.0)
+                await owner.start(cap=.25 if slow_sentinel else 3.0)
                 cut = time.monotonic()
                 state['consumer_draining'] = True
                 maps, sockets = await asyncio.gather(owner.finish(), asyncio.to_thread(owner.socket_cases))
@@ -754,7 +769,8 @@ def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, reco
                 observation = await observe_recovery(None, 'private-root', 5.0, client=peer)
                 after = peer._session_generation
             result = consumer_extension_fixture()
-            result.update(maps=maps, sockets=sockets, drain_observed_monotonic=cut)
+            result.update(maps=maps, sockets=sockets, drain_observed_monotonic=cut,
+                          expected_restart_id='private-scripted-drain')
             result['sdk_completion'].update(observation=observation, expected_answer=expected,
                 before_generation=before, after_generation=after, context_closed=peer._client is None)
             return verify_native_consumer_extensions(result)
