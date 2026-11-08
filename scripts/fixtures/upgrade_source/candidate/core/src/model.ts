@@ -1,3 +1,4 @@
+// ── excerpt · packages/core/src/model.ts lines 186–255 · upstream v2.2.6 dc2ffcf ──
     const read = Effect.fn("Model.snapshot")(function* () {
       while (true) {
         const current = yield* providers.snapshot()
@@ -23,6 +24,10 @@
                     ...model,
                     ...(provider?.canonical === undefined ? {} : { canonical: provider.canonical }),
                     package: model.package ?? provider?.package,
+                    compatibility:
+                      provider?.compatibility === undefined
+                        ? model.compatibility
+                        : { ...provider.compatibility, ...model.compatibility },
                     settings: Provider.mergeOverlay(
                       Provider.modelSettings(provider?.settings),
                       Provider.modelSettings(model.settings),
@@ -37,10 +42,29 @@
             ]
           }),
         )
+        if (disableFree)
+          for (const providerID of [Provider.ID.opencode, Provider.ID.make("opencode-go")])
+            byProvider.get(providerID)?.forEach((model, id, models) => {
+              if (!model.cost.some((cost) => cost.input > 0)) models.delete(id)
+            })
+        // Non-chat models (image, decision…) only show up when listed by type, so nothing that
+        // picks or resolves a session model can reach them.
+        const other = new Map<Model.Type, Info[]>()
+        byProvider.forEach((models) =>
+          models.forEach((model, id) => {
+            if ((model.type ?? "chat") === "chat") return
+            models.delete(id)
+            if (model.enabled) other.set(model.type!, [...(other.get(model.type!) ?? []), model])
+          }),
+        )
         const all = Array.from(byProvider.values())
           .flatMap((models) => Array.from(models.values()))
           .sort((left, right) => right.time.released - left.time.released)
-        cached = freeze({ data, all, available: all.filter((model) => model.enabled), byProvider }, true)
+        other.forEach((models) => models.sort((left, right) => right.time.released - left.time.released))
+        cached = freeze(
+          { data, all, available: preferFree(all.filter((model) => model.enabled)), other, byProvider },
+          true,
+        )
         return cached
       }
     })

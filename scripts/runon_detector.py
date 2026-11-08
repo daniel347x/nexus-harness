@@ -300,6 +300,105 @@ def validate_spaces(original: str, repaired: str) -> bool:
     return i == len(original)
 
 
+HARD_ATOMS = re.compile(
+    r"\[ap:[A-Za-z0-9]+\]"
+    r"|(?:https?://|www\.)[^\s<>`]+"
+    r"|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|(?:[A-Za-z]:[\\/]|~/|\.{1,2}/|(?<![\w.])/(?=[\w.-]+/))[^\s<>`]+"
+    r"|\b(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,64}\b"
+    r"|\b\w*_\w*\b"
+    r"|\b[A-Z][A-Z0-9]*[0-9][A-Z0-9]*\b"
+    r"|[0-9]+(?:[.:][0-9]+)*"
+)
+CODE_SPAN = re.compile(r"(`+)[^`\n]+?\1")
+YAML_KEY = re.compile(r"(?m)^[ \t]*(?:- )?([A-Za-z_][\w.-]*)(?=:(?:[ \t]|$))")
+
+
+def _key_like(name: str) -> bool:
+    """A real mapping key: snake_case, lower camelCase, or one short lowercase word."""
+    return "_" in name or bool(re.fullmatch(r"[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+", name)) \
+        or bool(re.fullmatch(r"[a-z][a-z0-9.-]{0,15}", name))
+
+
+def full_field_mask(text: str) -> bytearray:
+    """Gaps a whole-field repair may fill: anywhere in prose, never inside hard atoms.
+
+    Unlike space_insertion_mask, identifier-shaped runs (camelCase, slash lists,
+    dotted joins, prose before a colon) stay open, because a long glued prose run
+    looks exactly like them; the repair model judges. Non-YAML code fences, inline
+    code, handles, URLs, emails, UUIDs, real paths, mixed hex hashes, snake_case
+    and session ids, uppercase-digit unit names, numbers, YAML keys that look like
+    keys (snake_case, camelCase or one short word before ': ') and Markdown markers
+    stay exact, and no space may touch whitespace.
+    """
+    allowed = bytearray(len(text) + 1)
+    for gap in range(1, len(text)):
+        before, after = text[gap - 1], text[gap]
+        if before.isspace() or after.isspace() or before in "*_~`\\" or after in "*_~`\\":
+            continue
+        allowed[gap] = 1
+
+    def close(start: int, end: int) -> None:
+        allowed[start + 1:end] = b"\0" * max(0, end - start - 1)
+
+    cursor = 0
+    while opening := FENCE.search(text, cursor):
+        marker = opening.group(1)
+        closing = re.compile(r"(?m)^ {0,3}" + re.escape(marker[0]) + "{" + str(len(marker)) + r",}[ \t]*(?:\n|$)")
+        end = closing.search(text, opening.end())
+        cursor = end.end() if end else len(text)
+        language = text[opening.start():opening.end()].strip()[len(marker):].strip().lower()
+        close(opening.start(), opening.end())
+        if language in ("yaml", "yml"):
+            close(end.start() if end else len(text), cursor)  # YAML values are prose; keys are atoms below.
+        else:
+            close(opening.start(), cursor)
+    for pattern in (CODE_SPAN, HARD_ATOMS):
+        for match in pattern.finditer(text):
+            close(match.start(), match.end())
+    for match in YAML_KEY.finditer(text):
+        if _key_like(match.group(1)):
+            close(match.start(1), match.end(1))
+    return allowed
+
+
+# @beacon[
+#   id=opc-runon@merge_full_field,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Takes a whole-field model repair only as ASCII-space insertions into the original: any other change returns None (the original lands); insertions inside hard atoms or beside existing whitespace are dropped, the rest kept.,
+# ]
+def merge_full_field(original: str, repaired: object) -> dict | None:
+    """The whole-field repair's one gate, by construction rather than trust.
+
+    The repaired text must be the original with ASCII spaces inserted and
+    nothing else changed; otherwise the whole repair is refused (None). The
+    result is rebuilt from the ORIGINAL plus only those inserted spaces that
+    fall on full_field_mask gaps, one per gap: a space proposed inside a
+    handle, path, hash, number or code is dropped without losing the others.
+    """
+    if not isinstance(repaired, str):
+        return None
+    allowed = full_field_mask(original)
+    proposed: set[int] = set()
+    i = j = 0
+    while j < len(repaired):
+        if i < len(original) and original[i] == repaired[j]:
+            i, j = i + 1, j + 1
+            continue
+        if repaired[j] != " ":
+            return None
+        proposed.add(i)
+        j += 1
+    if i != len(original):
+        return None
+    kept = sorted(gap for gap in proposed if 0 < gap < len(original) and allowed[gap])
+    gaps = set(kept)
+    text = "".join((" " if offset in gaps else "") + character for offset, character in enumerate(original))
+    return {"text": text, "inserted": len(kept), "dropped": len(proposed) - len(kept)}
+
+
 # @beacon[
 #   id=opc-runon@apply_replacements,
 #   slice_labels=opc-basic,
@@ -471,14 +570,14 @@ class RunOnDetector:
 #   id=opc-runon@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only file CLI and one-shot JSON bridge over the same detector sparse replacement application and final space validator; no second classifier or persistent process.,
+#   comment=Read-only file CLI and one-shot JSON bridge over the same detector, sparse replacement application, the final space validator and the whole-field repair gate; no second classifier or persistent process.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, nargs="?")
     parser.add_argument("--vocabulary", type=Path, required=True, help="frozen Leg 2 vocabulary snapshot or JSON word -> count object")
     parser.add_argument("--json", action="store_true", help="emit the complete score, including a clean result")
-    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, texts plus replacements to apply, or pairs to validate")
+    parser.add_argument("--bridge", action="store_true", help="one JSON request on stdin: texts to detect, texts plus replacements to apply, pairs to validate, or full [original, repaired] pairs to gate")
     args = parser.parse_args(argv)
     if args.bridge:
         request = json.load(sys.stdin)
@@ -487,6 +586,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if "pairs" in request:
             print(json.dumps({"valid": all(validate_spaces(a, b) for a, b in request["pairs"])}))
+            return 0
+        if "full" in request:
+            # Whole-field repairs: each pair stands alone; a refused one keeps its original.
+            results = []
+            for original, repaired in request["full"]:
+                merged = merge_full_field(original, repaired)
+                results.append({"valid": merged is not None, "text": merged["text"] if merged else original,
+                                "inserted": merged["inserted"] if merged else 0,
+                                "dropped": merged["dropped"] if merged else 0})
+            print(json.dumps({"results": results}, ensure_ascii=False))
             return 0
     elif args.file is None:
         parser.error("a file or --bridge is required")

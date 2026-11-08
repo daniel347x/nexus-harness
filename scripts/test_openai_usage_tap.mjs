@@ -129,6 +129,23 @@ test("native fact whitelist strips text, arguments, results, arbitrary states an
   await f.cleanup()
 })
 
+test("OpenCode 2.2's native field carries item and response ids, still scalar-only", async t => {
+  const f = await fixture(t)
+  f.push(event(1, "session.step.started", { agent: "test", model: { providerID: "openai", id: "gpt-test" }, started: 999 }))
+  f.push(event(2, "session.reasoning.started", { native: { itemId: "rs_native", reasoningEncryptedContent: "SECRET_SENTINEL" } }))
+  f.push(event(3, "session.tool.called", { id: "call_native", input: { text: "SECRET_SENTINEL" }, native: { itemId: "fc_native" } }))
+  f.push(event(4, "session.text.ended", { text: "SECRET_SENTINEL", native: { itemId: "msg_native" } }))
+  f.push(event(5, "session.step.ended", { native: { responseId: "resp_native", secret: "SECRET_SENTINEL" } }))
+  f.push(event(6, "session.execution.succeeded", {}))
+  const rows = await f.rows(rows => rows.some(r => r.type === "session.execution.succeeded"))
+  assert.doesNotMatch(JSON.stringify(rows), /SECRET_SENTINEL|reasoningEncryptedContent/)
+  assert.equal(rows.find(r => r.type === "session.reasoning.started").item_id, "rs_native")
+  assert.equal(rows.find(r => r.type === "session.tool.called").item_id, "fc_native")
+  assert.equal(rows.find(r => r.type === "session.text.ended").item_id, "msg_native")
+  assert.equal(rows.find(r => r.type === "session.step.ended").response_id, "resp_native")
+  await f.cleanup()
+})
+
 test("gap, reused assistant generations and execution-end after a hot-load gap stay scalar", async t => {
   const f = await fixture(t)
   f.push(event(1, "session.step.started", { model: { providerID: "openai", id: "test" } }))

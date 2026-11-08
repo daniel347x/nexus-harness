@@ -77,7 +77,6 @@
     },
     "xai": {
       "settings": {
-        "baseURL": "http://127.0.0.1:4097/xai/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }
@@ -85,6 +84,13 @@
     "moonshotai": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/moonshotai/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "kimi-code-plan-global": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/kimi/coding/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }

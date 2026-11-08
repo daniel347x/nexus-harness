@@ -27,7 +27,7 @@ elif [ -s "$CONNECTOR_FILE" ] && command -v cmd.exe >/dev/null; then
   else echo "Workflowy daemon: still NOT reachable after 90 s; check the connector window (port conflict? Docker?)"; fi
 else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766 and no connector command in $CONNECTOR_FILE; start it on Windows first"; fi
 
-# The payload proxy: every OpenCode provider's baseURL points at it, so without it every OpenCode model call fails.
+# The payload proxy: every OpenCode provider's baseURL but xai's points at it, so without it those model calls fail.
 # Nothing starts it at boot (the OpenCode restart script restarts it; a reboot does not run that script).
 if up 4097; then echo "Payload proxy: already up (4097)"
 else rm -f "$HOME/.local/state/opencode-payload-proxy/proxy.pid"; bash "$HERE/../proxy/oc_payload_proxy.sh" start; fi

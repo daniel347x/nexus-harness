@@ -1,59 +1,57 @@
-// ── excerpt · packages/ai/src/protocols/openai-responses.ts lines 136–152 · upstream v2.0.24 e7a34f0 ──
-  restoreHostedToolItem: (item: unknown) => (Schema.is(OpenAIResponsesHostedToolItem)(item) ? item : undefined),
-} satisfies OpenResponses.ProviderAdapter
-
-// GPT-6 and later default to `configuration_update` support, except in `reasoning.mode: "pro"`
-// or alongside automatic `context_management` compaction.
+// ── excerpt · packages/ai/src/protocols/openai-responses.ts lines 166–174 · upstream v2.2.6 dc2ffcf ──
 const supportsEffortUpdates = (request: LLMRequest) => {
   if (request.providerOptions?.contextManagement !== undefined) return false
+  if (request.providerOptions?.reasoningMode === "pro") return false
   if (Schema.is(Schema.Struct({ mode: Schema.Literal("pro") }))(request.http?.body?.reasoning)) return false
-  const override = request.model.compatibility?.supportsEffortUpdates
+  const override = request.model.capabilities?.reasoning?.updates
   if (override !== undefined) return override
   const match = /(?:^|\/)gpt-(\d+)(?:\.\d+)?(?:-|$)/i.exec(request.model.id)
   return match !== null && Number(match[1]) >= 6
 }
-
-const nativeImageToolInput = (tool: ToolDefinition) => {
-  const native = tool.native?.openai
-  return ProviderShared.isRecord(native) && native.type === "image_generation" ? native : undefined
-
-// ── excerpt · packages/ai/src/protocols/openai-responses.ts lines 196–215 · upstream v2.0.24 e7a34f0 ──
-  })
-
+// ── excerpt · packages/ai/src/protocols/openai-responses.ts lines 239–269 · upstream v2.2.6 dc2ffcf ──
 const fromRequest = Effect.fn("OpenAIResponses.fromRequest")(function* (request: LLMRequest) {
   const management = yield* ProviderShared.validateWith(
     Schema.decodeUnknownEffect(Schema.UndefinedOr(ContextManagement)),
   )(request.providerOptions?.contextManagement)
   const options = OpenResponsesOptions.resolve(request)
+  const reasoning = Schema.decodeUnknownSync(ReasoningOptions)(request.providerOptions ?? {})
   const updates = resolveEffortUpdates(request, options.reasoningEffort)
+  const generation = OpenResponses.lowerGeneration(request, { ...options, reasoningEffort: updates.effort })
+  const custom = OpenAIFreeform.tools(request)
   return {
     ...(yield* OpenResponses.lowerConversation(updates.request, adapter)),
-    ...OpenResponses.lowerGeneration(request, { ...options, reasoningEffort: updates.effort }),
+    ...generation,
+    ...Cache.openAIRequestTTL(requestTTL(request)),
+    ...(generation.reasoning || reasoning.reasoningMode || reasoning.reasoningContext
+      ? {
+          reasoning: {
+            ...generation.reasoning,
+            mode: reasoning.reasoningMode,
+            context: reasoning.reasoningContext,
+          },
+        }
+      : {}),
     context_management: management?.map((edit) => ({ type: edit.type, compact_threshold: edit.compactThreshold })),
     tools: request.tools.length === 0 ? undefined : yield* lowerTools(request),
     tool_choice:
       request.tools.length === 0
         ? undefined
-        : (OpenResponses.allowedToolChoice(request) ??
-          (request.toolChoice ? yield* lowerToolChoice(request.toolChoice, request.tools) : undefined)),
+        : (OpenResponses.allowedToolChoice(options, custom) ??
+          (request.toolChoice ? yield* lowerToolChoice(request.toolChoice, request.tools, custom) : undefined)),
   }
 })
-
-// ── excerpt · packages/ai/src/protocols/openai-responses.ts lines 290–306 · upstream v2.0.24 e7a34f0 ──
+// ── excerpt · packages/ai/src/protocols/openai-responses.ts lines 324–337 · upstream v2.2.6 dc2ffcf ──
 export const protocol = Protocol.make({
   id: ADAPTER,
   body: {
     schema: OpenAIResponsesBody,
     from: fromRequest,
   },
-  stream: {
-    event: OpenResponses.protocol.stream.event,
-    initial: (request) => OpenResponses.initial(request, adapter),
-    step,
-    terminal: OpenResponses.terminal,
-  },
+  stream: ResponsesHostedTools.stream(adapter, HOSTED_TOOLS, (state, event) => {
+    if (event.type !== "response.reasoning_text.delta") return undefined
+    return event.item_id !== undefined
+      ? Effect.succeed(OpenResponses.onReasoningDelta(state, event, event.item_id))
+      : ProviderShared.eventError(ADAPTER, `${event.type} is missing item_id`)
+  }),
   supportsEffortUpdates,
 })
-
-const endpoint = Endpoint.path<OpenAIResponsesBody>(PATH, { baseURL: DEFAULT_BASE_URL })
-const auth = Auth.none

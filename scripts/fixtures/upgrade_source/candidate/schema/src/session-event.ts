@@ -1,4 +1,4 @@
-// Verbatim observation excerpts · upstream v2.0.24 e7a34f09 · schema/src/session-event.ts
+// ── excerpt · packages/schema/src/session-event.ts lines 29–38 · upstream v2.2.6 dc2ffcf ──
 const Base = {
   sessionID: SessionID,
 }
@@ -9,11 +9,7 @@ const options = {
     version: 1,
   },
 } as const
-
-export namespace Execution {
-  export const Started = Event.durable({ type: "session.execution.started", ...options, schema: Base })
-  export type Started = typeof Started.Type
-
+// ── excerpt · packages/schema/src/session-event.ts lines 248–263 · upstream v2.2.6 dc2ffcf ──
   export const Succeeded = Event.durable({ type: "session.execution.succeeded", ...options, schema: Base })
   export type Succeeded = typeof Succeeded.Type
 
@@ -27,16 +23,10 @@ export namespace Execution {
   export const Interrupted = Event.durable({
     type: "session.execution.interrupted",
     ...options,
-    schema: {
-      ...Base,
-      reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"]),
-    },
+    schema: { ...Base, reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"]) },
   })
   export type Interrupted = typeof Interrupted.Type
-}
-
-export namespace Step {
-  export const Started = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 335–347 · upstream v2.2.6 dc2ffcf ──
     type: "session.step.started",
     ...options,
     schema: {
@@ -50,9 +40,7 @@ export namespace Step {
     },
   })
   export type Started = typeof Started.Type
-
-  /** Records the provider response-body boundary independently of tool settlement. */
-  export const Streamed = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 351–393 · upstream v2.2.6 dc2ffcf ──
     type: "session.step.streamed",
     ...options,
     schema: {
@@ -70,7 +58,7 @@ export namespace Step {
       assistantMessageID: SessionMessage.ID,
       finish: FinishReason,
       rawFinish: Schema.String.pipe(optional),
-      providerState: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
       cost: Money.USD,
       tokens: TokenUsage.Info,
       snapshot: Snapshot.ID.pipe(optional),
@@ -88,7 +76,7 @@ export namespace Step {
       error: SessionError.Error,
       finish: Schema.Literals(["content-filter"]).pipe(optional),
       rawFinish: Schema.String.pipe(optional),
-      providerState: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
       cost: Money.USD.pipe(optional),
       tokens: TokenUsage.Info.pipe(optional),
       snapshot: Snapshot.ID.pipe(optional),
@@ -96,10 +84,7 @@ export namespace Step {
     },
   })
   export type Failed = typeof Failed.Type
-}
-
-export namespace Text {
-  export const Ended = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 421–431 · upstream v2.2.6 dc2ffcf ──
     type: "session.text.ended",
     ...options,
     schema: {
@@ -107,26 +92,22 @@ export namespace Text {
       assistantMessageID: SessionMessage.ID,
       ordinal: NonNegativeInt,
       text: Schema.String,
-      state: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
     },
   })
   export type Ended = typeof Ended.Type
-}
-
-export namespace Reasoning {
-  export const Started = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 436–445 · upstream v2.2.6 dc2ffcf ──
     type: "session.reasoning.started",
     ...options,
     schema: {
       ...Base,
       assistantMessageID: SessionMessage.ID,
       ordinal: NonNegativeInt,
-      state: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
     },
   })
   export type Started = typeof Started.Type
-
-  export const Ended = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 460–470 · upstream v2.2.6 dc2ffcf ──
     type: "session.reasoning.ended",
     ...options,
     schema: {
@@ -134,13 +115,11 @@ export namespace Reasoning {
       assistantMessageID: SessionMessage.ID,
       ordinal: NonNegativeInt,
       text: Schema.String,
-      state: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
     },
   })
   export type Ended = typeof Ended.Type
-}
-
-export namespace Tool {
+// ── excerpt · packages/schema/src/session-event.ts lines 474–489 · upstream v2.2.6 dc2ffcf ──
   const ToolBase = {
     ...Base,
     assistantMessageID: SessionMessage.ID,
@@ -157,22 +136,18 @@ export namespace Tool {
       },
     })
     export type Started = typeof Started.Type
-  }
-
-  export const Called = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 513–522 · upstream v2.2.6 dc2ffcf ──
     type: "session.tool.called",
     ...options,
     schema: {
       ...ToolBase,
       input: Schema.Record(Schema.String, Schema.Unknown),
       executed: Schema.Boolean,
-      state: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
     },
   })
   export type Called = typeof Called.Type
-
-  /** Canonical terminal success: one non-empty model representation plus optional UI metadata. */
-  export const Success = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 536–549 · upstream v2.2.6 dc2ffcf ──
     type: "session.tool.success",
     durable: {
       aggregate: "sessionID",
@@ -183,12 +158,11 @@ export namespace Tool {
       content: Schema.NonEmptyArray(Content),
       metadata: Schema.Record(Schema.String, Schema.Json).pipe(optional),
       executed: Schema.Boolean,
-      resultState: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
     },
   })
   export type Success = typeof Success.Type
-
-  export const Failed = Event.durable({
+// ── excerpt · packages/schema/src/session-event.ts lines 557–584 · upstream v2.2.6 dc2ffcf ──
     type: "session.tool.failed",
     durable: {
       aggregate: "sessionID",
@@ -200,7 +174,7 @@ export namespace Tool {
       content: Schema.NonEmptyArray(Content).pipe(optional),
       metadata: Schema.Record(Schema.String, Schema.Json).pipe(optional),
       executed: Schema.Boolean,
-      resultState: SessionMessage.ProviderState.pipe(optional),
+      native: SessionMessage.Native.pipe(optional),
     },
   })
   export type Failed = typeof Failed.Type
@@ -217,4 +191,3 @@ export const RetryScheduled = Event.durable({
     error: SessionError.Error,
   },
 })
-export type RetryScheduled = typeof RetryScheduled.Type

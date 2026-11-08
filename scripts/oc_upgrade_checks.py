@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-03…UP-16 and WR-01) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-02…UP-18 and WR-01) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -32,6 +32,7 @@ from pathlib import Path
 REQUIRED_SOURCE_FILES = (
     "protocol/openapi.json",
     "protocol/src/groups/session.ts",
+    "protocol/src/groups/debug.ts",
     "core/src/session.ts",
     "core/src/session/projector.ts",
     "core/src/session/instruction-state.ts",
@@ -41,19 +42,25 @@ REQUIRED_SOURCE_FILES = (
     "core/src/plugin/provider/chatgpt.ts",
     "plugin/src/promise/session.ts",
     "ai/src/route/client.ts",
+    "ai/src/route/transport/http.ts",
     "ai/src/effort-updates.ts",
     "ai/src/protocols/openai-responses.ts",
     "ai/src/protocols/open-responses.ts",
+    "ai/src/protocols/openai-freeform.ts",
     "plugin/src/promise/tool.ts",
     "core/src/tool.ts",
     "core/src/mcp/client.ts",
+    "core/src/mcp/connection.ts",
     "core/src/mcp/index.ts",
     "core/src/mcp/oauth.ts",
+    "core/src/tool/mcp.ts",
     "core/src/provider.ts",
     "core/src/model.ts",
     "core/src/integration.ts",
     "server/src/handlers/model.ts",
+    "server/src/handlers/debug.ts",
     "server/src/location.ts",
+    "schema/src/location.ts",
     "schema/src/session-event.ts",
     "schema/src/session-message.ts",
     "schema/src/event.ts",
@@ -641,7 +648,8 @@ def check_up05(rep: Report, spec: Spec, src: SourceTree) -> None:
         kinds = []
         for part in spec.resolve(before).get("anyOf", []):
             if isinstance(part, dict):
-                kinds.append(str(part.get("pattern", "")))
+                # 2.0.32 moved the id pattern behind a $ref (Session.Message.ID); resolve before reading it.
+                kinds.append(str(spec.resolve(part).get("pattern", "")))
         c.need(any("^msg_" in pattern for pattern in kinds), "POST fork request: `before` is no longer a msg_ id")
         data = props(spec, spec.response_schema("/api/session/{sessionID}/fork", "post")).get("data", {})
         c.need("fork" in props(spec, data), "fork Session.Info: the `fork` lineage is missing from the response")
@@ -676,8 +684,8 @@ def check_up05(rep: Report, spec: Spec, src: SourceTree) -> None:
 def check_up06(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-06", "SOURCE", "settled tool-bearing history copied; new outer ids, retained data/timestamps",
-        "U projector 106–225 settled assistant/shell/compaction predicates and copied row.data/time; "
-        "R normalized complete-message hashes",
+        "U projector projectFork settled assistant/shell/compaction predicates, forkedID outer ids and copied "
+        "row.data/time; R normalized complete-message hashes",
         "core/src/session/projector.ts projectFork",
         "fork copying changed (active projections could be copied, tool payload/time data could be dropped or "
         "rewritten, or the source row could be reused instead of a new outer id) — review against "
@@ -690,12 +698,15 @@ def check_up06(rep: Report, src: SourceTree) -> None:
         "!= 'shell' or json_extract",
         "!= 'compaction' or json_extract",
         "'$.status') != 'running'",
-        "id: SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${row.seq}`)",
+        "const forkedID = (seq: number) => SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seq}`)",
+        "id: forkedID(row.seq)",
         "session_id: event.data.sessionID",
         "type: row.type",
-        "data: row.data",
+        # Off by default (experimental.media_blob): inline media becomes blob refs the read path rehydrates.
+        "data: media ? yield* SessionBlob.externalizeRow(db, row.data) : row.data",
         "time_created: row.time_created",
         "time_updated: row.time_updated",
+        "DatabaseBatch.insertBatches(SessionMessageTable, values)",
     ))
     text = src.read("core/src/session/projector.ts") or ""
     running = "'$.status') != 'running'"
@@ -775,11 +786,11 @@ def check_up08(rep: Report, src: SourceTree) -> None:
     src.need_block(c, "core/src/session/model-request.ts", "export const baseTranscript = (input: {", (
         "input.agent.system",
         "SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name))",
-        "input.initial",
+        "Instructions.join(input.initial)",
         "messages: toLLMMessages(input.messages, input.model.ref, providerMetadataKey)",
     ), body_marker="}) => {")
     src.need_window(c, "core/src/session/model-request.ts",
-                    "const affinity = SessionAffinity.get(session)", "LLMRequest.update(base, {", (
+                    "const affinity = SessionAffinity.get(session)", "const request = {", (
         "tools: Array.from(hooked, ([name, t]) => ({ ...t, name }))",
         'hooks.trigger("session", "model.request"',
     ))
@@ -789,13 +800,12 @@ def check_up08(rep: Report, src: SourceTree) -> None:
 
 def check_up09(rep: Report, src: SourceTree) -> None:
     c = rep.check(
-        "UP-09", "SOURCE", "affinity rule used by the request path + companion plugin parity",
+        "UP-09", "SOURCE", "affinity rule used by the request path",
         "U core/src/session/affinity.ts:6–8, model-request.ts request headers; oc_upgrade.sh's existing affinity "
-        "check; plugins/chatgpt-cache-affinity.ts",
-        "core/src/session/affinity.ts get; core/src/session/model-request.ts request headers/promptCacheKey; "
-        "plugins/chatgpt-cache-affinity.ts affinity rule",
-        "the direct fork→source affinity is no longer used for the request's cache key/headers, or our plugin's copy "
-        "of the rule drifted — review both upstream and the plugin together",
+        "check",
+        "core/src/session/affinity.ts get; core/src/session/model-request.ts request headers/promptCacheKey",
+        "the direct fork→source affinity is no longer used for the request's cache key/headers — review upstream "
+        "(the seats' fork cache and the ChatGPT plan's native session-id, UP-11, rely on it)",
         "source evidence only; live reuse (both percentages) is §10; recursive root affinity is not required or "
         "demanded",
     )
@@ -815,11 +825,6 @@ def check_up09(rep: Report, src: SourceTree) -> None:
         '"x-opencode-session": affinity',
         "promptCacheKey:",
     ))
-    src.need_in(c, "plugins/chatgpt-cache-affinity.ts", (
-        "session?.parentID ?? session?.fork?.sessionID ?? session?.id",
-        '"model.request"',
-        '{ providerID: "openai" }',
-    ), root="repo")
 
 
 # ───────────────────────────── UP-10: plugin hook fields and request construction ─────────────────────────────
@@ -828,15 +833,16 @@ def check_up09(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-hook-header-consumer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-10 checks mutable metadata-only model.request fields and session.get through the actual outgoing HttpOptions headers; no usage-tap dependency on replaceable HTTP responses remains.,
+#   comment=UP-10 checks mutable metadata-only model.request fields and session.get, and that the hook's headers reach the plain request object, prepareRequest's merge and the HTTP transport; no usage-tap dependency on replaceable HTTP responses remains.,
 # ]
 def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
-    """Check metadata/affinity hook fields and hook-result → outgoing headers, not a retired body-hook contract."""
+    """Check metadata hook fields and hook-result → request.headers → wire, not a retired body-hook contract."""
     c = rep.check(
         "UP-10", "SCHEMA+SOURCE", "mutable model.request metadata headers/baseURL and session.get",
-        "U plugin/src/promise/session.ts:63–87,137–175, public Session.Info, model-request.ts 286–305; companion "
-        "affinity/usage-tap hook bodies",
-        "plugin/src/promise/session.ts interfaces + SessionDomain; core/src/session/model-request.ts hook application",
+        "U plugin/src/promise/session.ts SessionModelRequest/SessionDomain, public Session.Info, model-request.ts "
+        "hook application; companion usage-tap hook bodies",
+        "plugin/src/promise/session.ts interfaces + SessionDomain; core/src/session/model-request.ts hook application; "
+        "ai/src/route/{client,transport/http}.ts request headers",
         "a plugin hook lost a field our plugins consume (sessionID/agent/model/kind, mutable headers/baseURL, "
         "session.get) or hook results no longer reach request construction",
         "plugin loading is the existing isolated config-check path, not --check; the usage tap stays independent "
@@ -860,21 +866,27 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     ))
     src.need_window(c, "core/src/session/model-request.ts",
                     "const baseURL = base.model.route.endpoint.baseURL",
-                     "SessionProviderContext.provenance(model)", (
+                     "const hasHttpHooks =", (
         'const modelHook = yield* hooks.trigger("session", "model.request",',
-        "headers: { ...base.http?.headers },",
+        "headers: { ...base.headers },",
         "modelHook.baseURL !== undefined",
         "modelHook.headers",
-        "LLMRequest.update(base, {",
+        "const request = {",
     ))
-    outgoing = src.need_block(c, "core/src/session/model-request.ts", "const request = LLMRequest.update(base, {", (
-        "http: new HttpOptions({",
+    outgoing = src.need_block(c, "core/src/session/model-request.ts", "const request = {", (
+        "...base,",
     ))
-    need_match(c, outgoing, "core/src/session/model-request.ts: SessionModelRequest.prepare outgoing request.http",
-               r"http:\s*new\s+HttpOptions\(\s*\{\s*\.\.\.base\.http\s*,\s*"
+    need_match(c, outgoing, "core/src/session/model-request.ts: SessionModelRequest.prepare outgoing request.headers",
                r"headers:\s*Object\.keys\(modelHook\.headers\)\.length\s*===\s*0\s*\?\s*undefined\s*:\s*"
-               r"modelHook\.headers\s*,?\s*\}",
+               r"modelHook\.headers\s*,?\s*\}\Z",
                "model.request hook-result headers must reach outgoing HTTP headers, not just the emptiness test")
+    # The request's own headers (the hook's) win over route headers and are sent on the wire.
+    src.need_block(c, "ai/src/route/client.ts", "const prepareRequest = (", (
+        "headers: { ...headers, ...resolved.headers }",
+    ))
+    src.need_window(c, "ai/src/route/transport/http.ts", "headers: Headers.fromInput({", "return { url,", (
+        "...input.request.headers,",
+    ))
     try:
         info = props(spec, spec.response_schema("/api/session/{sessionID}", "get")).get("data", {})
         need_props(c, spec, info, ("model", "metadata", "location"), "Session.Info")
@@ -914,23 +926,25 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     src.need_block(c, events, "const options = {", ('aggregate: "sessionID",',))
     for name, fields in (
         ("started", ("agent: Agent.ID,", "model: Model.Ref,", "started: NonNegativeInt,")),
-        ("streamed", ()), ("ended", ("providerState: SessionMessage.ProviderState.pipe(optional),",)),
-        ("failed", ("providerState: SessionMessage.ProviderState.pipe(optional),",))):
+        ("streamed", ()), ("ended", ("native: SessionMessage.Native.pipe(optional),",)),
+        ("failed", ("native: SessionMessage.Native.pipe(optional),",))):
         src.need_window(c, events, f'type: "session.step.{name}"', f"export type {name.title()} =",
                         ("...Base,", "assistantMessageID: SessionMessage.ID,", *fields))
     src.need_window(c, events, "const ToolBase = {", "export namespace Input {", ("...Base,", "assistantMessageID: SessionMessage.ID,", "id: Schema.String,"))
     for name, end, fields in (
-        ("input.started", "Started", ()), ("called", "Called", ("state: SessionMessage.ProviderState.pipe(optional),",)),
+        ("input.started", "Started", ()), ("called", "Called", ("native: SessionMessage.Native.pipe(optional),",)),
         ("success", "Success", ()), ("failed", "Failed", ())):
         src.need_window(c, events, f'type: "session.tool.{name}"', f"export type {end} =", ("...ToolBase,", *fields))
     for typ, end in (("reasoning.started", "Started"), ("reasoning.ended", "Ended"), ("text.ended", "Ended")):
-        src.need_window(c, events, f'type: "session.{typ}"', f"export type {end} =", ("assistantMessageID: SessionMessage.ID,", "state: SessionMessage.ProviderState.pipe(optional),"))
+        src.need_window(c, events, f'type: "session.{typ}"', f"export type {end} =", ("assistantMessageID: SessionMessage.ID,", "native: SessionMessage.Native.pipe(optional),"))
     src.need_block(c, events, "export const RetryScheduled = Event.durable({", ("assistantMessageID: SessionMessage.ID,", "attempt: PositiveInt,", "at: NonNegativeInt,"))
     for name, shape in (("succeeded", "schema: Base"), ("failed", "...Base,"), ("interrupted", "...Base,")):
         src.need_window(c, events, f'type: "session.execution.{name}"', f"export type {name.title()} =", (shape,))
     src.need_window(c, events, 'type: "session.execution.interrupted"', "export type Interrupted =", ('reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"])',))
     src.need_window(c, "schema/src/event.ts", "export function durable<", "export function ephemeral<", ("id: ID,", "created: Schema.Finite,", "seq: DurableEnvelope.fields.seq,"))
-    src.need_window(c, "core/src/bus.ts", "function publish<D extends Event.Definition>", "function publishAll<", ("id: options?.id ?? Event.ID.create(),", "created: yield* Clock.currentTimeMillis,", "data,"))
+    src.need_window(c, "core/src/bus.ts", "const makePayload = (definition: Event.Definition", "function publishAll<", (
+        "id: options?.id ?? Event.ID.create(),", "created: yield* Clock.currentTimeMillis,", "data,",
+        "const event = (yield* makePayload(definition, data, options))"))
     src.need_window(c, "core/src/session/execution.ts", "settled: (sessionID, exit, reason) =>", "return Service.of({", (
         "bus.publish(SessionEvent.Execution.Succeeded, { sessionID },", "SessionEvent.Execution.Interrupted,",
         "{ sessionID, reason: outcome.reason }", "SessionEvent.Execution.Failed,", "sessionID,"))
@@ -939,37 +953,55 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     publisher = "core/src/session/runner/publish-llm-event.ts"
     src.need_window(c, publisher, "const startAssistant =", "const currentAssistantMessageID =", (
         "bus.publish(SessionEvent.Step.Started, {", "sessionID: input.sessionID,", "assistantMessageID,", "model: input.model,"))
-    src.need_window(c, publisher, "const streamed =", "const providerState =", ("bus.publish(SessionEvent.Step.Streamed, {", "assistantMessageID: yield* startAssistant(),", "sessionID: input.sessionID,"))
-    src.need_window(c, publisher, "const publishStepFailure =", "const failUnsettledTools =", ("bus.publish(SessionEvent.Step.Failed, {", "assistantMessageID,", "sessionID: input.sessionID,", "providerState: stepSettlement?.providerState,"))
+    src.need_window(c, publisher, "const streamed =", "const native =", ("bus.publish(SessionEvent.Step.Streamed, {", "assistantMessageID: yield* startAssistant(),", "sessionID: input.sessionID,"))
+    src.need_window(c, publisher, "const publishStepFailure =", "const failUnsettledTools =", ("bus.publish(SessionEvent.Step.Failed, {", "assistantMessageID,", "sessionID: input.sessionID,", "native: stepSettlement?.native,"))
     src.need_window(c, publisher, "const startToolInput =", "const endToolInput =", ("bus.publish(SessionEvent.Tool.Input.Started, {", "assistantMessageID,", "id: event.id,"))
-    src.need_window(c, publisher, 'case "tool-call": {', 'case "tool-result": {', ("bus.publish(SessionEvent.Tool.Called, {", "id: event.id,", "state: providerState(event.providerMetadata),"))
-    src.need_window(c, publisher, 'case "reasoning-start":', 'case "reasoning-delta":', ("bus.publish(SessionEvent.Reasoning.Started, {", "state: providerState(event.providerMetadata),"))
-    src.need_window(c, publisher, "const text = fragments(", "const reasoning = fragments(", ("bus.publish(SessionEvent.Text.Ended, {", "assistantMessageID: yield* currentAssistantMessageID(),", "state,"))
-    src.need_in(c, publisher, ("const providerState = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]",))
+    src.need_window(c, publisher, 'case "tool-call": {', 'case "tool-result": {', ("bus.publish(SessionEvent.Tool.Called, {", "id: event.id,", "native: native(event.providerMetadata),"))
+    src.need_window(c, publisher, 'case "reasoning-start":', 'case "reasoning-delta":', ("bus.publish(SessionEvent.Reasoning.Started, {", "native: native(event.providerMetadata),"))
+    # Text.Ended and Reasoning.Ended share one fragment publisher.
+    src.need_window(c, publisher, "const contentFragments = (", "const text = contentFragments(", ("bus.publish(events.Ended, {", "assistantMessageID: yield* currentAssistantMessageID(),", "native,"))
+    src.need_in(c, publisher, (
+        "const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]",
+        'const text = contentFragments("text", SessionEvent.Text)',
+        'const reasoning = contentFragments("reasoning", SessionEvent.Reasoning)'))
     step = "core/src/session/runner/step.ts"
     boundary = src.need_window(c, step, "const providerStream =", "const tools = classifyToolExits", ("Effect.ensuring(publisher.flush())",))
     need_match(c, boundary, step + ": provider/Streamed/tool order", r"Effect\.ensuring\(publisher\.flush\(\)\).*?"
                r"const stream = yield\* restore\(providerStream\)\.pipe\(Effect\.exit\).*?"
                r"publisher\.streamed\(\).*?Fiber\.awaitAll", "Streamed must follow provider/flush exit and precede tool join")
-    src.need_window(c, step, "if (record.finish && usage && !record.failure)", "return Outcome.Continue", ("bus.publish(SessionEvent.Step.Ended, {", "sessionID: input.sessionID,", "assistantMessageID: yield* publisher.startAssistant(),", "providerState: record.finish.providerState,"))
+    src.need_window(c, step, "if (record.finish && usage && !record.failure)", "return Outcome.Continue", ("bus.publish(SessionEvent.Step.Ended, {", "sessionID: input.sessionID,", "assistantMessageID: yield* publisher.startAssistant(),", "native: record.finish.native,"))
     src.need_window(c, "core/src/session/message-updater.ts", '"session.step.started":', '"session.step.ended":', ("draft.time.streamed = undefined", "draft.time.streamed = created"))
-    src.need_block(c, "schema/src/session-message.ts", "export const Assistant = Schema.Struct({", ("streamed: DateTimeUtcFromMillis.pipe(optional),", "providerState: ProviderState.pipe(optional),"))
+    src.need_block(c, "schema/src/session-message.ts", "export const Assistant = Schema.Struct({", ("streamed: DateTimeUtcFromMillis.pipe(optional),", "native: Native.pipe(optional),"))
     responses = "ai/src/protocols/open-responses.ts"
     src.need_window(c, responses, "const reasoningMetadata =", "// Responses APIs normally", ("itemId: item.id",))
-    src.need_window(c, responses, 'if (item.type !== "function_call" || !item.call_id)', "const onReasoningSummaryPartAdded", ("itemId: item.id", "id: item.call_id,", "providerMetadata: metadata,"))
+    src.need_window(c, responses, 'if ((item.type !== "function_call" && item.type !== "custom_tool_call") || !item.call_id)',
+                    "const onReasoningSummaryPartAdded", (
+        "OpenAIFreeform.metadata(item.id, custom)", "id: item.call_id,", "providerMetadata: metadata,"))
+    src.need_in(c, "ai/src/protocols/openai-freeform.ts", (
+        "export const metadata = (itemId: string, custom: boolean) => (custom ? { itemId, custom: true } : { itemId })",))
     src.need_window(c, responses, "LLMEvent.toolInputStart({", "}),", ("id: item.call_id,",))
     src.need_window(c, responses, "export const metadataKey = (", "export type StepResult =", (
         'model.route.providerMetadataKey ?? "openresponses"', "[state.providerMetadataKey]: metadata,"))
     src.need_window(c, responses, "const onResponseFinish =", "/** Error code and message", ("responseId: event.response.id,",))
 
-    src.need_in(c, "plugin/src/promise/event.ts", ('export interface EventDomain extends Pick<EventApi, "subscribe"> {}',))
+    src.need_in(c, "plugin/src/promise/event.ts", (
+        "export interface EventDomain {", "readonly subscribe: <Type extends EventType = EventType>(",
+        "options?: SubscribeOptions<Type>,", ") => AsyncIterable<SelectedEvent<OpenCodeEvent, Type>>"))
     src.need_in(c, "plugin/src/promise/plugin.ts", ("export type Cleanup = () => Promise<void> | void", "readonly setup: (context: Context) => Promise<Cleanup | void> | Cleanup | void"))
     src.need_window(c, "plugin/src/promise/adapter.ts", 'const makeStreams = Effect.fn("Plugin.Event.makeStreams")', "const rpcFromEffect =", (
         "Effect.addFinalizer(", "Promise.all(Array.from(subscriptions, (close) => close()))", "Stream.toAsyncIterableWith(stream, context)",
         '(result) => (result.done ? close().then(() => result) : result)', 'options?.signal?.addEventListener("abort", abort, { once: true })', "return: close,"))
-    src.need_window(c, "plugin/src/promise/adapter.ts", "event: {", "experimental: {", ("host.event.subscribe().pipe(", "Schema.encodeUnknownEffect(OpenCodeEvent)(event)", "options,"))
+    src.need_window(c, "plugin/src/promise/adapter.ts", "event: {", "experimental: {", (
+        "host.event.subscribe({ types: options?.types }).pipe(", "Stream.mapEffect((event) => encodeOpenCodeEvent(event))",
+        "options,"))
+    src.need_in(c, "plugin/src/promise/adapter.ts", ("const encodeOpenCodeEvent = Schema.encodeUnknownEffect(OpenCodeEvent)",))
     src.need_in(c, "schema/src/event-manifest.ts", ("const coreDefinitions = Event.inventory(...SessionEvent.Definitions)", "Server.has(event.type)"))
-    src.need_window(c, "core/src/plugin/host.ts", "    event: {", "    experimental: {", (".subscribe()", "EventManifest.isServer(event) || isRpcEvent(event),"))
+    # An unfiltered subscription (the usage tap passes no types) is every server-manifest and rpc event.
+    src.need_window(c, "core/src/plugin/host.ts", "    event: {", "    experimental: {", (
+        "if (!input?.types?.length) return bus.subscribe().pipe(Stream.filter(isPublicEvent))",))
+    src.need_in(c, "core/src/plugin/host.ts", (
+        "const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent | RpcEvent =>\n"
+        "  EventManifest.isServer(event) || isRpcEvent(event)",))
 
 
 # ───────────────────────────── UP-11: ChatGPT route, proxy and cache limits ─────────────────────────────
@@ -980,12 +1012,12 @@ PROXY_ORIGIN = "http://127.0.0.1:4097"
 def check_up11(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-11", "SOURCE", "ChatGPT route/proxy/cache compatibility; external cache retention",
-        "U core/src/plugin/provider/chatgpt.ts route; companion ROUTES/config provider mapping and "
-        "plugins/chatgpt-cache-affinity.ts direct/proxy predicate",
-        "core/src/plugin/provider/chatgpt.ts resource/baseURL; proxy/oc_payload_proxy.py ROUTES; "
-        "config/opencode.json openai baseURL; plugins/chatgpt-cache-affinity.ts official()",
-        "the official route, our proxy mapping and the affinity plugin no longer agree about where the ChatGPT "
-        "plan's traffic goes — review both the candidate and our route wiring (not an exact-version ban)",
+        "U core/src/plugin/provider/chatgpt.ts route and native session-id; companion ROUTES/config provider mapping",
+        "core/src/plugin/provider/chatgpt.ts resource/baseURL and model.request session-id; "
+        "proxy/oc_payload_proxy.py ROUTES; config/opencode.json openai baseURL",
+        "the official route and our proxy mapping no longer agree about where the ChatGPT plan's traffic goes, or "
+        "OpenCode no longer sends the session-id the plan's prompt cache keys on (our affinity plugin is retired) — "
+        "review the candidate and our route wiring (not an exact-version ban)",
         "--check cannot prove OpenAI honours session-id or retains cache; §10 requires real first-call counter "
         "evidence, and no plan TTL/write inference is testable or promised",
     )
@@ -1000,17 +1032,12 @@ def check_up11(rep: Report, src: SourceTree) -> None:
     config = src.read("config/opencode.json", root="repo") or ""
     c.need(f'"baseURL": "{PROXY_ORIGIN}/openai/v1"' in config,
            f'config/opencode.json: openai provider baseURL is no longer "{PROXY_ORIGIN}/openai/v1"')
-    plugin = src.read("plugins/chatgpt-cache-affinity.ts", root="repo") or ""
-    c.need('const OFFICIAL_ORIGIN = "https://api.openai.com"' in plugin,
-           'plugins/chatgpt-cache-affinity.ts: OFFICIAL_ORIGIN no longer "https://api.openai.com"')
-    c.need(f'const PROXY_ORIGIN = "{PROXY_ORIGIN}"' in plugin,
-           f"plugins/chatgpt-cache-affinity.ts: PROXY_ORIGIN no longer {PROXY_ORIGIN}")
-    c.need('const PROXY_OPENAI_PREFIX = "/openai/"' in plugin,
-           'plugins/chatgpt-cache-affinity.ts: PROXY_OPENAI_PREFIX no longer "/openai/"')
-    c.need("u.origin === OFFICIAL_ORIGIN" in plugin,
-           "plugins/chatgpt-cache-affinity.ts: official() no longer recognizes the official origin")
-    c.need('u.origin === PROXY_ORIGIN && (u.pathname + "/").startsWith(PROXY_OPENAI_PREFIX)' in plugin,
-           "plugins/chatgpt-cache-affinity.ts: official() no longer recognizes the proxy's /openai/ route")
+    # The plan routes its prompt cache by session-id. OpenCode sets it itself on the ChatGPT login, whatever the
+    # baseURL (so through the proxy too); this is what retired plugins/chatgpt-cache-affinity.ts.
+    src.need_window(c, "core/src/plugin/provider/chatgpt.ts", '"model.request",', "{ providerID },", (
+        "if (!chatgpt) return",
+        'evt.headers["session-id"] = session ? SessionAffinity.get(session) : evt.sessionID',
+    ))
 
 
 # ───────────────────────────── UP-12: first-turn variant/effective effort ─────────────────────────────
@@ -1077,7 +1104,8 @@ def check_up12(rep: Report, src: SourceTree) -> None:
     src.need_block(c, "ai/src/protocols/openai-responses.ts", "const supportsEffortUpdates = (", (
         "request.providerOptions?.contextManagement !== undefined",
         'Schema.Literal("pro")',
-        "request.model.compatibility?.supportsEffortUpdates",
+        # Config's compatibility.supportsEffortUpdates is lifted here (core/src/model-resolver.ts).
+        "request.model.capabilities?.reasoning?.updates",
         "gpt-(\\d+)",
         "Number(match[1]) >= 6",
     ))
@@ -1168,10 +1196,11 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
     except KeyError as exc:
         c.need(False, f"protocol/openapi.json: {exc}")
 
+    # The copied row is built once, then batch-inserted.
     message_insert = src.need_window(c, "core/src/session/projector.ts",
-                                     ".insert(SessionMessageTable)", ".run()", (
+                                     "const copy = {", "const keepID =", (
         "session_id: event.data.sessionID",
-        "data: row.data",
+        ": row.data",
         "time_created: row.time_created",
         "time_updated: row.time_updated",
     ))
@@ -1179,6 +1208,10 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
         need_match(c, message_insert, "core/src/session/projector.ts projectFork message insert",
                    r"time_created: row\.time_created,\s*time_updated: row\.time_updated",
                    "copied message rows must keep both stored times")
+    src.need_in(c, "core/src/session/projector.ts", (
+        "DatabaseBatch.insertBatches(SessionMessageTable, values)",
+        "(batch) => db.insert(SessionMessageTable).values(batch).run()",
+    ))
     session_insert = src.need_window(c, "core/src/session/projector.ts",
                                      ".insert(SessionTable)", "if (!stored)", (
         "time_created: event.created",
@@ -1193,13 +1226,13 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up14,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Checks Workflowy invocation identity's mutable before-hook input through core execution and after-hook identity; guards the lazy global-fetch seam and unchanged MCP arguments used by session replay.,
+#   comment=Checks Workflowy invocation identity's mutable before-hook input through core execution and after-hook identity; guards the MCP fetch seam (FetchHttpClient.Fetch, timeout false), session-expiry recovery and unchanged MCP arguments used by session replay.,
 # ]
 def check_up14(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch seam",
         "mcp-fetch-timeout's Workflowy keys and same-key recovery",
-        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,index,oauth}.ts",
+        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,connection,index,oauth}.ts",
         "Workflowy keys may be dropped, rebound or unavailable on reconnect; review the plugin before upgrading",
         "SOURCE is not candidate-runtime qualification: the isolated node and matching-binary fixtures prove key carriage/replay.",
     )
@@ -1229,20 +1262,98 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         'status: "completed"',
     ))
     src.need_window(c, "core/src/mcp/client.ts", 'const { McpOAuth } =', "const url = new URL(config.url)", (
-        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory })",
+        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory: options.directory })",
     ))
     src.need_window(c, "core/src/mcp/client.ts", "callTool: (input) =>", "onClose: (callback)", (
         "client.callTool(", "name: input.name", "arguments: input.args ?? {}", '"ai.opencode/sessionID": input.sessionID',
-        "signal, timeout: execution",
+        "signal: claim(signal, input)", "timeout: execution",
     ))
-    src.need_in(c, "core/src/mcp/oauth.ts", ("const base: FetchLike = fetch", "return base(url, init)"))
-    src.need_window(c, "core/src/mcp/index.ts", "const recovering =", "const loadCatalog =", (
-        "run(connection).pipe(", 'error._tag === "MCP.SessionExpiredError"',
-        "entry.client ? run(entry.client) : Effect.fail(error)",
+    # MCP's fetch is FetchHttpClient.Fetch (read once when the MCP service starts and provided to every
+    # connection), sent with Bun's timeout: false; whether that is our globalThis.fetch wrapper is a runtime fact.
+    src.need_in(c, "core/src/mcp/oauth.ts", (
+        "const fetch = yield* FetchHttpClient.Fetch",
+        "const base: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)",
+        "return base(url, init)"))
+    src.need_in(c, "core/src/mcp/index.ts", (
+        "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
+    src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(", "const watch =", (
+        "run(client).pipe(", 'error._tag === "MCP.SessionExpiredError"',
+        "state.client ? run(state.client) : Effect.fail(error)",
     ))
     src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
         "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
+        "target.entry.connection.recovering(target.client, call)",
     ))
+
+
+# @beacon[
+#   id=oc-upgrade@check_up17,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=UP-17 guards the seam of mcp-fetch-timeout's tool-layer not-sent retry on OpenCode 2.2: MCP tools registered through the tool editor, the promise adapter's update keeping a replaced execute, and the failure-message chain its exact connection-refused match reads.,
+# ]
+def check_up17(rep: Report, src: SourceTree) -> None:
+    c = rep.check(
+        "UP-17", "SOURCE", "Workflowy not-sent retry at the tool layer",
+        "mcp-fetch-timeout's retryNotSent (OpenCode 2.2: the fetch wrapper sees no MCP traffic)",
+        "core/src/tool/mcp.ts; plugin/src/promise/adapter.ts; core/src/mcp/{index,client}.ts",
+        "a refused Workflowy call may no longer be retried (the wrap is not applied or the refusal no longer "
+        "matches), never retried wrongly; review the plugin's NOT_SENT_MESSAGE and its wrap before upgrading",
+        "source only: Bun's ECONNREFUSED text and the transform order are runtime facts, pinned by "
+        "scripts/test_workflowy_notsent_retry.mjs and shown on a throwaway 2.2.6 server",
+    )
+    src.need_window(c, "core/src/tool/mcp.ts", "yield* tools.transform((editor) => {", "Effect.forkScoped", (
+        "editor.add({", "options: { namespace: namespace(tool.server)", "execute: (input, context) =>",
+        '"MCP.ToolCallError": (error) => new ToolFailure({ message: error.message })',
+    ))
+    src.need_window(c, "plugin/src/promise/adapter.ts", "host.tool.transform((editor) =>", "remove: editor.remove,", (
+        "update: (id, update) =>", "execute: promiseExecutor(tool.execute)",
+        "executePromiseTool(value, input, context)",
+    ))
+    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
+        'message: `MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`',
+        '.recovering(target.client, call).pipe(failed("server"))',
+    ))
+    src.need_window(c, "core/src/mcp/client.ts", "const describe = (error: unknown) => {", "const isTransient", (
+        '"code" in error && typeof error.code === "string"',
+        "return detail && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message",
+    ))
+
+
+def check_up18(rep: Report, src: SourceTree) -> None:
+    """GET /api/debug/location must keep listing loaded {directory} records and must not boot one."""
+    c = rep.check(
+        "UP-18", "SOURCE", "GET /api/debug/location lists loaded {directory} records without booting",
+        "the Manager App activity sweep reads loaded locations only through this endpoint",
+        "protocol/src/groups/debug.ts; server/src/handlers/debug.ts; schema/src/location.ts",
+        "loaded directories may disappear, or listing may boot a location; the sweep fails safe "
+        "(unknown shell marks, never the old all-folders sweep) but review before upgrading",
+        "source only: not a live GET; a newly named boot call kept beside RcMap.keys would not be caught",
+    )
+    src.need_window(
+        c, "protocol/src/groups/debug.ts",
+        'HttpApiEndpoint.get("debug.location", "/api/debug/location"',
+        'HttpApiEndpoint.delete("debug.location.evict"',
+        ("success: Schema.Array(Location.PublicRef),",),
+    )
+    handler, locus = src.window(
+        "server/src/handlers/debug.ts", '"debug.location",', '"debug.location.evict",',
+    )
+    if handler is None:
+        c.need(False, 'server/src/handlers/debug.ts: region `"debug.location",` … '
+               '`"debug.location.evict",` not found — unrecognized source region')
+    else:
+        c.need("return Array.from(yield* RcMap.keys(locations.rcMap))" in handler,
+               f"{locus}: missing `return Array.from(yield* RcMap.keys(locations.rcMap))`")
+        for forbidden in ("locations.get(", "contextEffect(", "LocationServiceMap.get(", "invalidate("):
+            c.need(forbidden not in handler,
+                   f"{locus}: `{forbidden}` is present and must not be (listing must not boot or evict)")
+    src.need_window(
+        c, "schema/src/location.ts",
+        "export const Ref = Schema.Struct({",
+        'Struct.omit(Ref.fields, ["workspaceID"])',
+        ("directory: AbsolutePath,",),
+    )
 
 
 # @beacon[
@@ -1260,8 +1371,8 @@ def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
         'the catalog may no longer exclude an old account or refresh on read; review switch readiness before upgrading',
         'source only: status is catalog-only; the Manager owns the next real switch and exact-model acceptance',
     )
-    src.need_block(c, 'server/src/handlers/model.ts', 'Effect.fn(function* ()', (
-        'const models = yield* Model.Service', 'response(models.available())',
+    src.need_block(c, 'server/src/handlers/model.ts', 'Effect.fn(function* (ctx)', (
+        'const models = yield* Model.Service', 'response(models.available(ctx.query.types))',
     ))
     src.need_block(c, 'server/src/location.ts', 'export function requestRef(', (
         'query.get("location[directory]")', 'directory: AbsolutePath.make(directory)',
@@ -1276,7 +1387,7 @@ def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
     src.need_window(c, 'core/src/model.ts', 'const read = Effect.fn("Model.snapshot")',
                     'const prepare =', (
         'const current = yield* providers.snapshot()', 'if (input !== current)',
-        'state.invalidate()', 'available: all.filter((model) => model.enabled)',
+        'state.invalidate()', 'all.filter((model) => model.enabled)',
     ))
     src.need_block(c, 'core/src/integration.ts', 'list: Effect.fn("Integration.list")', (
         'yield* credentials.all()', 'resolveConnections(entry, saved.get(entry.ref.id) ?? [])',
@@ -1344,6 +1455,8 @@ def run(packages: Path, repo: Path) -> Report:
     check_up12(rep, src)
     check_up13(rep, spec, src)
     check_up14(rep, src)
+    check_up17(rep, src)
+    check_up18(rep, src)
     check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     return rep
@@ -1353,7 +1466,7 @@ def run(packages: Path, repo: Path) -> Report:
 #   id=auto-beacon@oc_upgrade_checks-main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity and ChatGPT catalog readiness; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity ChatGPT catalog readiness and the loaded-location debug list; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")

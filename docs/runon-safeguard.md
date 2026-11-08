@@ -3,12 +3,33 @@
 ## Status and switches
 
 `plugins/runon-safeguard.ts` is one optional OpenCode plugin. The permanent
-**tap is on** and the live-qualified **DeepSeek cleanup is on**. These are the
-only two switches, beside one another at the top of that file:
+**tap is on** and the **ordinary-Sol whole-field cleanup is on** (Dan's choice
+over DeepSeek, 11-08). These are the only two switches, beside one another at
+the top of that file:
 
 - `TAP_ENABLED = true`: detect and alert the Manager; never rewrite or refuse.
-- `CLEANUP_ENABLED = true`: request one validated DeepSeek cleanup on a detection;
-  set it to `false` to disable cleanup. Commit and push, then run `--activate` below.
+- `CLEANUP_ENABLED = true`: on a detection, ask ordinary GPT-6.1 Sol (xhigh, the
+  active ChatGPT-plan login) to return each detected field whole with its missing
+  spaces, gate the answer, and send the gated text; set it to `false` to disable
+  cleanup. Commit and push, then run `--activate` below.
+
+**The Sol cleanup in one paragraph.** Only fields the detector flags are sent, each
+on its own request and all at once. `merge_full_field` (in `runon_detector.py`)
+accepts an answer only if it is the original with ASCII spaces inserted and
+nothing else changed; any other change (a lost newline, a wrapper, a changed
+character) keeps the original. It then rebuilds the field from the original,
+keeping only the inserted spaces that fall outside hard atoms (handles, URLs,
+emails, UUIDs, paths, mixed hex hashes, snake_case and session ids,
+uppercase-digit unit names, numbers, code, YAML keys, Markdown markers) and never
+beside existing whitespace. Unlike the earlier DeepSeek route, identifier-shaped
+glue (camelCase, slash lists, prose before a colon) stays open: that is where
+monsters hide. The flagged write waits for its repair; past 15 minutes, or on any
+failure, the original lands once. Measured on the 33-field small-monsters corpus
+and the 19-field monster corpus: the gate kept 97% of Sol's inserted spaces,
+refused only the one damaged answer, and restored 97% of known missing spaces on
+the synthetic set. Live frequency before the 11-08 rule: about 4–7 detections a
+day across all programs. The DeepSeek-era measurements below describe the route
+this replaced.
 
 **The live proof inserted exactly the three intended spaces and no other change.**
 The real-note evaluation below is deliberately not a promise of complete repair.
@@ -294,9 +315,8 @@ One Sonnet host input produced two native model generations (first thinking-only
 refusal, then a completed answer), not a resend by the trial. Exact final-receipt
 collection and real generation cost need qualification for a production bridge.
 
-**Production remains DeepSeek with its 30-second deadline.** Dan decides whether
-a future Claude route should wait inline without a repair deadline or edit after
-landing. Neither route is built. Inline fits the current invocation owner; an
+**Production is now ordinary Sol, inline, with a 15-minute deadline** (top of this
+page); an after-landing edit remains unbuilt. Inline fits the current invocation owner; an
 after-landing edit additionally needs the actual created target, an exact expected
 snapshot/conditional update and one owned follow-up receipt so newer work is not
 overwritten. Either would replace the cleanup route, not add a second model or

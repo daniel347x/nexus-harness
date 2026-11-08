@@ -1,39 +1,23 @@
-// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 160–175 · upstream v2.0.24 e7a34f0 ──
-export const CompactionItem = Schema.Struct({
-  type: Schema.Literal("compaction"),
-  id: optionalNull(Schema.String),
-  encrypted_content: Schema.String,
-})
-
-// Kept out of the baseline `InputItem` union: only the OpenAI extension accepts it.
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 177–180 · upstream v2.2.6 dc2ffcf ──
 export const ConfigurationUpdate = Schema.Struct({
   type: Schema.Literal("configuration_update"),
   reasoning: Schema.Struct({ effort: OpenResponsesOptions.ReasoningEffort }),
 })
-export type ConfigurationUpdate = Schema.Schema.Type<typeof ConfigurationUpdate>
-
-export const HostedToolReplay = Schema.StructWithRest(
-  Schema.Struct({
-    type: Schema.String,
-
-// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 596–777 · upstream v2.0.24 e7a34f0 ──
-  if (part.result.type !== "content") return ProviderShared.toolResultText(part)
-  // Preserve the narrowed array element type when compiled through a consumer package.
-  const content: ReadonlyArray<Content> = part.result.value
-  return yield* Effect.forEach(content, (item) => lowerToolResultContentItem(item, request, adapter))
-})
-
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 642–845 · upstream v2.2.6 dc2ffcf ──
 const DEFAULT_EFFORT = "medium"
 
-const lowerMessages = Effect.fnUntraced(function* (
-  request: LLMRequest,
-  adapter: ProviderAdapter,
-) {
+const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, adapter: ProviderAdapter) {
   const input: OpenResponsesInputItem[] = []
   const providerMetadataKey = metadataKey(request.model)
+  const custom = OpenAIFreeform.tools(request)
+  const customTool = (part: ToolCallPart | ToolResultPart) =>
+    part.namespace === undefined ? custom.get(part.name) : undefined
 
   for (const message of request.messages) {
-    const rawMetadata = message.providerMetadata?.[providerMetadataKey]
+    const rawMetadata =
+      message.role === "user" || message.role === "assistant"
+        ? message.providerMetadata?.[providerMetadataKey]
+        : undefined
     const metadata = rawMetadata === undefined ? undefined : yield* decodeMessageMetadata(rawMetadata)
     if (message.role === "system") {
       const update = effortUpdate(message)
@@ -122,7 +106,7 @@ const lowerMessages = Effect.fnUntraced(function* (
         if (part.type === "tool-call") {
           flushText()
           if (part.providerExecuted === true) continue
-          input.push(lowerToolCall(part, providerMetadataKey))
+          input.push(lowerToolCall(part, providerMetadataKey, customTool(part)))
           continue
         }
         if (part.type === "tool-result" && part.providerExecuted === true) {
@@ -148,7 +132,7 @@ const lowerMessages = Effect.fnUntraced(function* (
           input.push({
             type: "message",
             role: "user",
-            content: yield* Effect.forEach(content, (item) => lowerHostedToolResultContentItem(item, request, adapter)),
+            content: yield* Effect.forEach(content, (item) => lowerToolResultContentItem(item, request, adapter)),
           })
           continue
         }
@@ -158,7 +142,7 @@ const lowerMessages = Effect.fnUntraced(function* (
           input.push({
             type: "message",
             role: "user",
-            content: [yield* lowerMessageMedia(part, request, adapter)],
+            content: [yield* lowerMedia(part, request, adapter)],
           })
           continue
         }
@@ -175,10 +159,8 @@ const lowerMessages = Effect.fnUntraced(function* (
     }
 
     for (const part of message.content) {
-      if (!ProviderShared.supportsContent(part, ["tool-result"]))
-        return yield* ProviderShared.unsupportedContent(adapter.name, "tool", ["tool-result"])
       input.push({
-        type: "function_call_output",
+        type: customTool(part) ? "custom_tool_call_output" : "function_call_output",
         call_id: part.id,
         output: yield* lowerToolResultOutput(part, request, adapter),
       })
@@ -188,10 +170,7 @@ const lowerMessages = Effect.fnUntraced(function* (
   return input
 })
 
-export const lowerConversation = Effect.fnUntraced(function* (
-  request: LLMRequest,
-  adapter: ProviderAdapter,
-) {
+export const lowerConversation = Effect.fnUntraced(function* (request: LLMRequest, adapter: ProviderAdapter) {
   const instructions = ProviderShared.joinText(request.system)
   return {
     model: request.model.id,
@@ -200,18 +179,16 @@ export const lowerConversation = Effect.fnUntraced(function* (
   }
 })
 
-// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 779–810 · upstream v2.0.24 e7a34f0 ──
 export const lowerGeneration = (request: LLMRequest, options = OpenResponsesOptions.resolve(request)) => {
-  const generation = request.generation
   const cacheKey = ProviderShared.promptCacheKey(request)
-  const parallelToolCalls = resolveParallelToolCalls(request)
+  const parallelToolCalls = resolveParallelToolCalls(request, options)
   return {
     stream: true as const,
-    max_output_tokens: generation?.maxTokens,
-    temperature: generation?.temperature,
-    top_p: generation?.topP,
-    presence_penalty: generation?.presencePenalty,
-    frequency_penalty: generation?.frequencyPenalty,
+    max_output_tokens: request.maxTokens,
+    temperature: request.temperature,
+    top_p: request.topP,
+    presence_penalty: request.presencePenalty,
+    frequency_penalty: request.frequencyPenalty,
     ...(options.store !== undefined ? { store: options.store } : {}),
     ...(options.metadata ? { metadata: options.metadata } : {}),
     ...(options.safetyIdentifier ? { safety_identifier: options.safetyIdentifier } : {}),
@@ -231,10 +208,7 @@ export const lowerGeneration = (request: LLMRequest, options = OpenResponsesOpti
     ...(options.truncation ? { truncation: options.truncation } : {}),
   }
 }
-
-export const resolveParallelToolCalls = (request: LLMRequest) => {
-
-// Verbatim observation excerpts · upstream v2.0.24 e7a34f09
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 924–930 · upstream v2.2.6 dc2ffcf ──
 export const metadataKey = (model: LLMRequest["model"]) => model.route.providerMetadataKey ?? "openresponses"
 
 export const providerMetadata = (state: ParserState, metadata: Record<string, unknown>): ProviderMetadata => ({
@@ -242,29 +216,30 @@ export const providerMetadata = (state: ParserState, metadata: Record<string, un
 })
 
 export type StepResult = readonly [ParserState, ReadonlyArray<LLMEvent>]
-
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 1079–1082 · upstream v2.2.6 dc2ffcf ──
 const reasoningMetadata = (state: ParserState, item: OutputItem) =>
   providerMetadata(state, { itemId: item.id, reasoningEncryptedContent: item.encrypted_content ?? null })
 
 // Responses APIs normally stream reasoning items in this order:
-
-  if (item.type !== "function_call" || !item.call_id) return [state, NO_EVENTS]
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 1141–1174 · upstream v2.2.6 dc2ffcf ──
+  if ((item.type !== "function_call" && item.type !== "custom_tool_call") || !item.call_id) return [state, NO_EVENTS]
   if (state.tools[item.id] !== undefined) return [state, NO_EVENTS]
-  const metadata = providerMetadata(state, { itemId: item.id })
+  const custom = item.type === "custom_tool_call"
+  const metadata = providerMetadata(state, OpenAIFreeform.metadata(item.id, custom))
   const events: LLMEvent[] = []
   const lifecycle = Lifecycle.stepStart(state.lifecycle, events)
+  const tools = ToolStream.start(state.tools, item.id, {
+    id: item.call_id,
+    name: item.name ?? "",
+    namespace: item.namespace,
+    input: custom ? "" : (item.arguments ?? ""),
+    providerMetadata: metadata,
+  })
+  const opened = custom
+    ? ToolStream.append(tools, item.id, OpenAIFreeform.streamStart(state.custom.get(item.name ?? ""), rawInput(item)))
+    : undefined
   return [
-    {
-      ...state,
-      lifecycle,
-      tools: ToolStream.start(state.tools, item.id, {
-        id: item.call_id,
-        name: item.name ?? "",
-        namespace: item.namespace,
-        input: item.arguments ?? "",
-        providerMetadata: metadata,
-      }),
-    },
+    { ...state, lifecycle, tools: opened?.tools ?? tools },
     [
       ...events,
       LLMEvent.toolInputStart({
@@ -273,14 +248,46 @@ const reasoningMetadata = (state: ParserState, item: OutputItem) =>
         namespace: item.namespace,
         providerMetadata: metadata,
       }),
+      ...(opened?.events ?? []),
     ],
   ]
 }
 
-const onReasoningSummaryPartAdded = (state: ParserState, event: Event): StepResult => {
+const rawInput = (item: OutputItem) => (typeof item.input === "string" ? item.input : "")
 
+const onReasoningSummaryPartAdded = (state: ParserState, event: Event): StepResult => {
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 1364–1412 · upstream v2.2.6 dc2ffcf ──
 const onResponseFinish = Effect.fnUntraced(function* (state: ParserState, event: Event) {
-// ... omitted terminal tool recovery ...
+  let current = state
+  const events: LLMEvent[] = []
+  if (event.type === "response.completed") {
+    // An output item's array position is its output index.
+    for (const item of (event.response?.output ?? []).map((item, index) => resolveItem(state, item, index))) {
+      // Terminal recovery cannot insert a checkpoint before already-emitted content.
+      if (item.type === "compaction" && state.lifecycle.stepStarted && !state.completedCompactions.has(item.id))
+        return yield* ProviderShared.eventError(
+          state.id,
+          "Cannot recover a compaction checkpoint after output has been emitted",
+        )
+      const recoverable =
+        item.type === "compaction" ||
+        ((item.type === "function_call" || item.type === "custom_tool_call") && current.tools[item.id] !== undefined)
+      if (!recoverable) continue
+      const [next, emitted] = yield* onOutputItemDone(current, item)
+      current = next
+      events.push(...emitted)
+    }
+    // Some compatible providers omit output_item.done even after completing the response.
+    const pending = yield* ToolStream.finishAll(current.id, current.tools)
+    current = {
+      ...current,
+      tools: pending.tools,
+      hasFunctionCall:
+        current.hasFunctionCall ||
+        pending.events.some((event) => LLMEvent.is.toolCall(event) || LLMEvent.is.toolInputError(event)),
+    }
+    events.push(...pending.events)
+  }
   const lifecycle = Lifecycle.finish(current.lifecycle, events, {
     reason: {
       normalized: mapFinishReason(event, current.hasFunctionCall),

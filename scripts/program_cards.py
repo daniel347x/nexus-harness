@@ -95,7 +95,7 @@ def _owed(value):
 #   id=program-cards@parse_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Parse stamped Purpose/Result/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax.,
+#   comment=Parse stamped Purpose/Result/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax.,
 # ]
 def parse_note(note: str, *, replacing=()) -> dict:
     """Return purpose/result/owed (None when absent), including purpose.why.
@@ -122,8 +122,8 @@ def parse_note(note: str, *, replacing=()) -> dict:
             by, extra = (rev.group(1), {'rev': int(rev.group(2)), 'why': rev.group(3)}) if rev else (by, {'rev': 1})
         elif key == 'result':
             by, sep, state = by.rpartition(' · ')
-            if not sep or state.lower() not in ('done', 'halted'):
-                raise ValueError('Result stamp needs done or halted; replace it with oc.sh card --result')
+            if not sep or state.lower() not in ('done', 'halted', 'running'):
+                raise ValueError('Result stamp needs done, halted or running; replace it with oc.sh card --result')
             extra = {'state': state.lower()}
         part = {'at': _at(header.group(2)), 'by': by, **extra}
         if key == 'owed':
@@ -163,14 +163,17 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Replace only supplied card parts; revise Purpose for Manager or Conductor, infer quick Result state and halt question, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
+#   comment=Replace only supplied card parts; revise Purpose for Manager or Conductor, infer quick Result done/halted, accept explicit running as progress without a halt-question prefill, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn) -> dict:
     """Pure edit. None means omitted; owed='none' or [] explicitly clears Owed.
 
     Ownership/high-confidence judgement belongs to the calling role, not a gate
-    here. Full-program Result writes supply state; quick ones use state_seen.
+    here. Full-program Result writes supply state (done, halted, or running).
+    A bare Result infers quick_state, which must already be done or halted;
+    explicit running is the progress door and does not turn a still-running
+    quick program into a Result. Running does not prefill a halt question.
     """
     updated = deepcopy(parts)
     if not isinstance(by, str) or not by.strip() or '\n' in by:
@@ -183,8 +186,11 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, result=None,
             updated['purpose']['why'] = ' '.join((why or 'revised').splitlines()).strip() or 'revised'
     if result is not None:
         inferred = (state_seen or {}).get('value')
-        state = state or inferred
-        if state not in ('done', 'halted'):
+        if state is None:
+            state = inferred
+            if state not in ('done', 'halted'):
+                raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
+        elif state not in ('done', 'halted', 'running'):
             raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
         updated['result'] = {'text': _text(result, 'Result', warn), 'at': at, 'by': by, 'state': state}
         if owed is None:
@@ -224,7 +230,7 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank unjudged fallbacks; a cardless completed seal is forgettable unless kept, and liveness never overrides a current verdict.,
+#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
@@ -233,7 +239,11 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     'stopped' or None; True still means completed). A stopped seal goes to
     Finished and forgettable whatever the card says, unless Kept. No card and
     quick done-without-Result fall back to unjudged only after the applicable
-    Owed/Keep/completed-seal rules. Unknown liveness never proves a death.
+    Owed/Keep/completed-seal rules. A current running Result is progress, not a
+    stop: Owed, Keep and a completed seal still outrank it, and a Result older
+    than resumed_at stays superseded; like no current Result, it turns stuck
+    once the program is quiet past the grace. Unknown liveness never proves a
+    death, and liveness never overrules a current done or halted Result.
     """
     outcome = 'completed' if sealed is True else (sealed or None)
     if outcome == 'stopped':
@@ -266,6 +276,11 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
         return 'forgettable', 'done; nothing owed'
     if sealed:
         return 'forgettable', 'sealed completed'
+    if result and result.get('state') == 'running':
+        # Progress, not a verdict: a program quiet past the grace is stuck, as with no current Result.
+        if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
+            return 'needs_you', 'stuck'
+        return 'running', 'running'
     return 'unjudged', 'done without a Result' if done_without_result else 'not yet judged'
 
 

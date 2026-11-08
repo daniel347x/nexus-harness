@@ -1,6 +1,4 @@
-// ── excerpt · packages/core/src/session/projector.ts lines 104–235 · upstream v2.0.24 e7a34f0 ──
-})
-
+// ── excerpt · packages/core/src/session/projector.ts lines 121–314 · upstream v2.2.6 dc2ffcf ──
 const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   db: DatabaseService,
   event: typeof SessionEvent.Forked.Type,
@@ -78,6 +76,9 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   if (event.data.instructionEntries)
     yield* InstructionEntry.initialize(db, event.data.sessionID, event.data.instructionEntries, event.created)
 
+  const forkedID = (seq: number) => SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seq}`)
+  // The child stores the parent's inline media as blobs; the parent's rows are never rewritten.
+  const media = yield* SessionBlob.ForkMedia
   let cursor = -1
   while (copiedSeq !== undefined) {
     const rows = yield* db
@@ -100,21 +101,91 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       .pipe(Effect.orDie)
     if (rows.length === 0) break
 
-    yield* db
-      .insert(SessionMessageTable)
-      .values(
-        rows.map((row) => ({
-          id: SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${row.seq}`),
+    const values = yield* Effect.forEach(rows, (row) =>
+      Effect.gen(function* () {
+        const copy = {
+          id: forkedID(row.seq),
           session_id: event.data.sessionID,
           type: row.type,
           seq: row.seq,
           time_created: row.time_created,
           time_updated: row.time_updated,
-          data: row.data,
-        })),
+          // Split parents' envelopes carry no content, so only unsplit parents' inline media moves here.
+          data: media ? yield* SessionBlob.externalizeRow(db, row.data) : row.data,
+        }
+        // A summary references the first message it kept, which the fork copied under a new ID.
+        const keepID = row.type === "compaction" ? row.data.metadata?.keepID : undefined
+        if (!Schema.is(SessionMessage.ID)(keepID)) return copy
+        const kept = yield* db
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, event.data.parentID), eq(SessionMessageTable.id, keepID)))
+          .get()
+          .pipe(Effect.orDie)
+        if (!kept) return copy
+        return {
+          ...copy,
+          data: { ...row.data, metadata: { ...row.data.metadata, keepID: forkedID(kept.seq) } },
+        }
+      }),
+    )
+    yield* Effect.forEach(
+      DatabaseBatch.insertBatches(SessionMessageTable, values),
+      (batch) => db.insert(SessionMessageTable).values(batch).run().pipe(Effect.orDie),
+      { discard: true },
+    )
+    yield* Effect.forEach(
+      values,
+      (value) =>
+        SessionBlob.recordRefs(
+          db,
+          { sessionID: event.data.sessionID, messageID: value.id, seq: value.seq },
+          value.data,
+        ),
+      { discard: true },
+    )
+
+    const assistantRows = rows.filter((row) => row.type === "assistant")
+    if (assistantRows.length > 0) {
+      const idMap = new Map(assistantRows.map((row) => [row.id, forkedID(row.seq)]))
+      const storedParts = yield* Effect.forEach(DatabaseBatch.batches([...idMap.keys()], 1, 1), (ids) =>
+        db
+          .select()
+          .from(SessionPartTable)
+          .where(and(eq(SessionPartTable.session_id, event.data.parentID), inArray(SessionPartTable.message_id, ids)))
+          .orderBy(asc(SessionPartTable.message_id), asc(SessionPartTable.ordinal))
+          .all()
+          .pipe(Effect.orDie),
+      ).pipe(Effect.map((batches) => batches.flat()))
+      const partValues: Array<typeof SessionPartTable.$inferInsert> = yield* Effect.forEach(storedParts, (part) =>
+        Effect.gen(function* () {
+          const data = media ? SessionBlob.split(part.data) : undefined
+          if (data?.moved) yield* SessionBlob.save(db, data.blobs)
+          return {
+            message_id: idMap.get(part.message_id)!,
+            session_id: event.data.sessionID,
+            ordinal: part.ordinal,
+            type: part.type,
+            call_id: part.call_id,
+            time_created: part.time_created,
+            time_updated: part.time_updated,
+            data: data?.data ?? part.data,
+          }
+        }),
       )
-      .run()
-      .pipe(Effect.orDie)
+      yield* insertParts(db, partValues)
+      // Split parents' envelopes carry no content, so the parts' refs are recorded for each forked message here.
+      const partsByMessage = Map.groupBy(partValues, (part) => part.message_id)
+      yield* Effect.forEach(
+        assistantRows,
+        (row) => {
+          const messageID = idMap.get(row.id)!
+          const content = (partsByMessage.get(messageID) ?? []).map((part) => part.data)
+          return SessionBlob.recordRefs(db, { sessionID: event.data.sessionID, messageID, seq: row.seq }, { content })
+        },
+        { discard: true },
+      )
+    }
 
     cursor = rows.at(-1)!.seq
   }
@@ -122,12 +193,3 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   if (event.data.instructions)
     yield* InstructionState.initialize(db, event.data.sessionID, event.durable.seq, event.data.instructions)
 })
-
-function run(db: DatabaseService, event: MessageEvent) {
-  return Effect.gen(function* () {
-    const decodeRow = (row: typeof SessionMessageTable.$inferSelect) =>
-      decodeMessage({ ...row.data, id: row.id, type: row.type })
-    const updateMessage = (message: SessionMessage.Info) => {
-      const encoded = encodeMessage(message)
-      const { id, type, ...data } = encoded
-      return db

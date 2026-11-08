@@ -44,6 +44,19 @@ def test_quick_halt_infers_state_and_question(env, capsys):
     assert card['owed']['items'] == ['Dan: answer — Which way?']
 
 
+def test_full_program_publishes_a_running_result(env, capsys):
+    wf, cards = env
+    wf.root['note'] = ''
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    capsys.readouterr()
+    assert cli.main([ROOT, '--result', 'Still going.', '--running', '--by', 'Conductor -001', '--json']) == 0
+    card = json.loads(capsys.readouterr().out)
+    assert card['result']['state'] == 'running' and card['result']['text'] == 'Still going.'
+    assert card['result']['by'] == 'Conductor -001' and card['owed']['items'] == []
+    assert '· running' in wf.children[0]['note'] and 'Still going.' in wf.children[0]['note']
+    assert cards.load(ROOT)['result']['state'] == 'running'
+
+
 def test_full_state_and_owed_only(env):
     wf, cards = env
     wf.root['note'] = ''
@@ -82,7 +95,7 @@ def test_daemon_connection_failure_still_opens_local_card(env, monkeypatch, caps
 
 @pytest.mark.parametrize('args', [
     ['--purpose', 'x' * 1401], ['--purpose', ''], ['--purpose', 'ok', '--owed', 'not an owner'],
-    ['--done'], ['--result', 'No full state'],
+    ['--done'], ['--result', 'No full state'], ['--running'],
 ])
 def test_invalid_write_never_mutates(env, args):
     wf, cards = env

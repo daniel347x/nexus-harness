@@ -1,3 +1,4 @@
+// ── excerpt · packages/core/src/provider.ts lines 481–516 · upstream v2.2.6 dc2ffcf ──
     const snapshot = Effect.fn("Provider.snapshot")(function* () {
       while (true) {
         const revision = integrations.revision()

@@ -9,7 +9,7 @@ SIMPLE MODE (default): one session of N short turns, then F forks of it with one
 openai/gpt-6.1-sol#medium, on Dan's ChatGPT plan). Prints how much of each turn OpenCode recorded as read from the
 prompt cache. Every turn after the first, and every fork's first turn, should hit: a session's turns share one cache
 route, and a fork shares its source's. On the "Sign in with ChatGPT" route that route is the `session-id` header, which
-plugins/chatgpt-cache-affinity.ts sets (OpenAI ignores the body's prompt_cache_key there). A brand-new session's first
+OpenCode (2.2+) sets to the session's cache affinity (OpenAI ignores the body's prompt_cache_key there). A brand-new session's first
 turn may hit too, because OpenCode's system prompt and tools are the same in every session; it is reported, not judged.
 This mode proves an ACK-sized prefix reads back; it is NOT proof that genuine tool reading was inherited.
 

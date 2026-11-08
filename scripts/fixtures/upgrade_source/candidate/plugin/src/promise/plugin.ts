@@ -1,7 +1,4 @@
-// Verbatim excerpt · upstream v2.0.24 e7a34f09
+// ── excerpt · packages/plugin/src/promise/plugin.ts lines 62–62 · upstream v2.2.6 dc2ffcf ──
 export type Cleanup = () => Promise<void> | void
-
-export interface Plugin {
-  readonly id: string
+// ── excerpt · packages/plugin/src/promise/plugin.ts lines 66–66 · upstream v2.2.6 dc2ffcf ──
   readonly setup: (context: Context) => Promise<Cleanup | void> | Cleanup | void
-}
