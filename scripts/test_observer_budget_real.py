@@ -131,7 +131,12 @@ def test_recorded_adapter_observation_expires_without_replacing_transport(monkey
     with private_peer('socket') as (url, state):
         monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
         monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
-        row = asyncio.run(observe_recovery(factory, 'private-root', .3))
+        async def run():
+            # This control targets an already-open session's recovery. Lazy SDK
+            # import/setup can truthfully consume the entire short cap instead.
+            async with factory() as peer:
+                return await observe_recovery(None, 'private-root', .3, client=peer)
+        row = asyncio.run(run())
         assert row['outcome'] == 'observer-expired' and row['context_restored']
         assert row['elapsed_s'] >= row['cap_s']
         assert all(item['deadline'] == row['deadline'] and item['started'] < row['deadline']
