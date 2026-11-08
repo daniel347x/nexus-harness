@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-03…UP-16 and WR-01) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-02…UP-18 and WR-01) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -32,6 +32,7 @@ from pathlib import Path
 REQUIRED_SOURCE_FILES = (
     "protocol/openapi.json",
     "protocol/src/groups/session.ts",
+    "protocol/src/groups/debug.ts",
     "core/src/session.ts",
     "core/src/session/projector.ts",
     "core/src/session/instruction-state.ts",
@@ -57,7 +58,9 @@ REQUIRED_SOURCE_FILES = (
     "core/src/model.ts",
     "core/src/integration.ts",
     "server/src/handlers/model.ts",
+    "server/src/handlers/debug.ts",
     "server/src/location.ts",
+    "schema/src/location.ts",
     "schema/src/session-event.ts",
     "schema/src/session-message.ts",
     "schema/src/event.ts",
@@ -1317,6 +1320,42 @@ def check_up17(rep: Report, src: SourceTree) -> None:
     ))
 
 
+def check_up18(rep: Report, src: SourceTree) -> None:
+    """GET /api/debug/location must keep listing loaded {directory} records and must not boot one."""
+    c = rep.check(
+        "UP-18", "SOURCE", "GET /api/debug/location lists loaded {directory} records without booting",
+        "the Manager App activity sweep reads loaded locations only through this endpoint",
+        "protocol/src/groups/debug.ts; server/src/handlers/debug.ts; schema/src/location.ts",
+        "loaded directories may disappear, or listing may boot a location; the sweep fails safe "
+        "(unknown shell marks, never the old all-folders sweep) but review before upgrading",
+        "source only: not a live GET; a newly named boot call kept beside RcMap.keys would not be caught",
+    )
+    src.need_window(
+        c, "protocol/src/groups/debug.ts",
+        'HttpApiEndpoint.get("debug.location", "/api/debug/location"',
+        'HttpApiEndpoint.delete("debug.location.evict"',
+        ("success: Schema.Array(Location.PublicRef),",),
+    )
+    handler, locus = src.window(
+        "server/src/handlers/debug.ts", '"debug.location",', '"debug.location.evict",',
+    )
+    if handler is None:
+        c.need(False, 'server/src/handlers/debug.ts: region `"debug.location",` … '
+               '`"debug.location.evict",` not found — unrecognized source region')
+    else:
+        c.need("return Array.from(yield* RcMap.keys(locations.rcMap))" in handler,
+               f"{locus}: missing `return Array.from(yield* RcMap.keys(locations.rcMap))`")
+        for forbidden in ("locations.get(", "contextEffect(", "LocationServiceMap.get(", "invalidate("):
+            c.need(forbidden not in handler,
+                   f"{locus}: `{forbidden}` is present and must not be (listing must not boot or evict)")
+    src.need_window(
+        c, "schema/src/location.ts",
+        "export const Ref = Schema.Struct({",
+        'Struct.omit(Ref.fields, ["workspaceID"])',
+        ("directory: AbsolutePath,",),
+    )
+
+
 # @beacon[
 #   id=oc-upgrade@check_chatgpt_readiness,
 #   slice_labels=opc-basic,
@@ -1417,6 +1456,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up13(rep, spec, src)
     check_up14(rep, src)
     check_up17(rep, src)
+    check_up18(rep, src)
     check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     return rep
@@ -1426,7 +1466,7 @@ def run(packages: Path, repo: Path) -> Report:
 #   id=auto-beacon@oc_upgrade_checks-main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity and ChatGPT catalog readiness; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity ChatGPT catalog readiness and the loaded-location debug list; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")

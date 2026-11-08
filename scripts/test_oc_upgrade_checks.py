@@ -42,7 +42,7 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6/
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "WR-01")
+              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -483,6 +483,17 @@ def test_workflowy_hook_bypass_reaches_upgrade_exit4(tmp_path):
      "promiseExecutor(tool.execute)(input, context)", "UP-17"),
     ("core/src/mcp/index.ts", 'on ${owner} "${server}" failed: ${error.message}',
      'on ${owner} "${server}" failed (${error.message})', "UP-17"),
+    # The loaded-location list the Manager activity sweep reads, and the no-boot witness.
+    ("protocol/src/groups/debug.ts", "success: Schema.Array(Location.PublicRef),",
+     "success: Schema.Array(Schema.String),", "UP-18"),
+    ("server/src/handlers/debug.ts", "return Array.from(yield* RcMap.keys(locations.rcMap))",
+     "return []", "UP-18"),
+    ("server/src/handlers/debug.ts", "return Array.from(yield* RcMap.keys(locations.rcMap))",
+     "yield* locations.get(ref); return Array.from(yield* RcMap.keys(locations.rcMap))", "UP-18"),
+    ("schema/src/location.ts", "directory: AbsolutePath,",
+     "folder: AbsolutePath,", "UP-18"),
+    ("schema/src/location.ts", 'Struct.omit(Ref.fields, ["workspaceID"])',
+     'Struct.omit(Ref.fields, ["directory"])', "UP-18"),
 ])
 def test_source_mutation_fails_its_group(tmp_path, rel, old, new, uid):
     output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
