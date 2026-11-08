@@ -1,4 +1,4 @@
-// Verbatim excerpts · upstream v2.0.24 e7a34f09 · schema/src/event.ts
+// ── excerpt · packages/schema/src/event.ts lines 90–128 · upstream v2.2.6 dc2ffcf ──
 export function durable<
   const Type extends string,
   const Fields extends Readonly<Record<PropertyKey, Schema.Codec<unknown, unknown>>>,

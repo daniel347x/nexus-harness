@@ -1,8 +1,4 @@
-// ── excerpt · packages/ai/src/effort-updates.ts lines 1–25 · upstream v2.0.24 e7a34f0 ──
-// Changing the top-level reasoning effort invalidates the provider prompt cache. Protocols with a native
-// per-message update keep it frozen and lower `Message.effort(...)` markers instead; other routes strip them.
-import { LLMRequest, type EffortPart, type Message } from "./schema/messages.js"
-
+// ── excerpt · packages/ai/src/effort-updates.ts lines 5–25 · upstream v2.2.6 dc2ffcf ──
 export const effortUpdate = (message: Message): EffortPart | undefined => {
   if (message.role !== "system" || message.content.length !== 1) return undefined
   const part = message.content[0]
@@ -11,7 +7,7 @@ export const effortUpdate = (message: Message): EffortPart | undefined => {
 
 export const stripEffortUpdates = (request: LLMRequest) => {
   const messages = request.messages.filter((message) => effortUpdate(message) === undefined)
-  return messages.length === request.messages.length ? request : LLMRequest.update(request, { messages })
+  return messages.length === request.messages.length ? request : { ...request, messages }
 }
 
 export const applyEffortUpdates = (request: LLMRequest): LLMRequest =>

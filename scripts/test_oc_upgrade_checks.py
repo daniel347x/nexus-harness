@@ -5,9 +5,10 @@
 
 Evidence classes:
   · scripts/fixtures/upgrade_source/candidate/ holds the contents of a candidate `packages/` directory: verbatim
-    excerpts of upstream v2.0.24 (commit e7a34f09bfd9134dfade5a8ddb843f7030bc9a69) for every SOURCE locus the
-    contract names, plus a small projection of that tag's protocol/openapi.json (the checked operations and component
-    shapes are copied verbatim, while unchecked deep members and unused response codes are trimmed).
+    excerpts of upstream v2.2.6 (commit dc2ffcf8bf26f9e669b6aa22b95f50e12be15e06), exactly the regions the checker
+    reads in every SOURCE locus the contract names (each excerpt's header line gives its upstream line range), plus a
+    small projection of v2.0.24's protocol/openapi.json (the checked operations and component shapes are copied
+    verbatim, while unchecked deep members and unused response codes are trimmed; the checked shapes hold in v2.2.6).
     `test_matches_the_installed_upstream_clone` runs the same checker against a real clone when one is installed, so
     the full document is covered where it exists.
   · No test fetches, installs, upgrades, restarts or launches anything. The bash tests use a throwaway HOME with a
@@ -37,7 +38,7 @@ REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "scripts" / "fixtures" / "upgrade_source" / "candidate"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
-REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.0.24/packages")
+REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6/packages")
 LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
@@ -50,7 +51,8 @@ ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/s
               "schema/src/session-event.ts", "schema/src/session-message.ts", "schema/src/event.ts", "schema/src/event-manifest.ts",
               "core/src/session/runner/step.ts", "core/src/session/runner/publish-llm-event.ts",
               "core/src/session/message-updater.ts", "core/src/session/execution.ts", "core/src/bus.ts", "core/src/plugin/host.ts",
-              "plugin/src/promise/event.ts", "plugin/src/promise/plugin.ts", "plugin/src/promise/adapter.ts")
+              "plugin/src/promise/event.ts", "plugin/src/promise/plugin.ts", "plugin/src/promise/adapter.ts",
+              "ai/src/route/transport/http.ts", "ai/src/protocols/openai-freeform.ts", "core/src/mcp/connection.ts")
 
 # Minimal witnesses for the pre-existing (pre-§9) checks, so a bash-level green run exercises the real script.
 PREEXISTING_WITNESSES = {
@@ -201,8 +203,8 @@ def test_missing_ai_sources_cannot_be_green(tmp_path):
 
 
 def test_every_source_group_names_its_locus_on_failure(tmp_path):
-    packages = mutated_source(tmp_path, "core/src/session/projector.ts", "data: row.data",
-                              "data: { ...row.data, content: [] }")
+    packages = mutated_source(tmp_path, "core/src/session/projector.ts", "externalizeRow(db, row.data) : row.data",
+                              "externalizeRow(db, row.data) : { ...row.data, content: [] }")
     output = run_checker(packages).stdout
     assert row_marks(output)["UP-06"] == "❌"
     assert "failure meaning:" in output
@@ -210,7 +212,7 @@ def test_every_source_group_names_its_locus_on_failure(tmp_path):
 
 
 @pytest.mark.parametrize('rel,old,new', [
-    ('server/src/handlers/model.ts', 'response(models.available())', 'response(models.all())'),
+    ('server/src/handlers/model.ts', 'response(models.available(ctx.query.types))', 'response(models.all())'),
     ('server/src/location.ts', 'query.get("location[directory]")', 'query.get("folder")'),
     ('core/src/provider.ts', 'const connections = yield* integrations.list()', 'const connections = staleConnections'),
     ('core/src/provider.ts', 'IntegrationConnection.key(integration?.connections[0])', 'oldConnectionKey'),
@@ -362,7 +364,7 @@ def test_retired_usage_tap_has_no_replaceable_http_response_dependency(tmp_path)
 
 
 @pytest.mark.parametrize("rel,old,new", [
-    ("core/src/session/model-request.ts", 'headers: { ...base.http?.headers },', 'headers: {},'),
+    ("core/src/session/model-request.ts", 'headers: { ...base.headers },', 'headers: {},'),
     ("core/src/session/model-request.ts", 'const hasHttpHooks =\n', 'const hasHttpHooks =\n        (yield* hooks.has("session", "model.request", model.ref.providerID)) ||\n'),
     ("schema/src/session-event.ts", 'type: "session.step.streamed",\n    ...options,\n    schema: {\n      ...Base,\n      assistantMessageID: SessionMessage.ID,',
      'type: "session.step.streamed",\n    ...options,\n    schema: {\n      ...Base,'),
@@ -377,25 +379,26 @@ def test_retired_usage_tap_has_no_replaceable_http_response_dependency(tmp_path)
     ("core/src/session/execution.ts", '{ sessionID, reason: outcome.reason }', '{ reason: outcome.reason }'),
     ("core/src/session/execution.ts", '                sessionID,\n', ''),
     ("core/src/session/runner/publish-llm-event.ts", 'SessionEvent.Step.Started, {\n      sessionID: input.sessionID,', 'SessionEvent.Step.Started, {'),
-    ("core/src/session/runner/publish-llm-event.ts", 'executed: tool.providerExecuted,\n          state: providerState(event.providerMetadata),', 'executed: tool.providerExecuted,'),
+    ("core/src/session/runner/publish-llm-event.ts", 'executed: tool.providerExecuted,\n          native: native(event.providerMetadata),', 'executed: tool.providerExecuted,'),
     ("core/src/session/runner/publish-llm-event.ts", 'id: event.id,\n          input: asRecord(event.input),', 'id: assistantMessageID,\n          input: asRecord(event.input),'),
-    ("core/src/session/runner/step.ts", 'if (!overflowFailure && publisher.hasStarted()) yield* publisher.streamed()', 'if (!overflowFailure && publisher.hasStarted()) yield* Effect.void'),
+    ("core/src/session/runner/step.ts", 'if (publisher.hasStarted()) yield* publisher.streamed()', 'if (publisher.hasStarted()) yield* Effect.void'),
     ("core/src/session/message-updater.ts", 'draft.time.streamed = created', 'draft.time.created = created'),
     ("schema/src/session-message.ts", 'streamed: DateTimeUtcFromMillis.pipe(optional),', ''),
-    ("ai/src/protocols/open-responses.ts", 'const metadata = providerMetadata(state, { itemId: item.id })', 'const metadata = providerMetadata(state, {})'),
+    ("ai/src/protocols/open-responses.ts", 'const metadata = providerMetadata(state, OpenAIFreeform.metadata(item.id, custom))', 'const metadata = providerMetadata(state, {})'),
+    ("ai/src/protocols/openai-freeform.ts", '(custom ? { itemId, custom: true } : { itemId })', '(custom ? { custom: true } : {})'),
     ("ai/src/protocols/open-responses.ts", 'LLMEvent.toolInputStart({\n        id: item.call_id,', 'LLMEvent.toolInputStart({\n        id: item.id,'),
     ("ai/src/protocols/open-responses.ts", 'responseId: event.response.id,', 'responseId: undefined,'),
     ("ai/src/protocols/open-responses.ts", '[state.providerMetadataKey]: metadata,', 'other: metadata,'),
-    ("plugin/src/promise/event.ts", 'Pick<EventApi, "subscribe">', 'Pick<EventApi, "list">'),
+    ("plugin/src/promise/event.ts", 'readonly subscribe:', 'readonly list:'),
     ("plugin/src/promise/adapter.ts", 'yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all(Array.from(subscriptions, (close) => close()))))', 'yield* Effect.void'),
     ("plugin/src/promise/adapter.ts", '(result) => (result.done ? close().then(() => result) : result)', '(result) => result'),
     ("plugin/src/promise/adapter.ts", 'options?.signal?.addEventListener("abort", abort, { once: true })', 'void abort'),
     ("schema/src/event-manifest.ts", 'Event.inventory(...SessionEvent.Definitions)', 'Event.inventory()'),
-    ("core/src/plugin/host.ts", 'EventManifest.isServer(event) || isRpcEvent(event),', 'false,'),
+    ("core/src/plugin/host.ts", 'EventManifest.isServer(event) || isRpcEvent(event)', 'false'),
 ])
 def test_observation_consumed_links_fail_the_named_upgrade_check(tmp_path, rel, old, new):
     output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
-    uid = "UP-10" if old == 'headers: { ...base.http?.headers },' else "UP-16"
+    uid = "UP-10" if old == 'headers: { ...base.headers },' else "UP-16"
     assert row_marks(output)[uid] == "❌", output
     assert rel in output and "failure meaning:" in output
 
@@ -425,9 +428,11 @@ def test_unrelated_source_comment_does_not_change_observation_contract(tmp_path)
     ("core/src/tool.ts", "return yield* afterEvent.error", "return yield* execution.failure"),
     ("core/src/mcp/client.ts", "arguments: input.args ?? {}", "arguments: {}"),
     ("core/src/mcp/client.ts", 'Effect.promise(() => import("./oauth.js"))', "Effect.succeed(McpOAuth)"),
-    ("core/src/mcp/oauth.ts", "const base: FetchLike = fetch", "const base: FetchLike = nativeFetch"),
+    ("core/src/mcp/oauth.ts", "fetch(url, { ...init, timeout: false } as BunFetchRequestInit)",
+     "fetch(url, init as BunFetchRequestInit)"),
+    ("core/src/mcp/oauth.ts", "const fetch = yield* FetchHttpClient.Fetch", "const fetch = globalThis.fetch"),
     ("core/src/mcp/index.ts", "args: input.args", "args: {}"),
-    ("core/src/mcp/index.ts", "entry.client ? run(entry.client)", "entry.client ? Effect.fail(error)"),
+    ("core/src/mcp/connection.ts", "state.client ? run(state.client)", "state.client ? Effect.fail(error)"),
 ])
 def test_workflowy_key_carriage_consumed_links_fail_up14(tmp_path, rel, old, new):
     output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
@@ -446,9 +451,10 @@ def test_workflowy_hook_bypass_reaches_upgrade_exit4(tmp_path):
 @pytest.mark.parametrize(("rel", "old", "new", "uid"), [
     ("core/src/session/projector.ts", "? lt(SessionMessageTable.seq, boundary.seq)",
      "? lte(SessionMessageTable.seq, boundary.seq)", "UP-05"),
-    ("core/src/session/projector.ts", "data: row.data", "data: { ...row.data, content: [] }", "UP-06"),
+    ("core/src/session/projector.ts", "externalizeRow(db, row.data) : row.data",
+     "externalizeRow(db, row.data) : { ...row.data, content: [] }", "UP-06"),
     ("core/src/session/projector.ts", "parent_id: null", "parent_id: parent.id", "UP-07"),
-    ("core/src/session/model-request.ts", "input.initial,", '"",', "UP-08"),
+    ("core/src/session/model-request.ts", "Instructions.join(input.initial)", "Instructions.join([])", "UP-08"),
     ("core/src/session/model-request.ts", "const affinity = SessionAffinity.get(session)",
      "const affinity = session.id", "UP-09"),
     ("plugin/src/promise/session.ts", "headers: Record<string, string>",
@@ -659,7 +665,10 @@ def test_bash_check_refuses_a_core_only_clone(tmp_path):
 def test_bash_check_exit4_on_a_contract_failure_and_check_only_force(tmp_path):
     packages = install_preexisting_witnesses(copy_fixture(tmp_path / "candidate"))
     projector = packages / "core/src/session/projector.ts"
-    projector.write_text(projector.read_text().replace("data: row.data", "data: { ...row.data }", 1))
+    text = projector.read_text()
+    assert "externalizeRow(db, row.data) : row.data" in text
+    projector.write_text(text.replace("externalizeRow(db, row.data) : row.data",
+                                      "externalizeRow(db, row.data) : { ...row.data }", 1))
     home = fake_home(tmp_path, packages=packages)
     result = run_upgrade(home, "--check", "2.0.24")
     assert result.returncode == 4, result.stdout + result.stderr
@@ -730,7 +739,7 @@ def test_bash_reused_clone_adds_the_ai_sparse_set(tmp_path):
 
 
 @pytest.mark.skipif(not (REAL_UPSTREAM / "protocol/openapi.json").exists(),
-                    reason="no upstream v2.0.24 clone installed; the committed fixture still covers the checks")
+                    reason="no upstream v2.2.6 clone installed; the committed fixture still covers the checks")
 def test_matches_the_installed_upstream_clone():
     result = run_checker(REAL_UPSTREAM)
     assert result.returncode == 0, result.stderr

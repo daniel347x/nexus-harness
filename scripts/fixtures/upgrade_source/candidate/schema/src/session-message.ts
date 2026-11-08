@@ -1,4 +1,4 @@
-// Verbatim excerpt · upstream v2.0.24 e7a34f09 · schema/src/session-message.ts
+// ── excerpt · packages/schema/src/session-message.ts lines 221–246 · upstream v2.2.6 dc2ffcf ──
 export const Assistant = Schema.Struct({
   ...Base,
   type: Schema.tag("assistant"),
@@ -12,7 +12,8 @@ export const Assistant = Schema.Struct({
   }).pipe(optional),
   finish: FinishReason.pipe(optional),
   rawFinish: Schema.String.pipe(optional),
-  providerState: ProviderState.pipe(optional),
+  /** Step-level native data, such as a provider's reason for blocking a response. */
+  native: Native.pipe(optional),
   cost: Money.USD.pipe(optional),
   tokens: TokenUsage.Info.pipe(optional),
   error: SessionError.Error.pipe(optional),

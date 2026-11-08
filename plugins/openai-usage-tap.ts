@@ -85,11 +85,14 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
   ]) if (scalarID(value)) row[key as string] = value
   if (Number.isInteger(event.durable?.seq)) row.aggregate_seq = event.durable.seq
   if (event.type.startsWith("session.tool.") && scalarID(data.id)) row.provider_call_id = data.id
-  // The native publisher has already selected its provider metadata namespace.
-  if (["session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.tool.called"].includes(event.type) && scalarID(data.state?.itemId))
-    row.item_id = data.state.itemId
-  if (["session.step.ended", "session.step.failed"].includes(event.type) && scalarID(data.providerState?.responseId))
-    row.response_id = data.providerState.responseId
+  // The native publisher has already selected its provider metadata namespace: `native` since
+  // OpenCode 2.2 (earlier: the content events' `state`, the step events' `providerState`).
+  const itemID = (data.native ?? data.state)?.itemId
+  if (["session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.tool.called"].includes(event.type) && scalarID(itemID))
+    row.item_id = itemID
+  const responseID = (data.native ?? data.providerState)?.responseId
+  if (["session.step.ended", "session.step.failed"].includes(event.type) && scalarID(responseID))
+    row.response_id = responseID
   if (event.type === "session.retry.scheduled") {
     if (Number.isFinite(data.attempt)) row.retry_attempt = data.attempt
     if (Number.isFinite(data.at)) row.retry_at = data.at

@@ -1,4 +1,4 @@
-// Verbatim excerpts · upstream v2.0.24 e7a34f09
+// ── excerpt · packages/plugin/src/promise/adapter.ts lines 47–79 · upstream v2.2.6 dc2ffcf ──
 const makeStreams = Effect.fn("Plugin.Event.makeStreams")(function* () {
   const context = yield* Effect.context<Scope.Scope>()
   const subscriptions = new Set<() => Promise<IteratorResult<unknown>>>()
@@ -32,13 +32,17 @@ const makeStreams = Effect.fn("Plugin.Event.makeStreams")(function* () {
 })
 
 const rpcFromEffect = Effect.fn("Plugin.Rpc.fromEffect")(function* (host: HostRpc, streams: StreamAdapter) {
-// ... omitted RPC adapter ...
+// ── excerpt · packages/plugin/src/promise/adapter.ts lines 226–226 · upstream v2.2.6 dc2ffcf ──
+        const encodeOpenCodeEvent = Schema.encodeUnknownEffect(OpenCodeEvent)
+// ── excerpt · packages/plugin/src/promise/adapter.ts lines 331–343 · upstream v2.2.6 dc2ffcf ──
           event: {
-            subscribe: (options) =>
+            subscribe: <Type extends Exclude<OpenCodeEvent["type"], "server.connected">>(
+              options?: SubscribeOptions<Type>,
+            ) =>
               streams(
-                host.event.subscribe().pipe(
-                  Stream.mapEffect((event) => Schema.encodeUnknownEffect(OpenCodeEvent)(event)),
-                  Stream.map((event) => event as unknown as PromiseEvent),
+                host.event.subscribe({ types: options?.types }).pipe(
+                  Stream.mapEffect((event) => encodeOpenCodeEvent(event)),
+                  Stream.map((event) => event as SelectedEvent<OpenCodeEvent, Type>),
                 ),
                 options,
               ),

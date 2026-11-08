@@ -1,20 +1,46 @@
-// Verbatim v2.0.24 excerpts, e7a34f09; unrelated declarations elided.
+// ── excerpt · packages/core/src/mcp/client.ts lines 341–345 · upstream v2.2.6 dc2ffcf ──
     const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-    const fetch = yield* McpOAuth.loggedFetch({ server, directory })
+    const fetch = yield* McpOAuth.loggedFetch({ server, directory: options.directory })
     // Servers that bundle their own Code Mode (Cloudflare and others) expose raw tools when asked
     // with ?codemode=false, which is what our Code Mode wants. The configured URL stays the OAuth identity.
     const url = new URL(config.url)
-
-      callTool: (input) =>
-        request("call MCP tool", (signal) =>
-          client.callTool(
-            {
-              name: input.name,
-              arguments: input.args ?? {},
-              ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
-            },
-            // Requesting progress keeps long calls alive under the SDK's timeout; execution is the hard wall.
-            { signal, timeout: execution, onprogress: () => {} },
+// ── excerpt · packages/core/src/mcp/client.ts lines 508–546 · upstream v2.2.6 dc2ffcf ──
+      callTool: (input) => {
+        const call = Effect.tryPromise({
+          try: (signal) =>
+            client.callTool(
+              {
+                name: input.name,
+                arguments: input.args ?? {},
+                ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
+              },
+              {
+                signal: claim(signal, input),
+                timeout: execution,
+                // Only asks for a progress token: progress on the response stream can keep proxies from closing it.
+                // The SDK timeout does not reset on progress; execution is the hard wall.
+                onprogress: () => {},
+                // Always passed, even for a tool we haven't listed, so the SDK never falls back to listing
+                // and caching the raw tools itself. Its types are narrower than what it reads (JSON values,
+                // a string `$schema`); ours keep the server's values.
+                toolDefinition: (listed.get(input.name) ?? {
+                  name: input.name,
+                  inputSchema: { type: "object" },
+                }) as CallToolRequestOptions["toolDefinition"],
+              },
+            ),
+          catch: (error) => error,
+        })
+        // A modern server rejects headers mirrored from a stale definition before running the tool,
+        // so relist and retry once with the fresh definition.
+        return call.pipe(
+          Effect.catchIf(
+            (error) => connection.modern && error instanceof ProtocolError && error.code === HEADER_MISMATCH,
+            () => connection.tools().pipe(Effect.andThen(call)),
           ),
-        ).pipe(Effect.map(toCallToolResult)),
+          Effect.mapError(failure),
+          Effect.tapError((error) => Effect.logWarning("failed to call MCP tool", { server, error: error.message })),
+          Effect.map(toCallToolResult),
+        )
+      },
       onClose: (callback) => {

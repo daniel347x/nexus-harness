@@ -1,30 +1,8 @@
-// ── excerpt · packages/core/src/plugin/provider/chatgpt.ts lines 20–30 · upstream v2.0.24 e7a34f0 ──
-const agentName = "OpenCode"
-const issuer = "https://auth.openai.com"
-const tokenURL = `${issuer}/api/accounts/oauth/token`
+// ── excerpt · packages/core/src/plugin/provider/chatgpt.ts lines 26–26 · upstream v2.2.6 dc2ffcf ──
 const resource = "https://api.openai.com/v1"
-const tokenSharingScope = "chatgpt.tokens.use.direct"
-const providerID = Provider.ID.openai
-const integrationID = Integration.ID.make("openai")
+// ── excerpt · packages/core/src/plugin/provider/chatgpt.ts lines 30–30 · upstream v2.2.6 dc2ffcf ──
 const methodID = Integration.MethodID.make("chatgpt-token-sharing")
-const modelCacheKey = (clientID: string) => `models:${clientID}`
-const fallbackModels = new Set([
-  "gpt-5.5",
-
-// ── excerpt · packages/core/src/plugin/provider/chatgpt.ts lines 265–280 · upstream v2.0.24 e7a34f0 ──
-      { providerID },
-    )
-    yield* ctx.provider.transform((providers) => {
-      const item = providers.get(providerID)
-      if (!item) return
-      if (!chatgpt || !source) return
-      providers.update(providerID, (provider) => {
-        provider.settings = Provider.mergeOverlay(provider.settings, {
+// ── excerpt · packages/core/src/plugin/provider/chatgpt.ts lines 277–277 · upstream v2.2.6 dc2ffcf ──
+          // Mirror the Codex client's session headers: ChatGPT derives prompt-cache affinity from session-id.
+// ── excerpt · packages/core/src/plugin/provider/chatgpt.ts lines 292–292 · upstream v2.2.6 dc2ffcf ──
           baseURL: resource,
-          transport: "http",
-          compaction: { type: "summary" },
-        })
-      })
-      const updated = providers.get(providerID)
-      if (!updated) return
-      providers.add({

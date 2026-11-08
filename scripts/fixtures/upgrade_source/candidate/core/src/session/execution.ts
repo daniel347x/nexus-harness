@@ -1,4 +1,4 @@
-// Verbatim excerpt · upstream v2.0.24 e7a34f09
+// ── excerpt · packages/core/src/session/execution.ts lines 117–148 · upstream v2.2.6 dc2ffcf ──
       settled: (sessionID, exit, reason) =>
         reportLifecycle(
           sessionID,
