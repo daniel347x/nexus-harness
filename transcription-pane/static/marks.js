@@ -6,7 +6,8 @@
 // that predate the layer: stars, showcase, bookmarks, session-notes, view-roots) is one permanent document of valued
 // entries, read whole. One refresh cadence for every kind it serves (every 10 s while the page, and any frame it sits
 // in, is shown, with `rev`; on becoming visible; and each own write's reply); writes are optimistic and serialized; a
-// failure restores the previous value, tells the subscribers again and shows one short note; a 404 (an older pane
+// document failure restores the previous value; sharded operations retain per-chunk receipts and captured Undo even
+// after navigation or uncertain delivery. Failures show one short note; a 404 (an older pane
 // server) makes a kind unavailable for good. A later kind is a declaration in SHAPES, not a new client.
 (function () {
   'use strict';
@@ -54,14 +55,18 @@
   //   id=opc-pane@opcMarks.kind,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,
   //   kind=ast,
-  //   comment=One mark kind's client: opcMarks.kind(name) answers a single-document kind's client (documentKind: view-saved, stars, showcase, bookmarks, session-notes, view-roots) or, for round-reads (sharded per conversation), this: watch(ofKey) addresses the conversation in view by any stamped item key in it (another conversation drops the previous one's data; null watches none); since(), explicit(key) and isRead(key, time) answer from memory (an explicit entry wins, else unread from since on, read before it or when since or the time is unknown); set(key, read) and setMany({key: true|false|null}) write optimistically, serialized, the reply adopted (pending writes stay on top), a failure restored with one short note; setMany answers the previous explicit values for Undo. subscribe(fn) hears every change. peek(sessionKey, rev) reads any conversation's shard by its session key without watching it (roundReadsPeek: the Programs rows' counts). available only once the server answered; a 404 makes it false for good.,
+  //   comment=One marks client: document kinds delegate to documentKind; round-reads separates watched paint from captured session operations. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed ACK gets one owner-bound read reconciliation; reconcile(receipt) explicitly resubmits remaining original setters without toggling or a retry timer. Pending command tokens overlay only their own watched shard. Existing read rule, peek, availability and cadence remain.,
   // ]
   function kind(name) {
     if (kinds.has(name)) return kinds.get(name);
     const spec = SHAPES[name] || {shape: 'document', what: 'Change'};
     if (spec.shape === 'document') return documentKind(name, spec);
     const route = '/api/marks/' + encodeURIComponent(name), entries = new Map(), pending = new Map(), listeners = new Set();
-    let of = null, session = null, since = null, revision = null, gone = false, generation = 0, writes = 0, chain = Promise.resolve();
+    let of = null, session = null, since = null, revision = null, gone = false, generation = 0, writes = 0, sequence = 0, chain = Promise.resolve();
+    const running = new WeakMap();
+    const operationPrefix = globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+    const isReceipt = value => typeof value?.operationId === 'string' && typeof value?.session === 'string' &&
+      Array.isArray(value.chunks) && value.previousValues && typeof value.previousValues === 'object';
     // A key's conversation by prefix only: item:<session key>@<message>[/<call>] (neither part holds an '@').
     const sessionOf = key => typeof key === 'string' && key.startsWith('item:') && key.lastIndexOf('@') > 5 ? key.slice(5, key.lastIndexOf('@')) : null;
     const mine = key => !!session && sessionOf(key) === session;
@@ -74,7 +79,7 @@
       revision = typeof data.revision === 'string' ? data.revision : null;
       entries.clear();
       for (const [key, value] of Object.entries(data.reads || {})) if (mine(key) && valid(value)) entries.set(key, {read: value.read, at: value.at});
-      for (const [key, value] of pending) apply(key, value);
+      for (const [key, commands] of pending) if (mine(key)) apply(key, commands[commands.length - 1].changes[key]);
       return true;
     }
     async function refresh() {
@@ -96,7 +101,7 @@
     function watch(ofKey) {
       const next = sessionOf(ofKey);
       if (next === session) { if (next) of = ofKey; return; }
-      generation++; of = next ? ofKey : null; session = next; since = null; revision = null; entries.clear(); pending.clear();
+      generation++; of = next ? ofKey : null; session = next; since = null; revision = null; entries.clear();
       if (next) { startCadence(); void refresh(); }
     }
     function explicit(key) { const entry = entries.get(key); return entry ? {read: entry.read, at: entry.at} : null; }
@@ -123,60 +128,132 @@
         return e.status === 400 ? {unsupported: true} : null;
       }
     }
-    // One POST per batch of at most BATCH keys, in order, after every earlier write; answers true when all landed.
-    function post(changes) {
-      const gen = generation, owner = session, keys = Object.keys(changes), before = new Map(keys.map(key => [key, entries.get(key) || null]));
-      for (const key of keys) { pending.set(key, changes[key]); apply(key, changes[key]); }
-      emit();
+    // One immutable setter plan and mutable chunk ledger, owned by the captured session, not the watched generation.
+    function operation(owner, changes) {
+      const keys = Object.keys(changes), chunks = [];
+      for (let i = 0; i < keys.length; i += BATCH) {
+        const part = Object.freeze(keys.slice(i, i + BATCH));
+        chunks.push({index: chunks.length, keys: part, set: Object.freeze(Object.fromEntries(part.map(key => [key, changes[key]]))),
+          state: 'queued', disposition: null, attempts: 0, error: null});
+      }
+      return {operationId: operationPrefix + ':' + (++sequence), session: owner, keys: Object.freeze(keys), set: Object.freeze({...changes}),
+        chunks, committedChunks: [], state: 'queued', disposition: 'confirmed', ok: false};
+    }
+    // Retire this submission's tokens only; a later identical setter still owns its optimistic value.
+    function retire(command, keys) {
+      for (const key of keys) {
+        const rest = (pending.get(key) || []).filter(token => token !== command);
+        if (rest.length) pending.set(key, rest); else pending.delete(key);
+      }
+    }
+    // One POST per existing BATCH, serialized with all writes. Only painting is generation-fenced. No automatic resend:
+    // a lost ACK is checked once against its captured shard; an unresolved chunk stays uncertain in the returned ledger.
+    function post(result) {
+      if (running.has(result)) return running.get(result);
+      const gen = generation, owner = result.session, chunks = result.chunks.filter(chunk => chunk.state !== 'confirmed');
+      const changes = Object.fromEntries(chunks.flatMap(chunk => Object.entries(chunk.set))), command = {changes};
+      const before = new Map(Object.keys(changes).map(key => [key, entries.get(key) || null]));
+      let lastData = null;
+      for (const key of Object.keys(changes)) {
+        pending.set(key, [...(pending.get(key) || []), command]);
+        if (mine(key)) apply(key, changes[key]);
+      }
+      if (owner === session) { writes++; emit(); }
+      const paint = data => { if (gen === generation && owner === session) { writes++; if (adopt(data)) emit(); } };
       const run = chain.then(async () => {
+        result.state = 'inFlight';
         try {
-          for (let i = 0; i < keys.length; i += BATCH) {
-            const part = Object.fromEntries(keys.slice(i, i + BATCH).map(key => [key, changes[key]]));
-            const data = await call(route, {method: 'POST', headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({schemaVersion: 1, session: owner, set: part})});
-            if (gen !== generation) return false;
-            writes++;
-            for (const key of Object.keys(part)) if (pending.get(key) === part[key]) pending.delete(key);
-            adopt(data); emit();
+          for (const chunk of chunks) {
+            chunk.state = 'inFlight'; chunk.attempts++; chunk.error = null;
+            let data;
+            try {
+              data = await call(route, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({schemaVersion: 1, session: owner, set: chunk.set})});
+              if (data?.session !== owner || !data.reads || typeof data.reads !== 'object') throw new Error('unreadable read-state acknowledgement');
+              chunk.state = 'confirmed'; chunk.disposition = 'confirmed';
+            } catch (e) {
+              chunk.error = e.message || 'unknown error';
+              // Validation/origin/method rejection precedes mutation. A store/transport/reply failure can follow commit.
+              chunk.state = [400, 403, 404, 405, 413].includes(e.status) ? 'rejected' : 'uncertain';
+              chunk.disposition = chunk.state === 'uncertain' ? 'uncertain' : 'confirmed';
+              if (chunk.state === 'uncertain') {
+                try {
+                  data = await call(route + '?' + new URLSearchParams({of: chunk.keys[0]}));
+                  if (data?.session === owner && data.reads && chunk.keys.every(key => chunk.set[key] === null ?
+                    !Object.prototype.hasOwnProperty.call(data.reads, key) : valid(data.reads[key]) && data.reads[key].read === chunk.set[key])) {
+                    chunk.state = 'confirmed'; chunk.disposition = 'confirmed'; chunk.reconciled = true;
+                  }
+                } catch (_) { /* Preserve uncertainty and the original setter/Undo values; no retry loop. */ }
+              }
+            }
+            retire(command, chunk.keys);
+            if (chunk.state === 'confirmed' && !result.committedChunks.includes(chunk.index)) result.committedChunks.push(chunk.index);
+            if (data?.session === owner && data.reads && typeof data.reads === 'object') { lastData = data; paint(data); }
+            if (chunk.state !== 'confirmed') break;
           }
-          return true;
-        } catch (e) {
-          if (gen !== generation) return false;
-          for (const key of keys) {
-            if (pending.get(key) !== changes[key]) continue;
-            pending.delete(key);
-            const was = before.get(key); if (was) entries.set(key, was); else entries.delete(key);
+        } finally {
+          retire(command, Object.keys(changes));
+          if (gen === generation && owner === session) {
+            if (lastData) paint(lastData);
+            else {
+              for (const key of Object.keys(changes)) if (!pending.has(key)) {
+                const was = before.get(key); if (was) entries.set(key, was); else entries.delete(key);
+              }
+              writes++; emit();
+            }
           }
-          writes++; emit();
-          showNote(SHAPES[name].what + ' not saved: ' + (e.message || 'unknown error'));
-          void refresh();
-          return false;
+          result.ok = result.chunks.every(chunk => chunk.state === 'confirmed');
+          result.disposition = result.chunks.some(chunk => chunk.state === 'uncertain') ? 'uncertain' : 'confirmed';
+          result.state = result.ok ? 'confirmed' : result.disposition === 'uncertain' ? 'uncertain' : 'partial';
+          if (!result.ok) {
+            const count = result.chunks.filter(chunk => chunk.state === 'confirmed').reduce((n, chunk) => n + chunk.keys.length, 0);
+            const reason = result.chunks.find(chunk => chunk.error && chunk.state !== 'confirmed')?.error || 'unknown error';
+            showNote(spec.what + ': ' + count + ' confirmed; ' + (result.disposition === 'uncertain' ? 'completion uncertain' : 'remaining changes not saved') + ': ' + reason);
+          }
+          // A renewed A view needs a current snapshot, never an old A ACK. B is neither painted nor refreshed by A.
+          if (owner === session && (!result.ok || gen !== generation)) void refresh();
+          running.delete(result);
         }
+        return result;
       });
       chain = run.catch(() => false);
+      running.set(result, run);
       return run;
     }
     function set(key, read) {
       if (!api.available || !mine(key) || typeof read !== 'boolean') return Promise.resolve(false);
       const before = explicit(key);
       if (before?.read === read && !pending.has(key)) return Promise.resolve(true);
-      return post({[key]: read});
+      return post(operation(session, {[key]: read})).then(result => result.ok);
     }
-    // Several keys in one write (Mark all read; its Undo writes back what this answered): the previous explicit
-    // values, null where there was none, or null when nothing could be written.
+    // Several known keys accepted in the watched conversation. Every outcome retains the captured previous bool/null
+    // values and chunk ledger. Passing that receipt back is the old setMany(previous) adapter, now owner-bound too.
     async function setMany(map) {
+      if (isReceipt(map)) return undo(map);
       const keys = Object.keys(map || {}).filter(key => mine(key) && (map[key] === null || typeof map[key] === 'boolean'));
       if (!api.available || !keys.length) return null;
-      const previous = Object.fromEntries(keys.map(key => [key, explicit(key)?.read ?? null]));
-      const ok = await post(Object.fromEntries(keys.map(key => [key, map[key]])));
-      return ok ? previous : null;
+      const result = operation(session, Object.fromEntries(keys.map(key => [key, map[key]])));
+      result.previousValues = Object.freeze(Object.fromEntries(keys.map(key => [key, explicit(key)?.read ?? null])));
+      return post(result);
+    }
+    // Undo confirmed or possibly committed chunks only, including explicit absence. Never re-enter watcher filtering.
+    function undo(receipt) {
+      if (!isReceipt(receipt)) return Promise.resolve(null);
+      const keys = receipt.chunks.filter(chunk => chunk.state === 'confirmed' || chunk.state === 'uncertain').flatMap(chunk => chunk.keys);
+      if (!keys.length) return Promise.resolve(null);
+      return post(operation(receipt.session, Object.fromEntries(keys.map(key => [key, receipt.previousValues[key]]))));
+    }
+    // Deliberate reconciliation of this operation only: confirmed chunks stay committed; remaining chunks use their
+    // original setters, original owner and original previous values, regardless of the current watched display.
+    function reconcile(receipt) {
+      return isReceipt(receipt) ? post(receipt) : Promise.resolve(null);
     }
     function subscribe(fn) {
       if (typeof fn !== 'function') return () => {};
       listeners.add(fn);
       return () => { listeners.delete(fn); };
     }
-    const api = {available: false, watch, since: () => since, explicit, isRead, set, setMany, subscribe, refresh, peek,
+    const api = {available: false, watch, since: () => since, explicit, isRead, set, setMany, undo, reconcile, subscribe, refresh, peek,
       session: () => session, name};
     kinds.set(name, api);
     return api;
