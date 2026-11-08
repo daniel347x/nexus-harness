@@ -1,7 +1,9 @@
 """Faithful replay neighbours: unchanged WSL adapters against a private MCP peer.
 
-Real HTTP/SDK initialization, reconnect, framing and DELETE; synthetic drain
-advice/503 refusal, not a Windows-native NEXUS drain or native executor proof.
+Portable tests use synthetic drain advice/503 refusal. Native callers reuse the
+delegating recorder against their private Windows peer. The explicit H4 cell
+uses the installed OpenCode executor with the existing scripted model/MCP peer;
+none is signed-in native Claude or a provider inference turn.
 """
 import argparse
 import asyncio
@@ -274,3 +276,190 @@ def test_private_peer_observer_unknown_or_jobid_then_unbounded_recovery(monkeypa
         record_property("initialize_refusals", state["refusals"])
         record_property("map_launches", state["launches"])
         record_property("post_cap_initializes", len(late_initializes))
+
+
+# @beacon[
+#   id=observer-budget-real@same-folder-delivery,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Uses the installed isolated OpenCode binary and registered unchanged plugin with the existing scripted MCP/model peer; requires the real same-folder bodyless connect full five-second settle and nonempty catalog on exactly one original session/prompt.,
+# ]
+def test_same_folder_reconnect_has_catalog_on_its_only_original_delivery(monkeypatch):
+    """Actual binary/executor and plugin, scripted peers, one folder/session/prompt."""
+    import inspect
+    import os
+    from pathlib import Path
+    import shutil
+    import signal
+    import subprocess
+    import sys
+    import urllib.parse
+    import test_oc_quick_reconnect_real as H
+
+    base = os.environ.get('C119_H4_ROOT')
+    if not base:
+        pytest.skip('explicit private H4 evidence root required')
+    root = Path(base)
+    assert root.is_relative_to(Path('/mnt/c/tmp/daemon-fixes/C119-integrated-qualification'))
+    root.mkdir(parents=True, exist_ok=False)
+    started = time.monotonic()
+    home, project = root / 'home', root / 'one-folder'
+    home.mkdir()
+    project.mkdir()
+    binary = Path(os.environ.get('OC_OPENCODE_BINARY', H.BINARY_DEFAULT))
+    mode = os.environ.get('C119_H4_MODE', 'production')
+    assert mode in ('production', 'omit-settle')
+    excluded = (4096, 4097, 8765, 8766, 9911)
+    serve_port = H.free_port(excluded)
+    peer_port = H.free_port((*excluded, serve_port))
+    model_port = H.free_port((*excluded, serve_port, peer_port))
+    url = f'http://127.0.0.1:{serve_port}'
+    xdg = {key: str(home / key) for key in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME')}
+    for key, value in {'HOME': str(home), **xdg, 'OPENCODE_BASE': url,
+                       'OPENCODE_PASSWORD': 'c119-private-not-a-credential'}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv('OPENCODE_SERVER_PASSWORD', raising=False)
+    import oc_client
+    import oc_seat
+    monkeypatch.setattr(oc_client, 'OPENCODE_BASE', url)
+    monkeypatch.setattr(oc_client, '_auth', None)
+    monkeypatch.setattr(oc_seat, 'QUICK_DIR', str(project))
+    ledger = []
+    request = oc_client.oc_request
+
+    def observed_request(method, path, body=None, timeout=60):
+        row = {'method': method, 'path': path, 'body': body, 'started': time.monotonic()}
+        ledger.append(row)
+        code, value = request(method, path, body, timeout)
+        row.update(code=code, completed=time.monotonic())
+        if method == 'GET' and path.startswith('/api/mcp?'):
+            row['state'] = H._wf_status(value)
+        return code, value
+
+    monkeypatch.setattr(oc_client, 'oc_request', observed_request)
+    monkeypatch.setattr(oc_seat, 'oc_request', observed_request)
+    config_dir = Path(xdg['XDG_CONFIG_HOME']) / 'opencode'
+    (config_dir / 'plugins').mkdir(parents=True)
+    plugin = Path(__file__).resolve().parents[1] / 'plugins/mcp-fetch-timeout.ts'
+    installed_plugin = config_dir / 'plugins' / plugin.name
+    shutil.copy2(plugin, installed_plugin)
+    config = {'mcp': {'timeout': {'startup': 30000, 'catalog': 3600000, 'execution': 3600000},
+              'servers': {'workflowy': {'type': 'remote', 'codemode': False, 'oauth': False,
+                  'protocol': 'legacy', 'url': f'http://127.0.0.1:{peer_port}/mcp'}}},
+              'providers': {'fake': {'package': '@opencode/ai/providers/openai-compatible', 'name': 'Fake',
+                  'settings': {'baseURL': f'http://127.0.0.1:{model_port}/v1', 'apiKey': 'c119-inert-token'},
+                  'models': {'fake-model': {'limit': {'context': 200000, 'output': 16000}}}}},
+              'plugins': []}
+    (config_dir / 'opencode.json').write_text(json.dumps(config, indent=2))
+    env = {key: value for key, value in os.environ.items()
+           if not key.endswith('_API_KEY') and key.lower() not in ('http_proxy', 'https_proxy', 'all_proxy')}
+    log = H.EventLog(root / 'events.jsonl')
+
+    class CapablePeer(H.MCPPeer):
+        def _send(self, code, body, session=None):
+            result = body.get('result') if isinstance(body, dict) else None
+            if isinstance(result, dict) and 'protocolVersion' in result:
+                result['_meta'] = {I.META_KEY: {'protocol': 1}}
+            return super()._send(code, body, session)
+
+    receipt = {'mode': mode, 'ledger': ledger, 'folder': str(project),
+               'runtime': {'executable': sys.executable, 'version': sys.version},
+               'binary': {'path': str(binary), 'sha256': H.sha256_file(binary)},
+               'source': {name: H.sha256_file(Path(__file__).with_name(name)) for name in
+                          ('oc_client.py', 'oc_seat.py', 'oc_pack.py', 'test_oc_quick_reconnect_real.py', Path(__file__).name)},
+               'plugin_sha256': H.sha256_file(plugin), 'plugin_copy_sha256': H.sha256_file(installed_plugin),
+               'real': 'Installed OpenCode serve, own MCP client, registered plugin, wait helper, send and executor',
+               'scripted': 'Existing local model and MCP peer; no provider inference, native Claude or live daemon',
+               'paid_provider_turns': 0, 'host_restarts': 0, 'extra_catalog_prompts': 0}
+    proc, pidfd, servers = None, None, []
+    out = (root / 'serve.log').open('w')
+    try:
+        proc = subprocess.Popen([str(binary), 'serve', '--hostname', '127.0.0.1', '--port', str(serve_port),
+                                  '--print-logs', '--log-level', 'info'], cwd=root, env=env,
+                                 stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        birth = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+        pidfd = os.pidfd_open(proc.pid)
+        receipt['process'] = {'pid': proc.pid, 'start_ticks': birth}
+        receipt['info'] = H.wait_until(oc_client.oc_info, lambda value: bool(value.get('version')), what='private info')
+        query = urllib.parse.urlencode({'location[directory]': str(project)})
+        list_path = '/api/mcp?' + query
+
+        def status():
+            code, value = observed_request('GET', list_path)
+            assert code == 200
+            return H._wf_status(value)
+
+        assert H.wait_until(status, lambda value: value == 'failed', what='same folder failed') == 'failed'
+        code, session = oc_client.oc_create_session(title='C119 one original delivery', model=H.MODEL,
+                                                   directory=str(project), permissions=H.ALLOW)
+        assert code == 200
+        sid = session['id']
+        receipt['session'] = sid
+        servers.append(H._serve(H.FakeModel, model_port, log))
+        servers.append(H._serve(CapablePeer, peer_port, log))
+        assert status() == 'failed'
+        wait = oc_seat.wait_quick_mcp
+        source = inspect.getsource(wait)
+        (root / 'wait-original.py').write_text(source)
+        if mode == 'omit-settle':
+            omitted = source.replace('time.sleep(pause)', 'time.sleep(0)')
+            assert omitted != source
+            (root / 'wait-omitted.py').write_text(omitted)
+            namespace = dict(vars(oc_seat))
+            exec(compile(omitted, '<C119 copied five-second settle omission>', 'exec'), namespace)
+            wait = namespace['wait_quick_mcp']
+        t0 = time.monotonic()
+        wait(max_s=40)
+        receipt['wait_elapsed_s'] = time.monotonic() - t0
+        posts = [row for row in ledger if row['method'] == 'POST' and '/mcp/workflowy/connect?' in row['path']]
+        assert len(posts) == 1 and posts[0]['code'] == 204 and posts[0]['body'] is None
+        assert urllib.parse.parse_qs(urllib.parse.urlsplit(posts[0]['path']).query)['location[directory]'] == [str(project)]
+        connected = [row for row in ledger if row.get('state') == 'connected' and row['started'] >= posts[0]['completed']]
+        assert len(connected) >= 2
+        receipt['settle_s'] = connected[-1]['started'] - connected[0]['completed']
+        assert receipt['settle_s'] >= 5.0, 'Full existing five-second settle was omitted'
+        assert receipt['wait_elapsed_s'] <= 40
+        prompt = (oc_seat.quick_prompt(sid=sid, socket='[ap:H4PROOF]', program=None, helper=False, map_handles=[])
+                  + '\n\nH4_PROMPT C119 one original delivery, private scripted peer only.')
+        mid = oc_seat.send(sid, prompt)
+        receipt['message'] = mid
+        oc_client.oc_wait(sid, timeout=60)
+        messages = oc_client.oc_messages(sid)
+        (root / 'messages.json').write_text(json.dumps(messages, indent=2))
+        users = [row for row in messages if oc_client.msg_type(row) == 'user']
+        assert len(users) == 1 and oc_client.msg_text(users[0]) == prompt
+        calls = [row for row in log.snapshot() if row['kind'] == 'mcp_tool_call']
+        requests = [row for row in log.snapshot() if row['kind'] == 'model_request']
+        assert len(calls) == 1 and calls[0]['name'] == 'node'
+        assert requests and all(row['catalog_has_workflowy'] for row in requests)
+        carrier = calls[0]['arguments']['params']['_nexus']
+        assert carrier['protocol'] == 1 and carrier['intent'] == 'invoke'
+        assert carrier['invocation_id'].startswith('nxi1-')
+        tools = [tool for row in messages if oc_client.msg_type(row) == 'assistant' for tool in oc_client.msg_tools(row)]
+        assert len(tools) == 1 and tools[0]['name'] == H.TOOL and tools[0]['status'] == 'completed'
+        assert proc.poll() is None
+        receipt.update(outcome='pass', user_messages=1, tool_calls=calls, model_requests=requests, tool_parts=tools)
+    finally:
+        for server in servers:
+            H._stop_server(server)
+        if proc is not None and proc.poll() is None:
+            current = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+            assert current == birth, 'Owned OpenCode birth changed; no signal sent'
+            receipt['process']['image_before_stop'] = str(Path(f'/proc/{proc.pid}/exe').resolve())
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                proc.wait(timeout=5)
+                receipt['forced_test_cleanup'] = True
+        if pidfd is not None:
+            os.close(pidfd)
+        out.close()
+        log.close()
+        receipt.setdefault('outcome', 'fail')
+        receipt['duration_s'] = time.monotonic() - started
+        receipt['process_exit'] = proc.returncode if proc else None
+        receipt['source_unchanged'] = all(H.sha256_file(Path(__file__).with_name(name)) == digest
+                                          for name, digest in receipt['source'].items())
+        (root / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
