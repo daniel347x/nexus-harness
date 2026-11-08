@@ -151,9 +151,15 @@ def test_route_mapping():
 
 
 def test_every_proxied_provider_in_the_config_has_its_route():
-    """A new provider needs both halves: its config baseURL through the proxy and a ROUTES entry for its prefix."""
+    """A new provider needs both halves: its config baseURL through the proxy and a ROUTES entry for its prefix.
+    xai is direct by design: on Dan's Grok subscription OAuth, a quota 429 must reach OpenCode at once, not after the
+    proxy's ~25-minute backoff, and OpenCode's own xAI WebSocket transport cannot pass through the proxy."""
     config = json.loads((ROOT / "config" / "opencode.json").read_text(encoding="utf-8"))
     for provider, block in config["providers"].items():
+        if provider == "xai":
+            assert "baseURL" not in block["settings"], "xai goes direct to OpenCode's own api.x.ai endpoint"
+            assert block["settings"]["headerTimeout"] == block["settings"]["chunkTimeout"] == 3600000
+            continue
         url = block["settings"]["baseURL"]
         assert url.startswith("http://127.0.0.1:4097/"), provider
         assert block["settings"]["headerTimeout"] == block["settings"]["chunkTimeout"] == 3600000, provider
