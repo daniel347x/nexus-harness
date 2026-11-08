@@ -26,7 +26,7 @@ import workflowy_invocation as I
 #   id=observer-budget-real@native-observation,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Records delegated real adapter initialize reopen and send attempts under one inherited observer cap without changing transport replies or framing; native callers supply their private endpoint and independent accepted work.,
+#   comment=Records delegated adapter attempts and the existing owner's transport classification under one inherited cap without changing replies or framing; native callers close expired contexts and supply independent old sessions and accepted work.,
 # ]
 async def observe_recovery(factory, handle, cap, *, client=None, initialize=False):
     """Observe actual adapter owners; no outer timeout or replacement response.
@@ -54,7 +54,8 @@ async def observe_recovery(factory, handle, cap, *, client=None, initialize=Fals
                     row['reply'] = I.as_dict(value)
                 return value
             except BaseException as error:
-                row.update(error_type=type(error).__name__, error=str(error))
+                row.update(error_type=type(error).__name__, error=str(error),
+                           transport_loss=I.transport_loss(error), not_sent=I.not_sent(error))
                 raise
             finally:
                 row['completed'] = time.monotonic()
@@ -104,6 +105,10 @@ def verify_native_observers(record):
     assert socket['exit'] == 5 and 'UNKNOWN' in '\n'.join(socket['lines'])
     assert 'call `' in '\n'.join(socket['lines']) and socket['context_restored']
     assert record['accepted_work_still_held']
+    assert all(record['drain_cleanup'].values())
+    lifetimes = record['client_lifetimes']
+    assert set(lifetimes['drain'].values()).isdisjoint(lifetimes['outage'].values())
+    assert I.tool_error(record['typed_drain_reply']).get('code') == 'restarting'
     for phase in ('drain', 'outage'):
         for kind, row in record[phase].items():
             assert row['outcome'] == 'observer-expired', (phase, kind, row)
@@ -113,6 +118,7 @@ def verify_native_observers(record):
             assert all(item['started'] < row['deadline'] for item in row['attempts'])
             if phase == 'drain':
                 assert any(I.tool_error(item.get('reply')).get('code') == 'restarting'
+                           or item.get('transport_loss') or item.get('not_sent')
                            for item in row['attempts'])
             else:
                 opens = [item for item in row['attempts'] if item['owner'] == '_open_once']
@@ -152,13 +158,24 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
               'unbounded': {'context_unbounded': True, 'answer': 'original note', 'expected_answer': 'original note',
                             'completed_after_expiry': True, 'completed': 12.0, 'identity': identity},
               'successor': identity, 'outage_witness': {'connection_timed_out': True},
-              'finalization_witness': 'Synthetic atexit path, not an OS-exit witness'}
+              'finalization_witness': 'Synthetic atexit path, not an OS-exit witness',
+              'drain_cleanup': {'http_closed': True, 'sdk_closed': True},
+              'client_lifetimes': {'drain': {'http': 1, 'sdk': 2}, 'outage': {'http': 3, 'sdk': 4}},
+              'typed_drain_reply': I.error_result({'code': 'restarting'})}
     for kind in ('http-reopen', 'sdk-reopen'):
         record['outage'][kind]['attempts'].append({'owner': '_reopen', 'started': 10.0, 'deadline': deadline})
     verify_native_observers(record)
     broken = deepcopy(record)
     broken['outage']['http-initialize']['attempts'][0].pop('error_type', None)
     broken['outage']['http-initialize']['attempts'][0]['completed'] = 10.1
+    with pytest.raises(AssertionError):
+        verify_native_observers(broken)
+    broken = deepcopy(record)
+    broken['drain_cleanup']['http_closed'] = False
+    with pytest.raises(AssertionError):
+        verify_native_observers(broken)
+    broken = deepcopy(record)
+    broken['client_lifetimes']['outage']['http'] = broken['client_lifetimes']['drain']['http']
     with pytest.raises(AssertionError):
         verify_native_observers(broken)
     broken = deepcopy(record)
@@ -188,6 +205,33 @@ def test_recorded_adapter_observation_expires_without_replacing_transport(monkey
         assert sum(item['owner'] == '_send_tool' for item in row['attempts']) == 1
         assert state['faulted'] and state['launches'] == 0
         assert I.current_observation_budget() is None
+
+
+def test_broken_pipe_expiry_closes_its_context_before_a_fresh_observer(monkeypatch):
+    """Actual HTTP state with one injected send failure; not a native before-proof."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'private-fixture')
+    with private_peer('socket') as (url, state):
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        async def run():
+            async with oc_common.WorkflowyHTTP() as peer:
+                original = peer._http.send
+                def fail(data):
+                    raise BrokenPipeError(32, 'controlled private send failure')
+                peer._http.send = fail
+                try:
+                    row = await observe_recovery(None, 'private-root', .05, client=peer)
+                finally:
+                    peer._http.send = original
+                assert row['outcome'] == 'observer-expired' and row['context_restored']
+                assert row['attempts'][0]['transport_loss']
+                assert peer._http._HTTPConnection__state == 'Request-sent'
+            assert peer._http.sock is None
+            assert I.current_observation_budget() is None
+            async with oc_common.WorkflowyHTTP() as fresh:
+                assert json.loads(await fresh.call('system', 'ping'))['success']
+            assert I.current_observation_budget() is None
+        asyncio.run(run())
+        assert sum(request['method'] == 'tools/call' for _, request in state['requests']) == 1
 
 
 @contextmanager
