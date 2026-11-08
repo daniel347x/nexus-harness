@@ -173,7 +173,8 @@ OPENCODE_UA = "opencode/latest/2.2.6/opencode"
 
 def post_kimi(base: str, session: str = "ses_kimi"):
     req = urllib.request.Request(base + "/kimi/coding/v1/chat/completions",
-                                 data=json.dumps({"model": "k3.1-pro"}).encode(), method="POST",
+                                 data=json.dumps({"model": "k3.1-pro", "reasoning_effort": "max",
+                                                  "prompt_cache_key": "ses_kimi"}).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "x-opencode-session-id": session,
                                           "User-Agent": OPENCODE_UA, "Authorization": "Bearer synthetic-key"})
     try:
@@ -261,6 +262,7 @@ def test_kimi_reply_headers_about_quota_are_logged(run_proxy, monkeypatch):
         rec = records[0]
         assert rec["kimi_429"] == "account_limit" and rec["kimi_headers"] == {"x-ratelimit-remaining": "0"}
         assert "x-request-id" in rec["kimi_header_names"] and rec["user_agent"] == OPENCODE_UA
+        assert rec["model"] == "k3.1-pro" and rec["reasoning_effort"] == "max" and rec["prompt_cache_key"] is True
     finally:
         up.close()
 

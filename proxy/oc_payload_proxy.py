@@ -469,7 +469,11 @@ class Relay(BaseHTTPRequestHandler):
             summary.update(more)
         if body and "model" not in summary:
             try:
-                summary["model"] = json.loads(body.decode("utf-8")).get("model")
+                j = json.loads(body.decode("utf-8"))
+                summary["model"] = j.get("model")
+                if name == "kimi":   # the thinking level and the cache key as OpenCode sent them (read, never changed)
+                    summary["reasoning_effort"] = j.get("reasoning_effort")
+                    summary["prompt_cache_key"] = bool(j.get("prompt_cache_key"))
             except Exception:  # noqa: BLE001
                 pass
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP and not observation_header(k)}
