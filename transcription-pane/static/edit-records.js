@@ -1,0 +1,209 @@
+/* C8 origin-local edit recovery. The existing draft prefix is the store: there is no index, lease or retry timer.
+ * A physical version is written once. A verified successor can retire its own predecessors, never another tab's.
+ * original and parked are full strings (null means absent); unique originals and unresolved results are protected.
+ * The editor owns UI/jobs; this module alone owns persisted note edits and their memory-only counterparts. */
+(function (root) {
+  'use strict';
+  const uuid = () => root.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  const copy = value => value == null ? value : JSON.parse(JSON.stringify(value));
+  const kinds = new Set(['main', 'note', 'replyInstruction', 'replyPill']);
+  const alternate = value => value === null || typeof value === 'string';
+  const words = record => [record.text, record.original, record.parked].filter(value => typeof value === 'string');
+  const recoverable = record => record.text !== record.base || record.original !== null || record.parked != null;
+  function valid(record) {
+    return record && typeof record.id === 'string' && !!record.id && typeof record.owner === 'string' && !!record.owner &&
+      kinds.has(record.targetKind) && typeof record.key === 'string' && alternate(record.base) && typeof record.text === 'string' &&
+      alternate(record.original) && (record.parked === undefined || alternate(record.parked)) &&
+      Number.isSafeInteger(record.rev) && record.rev >= 0 && Number.isFinite(record.at);
+  }
+
+  // @beacon[
+  //   id=opc-pane@createEditRecords,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. Failed persistence or unreadable storage keeps the complete memory record; clear never treats an unavailable read as verified removal. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
+  // ]
+  function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
+    referenced = () => false } = {}) {
+    const live = new Map(), conversions = new Map();
+    const owner = String(tabId);
+    const component = value => encodeURIComponent(value).replace(/~/g, '%7E');
+    const physical = record => prefix + component(record.id) + '~' + component(record.owner) + '~' + record.rev;
+    const store = () => typeof storage === 'function' ? storage() : storage;
+    const get = key => { try { return store()?.getItem(key) ?? null; } catch (_) { return null; } };
+    const outcome = state => ({ outcome: state.kept ? 'kept' : recoverable(state.record) ? 'memoryOnly' : 'unchanged', record: copy(state.record), witness: copy(state.witness) });
+    const sameWitness = (a, b) => !!a && !!b && a.key === b.key && a.value === b.value;
+    function keys() {
+      try { const s = store(), found = []; for (let i = 0; i < s.length; i++) { const key = s.key(i); if (key?.startsWith(prefix)) found.push(key); } return found; }
+      catch (_) { return []; }
+    }
+    function stored() {
+      const found = [];
+      for (const key of keys()) {
+        const value = get(key);
+        try {
+          const record = JSON.parse(value);
+          if (valid(record) && physical(record) === key) found.push({ record, witness: { key, value } });
+        } catch (_) { /* Unrecognized bytes are never a cleanup candidate. */ }
+      }
+      return found;
+    }
+    // The comparison refuses a damaged witness, not a concurrent write. New protocol writers never reuse this key;
+    // anything written between getItem and removeItem has its own key. Legacy bytes have the documented old-tab window.
+    function remove(witness) {
+      if (!witness) return false;
+      try {
+        const s = store();
+        if (s.getItem(witness.key) !== witness.value) return false;
+        s.removeItem(witness.key);
+        return s.getItem(witness.key) === null;
+      } catch (_) { return false; }
+    }
+    function retire() {
+      const groups = new Map();
+      for (const entry of stored()) {
+        if (entry.record.owner !== owner) continue;
+        if (!groups.has(entry.record.id)) groups.set(entry.record.id, []);
+        groups.get(entry.record.id).push(entry);
+      }
+      // Only surviving newer tuples may own an earlier full original. In particular, a resolved entry removed in
+      // this very sweep cannot be used as evidence to remove the last original alongside it.
+      for (const entries of groups.values()) {
+        entries.sort((a, b) => b.record.rev - a.record.rev);
+        const retained = new Set();
+        let newer = false;
+        for (const entry of entries) {
+          const r = entry.record, protectedWords = [r.original, r.parked].filter(text => text != null);
+          const eligible = !recoverable(r) || (newer && protectedWords.every(text => retained.has(text)));
+          if (eligible && !referenced(entry) && remove(entry.witness)) { newer = true; continue; }
+          for (const text of words(r)) retained.add(text);
+          newer = true;
+        }
+      }
+    }
+    function publish(state) {
+      // Even a failed read-back may have stored the complete tuple. Never retry by rewriting that physical version.
+      const record = { ...state.record, owner, rev: state.record.rev + 1, at: now() };
+      state.record = record; state.kept = false; state.witness = null;
+      const witness = { key: physical(record), value: JSON.stringify(record) };
+      if (!record.key) return outcome(state); // A keyless editor has no stable recovery target.
+      try {
+        store().setItem(witness.key, witness.value);
+        if (store().getItem(witness.key) !== witness.value) return outcome(state);
+      } catch (_) { return outcome(state); }
+      state.kept = true; state.witness = witness;
+      retire();
+      if (!recoverable(record) && get(witness.key) === null) { state.kept = false; state.witness = null; }
+      return outcome(state);
+    }
+    function fresh(fields) {
+      let id;
+      do { id = String(random()); } while (live.has(id) || keys().some(key => key.startsWith(prefix + component(id) + '~')));
+      const record = { id, owner, targetKind: fields.targetKind || 'note', key: String(fields.key ?? ''), base: fields.base ?? null,
+        text: String(fields.text ?? fields.base ?? ''), original: fields.original ?? null, parked: fields.parked ?? null, rev: 0, at: now() };
+      const state = { record, kept: false, witness: null };
+      live.set(id, state);
+      return state;
+    }
+    // Read the legacy {text,base,at} family before publishing any new edit. Conversion and the old-key removal are
+    // separate: only a durable full copy plus the exact legacy bytes permits removal. A failing conversion stays in memory.
+    function discover() {
+      for (const key of keys()) {
+        const value = get(key);
+        let legacy;
+        try { legacy = JSON.parse(value); } catch (_) { continue; }
+        if (valid(legacy) && physical(legacy) === key) continue;
+        if (value === 'null') { remove({ key, value }); continue; } // The retired editor's empty bookkeeping slot.
+        if (!legacy || typeof legacy.text !== 'string' || Object.hasOwn(legacy, 'owner')) continue;
+        let conversion = conversions.get(key);
+        if (!conversion || conversion.value !== value) {
+          conversion = { value, state: fresh({ targetKind: 'note', key: key.slice(prefix.length), text: legacy.text,
+            base: typeof legacy.base === 'string' ? legacy.base : null, original: typeof legacy.original === 'string' ? legacy.original : null,
+            parked: typeof legacy.parked === 'string' ? legacy.parked : null }) };
+          conversions.set(key, conversion);
+        }
+        const state = conversion.state;
+        if (!state.kept || get(state.witness?.key) !== state.witness?.value) publish(state);
+        if (state.kept) remove({ key, value });
+      }
+      retire();
+    }
+    function read(selector = {}) {
+      if (typeof selector === 'string') {
+        const state = live.get(selector);
+        return state ? outcome(state) : null;
+      }
+      discover();
+      const found = stored().map(entry => ({ outcome: 'kept', ...entry }));
+      for (const state of live.values()) {
+        if (!recoverable(state.record)) continue;
+        if (state.kept) {
+          let value;
+          try {
+            value = store().getItem(state.witness.key);
+            if (value === null) continue; // A positively observed removal, not a storage read failure.
+          } catch (_) { value = undefined; }
+          if (value !== state.witness.value) { state.kept = false; state.witness = null; }
+        }
+        const i = found.findIndex(entry => entry.record.id === state.record.id && entry.record.owner === owner && entry.record.rev === state.record.rev);
+        if (i >= 0) found[i] = outcome(state); else found.push(outcome(state));
+      }
+      return found.filter(entry => recoverable(entry.record) && (selector.key === undefined || entry.record.key === selector.key) &&
+        (selector.targetKind === undefined || entry.record.targetKind === selector.targetKind))
+        .sort((a, b) => b.record.at - a.record.at || b.record.rev - a.record.rev || a.record.id.localeCompare(b.record.id));
+    }
+    function begin(fields = {}) {
+      discover();
+      const state = fresh(fields);
+      return recoverable(state.record) ? publish(state) : { outcome: 'unchanged', record: copy(state.record), witness: null };
+    }
+    function transition(id, patch = {}) {
+      const state = live.get(id);
+      if (!state) return null;
+      const fields = {};
+      for (const key of ['base', 'text', 'original', 'parked']) if (Object.hasOwn(patch, key)) fields[key] = patch[key];
+      const next = { ...state.record, ...fields };
+      if (!valid(next)) throw new TypeError('Invalid edit record transition');
+      const changed = Object.keys(fields).some(key => fields[key] !== state.record[key]);
+      if (!changed && ((state.kept && get(state.witness?.key) === state.witness?.value) || !recoverable(next))) {
+        retire(); return { ...outcome(state), outcome: 'unchanged' };
+      }
+      state.record = next;
+      return publish(state);
+    }
+    // Automatic reopen copies a foreign recovery without consuming it. An explicit Restore can adopt: complete copy
+    // first, then only that source version. A newer source-tab revision always has a different physical key.
+    function restore(source, { consume = true } = {}) {
+      const entry = typeof source === 'string' ? read().find(e => e.record.id === source) : source;
+      if (!valid(entry?.record)) return null;
+      const state = live.get(entry.record.id);
+      if (state && state.record.owner === owner && state.record.rev === entry.record.rev) return outcome(state);
+      const result = begin(entry.record);
+      if (consume && result.outcome === 'kept' && entry.witness) remove(entry.witness);
+      return result;
+    }
+    // Explicit settlement/discard removes only the captured version. A unique full original or parked result cannot
+    // disappear with it: the editor settles that tuple against the saved/base text and keeps its recovery controls.
+    function clear(id, witness) {
+      const state = live.get(id);
+      let record;
+      try { record = witness ? JSON.parse(witness.value) : state?.record; } catch (_) { return false; }
+      if (!valid(record) || record.id !== id || record.owner !== owner || (witness && physical(record) !== witness.key)) return false;
+      const successor = stored().find(e => recoverable(e.record) && e.record.id === id && e.record.owner === owner && e.record.rev > record.rev &&
+        [record.original, record.parked].every(text => text == null || words(e.record).includes(text)));
+      if ((record.original !== null || record.parked != null) && !successor) return false;
+      let removed = !witness && !recoverable(record);
+      if (witness) {
+        try { removed = store().getItem(witness.key) === null || remove(witness); } catch (_) { removed = false; }
+      }
+      if (removed && state && (!witness || sameWitness(state.witness, witness) ||
+        (physical(state.record) === witness.key && JSON.stringify(state.record) === witness.value))) live.delete(id);
+      retire();
+      return removed;
+    }
+    return Object.freeze({ begin, read, transition, restore, clear });
+  }
+  const api = Object.freeze({ create });
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.opcEditRecords = api;
+})(globalThis);

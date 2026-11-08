@@ -1,0 +1,195 @@
+/* U06 behavioral discriminators. Real note-editor/refine/writer scripts in independent documents; only storage and
+ * transports are fixture-owned. These also run against the legacy editor with edit-records.js still present. */
+(function (root) {
+  'use strict';
+  const P = 'opc_note_draft_v1:';
+  function entries(storage, key) {
+    const found = [];
+    for (let i = 0; i < storage.length; i++) {
+      const physical = storage.key(i); if (!physical?.startsWith(P)) continue;
+      const value = storage.getItem(physical);
+      try { const record = JSON.parse(value); if (record && typeof record.text === 'string' && (record.key === key || physical === P + key)) found.push({ physical, value, record }); }
+      catch (_) { /* Corrupt fixture bytes are not a recovered edit. */ }
+    }
+    return found.sort((a, b) => (b.record.at || 0) - (a.record.at || 0) || (b.record.rev || 0) - (a.record.rev || 0));
+  }
+  function latest(storage, key, unsent = true) {
+    const all = entries(storage, key);
+    return all.find(entry => (!unsent || entry.record.text !== entry.record.base) && !all.some(other =>
+      entry.record.id && other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev))?.record || null;
+  }
+  function clear(storage, key) { for (const entry of entries(storage, key)) storage.removeItem(entry.physical); storage.removeItem(P + key); }
+  const serialized = (storage, key) => JSON.stringify(entries(storage, key).map(entry => [entry.physical, entry.value]).sort());
+  root.noteRecoveryFixture = Object.freeze({ entries, latest, clear, serialized });
+
+  async function runOwnedNoteRecovery(record, writerOnly = false) {
+    const H = root.ConversationHarness, frames = new Set(), observations = [];
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const until = async (fn, label) => { for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(5); } throw Error(label + ' did not settle'); };
+    const assert = (condition, message) => { if (!condition) throw Error(message); };
+    const scenario = async (name, run) => { try { await run(); record('U06 ' + name, true); } catch (error) { record('U06 ' + name + ': ' + error.message, false); } finally { for (const actor of [...frames]) actor.remove(); } };
+    let actorId = 0;
+    async function mount(storage = H.makeStorage(), sheet = false, adapterFactory = value => value) {
+      const frame = document.createElement('iframe'); frame.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px'; document.body.append(frame);
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.srcdoc = '<!doctype html><body></body>'; await loaded;
+      const w = frame.contentWindow, d = w.document, id = 'U06 fixture ' + (++actorId), calls = [], writes = [], saves = [];
+      const connection = storage.connect(id, change => { const event = new w.Event('storage'); Object.defineProperty(event, 'key', { value: change.key }); w.dispatchEvent(event); });
+      const adapter = adapterFactory(connection);
+      Object.defineProperty(w, 'localStorage', { configurable: true, value: adapter });
+      w.confirm = () => true;
+      const json = body => new w.Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+      w.fetch = (url, options = {}) => {
+        if (String(url).includes('/api/item-stars/note-context')) return Promise.resolve(json({ schemaVersion: 1, item: 'A message from the assistant:\nInvented subject.', history: '', after: '', kind: 'message' }));
+        if (String(url) === '/api/note-writer') return new Promise((resolve, reject) => { writes.push({ options, resolve: text => resolve(json({ schemaVersion: 1, text })) }); options.signal?.addEventListener('abort', () => reject(new w.DOMException('aborted', 'AbortError')), { once: true }); });
+        return Promise.reject(Error('Unexpected inert route ' + url));
+      };
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+        await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
+      }
+      const core = w.opcRefineCore;
+      w.opcRefineCore = { ...core, callWithRetry: options => new Promise((resolve, reject) => { calls.push({ options, resolve }); options.signal?.addEventListener('abort', () => reject(Object.assign(Error('cancelled'), { userCanceled: true })), { once: true }); }) };
+      w.opcRefineSettings = () => ({ provider: 'anthropic', model: 'fixture', apiKey: 'inert fixture key', thinking: 'medium' });
+      const E = w.opcNoteEditor;
+      E.configure({ sheet });
+      const actor = { frame, w, d, storage, adapter, E, calls, writes, saves,
+        node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
+        open(key = 'session:U06', text = 'saved base', save = value => { saves.push(value); return true; }) { return E.open({ title: 'Invented U06 note', key, text, context: writerOnly ? { item: 'item:U06' } : null, message: { text: 'Invented subject.' }, save }); },
+        type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
+        tap(selector) { actor.node(selector).click(); },
+        escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
+        remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
+      frames.add(actor); return actor;
+    }
+    if (!writerOnly) {
+      await scenario('§7 two owners same note Save/Cancel with a held ACK', async () => {
+        const storage = H.makeStorage(), A = await mount(storage), B = await mount(storage); let ack;
+        A.open('session:race', 'saved base', () => new Promise(resolve => ack = resolve)); B.open('session:race');
+        A.type('A submitted words'); B.type('B unsent words'); A.tap('.opc-note-save');
+        B.type('B newer words while A saves'); ack(true); await sleep(5);
+        assert(entries(storage, 'session:race').some(e => e.record.text === 'B newer words while A saves'), 'A Save deleted B recovery');
+        A.open('session:race'); A.type('A next edit'); B.type('B words before A Cancel'); A.tap('.opc-note-cancel');
+        assert(entries(storage, 'session:race').some(e => e.record.text === 'B words before A Cancel'), 'A Cancel deleted B recovery');
+      });
+      await scenario('§7 write precisely between witness check and deletion', async () => {
+        const storage = H.makeStorage(); let B, armed = false, interleaved = false;
+        const A = await mount(storage, false, adapter => ({ ...adapter, get length() { return adapter.length; }, removeItem(key) {
+          if (armed && key.startsWith(P)) { armed = false; interleaved = true; B.type('B writes inside deletion schedule'); } adapter.removeItem(key);
+        } }));
+        B = await mount(storage); A.open('session:delete-race'); B.open('session:delete-race'); A.type('A discard'); B.type('B before interleave');
+        armed = true; A.tap('.opc-note-cancel');
+        assert(interleaved && entries(storage, 'session:delete-race').some(e => e.record.text === 'B writes inside deletion schedule'), 'the write at the deletion boundary was lost');
+      });
+      for (const action of ['Save', 'Cancel']) await scenario('§7 explicit Restore then ' + action + ' never clears the source editor newer version', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open('session:adopt'); A.type('source version for adoption');
+        const source = entries(storage, 'session:adopt')[0], B = await mount(storage); B.open('session:adopt');
+        const surface = B.node('.opc-note-recovery'); assert(surface, 'no existing recovery surface exposes adoption'); surface.open = true;
+        await until(() => B.node('[data-edit-record-id="' + source.record.id + '"] button'), 'explicit Restore control');
+        B.node('[data-edit-record-id="' + source.record.id + '"] button').click(); A.type('source newer after adoption');
+        B.tap(action === 'Save' ? '.opc-note-save' : '.opc-note-cancel'); await sleep(5);
+        assert(entries(storage, 'session:adopt').some(e => e.record.text === 'source newer after adoption'), 'settlement deleted the newer source version');
+      });
+      await scenario('§7 legacy restore owns its old base after later input', async () => {
+        const storage = H.makeStorage({ [P + 'session:legacy']: JSON.stringify({ text: 'legacy unsent', base: 'legacy original base', at: 1 }) }), A = await mount(storage);
+        A.open('session:legacy', 'fresh different server note'); assert(A.box().value === 'legacy unsent', 'legacy text not restored'); A.type('edited legacy words');
+        assert(latest(storage, 'session:legacy').base === 'legacy original base', 'restore silently adopted the fresh server base');
+        assert(storage.getItem(P + 'session:legacy') === null, 'legacy conversion was not settled');
+      });
+      await scenario('§7 late Save ACK after editor replacement preserves the newer edit', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); let ack;
+        A.open('session:replace', 'saved base', () => new Promise(resolve => ack = resolve)); A.type('submitted'); A.tap('.opc-note-save');
+        A.open('session:replace'); A.type('new replacement words'); ack(true); await sleep(5);
+        assert(A.box()?.value === 'new replacement words' && latest(storage, 'session:replace').text === 'new replacement words', 'late ACK settled the replacement');
+      });
+      await scenario('§7 background RA&S late ACK after replacement and another owner input', async () => {
+        const storage = H.makeStorage(), A = await mount(storage), B = await mount(storage); let ack;
+        A.open('session:background', 'saved base', () => new Promise(resolve => ack = resolve)); B.open('session:background');
+        A.type('original before RA&S'); A.tap('.opc-note-ras'); A.tap('.opc-note-ras-refine'); await until(() => A.calls.length, 'Refine request');
+        A.open('view:replacement'); A.type('other note words'); B.type('B words during background Refine');
+        A.calls[0].resolve({ text: 'refined result' }); await until(() => ack, 'Save request'); B.type('B newer before background ACK'); ack(true); await sleep(5);
+        assert(A.box()?.value === 'other note words', 'background result touched replacement window');
+        assert(entries(storage, 'session:background').some(e => e.record.text === 'B newer before background ACK'), 'background ACK deleted another owner');
+        assert(entries(storage, 'session:background').some(e => e.record.original === 'original before RA&S'), 'background settlement lost the full original');
+      });
+      await scenario('§7 pane reload and generation/view change retain pre-Refine original and Undo', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('untrimmed original\n '); A.tap('.opc-note-refine');
+        await until(() => A.calls.length, 'Refine request'); A.calls[0].resolve({ text: 'clean current words' }); await sleep(5); A.remove();
+        const B = await mount(storage, true); B.open();
+        assert(B.box().value === 'clean current words', 'reload lost current words');
+        assert(entries(storage, 'session:U06').some(e => e.record.original === 'untrimmed original\n '), 'reload lost full original');
+        assert(!B.node('.opc-note-undo').hidden, 'reload offers no original recovery control'); B.tap('.opc-note-undo');
+        assert(B.box().value === 'untrimmed original\n ', 'Undo after reload lost exact original');
+        B.E.close(); B.open('view:different'); B.E.close(); B.open(); assert(B.box().value === 'untrimmed original\n ', 'view change re-based recovered words');
+      });
+      await scenario('§7 pane reload while Refine is held keeps the pre-transform words without a pending-run fiction', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('words before interrupted Refine\n '); A.tap('.opc-note-refine');
+        await until(() => A.calls.length, 'held Refine request'); A.remove();
+        const B = await mount(storage); B.open();
+        assert(B.box().value === 'words before interrupted Refine\n ' && !B.E.pending().length && !B.box().readOnly, 'reload invented a running job or lost current words');
+        assert(entries(storage, 'session:U06').some(e => e.record.original === 'words before interrupted Refine\n '), 'interrupted Refine original was memory only');
+      });
+      await scenario('§7 result arriving after later input parks a complete tuple through reload', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('before the request'); A.tap('.opc-note-refine'); await until(() => A.calls.length, 'Refine request');
+        assert(A.box().readOnly, 'U43 read-only state changed'); A.type('later input injected at the result boundary'); A.calls[0].resolve({ text: 'valid parked result' }); await sleep(5);
+        assert(A.box().value === 'later input injected at the result boundary', 'result overwrote later input'); A.remove();
+        const B = await mount(storage); B.open(); const recovered = latest(storage, 'session:U06');
+        assert(recovered.original === 'before the request' && recovered.parked === 'valid parked result', 'reload tuple is incomplete');
+        B.tap('.opc-note-undo'); assert(B.box().value === 'valid parked result', 'parked result cannot be used');
+        assert(entries(storage, 'session:U06').some(e => e.record.parked === 'later input injected at the result boundary'), 'using result discarded later words');
+      });
+      await scenario('§7 quota/full write failure keeps memory through Escape and does not block Save', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); storage.fail(); A.type('memory original'); A.tap('.opc-note-refine'); await until(() => A.calls.length, 'Refine request');
+        A.calls[0].resolve({ text: 'memory current' }); await sleep(5);
+        assert(/not kept locally/.test(A.d.body.textContent), 'memory-only failure is hidden'); A.escape(); A.open();
+        assert(A.box().value === 'memory current' && !A.node('.opc-note-undo').hidden, 'Escape lost the complete memory record');
+        A.tap('.opc-note-undo'); assert(A.box().value === 'memory original', 'memory-only original is missing');
+        A.tap('.opc-note-save'); await sleep(5); assert(A.saves[0] === 'memory original' && !A.E.isOpen(), 'local failure blocked Save');
+      });
+      await scenario('§7 desktop and phone independent origin recovery', async () => {
+        const desktop = H.makeStorage(), phone = H.makeStorage(), A = await mount(desktop), B = await mount(phone, true);
+        A.open(); B.open(); A.type('desktop origin only'); B.type('phone origin only'); A.escape(); B.escape();
+        A.open(); B.open(); assert(A.box().value === 'desktop origin only' && B.box().value === 'phone origin only', 'independent origins were treated as synchronized');
+      });
+      await scenario('§7 retirement MN1 repeated Save/Cancel/reload leaves zero eligible note residue and protects full words', async () => {
+        const storage = H.makeStorage(), protectedActor = await mount(storage); protectedActor.open('session:protected'); protectedActor.type('protected full original'); protectedActor.tap('.opc-note-refine'); await until(() => protectedActor.calls.length, 'Refine request');
+        protectedActor.calls[0].resolve({ text: 'protected current' }); await sleep(5); protectedActor.tap('.opc-note-save'); await sleep(5);
+        for (let reopen = 0; reopen < 5; reopen++) {
+          protectedActor.open('session:protected', 'protected current'); protectedActor.tap('.opc-note-save'); await sleep(1);
+          assert(entries(storage, 'session:protected').length === 1, 'same-owner settled reopen accumulated duplicate original bookkeeping');
+        }
+        const protectedBytes = serialized(storage, 'session:protected');
+        for (let cycle = 0; cycle < 5; cycle++) {
+          const A = await mount(storage, cycle % 2 === 1);
+          for (const kind of ['session', 'item', 'view', 'recent-root']) { const key = kind + ':cycle-' + cycle; A.open(key); A.type('settled cycle words'); A.tap('.opc-note-save'); await sleep(1); A.open(key, 'settled cycle words'); A.type('cancelled cycle words'); A.tap('.opc-note-cancel'); }
+          A.remove(); const snapshot = storage.snapshot(), all = Object.entries(snapshot.entries).filter(([key]) => key.startsWith(P)).map(([, value]) => JSON.parse(value));
+          const eligible = all.filter(r => r.text === r.base && r.original == null && r.parked == null);
+          observations.push({ cycle, totalKeys: snapshot.keys, serializedBytes: snapshot.serializedBytes, protectedRecords: all.length - eligible.length, eligibleResolved: eligible.length });
+          assert(!eligible.length && serialized(storage, 'session:protected') === protectedBytes, 'retirement pruned protected words or left resolved residue');
+        }
+      });
+    } else {
+      await scenario('§7 pre-writer original survives accepted blocks and reload with Undo', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('full pre-writer words\n '); A.tap('.opc-note-write'); await until(() => A.writes.length, 'writer request');
+        assert(entries(storage, 'session:U06').some(e => e.record.original === 'full pre-writer words\n '), 'pre-writer original is only in memory');
+        A.writes[0].resolve('<<<NOTE-BLOCK>>>\nAccepted writer words'); await until(() => A.node('.opc-note-picker-ok'), 'writer picker'); A.tap('.opc-note-picker-ok'); A.remove();
+        const B = await mount(storage); B.open(); assert(B.box().value === 'Accepted writer words' && !B.node('.opc-note-undo').hidden, 'reload lost blocks or original control');
+        B.tap('.opc-note-undo'); assert(B.box().value === 'full pre-writer words\n ', 'writer original not exact after reload');
+      });
+      await scenario('§7 accepted writer result parks beside later input through reload', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); A.type('writer starting words'); A.tap('.opc-note-write'); await until(() => A.writes.length, 'writer request');
+        A.type('later writer input'); A.writes[0].resolve('<<<NOTE-BLOCK>>>\nParked writer result'); await until(() => A.node('.opc-note-picker-ok'), 'writer picker'); A.tap('.opc-note-picker-ok'); A.remove();
+        const B = await mount(storage); B.open(); const recovered = latest(storage, 'session:U06');
+        assert(B.box().value === 'later writer input' && recovered.original === 'writer starting words' && recovered.parked === 'Parked writer result', 'writer tuple lost later/current/original/result words');
+      });
+      await scenario('§7 writer quota failure remains honest and Save remains available', async () => {
+        const storage = H.makeStorage(), A = await mount(storage); A.open(); storage.fail(); A.type('memory writer original'); A.tap('.opc-note-write'); await until(() => A.writes.length, 'writer request');
+        A.writes[0].resolve('<<<NOTE-BLOCK>>>\nMemory writer result'); await until(() => A.node('.opc-note-picker-ok'), 'writer picker'); A.tap('.opc-note-picker-ok');
+        assert(/not kept locally/.test(A.d.body.textContent), 'writer durability failure is hidden'); A.E.close(); A.open();
+        assert(A.box().value === 'Memory writer result', 'writer memory result disappeared'); A.tap('.opc-note-undo'); assert(A.box().value === 'memory writer original', 'writer memory original disappeared');
+        A.tap('.opc-note-save'); await sleep(5); assert(A.saves[0] === 'memory writer original' && !A.E.isOpen(), 'writer local failure blocked Save');
+      });
+    }
+    root.u06RecoveryObservations = observations;
+  }
+  root.runOwnedNoteRecovery = runOwnedNoteRecovery;
+})(globalThis);

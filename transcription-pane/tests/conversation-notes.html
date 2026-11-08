@@ -81,10 +81,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,draftsJs,replyJs,replyCSS]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,editRecords,noteEditor,noteCSS,draftsJs,replyJs,replyCSS]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','drafts.js','reply.js','reply.css'].map(read));
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','edit-records.js','note-editor.js','note-editor.css','drafts.js','reply.js','reply.css'].map(read));
     // ================================================================ the phone (/m): Manager A (noted rows), Manager B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -130,7 +130,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+replyCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,noteEditor,replyJs,itemStars,draftsJs,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,editRecords,noteEditor,replyJs,itemStars,draftsJs,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -442,7 +442,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,editRecords,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),vp=de('history-viewport');
@@ -592,7 +592,7 @@
     // fixture has not had; the test page stands in for it, with the real Edit Note engine, loaded after the viewer's own
     // checks (their rows were built without a reply view, as a frame with no editor page builds them).
     check('desktop: with no reply view in the page around the frame, no row carries an ↩',!dd.querySelector('.event-reply'));
-    for(const src of [defaults,core,noteEditor,replyJs]){const s=document.createElement('script');s.textContent=src;document.head.append(s);}
+    for(const src of [defaults,core,editRecords,noteEditor,replyJs]){const s=document.createElement('script');s.textContent=src;document.head.append(s);}
     document.head.insertAdjacentHTML('beforeend','<style>'+noteCSS+replyCSS+'</style>');
     const DR=globalThis.opcReply;
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));

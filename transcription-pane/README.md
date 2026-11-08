@@ -2471,6 +2471,10 @@ transactional multi-tab archive or synchronized unsent edits. Copy/export import
 brain dumps to a file. Unsaved dictation before any Refine/Send still depends on the ordinary debounced draft save.
 No earlier lost originals can be reconstructed by this update.
 
+The shared **Edit Note** window has its own owned recovery below, independent of these main-box originals: complete
+current/original/parked tuples, without an age, word or original-count cap. Its storage failure is honest memory-only
+recovery, not a reason to refuse Save. It does not migrate main drafts or Reply's existing durable alternate.
+
 ### Send integrity and evidence boundaries
 
 The textarea has no `maxlength`. Send intentionally trims **boundary whitespace only**; internal newlines,
@@ -2674,11 +2678,22 @@ Notes are multi-line, up to 16,000 characters. **Save** closes it only once the 
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
-button does, then calls the note's own save with empty text: success clears this device's draft, runs the caller's
+button does, then calls the note's own save with empty text: success settles this edit's current recovery version, runs the caller's
 after-save step and closes the window. Declining changes nothing; a failure keeps the window, edits and reason. It waits
 while Save, Refine, RA&S or Claude runs. Both buttons use the browser's confirmation, on desktop and phone alike.
-Unsaved text stays on that device (localStorage, per note) until Save, Delete note or Cancel,
-and the next open offers it back, saying so. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
+Unsaved text stays in this browser origin's existing `opc_note_draft_v1:` family through one shared owner
+(`static/edit-records.js`): immutable record/owner/revision keys, full-tuple verified writes and prefix discovery, not an
+extra index or store. Save, Delete note and Cancel affect only their captured edit version; another editor's or a newer
+version survives even a late background acknowledgement. The next open automatically offers unsaved words with their
+**own base**, without consuming another editor's source recovery. **Recovery** shows all discovered versions and exact
+full originals/parked results on demand; explicit Restore copies durably before removing only its exact source version.
+The full pre-Refine/pre-writer original and a valid result parked beside later input remain recoverable with current
+words after reload. Save/Cancel retain unique originals and unresolved parked words; only fully resolved, unreferenced
+bookkeeping retires, across this note family's targets rather than by an age or per-note quota. There is no recovery cap.
+If a write or its read-back fails, the complete new record stays in this page's memory and quietly says **not kept locally**.
+Existing input/Save opportunities retry; Save is never refused because local storage failed. Escape still closes and
+names memory-only recovery honestly. A reload or process loss cannot recover words for which every durable write failed.
+Desktop and phone origins recover independently; this is not synchronization. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
 entry, a whole read's 📝/✎ close that full view) runs once Save has succeeded, never on Cancel, Escape or a failure.
 
 **RA&S** (Refine & Save, between Cancel and Save: the main box's Refine & Send for a note, `refineAndSave`) does Refine and
@@ -2688,7 +2703,8 @@ the window's own Refine (below) and saves with the note's own Save, only once Re
 closes at once**, as though Save were tapped (the caller's after-save runs then), and the note is refined and saved in
 the background (`inBackground`), so the next note can be started meanwhile: any number of notes at once, each saved to
 the note it began on, the Refine reading that note's own context as the window's Refine does. Its text stays on the device
-(the note's unsaved copy, the refined text once Refine has applied it) until the save succeeds, so a reload or a closed
+(the owned current/original tuple, the refined text once Refine has applied it) until the save succeeds; its needed full
+original and any parked result remain in Recovery afterwards. A reload or a closed
 page simply ends the run and the next open of that note offers the text back. A failed Refine or save is never silent: an
 error note at the top of the screen names the note and says what was kept (it stays until its ×), with **Open** to bring
 that note back with its text. While a note's run is on its way the note does not open again (a note at the top says it is
@@ -2730,7 +2746,9 @@ not clear at a glance, section headings rarely, none when formatting already doe
 of the lead-heading rule. The one-hour cache breakpoint sits at the end of the noted item, so a second Refine of the same
 note reads the history and the item from the cache. Then `callWithRetry` with the saved provider, model, key and thinking (the
 desktop editor's own settings when the page has them, `opcRefineSettings`). The box is read-only while it runs and the
-pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back. Nothing is saved until Save (or RA&S), and there is no
+pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back through the same complete record, including after
+reopening. A valid result based on earlier words is parked, not placed over later input; **Use result** swaps it into the box
+while retaining the words it replaced. Nothing is saved until Save (or RA&S), and there is no
 Send. With no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine setup; desktop:
 the editor's ⚙ Refine settings).
 
@@ -2752,7 +2770,9 @@ which the sheet's heading and the status after OK repeat. Claude answers with **
 a hint picks its topic; an instruction is followed; Dan's own words come back as a block of their own; a brain dump is read as
 his instruction). The blocks appear on a sheet over the window, one checkbox each (a single block comes checked): **OK**
 replaces the note's text with the checked blocks in order, separated by `---` lines, and the window's **Undo** then puts the
-text from before back (Redo, the blocks); **Cancel** or Escape changes nothing. After OK it is ordinary note text: edit,
+text from before back (Redo, the blocks), also after reload through Recovery; its complete pre-writer wording is captured
+before the request. Accepted blocks based on older words park beside later input rather than overwriting it.
+**Cancel** or Escape on the block sheet changes no current words. After OK it is ordinary note text: edit,
 Refine or Save it as ever. The prompt is a fixed default, not an editable part: `NOTE_WRITER_*` in `static/refine-defaults.js`,
 beside the other Refine prompts (framing · conversation · the subject · what followed · the existing text · the task). Short
 mode is that prompt plus one addition, never a copy (`writerRequest` with `mode: 'short'`): `NOTE_WRITER_SHORT_ADDITION` ends the
@@ -4915,6 +4935,10 @@ holds/releases an inert Refine and exports raw geometry/input evidence, never a 
 `conversation-local-state` records total origin-local keys/serialized bytes after three settled note-save,
 view/Manager-choice, generation and inert-Send cycles per actual shell; it checks protected unsent words
 and rejects corrupted counts/word snapshots. Raw counts are not a claim of zero eligible resolved residue.
+`edit-records.test.cjs` and the owned-recovery cases in `note-editor` separately classify the note/edit family: total
+eligible resolved slots return to zero after repeated Save/Cancel/reload cycles, while protected originals, parked
+results, unsent words, other owners and unresolved Save references remain intact. Their MN1 observations record total
+keys/serialized bytes and protected counts separately; they make no native-device memory or cold-data timing claim.
 `starred-todo` runs the same shared list in desktop and phone styles: Manager/date order, saved rename/worker attribution,
 independent filters and remembered both-off, scoped/filter reads, top/phone-hold and bottom combined removal (one prompt,
 one request, cancellation, failure and the existing per-key note queue), retained evidence and view-only grey-row clear.
@@ -4980,6 +5004,12 @@ editor page or around the Programs frame over the whole visible screen, redraws 
 read started before the save unable to bring the old note back, nor one sent while a save is on its way, an empty note
 clearing it) and RA&S's outline on the session row (a dim line for a first note, through a redraw, the done cue, a failure). `note-editor` checks the window
  alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close;
+ owned recovery adds scheduled two-owner Save/Cancel and exact-delete interleavings, explicit Restore followed by a
+ newer source version, legacy own-base restoration, late Save/background acknowledgements after replacement, pane
+ reload and view changes, durable pre-transform originals/parked results, honest quota failure and independent origins.
+ The Node `edit-records.test.cjs` also faults read-back, order-index races/orphan discovery, immutable tuple publication,
+ failed adoption, opaque identity delimiters, exact witnesses and protected retirement; old-editor behavioral failures
+ are retained separately from a missing-module/import failure.
  Delete note on the desktop panel and phone sheet (item, session and saved-view callers): confirm declined changes nothing,
  accepted saves empty text once, failure keeps edits and draft, success clears the draft and runs afterSave once, hidden
  for a new note even with a restored draft, disabled while saving/refining/RA&S/Claude; the

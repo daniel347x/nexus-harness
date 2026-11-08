@@ -12,6 +12,10 @@
   // ?shot=phone-both stops the run with the phone's ★ view on screen, both switches lit, for a screenshot.
   const SHOT=new URLSearchParams(location.search).get('shot'),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  // Test-only: every stored physical version (and the one legacy slot) that belongs to this exact note key.
+  const noteDraftKeys=(storage,key)=>{const names=[];for(let i=0;i<storage.length;i++)names.push(storage.key(i));
+    return names.filter(name=>{if(!name?.startsWith('opc_note_draft_v1:'))return false;let record=null;try{record=JSON.parse(storage.getItem(name));}catch(_){}
+      return (record&&record.key===key)||name==='opc_note_draft_v1:'+key;});};
   // ---- the item store, as /api/item-stars answers (one per page): captures by key + ref, unstar keeps it retained,
   // a star with no ref only restores, notes, saved copies and resolve.
   const store=()=>({stars:{},retained:{},bodies:{},items:{},posts:[],bodyReads:[],fail:0,rev:1,readers:{},archives:{},trimmed:{},readerCalls:[]});
@@ -295,12 +299,17 @@
            (key===message?api.isStarred(key)&&!!item(key)&&!note(key)&&!item(key).querySelector('.opc-stars-note-delete'):!api.isStarred(key)&&!item(key)&&!host.querySelector('.opc-stars-group')));
        }
        await api.saveNote(message,'Delete from the editor');await open(message);edit(message);type('unsaved edits');
-       const before=S.posts.length;confirmed=false;editor().querySelector('.opc-note-delete').click();await sleep(5);
+        const pending=noteDraftKeys(EW.localStorage,message).map(key=>({key,record:JSON.parse(EW.localStorage.getItem(key))}));
+        const ownedWords=pending.filter(entry=>entry.record.text==='unsaved edits').map(entry=>entry.key);
+        const originals=pending.map(entry=>entry.record.original).filter(text=>typeof text==='string');
+        const before=S.posts.length;confirmed=false;editor().querySelector('.opc-note-delete').click();await sleep(5);
        check(prefix+': Note → Delete cancelled leaves the editor and note intact',!!editor()&&editor().querySelector('textarea').value==='unsaved edits'&&S.posts.length===before&&api.noteOf(message)==='Delete from the editor');
        confirmed=true;editor().querySelector('.opc-note-delete').click();await until(()=>!editor(),'editor deleted');
-       check(prefix+': Note → Delete saves empty text, clears the draft, closes and folds just its entry, star kept',
-         S.posts.length===before+1&&S.posts.at(-1).note===''&&!api.noteOf(message)&&api.isStarred(message)&&folded(message)&&isOpen(peer)&&
-         !EW.localStorage.getItem('opc_note_draft_v1:'+message)&&questions.every(q=>q==='Delete this note?'));
+        const retained=noteDraftKeys(EW.localStorage,message).map(key=>JSON.parse(EW.localStorage.getItem(key)));
+        check(prefix+': Note → Delete saves empty text, clears only its captured unsaved version, preserves full originals, closes and folds just its entry, star kept',
+          S.posts.length===before+1&&S.posts.at(-1).note===''&&!api.noteOf(message)&&api.isStarred(message)&&folded(message)&&isOpen(peer)&&
+          ownedWords.length>0&&ownedWords.every(key=>EW.localStorage.getItem(key)===null)&&
+          originals.every(text=>retained.some(record=>[record.text,record.original,record.parked].includes(text)))&&questions.every(q=>q==='Delete this note?'));
      }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
@@ -633,10 +642,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,glareCSS]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,editRecords,noteEditor,noteCSS,glareCSS]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','glare.css'].map(read));
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','edit-records.js','note-editor.js','note-editor.css','glare.css'].map(read));
     // ---------------------------------------------------------------- the phone (/m): Managers A (selected) and B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -689,7 +698,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,noteEditor,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,editRecords,noteEditor,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -1115,7 +1124,7 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,editRecords,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();

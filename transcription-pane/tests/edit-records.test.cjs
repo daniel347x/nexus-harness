@@ -1,0 +1,263 @@
+// U06 G1/G3: scheduled storage operations, not two sequential UI calls. All words and origins are invented.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { create } = require('../static/edit-records.js');
+const { makeStorage, makeClock } = require('./conversation-harness.cjs');
+const P = 'opc_note_draft_v1:';
+function fixture(initial) {
+  const storage = makeStorage(initial), clock = makeClock();
+  let id = 0;
+  const owner = (tabId, adapter = storage.connect(tabId, () => {})) => create({ storage: adapter, now: clock.now, tabId, random: () => 'edit-' + (++id) });
+  return { storage, clock, owner };
+}
+const fields = (text = 'unsent words', extra = {}) => ({ targetKind: 'note', key: 'session:fixture', base: 'saved base', text, ...extra });
+const records = storage => Object.entries(storage.snapshot().entries).filter(([key]) => key.startsWith(P)).map(([key, value]) => ({ key, value, record: JSON.parse(value) }));
+const tuple = record => [record.base, record.text, record.original, record.parked, record.rev];
+
+test('U06 §7 two tabs same note Save/Cancel: both owners survive the other owner settlement', () => {
+  const { storage, owner } = fixture(), A = owner('A'), B = owner('B');
+  const a = A.begin(fields('A words')), b = B.begin(fields('B words'));
+  assert.equal(a.outcome, 'kept'); assert.equal(b.outcome, 'kept');
+  assert.notEqual(a.witness.key, b.witness.key);
+  assert.equal(A.clear(a.record.id, b.witness), false, 'a forged foreign clear is not ownership');
+  assert.equal(A.clear(a.record.id, a.witness), true);
+  assert.equal(storage.getItem(b.witness.key), b.witness.value);
+  assert.deepEqual(B.read({ key: 'session:fixture' }).map(e => e.record.text), ['B words']);
+});
+
+test('U06 exact clear schedule: a newer owning write occurs precisely between witness getItem and removeItem', () => {
+  const f = fixture(), adapter = f.storage.connect('A', () => {}), remove = adapter.removeItem;
+  let newer, armed = false, watched, A;
+  adapter.removeItem = key => {
+    if (armed && key === watched.witness.key) { armed = false; newer = A.transition(watched.record.id, { text: 'newer words during clear' }); }
+    return remove(key);
+  };
+  A = f.owner('A', adapter); watched = A.begin(fields('submitted version')); armed = true;
+  A.clear(watched.record.id, watched.witness);
+  assert.ok(newer);
+  assert.equal(f.storage.getItem(newer.witness.key), newer.witness.value);
+  assert.equal(A.read(watched.record.id).record.text, 'newer words during clear');
+});
+
+test('U06 prefix discovery schedule: overwritten order/index and orphan versions never hide words', () => {
+  const { storage, owner } = fixture(), A = owner('A'), B = owner('B');
+  storage.setItem('pane_drafts_v1', JSON.stringify({ order: ['unrelated'] }));
+  const a = A.begin(fields('A orphan')), b = B.begin(fields('B orphan'));
+  storage.setItem('pane_drafts_v1', JSON.stringify({ order: [] }));
+  const reload = owner('reload').read({ key: 'session:fixture' });
+  assert.deepEqual(new Set(reload.map(e => e.record.text)), new Set(['A orphan', 'B orphan']));
+  assert.ok(reload.some(e => e.witness.key === a.witness.key) && reload.some(e => e.witness.key === b.witness.key));
+  assert.equal(records(storage).length, 2, 'discovery needs no extra index or store');
+});
+
+test('U06 legacy restore retains its own base, converts before removal and leaves unrelated families byte-exact', () => {
+  const raw = JSON.stringify({ text: 'legacy words', base: 'legacy own base', at: 17 });
+  const f = fixture({ [P + 'session:fixture']: raw, 'pane_m_v1:drafts': 'unrelated phone words', 'pane_replies_v1:x': 'Reply alternate' });
+  const A = f.owner('A'), recovered = A.read({ key: 'session:fixture' });
+  assert.equal(recovered.length, 1); assert.equal(recovered[0].record.base, 'legacy own base');
+  const restored = A.restore(recovered[0], { consume: false });
+  assert.equal(restored.record.base, 'legacy own base');
+  assert.equal(f.storage.getItem(P + 'session:fixture'), null);
+  const writes = f.storage.log;
+  assert.ok(writes.findIndex(w => w.type === 'set' && w.key.includes('~')) < writes.findIndex(w => w.type === 'remove' && w.key === P + 'session:fixture'));
+  assert.equal(f.storage.getItem('pane_m_v1:drafts'), 'unrelated phone words');
+  assert.equal(f.storage.getItem('pane_replies_v1:x'), 'Reply alternate');
+});
+
+test('U06 legacy discovery schedule: an old tab changes bytes during conversion, so its new legacy version stays', () => {
+  const key = P + 'session:fixture', raw = JSON.stringify({ text: 'old legacy', base: 'base', at: 1 });
+  const f = fixture({ [key]: raw }), adapter = f.storage.connect('A', () => {}), set = adapter.setItem;
+  let changed = false;
+  adapter.setItem = (k, value) => { set(k, value); if (!changed && k.includes('~')) { changed = true; f.storage.setItem(key, JSON.stringify({ text: 'old tab newer words', base: 'base', at: 2 })); } };
+  const A = f.owner('A', adapter);
+  A.read();
+  assert.equal(JSON.parse(f.storage.getItem(key)).text, 'old tab newer words');
+  assert.ok(A.read().some(e => e.record.text === 'old tab newer words'));
+});
+
+test('U06 quota schedule: a failed atomic transition keeps the full new memory tuple and the full old durable tuple', () => {
+  const f = fixture(), A = f.owner('A'), old = A.begin(fields('current old', { original: 'original old', parked: 'parked old' }));
+  f.storage.fail();
+  const next = A.transition(old.record.id, { text: 'current new', original: 'original new', parked: 'parked new' });
+  assert.equal(next.outcome, 'memoryOnly'); assert.equal(next.witness, null);
+  assert.deepEqual(tuple(next.record).slice(0, 4), ['saved base', 'current new', 'original new', 'parked new']);
+  assert.equal(f.storage.getItem(old.witness.key), old.witness.value);
+  assert.deepEqual(tuple(A.read(old.record.id).record), tuple(next.record));
+  f.storage.recover();
+  const retry = A.transition(old.record.id, {});
+  assert.equal(retry.outcome, 'kept'); assert.ok(retry.record.rev > next.record.rev);
+  assert.equal(f.storage.getItem(retry.witness.key), retry.witness.value);
+  assert.equal(f.storage.getItem(old.witness.key), old.witness.value, 'the only earlier original and parked words remain protected');
+});
+
+test('U06 read-back failure schedule: a full write with a failed read leaves only complete old/new tuples and uses a new revision on retry', () => {
+  const f = fixture(), adapter = f.storage.connect('A', () => {}), get = adapter.getItem;
+  let bad = false;
+  adapter.getItem = key => { if (bad && key.includes('~')) throw Error('read-back unavailable'); return get(key); };
+  const A = f.owner('A', adapter), old = A.begin(fields('old words', { original: 'full original' }));
+  bad = true;
+  const next = A.transition(old.record.id, { text: 'new words', parked: 'complete result' });
+  assert.equal(next.outcome, 'memoryOnly'); assert.equal(next.witness, null);
+  assert.equal(f.storage.getItem(old.witness.key), old.witness.value);
+  bad = false;
+  const reload = f.owner('reload').read();
+  assert.ok(reload.some(e => e.record.text === 'old words' && e.record.original === 'full original'));
+  assert.ok(reload.some(e => e.record.text === 'new words' && e.record.original === 'full original' && e.record.parked === 'complete result'));
+  const retry = A.transition(old.record.id, {});
+  assert.equal(retry.outcome, 'kept'); assert.ok(retry.record.rev > next.record.rev);
+  const writes = f.storage.log.filter(w => w.type === 'set' && w.key.startsWith(P));
+  assert.equal(new Set(writes.map(w => w.key)).size, writes.length, 'every physical version was written once');
+});
+
+test('U06 total storage failure and legacy failure preserve complete memory without inventing durability', () => {
+  const raw = JSON.stringify({ text: 'legacy failure words', base: 'own base', at: 1 }), f = fixture({ [P + 'k']: raw });
+  f.storage.fail();
+  const A = f.owner('A'), recovered = A.read({ key: 'k' });
+  assert.equal(recovered[0].outcome, 'memoryOnly'); assert.equal(recovered[0].witness, null);
+  assert.equal(f.storage.getItem(P + 'k'), raw);
+  const a = A.begin(fields('in memory', { original: 'entire original', parked: 'entire parked result' }));
+  assert.equal(a.outcome, 'memoryOnly'); assert.equal(a.witness, null);
+  assert.deepEqual(tuple(A.read(a.record.id).record), tuple(a.record));
+});
+
+test('U06 automatic restore copies without consuming; explicit adoption writes first and removes only its source version', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B'), a = A.begin(fields('A recovery', { original: 'A original' }));
+  const auto = B.restore(a, { consume: false });
+  assert.equal(f.storage.getItem(a.witness.key), a.witness.value);
+  assert.equal(auto.record.owner, 'B'); assert.equal(auto.record.base, 'saved base');
+  const C = f.owner('C'), adopted = C.restore(a);
+  const newer = A.transition(a.record.id, { text: 'A newer after adoption' });
+  assert.equal(f.storage.getItem(a.witness.key), null);
+  assert.equal(f.storage.getItem(adopted.witness.key), adopted.witness.value);
+  assert.equal(C.clear(adopted.record.id, adopted.witness), false, 'the only original is protected');
+  assert.equal(f.storage.getItem(newer.witness.key), newer.witness.value);
+  const writes = f.storage.log;
+  assert.ok(writes.findIndex(w => w.type === 'set' && w.key === adopted.witness.key) < writes.findIndex(w => w.type === 'remove' && w.key === a.witness.key));
+});
+
+test('U06 adoption failure never consumes the source immutable version', () => {
+  const f = fixture(), A = f.owner('A'), a = A.begin(fields('source exact words'));
+  f.storage.fail();
+  const B = f.owner('B'), b = B.restore(a);
+  assert.equal(b.outcome, 'memoryOnly'); assert.equal(b.record.text, 'source exact words');
+  assert.equal(f.storage.getItem(a.witness.key), a.witness.value);
+});
+
+test('U06 pane reload and generation/view changes retain base/current/original/parked with no generation namespace', () => {
+  const f = fixture(), A = f.owner('desktop-generation-1');
+  A.begin(fields('typed after request', { original: 'untrimmed before transform\n ', parked: 'result that arrived later\n' }));
+  const B = f.owner('desktop-generation-2'), restored = B.restore(B.read({ key: 'session:fixture' })[0], { consume: false });
+  assert.deepEqual(tuple(restored.record).slice(0, 4), ['saved base', 'typed after request', 'untrimmed before transform\n ', 'result that arrived later\n']);
+  assert.equal(B.read({ key: 'view:another' }).length, 0);
+  assert.equal(B.read({ key: 'session:fixture' }).length, 2);
+});
+
+test('U06 desktop and phone independent origins do not synchronize unsent edits', () => {
+  const desktop = fixture(), phone = fixture(), A = desktop.owner('desktop'), B = phone.owner('phone');
+  A.begin(fields('desktop only')); B.begin(fields('phone only'));
+  assert.deepEqual(A.read().map(e => e.record.text), ['desktop only']);
+  assert.deepEqual(B.read().map(e => e.record.text), ['phone only']);
+});
+
+test('U06 exact witness rejects changed bytes and foreign or invented keys without a mutable-slot fallback', () => {
+  const f = fixture(), A = f.owner('A'), a = A.begin(fields());
+  assert.equal(A.clear(a.record.id, { ...a.witness, key: P + 'session:fixture' }), false);
+  f.storage.setItem(a.witness.key, 'corrupted witness bytes');
+  assert.equal(A.clear(a.record.id, a.witness), false);
+  assert.equal(f.storage.getItem(a.witness.key), 'corrupted witness bytes');
+});
+
+test('U06 retirement/MN1: total eligible resolved slots return to zero across notes and reload cycles; protected growth is counted separately', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B');
+  const protectedEntries = [A.begin(fields('unsent stays', { key: 'item:unsent' })), A.begin(fields('later typing', { key: 'view:parked', parked: 'parked stays' })),
+    A.begin(fields('saved base', { key: 'session:original', original: 'the only full original stays' })), B.begin(fields('other owner stays', { key: 'item:other' }))];
+  const evidence = [];
+  for (let cycle = 0; cycle < 25; cycle++) {
+    const C = f.owner('cycle-' + cycle);
+    for (const kind of ['item', 'session', 'view', 'recent-root']) {
+      const edit = C.begin(fields('settled words ' + cycle, { key: kind + ':' + cycle }));
+      const changed = C.transition(edit.record.id, { text: 'final words ' + cycle });
+      C.clear(changed.record.id, changed.witness);
+    }
+    f.storage.setItem(P + 'old-empty-' + cycle, 'null');
+    C.read();
+    const snapshot = f.storage.snapshot(), all = records(f.storage), eligible = all.filter(e => e.record.text === e.record.base && e.record.original == null && e.record.parked == null);
+    evidence.push({ cycle, totalKeys: snapshot.keys, serializedBytes: snapshot.serializedBytes, protectedRecords: all.length, eligibleResolved: eligible.length });
+    assert.equal(eligible.length, 0);
+    assert.equal(snapshot.keys, protectedEntries.length);
+    for (const entry of protectedEntries) assert.equal(f.storage.getItem(entry.witness.key), entry.witness.value);
+  }
+  console.log('U06 MN1 isolated storage evidence ' + JSON.stringify(evidence));
+});
+
+test('U06 supersession protects earlier unique originals but retires all superseded same-tuple bookkeeping', () => {
+  const f = fixture(), A = f.owner('A'), a = A.begin(fields('first', { original: 'earliest complete original' }));
+  let latest = a;
+  for (let i = 0; i < 12; i++) latest = A.transition(a.record.id, { text: 'typed ' + i });
+  assert.equal(records(f.storage).length, 1);
+  const transformed = A.transition(a.record.id, { text: 'second transform', original: latest.record.text });
+  assert.equal(records(f.storage).length, 2);
+  assert.equal(A.clear(transformed.record.id, transformed.witness), false);
+  assert.ok(records(f.storage).some(e => e.record.original === 'earliest complete original'));
+});
+
+test('U06 retirement never uses a simultaneously retired resolved tuple as the only original owner', () => {
+  const f = fixture(), A = f.owner('A'), a = A.begin(fields('working text', { original: 'unique full original' }));
+  const settled = A.transition(a.record.id, { text: 'unique full original', base: 'unique full original', original: null });
+  assert.equal(settled.outcome, 'unchanged'); assert.equal(settled.witness, null);
+  assert.ok(records(f.storage).some(e => e.record.original === 'unique full original'));
+});
+
+test('U06 unresolved Save receipt references protect their physical version until exact acknowledgement', () => {
+  const storage = makeStorage(), held = new Set(); let id = 0;
+  const A = create({ storage, tabId: 'A', random: () => 'receipt-' + (++id), referenced: entry => held.has(entry.witness.key) });
+  const submitted = A.begin(fields('submitted before later input')); held.add(submitted.witness.key);
+  const newer = A.transition(submitted.record.id, { text: 'later unsent input' });
+  assert.equal(storage.getItem(submitted.witness.key), submitted.witness.value);
+  held.delete(submitted.witness.key); A.clear(submitted.record.id, submitted.witness);
+  assert.equal(storage.getItem(newer.witness.key), newer.witness.value);
+});
+
+test('U06 opaque identity delimiters cannot alias another record or owner', () => {
+  const storage = makeStorage(), A = create({ storage, tabId: 'y~z', random: () => 'x' }), B = create({ storage, tabId: 'z', random: () => 'x~y' });
+  const a = A.begin(fields('A exact words')), b = B.begin(fields('B exact words'));
+  assert.notEqual(a.witness.key, b.witness.key);
+  assert.equal(storage.getItem(a.witness.key), a.witness.value); assert.equal(storage.getItem(b.witness.key), b.witness.value);
+});
+
+test('U06 actual host loaders precede note-editor with the one shared record module; unowned deletion is unreachable', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  for (const file of ['index.html', 'sessions.html', 'm.html']) {
+    const html = fs.readFileSync(path.join(__dirname, '../static', file), 'utf8');
+    assert.ok(html.indexOf('edit-records.js') < html.indexOf('note-editor.js') && html.indexOf('edit-records.js') >= 0, file);
+  }
+  const source = fs.readFileSync(path.join(__dirname, '../static/note-editor.js'), 'utf8');
+  assert.doesNotMatch(source, /function clearDraft\b|clearDraft\(|removeItem\(DRAFTS|setItem\(DRAFTS/);
+  assert.doesNotMatch(source, /undoState\s*=\s*\{\s*before/);
+});
+
+test('U06 unreadable storage after a durable edit keeps its complete memory record on discovery', () => {
+  const f = fixture(), adapter = f.storage.connect('A', () => {}), get = adapter.getItem;
+  let unreadable = false;
+  adapter.getItem = key => { if (unreadable) throw Error('storage became unreadable'); return get(key); };
+  const A = f.owner('A', adapter), a = A.begin(fields('current full words', { original: 'full original', parked: 'full parked result' }));
+  unreadable = true;
+  const recovered = A.read({ key: 'session:fixture' });
+  assert.equal(recovered.length, 1);
+  assert.deepEqual(tuple(recovered[0].record), tuple(a.record));
+  assert.equal(recovered[0].outcome, 'memoryOnly');
+});
+
+test('U06 failed clear read-back is not reported as a successful exact removal', () => {
+  const f = fixture(), adapter = f.storage.connect('A', () => {}), get = adapter.getItem;
+  let unreadable = false;
+  adapter.getItem = key => { if (unreadable) throw Error('clear cannot verify storage'); return get(key); };
+  const A = f.owner('A', adapter), a = A.begin(fields('words whose clear was not verified'));
+  unreadable = true;
+  assert.equal(A.clear(a.record.id, a.witness), false);
+  assert.equal(f.storage.getItem(a.witness.key), a.witness.value);
+  assert.equal(A.read(a.record.id).record.text, 'words whose clear was not verified');
+  A.read({ key: 'session:fixture' }); unreadable = false;
+  assert.equal(A.clear(a.record.id, a.witness), true);
+  assert.equal(A.read(a.record.id), null, 'verified settlement cannot resurrect the same memory-only version');
+});
