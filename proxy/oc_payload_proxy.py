@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """oc_payload_proxy.py — the PAYLOAD EXTENSION FOR OPENCODE: a local, transparent, rewriting proxy
-between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot, Kimi Code). Stdlib only (runs
+between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot, Kimi Code, Z.AI's GLM
+Coding Plan). Stdlib only (runs
 on WSL's python3). Docs: [ap:NN279Q] (this proxy) ·
 [ap:MCC7MG] (the package manager it serves). ⚠️ When something misbehaves, check Dan's TypingMind Payload Extension
 (docs + source) first — it has solved the same class of problems (key order, cache hygiene, headers, keep-alive).
@@ -16,7 +17,7 @@ Wire-up: each provider's V2 `settings.baseURL` in config/opencode.json (installe
 Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
 prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
 …/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1, kimi-code-plan-global →
-…/kimi/coding/v1). Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
+…/kimi/coding/v1, zai-coding-plan → …/zai/api/coding/paas/v4). Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
 streams, are relayed byte-for-byte.
 
 REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): native core/src/session/runner/retry.ts allows
@@ -27,10 +28,12 @@ relayed, is retried with exponential backoff (5 s, doubling, each wait capped at
 retry-after / retry-after-ms honoured). Only after the last retry does the error reach OpenCode. Safe because no byte
 has been sent to the client yet; the request body is buffered. OpenCode's headerTimeout must exceed the total backoff
 (config/opencode.json sets one hour for every provider). If OpenCode hangs up mid-wait, the retries stop.
-KIMI CODE (route `kimi`, Dan's subscription) is the one exception: its 429 body is read first (kimi_429_kind). Only
-Moonshot's two transient 429s ("We're receiving too many requests", "The engine is currently overloaded") and its 5xx
-are retried, on a short budget (`route_max_retries`, 5 retries ≈ 2.5 min); a refused connection keeps the full one.
-Every other Kimi 429 — the risk-control "concurrent request limit" (Dan's stop sign), a used-up quota, anything
+KIMI CODE and Z.AI'S GLM CODING PLAN (routes `kimi` and `zai`, Dan's subscriptions) are the exceptions: their 429
+body is read first (ROUTE_429_KIND: kimi_429_kind, zai_429_kind). Only the provider's transient 429s (Moonshot's "We're
+receiving too many requests" and "The engine is currently overloaded"; Z.AI's codes 1302, the plan's rate/concurrency
+limit, and 1305, overloaded) and 5xx are retried, on a short budget (`route_max_retries`, 5 retries ≈ 2.5 min); a
+refused connection keeps the full one. Every other such 429 — Moonshot's risk-control "concurrent request limit" and
+Z.AI's Fair Usage Policy restriction (1313), each Dan's stop sign; a used-up window, quota, balance or plan; anything
 unrecognized — is passed to OpenCode at once, unchanged but for an added `x-should-retry: false`, so OpenCode does not
 retry it either and the seat's fallback takes over; nobody hammers an account under review.
 Exact exchange/attempt retry state and relay-ending facts are served at GET /_proxy/status[?session=ses_…], with a
@@ -80,7 +83,7 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       and set the top-level reasoning.effort to the last one's level (transform_responses_body).
   retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses,
                       route_max_retries}: the 429 backoff above; route_max_retries caps the retries of an upstream
-                      status per route (default {"kimi": 5}). features.json may override any key (e.g.
+                      status per route (default {"kimi": 5, "zai": 5}). features.json may override any key (e.g.
                       {"retry": {"max_retries": 12}}).
 
 Never modifies a body it cannot parse; on any transform error the ORIGINAL bytes are forwarded. If the proxy
@@ -92,7 +95,7 @@ Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.a
 """
 from __future__ import annotations
 
-import argparse, array, email.utils, errno, hashlib, json, os, select, signal, socket, ssl, struct, sys, threading, time, zlib
+import argparse, array, email.utils, errno, hashlib, json, os, re, select, signal, socket, ssl, struct, sys, threading, time, zlib
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -109,7 +112,7 @@ LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529],
-                  "route_max_retries": {"kimi": 5}}
+                  "route_max_retries": {"kimi": 5, "zai": 5}}
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
             "conductor_cache_ttl": "1h",
             "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
@@ -150,6 +153,7 @@ ROUTES = {
     "xai": "https://api.x.ai",
     "moonshotai": "https://api.moonshot.ai",
     "kimi": "https://api.kimi.ai",           # Kimi Code (provider kimi-code-plan-global), Dan's subscription
+    "zai": "https://api.z.ai",               # Z.AI's GLM Coding Plan (provider zai-coding-plan), Dan's subscription
 }
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
@@ -159,6 +163,14 @@ UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can
 KIMI_TRANSIENT_429 = ("receiving too many requests", "engine is currently overloaded")
 KIMI_RISK_CONTROL_429 = "concurrent request limit"
 KIMI_429_PEEK = 65536          # an error body is small; the rest, if any, is still relayed
+
+# Z.AI's GLM Coding Plan 429s (its error codes, docs.z.ai/api-reference/api-code, read 2026-11-08): only the plain rate
+# limit 1302 (the plan's rate/concurrency limit, which Z.AI raises and lowers with load) and 1305 (overloaded) are
+# transient. The rest are account-side: a used-up 5-hour or weekly window (1308, 1310, 1316-1321), no balance (1113),
+# an expired or wrong plan (1309, 1311, 1314, 1315), and the Fair Usage Policy restriction 1313 (Dan's stop sign).
+ZAI_TRANSIENT_429 = {"1302", "1305"}
+ZAI_FAIR_USE_429 = "1313"
+ZAI_TRANSIENT_TEXT = ("rate limit reached for requests", "temporarily overloaded")   # when no code can be read
 
 
 def route(path: str) -> tuple[str, str, str]:
@@ -207,6 +219,38 @@ def kimi_429_kind(body: bytes, encoding: str | None) -> str:
     """Classify a Kimi Code 429 by its message: 'transient' (retry), 'risk_control' (the concurrent request limit:
     Dan's stop sign), 'account_limit' (quota, credit or Extra Usage, or a message we don't know) or 'unreadable'
     (no body, or one we cannot decode). Only 'transient' is retried; the stop sign wins over everything else."""
+    text = _error_text(body, encoding)
+    if KIMI_RISK_CONTROL_429 in text:
+        return "risk_control"
+    if any(k in text for k in KIMI_TRANSIENT_429):
+        return "transient"
+    return "account_limit" if text.strip() else "unreadable"
+
+
+# @beacon[
+#   id=opc@zai_429_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Z.AI GLM Coding Plan's 429 rule: only codes 1302 (rate/concurrency) and 1305 (overloaded) are retried (short budget); the Fair Usage Policy restriction 1313 (Dan's stop sign) and every window, balance, plan or unrecognized 429 pass to OpenCode at once with x-should-retry false.,
+# ]
+def zai_429_kind(body: bytes, encoding: str | None) -> str:
+    """Classify a Z.AI GLM Coding Plan 429 by its error code (the message only when no code can be read):
+    'transient' (1302, 1305: retry), 'fair_use' (1313, the Fair Usage Policy restriction: Dan's stop sign),
+    'account_limit' (a used-up window, balance or plan, or a code we don't know) or 'unreadable' (no body, or one we
+    cannot decode). Only 'transient' is retried; the stop sign wins over everything else."""
+    text = _error_text(body, encoding)
+    codes = {c for c in re.findall(r'"code"\s*:\s*"?(\d+)', text) if len(c) == 4 and c.startswith("1")}
+    if ZAI_FAIR_USE_429 in codes or "fair usage policy" in text:
+        return "fair_use"
+    if codes:
+        return "transient" if codes <= ZAI_TRANSIENT_429 else "account_limit"
+    if any(k in text for k in ZAI_TRANSIENT_TEXT):
+        return "transient"
+    return "account_limit" if text.strip() else "unreadable"
+
+
+def _error_text(body: bytes, encoding: str | None) -> str:
+    """An error body's first bytes as lower-case text, decoded by its content-encoding ('' when we cannot)."""
     enc = (encoding or "").strip().lower()
     try:
         if enc in ("", "identity"):
@@ -217,14 +261,15 @@ def kimi_429_kind(body: bytes, encoding: str | None) -> str:
             raw = zlib.decompressobj(zlib.MAX_WBITS if body[:1] == b"\x78" else -zlib.MAX_WBITS).decompress(body)
         else:
             raw = b""                                                       # br / zstd: not in the stdlib
-        text = raw.decode("utf-8", "replace").lower()
+        return raw.decode("utf-8", "replace").lower()
     except Exception:  # noqa: BLE001  (a corrupt body)
-        text = ""
-    if KIMI_RISK_CONTROL_429 in text:
-        return "risk_control"
-    if any(k in text for k in KIMI_TRANSIENT_429):
-        return "transient"
-    return "account_limit" if text.strip() else "unreadable"
+        return ""
+
+
+# Routes whose 429 body decides retry or stop; every other route retries a 429 on the general budget.
+ROUTE_429_KIND = {"kimi": kimi_429_kind, "zai": zai_429_kind}
+STOP_SIGN_NOTE = {"risk_control": " (concurrent request limit: RISK CONTROL, Dan’s stop sign)",
+                  "fair_use": " (Fair Usage Policy restriction 1313: RISK CONTROL, Dan’s stop sign)"}
 
 
 class _Prefixed:
@@ -413,7 +458,7 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi route a non-transient 429 is relayed at once with x-should-retry false (kimi_429_kind).,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi and zai routes a non-transient 429 is relayed at once with x-should-retry false (ROUTE_429_KIND).,
 # ]
 class Relay(BaseHTTPRequestHandler):
     """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""
@@ -471,9 +516,11 @@ class Relay(BaseHTTPRequestHandler):
             try:
                 j = json.loads(body.decode("utf-8"))
                 summary["model"] = j.get("model")
-                if name == "kimi":   # the thinking level and the cache key as OpenCode sent them (read, never changed)
+                if name in ROUTE_429_KIND:   # the thinking level and the cache key as OpenCode sent them (read, never changed)
                     summary["reasoning_effort"] = j.get("reasoning_effort")
                     summary["prompt_cache_key"] = bool(j.get("prompt_cache_key"))
+                    if name == "zai":
+                        summary["thinking"] = j.get("thinking")
             except Exception:  # noqa: BLE001
                 pass
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP and not observation_header(k)}
@@ -508,10 +555,10 @@ class Relay(BaseHTTPRequestHandler):
                 code = resp.status if resp is not None else None
                 if resp is not None:
                     witness.response(code, resp.getheaders())
-                if name == "kimi" and code == 429:
+                if name in ROUTE_429_KIND and code == 429:
                     head = resp.read(KIMI_429_PEEK)
-                    kind = kimi_429_kind(head, dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding"))
-                    summary["kimi_429"] = kind
+                    kind = ROUTE_429_KIND[name](head, dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding"))
+                    summary[f"{name}_429"] = kind
                     if kind != "transient":
                         stop = kind
                 failed = err is not None or (code in retryable and stop is None)
@@ -545,13 +592,12 @@ class Relay(BaseHTTPRequestHandler):
                 set_state(witness, phase=("recovered" if status not in retryable else "gave_up"), route=name,
                           model=summary.get("model"), attempt=attempt, max_retries=status_retries,
                           last_status=status, next_try_at=None)
-            if name == "kimi":   # Kimi Code's quota shows only in its Console: keep whatever its replies say about it
-                summary["kimi_headers"] = {k.lower(): v for k, v in resp.getheaders()
-                                           if any(w in k.lower() for w in ("limit", "quota", "usage", "remaining", "reset"))}
-                summary["kimi_header_names"] = sorted({k.lower() for k, _ in resp.getheaders()})
+            if name in ROUTE_429_KIND:   # the subscriptions' quota shows in their consoles: keep what replies say about it
+                summary[f"{name}_headers"] = {k.lower(): v for k, v in resp.getheaders()
+                                              if any(w in k.lower() for w in ("limit", "quota", "usage", "remaining", "reset"))}
+                summary[f"{name}_header_names"] = sorted({k.lower() for k, _ in resp.getheaders()})
             if stop:
-                print(f"[proxy] {name} {summary.get('model')} session={sess} → 429 {stop}"
-                      f"{' (concurrent request limit: RISK CONTROL, Dan’s stop sign)' if stop == 'risk_control' else ''}; "
+                print(f"[proxy] {name} {summary.get('model')} session={sess} → 429 {stop}{STOP_SIGN_NOTE.get(stop, '')}; "
                       f"passed to OpenCode at once, not retried (x-should-retry: false)", flush=True)
             reader = _Prefixed(head, resp) if head else resp
             edge = "headers"
