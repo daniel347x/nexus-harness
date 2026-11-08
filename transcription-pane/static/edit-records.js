@@ -1,6 +1,8 @@
 /* C8 origin-local edit recovery. The existing draft prefix is the store: there is no index, lease or retry timer.
  * A physical version is written once. A verified successor can retire its own predecessors, never another tab's.
- * original and parked are full strings (null means absent); unique originals and unresolved results are protected.
+ * original and parked are full strings (null means absent); unique originals and unresolved results are protected,
+ * including when no durable version has ever held them. Replacing that memory tuple keeps those words until a
+ * verified recovery owner has them. Total write failure is still not a promise that a reload can recover them.
  * The editor owns UI/jobs; this module alone owns persisted note edits and their memory-only counterparts. */
 (function (root) {
   'use strict';
@@ -21,7 +23,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. Failed persistence or unreadable storage keeps the complete memory record; clear never treats an unavailable read as verified removal. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. Failed persistence or unreadable storage keeps the complete memory record; a never-durable original or parked string is retained in that memory until a verified recovery owner holds those exact words, including when a later write succeeds. Clear never treats an unavailable read as verified removal. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -92,6 +94,7 @@
         if (store().getItem(witness.key) !== witness.value) return outcome(state);
       } catch (_) { return outcome(state); }
       state.kept = true; state.witness = witness;
+      flushProtected(record.id);
       retire();
       if (!recoverable(record) && get(witness.key) === null) { state.kept = false; state.witness = null; }
       return outcome(state);
@@ -157,6 +160,34 @@
       const state = fresh(fields);
       return recoverable(state.record) ? publish(state) : { outcome: 'unchanged', record: copy(state.record), witness: null };
     }
+    const protectedWords = record => [record.original, record.parked].filter(text => text != null);
+    function heldElsewhere(text, exceptId) {
+      for (const state of live.values()) if (state.record.id !== exceptId && words(state.record).includes(text)) return true;
+      return stored().some(entry => entry.record.id !== exceptId && words(entry.record).includes(text));
+    }
+    // A never-durable tuple is the only copy of its original and parked words. Snapshot it before replacement.
+    // A later successful publish verifies that snapshot; until then read() still returns it from this page's memory.
+    function retainUnverified(state, next) {
+      if (state.kept || state.witness) return;
+      const previous = state.record;
+      const missing = protectedWords(previous).filter(text => !words(next).includes(text) && !heldElsewhere(text, previous.id));
+      if (!missing.length) return;
+      let id;
+      do { id = String(random()); } while (live.has(id) || keys().some(key => key.startsWith(prefix + component(id) + '~')));
+      live.set(id, { record: { ...previous, id }, kept: false, witness: null });
+    }
+    let flushing = false;
+    function flushProtected(exceptId) {
+      if (flushing) return;
+      flushing = true;
+      try {
+        for (const other of [...live.values()]) {
+          if (other.record.id === exceptId || other.kept) continue;
+          if (!protectedWords(other.record).length) continue;
+          publish(other);
+        }
+      } finally { flushing = false; }
+    }
     function transition(id, patch = {}) {
       const state = live.get(id);
       if (!state) return null;
@@ -168,6 +199,7 @@
       if (!changed && ((state.kept && get(state.witness?.key) === state.witness?.value) || !recoverable(next))) {
         retire(); return { ...outcome(state), outcome: 'unchanged' };
       }
+      retainUnverified(state, next);
       state.record = next;
       return publish(state);
     }

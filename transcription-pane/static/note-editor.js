@@ -80,28 +80,45 @@
   function writeDraft(open) { return keepText(open); }
   // Save/Cancel settle the captured version, not whichever edit now occupies this note or window. An original or parked
   // result remains protected, with settled current words, rather than being discarded to make a count look small.
+  // A same-document replacement still sharing this exact revision gets its own record first, so the acknowledgement
+  // cannot delete the live edit that replacement is about to type into.
   // @beacon[
   //   id=opc-pane@settleNoteEdit,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
+  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so later input, Save and close/reopen keep working. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
   // ]
   function settleEdit(open, captured = open.edit, settled = open.noteText) {
     const latest = edits().read(captured.record.id);
     if (latest?.record.rev !== captured.record.rev) return edits().clear(captured.record.id, captured.witness);
+    const replacement = current && current !== open && current.edit?.record?.id === captured.record.id &&
+      current.edit.record.rev === captured.record.rev ? current : null;
+    if (replacement) {
+      const held = replacement.edit.record;
+      replacement.edit = edits().begin({
+        targetKind: held.targetKind, key: held.key, base: held.base,
+        text: replacement.box ? replacement.box.value : held.text,
+        original: held.original, parked: held.parked,
+      });
+      replacement.saved = replacement.edit.record.base;
+      replacement.local.textContent = replacement.edit.outcome === 'memoryOnly' ? 'not kept locally' : '';
+    }
+    let settledOk;
     if (captured.record.original !== null || captured.record.parked != null) {
       open.edit = edits().transition(captured.record.id, { text: settled, base: settled });
       open.local.textContent = open.edit.outcome === 'memoryOnly' ? 'not kept locally' : '';
-      return open.edit.outcome !== 'memoryOnly';
-    }
-    if (!captured.witness) {
+      settledOk = open.edit.outcome !== 'memoryOnly';
+    } else if (!captured.witness) {
       // An intentional discard/successful server save may forget unsent memory, never its originals.
       open.edit = edits().transition(captured.record.id, { text: settled, base: settled });
-      return edits().clear(captured.record.id, open.edit.witness);
+      settledOk = edits().clear(captured.record.id, open.edit.witness);
+    } else {
+      const cleared = edits().clear(captured.record.id, captured.witness);
+      if (cleared) open.edit = edits().read(captured.record.id);
+      settledOk = cleared;
     }
-    const cleared = edits().clear(captured.record.id, captured.witness);
-    if (cleared) open.edit = edits().read(captured.record.id);
-    return cleared;
+    if (replacement?.recovery?.open) paintRecovery(replacement);
+    return settledOk;
   }
   // The existing recovered-text surface, expanded on demand rather than an opening gate. Each version exposes its
   // exact words and alternatives; automatic opening copies, while an explicit Restore may consume its exact source.

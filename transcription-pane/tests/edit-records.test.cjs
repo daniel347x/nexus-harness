@@ -236,6 +236,47 @@ test('U06 actual host loaders precede note-editor with the one shared record mod
   assert.doesNotMatch(source, /undoState\s*=\s*\{\s*before/);
 });
 
+test('U06 W2 never-durable original survives a later memory replacement and a verified input', () => {
+  const f = fixture();
+  f.storage.fail();
+  const A = f.owner('A');
+  const first = A.begin(fields('R1 after the first transform', { original: 'only full original' }));
+  assert.equal(first.outcome, 'memoryOnly');
+  assert.equal(first.witness, null);
+  assert.equal(records(f.storage).length, 0, 'the original was durable before the failing replacement');
+  const second = A.transition(first.record.id, { text: 'R2 after the second transform', original: 'R1 after the first transform' });
+  assert.equal(second.outcome, 'memoryOnly');
+  assert.equal(records(f.storage).length, 0);
+  const held = A.read({ key: 'session:fixture' });
+  assert.ok(held.some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes('only full original')), 'replacement erased the only full original');
+  assert.ok(held.some(entry => entry.record.text === 'R2 after the second transform' && entry.record.original === 'R1 after the first transform'), 'the current tuple was not published in memory');
+  f.storage.recover();
+  const verified = A.transition(second.record.id, { text: 'R2 typed once storage returned' });
+  assert.equal(verified.outcome, 'kept');
+  const originalOwner = A.read().find(entry => [entry.record.text, entry.record.original, entry.record.parked].includes('only full original'));
+  assert.ok(originalOwner && originalOwner.outcome === 'kept', 'input did not establish verified recovery for the only full original');
+  assert.equal(f.storage.getItem(originalOwner.witness.key), originalOwner.witness.value);
+});
+
+test('U06 W2 unresolved parked words survive a later successful write that introduces a different parked result', () => {
+  const f = fixture();
+  f.storage.fail();
+  const A = f.owner('A');
+  const parked = A.begin(fields('current beside parked', { parked: 'unresolved parked one' }));
+  assert.equal(parked.outcome, 'memoryOnly');
+  assert.equal(parked.witness, null);
+  assert.equal(records(f.storage).length, 0, 'the parked words were durable before replacement');
+  f.storage.recover();
+  const replaced = A.transition(parked.record.id, { text: 'current after parked replacement', parked: 'unresolved parked two' });
+  assert.equal(replaced.outcome, 'kept');
+  assert.equal(replaced.record.parked, 'unresolved parked two');
+  const parkedOwner = A.read().find(entry => [entry.record.text, entry.record.original, entry.record.parked].includes('unresolved parked one'));
+  assert.ok(parkedOwner, 'the successful write erased unresolved parked words');
+  assert.equal(parkedOwner.outcome, 'kept');
+  assert.equal(f.storage.getItem(parkedOwner.witness.key), parkedOwner.witness.value);
+  assert.equal(f.storage.getItem(replaced.witness.key), replaced.witness.value);
+});
+
 test('U06 unreadable storage after a durable edit keeps its complete memory record on discovery', () => {
   const f = fixture(), adapter = f.storage.connect('A', () => {}), get = adapter.getItem;
   let unreadable = false;
