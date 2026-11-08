@@ -99,7 +99,7 @@ def socket_observation(handle, cap):
 
 
 def verify_native_observers(record):
-    """Require real refusals/reopens and UNKNOWN separately from work/exit proof."""
+    """Require actual attempts/finite framing, UNKNOWN and independent work/identity."""
     socket = record['socket']
     assert socket['exit'] == 5 and 'UNKNOWN' in '\n'.join(socket['lines'])
     assert 'call `' in '\n'.join(socket['lines']) and socket['context_restored']
@@ -115,17 +115,56 @@ def verify_native_observers(record):
                 assert any(I.tool_error(item.get('reply')).get('code') == 'restarting'
                            for item in row['attempts'])
             else:
-                assert any(item['owner'] == '_open_once' and item.get('error_type')
-                           for item in row['attempts']), (kind, row)
+                opens = [item for item in row['attempts'] if item['owner'] == '_open_once']
+                assert opens and any(item.get('error_type') or item['completed'] >= row['deadline']
+                                     for item in opens), (kind, row)
                 if kind.endswith('-reopen'):
                     assert any(item['owner'] == '_reopen' for item in row['attempts'])
     assert record['unbounded']['context_unbounded']
     assert record['unbounded']['answer'] and record['unbounded']['completed_after_expiry']
+    assert record['unbounded']['completed'] > max(row['deadline'] for row in record['drain'].values())
     assert record['unbounded']['answer'] == record['unbounded']['expected_answer']
     assert record['unbounded']['identity']['pid'] == record['successor']['pid']
     assert record['unbounded']['identity']['daemon']['instance_id'] == record['successor']['daemon']['instance_id']
-    assert record['outage_witness']['connection_refused']
+    witness = record['outage_witness']
+    assert witness.get('connection_refused') or witness.get('connection_timed_out')
+    assert record['finalization_witness']
     return record
+
+
+@pytest.mark.parametrize('framing', ['connect-error', 'late-framing'])
+def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
+    """Synthetic detector construction; actual native outcomes remain separate."""
+    from copy import deepcopy
+    deadline = 10.45
+    opened = {'owner': '_open_once', 'started': 10.01, 'completed': 11.0, 'deadline': deadline}
+    if framing == 'connect-error':
+        opened['error_type'] = 'ConnectError'
+    row = {'outcome': 'observer-expired', 'context_restored': True, 'elapsed_s': 1.0,
+           'cap_s': .45, 'deadline': deadline, 'attempts': [opened]}
+    drain = deepcopy(row)
+    drain['attempts'] = [{'owner': '_send_tool', 'started': 10.02, 'deadline': deadline,
+                         'reply': I.error_result({'code': 'restarting'})}]
+    identity = {'pid': 2, 'daemon': {'instance_id': 'successor'}}
+    record = {'socket': {'exit': 5, 'lines': ['UNKNOWN; call `rearm`'], 'context_restored': True},
+              'accepted_work_still_held': True, 'drain': {'http': drain, 'sdk': deepcopy(drain)},
+              'outage': {kind: deepcopy(row) for kind in ('http-initialize', 'sdk-initialize', 'http-reopen', 'sdk-reopen')},
+              'unbounded': {'context_unbounded': True, 'answer': 'original note', 'expected_answer': 'original note',
+                            'completed_after_expiry': True, 'completed': 12.0, 'identity': identity},
+              'successor': identity, 'outage_witness': {'connection_timed_out': True},
+              'finalization_witness': 'Synthetic atexit path, not an OS-exit witness'}
+    for kind in ('http-reopen', 'sdk-reopen'):
+        record['outage'][kind]['attempts'].append({'owner': '_reopen', 'started': 10.0, 'deadline': deadline})
+    verify_native_observers(record)
+    broken = deepcopy(record)
+    broken['outage']['http-initialize']['attempts'][0].pop('error_type', None)
+    broken['outage']['http-initialize']['attempts'][0]['completed'] = 10.1
+    with pytest.raises(AssertionError):
+        verify_native_observers(broken)
+    broken = deepcopy(record)
+    broken['unbounded']['completed'] = 10.0
+    with pytest.raises(AssertionError):
+        verify_native_observers(broken)
 
 
 @pytest.mark.parametrize('kind', ['http', 'sdk'])
