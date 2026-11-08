@@ -121,7 +121,7 @@ def _edits(base, changed):
 #   id=opc-marks@merge_note_lines,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Joins only unambiguous non-overlapping line edits: forward and reverse diff geometry must agree; overlap deletion versus edit and an over-16000 result keep separate exact versions instead.,
+#   comment=Joins only unambiguous non-overlapping line edits: forward and reverse geometry must agree and a repeated-line deletion must not slide. Overlap deletion versus edit and an over-16000 result keep separate exact versions instead.,
 # ]
 def merge_lines(base, current, incoming):
     """Return a unique line-level non-overlap merge, or None; never crop or reject the save."""
@@ -136,6 +136,12 @@ def merge_lines(base, current, incoming):
         if forward != reverse:
             return None
         for edit in forward:
+            a, b, lines = edit
+            # Longest-block diff can choose the same alignment in both directions even when deleting
+            # one of adjacent identical lines. Such a deletion can slide and has no unique line identity.
+            if not lines and a < b and ((a > 0 and original[a - 1] == original[b - 1])
+                                       or (b < len(original) and original[a] == original[b])):
+                return None
             if edit not in edits:
                 edits.append(edit)
     edits.sort(key=lambda edit: (edit[0], edit[1]))

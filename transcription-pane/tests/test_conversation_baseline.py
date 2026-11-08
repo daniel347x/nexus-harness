@@ -1,8 +1,8 @@
 """C13 baseline observations over ONE real pane Handler and an isolated filesystem Library.
 
-The test asserts the fixture schedule/HTTP evidence, NOT the future no-loss requirement.
-Each failed future property remains an explicit known-failing observation in the receipt.
-No xfail/skip or production behavior correction hides it.
+The original U01 receipts remain baseline observations, not no-loss passes. U04 now asserts exact
+versions through the production query for each of these nine real legacy-consumer schedules; totals alone
+are not a regression assertion. Other original browser/native baseline reds are not waived here.
 """
 import scratch_settings
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +17,7 @@ import threading
 import sys
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
@@ -44,7 +45,7 @@ def contains_exact_words(value, text):
 #   id=opc-pane-tests@ConversationBackendBaseline,
 #   slice_labels=opc-pane,opc-conversation,
 #   kind=ast,
-#   comment=Measures held-reply two-client note races through one real Handler and real item session and saved-view stores in a disposable Library; future no-loss failures are recorded as baseline failures not green regressions.,
+#   comment=The nine original held-reply item session and saved-view schedules now assert each exact retained version through the production query and each captured ACK. Legacy saved-note payloads carry their actual cached stamps; original U01 receipts and unrelated baseline reds remain historical evidence.,
 # ]
 class ConversationBackendBaseline(unittest.TestCase):
     def setUp(self):
@@ -132,6 +133,9 @@ class ConversationBackendBaseline(unittest.TestCase):
                     self.assertEqual(status, 200)
                     entries = document['stars'] if kind == 'item' else document['entries']
                     self.assertEqual(entries[key].get('note', ''), base)
+                if kind == 'saved-view':
+                    cached = read_a[1]['entries'][key]
+                    payload = lambda text: {'schemaVersion': 1, 'set': {key: {**cached, 'note': text}}}
                 self.published, self.release = threading.Event(), threading.Event()
                 self.schedule = ['both-clients-read-base']
                 with ThreadPoolExecutor(max_workers=1) as executor:
@@ -157,12 +161,20 @@ class ConversationBackendBaseline(unittest.TestCase):
                     except (ValueError, UnicodeError):
                         durable.append(data.decode('utf-8', errors='replace'))
                 retained_a = contains_exact_words(durable, a)
+                status, versions = self.request(route + '?' + urlencode({'key': key, 'versions': '1'}))
+                self.assertEqual(status, 200)
+                self.assertEqual(versions['entityKey'], key)
+                self.assertTrue({a, b} <= {v['text'] for v in versions['versions']}, identity)
+                self.assertEqual(reply_a[1]['current'], a)
+                self.assertEqual(reply_b[1]['current'], b)
+                self.assertNotEqual(reply_a[1]['snapshotRevision'], reply_b[1]['snapshotRevision'])
+                self.assertTrue(retained_a, identity)
                 probes.append({'id': 'MN5-' + identity, 'source': 'real Handler + production stores',
                     'schedule': self.schedule, 'base': base, 'A': a, 'B': b, 'replyA': reply_a, 'replyB': reply_b,
                     'current': current(), 'A_exact_version_durable': retained_a,
                     'future_no_loss': 'met' if retained_a else 'KNOWN-FAILING',
                     'file_sha256': {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}})
-        evidence = {'schemaVersion': 1, 'probes': probes, 'production_fixes': [],
+        evidence = {'schemaVersion': 1, 'probes': probes, 'production_fixes': ['U04 C8 note recovery'],
                     'scope': 'one ephemeral pane server, two clients, one isolated filesystem Library; no live input'}
         destination = os.environ.get('CONVERSATION_BASELINE_DIR')
         if destination:
@@ -170,7 +182,7 @@ class ConversationBackendBaseline(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(evidence, indent=2) + '\n')
         print('C13_BASELINE ' + json.dumps(evidence))
-        self.assertEqual(len(probes), 9, 'all baseline schedules executed; this is not a green no-loss assertion')
+        self.assertEqual(len(probes), 9, 'schedule coverage; every no-loss assertion above is per probe')
 
     def test_version_observer_distinguishes_exact_kept_words_from_only_current(self):
         a, b = 'A exact\nwords 🌱', 'B exact replacement'

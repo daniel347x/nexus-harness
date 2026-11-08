@@ -250,6 +250,8 @@ class ViewSavedKind(DocumentKind):
         result = note_saves.save(note_saves.request(self.name, key, payload), current, self.store.path.parent / 'recovery')
         if value is None:
             return None, result
+        if old is None and not field_only:
+            return checked, result  # Creation/Undo keeps its supplied saved/noted timestamps exactly.
         fresh = dict(old) if field_only or legacy_note else dict(checked)
         fresh['note'] = result['current']
         if result['current'] == current and old is not None:
@@ -545,7 +547,7 @@ class ViewRootsKind(LegacyKind):
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
         reply = self.envelope(revision, listed)
-        if len(changes) > 1 if 'op' not in body else False:
+        if 'op' not in body and len(changes) > 1:
             reply = {k: v for k, v in reply.items() if k not in note_saves.RESULT_FIELDS}
         return note_saves.attach(reply, results, revision)
 

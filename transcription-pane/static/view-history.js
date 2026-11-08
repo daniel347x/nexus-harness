@@ -151,7 +151,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history shared Recent roots and saved views and the name-first header with navigation Recent/Saved menu and maximize. Saved doors pick Saved for this opening without changing the remembered All/Saved switch. Phone Recent-root notes use the same Edit Note window and keyboard-at-end as saved-view notes through startNote; the desktop inline box keeps newer input across queued Save ACKs through the same saveNote writer. Names/descriptions retain their 256-character middle cuts and cards grow around whole Markdown notes. Navigation source/pop-up depth metadata and ordered saves stay shared.,
+    //   comment=Owns View's inner history shared Recent roots saved views and name-first header. Saved note callers send text only while intentional trail saves and Undo carry whole:true through the same kind; no editor or retry owner changes. Saved doors keep their opening-only mode; Recent-root editors retain queued ACK settlement and cards keep whole Markdown notes with 256-character name/description cuts.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {

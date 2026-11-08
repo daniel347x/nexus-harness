@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import threading
 from types import SimpleNamespace
@@ -516,3 +517,153 @@ def test_real_existing_flock_serializes_second_store_inside_publication_window(b
         assert finish(first_thread, first)['current'] == B
         assert finish(second_thread, other)['current'] == JOINED
     assert backend.current() == JOINED and {B, C} <= exact_versions(backend.versions())
+
+
+@pytest.fixture
+def saved_pane(tmp_path):
+    result = Pane(tmp_path, 'saved')
+    yield result
+    result.close()
+
+
+@pytest.mark.parametrize('intent', ['modern-note', 'legacy-stamped-note', 'old-ambiguous-Save-again', 'explicit-whole'])
+def test_saved_view_intent_race_keeps_latest_trail_or_explicitly_replaces_it(saved_pane, intent):
+    pane, backend = saved_pane, saved_pane.backend
+    key = backend.key
+    cached = copy.deepcopy(json.loads(backend.path.read_text())['entries'][key])
+    incoming = {'text': B} if intent == 'modern-note' else {**cached, 'note': B}
+    if intent == 'explicit-whole':
+        incoming['whole'] = True
+    held, release = threading.Event(), threading.Event()
+    original = server.Handler._bounded_json
+    def read(handler, limit):
+        body = original(handler, limit)
+        if handler.server is pane.httpd and handler.headers.get('X-U04-Actor') == 'stale-note':
+            held.set()
+            assert release.wait(10)
+        return body
+    with patch.object(server.Handler, '_bounded_json', read):
+        thread, pending = start(lambda: pane.request(incoming, actor='stale-note'))
+        try:
+            assert held.wait(5)
+            backend.now = 200.0
+            moved = {**cached, 'entries': cached['entries'] + [{'handle': '[ap:NEWTR1]'}],
+                     'cursor': 1, 'device': 'desktop', 'note': C, 'whole': True}
+            assert pane.request(moved)[0] == 200
+            newest = json.loads(backend.path.read_text())['entries'][key]
+            backend.now = 300.0
+        finally:
+            release.set()
+        status, result = finish(thread, pending)
+    assert status == 200 and result['outcome'] == 'keptBoth' and result['current'] == B
+    final = json.loads(backend.path.read_text())['entries'][key]
+    expected = cached if intent == 'explicit-whole' else newest
+    assert {f: final[f] for f in ('entries', 'cursor', 'device')} == {f: expected[f] for f in ('entries', 'cursor', 'device')}
+    assert final['saved'] == (300.0 if intent == 'explicit-whole' else 200.0)
+    assert final['noted'] == 300.0 and {B, C} <= exact_versions(pane.request(versions=True)[1])
+    assert 'whole' not in final
+
+
+def test_saved_view_whole_remove_and_Undo_preserve_note_and_original_times(saved_pane):
+    pane, backend = saved_pane, saved_pane.backend
+    was = copy.deepcopy(json.loads(backend.path.read_text())['entries'][backend.key])
+    backend.now = 900.0
+    status, removed = pane.request(raw_body={'schemaVersion': 1, 'set': {backend.key: None}})
+    assert status == 200 and removed['entries'].get(backend.key) is None
+    assert A in exact_versions(pane.request(versions=True)[1])
+    status, restored = pane.request({**was, 'whole': True})
+    assert status == 200 and restored['entries'][backend.key] == was
+    # A deliberate whole Undo while another copy exists is not mistaken for a note edit.
+    backend.now = 1000.0
+    assert pane.request({**was, 'entries': was['entries'] + [{'handle': '[ap:LATER1]'}], 'cursor': 1, 'whole': True})[0] == 200
+    status, again = pane.request({**was, 'whole': True})
+    assert status == 200 and again['entries'][backend.key]['entries'] == was['entries']
+
+
+def test_K3_N6_actual_lost_HTTP_reply_then_later_writer_and_retry(pane):
+    original = server.Handler._json
+    lost = threading.Event()
+    def reply(handler, code, value):
+        if handler.server is pane.httpd and handler.headers.get('X-U04-Actor') == 'lose-ACK' and code == 200:
+            lost.set()
+            handler.close_connection = True
+            handler.connection.shutdown(socket.SHUT_RDWR)
+            handler.connection.close()
+            return
+        return original(handler, code, value)
+    payload = {'base': A, 'text': B, 'operationId': 'lost-HTTP'}
+    with patch.object(server.Handler, '_json', reply), pytest.raises(http.client.RemoteDisconnected):
+        pane.request(payload, actor='lose-ACK')
+    assert lost.is_set() and pane.backend.current() == B
+    assert pane.request({'base': B, 'text': 'later current', 'operationId': 'later'})[0] == 200
+    before = pane.backend.path.read_bytes()
+    status, retry = pane.request({**payload, 'retry': True})
+    assert status == 200 and retry['current'] == 'later current' and retry['outcome'] == 'keptBoth'
+    assert pane.backend.path.read_bytes() == before and B in exact_versions(pane.request(versions=True)[1])
+
+
+def test_K7_original_request_arrives_after_its_retry_in_real_Handler_window(pane):
+    original = server.Handler._bounded_json
+    held, release = threading.Event(), threading.Event()
+    payload = {'base': 'unseen base', 'text': B, 'operationId': 'delayed-original'}
+    def read(handler, limit):
+        body = original(handler, limit)
+        if handler.server is pane.httpd and handler.headers.get('X-U04-Actor') == 'original':
+            held.set()
+            assert release.wait(10)
+        return body
+    with patch.object(server.Handler, '_bounded_json', read):
+        thread, pending = start(lambda: pane.request(payload, actor='original'))
+        try:
+            assert held.wait(5)
+            before = pane.backend.path.read_bytes()
+            status, retry = pane.request({**payload, 'retry': True})
+            assert status == 200 and retry['outcome'] == 'keptBoth' and retry['current'] == A
+            assert pane.backend.path.read_bytes() == before
+        finally:
+            release.set()
+        assert finish(thread, pending)[1]['current'] == B
+    assert {A, B} <= exact_versions(pane.request(versions=True)[1])
+    before = pane.backend.path.read_bytes()
+    assert pane.request({**payload, 'retry': True})[1]['outcome'] == 'applied'
+    assert pane.backend.path.read_bytes() == before
+
+
+def test_N9_real_route_returns_failure_before_canonical_on_recovery_error(pane):
+    before = pane.backend.path.read_bytes()
+    publish = mark_files.publish
+    def fail(path, data):
+        if pane.backend.recovery in Path(path).parents:
+            raise OSError('injected recovery publication failure')
+        return publish(path, data)
+    with patch.object(mark_files, 'publish', fail):
+        status, reply = pane.request({'base': 'stale', 'text': B, 'operationId': 'failed'})
+    assert status == 502 and 'outcome' not in reply and pane.backend.path.read_bytes() == before
+
+
+def test_exact_query_schema_origin_and_recovery_has_no_canonical_fields(pane):
+    for payload in ({'text': B, 'base': 1}, {'text': B, 'retry': 'yes'}, {'text': B, 'operationId': ''},
+                    {'text': B, 'note': B}, {'text': B, 'extra': True}):
+        assert pane.request(payload)[0] == 400
+    assert pane.request({'text': B}, headers={'Origin': 'http://foreign.invalid'})[0] == 403
+    assert pane.request(versions=True, headers={'Origin': 'http://foreign.invalid'})[0] == 403
+    before = pane.backend.path.read_bytes()
+    assert pane.request(versions=True)[0] == 200 and pane.backend.path.read_bytes() == before
+    status, saved = pane.request({'base': 'a base longer than the current allowance ' * 500,
+                                  'text': B, 'operationId': '../opaque operation / 🌱'})
+    assert status == 200 and saved['current'] == B
+    status, query = pane.request(versions=True)
+    assert status == 200 and query['versionCount'] == len(exact_versions(query))
+    assert max(map(len, exact_versions(query))) > 16000
+    canonical = json.loads(pane.backend.path.read_text())
+    def no_metadata(value):
+        if isinstance(value, dict):
+            assert not ({'operationId', 'base', 'retry', 'snapshotRevision', 'outcome', 'whole'} & set(value))
+            for child in value.values():
+                no_metadata(child)
+        elif isinstance(value, list):
+            for child in value:
+                no_metadata(child)
+    no_metadata(canonical)
+    files = list(pane.backend.recovery.rglob('*.json'))
+    assert len(files) == 1 and files[0].parent.parent.name == pane.backend.kind

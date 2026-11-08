@@ -175,7 +175,9 @@ class CoherentViewRootSnapshots(unittest.TestCase):
         assert done.is_set() and not failures
         revision, document = committed[0]
         expected = self.kind.envelope(revision, self.store._reply(document))
-        assert reply == expected
+        assert {k: v for k, v in reply.items() if k not in marks.note_saves.RESULT_FIELDS} == expected
+        if body.get('op') == 'note' or 'set' in body:
+            assert reply['current'] == 'A words' and reply['snapshotRevision'] == revision
         final = self.kind.read(None, None)
         assert final['revision'] != reply['revision']
         assert final['entries']['view:' + self.key]['note'] == 'B words after A committed'

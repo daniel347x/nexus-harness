@@ -96,15 +96,18 @@ class SessionNoteRoutes(unittest.TestCase):
         before = httpd.session_pins.path.read_bytes(), httpd.showcase.path.read_bytes(), httpd.bookmarks.path.read_bytes()
         text = 'first line\n\nthird line 📝'
         status, reply = request(pane, method='POST', data=note(text=text))
-        assert status == 200 and set(reply) == {'schemaVersion', 'notes'}
+        assert status == 200 and {'schemaVersion', 'notes', 'outcome', 'current', 'snapshotRevision'} <= set(reply)
         entry = reply['notes'][KEY]
         assert entry['note'] == text and type(entry['pinned_at']) is float
-        assert request(pane, method='POST', data=note(text=text))[1] == reply
-        assert request(pane) == (200, reply)
+        again = request(pane, method='POST', data=note(text=text))[1]
+        assert again['notes'] == reply['notes'] and again['outcome'] == 'applied'
+        assert again['snapshotRevision'] == reply['snapshotRevision']
+        assert request(pane) == (200, {'schemaVersion': 1, 'notes': reply['notes']})
         assert httpd.session_notes.path == Path(settings.mark_path('session_notes'))
         assert httpd.session_notes.path.name == 'session-notes.json'
         assert SessionNotes().all() == {KEY: entry}  # What a restarted server would read.
-        assert request(pane, method='POST', data=note(text='')) == (200, {'schemaVersion': 1, 'notes': {}})
+        status, cleared = request(pane, method='POST', data=note(text=''))
+        assert status == 200 and cleared['notes'] == {} and cleared['current'] == ''
         assert json.loads(httpd.session_notes.path.read_text()) == {'schemaVersion': 1, 'notes': {}}
         assert (httpd.session_pins.path.read_bytes(), httpd.showcase.path.read_bytes(), httpd.bookmarks.path.read_bytes()) == before
 
@@ -165,7 +168,7 @@ class SessionNoteRoutes(unittest.TestCase):
         before = httpd.session_notes.path.read_bytes()
         def fail(*_):
             raise OSError('fixture write failure')
-        with mock.patch.object(httpd.session_notes, 'set_note', fail):
+        with mock.patch.object(httpd.session_notes, '_write', fail):
             assert request(pane, method='POST', data=note(text='lost'))[0] == 502
         assert httpd.session_notes.path.read_bytes() == before
         del httpd.session_notes
