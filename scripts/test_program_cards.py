@@ -170,6 +170,24 @@ def test_done_defaults_owed_none_and_full_requires_state():
         pc.replace_parts(parts(), result='Not yet stopped', by='C', at=AT, state_seen={'value': 'running'})
 
 
+def test_explicit_running_is_progress_and_inferred_running_still_refuses():
+    progress = pc.replace_parts(parts(), result='Still going.', state='running', by='Conductor -001', at=AT + 120)
+    assert progress['result']['state'] == 'running' and progress['result']['text'] == 'Still going.'
+    assert progress['owed']['items'] == []
+    note = pc.render_note(progress).replace(' · running', ' · Running')
+    assert '· Running' in note and pc.parse_note(note)['result']['state'] == 'running'
+    kept = pc.replace_parts(parts(result='Ask', state='halted', owed='Dan: answer — Which?'),
+                            result='Quota recovered.', state='running', by='C', at=AT + 180)
+    assert kept['result']['state'] == 'running' and kept['owed']['items'] == ['Dan: answer — Which?']
+    cleared = pc.replace_parts(kept, result='Quota recovered.', state='running', owed='none', by='C', at=AT + 181)
+    assert cleared['owed']['items'] == []
+    overridden = pc.replace_parts(parts(), result='Still going.', state='running', by='C', at=AT,
+                                 state_seen={'value': 'halted', 'question': 'Which?'})
+    assert overridden['result']['state'] == 'running' and overridden['owed']['items'] == []
+    with pytest.raises(ValueError, match='Result needs'):
+        pc.replace_parts(parts(), result='Not yet stopped', by='C', at=AT, state_seen={'value': 'running'})
+
+
 @pytest.mark.parametrize('key', ['purpose', 'result', 'owed'])
 def test_limits_per_part(key):
     def change(n):
@@ -230,6 +248,22 @@ def test_done_and_halted_outrank_liveness(live):
     kwargs = {'live': live, 'quiet_since': 0, 'sealed': False, 'mark': None}
     assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
     assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
+
+
+@pytest.mark.parametrize('live', [True, False, None])
+def test_current_running_result_is_progress_not_a_stop(live):
+    kwargs = {'live': live, 'quiet_since': 0, 'sealed': False, 'mark': None}
+    card = card_for_group(**parts(result='Still going.', state='running'))
+    assert pc.group(card, **kwargs) == ('running', 'running')
+    assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
+    assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
+    owed = card_for_group(**parts(result='Still going.', state='running', owed='Dan: review'))
+    assert pc.group(owed, **kwargs) == ('needs_you', 'owed')
+    assert pc.group(card, **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
+    assert pc.group(card, **{**kwargs, 'sealed': True}) == ('forgettable', 'sealed completed')
+    superseded = card_for_group(**parts(result='Still going.', state='running'), resumed_at=AT + 61)
+    assert pc.group(superseded, live=live, quiet_since=None, sealed=False, mark=None) == (
+        'running', 'resumed; previous Result superseded')
 
 
 def test_group_precedence_seal_owed_keep_question_and_no_card():

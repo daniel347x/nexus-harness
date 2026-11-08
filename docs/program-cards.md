@@ -27,7 +27,7 @@ The note's exact order and grammar (Result/Owed absent until first written):
 
 One paragraph, two at most.
 
-**Result** · YYYY-MM-DD HH:MM · writer · done|halted
+**Result** · YYYY-MM-DD HH:MM · writer · done|halted|running
 
 What came out and what it means for Dan.
 
@@ -43,7 +43,7 @@ above **700** characters and refuses above **1,400**, per supplied part. Reading
 never rejects a long/informal hand edit for that reason. Short paragraphs are
 the writing instruction, not a new paragraph-count gate. Stamps are **Eastern**.
 The reader excludes the footer even when Dan appends a reminder below it and
-accepts `Done`/`Halted` case variants. A part with damaged stamp syntax can be
+accepts `Done`/`Halted`/`Running` case variants. A part with damaged stamp syntax can be
 repaired by explicitly replacing that part through the door; no hand repair of
 the node is required, and its other well-formed parts are retained. The grammar
 is still the contract: arbitrary replacement of headings/stamps is not inferred
@@ -63,6 +63,8 @@ card = await cards.write(wf, '[ap:ABC123]', by='Conductor -002',
                          purpose='…', why='discovery')
 card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
                          result='…', state='halted', owed=['Dan: choose …'])  # full program
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
+                         result='…', state='running')  # full program, still going
 
 cached = cards.load('ABC123')  # local only, deep copy or None
 selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
@@ -81,8 +83,11 @@ or `[ap:CORE]`. Public pure helpers: `parse_note`, `render_note`, `replace_parts
 prose-only and is deliberately not added to the locked local schema.
 
 **Omission choices:** `None` means leave a part alone. `owed='none'` or `[]`
-explicitly clears it. A Result uses quick_state's `done|halted`; full programs
-provide `state`. A halt with a quick_state question pre-fills
+explicitly clears it. A bare Result infers quick_state's `done|halted`; a
+still-running quick program is not inferred into a Result. Full programs
+provide `state`: `done`, `halted`, or `running`. `running` is current progress,
+not a stop, and does not prefill a halt question. A halt with a quick_state
+question pre-fills
 `Dan: answer — ‹question›` unless Owed was supplied. Otherwise Result preserves
 seeded Owed, or writes `none` if Owed has never existed. A new card needs Purpose.
 The reason defaults to `revised` when the caller has no more specific word;
@@ -98,7 +103,7 @@ full without moving/replacing the card.
 ```text
 {schemaVersion: 1, core, root, card, title, kind: quick|full,
  purpose: {text, at, by, rev},
- result: {text, at, by, state: done|halted} | null,
+ result: {text, at, by, state: done|halted|running} | null,
  owed: {items, at, by} | null,
  state_seen: {value, question, at} | null,
  resumed_at, workflowy_modified, written_at, source: write|sync|fresh}
@@ -152,9 +157,12 @@ program missing its Result can still owe Dan something. Otherwise, in order:
 3. Owed has items: needs_you, even after a seal.
 4. Mark keep: needs_you / kept.
 5. Done with explicit Owed none, or a completed seal: forgettable.
-6. Otherwise unjudged.
+6. Current Result `running`: **running** (current progress, not a stop). Owed,
+   Keep and a completed seal still outrank it. A Result older than `resumed_at`
+   is still step 1.
+7. Otherwise unjudged.
 
-Liveness cannot overrule a current done/halted Result. `sealed` means a
+Liveness cannot overrule a current done/halted/running Result. `sealed` means a
 **completed** seal read from the existing local seal ledger. A seal does not
 short-circuit the no-current-Result/resume rule, Owed, halt or Keep.
 
@@ -218,7 +226,7 @@ seals. The popup reads on the existing sidebar's ten-second cycle.
 ## Locked CLI (implemented by piece B)
 
 ```text
-oc.sh card "[ap:ROOT]" [--purpose T | --result T [--owed T…|none] [--done|--halted]] [--show] [--json]
+oc.sh card "[ap:ROOT]" [--purpose T | --result T [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
 oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [--json]
 ```
 
@@ -228,7 +236,8 @@ same card. The Manager may update Owed on Dan's word through this same door.
 session environment, or `oc.sh card`); `--why T` names a Purpose revision's reason
 (default `revised`). Without a supplied part, the command opens/heals the card;
 `--show` prints it after a write and `--json` prints the shared projection.
-Quick Result state is inferred; full Result uses `--done|--halted`.
+Quick Result state is inferred (`done|halted` only). Full Result uses
+`--done`, `--halted` or `--running`. `--running` publishes current progress.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
 running inventory as liveness input. `--clear` with no cores selects only

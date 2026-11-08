@@ -61,6 +61,7 @@ def parser():
     state = p.add_mutually_exclusive_group()
     state.add_argument('--done', dest='state', action='store_const', const='done')
     state.add_argument('--halted', dest='state', action='store_const', const='halted')
+    state.add_argument('--running', dest='state', action='store_const', const='running')
     p.add_argument('--by', default=default_writer(), help='writer stamp (default: caller or oc.sh card)')
     p.add_argument('--why', default='revised', help='Purpose revision reason, e.g. steered or discovery')
     p.add_argument('--show', action='store_true', help='print the card after writing, or open/heal it')
