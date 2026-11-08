@@ -111,10 +111,10 @@ def socket_observation(handle, cap):
 #   id=observer-budget-real@consumer-observations,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Drives the unchanged map and socket consumers on real private adapters; only map launch is redirected to an inert admitted fixture job while durable status sentinel metadata and recovery remain real. Records expiry separately from semantic completion.,
+#   comment=Drives unchanged map and socket consumers on real private adapters; only launch redirects to an inert admitted job. Retains raw delegated status replies and one WSL cut clock so known-job expiry must actually cross drain rather than finish during slow pre-cut sentinel framing.,
 # ]
 class NativeConsumerObservations:
-    """Original consumer seams, not a second observer or semantic job implementation."""
+    """Original consumer seams and raw wire evidence, not another recovery or job implementation."""
     def __init__(self, handle):
         self.handle = handle
         self.case = ContextVar('native_consumer_case', default='unselected')
@@ -129,6 +129,21 @@ class NativeConsumerObservations:
             def __init__(self):
                 super().__init__()
                 self.case = owner.case.get()
+
+            async def _send_tool(self, family, arguments):
+                budget = I.current_observation_budget()
+                attempt = {'family': family, 'arguments': arguments, 'started': time.monotonic(),
+                           'deadline': budget.deadline if budget else None}
+                owner.rows[self.case]['wire_attempts'].append(attempt)
+                try:
+                    reply = await super()._send_tool(family, arguments)
+                    attempt['reply'] = I.as_dict(reply)
+                    return reply
+                except BaseException as error:
+                    attempt.update(error_type=type(error).__name__, transport_loss=I.transport_loss(error))
+                    raise
+                finally:
+                    attempt['completed'] = time.monotonic()
 
             async def call(self, family, verb, params=None, **kwargs):
                 row = owner.rows[self.case]
@@ -174,7 +189,7 @@ class NativeConsumerObservations:
 
     async def run_map(self, case, cap):
         token = self.case.set(case)
-        row = self.rows.setdefault(case, {'launches': 0, 'lines': [], 'attempts': [], '_ready': asyncio.Event()})
+        row = self.rows.setdefault(case, {'launches': 0, 'lines': [], 'attempts': [], 'wire_attempts': [], '_ready': asyncio.Event()})
         started = time.monotonic()
         prior = I.current_observation_budget()
         try:
@@ -187,11 +202,11 @@ class NativeConsumerObservations:
         finally:
             self.case.reset(token)
 
-    async def start(self):
-        """Reach real running-job and terminal/sentinel observations before the cut."""
+    async def start(self, cap=15.0):
+        """Reach the real status/sentinel prelude, retaining time for observation through drain."""
         for case in ('known-job', 'sentinel'):
-            self.rows[case] = {'launches': 0, 'lines': [], 'attempts': [], '_ready': asyncio.Event()}
-            self.tasks[case] = asyncio.create_task(self.run_map(case, 3.0))
+            self.rows[case] = {'launches': 0, 'lines': [], 'attempts': [], 'wire_attempts': [], '_ready': asyncio.Event()}
+            self.tasks[case] = asyncio.create_task(self.run_map(case, cap))
         for case, task in self.tasks.items():
             ready = asyncio.create_task(self.rows[case]['_ready'].wait())
             try:
@@ -252,7 +267,7 @@ class NativeConsumerObservations:
 
 
 def verify_native_consumer_extensions(record):
-    """Require actual completed SDK reopen and native consumer dispositions, not cap fiction."""
+    """Require completed SDK recovery and raw known-job rejection after the actual WSL cut witness."""
     complete = record['sdk_completion']
     row = complete['observation']
     assert row['outcome'] == 'returned' and row['context_restored']
@@ -279,6 +294,11 @@ def verify_native_consumer_extensions(record):
             assert 'still running detached' in text and 'do NOT re-fire' in text and 'FAILED' not in text
             assert any(json.loads(item.get('reply', '{}')).get('status') == 'running'
                        for item in data['attempts'] if item['verb'] == 'job.status')
+            assert any(item['started'] >= record['drain_observed_monotonic']
+                       and item['arguments']['verb'] == 'job.status'
+                       and I.tool_error(item.get('reply')).get('code') == 'restarting'
+                       for item in data['wire_attempts'])
+            assert all(item['started'] < item['deadline'] for item in data['wire_attempts'])
         elif case == 'sentinel':
             assert data['exit'] == 0 and 'job completed' in text and 'WARNING' in text and 'FAILED' not in text
             assert any(json.loads(item.get('reply', '{}')).get('status') == 'completed'
@@ -413,7 +433,8 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
     verify_native_observers(record)
     if framing == 'consumer-completion':
         for change in ('missing-reopen', 'late-attempt', 'new-key', 'wrong-successor', 'expiry-is-failure',
-                       'second-launch', 'sentinel-is-failure', 'pre-launch-refire', 'metadata-done', 'recheck-deadline'):
+                       'second-launch', 'sentinel-is-failure', 'pre-launch-refire', 'metadata-done', 'recheck-deadline',
+                       'no-drain-status', 'status-before-cut'):
             broken = deepcopy(record)
             extension = broken['consumer_extensions']
             complete = extension['sdk_completion']['observation']
@@ -435,8 +456,12 @@ def test_native_detector_keeps_timeout_and_finite_framing_distinct(framing):
                 extension['maps']['pre-launch']['launches'] = 1
             elif change == 'metadata-done':
                 extension['sockets']['metadata']['exit'] = 0
-            else:
+            elif change == 'recheck-deadline':
                 extension['sockets']['recheck']['rechecks'][0]['deadline'] += 1
+            elif change == 'no-drain-status':
+                extension['maps']['known-job']['wire_attempts'] = []
+            else:
+                extension['drain_observed_monotonic'] = 99.0
             with pytest.raises(AssertionError):
                 verify_native_observers(broken)
     if framing == 'late-session-rejection':
@@ -688,6 +713,8 @@ def consumer_extension_fixture():
                     'no launch occurred' if case == 'pre-launch' else
                     'WARNING job completed' if case == 'sentinel' else
                     'fixture-job still running detached; do NOT re-fire'],
+                'wire_attempts': [{'started': 1.5, 'deadline': 2.0, 'arguments': {'verb': 'job.status'},
+                                   'reply': I.error_result({'code': 'restarting'})}],
                 'attempts': [{'family': 'system', 'verb': 'job.status', 'started': 1.0, 'deadline': 2.0,
                               'reply': json.dumps({'status': 'completed' if case == 'sentinel' else 'running'})},
                              {'family': 'beacon', 'verb': 'resolve', 'started': 1.1, 'deadline': 2.0}]}
@@ -695,7 +722,7 @@ def consumer_extension_fixture():
               'context_restored': True, 'deadline': 2.0, 'attempts': [{
                   'started': 1.0, 'deadline': 2.0, 'arguments': {'verb': 'point.read'}}],
               'rechecks': [{'deadline': 2.0}]}
-    return {'sdk_completion': {'observation': {'outcome': 'returned', 'context_restored': True,
+    return {'drain_observed_monotonic': 1.4, 'sdk_completion': {'observation': {'outcome': 'returned', 'context_restored': True,
                     'value': answer, 'deadline': 90.0, 'attempts': attempts},
                 'expected_answer': answer, 'context_closed': True, 'before_generation': 1,
                 'after_generation': 2, 'identity': deepcopy(identity)}, 'successor': identity,
@@ -715,7 +742,8 @@ def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, reco
             async with oc_view.Workflowy(lightweight=True):
                 pass
             with NativeConsumerObservations('private-root') as owner:
-                await owner.start()
+                await owner.start(cap=3.0)
+                cut = time.monotonic()
                 state['consumer_draining'] = True
                 maps, sockets = await asyncio.gather(owner.finish(), asyncio.to_thread(owner.socket_cases))
             state['consumer_draining'] = False
@@ -726,7 +754,7 @@ def test_native_consumer_seams_delegate_private_adapter_frames(monkeypatch, reco
                 observation = await observe_recovery(None, 'private-root', 5.0, client=peer)
                 after = peer._session_generation
             result = consumer_extension_fixture()
-            result.update(maps=maps, sockets=sockets)
+            result.update(maps=maps, sockets=sockets, drain_observed_monotonic=cut)
             result['sdk_completion'].update(observation=observation, expected_answer=expected,
                 before_generation=before, after_generation=after, context_closed=peer._client is None)
             return verify_native_consumer_extensions(result)
