@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/subscriptions.schema.json",
+  "title": "Subscription account registry",
+  "description": "Account labels, settings and credential references for the built-in subscription providers; never credential values.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "accounts"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional editor schema location; ignored by the loader."
+    },
+    "schemaVersion": {
+      "const": 1,
+      "description": "Registry format version; version 1 is required."
+    },
+    "accounts": {
+      "type": "array",
+      "description": "Accounts in display order; may be empty.",
+      "items": {"$ref": "#/$defs/account"}
+    }
+  },
+  "$defs": {
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "label", "credentials"],
+      "properties": {
+        "provider": {
+          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter"],
+          "description": "A built-in adapter key."
+        },
+        "label": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "Display label, unique within its provider; never a path."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "False lists the account but never reads it."
+        },
+        "plan": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Optional display-only plan name."
+        },
+        "credentials": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Credential references; the first is primary, and later entries belong to the same account.",
+          "items": {
+            "oneOf": [
+              {"$ref": "#/$defs/enrolled"},
+              {"$ref": "#/$defs/opencode"}
+            ]
+          }
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "region": {},
+            "warn_below_usd": {}
+          },
+          "description": "Only settings declared for this provider."
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"provider": {"enum": ["claude", "chatgpt"]}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {
+                "minItems": 1,
+                "maxItems": 1,
+                "items": {"$ref": "#/$defs/enrolled"}
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"provider": {"const": "kimi"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {
+                "items": {"$ref": "#/$defs/kimiCredential"}
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "region": {
+                    "enum": ["global", "cn"],
+                    "default": "global",
+                    "description": "Kimi API region: global (api.kimi.ai) or cn (api.kimi.com)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"provider": {"const": "zai"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {"items": {"$ref": "#/$defs/zaiCredential"}},
+              "settings": {"type": "object", "additionalProperties": false}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"provider": {"const": "grok"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {"items": {"$ref": "#/$defs/grokCredential"}},
+              "settings": {"type": "object", "additionalProperties": false}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"provider": {"const": "openrouter"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {"items": {"$ref": "#/$defs/openrouterCredential"}},
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "warn_below_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 50,
+                    "description": "Warn when the remaining lifetime prepaid balance is below this many US dollars."
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "enrolled": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "const": "enrolled",
+          "description": "This label's binding in the provider's existing native enrolment registry."
+        }
+      }
+    },
+    "opencode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "integration"],
+      "properties": {
+        "kind": {
+          "const": "opencode",
+          "description": "A saved OpenCode credential reference, never its value."
+        },
+        "integration": {
+          "type": "string",
+          "description": "The adapter's OpenCode integration id."
+        },
+        "id": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Saved credential id; null or absent means the integration's active connection."
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional short display name for this credential."
+        }
+      }
+    },
+    "kimiCredential": {
+      "allOf": [
+        {"$ref": "#/$defs/opencode"},
+        {"properties": {"integration": {"const": "kimi-code-plan-global"}}}
+      ]
+    },
+    "zaiCredential": {
+      "allOf": [
+        {"$ref": "#/$defs/opencode"},
+        {"properties": {"integration": {"const": "zai-coding-plan"}}}
+      ]
+    },
+    "grokCredential": {
+      "allOf": [
+        {"$ref": "#/$defs/opencode"},
+        {"properties": {"integration": {"const": "xai"}}}
+      ]
+    },
+    "openrouterCredential": {
+      "allOf": [
+        {"$ref": "#/$defs/opencode"},
+        {"properties": {"integration": {"const": "openrouter"}}}
+      ]
+    }
+  }
+}

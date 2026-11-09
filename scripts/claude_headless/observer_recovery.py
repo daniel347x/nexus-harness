@@ -93,10 +93,14 @@ def _route(value):
 
 
 async def resolve_current_conductor(program):
-    """Use the shared extant registry binding without blocking the host's event loop."""
-    from oc_common import current_conductor
+    """Use the shared extant registry binding without blocking the host's event loop.
+
+    The host runs on a stdlib-only python3 (claude_host.sh), so every Workflowy call it makes goes
+    through the stdlib WorkflowyHTTP client, never the FastMCP/SDK one (``fastmcp`` is not there).
+    """
+    from oc_common import WorkflowyHTTP, current_conductor
     # current_conductor includes synchronous backend inventory calls after its Workflowy read.
-    return await asyncio.to_thread(lambda: asyncio.run(current_conductor(program)))
+    return await asyncio.to_thread(lambda: asyncio.run(current_conductor(program, workflowy=WorkflowyHTTP)))
 
 
 class PublicationError(RuntimeError):
@@ -144,6 +148,17 @@ async def read_page(workflowy, handle):
     raise RuntimeError('Workflowy read was not an exact live note (archives are not publication confirmation)')
 
 
+async def index_parent(workflowy):
+    """Where a master index is captured: the newest Manager-Session-NNN Dock (oc_common.newest_session_row, the
+    rule verify_manager_session uses), from the cache-only child inventory. Never the Manager Sessions root itself."""
+    from oc_common import cached_children, newest_session_row
+    _, rows = await cached_children(workflowy, MANAGER_DOCK)
+    found = newest_session_row(rows)
+    if not found or not found[1].get('uuid'):
+        raise RuntimeError('no Manager-Session-NNN Dock found; the index is never captured into the Manager Sessions root')
+    return found[1]['uuid']
+
+
 async def create_page(workflowy, page, note):
     """Explicit retained AP-ID, not an invented caller-UUID/idempotency guarantee."""
     reply = _reply(await workflowy.call('anchor', 'point.capture', {
@@ -165,8 +180,8 @@ async def update_page(workflowy, page, note):
 @asynccontextmanager
 async def _client(injected):
     if injected is None:
-        from oc_common import Workflowy
-        injected = Workflowy()
+        from oc_common import WorkflowyHTTP  # stdlib only: the host's python3 has no fastmcp
+        injected = WorkflowyHTTP()
     elif callable(injected) and not hasattr(injected, 'call'):
         injected = injected()
     if hasattr(injected, '__aenter__'):
@@ -472,6 +487,9 @@ class ObserverRecovery:
                 self._patch_page(operation_id, key, problem=CAPTURE_LIMITATION)
                 return
             else:
+                if str(page['parent']).startswith(MANAGER_DOCK):
+                    # The Manager Sessions root holds permanent pages only, never an automatic capture.
+                    page = self._patch_page(operation_id, key, parent=await index_parent(workflowy))['pages'][key]
                 self._patch_page(operation_id, key, create_state='issued', create_intended_hash=_digest(body),
                                  create_intended_at=self.clock(), problem='Capture issued; exact content readback pending.')
                 await create_page(workflowy, page, body)
@@ -602,6 +620,10 @@ class ObserverRecovery:
         route_problem = next((route.get('problem') for route in record['routes'].values() if route.get('problem')), None)
         if route_problem:
             lines.append('Routing obstacle: ' + notice_value(route_problem))
+        if record.get('conductor_notices'):
+            lines.append(f"Each affected program's current Conductor ({len(record['conductor_notices'])}) gets its own "
+                         'notice from the host, once, and re-arms its own waits; `--status` shows each delivery. '
+                         'Yours: Manager, standalone and unresolved waits, and any program notice not sent.')
         rows = record['observations']
         lines.append(f"Observers: {len(rows)}; stopped/detached: {sum(row.get('status') in ('stopped', 'detached') for row in rows)}; "
                      f"failed/uncertain: {sum(row.get('status') in ('stop_failed', 'stop_uncertain', 'stop_intended') for row in rows)}; "

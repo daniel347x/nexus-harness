@@ -308,7 +308,7 @@ def test_default_cli_includes_openrouter_text_and_json_additively(tmp_path, monk
     monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert set(data) == {"claude", "chatgpt", "claude_frame_line", "openrouter"}
+    assert set(data) == {"claude", "claude_accounts", "chatgpt", "claude_frame_line", "openrouter"}
     assert data["openrouter"]["provider_data"]["credits_endpoint"] == "ok"
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out

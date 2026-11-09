@@ -239,7 +239,9 @@ independent. Unknown stays query-only/reconcilable. Full restart is available ev
 current default, because other logins may still have running processes; historical zero-spawn
 receipts from the older UI remain history only. Manager readiness and notice delivery have their own states.
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
-deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
+deadlines do not pin the old login. Once the switch reaches its destination, the host tells each affected
+program's current Conductor once which waits ended, and it re-arms its own (never a Manager; the Manager's
+index keeps its own, standalone and unresolved waits). Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
 A host crash in the sub-second window before an observer retirement's intentional-close reason
 commits can bring a Conductor back for one small recovery turn; it creates no second writer and
@@ -289,7 +291,13 @@ that the old host was never signalled or replaced.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
 (for example, `third`). This resolves the actual enrolled login, reads its own weekly/model-specific
-quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
+quota and labels it; no ChatGPT/Codex read is made. Plain and named calls also return every enrolled
+Claude account in `claude_accounts`, in enrolment order, while the legacy `claude` reading stays the
+selected or named one. A login due for renewal gets one detached native zero-turn `/context` renewal
+per account: the call returns immediately with that account's last-good reading marked stale and its
+true age, or `not available yet — refresh triggered; retry in about a minute` with `retry_at`.
+`--refresh` remains the deliberate synchronous renewal; `--refresh-only` remains a forced, wholly
+non-renewing read for automatic callers. Unknown room stays unknown.
 
 For a deliberate full restart, keep the affected program/current-Conductor and in-flight/wait list in its
 ordinary session record, then queue this as the **last action of the turn**. The current host's full
@@ -301,9 +309,9 @@ bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MAN
 
 The current observer-aware host retains a master recovery index and one report per affected program,
 including nested helpers and immediate parents. Workflowy publication and missing Manager/notice delivery
-never hold switching. After verified service recovery, one durable notice is eligible for the current Manager;
-it resolves current Conductors on either backend, reconciles real results and re-arms wanted waits rather
-than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
+never hold switching. After verified service recovery, one durable notice is eligible for the current Manager,
+and each affected program's current Conductor (either backend) gets its own notice from the host, once, and
+re-arms its own wanted waits; the Manager reconciles what is left rather than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
 Publication-uncertain capture is retained locally and reconciled by its stable AP-ID, never duplicated.
 The exact host API and native no-wake boundary are in `claude-headless-host.md`.
 

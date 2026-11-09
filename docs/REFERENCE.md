@@ -25,6 +25,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
   (`--check` checks the candidate config only). What it does: `docs/server-lifecycle.md`.
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
+- **Strands:** a config reload or an OpenCode restart ends background shells (a Conductor's `oc_seat wait`, a test
+  run) without waking their idle owners. `bash scripts/oc.sh strands` lists them (read-only); `--wake` notifies each
+  owner once; `restart_oc_server.sh` sweeps after every reload and restart, and `--install` adds the every-2-minute
+  timer (`--status`). Why and how: `docs/server-lifecycle.md` § Background shells across reloads and restarts.
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
 - **ChatGPT accounts:** `bash scripts/oc.sh chatgpt_accounts use LABEL` selects a label mapped in
@@ -36,6 +40,13 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 - **Subscription quota:** `bash scripts/oc.sh usage` prints Claude Max and ChatGPT, then Kimi Code's five-hour/monthly
   windows and z.ai's five-hour/weekly credit windows. Use `--provider kimi` or `--provider zai` for one; `--json`
   adds `kimi` and `zai` readings without changing the existing keys. Both use the active OpenCode credential in memory.
+- **Grok subscription quota:** plain `bash scripts/oc.sh usage` also shows Grok's account-wide weekly pool,
+  or focus it with `--provider grok`; `--json` adds the normalized `grok` reading. The meter uses whole points,
+  rounded up, and resets at the billing period end. At 100% Grok refuses (overage off); no overage balance is shown.
+  The reader uses the active xAI subscription OAuth, not the metered API key. When that key is active, the sole
+  saved subscription is still readable and marked inactive. Expired or rejected tokens show an auth-needed or
+  stale reading: OpenCode refreshes it on its next Grok call. Usage never refreshes or activates a credential
+  and never makes a model call. This replaces the scratch `grok-sub/grok_check.py billing` reader.
 - **OpenRouter prepaid credit:** plain `oc.sh usage` also prints the lifetime balance remaining of total credit and
   current-key usage, or use `oc.sh usage --provider openrouter`; `--json` adds the normalized `openrouter` reading.
   The balance is `total_credits - total_usage`, never resets, and warns below $50 by default; a configured key limit

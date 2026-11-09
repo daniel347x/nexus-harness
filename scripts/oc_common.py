@@ -226,8 +226,13 @@ def match_session_id(handle: str, ids: list[str], fuzzy: bool = True) -> tuple[s
 def resolve_session_id(handle: str, sessions: list[dict] | None = None, fuzzy: bool = True) -> dict:
     """The ONE resolver for an OpenCode session id typed by a person or an agent → the session dict. See the rules
     above. Prints `↻ session id corrected: X → Y` when it fixes a near miss; raises SystemExit (with the closest
-    sessions) when it cannot resolve."""
-    sessions = sessions if sessions is not None else oc_sessions()
+    sessions, or the server's address when it cannot be listed) when it cannot resolve."""
+    if sessions is None:
+        try:
+            sessions = oc_sessions()
+        except OSError as e:  # refused, unreachable or timed out (URLError is an OSError): one line, never a traceback
+            raise SystemExit(f"❌ OpenCode is not reachable at {OPENCODE_BASE} "
+                             f"({getattr(e, 'reason', None) or e}), so '{handle}' cannot be resolved") from None
     by_id = {s.get("id"): s for s in sessions if s.get("id")}
     sid, how, near = match_session_id(handle, list(by_id), fuzzy=fuzzy)
     if sid:
@@ -884,12 +889,12 @@ async def cached_note(wf: Workflowy, handle: str) -> tuple[str, str]:
     return root.get("name") or "", root.get("note") or ""
 
 
-async def current_conductor(program: str) -> tuple[str, int] | None:
+async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
     """(id, number) of the program's CURRENT conductor session: the newest registry row whose session is live
     (an OpenCode `ses_…` on the server, or a Claude `cc-…` the host knows; the rule oc_steer and oc_self_resume use).
     Lets a seat be stamped with the conductor that started it without the conductor knowing its own id ([ap:HXRRRB]).
-    None when no row is live."""
-    async with Workflowy() as wf:
+    None when no row is live. `workflowy` is the client class: the stdlib-only Claude host passes WorkflowyHTTP."""
+    async with (workflowy or Workflowy)() as wf:
         _, note = await wf.read_note(program)
     row = newest_live_row(registry_rows(note), sessions_by_id(), claude_live=claude_live_checker())
     if not row:

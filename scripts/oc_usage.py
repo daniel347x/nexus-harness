@@ -16,15 +16,19 @@ Spends no model quota on any provider:
     reading names the account it belongs to (label, epoch and a stable login identity, never the token).
     Extra usage keeps its enabled/disabled state, provider minor-unit monthly limit and spend, and cap headroom.
     The monthly spending allowance is NOT a prepaid balance; an unreported balance stays unknown ([ap:6932VR]).
-    `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
-    never touching ChatGPT — so the Manager can compare enrolled accounts' room before a deliberate switch.
+    `--account ‹label›` reads that named account for the legacy `claude` value — resolved against the live native
+    logins, never selecting it, never touching ChatGPT. Plain and named CLI calls also list every enrolled Claude
+    account in enrolment order under `claude_accounts`; the selected-for-new-work account is marked. A due login gets
+    one detached native renewal per account, while the caller returns at once with its stale last-good reading or
+    "not available yet — refresh triggered; retry in about a minute" and `retry_at`.
     All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
     1h, an interprocess lock and persistent 429 Retry-After/backoff (shared across readers per account/endpoint).
     Primary quota is read first; its 429 stops all GETs, while a secondary banked-only 429 never hides healthy quota.
     --refresh deliberately renews an expired/near-expiry login through that account's own native Claude Code
     /context command (no model turn, hooks, user plugins, MCP or saved session), then reads both endpoints.
-    --refresh-only asks for the readings without starting Claude; automatic callers use it instead. The existing
-    30s request minimum remains, except after a renewal/local-auth recovery; provider backoff always wins.
+    --refresh-only asks for every reading without starting Claude or triggering a background renewal; automatic
+    callers keep that non-renewing contract. The existing 30s request minimum remains, except after a
+    renewal/local-auth recovery; provider backoff always wins.
     A failed refresh keeps last-good windows explicitly
     historical with their original observed_at/age_seconds; it never restamps old quota as current.
     If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
@@ -78,6 +82,7 @@ when that reading succeeded and 1 when it did not. Study: [ap:K39RWO].
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import copy
 import hashlib
@@ -91,6 +96,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -111,7 +117,7 @@ import oc_usage_api  # the explicit API-key provider registry, credential select
 import oc_usage_kimi  # noqa: F401
 import oc_usage_zai  # noqa: F401
 # Wave-2 registration slots (replace the marker with the import; separate lines keep their merges independent):
-# P5: import oc_usage_grok  # noqa: F401
+import oc_usage_grok  # noqa: F401
 import oc_usage_openrouter  # noqa: F401
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
@@ -130,6 +136,9 @@ CLAUDE_CACHE_DIR = CHATGPT_CACHE.parent / "claude-usage"
 CLAUDE_TTL = 120
 CLAUDE_BANKED_TTL = 3600
 CLAUDE_MIN_GAP = 30
+CLAUDE_RENEWAL_TTL = 180  # longer than lock wait + native renewal + both endpoint reads
+CLAUDE_RENEWAL_RETRY = 60
+CLAUDE_RENEWAL_MESSAGE = "not available yet — refresh triggered; retry in about a minute"
 _CLAUDE_CACHE_DEFAULT = object()
 
 Fetch = Callable[[str, dict], Any]  # (url, headers) -> parsed JSON; raises on failure
@@ -613,6 +622,30 @@ def _shared_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str 
         return _claude_cached_snapshot(state, summary, now)
 
 
+def _claude_renewal_cached_snapshot(selected: dict, path: Path, directory: Path, now: float) -> dict | None:
+    """While our detached renewal is claimed, serve its account's atomic last-good state without its flock.
+
+    The marker is only an admission hint: quota figures still come from the identity-keyed snapshot, with their
+    original observation time. No cache means no reading yet; the census supplies the exact pending message."""
+    identity = str(selected.get("identity") or ("folder:" + str(path.resolve().parent)))
+    key = hashlib.sha256(identity.encode()).hexdigest()
+    try:
+        marker = json.loads((CLAUDE_CACHE_DIR / (key + ".renewal.json")).read_text())
+        if not (isinstance(marker, dict) and isinstance(marker.get("expires_at"), (int, float))
+                and marker["expires_at"] > now):
+            return None
+    except (OSError, ValueError):
+        return None
+    state = {}
+    try:
+        candidate = json.loads((Path(directory) / (key + ".json")).read_text())
+        if isinstance(candidate, dict) and candidate.get("identity") == identity:
+            state = candidate
+    except (OSError, ValueError):
+        pass
+    return _claude_cached_snapshot(state, oc_backend.account_summary(selected), now)
+
+
 def claude_cli_version(versions: Path = CLAUDE_VERSIONS) -> str:
     """The newest installed Claude Code version (its folder name), else a known-good one."""
     try:
@@ -809,27 +842,223 @@ def claude_frame_line(rows: list[dict] | None = None, account: dict | None = Non
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve one named Claude login without selection/GPT reads and reuse its shared cache/backoff; force only shortens read TTL, explicit renew alone invokes native /context. Failed or missing renewal is account-named needs login, and fallback frames belong only to that account.,
+#   comment=Resolve one named Claude login without selection/GPT reads and reuse its shared cache/backoff; force only shortens read TTL, explicit renew alone invokes native /context. A fresh detached marker serves atomic last-good without waiting on the flock. Failed or missing renewal is account-named needs login, fallback frames stay account-bound, and the census may request the resolved account for its claim.,
 # ]
 def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None,
                   cli_version: str | None = None, rows: list[dict] | None = None, *,
-                  force: bool = False, renew: bool = False) -> tuple[dict, str | None]:
+                  force: bool = False, renew: bool = False,
+                  return_account: bool = False) -> tuple[dict, str | None] | tuple[dict, str | None, dict | None]:
     """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
 
     The label is resolved against the live native logins, then `claude_usage` reads that account's own login folder
     through the shared snapshot/backoff; only that account's host frames can stand in for it. Nothing about the
-    selection, the registry or ChatGPT is touched. An unavailable label is a failed reading whose error says why."""
+    selection, the registry or ChatGPT is touched. An unavailable label is a failed reading whose error says why.
+    ``return_account`` is additive for the all-account census: return a third item, the resolved account or None."""
     try:
         account = oc_backend.account_for_label(label)
     except oc_backend.SeatError as e:
         if 'no enrolled native Max login currently holds' in str(e):
-            return {'ok': False, 'needs_login': True, 'local_auth_error': True,
-                    'error': f'Claude account {label} needs login: no usable enrolled native login',
-                    'account': {'label': label, 'epoch': None, 'identity': None}}, None
-        return {"ok": False, "error": str(e), "account": {"label": label, "epoch": None, "identity": None}}, None
-    reading = claude_usage(fetch, now=now, cli_version=cli_version, account=account, force=force, renew=renew)
+            result = ({'ok': False, 'needs_login': True, 'local_auth_error': True,
+                       'error': f'Claude account {label} needs login: no usable enrolled native login',
+                       'account': {'label': label, 'epoch': None, 'identity': None}}, None)
+        else:
+            result = ({"ok": False, "error": str(e),
+                       "account": {"label": label, "epoch": None, "identity": None}}, None)
+        return (*result, None) if return_account else result
+    pending = None
+    if fetch is http_json and not renew:
+        try:
+            path = oc_backend.credentials_path(account)
+            pending = _claude_renewal_cached_snapshot(account, path, CLAUDE_CACHE_DIR,
+                                                       time.time() if now is None else now)
+        except Exception:
+            pending = None
+    reading = (pending if pending is not None else
+               claude_usage(fetch, now=now, cli_version=cli_version, account=account, force=force, renew=renew))
     frame = None if reading.get("ok") else claude_frame_line(rows=rows, account=account)
-    return reading, frame
+    return (reading, frame, account) if return_account else (reading, frame)
+
+
+# @beacon[
+#   id=oc-usage@trigger_claude_renewal,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Start the existing native --refresh worker detached for one due Claude login, never a model turn or selection. A per-identity expiring marker and nonblocking lock deduplicate concurrent callers; the caller keeps stale last-good or the exact pending message, provider backoff wins, and worker output stays off the terminal.,
+# ]
+def trigger_claude_renewal(account: dict, reading: dict, now: float | None = None,
+                           spawn=subprocess.Popen) -> dict | None:
+    """Claim one detached ``oc_usage.py --account LABEL --refresh --json`` for a due login.
+
+    The claim is independent of the reading's freshness because a valid token can be inside its five-minute
+    renewal window. The marker outlives the caller and expires after the whole native-plus-read worst case, so a
+    dead worker cannot suppress later attempts forever. No exception text or credential enters the marker."""
+    now = time.time() if now is None else now
+    retry_at = reading.get("retry_at")
+    if isinstance(retry_at, (int, float)) and retry_at > now:
+        return None  # the shared provider backoff also suppresses deliberate native renewal
+    try:
+        path = oc_backend.credentials_path(account)
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
+        expires = oauth.get("expiresAt")
+        due = isinstance(expires, (int, float)) and expires / 1000 <= now + 300
+        if not due or not isinstance(oauth.get("refreshToken"), str) or not oauth["refreshToken"].strip():
+            return None
+        identity = str(account.get("identity") or ("folder:" + str(path.resolve().parent)))
+        key = hashlib.sha256(identity.encode()).hexdigest()
+        label = account.get("label") or "default"
+    except Exception:
+        return None  # the ordinary reading already reports missing/unusable local auth without diagnostics
+
+    directory = CLAUDE_CACHE_DIR
+    marker = directory / (key + ".renewal.json")
+    lock_path = directory / (key + ".renewal.lock")
+    owner = None
+    try:
+        import fcntl
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Another caller is claiming or finishing the same account; never wait for its renewal.
+                return {"status": "in_flight", "retry_at": now + CLAUDE_RENEWAL_RETRY}
+            try:
+                try:
+                    current = json.loads(marker.read_text())
+                    if (isinstance(current, dict) and isinstance(current.get("expires_at"), (int, float))
+                            and current["expires_at"] > now):
+                        retry = current.get("retry_at")
+                        if not isinstance(retry, (int, float)) or retry <= now:
+                            retry = current["expires_at"]
+                        return {"status": "in_flight", "retry_at": retry}
+                except (OSError, ValueError):
+                    pass
+                owner = uuid.uuid4().hex
+                claim = {"schemaVersion": 1, "owner": owner, "label": label,
+                         "started_at": now, "expires_at": now + CLAUDE_RENEWAL_TTL,
+                         "retry_at": now + CLAUDE_RENEWAL_RETRY}
+                _atomic_private(marker, (json.dumps(claim) + "\n").encode())
+                env = os.environ.copy()
+                env.update(OC_USAGE_RENEWAL_WORKER=owner, OC_USAGE_RENEWAL_CACHE_KEY=key)
+                spawn([sys.executable, str(Path(__file__).resolve()), "--account", label, "--refresh", "--json"],
+                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      env=env, cwd=str(Path(__file__).resolve().parent), start_new_session=True, close_fds=True)
+                return {"status": "started", "retry_at": claim["retry_at"]}
+            except Exception as error:
+                if owner is not None:
+                    try:
+                        current = json.loads(marker.read_text())
+                        if isinstance(current, dict) and current.get("owner") == owner:
+                            marker.unlink()
+                    except (OSError, ValueError):
+                        pass
+                return {"status": "failed", "retry_at": None,
+                        "error": "could not start background Claude renewal (" + type(error).__name__ + ")"}
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except Exception as error:
+        return {"status": "failed", "retry_at": None,
+                "error": "could not claim background Claude renewal (" + type(error).__name__ + ")"}
+
+
+def _clear_claude_renewal(key: str, owner: str) -> None:
+    """Finish only this worker's own claim; a crashed worker's marker is left to its TTL."""
+    if not re.fullmatch(r"[0-9a-f]{64}", key or "") or not owner:
+        return
+    marker = CLAUDE_CACHE_DIR / (key + ".renewal.json")
+    lock_path = CLAUDE_CACHE_DIR / (key + ".renewal.lock")
+    try:
+        import fcntl
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            try:
+                current = json.loads(marker.read_text())
+                if isinstance(current, dict) and current.get("owner") == owner:
+                    marker.unlink()
+            except (OSError, ValueError):
+                pass
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+# @beacon[
+#   id=oc-usage@claude_account_census,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Read every enrolled Claude account in registry order through account_usage and the shared identity caches, reusing the legacy primary reading. Mark the actual new-work selection; for each due login trigger one detached renewal outside claude_usage, then return the locked ok/stale/refresh_triggered/auth_needed/rate_limited/unavailable status with retry_at and account-bound readings.,
+# ]
+def claude_account_census(primary_reading: dict, primary_frame: str | None = None,
+                          primary_label: str | None = None, read_options: dict | None = None,
+                          allow_renewal: bool = True, skip_renewal_label: str | None = None,
+                          now: float | None = None) -> list[dict]:
+    """The CLI's all-Claude-account view; the existing selected/named ``claude`` reading stays untouched.
+
+    ``read_options`` may contain ``force`` but ``renew`` is deliberately stripped: only the primary legacy read may
+    be synchronous. Every other due account is renewed through ``trigger_claude_renewal`` instead."""
+    from claude_headless import accounts as native_accounts
+    now = time.time() if now is None else now
+    labels = [label for label in native_accounts.account_labels() if isinstance(label, str) and label]
+    try:
+        selected = oc_backend.selected_account()
+    except Exception:
+        selected = {}
+    selected_label = selected.get("label")
+    primary_account = primary_reading.get("account") if isinstance(primary_reading.get("account"), dict) else {}
+    primary_label = primary_label or primary_account.get("label") or selected_label
+    options = dict(read_options or {})
+    options.pop("renew", None)
+    rows = []
+    for label in labels:
+        account = None
+        frame = None
+        try:
+            if label == primary_label and primary_account.get("label") == label:
+                reading = primary_reading
+                frame = primary_frame
+                try:
+                    account = selected if selected_label == label else oc_backend.account_for_label(label)
+                except Exception:
+                    account = None
+            else:
+                reading, frame, account = account_usage(label, return_account=True, **options)
+        except Exception as error:
+            reading = {"ok": False, "error": f"Claude account {label} reading unavailable ({type(error).__name__})",
+                       "account": {"label": label, "epoch": None, "identity": None}}
+        projected = copy.deepcopy(reading)
+        retry_at = projected.get("retry_at")
+        status = ("auth_needed" if projected.get("needs_login") else
+                  "rate_limited" if projected.get("rate_limited") or
+                  (isinstance(retry_at, (int, float)) and retry_at > now) else
+                  "ok" if projected.get("ok") and not projected.get("stale") else
+                  "stale" if projected.get("stale") else "unavailable")
+        row = {"label": label, "selected": label == selected_label if selected_label else False,
+               "status": status, "retry_at": retry_at, "reading": projected,
+               "frame_line": frame}
+        if allow_renewal and label != skip_renewal_label and account is not None:
+            renewal = trigger_claude_renewal(account, projected, now=now)
+            if renewal and renewal.get("status") in {"started", "in_flight"}:
+                row.update(status="refresh_triggered", retry_at=renewal["retry_at"], renewal=renewal,
+                           message=CLAUDE_RENEWAL_MESSAGE)
+                projected["refresh_triggered"] = True
+                projected["retry_at"] = renewal["retry_at"]
+                if not projected.get("windows"):
+                    projected.update(status="refresh_triggered", error=CLAUDE_RENEWAL_MESSAGE,
+                                     message=CLAUDE_RENEWAL_MESSAGE)
+                else:
+                    projected["note"] = "Claude login renewal is in flight."
+            elif renewal and renewal.get("status") == "failed":
+                row["renewal"] = renewal
+                projected["renewal_error"] = renewal["error"]
+                projected["note"] = renewal["error"]
+        rows.append(row)
+    return rows
 
 
 # ------------------------------------------------------------------------------------ ChatGPT plan
@@ -1216,6 +1445,17 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
     return lines
 
 
+def render_claude_account_census(rows: list[dict]) -> list[str]:
+    """One ordinary Claude block per enrolled account; only the true new-work selection is marked."""
+    lines = []
+    for row in rows:
+        block = render(row.get("reading") or {}, None, row.get("frame_line"))
+        if block and row.get("selected"):
+            block[0] += " · selected for new work"
+        lines.extend(block)
+    return lines
+
+
 def _list_accounts(json_output: bool) -> int:
     """`--provider chatgpt --list-accounts`: the configured entries and OpenCode's live active ID/label; no quota read."""
     try:
@@ -1237,7 +1477,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: Claude/ChatGPT flags, JSON keys and exit behavior stay compatible while registered API-key providers add focused/default reads and additive JSON keys. --refresh deliberately renews only a due Claude login; --refresh-only is its non-renewing force read. API-key readers share normalized stale/backoff and credential-safe rendering.,
+#   comment=Subscription quota CLI: legacy Claude/ChatGPT readings and flags stay compatible while every enrolled Claude account appears under claude_accounts and registered subscription providers (including Grok OAuth) add focused/default reads and additive JSON keys. Due Claude logins renew in detached oc_usage.py workers; --refresh keeps deliberate synchronous renewal and --refresh-only stays non-renewing. Default text is Claude census, ChatGPT, then registered providers; any ok reading admits exit 0.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -1251,18 +1491,33 @@ def main(argv: list[str] | None = None) -> int:
                          "with --account it says which kind of account the label names")
     ap.add_argument("--account", metavar="LABEL",
                     help="read this account explicitly: any enrolled Claude label by default, a configured ChatGPT "
-                         "account with --provider chatgpt, or `main` with --provider kimi/zai; nothing is switched")
+                         "account with --provider chatgpt, or `main` with --provider kimi/zai/grok; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
     ap.add_argument("--refresh", action="store_true", help="deliberately renew a due Claude login with native /context and refresh quota/banked resets; never bypasses provider backoff")
-    ap.add_argument("--refresh-only", action="store_true", help="refresh Claude readings (30s minimum) without starting Claude or renewing its login; for automatic readers")
+    ap.add_argument("--refresh-only", action="store_true", help="refresh every Claude reading (30s minimum) without starting Claude, renewing its login, or triggering a background renewal; for automatic readers")
     ap.add_argument("--refresh-codex", action="store_true",
                     help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
     args = ap.parse_args(argv)
+    renewal_owner = os.environ.get("OC_USAGE_RENEWAL_WORKER")
+    renewal_key = os.environ.get("OC_USAGE_RENEWAL_CACHE_KEY", "")
+    if renewal_owner and renewal_key:
+        atexit.register(_clear_claude_renewal, renewal_key, renewal_owner)
     claude_options = ({'force': True, **({'renew': True} if args.refresh else {})}
                       if args.refresh or args.refresh_only else {})
+
+    def census(primary, frame):
+        if renewal_owner:
+            return None, None  # the detached worker performs only its one legacy named read
+        try:
+            skip = (args.account or ((primary.get("account") or {}).get("label"))) if args.refresh else None
+            return (claude_account_census(primary, frame, args.account, claude_options,
+                                          allow_renewal=not args.refresh_only, skip_renewal_label=skip), None)
+        except Exception as error:
+            return [], "could not enumerate Claude accounts (" + type(error).__name__ + ")"
+
     if args.list_accounts:
         if args.provider != "chatgpt":
             ap.error("--list-accounts needs --provider chatgpt")
@@ -1290,25 +1545,64 @@ def main(argv: list[str] | None = None) -> int:
         if args.account is not None:
             claude, frame = account_usage(args.account, **claude_options)
         else:
-            claude = claude_usage(**claude_options)
+            claude = None
+            if not args.refresh:
+                try:
+                    selected = oc_backend.selected_account()
+                    claude = _claude_renewal_cached_snapshot(
+                        selected, oc_backend.credentials_path(selected), CLAUDE_CACHE_DIR, time.time())
+                except Exception:
+                    claude = None
+            if claude is None:
+                claude = claude_usage(**claude_options)
             frame = None if claude.get("ok") else claude_frame_line()
+        accounts, accounts_error = census(claude, frame)
         if args.json:
             payload = {"claude": claude, "chatgpt": None, "claude_frame_line": frame}
+            if accounts is not None:
+                payload["claude_accounts"] = accounts
+            if accounts_error:
+                payload["claude_accounts_error"] = accounts_error
             if args.account is not None:
                 payload["account_requested"] = args.account
             print(json.dumps(payload, indent=1))
         else:
-            print("\n".join(render(claude, None, frame)))
+            lines = render_claude_account_census(accounts) if accounts else render(claude, None, frame)
+            if accounts_error:
+                lines.append("   " + accounts_error)
+            print("\n".join(lines))
         return 0 if claude.get("ok") else 1
-    claude, chatgpt = claude_usage(**claude_options), chatgpt_account_usage(force_refresh=args.refresh_codex)
+    claude = None
+    if not args.refresh:
+        try:
+            selected = oc_backend.selected_account()
+            claude = _claude_renewal_cached_snapshot(
+                selected, oc_backend.credentials_path(selected), CLAUDE_CACHE_DIR, time.time())
+        except Exception:
+            claude = None
+    if claude is None:
+        claude = claude_usage(**claude_options)
+    chatgpt = chatgpt_account_usage(force_refresh=args.refresh_codex)
     api_readings = oc_usage_api.read_all()
     frame = None if claude.get("ok") else claude_frame_line()
+    accounts, accounts_error = census(claude, frame)
     if args.json:
-        print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame,
-                          **api_readings}, indent=1))
+        payload = {"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}
+        if accounts is not None:
+            payload["claude_accounts"] = accounts
+        if accounts_error:
+            payload["claude_accounts_error"] = accounts_error
+        payload.update(api_readings)
+        print(json.dumps(payload, indent=1))
     else:
-        print("\n".join(render(claude, chatgpt, frame, api_readings)))
-    return 0 if claude.get("ok") or chatgpt.get("ok") or any(r.get("ok") for r in api_readings.values()) else 1
+        claude_lines = render_claude_account_census(accounts) if accounts else render(claude, None, frame)
+        if accounts_error:
+            claude_lines.append("   " + accounts_error)
+        api_lines = render(None, None, api_readings=api_readings)
+        print("\n".join(claude_lines + render_chatgpt(chatgpt) + api_lines))
+    any_claude_ok = any((row.get("reading") or {}).get("ok") for row in accounts or [])
+    return 0 if (claude.get("ok") or chatgpt.get("ok") or any_claude_ok
+                 or any(r.get("ok") for r in api_readings.values())) else 1
 
 
 if __name__ == "__main__":

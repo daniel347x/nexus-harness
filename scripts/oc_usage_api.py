@@ -254,7 +254,7 @@ def _locked(path: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ProviderError("another API-key usage reader is still in progress") from None
+                    raise ProviderError("another subscription usage reader is still in progress") from None
                 time.sleep(0.05)
         yield
 
@@ -333,15 +333,18 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 #   id=oc-usage-api@read_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve one registered provider's active or credential_id-selected key, serialize same-account reads, honor fresh-cache and persisted 429 Retry-After/backoff, allow a declared composite-fetch/empty-reading adapter, emit the locked normalized contract, and retain only identity-matched last-good readings with true age and explicit status on failure.,
+#   comment=Dispatch an explicit provider reader (Grok OAuth spec['read']) when registered; otherwise resolve active or credential_id-selected API keys, serialize same-account reads, honor fresh-cache and persisted 429 Retry-After/backoff, allow declared composite-fetch (spec['fetch']) and empty-reading (spec['allow_empty']) adapters, emit the locked normalized contract, and retain identity-matched last-good readings with true age and explicit status on failure.,
 # ]
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
                   now: float | None = None, cache_dir: Any = _CACHE_DEFAULT,
                   credential_get: Callable[..., Any] | None = None, account: str | None = None,
                   force: bool = False) -> dict:
-    """Read one registered provider; all ordinary failures are data, never traces."""
+    """Use an explicit provider reader, else the existing API-key/cache path; failures are data."""
     spec = PROVIDERS[name]
+    if spec.get("read") is not None:
+        return spec["read"](credential_id=credential_id, fetch=fetch, now=now, cache_dir=cache_dir,
+                            credential_get=credential_get, account=account, force=force)
     if account not in (None, "main"):
         return _base_reading(spec, _account(label=account, active=False),
                              f"no {name} account labelled {account!r} is enrolled in this reader")

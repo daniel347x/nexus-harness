@@ -256,6 +256,20 @@ def test_queue_ack_has_mode_id_and_recover_without_end_turn(tmp_path, monkeypatc
     assert queue.bind_operation(seen[0])[1] == 'queued-R'
 
 
+def test_read_only_flags_run_in_the_foreground_and_never_queue(tmp_path, monkeypatch, capsys):
+    ran, queued = [], []
+    monkeypatch.setattr(queue, 'LOG', tmp_path / 'queue.log')
+    monkeypatch.setattr(queue.subprocess, 'Popen', lambda cmd, **kw: queued.append(cmd))
+    monkeypatch.setattr(queue.subprocess, 'run', lambda cmd, **kw: ran.append(cmd) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(queue, 'popup', lambda *a, **kw: queued.append(('popup', a)))
+    for args in (['--operations'], ['--status', 'op-R'], ['--status=op-R', '--state-root', '/tmp/wrb-ro/state']):
+        monkeypatch.setattr(sys, 'argv', ['oc_claude_restart.py', *args])
+        assert queue.main() == 0
+        assert ran[-1][-len(args):] == args and '--operation-id' not in ran[-1]
+    assert queued == [] and not queue.LOG.exists() and 'QUEUED' not in capsys.readouterr().out
+    assert queue.read_only(['--recover', 'op-R']) is False and queue.read_only(['--warm']) is False
+
+
 def test_warm_queue_worker_immediate_popups_use_each_health_category(warm, monkeypatch):
     h = warm
     h.warm = {'adopted': [SERVER], 'ended': ['cc-ended'], 'pipe': ['cc-pipe'], 'uncertain': ['cc-unknown']}

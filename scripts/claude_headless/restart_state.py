@@ -156,6 +156,10 @@ def envelope(record, *, admitted=True, episode=None, public=False):
               'publication': {**record['publication'], 'enabled': record.get('publication_enabled', True),
                               'index': record['pages']['master']['ap_id']},
                'commands': commands(record['operation_id'], request, public=public)}
+    if record.get('conductor_notices'):
+        result['conductor_notices'] = {program: {key: entry.get(key) for key in (
+            'status', 'recipient', 'message_id', 'attempts', 'problem', 'staged_at', 'sent_at')}
+            for program, entry in record['conductor_notices'].items()}
     if request.get('mode') == 'warm':
         result.update(mode='warm', warm=deepcopy((transition.get('service') or {}).get('warm')))
         if result['warm'] is not None:
@@ -312,7 +316,7 @@ def manager_evidence(record, witness_fn):
 #   id=opc@finalize_restart_service,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One factual readiness finalizer for coordinator and bound-host probes: retains warm health continuity without authorizing a notice turn; guarded selector/service outcome delivery stays on the existing episode.,
+#   comment=One factual readiness finalizer for coordinator and bound-host probes: retains warm health continuity without authorizing a notice turn; guarded selector/service outcome delivery stays on the existing episode, and a switch that reached its destination stages one notice per affected program's current Conductor before the Manager's index is due.,
 # ]
 def finalize_service(store, operation_id, health, selector, witness_fn, *, source):
     from .observer_recovery import ObserverRecovery
@@ -347,6 +351,13 @@ def finalize_service(store, operation_id, health, selector, witness_fn, *, sourc
                 record = owner.transition_update(operation_id, action={
                     **{key: action[key] for key in ('action_id', 'kind', 'target', 'attempt')},
                     'status': 'observed_complete', 'receipt': {'service': service}})
+        # A switch that reached its destination owes each affected program's current Conductor one notice
+        # (conductor_notice.py); staged here, in the same admission, before the Manager's index is due.
+        from .conductor_notice import stage as stage_conductor_notices
+        try:
+            record = stage_conductor_notices(owner, operation_id, time.time())
+        except Exception as error:  # never fails the finalizer; the operation's facts say what was not staged
+            record = owner.update(operation_id, conductor_notice_problem=type(error).__name__ + ': ' + str(error)[:300])
         if authorized:
             key = transition['recipe']['episode_id']
             episode = store.get('quota_checks', '', key)
