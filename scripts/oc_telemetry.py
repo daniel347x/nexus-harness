@@ -217,7 +217,12 @@ def compact_call(name: str | None, inp) -> dict:
     """Executed test/refresh/wait facts and explicit background or join identities; finish_call adds output facts."""
     tool = norm_tool(name)
     inp = inp if isinstance(inp, dict) else {}
-    c: dict = {"tool": tool, "in_len": len(json.dumps(inp, ensure_ascii=False, default=str).encode())}
+    raw = json.dumps(inp, ensure_ascii=False, default=str)
+    try:
+        in_len = len(raw.encode())
+    except UnicodeEncodeError:
+        in_len = len(raw.encode("utf-8", "surrogatepass"))
+    c: dict = {"tool": tool, "in_len": in_len}
     if tool.startswith("wf."):
         p = params_of(inp)
         c["verb"] = str(inp.get("verb") or "")
@@ -287,9 +292,12 @@ def compact_call(name: str | None, inp) -> dict:
 
 
 def finish_call(c: dict, out: str, ok: bool) -> None:
-    """Output facts: sizes/results plus daemon lifetime receipts and exact task-output/job identity links."""
+    """Output facts: sizes/results plus daemon lifetime receipts and exact task-output/job identity links. A lone surrogate in tool output is counted, not a crash."""
     out = out or ""
-    c["out_len"] = len(out.encode())
+    try:
+        c["out_len"] = len(out.encode())
+    except UnicodeEncodeError:
+        c["out_len"] = len(out.encode("utf-8", "surrogatepass"))
     c["ok"] = bool(ok)
     tool, verb = c["tool"], c.get("verb", "")
     if tool in SHELL and re.search(r"\bbackground\b", out, re.I):

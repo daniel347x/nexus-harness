@@ -400,7 +400,7 @@ def stamp_phases(db, since=None, until=None, opencode_db=None, host_db=None, pro
                     continue
                 try:
                     steps, _how = load_steps(inv, session, True)
-                except (RuntimeError, OSError, sqlite3.Error) as error:
+                except (RuntimeError, OSError, sqlite3.Error, UnicodeError, ValueError) as error:
                     if row["id"] in wanted:
                         receipt["sessions"] += 1
                         receipt["unavailable"] += 1
