@@ -1,0 +1,60 @@
+{
+  "$schema": "./subscriptions.schema.json",
+  "schemaVersion": 1,
+  "accounts": [
+    {
+      "provider": "claude",
+      "label": "home",
+      "credentials": [{"kind": "enrolled"}]
+    },
+    {
+      "provider": "claude",
+      "label": "office",
+      "credentials": [{"kind": "enrolled"}]
+    },
+    {
+      "provider": "chatgpt",
+      "label": "home",
+      "credentials": [{"kind": "enrolled"}]
+    },
+    {
+      "provider": "chatgpt",
+      "label": "office",
+      "credentials": [{"kind": "enrolled"}]
+    },
+    {
+      "provider": "kimi",
+      "label": "main",
+      "plan": "Ultra",
+      "credentials": [
+        {"kind": "opencode", "integration": "kimi-code-plan-global", "id": "cred_EXAMPLE_KIMI"}
+      ],
+      "settings": {"region": "global"}
+    },
+    {
+      "provider": "zai",
+      "label": "main",
+      "plan": "Max",
+      "credentials": [
+        {"kind": "opencode", "integration": "zai-coding-plan", "id": "cred_EXAMPLE_ZAI"}
+      ]
+    },
+    {
+      "provider": "grok",
+      "label": "main",
+      "plan": "Ultra",
+      "credentials": [
+        {"kind": "opencode", "integration": "xai", "id": "cred_EXAMPLE_GROK"}
+      ]
+    },
+    {
+      "provider": "openrouter",
+      "label": "main",
+      "credentials": [
+        {"kind": "opencode", "integration": "openrouter", "id": "cred_EXAMPLE_OPENROUTER_PRIMARY", "name": "primary"},
+        {"kind": "opencode", "integration": "openrouter", "id": "cred_EXAMPLE_OPENROUTER_BACKUP", "name": "backup"}
+      ],
+      "settings": {"warn_below_usd": 50}
+    }
+  ]
+}
