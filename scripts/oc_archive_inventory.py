@@ -23,10 +23,28 @@ HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![
 TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles", "region", "regions",
                  "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
 DOCK_TAGS = ("#wfy-ns", "#mealplan-docks")
+WORKING = "📁 Working notes"
 
 
 class InventoryIncomplete(ValueError):
     """Observed incomplete source evidence; no plan may consume this inventory."""
+
+
+def is_working_notes(row, root_id):
+    """C-6 §6.7: a root child titled exactly `📁 Working notes`, or that plus ` · ‹scope›`.
+
+    Placement only (connective, the Working-notes lane), never closure. Near misses
+    (`📁 Working notes2`, a bare ` ·`, no folder emoji, a deeper node) do not match.
+    """
+    if row.get("parent_id") != root_id:
+        return False
+    text = row.get("title")
+    if text is None:
+        name = row.get("name") or ""
+        ap = leading_ap(name)
+        text = re.sub(r"(?:\s+#[\w-]+)+\s*$", "", name[ap.end():] if ap else name)
+    text = text.strip()
+    return text == WORKING or (text.startswith(WORKING + " · ") and bool(text[len(WORKING) + 3:].strip()))
 
 
 # @beacon[
@@ -253,23 +271,28 @@ def keep_history_records(note):
 #   id=oc-archive-cut@decode_cut_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown without stopping the run.,
+#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown; --empty-keep supplies an empty list only when readable state records no list at all.,
 # ]
-def decode_cut_state(state, rows, state_note=None, finished=False):
+def decode_cut_state(state, rows, state_note=None, finished=False, empty_keep=False):
     """Select locator-only keep history without scopes; unknown versions warn, not raise.
 
     Written time ranks first. On a written-time tie an unknown version ranks below
     every known integer; the stable origin string breaks remaining ties.
+    empty_keep (one explicit run) reads an absent or null list as empty, never a
+    recorded-but-malformed one and never unreadable state; scopes still apply.
     """
-    warnings = []
+    warnings, recorded = [], []
     if state_note is not None:
         state = decode_record(state_note, "conductor_state")
-    if not isinstance(state, dict) or not state:
+    unreadable = not isinstance(state, dict) or not state
+    if unreadable:
         warnings.append("conductor_state_missing_or_malformed")
         state = {}
     index = HandleIndex(rows)
 
     def valid_keep(value, origin):
+        if value is not None:
+            recorded.append(origin)  # a written list, even a malformed one, is never read as empty
         if not isinstance(value, dict) or not isinstance(value.get("nodes"), list):
             warnings.append(f"keep_writable_malformed: {origin}: expected written and nodes list")
             return None
@@ -310,6 +333,13 @@ def decode_cut_state(state, rows, state_note=None, finished=False):
     if keep is None and finished:
         keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "the whole program (--finished)", "nodes": []}
         source = "--finished"
+    if keep is None and empty_keep:
+        if unreadable or recorded:
+            why = "ConductorState unreadable" if unreadable else "a recorded list is malformed: " + ", ".join(recorded)
+            warnings.append(f"empty_keep_refused: {why}; the whole program stays")
+        else:
+            keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "no recorded list (--empty-keep, this run only)", "nodes": []}
+            source = "--empty-keep"
     return {"state": state, "keep": keep, "keep_source": source, "warnings": warnings}
 
 

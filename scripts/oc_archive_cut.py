@@ -26,6 +26,7 @@ from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, deco
                                   handle_tokens, inventory_row, parent_cycles, scope_entry_handles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
+from oc_archive_inventory import WORKING, is_working_notes
 from oc_archive_inventory import unix_time as timestamp
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
@@ -35,7 +36,7 @@ _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 #   id=oc-archive-cut@fixture_marks,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The planner and narrow recheck's shared row-local fixture rules; root control records keep subtrees while Doctrine-pointers and Working-notes placement stays connective and standing Briefs keep at any depth.,
+#   comment=The planner and narrow recheck's shared row-local fixture rules; root control records keep subtrees while Doctrine-pointers and Working-notes placement (canonical or `· ‹scope›`-suffixed title) stays connective and standing Briefs keep at any depth.,
 # ]
 def fixture_marks(row, root_id):
     """Return the existing fixture reasons/extents without planning descendants."""
@@ -45,7 +46,7 @@ def fixture_marks(row, root_id):
                 title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or
                 re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags):
             marks.append(("fixture", "subtree"))
-        if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
+        if title(row).startswith("📚 Doctrine pointers") or is_working_notes(row, root_id):
             marks.append(("placement_fixture", "connective"))
         if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
             marks.append(("fixture", "subtree"))
@@ -285,8 +286,11 @@ def with_scry_artifacts(function):
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
-WORKING = "📁 Working notes"
 EARLIER_WORKING = WORKING + " · earlier"
+# Write-once records closed by their own tag family at their own record time, at any
+# depth (C-6 §6.5 kind 4 and its proposed siblings). Keeps, writers and scopes still win.
+TAG_CLOSURES = (("prog-steer", "exchange_record"), ("prog-closed", "declared_closed"))
+NAVIGATOR_STEER_RE = re.compile(r"^Steer:\s*(?:no|review_audit|ask_human)\b", re.I)
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
 STRIP_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n.*?\1", re.S)
 
@@ -371,10 +375,18 @@ def own_record(note, key):
 #   id=oc-archive-cut@close_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Finds own accepted FINAL and Result close lineages plus C1 typed root records and root audit Docks with one settled verdict child; child subtrees count in close time and later non-lineage edits retain candidates.,
+#   comment=Finds own accepted FINAL and Result close lineages, C1 typed root records and root audit Docks with one settled verdict child, then write-once records at any depth: prog-steer/prog-closed tag families and finished Navigator sockets, each at its own latest record time; child subtrees count in close time and later non-lineage edits retain candidates.,
 # ]
-def close_evidence(rows, index, members, root_id=None):
-    """LG2 and C1 record-role evidence, never node-title or written-date proof."""
+def close_evidence(rows, index, members, root_id=None, warnings=None):
+    """LG2 and C1 record-role evidence, never node-title or written-date proof.
+
+    Then, at any depth, records written once: a node whose own tags carry the
+    `prog-steer` family (exchange_record, C-6 §6.5 kind 4) or the `prog-closed`
+    family (declared_closed), and a `prog-navigator` socket whose note ends with
+    its role's `Steer:` line beside its `For the human →` pointer (the Navigator
+    manual's finished shape). Their lineage is their own subtree and close_at its
+    latest record time; with no record time there is no closure (record_time_missing).
+    """
     gates = {r["id"]: own_record(r.get("note"), "gate_record") for r in rows}
     final_scopes, closures = {}, {}
     for row in rows:
@@ -439,17 +451,45 @@ def close_evidence(rows, index, members, root_id=None):
                 kind = key
         if kind:
             closures[identifier] = evidence(identifier,kind)
+    for row in rows:
+        identifier = row["id"]
+        if identifier in closures:
+            continue
+        families = {str(t).lstrip("#").split("--")[0] for t in row.get("tags") or ()}
+        kind = next((k for family, k in TAG_CLOSURES if family in families), None)
+        if kind is None and "prog-navigator" in families and navigator_finished(row.get("note")):
+            kind = "navigator_account"
+        if kind is None:
+            continue
+        closure = evidence(identifier, kind)
+        if closure["close_at"] is None:
+            if warnings is not None:
+                warnings.append(f"record_time_missing: {identifier} ({kind}): no closure")
+            continue
+        closures[identifier] = closure
     return closures, final_scopes
+
+
+def navigator_finished(note):
+    """The Navigator manual's finished socket: a `For the human →` pointer, its `Steer:` line last."""
+    lines = [line.strip() for line in strip_fences(note).splitlines() if line.strip()]
+    return bool(lines and NAVIGATOR_STEER_RE.match(lines[-1]) and
+                any(line.startswith("For the human →") for line in lines))
 
 
 # @beacon[
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors through topology anchors.,
+#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors through topology anchors. Per-run keep overrides (narrow a named keep to placement; an empty list where none is recorded) are explicit and reported; keeps naming a whole folder warn.,
 # ]
-def plan_cut(root, rows, interface, state, finished=False):
+def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
+
+    narrow (one explicit run, --narrow-keep): a node the keep list names is kept as
+    placement, not as its whole subtree; each handle must name exactly one program
+    node that the list names. empty_keep (--empty-keep): see decode_cut_state. Both
+    are returned in keep_overrides/keep_source for the printout and the receipts.
 
     Multi-handle entries resolve or diagnose every identifier-shaped target,
     including mnemonic continuations and explicit subtree wrappers. There is
@@ -475,11 +515,20 @@ def plan_cut(root, rows, interface, state, finished=False):
     reachable = list(subtree_ids(root_id, children))
     program = {i: program[i] for i in reachable}
     members = {i: set(subtree_ids(i, children)) for i in program}
-    decoded = decode_cut_state(state, list(index.rows.values()), finished=finished)
+    decoded = decode_cut_state(state, list(index.rows.values()), finished=finished, empty_keep=empty_keep)
     state, keep = decoded["state"], decoded["keep"]
     warnings = decoded["warnings"][:]
     warnings.extend("parent_pointer_cycle: " + " -> ".join(c) for c in parent_cycles(list(program.values())))
-    closures, finals = close_evidence(list(program.values()), index, members,root_id=root_id)
+    closures, finals = close_evidence(list(program.values()), index, members,root_id=root_id, warnings=warnings)
+    working_notes = [i for i in children.get(root_id, []) if is_working_notes(program[i], root_id)]
+    if len(working_notes) > 1:
+        warnings.append("working_notes_duplicate: " + ", ".join(label(program[i]) for i in working_notes))
+    narrowed = {}
+    for handle in narrow:
+        ids = [i for i in index.candidates(handle) if i in program]
+        if len(ids) != 1:
+            raise ValueError(f"--narrow-keep {handle}: " + ("ambiguous" if ids else "not a node of this program"))
+        narrowed[ids[0]] = handle
     marks, tokens_read = defaultdict(list), []
 
     def ancestors(identifier):
@@ -523,8 +572,45 @@ def plan_cut(root, rows, interface, state, finished=False):
     mark(root_id, "program_root", "connective")
     if keep is None:
         mark(root_id, "keep_writable_unavailable")
+    keep_targets, overrides = {}, []
     for value in (keep or {}).get("nodes", []):
-        hard_targets(value, "keep_writable")
+        for identifier in resolve_targets(value, "keep_writable"):
+            keep_targets.setdefault(identifier, []).append(value)
+            if identifier in narrowed:
+                mark(identifier, "keep_writable_narrowed", "connective")
+            else:
+                mark(identifier, "keep_writable")
+    for identifier, handle in narrowed.items():
+        if identifier not in keep_targets:
+            raise ValueError(f"--narrow-keep {handle}: the keep list does not name {label(program[identifier])}")
+        overrides.append({"override": "--narrow-keep", "handle": handle, "id": identifier, "label": label(program[identifier]),
+                          "entries": keep_targets[identifier], "keep_source": decoded["keep_source"]})
+    if decoded["keep_source"] == "--empty-keep":
+        overrides.append({"override": "--empty-keep", "keep_source": "--empty-keep"})
+
+    def finished_pieces(identifier):
+        """Maximal closed descendants under a keep target: what that keep alone holds back."""
+        found, stack = [], list(children.get(identifier, []))
+        while stack:
+            current = stack.pop()
+            if (closures.get(current) or {}).get("close_at") is not None:
+                found.append(current)
+            else:
+                stack.extend(children.get(current, []))
+        return found
+
+    for identifier in keep_targets:
+        if identifier in narrowed or identifier not in program:
+            continue
+        row = program[identifier]
+        kind = ("the program root" if identifier == root_id else "Working notes" if is_working_notes(row, root_id)
+                else "Doctrine pointers" if title(row).startswith("📚 Doctrine pointers") else "a Dock" if row.get("is_dock") else None)
+        pieces = finished_pieces(identifier)
+        if kind or len(pieces) >= 2:
+            size = sum(program[i]["self_bytes"] for p in pieces for i in members[p])
+            warnings.append(f"keep_writable_names_folder: {label(row)} ({kind or 'a folder'}) keeps {len(pieces)} finished "
+                            f"pieces ({size_text(size)}) beneath it whole; name living pages one by one, or narrow it "
+                            f"for one run with --narrow-keep {identifier[:8]}")
     seed = interface.get("seed") or {}
     sessions = interface.get("sessions") or []
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
@@ -619,7 +705,7 @@ def plan_cut(root, rows, interface, state, finished=False):
             parent_id = row.get("parent_id")
             # Preserve the existing two destination lanes; deeper scopes go to
             # the earlier-record Dock, nested program Working notes to its lane.
-            working = any(title(program[a]) == WORKING and program[a].get("parent_id") == root_id for a in ancestors(identifier))
+            working = any(is_working_notes(program[a], root_id) for a in ancestors(identifier))
             moves.append({"row": row, "level": "Working notes" if working else "program", "nodes": len(subtree),
                           "bytes": sum(program[i]["self_bytes"] for i in subtree), "reasons": [],
                           "member_ids": sorted(subtree), "close": closure, "original_parent": parent_id})
@@ -631,7 +717,7 @@ def plan_cut(root, rows, interface, state, finished=False):
             stack.extend(reversed(children.get(identifier, [])))
     summary = {"eligible": {"nodes": 0, "bytes": 0, "by_reason": {}}, "kept": {"nodes": 0, "bytes": 0, "by_reason": {}}}
     priorities = ("keep_writable", "in_flight", "fixture", "SkyView", "MasterSpec", "Brief", "active_scope_explicit",
-                  "active_scope_terminal", "keep_writable_unavailable", "note_not_read", "placement_fixture",
+                  "active_scope_terminal", "keep_writable_unavailable", "note_not_read", "keep_writable_narrowed", "placement_fixture",
                   "active_scope_enclosing", "active_scope_support", "program_root", "later_edit_after_close", "connective_path", "close_evidence_missing")
     for kind, entries in (("eligible", moves), ("kept", stays)):
         for entry in entries:
@@ -643,20 +729,21 @@ def plan_cut(root, rows, interface, state, finished=False):
                 target["nodes"] += entry["nodes"]
                 target["bytes"] += entry["bytes"]
     return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"],
+            "keep_overrides": overrides,
             "number": int(newest.get("number") or 0), "finished": finished, "program": [e for e in moves if e["level"] == "program"],
             "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays,
             "scope_key": scope_key, "scope_value": scope_value, "scope_entries": scope_rows, "in_flight_rows": in_flight_rows,
             "tokens_read": tokens_read, "closures": closures, "summary": summary, "warnings": list(dict.fromkeys(warnings))}
 
 
-def plan_from_snapshot(snapshot, program, dock_tags):
+def plan_from_snapshot(snapshot, program, dock_tags, narrow=(), empty_keep=False):
     """Offline entry through the same row interface and planner as the live path."""
     inventory = inventory_from_snapshot(snapshot, program, dock_tags)
     root, rows = inventory["root"], inventory["rows"]
     interface = decode_record(root.get("note"), "program_interface") or {}
     state_rows = [r for r in rows if r.get("parent_id") == root["id"] and decode_record(r.get("note"), "conductor_state") is not None]
     state = decode_record(state_rows[0]["note"], "conductor_state") if state_rows else None
-    output = plan_cut(root, rows, interface, state)
+    output = plan_cut(root, rows, interface, state, narrow=narrow, empty_keep=empty_keep)
     output["warnings"] = list(dict.fromkeys(inventory["warnings"] + output["warnings"]))
     output["warnings"] = list(dict.fromkeys(snapshot.get("read_warnings",[]) + output["warnings"]))
     output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
@@ -675,8 +762,23 @@ def size_text(n):
         n /= 1024
 
 
+def override_lines(plan):
+    """The per-run keep-list overrides, worded once for the printout, the Dock note and the receipts."""
+    lines = []
+    for o in plan.get("keep_overrides") or []:
+        if o["override"] == "--narrow-keep":
+            lines.append(f"KEEP OVERRIDE (--narrow-keep {o['handle']}, this run only): {o['label']} is kept as placement, "
+                         "not as its whole subtree; its children are judged one by one")
+        else:
+            lines.append("KEEP OVERRIDE (--empty-keep, this run only): ConductorState records no keep list, so an empty "
+                         "list is used; scopes, writers and fixtures still keep")
+    return lines
+
+
 def print_plan(plan, list_all=False):
     print(f"keep_writable.written: {plan['written']}\nclosed: {plan['closed']}\nkeep source: {plan.get('keep_source')}")
+    for line in override_lines(plan):
+        print(line)
     print(f"live scope field: {plan.get('scope_key')} = {plan.get('scope_value')!r}")
     for kind, totals in plan["summary"].items():
         print(f"{kind.upper()}: {totals['nodes']} nodes, {totals['bytes']} B ({totals['bytes'] / 1_000_000:.6f} MB)")
@@ -862,10 +964,10 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves one frozen move using shared fixture and monotone scope roles; unresolved tokens never select a primary and newly recognized terminal primaries keep ancestors without weakening the existing conservative recheck.,
+#   comment=Proves one frozen move using shared fixture and monotone scope roles; unresolved tokens never select a primary and newly recognized terminal primaries keep ancestors without weakening the existing conservative recheck. The plan's own per-run overrides apply: a narrowed keep blocks only its own node, never its descendants.,
 # ]
 @with_scry_artifacts
-async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
+async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False, narrow=(), empty_keep=False):
     """A conservative proof for ONE already-planned move, never a second planner.
 
     Every candidate record must equal its frozen witness, including timestamps
@@ -921,7 +1023,7 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
         state_row = next((r for r in top[1:] if r.get("parent_id") == program and decode_record(r["note"],"conductor_state") is not None),None)
         state = decode_record(state_row["note"],"conductor_state") if state_row else None
         history_rows = []
-        decoded = decode_cut_state(state,history_rows,finished=finished)
+        decoded = decode_cut_state(state,history_rows,finished=finished,empty_keep=empty_keep)
         if decoded["keep_source"] != "live" and not finished and state is not None:
             # Discover ALL current in-program role keys, including a referenced
             # record that acquired a history role after the original plan.
@@ -957,7 +1059,7 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
                     return kept("history identity changed")
                 history_rows.append(record)
                 read_ids.add(record_id)
-            decoded = decode_cut_state(state,history_rows,finished=finished)
+            decoded = decode_cut_state(state,history_rows,finished=finished,empty_keep=empty_keep)
         keep = decoded["keep"]
         if keep is None:
             return kept("keep_writable_unavailable: " + "; ".join(decoded["warnings"]))
@@ -1007,8 +1109,10 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
             return targets
         def blocks(value):
             return bool(targets(value) & (ids|ancestors))
+        narrowed = set(narrow)  # the plan's --narrow-keep targets: placement, so they block only themselves
         for value in keep.get("nodes",[]):
-            if blocks(value):
+            hits = targets(value)
+            if hits & ids or (hits - narrowed) & ancestors:
                 return kept("keep_writable")
         interface = decode_record(top[0]["note"],"program_interface") or {}
         seed = interface.get("seed") or {}
@@ -1059,18 +1163,27 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock and sequential governed moves with conservative proofs and confirmed-move accounting; narrow and legacy rechecks share cleanup for raw files and returned or uniquely fingerprinted keystones.,
+#   comment=Resumes the earlier-record Dock (a repeat cut at the same -NNN gains a date) and sequential governed moves with conservative proofs honouring the plan's per-run overrides; records the cut as pending export in the cut ledger; narrow and legacy rechecks share cleanup for raw files and returned or uniquely fingerprinted keystones.,
 # ]
 @with_scry_artifacts
-async def apply_cut(wf, root, parent, plan):
-    """Sequential confirmed moves with current evidence and run-owned read cleanup."""
-    name = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{plan['number']:03d}"
+async def apply_cut(wf, root, parent, plan, print_next=True):
+    """Sequential confirmed moves with current evidence and run-owned read cleanup.
+
+    Returns the cut's receipt (Dock, archive file, moves) and appends it to the cut
+    ledger as pending export; overrides are written into the Dock note beside the
+    machine sentence.
+    """
+    name, path, _ = archive_target(root, plan["number"])
+    narrow = [o["id"] for o in plan.get("keep_overrides") or [] if o["override"] == "--narrow-keep"]
+    empty_keep = plan.get("keep_source") == "--empty-keep"
     siblings = (await peek(wf, parent["id"]))["rows"]
     dock = next((r for r in siblings if title(r) == name), None)
     if dock is None:
         note = (f"Moved out of {root.get('ap_id') or root['uuid']} at the close of {plan['closed']} "
                 f"(Conductor -{plan['number']:03d}, {datetime.now(timezone.utc).date()}), from {title(parent)}: "
                 "this program's earlier record, part of its history ([ap:VL689Q] §6).")
+        if override_lines(plan):
+            note += "\n\n" + "\n".join(override_lines(plan))
         ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
             "parent_handle": parent["id"], "local": True,
             "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != "prog-root"]})
@@ -1092,12 +1205,13 @@ async def apply_cut(wf, root, parent, plan):
     async def move_current(entry, destination, lane):
         identifier = entry["row"]["uuid"]
         if "_snapshot_records" in root:
-            proof = await read_move_evidence(wf,root,entry,finished=plan.get("finished",False))
+            proof = await read_move_evidence(wf,root,entry,finished=plan.get("finished",False),narrow=narrow,empty_keep=empty_keep)
             allowed, reasons = proof["eligible"], proof["reasons"]
             print("RECHECK: " + json.dumps({"candidate":identifier,"route":"narrow-file","seconds":proof["read_seconds"],"scratch_bytes":proof["artifact_bytes"]}),flush=True)
         else:
             current_root, _, current_rows, interface, state = await read_program(wf, root["uuid"])
-            current = plan_cut(current_root, current_rows, interface, state, finished=plan.get("finished", False))
+            current = plan_cut(current_root, current_rows, interface, state, finished=plan.get("finished", False),
+                               narrow=narrow, empty_keep=empty_keep)
             eligible = {i for e in current["program"] + current["working"] for i in e["member_ids"]}
             allowed = identifier in eligible
             reasons = next((e["reasons"] for e in current["stays"] if e["row"]["uuid"] == identifier), ["no longer under program"])
@@ -1124,9 +1238,75 @@ async def apply_cut(wf, root, parent, plan):
     except BaseException:
         print(f"STOPPED: {len(moved)} confirmed moves above; inspect the last attempted move before rerunning. "
               f"Earlier-record Dock: {dock_id}", file=sys.stderr, flush=True)
+        if moved:
+            record_cut(root, plan, dock, name, path, moved, stopped=True)
         raise
-    print(f"Cut complete: {len(moved)} subtrees moved. Root note was not edited; add its earlier-record link.")
-    print_next_calls(root, dock_id, name, plan["number"])
+    receipt = record_cut(root, plan, dock, name, path, moved)
+    if print_next:
+        print(f"Cut complete: {len(moved)} subtrees moved. Root note was not edited; add its earlier-record link.")
+        print_next_calls(root, dock_id, name, plan["number"], path)
+        print("Or export every pending cut in one batch: oc.sh archive_daily --export-only --apply")
+    return receipt
+
+
+def ledger_path():
+    """The cut ledger: one JSON line per cut, export and delete (OC_ARCHIVE_LEDGER overrides)."""
+    return Path(os.environ.get("OC_ARCHIVE_LEDGER") or
+                Path.home() / ".local/state/opencode-companion/archive/cuts.jsonl")
+
+
+def ledger_append(event):
+    path = ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), **event}, ensure_ascii=False) + "\n")
+
+
+def ledger_read():
+    try:
+        lines = ledger_path().read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    events = []
+    for line in lines:
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue  # a torn last line from a killed writer is not a record
+    return events
+
+
+def record_cut(root, plan, dock, name, path, moved, stopped=False):
+    """The cut's receipt, appended to the ledger as pending export."""
+    receipt = {"event": "cut", "program": root.get("ap_id") or root["uuid"], "root": root["uuid"],
+               "program_title": title(root), "dock": dock["uuid"], "dock_ap": dock.get("ap_id"), "name": name,
+               "file": str(path), "number": plan["number"], "moved": len(moved),
+               "nodes": sum(e.get("nodes", 0) for e in moved), "bytes": sum(e.get("bytes", 0) for e in moved),
+               "working_lane": sum(1 for e in moved if e.get("level") == "Working notes"),
+               "keep_source": plan.get("keep_source"), "overrides": override_lines(plan), "stopped": stopped}
+    ledger_append(receipt)
+    return receipt
+
+
+def archive_target(root, number, now=None):
+    """(Dock name, Windows archive path, local path) for a cut at -NNN.
+
+    The frozen name and file come first; a repeat cut under the same Conductor
+    number (daily cuts) gains the UTC date, then the time, so no archive file is
+    ever overwritten and each piece keeps its own name.
+    """
+    now = now or datetime.now(timezone.utc)
+    base = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{number:03d}"
+    slug = re.sub(r"[^a-z0-9]+", "-", title(root).split(" — ", 1)[0].lower()).strip("-")
+    ap = re.search(r"\[ap:([^\]]+)\]", root.get("ap_id") or "")
+    stem = f"{slug}-{ap[1] if ap else root['uuid'][:8]}-earlier-record-{number:03d}"
+    local = Path(oc_history_settings.load().library_dir) / "workflowy"
+    for name_suffix, file_suffix in (("", ""), (f" · {now:%Y-%m-%d}", f"-{now:%Y%m%d}"),
+                                     (f" · {now:%Y-%m-%d %H%M%S}Z", f"-{now:%Y%m%dT%H%M%S}Z")):
+        file = stem + file_suffix + ".json"
+        if not (local / file).exists():
+            return base + name_suffix, workflowy_folder() / file, local / file
+    raise RuntimeError(f"archive file names for {base} are all taken in {local}")
 
 
 def workflowy_folder():
@@ -1137,10 +1317,8 @@ def workflowy_folder():
     return PureWindowsPath(*parts)
 
 
-def print_next_calls(root, dock_id, name, number):
-    slug = re.sub(r"[^a-z0-9]+", "-", title(root).split(" — ", 1)[0].lower()).strip("-")
-    ap = re.search(r"\[ap:([^\]]+)\]", root.get("ap_id") or "")
-    path = str(workflowy_folder() / f"{slug}-{ap[1] if ap else root['uuid'][:8]}-earlier-record-{number:03d}.json")
+def print_next_calls(root, dock_id, name, number, path=None):
+    path = str(path or archive_target(root, number)[1])
     print("Next calls (export/delete are the Manager's, not this script's):")
     for family, verb, params in (
         ("system", "cache.refresh", {}),
@@ -1156,7 +1334,8 @@ def print_next_calls(root, dock_id, name, number):
 async def run(args):
     if getattr(args, "snapshot", None):
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
-        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS)
+        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS,
+                                  narrow=getattr(args, "narrow_keep", None) or (), empty_keep=getattr(args, "empty_keep", False))
         if getattr(args,"plan_out",None):
             Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
         print_plan(plan, args.list)
@@ -1173,7 +1352,8 @@ async def run(args):
             print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
             root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
             first_read = time.perf_counter()-started
-            plan = plan_cut(root, rows, interface, state, finished=args.finished)
+            plan = plan_cut(root, rows, interface, state, finished=args.finished,
+                            narrow=getattr(args, "narrow_keep", None) or (), empty_keep=getattr(args, "empty_keep", False))
             plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
             plan["state_records"] = root.get("_state_records",[])
             plan["read_route"] = root.get("_read_route","file")
@@ -1215,7 +1395,7 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews closed-piece cuts from tab-free scry or offline rows and optionally applies rechecked moves; raw reads and exact keystones are cleaned by default with explicit keep-scry retention and no new prompt or gate.,
+#   comment=Previews closed-piece cuts from tab-free scry or offline rows and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; per-run keep overrides (--narrow-keep, --empty-keep) are explicit and printed; raw reads and exact keystones are cleaned by default with explicit keep-scry retention and no new prompt or gate.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1237,6 +1417,14 @@ def main(argv=None):
                          help="a program no Conductor will run again (done, stopped or sealed): with no keep_writable "
                               "in ConductorState, use an empty list; frozen active_scopes/in_flight are ignored, "
                               "but actual close evidence is still required. Never for a running program.")
+    parser.add_argument("--narrow-keep", action="append", metavar="HANDLE",
+                        help="this run only, printed and written into the Dock note: a node the keep list names "
+                             "(e.g. the whole Working notes) is kept as placement, not its whole subtree; its children "
+                             "are judged one by one; hard keeps still win (repeatable)")
+    parser.add_argument("--empty-keep", action="store_true",
+                        help="this run only, printed: ConductorState records no keep list (absent or null, no history "
+                             "list), so use an empty one; scopes, writers and fixtures still keep. Refused for a "
+                             "malformed recorded list or unreadable state")
     args = parser.parse_args(argv)
     try:
         if args.apply:

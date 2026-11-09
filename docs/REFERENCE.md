@@ -652,9 +652,22 @@ reason, source and extent. A flat direct root child additionally closes on its o
 (`Decision`, `Verdict`, `Result`, `Consolidation`, `Handoff`), `conductor_report` or `program_seal` block;
 its lineage includes its child subtrees. A root audit Dock needs one child with a settled `gate_record.verdict`
 (`GO`, `AMEND`, `NO-GO`, `REVISE`, `UPHOLD`); only that verdict and its child subtrees are lineage. Two or no
-verdict children is not close proof. Untyped authorizations, steers, old Briefs and plain notes remain reported
-as lacking close evidence. Dispatch/template/quoted blocks never supply it, and hard keeps/scopes still win.
-`--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
+verdict children is not close proof. At any depth, records written once also close at their own latest record
+time, with their own subtree: a node tagged in the `prog-steer` family (steers and Q&As, as `oc_steer`/`oc_ask`
+record them; C-6 [ap:2EDQIS] §6.5 kind 4) or the `prog-closed` family (finished by declaration), and a
+`prog-navigator` socket whose note ends with its `Steer:` line beside its `For the human →` pointer. A title alone,
+`#prog-steering` or `#prog-steer-x` never closes; with no record time there is no closure (`record_time_missing`).
+Untyped authorizations, old Briefs and plain notes remain reported as lacking close evidence. Dispatch/template/quoted
+blocks never supply it, and hard keeps/scopes still win. The Working-notes placement fixture is the root child titled
+`📁 Working notes` or `📁 Working notes · ‹scope›` (C-6 §6.7); its eligible children use its lane.
+A keep target that is the program root, a Working notes, Doctrine pointers or a Dock (or holds two or more finished
+pieces) warns `keep_writable_names_folder` with the finished pieces it holds. Two per-run overrides, printed and
+written into the earlier-record Dock's note, never change a record: `--narrow-keep HANDLE` (repeatable) keeps a node
+the list names as placement, so its children are judged one by one (the handle must be a program node the list names);
+`--empty-keep` uses an empty list when ConductorState records none (absent or `null`, no history list), and is refused
+for unreadable state or a recorded-but-malformed list. Scopes, writers, fixtures and close evidence still apply.
+`--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock; a repeat cut
+at the same `-NNN` whose archive file already exists gets the UTC date (then time) in its Dock name and file name.
 Each sequential move rereads a depth-two program projection, current role-identified state and referenced Q3
 history, plus markers-off ancestry. A fully visible candidate is reused only when every child-set stamp is complete;
 otherwise it gets its own complete scry. Its own timestamps come from its parent's child row, never the timestamp-less
@@ -675,9 +688,26 @@ The former full recheck projected about 17 minutes and
 41.8 GB of scratch writes for MCI's 121 moves; narrow reads avoid that repeated full-tree transport. Actual live apply
 latency is not claimed by these read-only measurements.
 
-The script never edits the program root/state, exports or deletes Workflowy records. After `--apply`, the Manager adds the root's
-earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
+The script never edits the program root/state, exports or deletes Workflowy records. `--apply` appends the cut to the
+cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, `OC_ARCHIVE_LEDGER`) as pending export. Then
+either `oc.sh archive_daily --export-only --apply` archives every pending cut in one batch, or the Manager adds the
+root's earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
 the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program at a wave boundary*.
+
+## Archive daily
+
+`bash scripts/oc.sh archive_daily` plans every unsealed full program (`oc_seal_status`'s scan; `--program "[ap:X]"`
+repeatable restricts it) and prints one 📦 line each; it writes nothing. `--apply` cuts each clean plan and then archives
+every pending cut. Clean: ConductorState parses, its own live keep list is used, every keep handle resolves, no override,
+and at least `--min-mib` (default 1) would move. Otherwise the line says why it is held; a keep list naming a whole
+folder adds a ⚠️ note. The daily run never overrides a keep list. The archive step runs once for the batch: one
+`system.cache.refresh` only when something is pending (a failure stops the step), then per earlier-record Dock
+`node.export` to its ledger file (never overwriting a file), `node.delete` only on `verified: true` with the node count
+the ledger expects (a short export from a stale cache removes its own file and retries next run), then one
+`system.archives.list`: a file is `dormant` until the daemon's next cache refresh has seen the Dock gone, then `active`.
+It adds no root-note link (one line a day would grow the root note): the Dock's machine note names the root. One 🗄️ line
+per piece, a summary line, and a report per run in `~/.local/state/opencode-companion/archive/daily/`. `--apply` holds
+the cut lock; a second run exits 2. `--export-only` runs only the archive step.
 
 ## Archive measure
 

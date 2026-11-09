@@ -50,6 +50,12 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_archive_cut_ledger(tmp_path, monkeypatch):
+    """No test may append a cut to the live cut ledger: archive_daily would try to archive it."""
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "archive" / "cuts.jsonl"))
+
+
+@pytest.fixture(autouse=True)
 def _no_live_account_selection(monkeypatch):
     """No test may read the machine's live Claude account selection or credential file: every reading is the default
     login at epoch 0 unless the test passes `account=` explicitly (or patches this again). Otherwise a run made after

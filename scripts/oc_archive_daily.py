@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""The daily archive run: plan every long program, cut what is clean, archive every pending cut, one line each.
+
+    oc.sh archive_daily                         dry run: plans every unsealed full program, writes nothing
+    oc.sh archive_daily --apply                 cuts each clean plan, then archives every pending cut
+    oc.sh archive_daily --program "[ap:X]" …    only these programs (repeatable)
+    oc.sh archive_daily --export-only [--apply] only the archive step, e.g. after attended
+                                                `oc.sh archive_cut --apply` runs with keep overrides
+
+The archive step is the documented hand procedure, once per run for the whole batch: one
+`system.cache.refresh` (only when something is pending; a failed refresh stops the step), then for
+each pending earlier-record Dock `node.export` with `output_file` into the Manager Library's
+workflowy/ folder, `node.delete` only on `verified: true` with the node count the cut ledger expects,
+then one `system.archives.list` naming each file's state (dormant until the daemon's next cache
+refresh has seen the Dock gone, then active). It never overrides a keep list: `oc.sh archive_cut
+--narrow-keep/--empty-keep` are for an attended run. A plan is clean when ConductorState reads, its
+own live keep list is used and every keep handle resolves, and at least --min-mib would move.
+
+Receipts: the cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, OC_ARCHIVE_LEDGER)
+and one report per run (`…/archive/daily/daily-‹UTC›.json`, with every program's captured output).
+Exit 0 ran (holds are not errors) · 1 error · 2 another archive run holds the lock.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+import oc_archive_cut as cut
+from oc_archive_inventory import InventoryIncomplete
+from oc_view import Workflowy
+
+MIB = 1024 * 1024
+
+
+def report_dir():
+    return cut.ledger_path().parent / "daily"
+
+
+# @beacon[
+#   id=oc-archive-daily@plan_holds,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Why an unattended run must not apply a plan: unreadable ConductorState, no live keep list (absent, null or read from history), an unresolved or ambiguous keep handle, a parent cycle, or any keep override.,
+# ]
+def plan_holds(plan):
+    """Reasons an unattended run leaves this plan for a person; empty means clean."""
+    warnings, holds = plan.get("warnings") or [], []
+    if any(w.startswith("conductor_state_missing_or_malformed") for w in warnings):
+        holds.append("ConductorState does not parse")
+    if plan.get("keep_source") is None:
+        holds.append("no keep list recorded (keep_writable absent or null)")
+    elif plan.get("keep_source") != "live":
+        holds.append(f"keep list read from history ({plan['keep_source'].split(':')[-1]}), not the live ConductorState")
+    unresolved = [w.split(": ", 1)[1] for w in warnings if w.startswith("keep_writable: ")]
+    if unresolved:
+        holds.append("keep handles that do not resolve: " + "; ".join(unresolved))
+    if any(w.startswith("parent_pointer_cycle") for w in warnings):
+        holds.append("parent-pointer cycle")
+    if plan.get("keep_overrides"):
+        holds.append("keep override in the plan")
+    return holds
+
+
+def short(text, n=60):
+    text = text.split(" — ", 1)[0]
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def folder_notes(plan):
+    notes = []
+    for w in plan.get("warnings") or []:
+        match = re.match(r"keep_writable_names_folder: (\S+) (.*) \(([^()]*)\) keeps (.*?) beneath it", w)
+        if match:
+            notes.append(f"{match[1]} {short(match[2], 40)} ({match[3]}) keeps {match[4]}")
+    return notes
+
+
+async def discover(wf):
+    """Unsealed full programs whose root is live, from the seal-status scan."""
+    import oc_seal_status
+    listing = await oc_seal_status.unsealed(wf)
+    return [row["root"] for row in listing["programs"]
+            if row.get("kind") == "full" and not row.get("archived") and not row.get("error")]
+
+
+async def one_program(wf, program, args):
+    """Plan one program and, when clean and --apply, cut it; returns its report row."""
+    log, row = io.StringIO(), {"program": program}
+    try:
+        with redirect_stdout(log):
+            root, parent, rows, interface, state = await cut.read_program(wf, program)
+            plan = cut.plan_cut(root, rows, interface, state)
+            plan["warnings"] = root.get("_read_warnings", []) + plan["warnings"]
+            cut.print_plan(plan)
+        row.update(title=cut.title(root), eligible=plan["summary"]["eligible"]["bytes"],
+                   kept=plan["summary"]["kept"]["bytes"], holds=plan_holds(plan), folders=folder_notes(plan),
+                   moves=len(plan["program"]) + len(plan["working"]))
+        if row["holds"]:
+            row["outcome"] = "held"
+        elif not row["moves"] or row["eligible"] < args.min_mib * MIB:
+            row["outcome"] = "nothing_to_cut"
+        elif not args.apply:
+            row["outcome"] = "would_cut"
+        else:
+            with redirect_stdout(log):
+                receipt = await cut.apply_cut(wf, root, parent, plan, print_next=False)
+            row.update(outcome="cut", dock=receipt["dock_ap"] or receipt["dock"], moved=receipt["moved"],
+                       moved_bytes=receipt["bytes"], planned=row["moves"])
+    except (InventoryIncomplete, ValueError, RuntimeError, KeyError, OSError) as error:
+        row.update(outcome="error", error=f"{type(error).__name__}: {str(error)[:300]}")
+    row["log"] = log.getvalue()
+    return row
+
+
+def pending_cuts(events):
+    """Cuts whose Dock has not been deleted (or found empty), merged per Dock in ledger order."""
+    done = {e["dock"] for e in events if e.get("event") in ("deleted", "empty_removed", "gone")}
+    pending = {}
+    for e in events:
+        if e.get("event") != "cut" or e["dock"] in done:
+            continue
+        p = pending.setdefault(e["dock"], {**e, "nodes": 0, "moved": 0, "bytes": 0, "working_lane": 0})
+        for key in ("nodes", "moved", "bytes", "working_lane"):
+            p[key] += e.get(key, 0)
+    return list(pending.values())
+
+
+# @beacon[
+#   id=oc-archive-daily@export_pending,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The batch archive step: one cache.refresh only when cuts are pending (a failure stops it), then per earlier-record Dock node.export to its ledger file (never overwriting), node.delete only on verified true with the expected node count, a stale-cache short count removes its own file for a retry; one archives.list gives each file's state.,
+# ]
+async def export_pending(wf, apply):
+    """Archive every pending cut; returns its report rows and the archives.list states."""
+    pending = pending_cuts(cut.ledger_read())
+    rows = []
+    if not pending:
+        return rows, {}
+    if not apply:
+        return [{"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
+                 "outcome": "pending", "bytes": p["bytes"]} for p in pending], {}
+    try:
+        await cut.jcall(wf, "system", "cache.refresh", {})
+    except (RuntimeError, ValueError) as error:
+        return [{"outcome": "refresh_failed", "error": str(error)[:300], "pending": len(pending)}], {}
+    for p in pending:
+        dock, row = p["dock"], {"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
+                                "bytes": p["bytes"]}
+        rows.append(row)
+        expected = 1 + p["nodes"] + (1 if p["working_lane"] else 0)
+        local = Path(cut.oc_history_settings.load().library_dir) / "workflowy" / Path(p["file"].replace("\\", "/")).name
+        if local.exists():
+            row.update(outcome="held", why=f"{local.name} already exists; never overwritten")
+            continue
+        try:
+            ack = await cut.jcall(wf, "node", "export", {"node_handle": dock, "output_file": p["file"],
+                                                          "archive_name": p["name"]})
+        except RuntimeError as error:
+            if "not found" in str(error).lower() or "NodeNotFound" in str(error):
+                cut.ledger_append({"event": "gone", "dock": dock, "why": str(error)[:200]})
+                row.update(outcome="gone", why="the Dock no longer exists; nothing to archive")
+            else:
+                row.update(outcome="export_failed", why=str(error)[:300])
+            continue
+        count = ack.get("node_count")
+        if count == 1 and expected > 1:
+            row.update(outcome="held", why="the export holds only the Dock: the cache has not caught up; retried next run")
+            local.unlink(missing_ok=True)
+            continue
+        if ack.get("verified") is not True or count != expected:
+            if isinstance(count, int) and count < expected:
+                local.unlink(missing_ok=True)  # our own short file from a stale cache; the next run retries
+                why = f"exported {count} of {expected} nodes (stale cache); file removed, retried next run"
+            else:
+                why = f"verified={ack.get('verified')}, {count} nodes where the ledger expects {expected}; kept, not deleted"
+            cut.ledger_append({"event": "export_held", "dock": dock, "file": p["file"], "why": why})
+            row.update(outcome="held", why=why)
+            continue
+        cut.ledger_append({"event": "exported", "dock": dock, "file": p["file"], "nodes": count,
+                           "bytes_written": ack.get("bytes_written"), "nodes_sha256": ack.get("nodes_sha256")})
+        try:
+            await cut.jcall(wf, "node", "delete", {"node_handle": dock})
+        except RuntimeError as error:
+            row.update(outcome="exported_not_deleted", why=str(error)[:300], nodes=count)
+            continue
+        cut.ledger_append({"event": "deleted", "dock": dock, "file": p["file"]})
+        row.update(outcome="archived", nodes=count, bytes_written=ack.get("bytes_written"))
+    states = {}
+    try:
+        listing = await wf.call("system", "archives.list", {})
+        for line in listing.splitlines():
+            match = re.match(r"^(\S+\.json) · (\w+)", line)
+            if match:
+                states[match[1]] = match[2]
+    except Exception as error:  # noqa: BLE001 — the listing is a report, never a reason to fail the run
+        states["_error"] = str(error)[:200]
+    for row in rows:
+        if row.get("file"):
+            row["state"] = states.get(Path(row["file"].replace("\\", "/")).name)
+    return rows, states
+
+
+def mib(n):
+    return f"{(n or 0) / MIB:.1f} MiB"
+
+
+def line_for(row):
+    name = f"{short(row.get('title') or '')} {row['program']}".strip()
+    out = row["outcome"]
+    if out == "cut":
+        text = f"cut {row['moved']} of {row['planned']} subtrees, {mib(row['moved_bytes'])} → {row['dock']}"
+    elif out == "would_cut":
+        text = f"would cut {row['moves']} subtrees, {mib(row['eligible'])}"
+    elif out == "nothing_to_cut":
+        text = f"nothing to cut ({mib(row['eligible'])} eligible)"
+    elif out == "held":
+        text = f"held ({mib(row['eligible'])} eligible): " + "; ".join(row["holds"])
+    else:
+        text = "error: " + row.get("error", "")
+    if row.get("folders"):
+        text += " · ⚠️ keep list names a whole folder: " + "; ".join(row["folders"])
+    return f"📦 {name} · {text}"
+
+
+def export_line(row):
+    if row["outcome"] == "refresh_failed":
+        return f"🗄️ archive step stopped: cache.refresh failed ({row['error']}); {row['pending']} cuts stay pending"
+    text = {"archived": f"archived {row.get('nodes')} nodes → {Path(row['file'].replace(chr(92), '/')).name} "
+                        f"({row.get('state') or 'state unknown'})",
+            "pending": f"pending export, {mib(row.get('bytes'))} → {Path(row['file'].replace(chr(92), '/')).name}"
+            }.get(row["outcome"], f"{row['outcome']}: {row.get('why', '')}")
+    return f"🗄️ {row['dock']} ({row['program']}) · {text}"
+
+
+async def daily(args):
+    started = datetime.now(timezone.utc)
+    report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": []}
+    async with Workflowy() as wf:
+        if not args.export_only:
+            programs = args.program or await discover(wf)
+            for program in programs:
+                row = await one_program(wf, program, args)
+                report["programs"].append(row)
+                print(line_for(row), flush=True)
+        report["archives"], report["archive_states"] = await export_pending(wf, args.apply)
+        for row in report["archives"]:
+            print(export_line(row), flush=True)
+    cut_bytes = sum(r.get("moved_bytes") or 0 for r in report["programs"])
+    archived = sum(1 for r in report["archives"] if r["outcome"] == "archived")
+    report["finished"] = datetime.now(timezone.utc).isoformat()
+    path = report_dir() / f"daily-{started:%Y%m%dT%H%M%SZ}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    mode = "" if args.apply else "DRY RUN · "
+    print(f"📦 {mode}{len(report['programs'])} programs planned · {mib(cut_bytes)} cut · {archived} pieces archived · "
+          f"report {path}", flush=True)
+    return 0
+
+
+# @beacon[
+#   id=oc-archive-daily@main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one daily archive command for a Manager or a timer: dry run by default; --apply cuts the clean plans and archives every pending cut in one batch under the cut lock; never overrides a keep list; one line per program and per archived piece plus a report file.,
+# ]
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--apply", action="store_true", help="cut the clean plans and archive every pending cut (default: dry run)")
+    parser.add_argument("--program", action="append", metavar="HANDLE", help="only this program (repeatable)")
+    parser.add_argument("--export-only", action="store_true", help="only the archive step for pending cuts")
+    parser.add_argument("--min-mib", type=float, default=1.0, help="smallest cut worth a piece, in MiB (default 1)")
+    args = parser.parse_args(argv)
+    try:
+        if not args.apply:
+            return asyncio.run(daily(args))
+        import fcntl
+        with open(f"{tempfile.gettempdir()}/oc_archive_cut.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("archive_daily: another archive run holds the lock; nothing done", file=sys.stderr)
+                return 2
+            return asyncio.run(daily(args))
+    except (ValueError, RuntimeError, KeyError, OSError) as error:
+        print(f"archive_daily: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
