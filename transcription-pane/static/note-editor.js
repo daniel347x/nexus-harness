@@ -8,7 +8,8 @@
  * Unsaved text stays on this device (localStorage, one entry per note key) until Save or Cancel: Escape, a reload or a
  * closed page keeps it, and the next open offers it back, including that draft's own base. Save calls the caller's
  * save(text, capture) with the base this buffer began from and one operation id (the same id, retry true, when a reply
- * never arrived); afterSave runs only for that operation's acknowledgement. A failure or a lost reply keeps the window
+ * never arrived); afterSave runs only for that operation's acknowledgement. That acknowledgement does not close a
+ * reopened editor or delete its draft once the editor holds later words. A failure or a lost reply keeps the window
  * open with the text and says why, without inventing an unsaved result. Delete note asks once, then saves empty text
  * through that same path; it is offered only for a saved note.
  * Refine cleans the note (the selection, or the whole note; After --- the part after the last --- line) with this
@@ -762,12 +763,21 @@
       }
     })();
   }
-  // This operation's acknowledgement only: its afterSave, its draft, never a newer editor's buffer or close.
+  // This operation's acknowledgement only: its afterSave, and the draft and presentation that still hold the words it
+  // submitted. A reused edit id keeps an unchanged resend; it is not authority over later words in a reopened editor, or
+  // over a draft rewritten after this Save was issued. Delete still clears: that draft was not rewritten after the empty
+  // submission. A background run does not pass a presentation, and reopen of that key is already refused while it runs.
   function finishOwned(owned, capture, result) {
     try { owned.afterSave?.(result); } catch (e) { console.error('note after-save', e); }
     const newer = current && current.key === owned.key && current.editId !== owned.editId;
-    if (!newer && draftStillOwned(owned.key, owned.editId)) clearDraft(owned.key);
-    if (current && current.editId === owned.editId) close();
+    const submitted = typeof capture?.text === 'string' ? capture.text : null;
+    const reopened = !!(owned.presentation && current && current !== owned.presentation
+      && current.key === owned.key && current.editId === owned.editId);
+    const laterWords = reopened && submitted !== null && current.box.value !== submitted;
+    const draftNow = owned.draftAtIssue !== undefined ? (readDraft(owned.key)?.text ?? null) : undefined;
+    const draftRewritten = owned.draftAtIssue !== undefined && draftNow !== owned.draftAtIssue;
+    if (!newer && !laterWords && !draftRewritten && draftStillOwned(owned.key, owned.editId)) clearDraft(owned.key);
+    if (current && current.editId === owned.editId && !laterWords) close();
     if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') void loadVersions(owned.key);
   }
   function undo(open) {
@@ -785,9 +795,12 @@
     if (open.saving || open.run || open.writing || open.picker) return false;
     open.saving = true; paintButtons(open); say(open, 'Saving…');
     const capture = submission(open, text, intent?.base);
+    // Snapshot the issuing presentation and the draft it had. A reused edit id is not authority over words written later.
+    const owned = { key: open.key, editId: open.editId, afterSave: open.afterSave, presentation: open,
+      draftAtIssue: readDraft(open.key)?.text ?? null };
     try {
       const result = await callSaver(open.saver, capture);
-      finishOwned({ key: open.key, editId: open.editId, afterSave: open.afterSave }, capture, result);
+      finishOwned(owned, capture, result);
       return true;
     } catch (e) {
       if (current === open) {
@@ -814,6 +827,8 @@
     open.saving = true; paintButtons(open); say(open, 'Saving…');
     const capture = versionCapture(open, submitted);
     const distinct = open.box.value !== submitted;
+    const owned = { key: open.key, editId: open.editId, afterSave: open.afterSave, presentation: open,
+      draftAtIssue: readDraft(open.key)?.text ?? null };
     try {
       const result = await callSaver(open.saver, capture);
       const still = current === open;
@@ -822,7 +837,7 @@
         void loadVersions(open.key);
         say(open, 'That version is saved. The words still in the note were not sent.');
       } else if (still && buffer === submitted) {
-        finishOwned({ key: open.key, editId: open.editId, afterSave: open.afterSave }, capture, result);
+        finishOwned(owned, capture, result);
       }
       return true;
     } catch (e) {
@@ -838,7 +853,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root has no subject. The buffer's base is the saved version it began from, including a restored draft's own base, never a freshly fetched note substituted for that base. A restored or reopened uncertain edit keeps its edit id and, when supplied or still unsettled, its operation id, so Save without another input settles that owned draft and a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. Quiet versions sit beside the count and load on demand; choosing one keeps the prior current and a distinct unsent buffer. A failed versions read does not block Save. Phone: the full visible screen and textEntry's shared ⌨; desktop: the original panel. Focus inside the tap raises the keyboard. Escape keeps unsaved text; Cancel drops it. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root has no subject. The buffer's base is the saved version it began from, including a restored draft's own base, never a freshly fetched note substituted for that base. A restored or reopened uncertain edit keeps its edit id and, when supplied or still unsettled, its operation id, so Save without another input settles that owned draft and a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close that reopened editor or delete its draft once the editor holds later words; the reused edit id is not authority over them. Quiet versions sit beside the count and load on demand; choosing one keeps the prior current and a distinct unsent buffer. A failed versions read does not block Save. Phone: the full visible screen and textEntry's shared ⌨; desktop: the original panel. Focus inside the tap raises the keyboard. Escape keeps unsaved text; Cancel drops it. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
   // ]
   let editSerial = 0;
   function open(args = {}) {

@@ -402,3 +402,175 @@ test('W3 shared editor: Escape/reopen and a supplied Open keep the unsettled ope
   assert.equal(draftPosts[0].text, 'draft U');
   assert.equal(page.store.get('opc_note_draft_v1:item:draft') ?? null, null);
 });
+
+// F12: a held Save, Escape, and a same-key reopen. The real input/Save/Escape handlers drive it.
+function heldEditor() {
+  const page = editorPage();
+  const posts = [];
+  const waiting = [];
+  let callbacks = 0;
+  const saver = (text, capture) => {
+    posts.push(JSON.parse(JSON.stringify(capture)));
+    return new Promise(resolve => waiting.push(resolve));
+  };
+  return {
+    page, posts, saver,
+    callbacks: () => callbacks,
+    afterSave: () => { callbacks++; },
+    release(result) {
+      const resolve = waiting.shift();
+      if (!resolve) throw new Error('no held acknowledgement');
+      resolve(result || {outcome: 'applied', current: posts.at(-1).text, snapshotRevision: 'rev'});
+    },
+    escape() {
+      page.listeners.find(entry => entry.type === 'keydown').fn({key: 'Escape', preventDefault() {}, stopPropagation() {}});
+    },
+    type(text) {
+      const box = page.document.querySelector('textarea');
+      box.value = text;
+      box.fire('input');
+      return box;
+    },
+    clickSave() { page.document.querySelector('.opc-note-save').click(); },
+    draft(key) {
+      const raw = page.store.get('opc_note_draft_v1:' + key);
+      return raw == null ? null : JSON.parse(raw);
+    },
+  };
+}
+
+test('F12 shared editor: delayed S leaves reopened N in the same editor, its draft and the next Save', async () => {
+  const h = heldEditor();
+  const key = 'item:held';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].text, 'submitted S');
+  const firstId = h.posts[0].operationId;
+  h.escape();
+  assert.equal(h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave}), true);
+  const box = h.type('unsent N');
+  assert.equal(box.readOnly, false);
+  assert.equal(h.draft(key).text, 'unsent N');
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1, 'S acknowledgement still runs its callback once');
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+  assert.equal(h.page.document.querySelector('textarea'), box);
+  assert.equal(box.isConnected, true);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(box.readOnly, false);
+  assert.equal(h.draft(key).text, 'unsent N');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.length, 2);
+  assert.equal(h.posts[1].text, 'unsent N');
+  assert.equal(h.posts[1].base, 'base B');
+  assert.equal(h.posts[1].retry, false);
+  assert.notEqual(h.posts[1].operationId, firstId);
+  h.release();
+  await flush();
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft(key), null);
+});
+
+test('F12 shared editor: an older acknowledgement does not settle a newer issued submission', async () => {
+  const h = heldEditor();
+  const key = 'item:newer';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  const box = h.type('unsent N');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts[1].text, 'unsent N');
+  assert.notEqual(h.posts[1].operationId, h.posts[0].operationId);
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+  assert.equal(h.page.document.querySelector('textarea'), box);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(h.draft(key).text, 'unsent N');
+  assert.equal(h.posts.length, 2, 'the newer submission is still held');
+  h.release();
+  await flush();
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft(key), null);
+  assert.equal(h.callbacks(), 2);
+});
+
+test('F12 shared editor: a different-key editor keeps N when the older acknowledgement lands', async () => {
+  const h = heldEditor();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key: 'item:held', save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key: 'item:other', save: h.saver, afterSave: h.afterSave});
+  const box = h.type('unsent N');
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.page.document.querySelector('textarea'), box);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(h.draft('item:other').text, 'unsent N');
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+});
+
+test('F12 shared editor: an unchanged reopened submission still settles, and delete still clears', async () => {
+  const h = heldEditor();
+  const key = 'item:same';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft(key), null);
+  h.page.ctx.confirm = () => true;
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'saved note', key: 'item:delete', save: h.saver, afterSave: h.afterSave});
+  h.type('saved note plus');
+  h.page.document.querySelector('.opc-note-delete').click();
+  await flush();
+  assert.equal(h.posts.at(-1).text, '');
+  h.release();
+  await flush();
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft('item:delete'), null);
+});
+
+test('F12 shared editor: leaving again after N keeps that draft when S acknowledges', async () => {
+  const h = heldEditor();
+  const key = 'item:left';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('unsent N');
+  h.escape();
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.draft(key).text, 'unsent N');
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  const box = h.page.document.querySelector('textarea');
+  assert.equal(box.value, 'unsent N');
+  assert.equal(box.readOnly, false);
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.at(-1).text, 'unsent N');
+  assert.equal(h.posts.at(-1).retry, false);
+});

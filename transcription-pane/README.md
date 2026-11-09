@@ -2696,7 +2696,9 @@ Unsaved text stays on that device (localStorage, per note) until Save, Delete no
 and the next open offers it back, saying so. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
 entry, a whole read's 📝/✎ close that full view) runs once that Save's acknowledgement has arrived, including a
 background Refine & Save, never at the moment the window closes, and never for a newer editor. Cancel, Escape, a
-failure or a reply that never arrived do not run it.
+failure or a reply that never arrived do not run it. Leaving that Save and reopening the same note keeps the edit id
+for an unchanged resend. Once the reopened editor holds different words, the older acknowledgement still runs its
+after-save once, but it does not close that editor or delete the new draft; the next Save sends those words as they stand.
 
 **RA&S** (Refine & Save, between Cancel and Save: the main box's Refine & Send for a note, `refineAndSave`) does Refine and
 Save in one tap. Its menu has the main box's two choices: **Refine, then Save** (the selection, else the whole note) and
