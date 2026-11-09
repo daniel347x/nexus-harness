@@ -6,9 +6,12 @@
     oc.sh usage_db report --role implementer --model glm --hours-per-week 40
     oc.sh usage_db sample
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
+    oc.sh usage_db backup                      # one compressed copy into the Manager Library
+    oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
 
-Build is quiet on success; --json prints its compact receipt. Report and query
-print requested data. Source databases and native transcripts are read-only.
+Build, sample and backup are quiet on success; --json prints the compact receipt.
+Report and query print requested data. Source databases and native transcripts
+are read-only.
 """
 from __future__ import annotations
 
@@ -74,17 +77,114 @@ def build(db, args, since, until):
     return receipt
 
 
+BACKUP_NAME = re.compile(r"usage-(\d{4}-\d{2})-\d{2}\.sqlite\.gz")
+
+
+# @beacon[
+#   id=usage-db@backup,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Daily backup: an online, consistent copy through SQLite's backup API (never a raw copy of the live WAL file), gzip-compressed into the Manager Library's usage-db folder; keeps the newest 14 days plus the first copy of each month. The quota readings exist nowhere else, and old calls cannot be rebuilt once their sessions are trimmed.,
+# ]
+def backup(db, source, dest_dir, keep_days=14):
+    import gzip
+    import shutil
+    started = time.time()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / f"usage-{datetime.now().strftime('%Y-%m-%d')}.sqlite.gz"
+    snapshot = source.parent / f".usage-backup-{os.getpid()}.sqlite"
+    part = target.with_name(target.name + ".part")
+    try:
+        copy = sqlite3.connect(snapshot)
+        try:
+            db.backup(copy)
+        finally:
+            copy.close()
+        source_bytes = snapshot.stat().st_size
+        with open(snapshot, "rb") as raw, gzip.open(part, "wb", compresslevel=6) as packed:
+            shutil.copyfileobj(raw, packed, 1 << 20)
+        os.replace(part, target)
+    finally:
+        snapshot.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
+    copies = sorted((p for p in dest_dir.iterdir() if BACKUP_NAME.fullmatch(p.name)), key=lambda p: p.name)
+    keep = {p.name for p in copies[-keep_days:]}
+    first_of_month = {}
+    for p in copies:
+        first_of_month.setdefault(BACKUP_NAME.fullmatch(p.name)[1], p.name)
+    keep |= set(first_of_month.values())
+    removed = [p.name for p in copies if p.name not in keep]
+    for name in removed:
+        (dest_dir / name).unlink(missing_ok=True)
+    return {"ok": True, "path": str(target), "bytes": target.stat().st_size, "source_bytes": source_bytes,
+            "kept": len(copies) - len(removed), "removed": removed, "seconds": round(time.time() - started, 1)}
+
+
+UNIT_DIR = Path.home() / ".config/systemd/user"
+TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, start timeout seconds)
+    "usage-db-sample": ("one quota reading of every subscription", "usage_db sample",
+                        "OnBootSec=3min\nOnUnitActiveSec=5min\nAccuracySec=30s", 240),
+    "usage-db-build": ("load new model calls from every session", "usage_db build --since 2h",
+                       "OnBootSec=5min\nOnUnitActiveSec=15min\nAccuracySec=1min", 900),
+    "usage-db-backup": ("daily compressed backup into the Manager Library", "usage_db backup",
+                        "OnCalendar=*-*-* 04:30:00\nPersistent=true\nAccuracySec=5min", 3600),
+}
+
+
+# @beacon[
+#   id=usage-db@timers,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Installs, removes or shows the three systemd user timers that keep the usage database filling and backed up: a quota reading every 5 minutes, a call load every 15, a backup daily at 04:30 (caught up after a missed day).,
+# ]
+def timers(action):
+    import subprocess
+    launcher = Path(__file__).resolve().parent / "oc.sh"
+    names = [f"{unit}.timer" for unit in TIMERS]
+    run = lambda *cmd: subprocess.run(["systemctl", "--user", *cmd], capture_output=True, text=True, timeout=60)
+    if action == "install":
+        UNIT_DIR.mkdir(parents=True, exist_ok=True)
+        for unit, (what, command, schedule, timeout) in TIMERS.items():
+            (UNIT_DIR / f"{unit}.service").write_text(
+                f"[Unit]\nDescription=Usage database: {what} (opencode-companion)\n\n"
+                f"[Service]\nType=oneshot\nExecStart=/bin/bash {launcher} {command}\nTimeoutStartSec={timeout}\n",
+                encoding="utf-8")
+            (UNIT_DIR / f"{unit}.timer").write_text(
+                f"[Unit]\nDescription=Usage database: {what}\n\n[Timer]\n{schedule}\n\n"
+                "[Install]\nWantedBy=timers.target\n", encoding="utf-8")
+        for cmd in (["daemon-reload"], ["enable", "--now", *names]):
+            done = run(*cmd)
+            if done.returncode != 0:
+                print((done.stdout + done.stderr).strip(), file=sys.stderr)
+                return 1
+    elif action == "uninstall":
+        run("disable", "--now", *names)
+        for unit in TIMERS:
+            for suffix in ("service", "timer"):
+                (UNIT_DIR / f"{unit}.{suffix}").unlink(missing_ok=True)
+        run("daemon-reload")
+        print("removed the usage database timers; the database and its backups stay")
+        return 0
+    done = run("list-timers", "--all", *names)
+    print((done.stdout or done.stderr).strip())
+    return 0
+
+
 # @beacon[
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, sample, report and SQL query surface; keeps the ledger outside git and exposes filters and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, sample, report, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("OC_USAGE_DB", DEFAULT_DB)))
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("build", "report", "sample", "query"):
+    command = sub.add_parser("timers", help="the systemd user timers that keep the database filling and backed up")
+    group = command.add_mutually_exclusive_group()
+    group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
+    group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
+    for name in ("build", "report", "sample", "query", "backup"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -109,10 +209,24 @@ def main(argv=None):
             command.add_argument("--file", type=Path)
         if name == "sample":
             command.add_argument("--import-file", type=Path, help="import an existing usage JSON receipt instead of reading providers")
+        if name == "backup":
+            command.add_argument("--dest", type=Path, help="backup folder; default the Manager Library's usage-db/")
+            command.add_argument("--keep-days", type=int, default=14)
     args = parser.parse_args(argv)
+    if args.command == "timers":
+        return timers("install" if args.install else "uninstall" if args.uninstall else "status")
     now = time.time()
     try:
         with connect(args.db) as db:
+            if args.command == "backup":
+                dest = args.dest
+                if dest is None:
+                    from oc_history_settings import load as library_settings
+                    dest = Path(library_settings().library_dir) / "usage-db"
+                result = backup(db, args.db.expanduser().resolve(), dest, args.keep_days)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                return 0
             if args.command == "build":
                 until = stamp(args.until, now) if args.until else now
                 since = stamp(args.since, until)

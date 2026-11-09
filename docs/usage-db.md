@@ -29,6 +29,45 @@ data. Native transcript cursors and the OpenAI tap's byte offset are durable.
 OpenCode uses its creation-time index, revisits unsettled calls, and extracts
 scalar usage and tool names in SQL before Python receives any row.
 
+## Keeping it filled and backed up
+
+Calls are loaded from every session's own records, one row per model round trip,
+so nothing is sampled on that side. Subscription meters are different: a provider
+reports its percentage only as of now, so the meter history exists only if it is
+read regularly. Three systemd user timers do both, plus a daily backup:
+
+```bash
+bash scripts/oc.sh usage_db timers --install     # once per machine; safe to rerun
+bash scripts/oc.sh usage_db timers               # status
+bash scripts/oc.sh usage_db timers --uninstall   # stop and remove; data and backups stay
+```
+
+| Timer | Runs | Does |
+|---|---|---|
+| `usage-db-sample` | every 5 minutes | `usage_db sample`: one reading of every subscription meter into `quota_readings` |
+| `usage-db-build` | every 15 minutes | `usage_db build --since 2h`: every new call from OpenCode, native Claude and the OpenAI tap |
+| `usage-db-backup` | daily at 04:30, caught up after a missed day | `usage_db backup` |
+
+All three are quiet on success; `journalctl --user -u usage-db-sample -u usage-db-build -u usage-db-backup`
+shows their runs. The meter readings exist only here, and old calls cannot be
+rebuilt once their sessions are trimmed, so the backup matters. `usage_db backup`
+takes an online, consistent copy through SQLite's backup API (never a raw copy of
+the live file), gzips it into the Manager Library's `usage-db/` folder
+(`library_dir` from the History settings: `E:\__daniel347x\__Files\ManagerLibrary\usage-db`,
+the folder Dan backs up), and keeps the newest 14 days plus the first copy of
+each month. `--dest` and `--keep-days` override them. To restore one, stop the
+timers first:
+
+```bash
+bash scripts/oc.sh usage_db timers --uninstall
+gunzip -c /mnt/e/__daniel347x/__Files/ManagerLibrary/usage-db/usage-YYYY-MM-DD.sqlite.gz > ~/.local/state/opencode-companion/usage.sqlite
+rm -f ~/.local/state/opencode-companion/usage.sqlite-wal ~/.local/state/opencode-companion/usage.sqlite-shm
+bash scripts/oc.sh usage_db timers --install
+```
+
+A restored copy lacks only what came after its date; the next builds reload the
+calls whose sessions still exist.
+
 ## Query it later
 
 `programs`, `sessions`, `calls`, `quota_readings` and `prices` are ordinary tables.

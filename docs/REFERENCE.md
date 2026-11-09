@@ -702,6 +702,9 @@ GLM Flash seat budgets. `--program`, `--role`, `--model`, `--level`, `--provider
 and `--account` select the report; `--hours-per-week` selects the workload target.
 `usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
+`usage_db timers --install` (once per machine) keeps it filled and backed up: a
+meter reading every 5 minutes, a call load every 15, and `usage_db backup` daily
+into the Manager Library's `usage-db/` folder (14 days plus one per month).
 See [the usage database method and examples](usage-db.md) for source coverage,
 fork exclusion, unknown account provenance and the limits of quota fitting.
 
