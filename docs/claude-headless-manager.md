@@ -291,7 +291,13 @@ that the old host was never signalled or replaced.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
 (for example, `third`). This resolves the actual enrolled login, reads its own weekly/model-specific
-quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
+quota and labels it; no ChatGPT/Codex read is made. Plain and named calls also return every enrolled
+Claude account in `claude_accounts`, in enrolment order, while the legacy `claude` reading stays the
+selected or named one. A login due for renewal gets one detached native zero-turn `/context` renewal
+per account: the call returns immediately with that account's last-good reading marked stale and its
+true age, or `not available yet — refresh triggered; retry in about a minute` with `retry_at`.
+`--refresh` remains the deliberate synchronous renewal; `--refresh-only` remains a forced, wholly
+non-renewing read for automatic callers. Unknown room stays unknown.
 
 For a deliberate full restart, keep the affected program/current-Conductor and in-flight/wait list in its
 ordinary session record, then queue this as the **last action of the turn**. The current host's full

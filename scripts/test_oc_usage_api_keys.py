@@ -312,13 +312,14 @@ def test_default_json_is_additive_and_text_keeps_existing_prefix(monkeypatch, ca
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: claude)
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
     monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(api, "read_all", lambda: {"kimi": _normalized("kimi"), "zai": _normalized("zai")})
     baseline = oc_usage.render(claude, chatgpt, None)
     extended = oc_usage.render(claude, chatgpt, None, {"kimi": _normalized("kimi"), "zai": _normalized("zai")})
     assert extended[:len(baseline)] == baseline
     assert oc_usage.main(["--json"]) == 0  # the new provider answered even though both legacy readings failed
     data = json.loads(capsys.readouterr().out)
-    assert {"claude", "chatgpt", "claude_frame_line", "kimi", "zai"} == set(data)
+    assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai"} == set(data)
     assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
 
 
@@ -326,9 +327,10 @@ def test_legacy_focused_modes_never_touch_api_provider_registry(monkeypatch, cap
     monkeypatch.setattr(api, "read_all", lambda: pytest.fail("Claude-only must not read API providers"))
     monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: {"ok": False, "error": "x"})
     monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     assert oc_usage.main(["--provider", "claude", "--json"]) == 1
     data = json.loads(capsys.readouterr().out)
-    assert set(data) == {"claude", "chatgpt", "claude_frame_line"}
+    assert set(data) == {"claude", "chatgpt", "claude_frame_line", "claude_accounts"}
 
 
 def test_argparse_help_lists_new_providers(capsys):
