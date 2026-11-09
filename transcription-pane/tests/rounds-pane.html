@@ -46,8 +46,15 @@
         if(init?.method==='POST'){const b=JSON.parse(init.body);inert.starPosts.push(b);
           if(typeof b.starred==='boolean'){if(b.starred){inert.stars[b.key]=inert.retained[b.key]||entry(C.E.find(e=>e.star?.key===b.key));delete inert.retained[b.key];}
             else{inert.retained[b.key]=inert.stars[b.key];delete inert.stars[b.key];}}
-          if('note'in b){const e=inert.stars[b.key]||inert.retained[b.key];if(b.note)e.note=b.note;else delete e.note;}
-          inert.starRev++;return response(starReply(b.key));}
+          const words=Object.hasOwn(b,'text')?b.text:(Object.hasOwn(b,'note')?b.note:undefined);
+          if(words!==undefined){
+            if(typeof words!=='string')return response({schemaVersion:1,error:'fixture note text must be a string'},400);
+            const e=inert.stars[b.key]||inert.retained[b.key];if(!e)return response({schemaVersion:1,error:'fixture item missing'},404);
+            if(words)e.note=words;else delete e.note;
+          }
+          inert.starRev++;
+          const reply=starReply(b.key);
+          return response(words!==undefined?{...reply,outcome:'applied',current:words,snapshotRevision:String(inert.starRev)}:reply);}
         if(q.key)return response({...starReply(q.key),body:{kind:'message',text:C.E.find(e=>e.star?.key===q.key)?.text||''}});
         return response({schemaVersion:1,revision:String(inert.starRev),stars:inert.stars,retainedNotes:retainedNotes()});
       }
@@ -151,7 +158,9 @@
     check('☆ writes only that item and remains in the pane',inert.starPosts.at(-1).key===C.R[54].reply.star.key&&li(54).querySelector('.round-star').textContent==='★'&&shown(panel));
     own.querySelector('.round-note-add').click();await until(()=>hd.querySelector('.opc-note-editor'),'note editor');
     const editorBox=hd.querySelector('.opc-note-editor textarea');editorBox.value='Pane **note**';editorBox.dispatchEvent(new hw.Event('input',{bubbles:true}));hd.querySelector('.opc-note-save').click();
-    await until(()=>!hd.querySelector('.opc-note-editor'),'saved note');check('📝 Save uses existing note path and repaints without closing pane',mine(55).querySelector('.round-note').textContent.includes('Pane note')&&shown(panel));
+    await until(()=>!hd.querySelector('.opc-note-editor'),'saved note');
+    const notePost=inert.starPosts.at(-1);
+    check('📝 Save uses existing note path and repaints without closing pane',notePost?.key===C.R[55].you.star.key&&notePost.text==='Pane **note**'&&typeof notePost.base==='string'&&typeof notePost.operationId==='string'&&notePost.operationId.length>0&&!('note' in notePost)&&mine(55).querySelector('.round-note').textContent.includes('Pane note')&&shown(panel));
     he('history-rounds-starred').click();await frames();check('★ filter never hides unread rounds',list.children.length===120&&he('history-rounds-starred').getAttribute('aria-pressed')==='true');he('history-rounds-starred').click();
     const dot=li(55).querySelector('button.round-read');dot.click();await until(()=>inert.posts.length===postCount+1,'dot write');
     check('read dot toggles exactly its round through existing store',inert.posts.at(-1).set[C.R[55].reply.star.key]===true&&li(55).querySelector('button.round-read').textContent==='○');

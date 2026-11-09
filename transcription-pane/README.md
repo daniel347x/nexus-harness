@@ -5041,7 +5041,7 @@ call with a fake CLI (the sealed argument vector, the prompt on stdin, the selec
 token gone, the switch gate, an API-key or tool route refused at its first frame, the time limit and the page going away
 killing the whole process group, CLI errors in plain words) and the route (schema, origin, its hold on the restart, a closed
 connection heard as gone). `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone, the Programs frame's parent editor,
-desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once, each then showing the refined note;
+desktop) and `rounds-list` a whole read's 📝 → RA&S closing the editor at once and that full view when the save is acknowledged, each then showing the refined note;
 in the same places the entry (or the round's note line) outlined until it has saved, through a repaint, then the done
 cue, a failed Refine clearing it with its red notice kept; and `item-stars` replies held and let go out of order (the
 older arriving last) never repainting the older note, for two notes and for a star with a note.
