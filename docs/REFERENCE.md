@@ -47,6 +47,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   saved subscription is still readable and marked inactive. Expired or rejected tokens show an auth-needed or
   stale reading: OpenCode refreshes it on its next Grok call. Usage never refreshes or activates a credential
   and never makes a model call. This replaces the scratch `grok-sub/grok_check.py billing` reader.
+- **OpenRouter prepaid credit:** plain `oc.sh usage` also prints the lifetime balance remaining of total credit and
+  current-key usage, or use `oc.sh usage --provider openrouter`; `--json` adds the normalized `openrouter` reading.
+  The balance is `total_credits - total_usage`, never resets, and warns below $50 by default; a configured key limit
+  is separate. A `/credits` 403 leaves that balance unknown rather than zero while `/key` usage still shows.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.

@@ -118,7 +118,7 @@ import oc_usage_kimi  # noqa: F401
 import oc_usage_zai  # noqa: F401
 # Wave-2 registration slots (replace the marker with the import; separate lines keep their merges independent):
 import oc_usage_grok  # noqa: F401
-# P4: import oc_usage_openrouter  # noqa: F401
+import oc_usage_openrouter  # noqa: F401
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
