@@ -33,6 +33,9 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `--timeout 30` bounds each catalog pass, `--probe-timeout 180` each probe; rollback has its own budgets.
   `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
   fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
+- **Subscription quota:** `bash scripts/oc.sh usage` prints Claude Max and ChatGPT, then Kimi Code's five-hour/monthly
+  windows and z.ai's five-hour/weekly credit windows. Use `--provider kimi` or `--provider zai` for one; `--json`
+  adds `kimi` and `zai` readings without changing the existing keys. Both use the active OpenCode credential in memory.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.

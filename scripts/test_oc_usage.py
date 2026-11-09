@@ -887,6 +887,7 @@ def test_plain_usage_uses_the_account_aware_chatgpt_read(monkeypatch, capsys):
     monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("plain usage must resolve the account"))
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {})  # keep this legacy-shape test offline
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["claude"]["ok"] and data["chatgpt"]["account"]["label"] == "work"
