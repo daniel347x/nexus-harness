@@ -115,6 +115,97 @@ class ProbeLogTests(unittest.TestCase):
         self.assertEqual(s.probe_failures('timestamp=1 level=WARN run=r message="mcp transport error"', staged), [])
 
 
+class ForeignPluginTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.home = temp / 'home'
+        self.config = self.home / '.config' / 'opencode'
+        (self.config / 'plugins').mkdir(parents=True)
+        self.foreign = self.config / 'plugins' / 'codenomad-session-pruning.ts'
+        self.foreign.write_text('stub')
+        (self.config / 'plugins' / 'context-status.ts').write_text('ours')
+        self.stack.enter_context(patch.object(s, 'CONFIG_HOME', self.config))
+        self.stack.enter_context(patch.object(s, 'HOME', self.home))
+
+    def test_plugin_id_and_target_failures_name_the_foreign_file_only(self):
+        self.assertEqual(
+            s.foreign_plugin_files('message="failed to load plugin" plugin.id=codenomad-session-pruning cause="TypeError"'),
+            [self.foreign])
+        self.assertEqual(
+            s.foreign_plugin_files(
+                'message="failed to load plugin" target=~/.config/opencode/plugins/codenomad-session-pruning.ts cause="x"'),
+            [self.foreign])
+
+    def test_our_plugin_a_diagnostic_or_an_unknown_id_is_not_a_move(self):
+        self.assertIsNone(s.foreign_plugin_files('message="failed to load plugin" plugin.id=context-status cause="x"'))
+        self.assertIsNone(s.foreign_plugin_files(
+            'message="failed to load plugin" target=~/.config/opencode/plugins/context-status.ts'))
+        self.assertIsNone(s.foreign_plugin_files(
+            'message="configuration normalization diagnostic" source=~/.config/opencode/opencode.json\n'
+            '  message="failed to load plugin" plugin.id=codenomad-session-pruning'))
+        self.assertIsNone(s.foreign_plugin_files(
+            'agent file(s) not loaded by OpenCode: missing\n'
+            '  message="failed to load plugin" plugin.id=codenomad-session-pruning'))
+        self.assertIsNone(s.foreign_plugin_files('message="failed to load plugin" plugin.id=not-installed'))
+
+    def test_move_aside_lands_in_a_dated_backup_and_does_not_touch_ours(self):
+        moved = s.move_aside_foreign_plugins(
+            'message="failed to load plugin" plugin.id=codenomad-session-pruning cause="TypeError"')
+        self.assertEqual(len(moved), 1)
+        self.assertFalse(self.foreign.exists())
+        self.assertTrue((self.config / 'plugins' / 'context-status.ts').is_file())
+        self.assertTrue(moved[0].is_file())
+        self.assertIn('opencode-foreign-plugins-', str(moved[0].parent))
+        self.assertEqual(moved[0].read_text(), 'stub')
+        self.foreign.write_text('again')
+        moved_again = s.move_aside_foreign_plugins(
+            'message="failed to load plugin" plugin.id=codenomad-session-pruning')
+        self.assertNotEqual(moved_again[0], moved[0])
+        self.assertEqual(moved[0].read_text(), 'stub')
+        self.assertEqual(moved_again[0].read_text(), 'again')
+
+    def _call_check(self, probe):
+        self.stack.enter_context(patch.object(s, 'probe_candidate_config', side_effect=probe))
+        self.stack.enter_context(patch.object(s.fcntl, 'flock'))
+        for builder in (build_manager_gpt_agent, build_manager_quick_agent):
+            self.stack.enter_context(patch.object(builder, 'build', return_value=False))
+        with patch.object(sys, 'argv', ['opencode_server.py', '--check']):
+            return s.main()
+
+    def test_check_moves_the_foreign_plugin_and_does_not_refuse_when_the_reprobe_is_clean(self):
+        seen = []
+
+        def probe():
+            seen.append(self.foreign.exists())
+            return 'message="failed to load plugin" plugin.id=codenomad-session-pruning' if self.foreign.exists() else None
+
+        self.assertEqual(self._call_check(probe), 0)
+        self.assertEqual(seen, [True, False])
+        self.assertFalse(self.foreign.exists())
+        self.assertTrue((self.config / 'plugins' / 'context-status.ts').is_file())
+
+    def test_a_mixed_failure_refuses_and_leaves_the_foreign_plugin(self):
+        def probe():
+            return ('message="configuration normalization diagnostic" source=~/.config/opencode/opencode.json\n'
+                    '  message="failed to load plugin" plugin.id=codenomad-session-pruning')
+
+        with self.assertRaisesRegex(RuntimeError, 'REJECT'):
+            self._call_check(probe)
+        self.assertTrue(self.foreign.is_file())
+        self.assertFalse((self.home / 'backups').exists())
+
+    def test_our_plugin_failing_refuses_without_moving_the_foreign_file(self):
+        def probe():
+            return 'message="failed to load plugin" plugin.id=context-status'
+
+        with self.assertRaisesRegex(RuntimeError, 'REJECT'):
+            self._call_check(probe)
+        self.assertTrue(self.foreign.is_file())
+        self.assertEqual((self.foreign).read_text(), 'stub')
+
+
 class ProxyTests(unittest.TestCase):
     def test_the_proxy_restarts_only_when_a_provider_routes_through_it(self):
         routed = {'providers': {'anthropic': {'settings': {'baseURL': 'http://127.0.0.1:4097/v1'}},

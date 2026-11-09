@@ -254,10 +254,12 @@ The script:
    warns loudly and restarts anyway (the agents stay reachable); the run then ends `READY WITHOUT WORKFLOWY MCP`
    instead of `READY`: start the daemon, then restart again.
 2. **Checks the candidate config** on a throwaway `opencode serve` (port 4098, its own config, data and state homes,
-   its own password): any configuration diagnostic, any plugin that fails to load, or any repo agent missing from
-   `/api/agent` refuses the restart. OpenCode itself does not reject a bad config: it drops the bad value (or the
-   whole file, if the JSON is malformed) and logs a warning, so this check is where a mistake shows before it costs
-   a session. An unknown top-level key is ignored silently and no check can see it.
+   its own password): a configuration diagnostic, a plugin of ours that fails to load, or a repo agent missing from
+   `/api/agent` refuses the restart. A plugin that is not ours (not in the repo's `plugins/*.ts`), when that is the
+   only failure, is moved aside to `~/backups/opencode-foreign-plugins-<date>/` and the check is repeated; the restart
+   then continues. OpenCode itself does not reject a bad config: it drops the bad value (or the whole file, if the
+   JSON is malformed) and logs a warning, so this check is where a mistake shows before it costs a session. An unknown
+   top-level key is ignored silently and no check can see it.
 3. Refuses if any session is running (`/api/session/active`).
 4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `plugins/*.ts` and
    `agents/agent/*.md` (into `~/.config/opencode/agents/`), and the worker instructions `agents/AGENTS.md` into the
@@ -271,7 +273,8 @@ The script:
 8. Runs the strand sweep once: idle sessions are not "running", so step 3 does not wait for a Conductor idle on an
    `oc_seat wait`, and the restart cancels that wait ([below](#background-shells-across-reloads-and-restarts)).
 
-`--check` runs the isolated candidate check without installing or restarting the live service.
+`--check` runs the isolated candidate check without installing or restarting the live service. The same foreign-plugin
+move-aside applies, so a check is not blocked by a plugin that is not ours.
 Before probing, the script can regenerate the repository's `agents/agent/manager-quick.md` from
 `quick-worker/AGENTS.md`; inspect/commit any generated change, never edit the installed copy.
 Candidate acceptance is not no-click execution certification: see

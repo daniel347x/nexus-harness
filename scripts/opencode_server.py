@@ -21,16 +21,19 @@ agents stay reachable) and ends "READY WITHOUT WORKFLOWY MCP" (Dan, Manager-Sess
 
 Nothing is installed, and the running service is not touched, unless:
   · OpenCode accepts the candidate config: a throwaway server on PROBE_PORT, with its own config, data and state
-    homes and its own password, loads it with no configuration diagnostic and no failed plugin, and lists every repo
-    agent. (OpenCode does not reject a bad config: it logs a diagnostic and DROPS the bad value, or the whole file if
-    the JSON is malformed or fails final validation; an agent file it cannot use is left out without a word; an
-    unknown top-level key is ignored silently, which no check here can see.) And
+    homes and its own password, loads it with no configuration diagnostic and no failed plugin of ours, and lists
+    every repo agent. A probe whose only failures are plugins that are not in this repo's plugins/*.ts moves those
+    installed files aside and checks again; a plugin of ours, a configuration diagnostic, or a missing repo agent
+    still refuses, and in that case nothing is moved. (OpenCode does not reject a bad config: it logs a diagnostic
+    and DROPS the bad value, or the whole file if the JSON is malformed or fails final validation; an agent file it
+    cannot use is left out without a word; an unknown top-level key is ignored silently, which no check here can see.) And
   · no session is running on the live service (the default guarded restart path only).
 Then: the service settings (port, hostname, UV_PROJECT_ENVIRONMENT) are checked, the payload proxy is restarted when a
 provider routes through it, `opencode service restart` runs, and the script waits for a new server process and a
 connected Workflowy MCP.
 
-  --check      the config check alone: installs nothing, restarts nothing.
+  --check      the config check alone: installs nothing, restarts nothing. A foreign plugin that fails to load
+               is moved aside, as on the restart, so the check is not blocked by one.
   --warm       probe/install, SIGTERM the service and wait for exit without escalation, then start it. Running
                turns resume at boot; only a running OpenCode Manager refuses. The proxy is left alone.
   --check-managers  read-only Manager-turn check used before upgrading the binary.
@@ -166,11 +169,92 @@ def probe_failures(log_text: str, staged: Path) -> list[str]:
     return seen[:10]
 
 
+_PLUGIN_FAIL = 'message="failed to load plugin"'
+
+
+def repo_plugin_names() -> set[str]:
+    """The plugin filenames this repo installs. Anything else in ~/.config/opencode/plugins/ is not ours."""
+    return {p.name for p in (REPO / 'plugins').glob('*.ts')}
+
+
+def _foreign_plugin_file(line: str, installed: Path, ours: set[str]) -> Path | None:
+    """The one installed file a failed-plugin log line names, when that file is not one of ours."""
+    target = re.search(r'target=\S*?/plugins/([^\s"]+)', line)
+    if target:
+        name = target.group(1)
+        if name in ours or '/' in name or name in ('.', '..'):
+            return None
+        path = installed / name
+        return path if path.is_file() else None
+    ident = re.search(r'plugin\.id=([^\s"]+)', line)
+    if not ident:
+        return None
+    plugin_id = ident.group(1)
+    if plugin_id in ours or f'{plugin_id}.ts' in ours or any(Path(name).stem == plugin_id for name in ours):
+        return None
+    if not installed.is_dir():
+        return None
+    matches = [p for p in installed.iterdir() if p.is_file() and p.stem == plugin_id and p.name not in ours]
+    return matches[0] if len(matches) == 1 else None
+
+
+def foreign_plugin_files(problem: str) -> list[Path] | None:
+    """Installed plugin files to move aside, or None when this failure must still refuse.
+
+    None leaves every file in place: a configuration diagnostic, a repo plugin, an agent that did not load, or a
+    plugin failure that cannot be tied to exactly one installed file that is not ours.
+    """
+    lines = [line.strip() for line in problem.splitlines() if line.strip()]
+    if not lines:
+        return None
+    ours = repo_plugin_names()
+    installed = CONFIG_HOME / 'plugins'
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for line in lines:
+        if _PLUGIN_FAIL not in line:
+            return None
+        path = _foreign_plugin_file(line, installed, ours)
+        if path is None:
+            return None
+        if path not in seen:
+            seen.add(path)
+            found.append(path)
+    return found or None
+
+
+# @beacon[
+#   id=oc-server@move_aside_foreign_plugins,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Moves installed plugins that are not in the repo, and that were the probe's only load failures, into a dated folder under ~/backups so the restart can continue. A repo plugin or any other failure is left in place.,
+# ]
+def move_aside_foreign_plugins(problem: str) -> list[Path]:
+    """Move the installed files foreign_plugin_files names. Empty when this failure must still refuse."""
+    files = foreign_plugin_files(problem)
+    if not files:
+        return []
+    dest_dir = HOME / 'backups' / f'opencode-foreign-plugins-{time.strftime("%Y-%m-%d")}'
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    moved: list[Path] = []
+    for src in files:
+        if not src.is_file():
+            continue
+        dest = dest_dir / src.name
+        n = 0
+        while dest.exists():
+            n += 1
+            dest = dest_dir / f'{src.stem}-{time.strftime("%H%M%S")}-{n}{src.suffix}'
+        shutil.move(src, dest)
+        moved.append(dest)
+    return moved
+
+
 # @beacon[
 #   id=oc-server@probe_candidate_config,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Before installing or reloading or restarting: stage the installed files overlaid with the repo's in temp homes and have a throwaway OpenCode on PROBE_PORT load them; configuration diagnostics or failed plugins or missing repo agents stop the operation with the running service untouched.,
+#   comment=Before installing or reloading or restarting: stage the installed files overlaid with the repo's in temp homes and have a throwaway OpenCode on PROBE_PORT load them. Reports configuration diagnostics, failed plugins and missing repo agents; main moves a foreign-plugin-only failure aside and probes again. The running service is untouched.,
 # ]
 def probe_candidate_config() -> str | None:
     """None if OpenCode accepts the candidate files about to be installed, else what went wrong.
@@ -180,7 +264,8 @@ def probe_candidate_config() -> str | None:
     config: it installs to ~/AGENTS.md, a plain instruction file OpenCode does not validate.)
     A foreground `opencode serve` with its own config, data and state homes and its own password never reads or writes
     the service's settings, registration or database. It must answer /api/agent with every repo agent, and its warnings
-    (--print-logs) must hold no configuration diagnostic and no failed plugin. ~5 s.
+    (--print-logs) must hold no configuration diagnostic and no failed plugin. A foreign-plugin-only failure is moved
+    aside by main, which probes again; this function itself only reports. ~5 s.
     """
     root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
     cfg = root / 'config' / 'opencode'
@@ -464,7 +549,7 @@ def sweep_strands(what: str) -> None:
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared probe and installer: activate reloads only changed config; warm refuses only running OpenCode Managers then SIGTERMs and awaits exact exit before service start with proxy untouched; default guarded restart and check-only retain their lifecycle. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
+#   comment=Shared probe and installer. A probe whose only failures are plugins not in this repo moves those files aside and probes again; our plugins and config diagnostics still refuse. Activate reloads only changed config; warm refuses only running OpenCode Managers then SIGTERMs and awaits exact exit before service start with proxy untouched. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
 # ]
 def main() -> int:
     check_only = '--check' in sys.argv[1:]
@@ -491,9 +576,23 @@ def main() -> int:
         print('Regenerated agents/agent/manager-gpt.md from manager.md + agents/manager-gpt/ (commit it).', flush=True)
     gate = None if check_only or activate else workflowy_gate(cfg)
     problem = probe_candidate_config()
+    moved: list[Path] = []
     if problem:
+        moved = move_aside_foreign_plugins(problem)
+        if moved:
+            folder = moved[0].parent
+            try:
+                shown = '~/' + folder.relative_to(HOME).as_posix() + '/'
+            except ValueError:
+                shown = str(folder) + '/'
+            print(f'⚠️  Moved aside foreign plugin(s) that failed to load (not in this repo): '
+                  f'{", ".join(p.name for p in moved)} → {shown} The restart continues.', flush=True)
+            problem = probe_candidate_config()
+    if problem:
+        note = (' Foreign plugins that failed to load were moved aside first; this remaining failure still refuses.'
+                if moved else '')
         raise RuntimeError('OpenCode would REJECT the candidate config, so nothing was '
-                           f'installed and the running service is untouched. Fix it in the repo and rerun.\n  {problem}')
+                           f'installed and the running service is untouched.{note} Fix it in the repo and rerun.\n  {problem}')
     print(f'Config check: the candidate config loads cleanly with all {len(repo_agents())} repo agents '
           '(throwaway server, own homes).', flush=True)
     if check_only:

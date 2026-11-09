@@ -5,7 +5,8 @@
 # (`opencode service restart`) and reports HTTP + MCP readiness. Refuses while a session is running, or when OpenCode
 # would reject the candidate config. An unreachable Workflowy MCP daemon only warns: the restart ends
 # "READY WITHOUT WORKFLOWY MCP".
-#   --check   check the candidate config only; install and restart nothing.
+#   --check   check the candidate config only; install and restart nothing. A foreign plugin that fails to load
+#             is moved aside, as on the restart, so the check is not blocked by one.
 #   --activate   probe, install, reload only changed opencode.json; no session check or service/proxy restart.
 #   --warm   probe/install, refuse only a running OpenCode Manager, SIGTERM/wait/start; proxy untouched.
 set -euo pipefail
