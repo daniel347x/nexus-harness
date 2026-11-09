@@ -4358,8 +4358,14 @@ under way: its first reply row) in the middle of what is on screen of the conver
 that from its top, and flashes it, no read state changed; a maximized text box gives
 the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
-**Mark all read** (a Manager conversation, once its outline is in) marks every unread round read, with **Undo** in a
-toast for about 10 s; **Close**, a tap outside the
+**Mark all read** (a Manager conversation, once its outline is in) captures the currently known unread round keys and
+marks them read in the existing chunks of at most 2,000 keys. Switching conversations does not cancel those writes or
+paint their replies into the new conversation. **Undo**, offered in a toast for about 10 s, restores the captured
+conversation's previous explicit values (including no entry), even from another conversation. A later chunk failure
+keeps confirmed chunks and the Undo values; partial or uncertain completion is labelled, not reported as all saved.
+A lost acknowledgement is checked against the captured shard; deliberate reconciliation resends the original setters,
+never a toggle. The in-memory receipt does not promise recovery after the browser page is destroyed, and this known-key
+operation does not discover an incomplete outline through the tap boundary. **Close**, a tap outside the
 sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
 Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
 buttons do. With the text box maximized, where the conversation is not on screen, the same rounds show
@@ -5249,7 +5255,13 @@ head then "●1"; at the end with "↑1" and the ★ filter left on, the unread 
 "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was; a round finishing
 while it is open is listed unread and moves nothing in it; a round tapped lands at the top (a tall reply) and flashes a
 brighter red of its own, the rounds passed over staying unread; Mark all read (one write of every unread round, the
-sheet closed, a toast whose Undo writes back the previous explicit values, null where none); ↓ Latest; a round no longer
+sheet closed, a toast whose captured Undo writes back the previous explicit values, null where none); the CV-06 walks in
+`round-reads` switch between two actual Manager conversations both during a held post-commit ACK and after the toast is
+offered, with exact restoration, unchanged B paint and zero B writes on desktop and phone. `marks.test.cjs` covers
+multi-chunk completion, later failure, lost/reordered ACKs, original-setter reconciliation and true/false/absence.
+The targeted C13 `captured-read-operations` suite adds two same-origin desktop tabs, the actual phone shell, Manager
+generation renewal, pane remount and an unrelated inert background RA&S note save. These are fixture schedules, not
+native iPhone/WebKit, durable browser-process recovery or cold-data acceptance. ↓ Latest; a round no longer
 loaded is read around its position. The maximized text box's own pill: grey "Rounds" with nothing unread, ⋯ amber for a
 round under way, "2 unread" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and
 a round tapped there giving the conversation back. The store answering 404 (an older pane server) leaves nothing unread,

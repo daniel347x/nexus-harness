@@ -211,6 +211,12 @@
     toast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===writes+2,'Undo');await sleep(20);
     check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the toast gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2 ●1'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
+    // Same-view receipt/legacy controls complement the real A -> B CV-06 walks in round-reads.html.
+    const phoneReads=w.opcMarks.kind('round-reads'),phoneReceipt=await phoneReads.setMany({[P.keyOf('Seventh')]:true});
+    record('phone U10: the shared client returns captured owner and exact previous false in its receipt',phoneReceipt?.session==='claude:cc-'+uuid&&
+      phoneReceipt.previousValues?.[P.keyOf('Seventh')]===false&&phoneReceipt.ok===true&&phoneReceipt.chunks?.[0].state==='confirmed');
+    await phoneReads.setMany(phoneReceipt);await sleep(20);
+    check('phone U10: legacy setMany(receipt) delegates to captured Undo with unchanged read meaning',state('Seventh')===false&&RR.posts.at(-1).set[P.keyOf('Seventh')]===false);
     // Between cases the fixture marks every unread round read through the store itself (the Mark all read button is
     // checked above and below; the page hears the store's notice exactly as from a tap).
     const clear=async()=>{const keys=rounds().rounds.filter(e=>e.read===false).map(e=>e.info.readKey);
@@ -530,6 +536,11 @@
     dtoast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===dwrites+2,'desktop Undo');await sleep(20);
     check('desktop: Undo writes back what there was (null), the three unread again: "↑2 ↓1" '+dsay(),!dtoast()&&drounds().total===3&&badge.textContent==='↑2 ↓1'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[D.keyOf('Delta')]:null,[D.keyOf('Eta')]:null,[D.keyOf('Theta')]:null}));
+    const deskReads=dw.opcMarks.kind('round-reads'),deskReceipt=await deskReads.setMany({[D.keyOf('Delta')]:true});
+    record('desktop U10: the shared client returns captured owner and absence in its receipt',deskReceipt?.previousValues?.[D.keyOf('Delta')]===null&&
+      deskReceipt.session==='claude:cc-u1'&&deskReceipt.ok===true&&deskReceipt.disposition==='confirmed');
+    await deskReads.setMany(deskReceipt);await sleep(20);
+    check('desktop U10: legacy receipt Undo restores absence without changing the pill rule',drounds().total===3&&RR.posts.at(-1).set[D.keyOf('Delta')]===null);
     badge.click();await sleep(30);dwrites=RR.posts.length;de('history-rounds-seen').click();await until(()=>RR.posts.length===dwrites+1,'desktop Mark all read again');await sleep(20);
     dtoast()?.remove();
     check('desktop: Mark all read again clears them all '+dsay(),dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen);
