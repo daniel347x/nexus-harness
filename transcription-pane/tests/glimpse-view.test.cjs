@@ -1212,8 +1212,8 @@ test('Recent roots: a note on the root on screen lists it first if needed, shows
   h.startNote('node:ap:SHOTS1');h.outer.editing.text='  the grouped screenshots for the bake-off ';
   assert.equal(await h.saveNote(),true);await h.settled();
   const listed=roots.db.roots.find(r=>r.key==='node:ap:SHOTS1');
-  assert.equal(listed.note,'the grouped screenshots for the bake-off');
-  assert.equal(h.cards()[0].note,'the grouped screenshots for the bake-off');assert.equal(h.outer.editing,null);
+  assert.equal(listed.note,'  the grouped screenshots for the bake-off ');
+  assert.equal(h.cards()[0].note,'  the grouped screenshots for the bake-off ');assert.equal(h.outer.editing,null);
   // a note on a root no longer listed (removed on the other device): the list comes back with the 404 and says so
   roots.db.roots=[];h.startNote('node:ap:SHOTS1');h.outer.editing.text='x';h.outer.list=[];
   roots.handle('POST',{schemaVersion:1,op:'limit',limit:10});
@@ -1227,7 +1227,7 @@ test('Recent roots: root_note_4001_and_16000_exact uses the existing full-text s
     const text='first\n'+'界'.repeat(length-11)+'\nlast';
     h.startNote(key);h.outer.editing.text=text;
     assert.equal(await h.saveNote(),true);await h.settled();
-    assert.equal(roots.log.filter(b=>b.op==='note').at(-1).note,text,'POST has every character');
+    assert.equal(roots.log.filter(b=>b.op==='note').at(-1).text,text,'POST has every character');
     const reload=page({roots,narrow:false});await flush();const fresh=reload.api.history();
     assert.equal(fresh.cards().find(c=>c.key===key).note,text,'fresh page reads every character');
     fresh.startNote(key);assert.equal(fresh.outer.editing.text,text,'editing uses the same exact source');
@@ -1243,7 +1243,7 @@ test('Recent roots: slow/failed full-text save keeps its buffer, and a visit bef
   assert.equal(h.outer.editing,editing);assert.equal(h.outer.editing.text,text);
   held.shift().resolve({status:502,body:{schemaVersion:1,status:'write-failure',error:'publication failed'}});
   assert.equal(await pending,false);assert.equal(h.outer.editing,editing);assert.equal(h.outer.editing.text,text);
-  const retry=h.saveNote();await flush();const note=held.shift();assert.equal(note.b.key,key);assert.equal(note.b.note,text);
+  const retry=h.saveNote();await flush();const note=held.shift();assert.equal(note.b.key,key);assert.equal(note.b.text,text);
   const reply=roots.handle('POST',note.b);
   roots.handle('POST',{schemaVersion:1,op:'visit',key:'node:ap:OTHER1',root:{handle:'[ap:OTHER1]',how:'node'}});
   note.resolve(reply);assert.equal(await retry,true);await h.readOuter();
@@ -1261,13 +1261,13 @@ for(const length of [4001,15999])test('Recent roots: F1 older successful ACK ret
   const box=area(),submitted='S'+'界'.repeat(length-2)+'Z',latest=submitted+'N';
   box.value=submitted;box.fire('input');const pending=h.saveNote();await flush();
   box.value=latest;box.fire('input');const old=held.shift();
-  assert.equal(old.b.note,submitted);assert.equal(old.b.key,key);
+  assert.equal(old.b.text,submitted);assert.equal(old.b.key,key);
   old.resolve(roots.handle('POST',old.b));assert.equal(await pending,true);
   assert.equal(roots.db.roots.find(c=>c.key===key).note,submitted,'only submitted S was stored');
   assert.equal(area(),box,'no forced repaint of the active textarea');
   assert.equal(h.outer.editing?.text,latest,'actual input N remains unsaved');
   assert.match(p.el('g-roots-status').textContent,/unsaved note edits/i);
-  const retry=h.saveNote();await flush();const next=held.shift();assert.equal(next.b.note,latest);
+  const retry=h.saveNote();await flush();const next=held.shift();assert.equal(next.b.text,latest);
   next.resolve(roots.handle('POST',next.b));assert.equal(await retry,true);assert.equal(h.outer.editing,null,'unchanged submitted N settles');
   const reload=page({roots,narrow:false});await flush();reload.api.history().startNote(key);
   assert.equal(reload.api.history().outer.editing.text,latest,'full N survives fresh read/re-edit');
@@ -1284,15 +1284,15 @@ for(const length of [4001,16000])test('Recent roots: F1 queued Saves retain rest
   const box=area(),editing=h.outer.editing,A='A'+'界'.repeat(length-2)+'Z',B=A.slice(0,-1)+'B';
   const input=text=>{box.value=text;box.fire('input');};
   input(A);const first=h.saveNote();await flush();input(B);const second=h.saveNote();input(A);await flush();
-  assert.deepEqual(requests.map(b=>[b.key,b.note]),[[key,A]],'B waits for A; its invocation must capture B, not later restored A');
+  assert.deepEqual(requests.map(b=>[b.key,b.text]),[[key,A]],'B waits for A; its invocation must capture B, not later restored A');
   const a=held.shift();a.resolve(roots.handle('POST',a.b));assert.equal(await first,true);await flush();
   assert.equal(roots.db.roots.find(c=>c.key===key).note,A);
-  const b=held.shift();assert.equal(b.b.key,key);assert.equal(b.b.note,B);b.resolve(roots.handle('POST',b.b));assert.equal(await second,true);
+  const b=held.shift();assert.equal(b.b.key,key);assert.equal(b.b.text,B);b.resolve(roots.handle('POST',b.b));assert.equal(await second,true);
   assert.equal(roots.db.roots.find(c=>c.key===key).note,B,'explicitly submitted B remains stored after both ACKs');
   assert.equal(h.outer.editing,editing,'neither older completion may dismiss the restored edit');
   assert.equal(area(),box,'the original textarea survives without reconstruction');assert.equal(box.value,A);assert.equal(editing.text,A);
   assert.match(p.el('g-roots-status').textContent,/unsaved note edits/i);
-  const next=h.saveNote();await flush();const c=held.shift();assert.equal(c.b.key,key);assert.equal(c.b.note,A);
+  const next=h.saveNote();await flush();const c=held.shift();assert.equal(c.b.key,key);assert.equal(c.b.text,A);
   c.resolve(roots.handle('POST',c.b));assert.equal(await next,true);assert.equal(h.outer.editing,null,'latest unchanged submission settles normally');
   const reload=page({roots,narrow:false});await flush();reload.api.history().startNote(key);
   assert.equal(reload.api.history().outer.editing.text,A,'ordinary Save of the surviving buffer survives fresh read/re-edit');
@@ -1318,7 +1318,7 @@ test('Recent roots: F1 failed ACK retains the latest inline input and retry save
   box.value='latest unsent words';box.fire('input');held.shift().resolve({status:502,body:{schemaVersion:1,status:'write-failure',error:'publication failed'}});
   assert.equal(await pending,false);assert.equal(area(),box);assert.equal(h.outer.editing.text,'latest unsent words');
   assert.equal(roots.db.roots.find(c=>c.key===key).note,'');assert.match(p.el('g-roots-status').textContent,/publication failed/);
-  const retry=h.saveNote();await flush();const next=held.shift();assert.equal(next.b.note,'latest unsent words');
+  const retry=h.saveNote();await flush();const next=held.shift();assert.equal(next.b.text,'latest unsent words');
   next.resolve(roots.handle('POST',next.b));assert.equal(await retry,true);assert.equal(h.outer.editing,null);
 });
 
@@ -1341,7 +1341,7 @@ test('Recent roots: F1 snapshots submitted text before awaiting a missing-root s
   await p.api.openHandle('[ap:SHOTS1]');await h.settled();h.startNote(key);h.outer.list=[];
   const box=area();box.value='submitted before listing';box.fire('input');const pending=h.saveNote();await flush();
   box.value='newer while listing';box.fire('input');const listing=held.shift();listing.resolve(roots.handle('POST',listing.b));
-  assert.equal(await pending,true);assert.equal(roots.log.filter(c=>c.op==='note').at(-1).note,'submitted before listing');
+  assert.equal(await pending,true);assert.equal(roots.log.filter(c=>c.op==='note').at(-1).text,'submitted before listing');
   assert.equal(h.outer.editing?.text,'newer while listing');assert.equal(area(),box);
 });
 
@@ -1356,9 +1356,25 @@ test('Recent roots: F1 queued Saves capture full text and reserve request order 
   other.value='latest unsent on second key';other.fire('input');
   const prerequisite=held.shift();prerequisite.resolve(roots.handle('POST',prerequisite.b));
   assert.equal(await first,true);assert.equal(await second,true);
-  assert.deepEqual(roots.log.filter(c=>c.op==='note').map(c=>[c.key,c.note]),[[key,text],[otherKey,'second key submitted']],
+  assert.deepEqual(roots.log.filter(c=>c.op==='note').map(c=>[c.key,c.text]),[[key,text],[otherKey,'second key submitted']],
     'a later already-listed key cannot overtake the earlier missing-root Save');
   assert.equal(h.outer.editing?.text,'latest unsent on second key');assert.equal(area(),other);
+});
+
+test('Recent roots: a lost note reply retries the same operation id and does not displace a later edit',async()=>{
+  const roots=viewRootsFake(),held=[],p=page({narrow:false,roots:(m,b)=>b?.op==='note'?new Promise(resolve=>held.push({b,resolve})):roots.handle(m,b)});
+  await flush();const h=p.api.history(),key='node:ap:SHOTS1';
+  await p.api.openHandle('[ap:SHOTS1]');await h.settled();h.startNote(key);h.outer.editing.text='phone words';
+  const pending=h.saveNote();await flush();
+  const first=held.shift();first.resolve({status:0,body:null});
+  assert.equal(await pending,false);assert.equal(h.outer.editing.text,'phone words');
+  const retry=h.saveNote();await flush();const again=held.shift();
+  assert.equal(again.b.text,'phone words');assert.equal(again.b.operationId,first.b.operationId);assert.equal(again.b.retry,true);assert.equal(again.b.base,'');
+  again.resolve(roots.handle('POST',again.b));assert.equal(await retry,true);
+  h.startNote(key);h.outer.editing.text='edited after the lost reply';const third=h.saveNote();await flush();const fresh=held.shift();
+  assert.notEqual(fresh.b.operationId,first.b.operationId);assert.equal(fresh.b.retry,undefined);assert.equal(fresh.b.text,'edited after the lost reply');
+  fresh.resolve(roots.handle('POST',fresh.b));assert.equal(await third,true);
+  assert.equal(roots.db.roots.find(r=>r.key===key).note,'edited after the lost reply');
 });
 
 test('Recent roots: a pane server from before the list (its 404, a 405 for a change) says so once; the inner history works as before',async()=>{

@@ -27,7 +27,14 @@
     'stars': {shape: 'document', prefix: ['program:', 'session:'], what: 'Star'},
     'showcase': {shape: 'document', prefix: ['program:', 'session:'], what: 'Pin'},
     'bookmarks': {shape: 'document', prefix: 'program:', what: 'Bookmark'},
-    'session-notes': {shape: 'document', prefix: 'session:', what: 'Session note'},
+    'session-notes': {shape: 'document', prefix: 'session:', what: 'Session note', project(value, current) {
+      if (value && typeof value === 'object' && ('text' in value || 'note' in value)
+          && Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry'].includes(field))) {
+        const note = value.text ?? value.note;
+        return note ? {...(current || {}), note} : null;
+      }
+      return value;
+    }},
     'view-roots': {shape: 'document', prefix: 'view:', what: 'Recent roots change'},
   });
   let timer = null, noteNode = null, noteTimer = null;
@@ -193,12 +200,12 @@
   //   id=opc-pane@opcMarks.document,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=A single-document kind's shared client reads the whole document with rev and serializes optimistic writes. Saved-note commands project onto complete saved entries through the kind declaration; wire fields never become entry state. Pending commands stay ordered per key over each server reply or refresh until their own ACK; ordinary whole values and null removal keep their meanings. Failure restores the previous value and reports its honest reason. get and entries answer copies; subscribe hears changes. send and lookup retain view-roots' own grammar and meta fields. The server alone validates and stamps values; a plain-read 404 makes the kind unavailable.,
+  //   comment=A single-document kind's shared client reads the whole document with rev and serializes optimistic writes. Saved-note and session-note commands project note text onto the complete entry; wire fields and C8 result fields never become entry state or global meta. noteResult is the last captured operation's outcome, not a kind-wide cache. Pending commands stay ordered per key until their own ACK. lookup of a versions object lacking entries is not adopted. Failure restores the previous value. A plain-read 404 makes the kind unavailable.,
   // ]
   function documentKind(name, spec) {
     const route = '/api/marks/' + encodeURIComponent(name), entries = new Map(), pending = new Map(), listeners = new Set();
     const prefixes = [].concat(spec.prefix || []);
-    let revision = null, gone = false, writes = 0, sent = 0, latest = 0, extras = {}, lastError = '', chain = Promise.resolve();
+    let revision = null, gone = false, writes = 0, sent = 0, latest = 0, extras = {}, lastError = '', lastReceived = true, lastNoteSave = null, chain = Promise.resolve();
     const copy = value => value === null || value === undefined ? null : JSON.parse(JSON.stringify(value));
     const fits = key => typeof key === 'string' && key.length > 0 && key.length <= 512 && (!prefixes.length || prefixes.some(p => key.startsWith(p)));
     const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -216,7 +223,8 @@
     function adopt(data) {
       if (!object(data?.entries)) return false;
       revision = typeof data.revision === 'string' ? data.revision : null;
-      const {schemaVersion, kind: _kind, revision: _revision, entries: _entries, opened, status, error, ...rest} = data;
+      const {schemaVersion, kind: _kind, revision: _revision, entries: _entries, opened, status, error,
+        outcome, current, keptVersionId, snapshotRevision, noteSaves, unchanged, ...rest} = data;
       extras = rest;
       entries.clear();
       for (const [key, value] of Object.entries(data.entries)) if (fits(key) && object(value)) entries.set(key, value);
@@ -255,6 +263,10 @@
             writes++;
             for (const key of Object.keys(part)) retire(key, commands.get(key));
             adopt(data); emit();
+            if (data.noteSaves) lastNoteSave = data.noteSaves;
+            else if (data.outcome) lastNoteSave = Object.fromEntries(Object.keys(part).map(key => [key, {
+              outcome: data.outcome, current: data.current, snapshotRevision: data.snapshotRevision,
+              ...(data.keptVersionId ? {keptVersionId: data.keptVersionId} : {})}]));
           }
           return true;
         } catch (e) {
@@ -265,6 +277,7 @@
             const was = before.get(key); if (was) entries.set(key, was); else entries.delete(key);
           }
           writes++; emit(); lastError = e.message || 'unknown error';
+          lastReceived = e.received === false || e.status === 0 ? false : e.name !== 'TypeError';
           showNote(spec.what + ' not saved: ' + lastError);
           void refresh();
           return false;
@@ -317,7 +330,8 @@
     }
     const api = {available: false, shape: 'document', name, get, has: key => entries.has(key), keys: () => [...entries.keys()],
       entries: () => Object.fromEntries([...entries].map(([key, value]) => [key, copy(value)])), set, remove, subscribe, refresh,
-      send, lookup, meta: () => copy(extras), gone: () => gone, error: () => lastError};
+      send, lookup, noteResult: () => copy(lastNoteSave), meta: () => copy(extras), gone: () => gone, error: () => lastError,
+      received: () => lastReceived};
     kinds.set(name, api);
     startCadence(); void refresh();
     return api;

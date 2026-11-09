@@ -35,8 +35,8 @@
         else{const e=S.stars[k];delete S.stars[k];if(e)S.retained[k]=e;}
         S.rev++;return ok(reply(k));};
       return S.gate&&body.starred?S.gate.then(finish):finish();}
-    if('note' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return {status:404,data:{schemaVersion:1,status:'missing',error:'that item was never starred'}};
-      if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if('note' in body || 'text' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return {status:404,data:{schemaVersion:1,status:'missing',error:'that item was never starred'}};
+      const words=body.text ?? body.note;if(words)e.note=words;else delete e.note;S.rev++;return ok(reply(body.key));}
     return {status:400,data:{schemaVersion:1,status:'bad',error:'not in this fixture'}};
   };
   // A conversation's rows with the stars their reader stamps: every message row, and each call its own.
@@ -225,7 +225,7 @@
     const box=editor().querySelector('textarea');box.value=RETAINED+'\nthird line';box.dispatchEvent(new w.Event('input',{bubbles:true}));
     const posts=PS.posts.length;editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved');await sleep(30);
     check('phone: Save posts the retained call\'s note once and the line shows it at once ['+JSON.stringify(rline.textContent)+']',
-      PS.posts.length===posts+1&&PS.posts.at(-1).key===PK.retained&&PS.posts.at(-1).note===RETAINED+'\nthird line'&&PS.retained[PK.retained].note===RETAINED+'\nthird line'&&
+      PS.posts.length===posts+1&&PS.posts.at(-1).key===PK.retained&&PS.posts.at(-1).text===RETAINED+'\nthird line'&&typeof PS.posts.at(-1).base==='string'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&PS.retained[PK.retained].note===RETAINED+'\nthird line'&&
       noteText(rline)===RETAINED+'\nthird line'&&!rbar.open&&toggles===0&&!w.opcItemStars.isStarred(PK.retained));
     check('phone: a call never starred still has no line after the store changed',!shownLine(barOf(PK.never)?.querySelector('.opc-item-note')));
 
@@ -258,7 +258,7 @@
     release();PS.gate=null;await until(()=>!editor(),'saved once the star landed');await sleep(40);
     const line16=row16.querySelector(':scope > .opc-item-note');
     check('phone: once the star lands the note is posted, the window closes, the note shows on its row and the 📝 leaves; the reading line stays put '+JSON.stringify({moved:top(readRow)-y,line:line16?.textContent}),
-      PS.posts.length===posts16+1&&PS.posts.at(-1).key===K16&&PS.posts.at(-1).note===NOTE16&&PS.stars[K16]?.note===NOTE16&&shownLine(line16)&&noteText(line16)===NOTE16&&
+      PS.posts.length===posts16+1&&PS.posts.at(-1).key===K16&&PS.posts.at(-1).text===NOTE16&&PS.stars[K16]?.note===NOTE16&&shownLine(line16)&&noteText(line16)===NOTE16&&
       !shownAdd(headAdd(row16))&&Math.abs(top(readRow)-y)<=1&&!api.state.follow);
     star16.click();await until(()=>!w.opcItemStars.isStarred(K16),'unstarred');await sleep(30);
     check('phone: a ★ tap on a noted message only unstars it: no window, its note stays (retained), no 📝',!editor()&&star16.textContent==='☆'&&shownLine(line16)&&noteText(line16)===NOTE16&&!shownAdd(headAdd(row16)));
@@ -496,7 +496,7 @@
       !deskFixture.requests.slice(before).some(u=>/inspect/.test(u)));
     deditor().querySelector('textarea').value='desktop edit';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
     const dposts=DS.posts.length;deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop saved');await sleep(30);
-    check('desktop: Save posts the note and the line shows it',DS.posts.length===dposts+1&&DS.posts.at(-1).key===DK.retained&&DS.posts.at(-1).note==='desktop edit'&&noteText(dline)==='desktop edit');
+    check('desktop: Save posts the note and the line shows it',DS.posts.length===dposts+1&&DS.posts.at(-1).key===DK.retained&&DS.posts.at(-1).text==='desktop edit'&&noteText(dline)==='desktop edit');
 
     // 📝 (noteButton) on the desktop: just before a starred message's ★ (the ★ still last in its label), and between a
     // starred call's bar and its ★ (the ★ column unmoved); one click to the Edit Note window, Save swaps it for the line.
@@ -521,7 +521,7 @@
       !deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&Math.abs(top(dreading)-y)<=1);
     deditor().querySelector('textarea').value='one sentence';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
     deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop 📝 saved');await sleep(40);
-    check('desktop: Save shows the note under the bar and the 📝 leaves; the reading line stays put',DS.posts.at(-1).key===DK.never&&DS.posts.at(-1).note==='one sentence'&&
+    check('desktop: Save shows the note under the bar and the 📝 leaves; the reading line stays put',DS.posts.at(-1).key===DK.never&&DS.posts.at(-1).text==='one sentence'&&
       shownLine(nc.note)&&noteText(nc.note)==='one sentence'&&!dshown(nc.addNote)&&Math.abs(top(dreading)-y)<=1&&!dapi.state.follow);
     dadd(dnoted).click();await sleep(30);
     check('desktop: 📝 on a message opens the window titled for it',!!deditor()&&deditor().querySelector('.opc-note-title').textContent.startsWith('📝 Note · 💬 You'));
@@ -699,7 +699,7 @@
         const c=dcall(DK.never),posts=DS.posts.length;answer=false;await pick(c.more,'Delete note');
         const declined=dasked.at(-1)==='Delete this note?'&&DS.posts.length===posts&&shownLine(c.note);
         answer=true;await pick(c.more,'Delete note');await until(()=>DS.posts.length===posts+1,'the desktop empty-text save');await sleep(30);
-        check('desktop ⋯ Delete note: always asked (Delete this note?); declined changes nothing, accepted saves empty text once',declined&&DS.posts.at(-1).key===DK.never&&DS.posts.at(-1).note===''&&!shownLine(c.note));
+        check('desktop ⋯ Delete note: always asked (Delete this note?); declined changes nothing, accepted saves empty text once',declined&&DS.posts.at(-1).key===DK.never&&DS.posts.at(-1).text===''&&!shownLine(c.note));
         answer=false;
       });
       await piece('Copy and Escape',async()=>{
