@@ -1433,6 +1433,35 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
         'if (lifecycle)', 'installRestartContinuity(Context.get(context, SessionRestart.Service))',
     ))
 
+
+# @beacon[
+#   id=opc@upgrade-strand-sources,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=WR-02 SOURCE guard for the strand sweep: the live job list still reports a reload-cancelled shell job settled while its row stays running, restart recovery still holds the shell notice with resume false in the inbox, and the notice text and inbox table keep the shape oc_strands parses.,
+# ]
+def check_strand_sources(rep: Report, src: SourceTree) -> None:
+    """Qualify the two records oc_strands reads and the gap it covers; static evidence, not a binary proof."""
+    c = rep.check('WR-02', 'SOURCE', 'lost background-shell notices stay visible in the live job list and the inbox',
+                  'oc.sh strands wakes the owners of background shells a config reload or a restart ended',
+                  'core/src/job.ts; core/src/job/list.ts; core/src/session/execution/restart.ts; '
+                  'core/src/shell/result.ts; core/src/session/sql.ts; protocol/src/groups/job.ts',
+                  'the job list, the restart notice or the inbox changed; review scripts/oc_strands.py before upgrading',
+                  'source checks are not execution; reproduce a reload and a restart on an isolated managed server')
+    src.need_in(c, 'protocol/src/groups/job.ts', ('HttpApiEndpoint.get("job.list", "/api/experimental/job"',))
+    src.need_in(c, 'core/src/job/list.ts', ('const status = sameGeneration ? live.info.status : row.status',
+                                           'live.info.completed_at'))
+    src.need_in(c, 'core/src/job.ts', ('if (status !== "cancelled") yield* persistBackground(next)',))
+    src.need_in(c, 'core/src/shell/result.ts', (
+        r'text: `<shell id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}">\n',))
+    src.need_in(c, 'core/src/session/execution/restart.ts', ('"Command cancelled because the server restarted"',))
+    held, locus = src.window('core/src/session/execution/restart.ts', 'const recoverToolJob', 'const recoverSubagent')
+    need_match(c, held, locus or 'core/src/session/execution/restart.ts',
+               r'sessions\s*\.synthetic\(\{.*?resume: false.*?jobs\.completeBackground\(background\.notificationID\)',
+               'a restart notice for a tool job must still be held (resume: false) and its row consumed')
+    src.need_in(c, 'core/src/session/sql.ts', ('"session_inbox"', 'payload: text({ mode: "json" })'))
+
+
 def run(packages: Path, repo: Path) -> Report:
     src = SourceTree(packages, repo)
     rep = Report()
@@ -1459,6 +1488,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up18(rep, src)
     check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
+    check_strand_sources(rep, src)
     return rep
 
 

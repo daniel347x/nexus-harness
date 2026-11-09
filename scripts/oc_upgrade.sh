@@ -282,7 +282,9 @@ if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
             core/src/session/runner/step.ts core/src/session/runner/publish-llm-event.ts \
             core/src/session/message-updater.ts core/src/session/execution.ts core/src/bus.ts core/src/plugin/host.ts \
             plugin/src/promise/event.ts plugin/src/promise/plugin.ts plugin/src/promise/adapter.ts \
-            ai/src/route/transport/http.ts ai/src/protocols/openai-freeform.ts core/src/mcp/connection.ts; do
+            ai/src/route/transport/http.ts ai/src/protocols/openai-freeform.ts core/src/mcp/connection.ts \
+            core/src/job.ts core/src/job/list.ts core/src/shell/result.ts core/src/session/sql.ts \
+            protocol/src/groups/job.ts; do
     if [ -f "$OLD/packages/$f" ] && [ -f "$P/$f" ]; then
       n="$(diff -u "$OLD/packages/$f" "$P/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
       printf '  %-44s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"

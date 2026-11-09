@@ -26,9 +26,13 @@ kept as `opencode.json.bak-prev-sync`; the installer reports which files changed
 OpenCode 2 watches plugins and agent files: copying them activates them automatically, with no reload. Agent
 updates reach a running session at its next turn. `~/AGENTS.md` reaches new sessions; existing sessions retain
 instructions they already read. A change to **`opencode.json` alone** triggers one `POST /api/location/reload`,
-which activates configuration and rebuilds MCP connections without restarting or stopping running turns. An
+which activates configuration and rebuilds MCP connections without restarting or stopping running turns. It does
+**end every shell** of each rebuilt folder, at once or when that folder's last running step lets go of it: a
+foreground shell returns `Interaction cancelled because the location shut down`, and a background one ends with no
+notice at all ([below](#background-shells-across-reloads-and-restarts)). An
 unchanged config causes no reload, even when other files changed. Immediately after a reload, a step can lack
-MCP tools until they reconnect; this is why plugin/agent-only changes never reload.
+MCP tools until they reconnect; this is why plugin/agent-only changes never reload (an agent or plugin hot-load
+replaces only its own state and ends no shell).
 
 The metadata-only `openai-usage-tap.ts` keeps its filename and plugin ID, so this overlay replaces the old
 response-owning tap, rather than installing a second observer. Its new hook inventory reaches the next prepared
@@ -61,7 +65,9 @@ OpenCode 2 resumes interrupted turns itself at managed-server boot, usually with
 and up to ten durable attempts per turn. **Shells in flight are cancelled** (`Command cancelled`): a long test run
 may need to be redone. Resume is not an exactly-once guarantee for outside effects; agents inspect what happened
 before repeating work. A resumed step can lack MCP tools until they reconnect. The installed agent instructions
-tell it not to stop: make one short shell wait and look again on the next step.
+tell it not to stop: make one short shell wait and look again on the next step. An **idle** session whose
+background shell the restart cancelled is not resumed by OpenCode; the strand sweep wakes it
+([below](#background-shells-across-reloads-and-restarts)).
 
 The only session refusal is a **running OpenCode Manager conversation**, named with its session ID and how to go
 on: end that Manager turn and rerun. `manager` and `manager-gpt` are the Manager agents; `manager-quick` is a worker
@@ -208,6 +214,33 @@ The historical stall's cause remains unproved until real post-activation evidenc
 Manager chooses it, restores known plugin/proxy file versions and uses these same separate installation boundaries;
 there is no automatic rollback or work replay.
 
+## Background shells across reloads and restarts
+
+OpenCode delivers a background shell's completion notice from inside its own process, so whatever ends that process
+or a folder's services ends the shell **and** the notice. A Conductor idle on `oc_seat wait`, an `oc.sh timer`, or a
+worker's background test run is then never woken (11-07 03:37 warm; 11-08 18:45, 19:55, 20:22 config reloads):
+
+- **Config reload** (`--activate` with a changed `opencode.json`, or any other rebuild of a folder's services): the
+  shell is killed with the fiber that would notify; the job settles `cancelled` in OpenCode's live job list
+  (`GET /api/experimental/job`) while its durable row still reads `running`, and the owner hears nothing.
+- **Process restart** (`--warm`, the guarded restart, `oc_upgrade.sh`, `oc.sh restart`, a crash): at boot OpenCode
+  admits `Command cancelled because the server restarted` with `resume: false` (`session/execution/restart.ts`:
+  "Restart notices must not revive idle owners"). It waits in the session's inbox (`session_inbox`) for a run that
+  never comes; only sessions that were mid-turn are resumed.
+
+**The strand sweep** (`scripts/oc_strands.py`, `oc.sh strands`) finds both from those two records, whatever caused
+them, and sends each owner one labelled notice (`🔁 RESTART NOTICE from the harness's strand sweep … not Dan`)
+naming the shells and asking it to re-check its workers and re-arm only what it still needs, as the lost notice
+would have woken it. A reload loss reaches a busy owner too, at its next step; a held restart notice needs a wake
+only when its owner is idle. A ledger (`~/.local/state/opencode-companion/strands/ledger.json`) keyed by the job id,
+which both records share, notifies each loss once, also when OpenCode re-announces a reload loss at its next boot;
+each notice's native `msg_` id is recorded before the send, so a lost reply is resent with the same id and admitted
+once. Unreadable records mean no action. `restart_oc_server.sh` runs the sweep after a config reload and after
+every restart (about 12 s); a systemd user timer (`oc.sh strands --install`, every 2 minutes, `--status`) covers a
+crash and a folder released late. The first sweep with no ledger records older losses as found; `--install`
+records all of them. A normal sweep prints nothing. Not covered: native subagent notices need no cover (their
+observer is global: a reload keeps it, a restart resumes the child and wakes the parent), and image jobs.
+
 ## Guarded restart
 
 Install this repo's files and restart, from PowerShell:
@@ -235,6 +268,8 @@ The script:
 5. Checks the service settings (port 4096, hostname 127.0.0.1, `UV_PROJECT_ENVIRONMENT=.venv-wsl`).
 6. Restarts the payload proxy when a provider routes through it.
 7. Runs `opencode service restart`, then waits for a new server process and a connected Workflowy MCP.
+8. Runs the strand sweep once: idle sessions are not "running", so step 3 does not wait for a Conductor idle on an
+   `oc_seat wait`, and the restart cancels that wait ([below](#background-shells-across-reloads-and-restarts)).
 
 `--check` runs the isolated candidate check without installing or restarting the live service.
 Before probing, the script can regenerate the repository's `agents/agent/manager-quick.md` from

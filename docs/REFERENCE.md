@@ -25,6 +25,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
   (`--check` checks the candidate config only). What it does: `docs/server-lifecycle.md`.
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
+- **Strands:** a config reload or an OpenCode restart ends background shells (a Conductor's `oc_seat wait`, a test
+  run) without waking their idle owners. `bash scripts/oc.sh strands` lists them (read-only); `--wake` notifies each
+  owner once; `restart_oc_server.sh` sweeps after every reload and restart, and `--install` adds the every-2-minute
+  timer (`--status`). Why and how: `docs/server-lifecycle.md` § Background shells across reloads and restarts.
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
 - **ChatGPT accounts:** `bash scripts/oc.sh chatgpt_accounts use LABEL` selects a label mapped in
