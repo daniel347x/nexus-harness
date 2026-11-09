@@ -33,6 +33,7 @@ SESSION_COLUMNS = {
     "first_call": "REAL", "last_call": "REAL", "fork_parent": "TEXT", "fork_point": "TEXT",
     "billing_account": "TEXT", "billing_epoch": "TEXT", "attribution": "TEXT",
     "title": "TEXT", "metadata": "TEXT", "registry_row": "TEXT", "role_evidence": "TEXT",
+    "loaded_context": "INTEGER", "act_kind": "TEXT", "phase_flag": "TEXT",
 }
 
 

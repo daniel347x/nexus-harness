@@ -187,13 +187,26 @@ as an implementer. Where a boundary cannot be determined, `phase` stays NULL.
 | implementer | loading | recon (first source read) | implementation (first edit) | finalization (first own-socket write after the last edit) |
 | findings auditor, adjudicator | loading | reading the target | judging | verdict |
 | RECON, spec author, prompt author | loading | reading | writing | report |
-| Conductor, helper, Manager, and every other role | activity only | | | |
+| Conductor | loading | active (first ACT) | wrap-up | post-handoff |
+| helper, Manager, and every other role | activity only | | | |
 
 Implementer boundaries are telemetry's own. For the other readings, phase 2
 starts at the first source, doc or Workflowy read that is not the worker's own
 socket; phase 3 at the first non-report write; phase 4 at the first report after
 that write, or at the first report if there is no other write. An opaque command
 is not used as a read boundary.
+
+A Conductor's loading ends at its first ACT: a Workflowy mutation (except a note
+edit of its own program root), a launch (`oc_seat` / `oc_self_resume` /
+`oc_map_refresh` / `oc.sh launch|quick|seal`), a steer or ask, or a git
+commit, push, merge, rebase or cherry-pick. `--help` and `--dry-run` are not
+acts. With no ACT, loading ends at the first end-of-turn call; with neither,
+the whole session stays loading and `sessions.phase_flag` is `loading_unfinished`.
+Wrap-up starts at the first later read of [ap:USCX03], capture tagged
+`prog-report--expand`, or `oc_self_resume.sh`. Post-handoff is every call after
+the end of that turn. `sessions.loaded_context` is the context at the boundary
+call and `sessions.act_kind` is which rule fired, so a later query can multiply
+the loaded context by the calls that carry it.
 
 ```sql
 SELECT phase_n, phase, count(*) AS calls, sum(cache_read) AS cache_read
@@ -207,6 +220,12 @@ GROUP BY phase_n, phase ORDER BY phase_n;
 SELECT segment_id, phase, activity, count(*) AS calls, sum(cache_read) AS cache_read
 FROM calls WHERE session_id='ses_…'
 GROUP BY 1, 2, 3 ORDER BY 1, min(timestamp);
+
+SELECT s.id, s.act_kind, s.loaded_context,
+       sum(c.phase='loading') AS loading_calls,
+       s.loaded_context * sum(c.phase!='loading') AS carried
+FROM sessions s JOIN calls c ON c.session_id=s.id
+WHERE s.seat_role='Conductor' GROUP BY s.id ORDER BY carried DESC;
 ```
 
 `usage_db report` prints the same cut: calls, cache read, share of that role's

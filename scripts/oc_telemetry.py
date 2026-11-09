@@ -229,6 +229,8 @@ def compact_call(name: str | None, inp) -> dict:
         if c["verb"] == "point.capture":
             c["cname"] = str(p.get("name") or "")[:200]
             c["chead"] = str(p.get("content") or "")[:200]
+        if c["verb"] in ("point.capture", "etch") and "prog-report--expand" in json.dumps(p, ensure_ascii=False, default=str):
+            c["report_capture"] = True
         if tool == "wf.beacon" and c["verb"] == "map.refresh":
             c["refresh_work"] = "pure"
             c["refresh_launch"] = True
