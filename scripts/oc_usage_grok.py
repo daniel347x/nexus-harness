@@ -1,0 +1,276 @@
+"""Read Grok's subscription pool through the Grok CLI billing endpoint.
+
+This supersedes the scratch ``grok-sub/grok_check.py billing`` reader. Public
+OpenCode integration metadata selects the active xAI OAuth connection, or an
+explicit credential id; the secret-bearing credential list stays in memory.
+Only a read-only billing GET is made. OpenCode alone refreshes its OAuth token:
+this module never rotates tokens, activates credentials or makes a model call.
+
+The account-wide weekly percentage is coarse (whole points, rounded up), not
+an API-dollar balance. At 100% Grok refuses: Dan has disabled overage.
+"""
+from __future__ import annotations
+
+import math
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import oc_usage_api as api
+
+GROK_USAGE_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+USER_AGENT = "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"
+REFRESH_NOTE = "OpenCode refreshes it on its next Grok call"
+INACTIVE_NOTE = "xAI's active credential is not this subscription (the metered API key?)"
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _epoch(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+# @beacon[
+#   id=oc-usage-grok@parse_grok,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Project the Grok CLI billing config into one account-wide weekly percentage window with whole-point ceiling resolution and billing-period reset; retain only contract-allowlisted detail and never turn prepaid credit into subscription overage.,
+# ]
+def parse_grok(body: Any) -> dict:
+    """Normalize the coarse weekly meter; missing or invalid numbers stay unknown."""
+    config = body.get("config") if isinstance(body, dict) else None
+    if not isinstance(config, dict):
+        raise api.ProviderError("Grok billing endpoint returned no config object")
+    period = config.get("currentPeriod")
+    period = period if isinstance(period, dict) else {}
+    start = _epoch(config.get("billingPeriodStart"))
+    end = _epoch(config.get("billingPeriodEnd"))
+    if start is None:
+        start = _epoch(period.get("start"))
+    if end is None:
+        end = _epoch(period.get("end"))
+    raw_percent = _number(config.get("creditUsagePercent"))
+    percent = math.ceil(raw_percent) if raw_percent is not None and 0 <= raw_percent <= 100 else None
+    products = config.get("productUsage")
+    product_usage = []
+    for row in products if isinstance(products, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("product"), str):
+            continue
+        usage = _number(row.get("usagePercent"))
+        product_usage.append({"product": row["product"],
+                              "usage_percent": round(usage, 2) if usage is not None else None})
+    prepaid = config.get("prepaidBalance")
+    unified = config.get("isUnifiedBillingUser")
+    top_up = config.get("topUpMethod")
+    notes = ["account-wide weekly pool; whole points, rounded up"]
+    if percent is None:
+        notes.append("weekly usage percentage is not reported or is invalid; it is unknown, not zero")
+    if end is None:
+        notes.append("billing period end is not reported; reset is unknown")
+    return {
+        "windows": [{
+            "id": "weekly", "label": "weekly pool", "kind": "weekly", "seconds": 604800,
+            "unit": "percent", "used": percent, "limit": 100,
+            "remaining": 100 - percent if percent is not None else None,
+            "percent_used": percent, "percent_resolution": 1, "resets_at": end,
+            "reset_semantics": "timestamp" if end is not None else "unknown",
+            "scope": "account", "model": None,
+        }],
+        "balances": [],
+        "provider_data": {
+            "product_usage": product_usage,
+            "unified_billing": unified if isinstance(unified, bool) else None,
+            "period_start": start, "period_end": end,
+            "prepaid_balance_usd": _number(prepaid.get("val")) if isinstance(prepaid, dict) else None,
+            "top_up_method": top_up if isinstance(top_up, str) else None,
+            "token_expires_at": None,
+        },
+        "notes": notes,
+    }
+
+
+def _credential_data(route: str, get: Callable[..., Any] | None) -> Any:
+    try:
+        return (get or api._credential_get)(route, timeout=api.API_TIMEOUT)
+    except Exception as error:
+        kind = "integration" if route == "/api/integration" else "credential"
+        raise api.ProviderError(f"OpenCode {kind} read failed ({api._error_name(error)})") from None
+
+
+def _subscription_account(credential_id: str | None, get: Callable[..., Any] | None) -> dict:
+    integrations = _credential_data("/api/integration", get)
+    integration = next((row for row in integrations if isinstance(row, dict) and row.get("id") == "xai"), None) \
+        if isinstance(integrations, list) else None
+    connections = integration.get("connections") if isinstance(integration, dict) else None
+    connections = connections if isinstance(connections, list) else []
+    saved = [row for row in connections if isinstance(row, dict) and row.get("type") == "credential"
+             and isinstance(row.get("id"), str) and row["id"]]
+    active = connections[0] if connections and isinstance(connections[0], dict) else {}
+    oauth = [row for row in saved if row.get("method") == "oauth"]
+    if credential_id is not None:
+        selected = next((row for row in oauth if row["id"] == credential_id), None)
+    elif active in oauth:
+        selected = active
+    elif len(oauth) == 1:
+        # The sole subscription is still readable while the metered key is active.
+        selected = oauth[0]
+    elif len(oauth) > 1:
+        raise api.AuthNeededError("xAI has several inactive OAuth credentials; choose the subscription by credential_id")
+    else:
+        selected = None
+    if selected is None:
+        raise api.AuthNeededError("the requested xAI subscription OAuth credential is not saved in OpenCode")
+    is_active = selected["id"] == active.get("id") if active.get("type") in ("credential", "env") else None
+    return api._account(identity=selected["id"], active=is_active, binding="saved xAI OAuth (subscription)")
+
+
+def _oauth_access(account: dict, get: Callable[..., Any] | None) -> tuple[str, float | None]:
+    rows = _credential_data("/api/credential", get)
+    matches = [row for row in rows if isinstance(row, dict) and row.get("integrationID") == "xai"
+               and row.get("id") == account["identity"]] if isinstance(rows, list) else []
+    value = matches[0].get("value") if len(matches) == 1 else None
+    if not isinstance(value, dict) or value.get("type") != "oauth" or not isinstance(value.get("access"), str) or not value["access"]:
+        raise api.AuthNeededError("the saved xAI subscription OAuth credential has no usable access token")
+    expires_ms = _number(value.get("expires"))
+    return value["access"], expires_ms / 1000 if expires_ms is not None else None
+
+
+def _decorate(reading: dict, expires: float | None) -> dict:
+    reading["provider_data"]["token_expires_at"] = expires
+    if reading["account"].get("active") is False:
+        reading["notes"].append(INACTIVE_NOTE)
+    return reading
+
+
+# @beacon[
+#   id=oc-usage-grok@grok_usage,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read the active or explicitly named xAI subscription OAuth in memory and reuse the shared identity-keyed quota cache and 429 backoff for one billing GET; expired or rejected tokens yield auth-needed or stale with OpenCode's next-call renewal note, never a token refresh, activation or model call.,
+# ]
+def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict], Any] | None = None,
+               now: float | None = None, cache_dir: Any = api._CACHE_DEFAULT,
+               credential_get: Callable[..., Any] | None = None, account: str | None = None,
+               force: bool = False) -> dict:
+    """One subscription reading; OAuth selection is separate from the API-key path."""
+    spec = api.PROVIDERS["grok"]
+    public_account = api._account(identity=credential_id)
+    expires = None
+    current = time.time() if now is None else now
+    path = identity = None
+    if account not in (None, "main"):
+        return api._base_reading(spec, api._account(label=account, active=False),
+                                 f"no Grok account labelled {account!r} is enrolled in this reader")
+    try:
+        public_account = _subscription_account(credential_id, credential_get)
+        identity = api._identity(spec, public_account)
+        directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+        path = api._cache_file(directory, spec, identity)
+        token, expires = _oauth_access(public_account, credential_get)
+        if expires is not None and expires <= current:
+            raise api.AuthNeededError(f"Grok subscription access token expired; {REFRESH_NOTE}")
+        if fetch is None:
+            from oc_usage import http_json
+            fetch = lambda url, headers: http_json(url, headers, timeout=api.API_TIMEOUT)
+
+        def parse(body: Any) -> dict:
+            parsed = parse_grok(body)
+            parsed["provider_data"]["token_expires_at"] = expires
+            return parsed
+
+        rejected = False
+
+        def billing(url: str, headers: dict) -> Any:
+            nonlocal rejected
+            from oc_usage import UsageHTTPError
+            try:
+                return fetch(url, headers)
+            except UsageHTTPError as error:
+                if error.status == 401:
+                    rejected = True
+                    raise api.AuthNeededError(f"Grok subscription access token rejected (HTTP 401); {REFRESH_NOTE}") from None
+                raise
+
+        with api._locked(path):
+            reading = api._read_locked({**spec, "parse": parse}, public_account, token, identity,
+                                       path, billing, current, now is not None, force)
+            if rejected:
+                reading["status"] = "stale" if reading["stale"] else "auth_needed"
+                state = api._read_state(path, identity)
+                state["latest"] = reading
+                try:
+                    api._save(path, state)
+                except Exception:
+                    pass
+        return _decorate(reading, expires)
+    except Exception as error:
+        current = time.time() if now is None else now
+        good = None
+        if path is not None and identity is not None:
+            good = api._read_state(path, identity).get("last_good")
+        elif credential_id:
+            identity = api._identity(spec, public_account)
+            directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+            good = api._read_state(api._cache_file(directory, spec, identity), identity).get("last_good")
+        status = "stale" if good else "auth_needed" if isinstance(error, api.AuthNeededError) else "unavailable"
+        return _decorate(api._cached(good, spec, public_account, current, api._safe_error(error), status=status), expires)
+
+
+# @beacon[
+#   id=oc-usage-grok@render_grok,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Render Grok's account-wide weekly used percentage and billing-period reset with whole-point rounding and the overage-off hard-stop fact; auth failures and historical readings remain explicit.,
+# ]
+def render_grok(reading: dict) -> list[str]:
+    from oc_usage import when
+    title = "🛸 Grok subscription"
+    if reading.get("stale"):
+        title += "  ⚠️ STALE — historical reading, NOT current quota"
+    if not reading.get("ok") and not reading.get("stale"):
+        lines = [f"{title}: {reading.get('status') or 'unavailable'}: {reading.get('error')}"]
+        lines.extend(f"   note: {note}" for note in reading.get("notes") or [])
+        if reading.get("retry_at"):
+            lines.append(f"   provider retry after {when(reading['retry_at'])}")
+    else:
+        account = reading.get("account") or {}
+        lines = [title, *api.source_lines(reading),
+                 f"   account: {account.get('label') or 'main'} — {account.get('binding') or 'binding unknown'}"]
+        for window in reading.get("windows") or []:
+            reset = window.get("resets_at")
+            reset_text = ("recorded reset " if reading.get("stale") else "resets ") + when(reset) if reset is not None else "reset unknown"
+            lines.append(f"   weekly pool     {api.fmt_percent(window.get('percent_used'))} used · "
+                         f"{api.fmt_percent(window.get('remaining'))} left · {reset_text} · whole points, rounded up")
+    lines.append("   at 100% Grok refuses (overage off)")
+    return lines
+
+
+api.register_provider({
+    "id": "grok", "integration_id": "xai", "url": GROK_USAGE_URL,
+    "read": grok_usage,
+    "headers": lambda token: {"Authorization": f"Bearer {token}", "X-XAI-Token-Auth": "xai-grok-cli",
+                              "Accept": "application/json", "User-Agent": USER_AGENT},
+    "parse": parse_grok, "render": render_grok,
+    "source": "cli-chat-proxy.grok.com/v1/billing · OpenCode xAI subscription OAuth",
+    "cache": "grok-usage",
+    "capabilities": {
+        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
+        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
+        "concurrency_limit": None, "model_families": ["xai/"],
+    },
+})
