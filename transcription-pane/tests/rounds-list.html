@@ -17,7 +17,7 @@
   // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
   const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,meta:{}});
   const route=(S,url,init)=>{
-    if(S.holdNote&&init?.method==='POST'&&'note' in JSON.parse(init.body))return S.holdNote.then(()=>route(S,url,init));
+    if(S.holdNote&&init?.method==='POST'){const held=JSON.parse(init.body);if(Object.hasOwn(held,'text')||Object.hasOwn(held,'note'))return S.holdNote.then(()=>route(S,url,init));}
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),ok=data=>({status:200,data});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
     const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
@@ -25,13 +25,18 @@
       if(q.key)return {status:404,data:{schemaVersion:1,status:'missing',error:'missing'}};
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});}
     const body=JSON.parse(init.body);S.posts.push(body);
-    if('note' in body&&S.failNote){S.failNote--;return {status:409,data:{schemaVersion:1,status:'not-saved',error:'fixture disk full'}};}
+    const words=Object.hasOwn(body,'text')?body.text:(Object.hasOwn(body,'note')?body.note:undefined);
+    if(words!==undefined&&S.failNote){S.failNote--;return {status:409,data:{schemaVersion:1,status:'not-saved',error:'fixture disk full'}};}
     if(typeof body.starred==='boolean'){const k=body.key;
       if(body.starred){const e=S.retained[k] || {...S.meta[k],session:k.slice(5,k.indexOf('@')),label:body.label || {},pinned_at:1760000600,excerpt:'starred here'};delete S.retained[k];S.stars[k]=e;}
       else{const e=S.stars[k];delete S.stars[k];if(e)S.retained[k]=e;}
       S.rev++;return ok(reply(k));}
-    if('note' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return {status:404,data:{schemaVersion:1,status:'missing',error:'that item was never starred'}};
-      if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if(words!==undefined){
+      if(typeof words!=='string')return {status:400,data:{schemaVersion:1,status:'bad',error:'fixture note text must be a string'}};
+      const e=S.stars[body.key] || S.retained[body.key];if(!e)return {status:404,data:{schemaVersion:1,status:'missing',error:'that item was never starred'}};
+      if(words)e.note=words;else delete e.note;S.rev++;
+      return ok({...reply(body.key),outcome:'applied',current:words,snapshotRevision:String(S.rev)});
+    }
     return {status:400,data:{schemaVersion:1,status:'bad',error:'not in this fixture'}};
   };
   // A Claude-shaped conversation of rounds: Dan's message, a tool call with its result carrier, the final reply, the
@@ -106,7 +111,7 @@
       const pending=!!big()&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&closes===addCloses&&stable();
       S.holdNote=null;release();await until(()=>!editor(),prefix+' add accepted');
       record(prefix+' D: 📝 → Save waits for success, closes the full view once, shows the note on its row, keeps scroll/★ filter/other rows and runs Close’s refocus',
-        pending&&returned()&&closes===addCloses+1&&shownNote()==='Saved whole-message note'&&snapshot.top>0);
+        pending&&returned()&&closes===addCloses+1&&shownNote()==='Saved whole-message note'&&snapshot.top>0&&S.posts.at(-1).text==='Saved **whole-message** note'&&typeof S.posts.at(-1).operationId==='string'&&!('note' in S.posts.at(-1)));
       await open();edit();type('Edited **existing** note');await save();
       record(prefix+' D: ✎ → Save closes the existing-note full view and repaints that round’s note, with the queue and refocus intact',returned()&&shownNote()==='Edited existing note');
       for(const action of ['Cancel','Escape','failed Save']){
@@ -148,29 +153,32 @@
       try{
         await api.note(key,'');await open();const before=closes,posts=S.posts.length;edit();type('um refine and save the whole read');
         editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
-        const atOnce=returned()&&closes===before+1&&S.posts.length===posts&&shownNote()===null;
+        // The editor closes at the tap. afterSave, which closes this full view, waits for that save's acknowledgement.
+        const windowClosed=!editor(),heldOpen=!!big()&&closes===before&&S.posts.length===posts;
         await until(()=>held.length,prefix+' RA&S refine');held[0].resolve({text:'Refined **whole** read.'});
-        await until(()=>shownNote()==='Refined whole read.',prefix+' RA&S save');
-        record(prefix+' D: RA&S from the full view’s 📝 closes the window and the full view at once (the queue unchanged, Close’s refocus); the refined note then shows on that round’s row '+
-          JSON.stringify({atOnce}),atOnce&&closes===before+1&&returned()&&!w.opcNoteEditor.pending().length);
+        await until(()=>shownNote()==='Refined whole read.'&&closes===before+1&&!big(),prefix+' RA&S acknowledged');
+        const sent=S.posts.at(-1);
+        record(prefix+' D: RA&S from the full view’s 📝 closes the window at once and the full view when that save is acknowledged; the refined note then shows on that round’s row '+
+          JSON.stringify({windowClosed,heldOpen,closes:closes-before,posts:S.posts.length-posts}),
+          windowClosed&&heldOpen&&closes===before+1&&returned()&&shownNote()==='Refined whole read.'&&!w.opcNoteEditor.pending().length&&sent?.text==='Refined **whole** read.'&&typeof sent.operationId==='string'&&!('note' in sent));
         // The pending outline on the round's row (its note line: item-stars.js noteLine, painted from the Edit Note window's
         // status): from RA&S's close until the save lands, through repaints of the list (the ★ filter off and on), only on
         // that row; then the brief done cue, then nothing. Recorded on its own.
         try{
-          held.length=0;await open();edit();type('um outline the round');
+          held.length=0;await open();const outlineCloses=closes;edit();type('um outline the round');
           editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
           await until(()=>held.length,prefix+' outline refine');
           const line=()=>row().querySelector(':scope > .round-note'),mark=()=>line()?.dataset.notePending || '',style=()=>line()?w.getComputedStyle(line()).outlineStyle:'';
           const only=()=>[...list.querySelectorAll('[data-note-pending]')].every(n=>n.parentNode===row());
-          const pending=!big()&&!editor()&&mark()==='pending'&&style()==='dashed'&&only();
+          const pending=!editor()&&!!big()&&closes===outlineCloses&&mark()==='pending'&&style()==='dashed'&&only();
           filter.click();await sleep(30);filter.click();await sleep(30);
           const repainted=mark()==='pending'&&style()==='dashed'&&only();
-          held[0].resolve({text:'Outlined round.'});await until(()=>shownNote()==='Outlined round.',prefix+' outline save');
-          const done=mark()==='done'&&style()==='solid';
+          held[0].resolve({text:'Outlined round.'});await until(()=>shownNote()==='Outlined round.'&&closes===outlineCloses+1&&!big(),prefix+' outline save');
+          const done=mark()==='done'&&style()==='solid'&&!big();
           await sleep(1700);
           const cleared=mark()===''&&style()==='none'&&!list.querySelector('[data-note-pending]');
-          record(prefix+' D: RA&S outlines the round’s row (its note line) until the save lands, through repaints of the list; then the brief done cue, then nothing '+
-            JSON.stringify({pending,repainted,done,cleared}),pending&&repainted&&done&&cleared);
+          record(prefix+' D: RA&S outlines the round’s row (its note line) until the save is acknowledged, through repaints of the list; then the brief done cue, then nothing '+
+            JSON.stringify({pending,repainted,done,cleared,closes:closes-outlineCloses}),pending&&repainted&&done&&cleared);
         }catch(e){record(prefix+' D: the pending outline on the round’s row: '+(e.message || e),false);}
       }catch(e){record(prefix+' D: RA&S from the full view: '+(e.message || e),false);}
       finally{w.opcRefineCore=realCore;w.localStorage.removeItem('refine_anthropic_api_key');w.localStorage.removeItem('refine_provider');}
@@ -257,7 +265,7 @@
         const declined=asked.at(-1)==='Delete this note?'&&S.posts.length===posts&&noteShown(row());
         answer=true;await pick(row(),'Delete note');await until(()=>S.posts.length===posts+1,prefix+' the empty-text save');await sleep(40);
         check(prefix+' G Delete note: always asked (Delete this note?); declined changes nothing, accepted saves empty text once and the row\'s note goes',
-          declined&&S.posts.at(-1).key===key&&S.posts.at(-1).note===''&&!noteShown(row())&&!panel.hidden);
+          declined&&S.posts.at(-1).key===key&&S.posts.at(-1).text===''&&typeof S.posts.at(-1).operationId==='string'&&!('note' in S.posts.at(-1))&&!noteShown(row())&&!panel.hidden);
         answer=false;
       });
       await step('⤢ Large view',async()=>{
@@ -392,9 +400,11 @@
     const want=noteLabel(['above',placeOf(rowOf('Dan asks about P37'),conv),placeOf(rowOf('P39 answer'),conv)]);
     check('phone E: P39\'s reply on screen: counted ● there, the rest by where their rows are ['+notes.textContent+' | want '+want+']',
       notes.textContent===want&&placeOf(rowOf('P39 answer'),conv)==='here');
-    const key=PR[39].you.star.key;await w.opcItemStars.note(key,'a note for the badge');await sleep(60);
-    const more=notes.textContent;await w.opcItemStars.note(key,'');await sleep(60);
+    const key=PR[39].you.star.key,beforeBadge=PS.posts.length;await w.opcItemStars.note(key,'a note for the badge');await sleep(60);
+    const more=notes.textContent,savedBadge=PS.posts[beforeBadge];await w.opcItemStars.note(key,'');await sleep(60);
+    const clearedBadge=PS.posts[beforeBadge+1];
     check('phone E: a note saved on P39\'s message counts at once (the store\'s notice), and leaves with it ['+more+' → '+notes.textContent+']',
+      savedBadge?.key===key&&savedBadge.text==='a note for the badge'&&typeof savedBadge.operationId==='string'&&!('note' in savedBadge)&&clearedBadge?.text===''&&
       noteLabel(['above',placeOf(rowOf('Dan asks about P37'),conv),placeOf(rowOf('P39 answer'),conv),placeOf(rowOf('Dan asks about P39'),conv)])===more&&notes.textContent===want);
     notes.click();await until(()=>!el('starred').hidden&&el('starred').querySelector('.opc-stars-count'),'the ★ view');await sleep(30);
     check('phone E: a tap on the badge goes to the ★ view at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+el('starred').querySelector('.opc-stars-count').textContent+']',
@@ -425,7 +435,7 @@
     check('phone B: ✎ opens the Edit Note window on that note, over the sheet, never jumping',!!editor()&&editor().querySelector('textarea').value===NOTE39&&!sheet.hidden&&flashes()===0);
     const posts=PS.posts.length;typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved');await sleep(40);
     check('phone B: Save posts that reply\'s note once and the row shows it at once; the sheet still open',
-      PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).note==='edited from the list'&&noteText(li('P39').querySelector(':scope > .round-note'))==='edited from the list'&&
+      PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).text==='edited from the list'&&typeof PS.posts.at(-1).base==='string'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&noteText(li('P39').querySelector(':scope > .round-note'))==='edited from the list'&&
       !sheet.hidden);
     add39.click();await sleep(30);
     check('phone B: 📝 opens the Edit Note window, empty, titled for Dan\'s message '+JSON.stringify(editor()?.querySelector('.opc-note-title')?.textContent),

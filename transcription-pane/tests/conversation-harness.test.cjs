@@ -94,6 +94,20 @@ test('C13 ACK can be committed then lost; the next read sees exact captured-owne
   assert.equal((await(await reader.actor('phone','B').fetch('/api/item-stars')).json()).entries[key].note,'Exact submitted note');
 });
 
+test('C13 item note applies exact text and refuses a non-string note body', async () => {
+  const fixture=makeScaleFixture(),library=await makeLibraryFixture({count:2,fixture}),reader=makeReader({fixtures:[fixture],library});
+  const key=Object.keys(library.entries)[0], other=Object.keys(library.entries)[1];
+  const applied=await(await reader.fetch('/api/item-stars',{method:'POST',body:JSON.stringify({schemaVersion:1,key,text:'Exact modern words',base:'prior',operationId:'op-1'})})).json();
+  assert.equal(applied.outcome,'applied');assert.equal(applied.current,'Exact modern words');
+  assert.equal(reader.library.entries[key].note,'Exact modern words');
+  assert.equal(reader.library.entries[other].note,library.entries[other].note);
+  const refused=await reader.fetch('/api/item-stars',{method:'POST',body:JSON.stringify({key,text:12})});
+  assert.equal(refused.status,400);assert.match((await refused.json()).error,/must be a string/);
+  assert.equal(reader.library.entries[key].note,'Exact modern words');
+  const cleared=await(await reader.fetch('/api/item-stars',{method:'POST',body:JSON.stringify({key,text:''})})).json();
+  assert.equal(cleared.current,'');assert.equal(reader.library.entries[key].note,undefined);
+});
+
 test('C13 isolated origin and closed transport cannot reach live pane/provider or an unmodelled route', async () => {
   assert.throws(()=>makeReader({origin:'http://127.0.0.1:9911'}),/fixture origin/);
   const reader=makeReader();

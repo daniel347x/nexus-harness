@@ -1,0 +1,576 @@
+// U05 Chain 1 W1–W4 discriminators. Loads the modules under test from NOTE_CLIENT_MODULE_DIR
+// (default: ../static) so the same assertions can run against the 3406a11 copies.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+const moduleDir = process.env.NOTE_CLIENT_MODULE_DIR || path.join(__dirname, '../static');
+const read = name => fs.readFileSync(path.join(moduleDir, name), 'utf8');
+
+function node(tag) {
+  const n = {
+    tagName: String(tag || 'div').toUpperCase(), className: '', _text: '', value: '', hidden: false, title: '',
+    type: '', disabled: false, readOnly: false, placeholder: '', maxLength: 0, spellcheck: false, tabIndex: 0,
+    dataset: {}, style: {}, children: [], attrs: {}, listeners: {}, parentNode: null, isConnected: true,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    removeEventListener() {},
+    append(...nodes) { for (const child of nodes) { child.parentNode = this; this.children.push(child); } },
+    replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); },
+    remove() { this.isConnected = false; if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); },
+    focus() { if (this.owner) this.owner.activeElement = this; },
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
+    click() { for (const fn of this.listeners.click || []) fn({preventDefault() {}, stopPropagation() {}, target: this}); },
+    fire(type) { for (const fn of this.listeners[type] || []) fn({preventDefault() {}, stopPropagation() {}, target: this, bubbles: true}); },
+    closest(sel) { return matches(this, sel) ? this : null; },
+    contains(other) { return this === other || this.children.some(c => c.contains?.(other)); },
+    querySelector(sel) { return find(this, sel); },
+    querySelectorAll(sel) { const out = []; collect(this, sel, out); return out; },
+  };
+  Object.defineProperty(n, 'textContent', {
+    get() { return this._text + this.children.map(c => c.textContent || '').join(''); },
+    set(v) { this._text = String(v ?? ''); this.children = []; },
+  });
+  return n;
+}
+function matches(n, sel) {
+  if (sel === 'textarea') return n.tagName === 'TEXTAREA';
+  if (sel.startsWith('.')) return String(n.className).split(/\s+/).includes(sel.slice(1));
+  return false;
+}
+function find(n, sel) {
+  if (matches(n, sel)) return n;
+  for (const child of n.children || []) { const hit = find(child, sel); if (hit) return hit; }
+  return null;
+}
+function collect(n, sel, out) {
+  if (matches(n, sel)) out.push(n);
+  for (const child of n.children || []) collect(child, sel, out);
+}
+
+function viewHistory() {
+  const elements = new Map(), calls = [], notes = [];
+  const doc = {
+    getElementById(id) { if (!elements.has(id)) elements.set(id, node('div')); return elements.get(id); },
+    createElement: tag => node(tag), addEventListener() {},
+    defaultView: {addEventListener() {}, localStorage: {getItem: () => null, setItem() {}, removeItem() {}}},
+  };
+  const waiting = [];
+  let setResult = true, received = true;
+  const values = new Map();
+  const saved = {
+    available: true,
+    get: key => values.has(key) ? JSON.parse(JSON.stringify(values.get(key))) : null,
+    has: key => values.has(key),
+    entries: () => Object.fromEntries(values),
+    subscribe() {},
+    set: (key, value) => {
+      calls.push(JSON.parse(JSON.stringify({key, value})));
+      return new Promise(resolve => waiting.push(resolve));
+    },
+    received: () => received,
+    error: () => 'not saved',
+    noteResult: () => ({}),
+    lookup: async () => versions.fail ? {ok: false, error: 'versions unavailable'} : {ok: true, data: versions.body},
+  };
+  const roots = {write: body => { notes.push(JSON.parse(JSON.stringify(body))); return Promise.resolve({ok: true, status: 200, data: {schemaVersion: 1, roots: [], outcome: 'keptBoth', current: body.text, keptVersionId: 'kept', snapshotRevision: 'rev-1'}}); },
+    read: async () => ({ok: true, status: 200, data: {schemaVersion: 1, roots: []}})};
+  const versions = {fail: false, body: {schemaVersion: 1, versions: [{id: 'v', text: 'kept V'}, {id: 'c', text: 'current C'}], current: 'current C', versionCount: 2, snapshotRevision: 'rev-1'}};
+  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, setTimeout: fn => { fn?.(); return 1; }, clearTimeout() {},
+    fetch: async url => {
+      const u = new URL(String(url), 'http://fixture.test');
+      if (u.searchParams.get('versions') !== '1') throw new Error('unexpected ' + url);
+      if (versions.fail) return {ok: false, status: 503, json: async () => ({error: 'versions unavailable'})};
+      return {ok: true, status: 200, json: async () => versions.body};
+    }};
+  vm.createContext(ctx); vm.runInContext(read('view-history.js'), ctx);
+  const key = 'node:ap:NOTEX1';
+  const hist = ctx.opcViewHistory.create({doc, storageKey: 'life', render: async () => {}, saved, roots, device: 'desktop', editor: null});
+  hist.state.entries = [{id: 1, root: true, kind: 'node', handle: '[ap:NOTEX1]', how: 'node', from: 'outside'}];
+  hist.outer.list = [{key, note: 'current C', device: 'desktop'}];
+  const panel = doc.getElementById('g-roots-panel'); panel.hidden = true;
+  const vkey = 'view:' + key;
+  values.set(vkey, {entries: hist.state.entries, cursor: 0, note: 'saved S', device: 'desktop', saved: 10, noted: 11});
+  const list = () => doc.getElementById('g-roots-list');
+  const area = () => list().querySelector('textarea');
+  return {hist, key, vkey, calls, notes, values, list, area, versions,
+    release() { waiting.shift()?.(setResult); },
+    fail(nextReceived = true) { setResult = false; received = nextReceived; },
+    succeed() { setResult = true; received = true; }};
+}
+
+test('W2 saved inline: acknowledging S leaves typed N in the same editor', async () => {
+  const f = viewHistory();
+  f.hist.saved.note(f.key);
+  const box = f.area(), editing = f.hist.outer.editing;
+  box.value = 'submitted S'; box.fire('input');
+  const pending = f.hist.saveNote();
+  await Promise.resolve();
+  box.value = 'unsent N'; box.fire('input');
+  f.release();
+  assert.equal(await pending, true);
+  assert.equal(f.calls[0].value.text, 'submitted S');
+  assert.equal(f.calls[0].value.entries, undefined);
+  assert.equal(f.hist.outer.editing, editing);
+  assert.equal(f.area(), box);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(editing.text, 'unsent N');
+});
+
+test('W2 saved inline: an older queued acknowledgement cannot close a newer submission', async () => {
+  const f = viewHistory();
+  f.hist.saved.note(f.key);
+  const box = f.area(), editing = f.hist.outer.editing;
+  box.value = 'first S'; box.fire('input');
+  const first = f.hist.saveNote();
+  await Promise.resolve();
+  box.value = 'second N'; box.fire('input');
+  const second = f.hist.saveNote();
+  await Promise.resolve();
+  f.release();
+  assert.equal(await first, true);
+  assert.equal(f.hist.outer.editing, editing);
+  assert.equal(box.value, 'second N');
+  f.release();
+  assert.equal(await second, true);
+  assert.equal(f.hist.outer.editing, null);
+  assert.equal(f.calls.map(c => c.value.text).join('|'), 'first S|second N');
+});
+
+test('W2 saved inline: a decided failure does not settle, and the trail fields stay off the note', async () => {
+  const f = viewHistory();
+  f.values.set(f.vkey, {...f.values.get(f.vkey), entries: [{handle: '[ap:TRAIL1]'}], saved: 40});
+  f.hist.saved.note(f.key);
+  const editing = f.hist.outer.editing;
+  f.area().value = 'failed S'; f.area().fire('input');
+  f.fail(true);
+  const pending = f.hist.saveNote();
+  await Promise.resolve();
+  f.release();
+  assert.equal(await pending, false);
+  assert.equal(f.hist.outer.editing, editing);
+  assert.equal(f.calls[0].value.entries, undefined);
+  assert.equal(f.calls[0].value.whole, undefined);
+});
+
+test('W3 saved inline: a lost reply keeps the operation id, base and retry', async () => {
+  const f = viewHistory();
+  f.hist.saved.note(f.key);
+  f.area().value = 'phone words'; f.area().fire('input');
+  f.fail(false);
+  const pending = f.hist.saveNote();
+  await Promise.resolve();
+  f.release();
+  assert.equal(await pending, false);
+  f.succeed();
+  const retry = f.hist.saveNote();
+  await Promise.resolve();
+  f.release();
+  assert.equal(await retry, true);
+  assert.equal(f.calls[1].value.operationId, f.calls[0].value.operationId);
+  assert.equal(f.calls[1].value.retry, true);
+  assert.equal(f.calls[1].value.base, 'saved S');
+  assert.equal(f.calls[1].value.text, 'phone words');
+});
+
+test('W3 saved-view editor adapter: lost reply is not a decided false, and success returns C8', async () => {
+  let opened;
+  const f = viewHistory();
+  const hist = f.hist;
+  // Recreate with an editor so noteSaved uses the shared window, not the inline box.
+  const source = read('view-history.js');
+  const elements = new Map();
+  const doc = {getElementById(id) { if (!elements.has(id)) elements.set(id, node('div')); return elements.get(id); },
+    createElement: tag => node(tag), addEventListener() {}, defaultView: {addEventListener() {}, localStorage: {getItem: () => null, setItem() {}}}};
+  const calls = [];
+  let setResult = true, received = true, noteResult = {};
+  const values = new Map([[f.vkey, {entries: [{handle: '[ap:NOTEX1]'}], cursor: 0, note: 'opened B', saved: 1, noted: 2}]]);
+  const saved = {available: true, get: key => values.get(key) ? JSON.parse(JSON.stringify(values.get(key))) : null,
+    has: key => values.has(key), entries: () => ({}), subscribe() {},
+    set: async (key, value) => { calls.push(JSON.parse(JSON.stringify({key, value}))); return setResult; },
+    received: () => received, error: () => 'lost', noteResult: () => noteResult};
+  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, setTimeout: () => 1, clearTimeout() {}};
+  vm.createContext(ctx); vm.runInContext(source, ctx);
+  const key = ctx.opcViewHistory.rootKey({handle: '[ap:NOTEX1]', how: 'node'});
+  const openedHist = ctx.opcViewHistory.create({doc, storageKey: 'ed', render: async () => {}, saved, device: 'phone',
+    editor: () => ({open(options) { opened = options; return true; }})});
+  openedHist.state.entries = [{id: 1, root: true, handle: '[ap:NOTEX1]', how: 'node'}];
+  openedHist.saved.note(key);
+  setResult = false; received = false;
+  await assert.rejects(() => opened.save('line A', {text: 'line A', base: 'opened B', operationId: 'op-1', retry: false}), error => error.received === false);
+  setResult = true; received = true;
+  noteResult = {[ 'view:' + key ]: {outcome: 'keptBoth', current: 'line C', keptVersionId: 'id-c', snapshotRevision: 'rev-9'}};
+  const result = await opened.save('line A', {text: 'line A', base: 'opened B', operationId: 'op-1', retry: true});
+  assert.equal(result.outcome, 'keptBoth');
+  assert.equal(result.current, 'line C');
+  assert.equal(result.keptVersionId, 'id-c');
+  assert.equal(result.snapshotRevision, 'rev-9');
+  assert.equal(calls.at(-1).value.retry, true);
+  assert.equal(calls.at(-1).value.base, 'opened B');
+  assert.equal(calls.at(-1).value.entries, undefined);
+  assert.equal(hist.outer.editing, null);
+});
+
+test('W4 desktop inline versions door: Use and an in-limit join omit base and keep a distinct buffer; a failed read still Saves', async () => {
+  const f = viewHistory();
+  f.hist.startNote(f.key);
+  const box = f.area();
+  box.value = 'unsent U'; box.fire('input');
+  const door = f.list().querySelector('.opc-note-versions-btn');
+  assert.ok(door, 'desktop inline note has a visible versions door');
+  door.click();
+  await flush();
+  const words = f.list().querySelectorAll('.opc-note-version-text').map(n => n.textContent);
+  assert.deepEqual(words, ['kept V', 'current C']);
+  f.list().querySelector('.opc-note-version-use').click();
+  await f.hist.settled();
+  assert.equal(f.notes.at(-1).text, 'kept V');
+  assert.equal(f.notes.at(-1).base, undefined);
+  assert.equal(f.area(), box);
+  assert.equal(box.value, 'unsent U');
+  f.list().querySelector('.opc-note-versions-join').click();
+  await f.hist.settled();
+  assert.equal(f.notes.at(-1).text, 'current C\n\n---\n\nkept V');
+  assert.equal(f.notes.at(-1).base, undefined);
+  assert.equal(box.value, 'unsent U');
+  f.versions.fail = true;
+  f.list().querySelector('.opc-note-versions-btn').click();
+  f.list().querySelector('.opc-note-versions-btn').click();
+  await flush();
+  assert.match(f.list().querySelector('.opc-note-versions-status').textContent, /unavailable/i);
+  box.value = 'ordinary save'; box.fire('input');
+  const saved = f.hist.saveNote();
+  await f.hist.settled();
+  assert.equal(await saved, true);
+  assert.equal(f.notes.at(-1).text, 'ordinary save');
+  assert.equal(f.notes.at(-1).base, 'current C');
+  await f.hist.settled();
+  await flush();
+});
+
+function editorPage() {
+  const body = node('body');
+  body.classList = {add() {}, remove() {}, contains: () => false};
+  const active = {current: body};
+  const store = new Map();
+  const document = {
+    body, activeElement: body, createElement: tag => { const n = node(tag); n.owner = document; return n; },
+    addEventListener() {}, removeEventListener() {},
+    querySelector(sel) { return body.querySelector(sel); },
+    querySelectorAll(sel) { return body.querySelectorAll(sel); },
+  };
+  Object.defineProperty(document, 'activeElement', {get() { return active.current; }, set(v) { active.current = v; }});
+  body.owner = document;
+  const listeners = [];
+  const window = {document, innerHeight: 800, innerWidth: 1200,
+    localStorage: {getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k)},
+    addEventListener(type, fn) { listeners.push({type, fn}); }, removeEventListener() {}};
+  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, setTimeout: (fn, ms) => { if (!ms) fn(); return 1; }, clearTimeout() {},
+    document, window, localStorage: window.localStorage, confirm: () => false, performance: {now: () => 0}};
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(read('note-editor.js'), ctx);
+  return {ctx, document, store, body, window, listeners};
+}
+
+test('W4 standalone saved-note fallback: the versions door lists exact words and Use/join go through the saved setter', async () => {
+  const f = viewHistory();
+  f.versions.body = {schemaVersion: 1, versions: [{id: 'a', text: 'saved A'}, {id: 'b', text: 'saved B'}], current: 'saved B', versionCount: 2};
+  f.hist.saved.note(f.key);
+  const box = f.area();
+  box.value = 'buffer U'; box.fire('input');
+  const door = f.list().querySelector('.opc-note-versions-btn');
+  assert.ok(door, 'saved inline fallback has a versions door');
+  door.click();
+  await flush();
+  assert.deepEqual(f.list().querySelectorAll('.opc-note-version-text').map(n => n.textContent), ['saved A', 'saved B']);
+  f.succeed();
+  f.list().querySelector('.opc-note-version-use').click();
+  await flush();
+  assert.equal(f.calls.at(-1).value.text, 'saved A');
+  assert.equal(f.calls.at(-1).value.base, undefined);
+  assert.equal(f.calls.at(-1).value.entries, undefined);
+  assert.equal(box.value, 'buffer U');
+  f.list().querySelector('.opc-note-versions-join').click();
+  await flush();
+  assert.equal(f.calls.at(-1).value.text, 'saved B\n\n---\n\nsaved A');
+  assert.equal(box.value, 'buffer U');
+});
+
+test('W1 shared editor: Use this version and an in-limit join keep prior current off an equal base and leave distinct U', async () => {
+  const page = editorPage();
+  const posts = [];
+  let versions = {versions: [{id: 'r', text: 'retained R'}, {id: 'v', text: 'chosen V'}, {id: 'c', text: 'unique C'}], current: 'unique C', versionCount: 3};
+  const load = async () => versions;
+  const saver = async (text, capture) => {
+    posts.push(JSON.parse(JSON.stringify({text, capture})));
+    if (capture?.base === 'unique C') return {outcome: 'applied', current: text, snapshotRevision: 'rev'};
+    return {outcome: 'keptBoth', current: text, keptVersionId: 'prior', snapshotRevision: 'rev'};
+  };
+  let after = 0;
+  assert.equal(page.ctx.opcNoteEditor.open({title: 'Note', text: 'unique C', key: 'item:life', save: saver, versions: load, afterSave: () => { after++; }}), true);
+  const box = page.document.querySelector('textarea');
+  box.value = 'unsent U'; box.fire('input');
+  await flush();
+  const door = page.document.querySelector('.opc-note-versions-btn');
+  assert.ok(door && !door.hidden, 'versions door is visible after the read');
+  door.click();
+  await flush();
+  const use = page.document.querySelectorAll('.opc-note-version-use');
+  const chosen = [...use].find(button => button.parentNode.querySelector('.opc-note-version-text').textContent === 'chosen V');
+  chosen.click();
+  await flush();
+  assert.equal(posts.at(-1).capture.base, undefined);
+  assert.equal(posts.at(-1).capture.retry, false);
+  assert.equal(posts.at(-1).text, 'chosen V');
+  assert.equal(page.document.querySelector('textarea'), box);
+  assert.equal(box.value, 'unsent U');
+  assert.equal(after, 0, 'the version acknowledgement is not a save of U');
+  const draft = JSON.parse(page.store.get('opc_note_draft_v1:item:life'));
+  assert.equal(draft.text, 'unsent U');
+  page.document.querySelector('.opc-note-versions-join').click();
+  await flush();
+  assert.equal(posts.at(-1).text, 'unique C\n\n---\n\nretained R\n\n---\n\nchosen V');
+  assert.equal(posts.at(-1).capture.base, undefined);
+  assert.equal(box.value, 'unsent U');
+  posts.length = 0;
+  const failing = async () => false;
+  page.ctx.opcNoteEditor.close();
+  page.ctx.opcNoteEditor.open({title: 'Note', text: 'unique C', key: 'item:life', save: failing, versions: load});
+  const again = page.document.querySelector('textarea');
+  again.value = 'still U'; again.fire('input');
+  await Promise.resolve();
+  page.document.querySelector('.opc-note-versions-btn').click();
+  await flush();
+  page.document.querySelector('.opc-note-version-use').click();
+  await flush();
+  assert.equal(page.document.querySelector('textarea'), again);
+  assert.equal(again.value, 'still U');
+});
+
+test('W3 shared editor: Escape/reopen and a supplied Open keep the unsettled operation; a restored draft saves its own base', async () => {
+  const page = editorPage();
+  const posts = [];
+  let fail = true;
+  const saver = async (text, capture) => {
+    posts.push(JSON.parse(JSON.stringify(capture)));
+    if (fail) { const error = new Error('no reply'); error.received = false; error.status = 0; throw error; }
+    return {outcome: 'applied', current: text, snapshotRevision: 'rev'};
+  };
+  page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key: 'item:retry', save: saver});
+  const box = page.document.querySelector('textarea');
+  box.value = 'line A'; box.fire('input');
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  const first = posts[0];
+  const escape = page.listeners.find(entry => entry.type === 'keydown');
+  escape.fn({key: 'Escape', preventDefault() {}, stopPropagation() {}});
+  page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key: 'item:retry', save: saver});
+  const reopened = page.document.querySelector('textarea');
+  assert.equal(reopened.value, 'line A');
+  fail = false;
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  const retry = posts.at(-1);
+  assert.equal(retry.operationId, first.operationId);
+  assert.equal(retry.base, 'base B');
+  assert.equal(retry.retry, true);
+  assert.equal(retry.text, 'line A');
+  // Supplied Open identity, even if the draft text is what a background error kept.
+  page.store.set('opc_note_draft_v1:item:open', JSON.stringify({text: 'line A', base: 'base B', editId: 9, at: 1}));
+  const opened = [];
+  page.ctx.opcNoteEditor.open({title: 'Note', text: 'fetched C', key: 'item:open', save: async (text, capture) => { opened.push(capture); return {ok: true}; },
+    editId: 9, base: 'base B', operationId: 'op-open'});
+  assert.equal(page.document.querySelector('textarea').value, 'line A');
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(opened[0].operationId, 'op-open');
+  assert.equal(opened[0].base, 'base B');
+  assert.equal(opened[0].retry, true);
+  // Restored draft, no unsettled operation: Save without input sends the draft base and clears that draft.
+  page.store.set('opc_note_draft_v1:item:draft', JSON.stringify({text: 'draft U', base: 'base B', editId: 4, at: 2}));
+  const draftPosts = [];
+  page.ctx.opcNoteEditor.open({title: 'Note', text: 'fetched other', key: 'item:draft', save: async (text, capture) => { draftPosts.push(capture); return {outcome: 'applied', current: text}; }});
+  assert.equal(page.document.querySelector('textarea').value, 'draft U');
+  page.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(draftPosts[0].base, 'base B');
+  assert.equal(draftPosts[0].text, 'draft U');
+  assert.equal(page.store.get('opc_note_draft_v1:item:draft') ?? null, null);
+});
+
+// F12: a held Save, Escape, and a same-key reopen. The real input/Save/Escape handlers drive it.
+function heldEditor() {
+  const page = editorPage();
+  const posts = [];
+  const waiting = [];
+  let callbacks = 0;
+  const saver = (text, capture) => {
+    posts.push(JSON.parse(JSON.stringify(capture)));
+    return new Promise(resolve => waiting.push(resolve));
+  };
+  return {
+    page, posts, saver,
+    callbacks: () => callbacks,
+    afterSave: () => { callbacks++; },
+    release(result) {
+      const resolve = waiting.shift();
+      if (!resolve) throw new Error('no held acknowledgement');
+      resolve(result || {outcome: 'applied', current: posts.at(-1).text, snapshotRevision: 'rev'});
+    },
+    escape() {
+      page.listeners.find(entry => entry.type === 'keydown').fn({key: 'Escape', preventDefault() {}, stopPropagation() {}});
+    },
+    type(text) {
+      const box = page.document.querySelector('textarea');
+      box.value = text;
+      box.fire('input');
+      return box;
+    },
+    clickSave() { page.document.querySelector('.opc-note-save').click(); },
+    draft(key) {
+      const raw = page.store.get('opc_note_draft_v1:' + key);
+      return raw == null ? null : JSON.parse(raw);
+    },
+  };
+}
+
+test('F12 shared editor: delayed S leaves reopened N in the same editor, its draft and the next Save', async () => {
+  const h = heldEditor();
+  const key = 'item:held';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].text, 'submitted S');
+  const firstId = h.posts[0].operationId;
+  h.escape();
+  assert.equal(h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave}), true);
+  const box = h.type('unsent N');
+  assert.equal(box.readOnly, false);
+  assert.equal(h.draft(key).text, 'unsent N');
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1, 'S acknowledgement still runs its callback once');
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+  assert.equal(h.page.document.querySelector('textarea'), box);
+  assert.equal(box.isConnected, true);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(box.readOnly, false);
+  assert.equal(h.draft(key).text, 'unsent N');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.length, 2);
+  assert.equal(h.posts[1].text, 'unsent N');
+  assert.equal(h.posts[1].base, 'base B');
+  assert.equal(h.posts[1].retry, false);
+  assert.notEqual(h.posts[1].operationId, firstId);
+  h.release();
+  await flush();
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft(key), null);
+});
+
+test('F12 shared editor: an older acknowledgement does not settle a newer issued submission', async () => {
+  const h = heldEditor();
+  const key = 'item:newer';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  const box = h.type('unsent N');
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts[1].text, 'unsent N');
+  assert.notEqual(h.posts[1].operationId, h.posts[0].operationId);
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+  assert.equal(h.page.document.querySelector('textarea'), box);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(h.draft(key).text, 'unsent N');
+  assert.equal(h.posts.length, 2, 'the newer submission is still held');
+  h.release();
+  await flush();
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft(key), null);
+  assert.equal(h.callbacks(), 2);
+});
+
+test('F12 shared editor: a different-key editor keeps N when the older acknowledgement lands', async () => {
+  const h = heldEditor();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key: 'item:held', save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key: 'item:other', save: h.saver, afterSave: h.afterSave});
+  const box = h.type('unsent N');
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.page.document.querySelector('textarea'), box);
+  assert.equal(box.value, 'unsent N');
+  assert.equal(h.draft('item:other').text, 'unsent N');
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), true);
+});
+
+test('F12 shared editor: an unchanged reopened submission still settles, and delete still clears', async () => {
+  const h = heldEditor();
+  const key = 'item:same';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  assert.equal(h.page.document.querySelector('textarea').value, 'submitted S');
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft(key), null);
+  h.page.ctx.confirm = () => true;
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'saved note', key: 'item:delete', save: h.saver, afterSave: h.afterSave});
+  h.type('saved note plus');
+  h.page.document.querySelector('.opc-note-delete').click();
+  await flush();
+  assert.equal(h.posts.at(-1).text, '');
+  h.release();
+  await flush();
+  assert.equal(h.page.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(h.draft('item:delete'), null);
+});
+
+test('F12 shared editor: leaving again after N keeps that draft when S acknowledges', async () => {
+  const h = heldEditor();
+  const key = 'item:left';
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('submitted S');
+  h.clickSave();
+  await flush();
+  h.escape();
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  h.type('unsent N');
+  h.escape();
+  h.release();
+  await flush();
+  assert.equal(h.callbacks(), 1);
+  assert.equal(h.draft(key).text, 'unsent N');
+  h.page.ctx.opcNoteEditor.open({title: 'Note', text: 'base B', key, save: h.saver, afterSave: h.afterSave});
+  const box = h.page.document.querySelector('textarea');
+  assert.equal(box.value, 'unsent N');
+  assert.equal(box.readOnly, false);
+  h.clickSave();
+  await flush();
+  assert.equal(h.posts.at(-1).text, 'unsent N');
+  assert.equal(h.posts.at(-1).retry, false);
+});
