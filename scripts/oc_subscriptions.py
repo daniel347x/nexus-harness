@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import sys
 import threading
@@ -1209,10 +1210,10 @@ def snapshot(provider: str | None = None, *, force: bool = False) -> dict:
 # =============================================================================
 SWITCH_MODES: dict[str, tuple[str, ...]] = {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
 UNSUPPORTED_SWITCH_REASONS = {
-    "grok": "only one Grok subscription is enrolled; the other xAI credential is metered API billing, not a subscription switch, and no second subscription exists to prove activation and rollback",
-    "kimi": "only one Kimi account is enrolled; no second subscription exists to prove activation and rollback, and no concurrency or refusal probe is permitted",
-    "zai": "only one z.ai account is enrolled; no second subscription exists to prove activation and rollback",
-    "openrouter": "only one OpenRouter key on one prepaid account is enrolled; no second key exists to prove a switch, and creating a key is outside this build",
+    "grok": "no second Grok subscription is enrolled to prove activation and rollback; the other xAI credential is metered API billing, not a subscription switch",
+    "kimi": "no second Kimi subscription is enrolled to prove activation and rollback, and no concurrency or refusal probe is permitted",
+    "zai": "no second subscription is enrolled to prove activation and rollback",
+    "openrouter": "no second key on the prepaid account is enrolled to prove a switch, and creating a key is outside this build",
 }
 
 
@@ -1568,4 +1569,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupted)
     raise SystemExit(main())

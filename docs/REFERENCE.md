@@ -37,20 +37,28 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `--timeout 30` bounds each catalog pass, `--probe-timeout 180` each probe; rollback has its own budgets.
   `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
   fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
-- **Subscription quota:** `bash scripts/oc.sh usage` prints Claude Max and ChatGPT, then Kimi Code's five-hour/monthly
-  windows and z.ai's five-hour/weekly credit windows. Use `--provider kimi` or `--provider zai` for one; `--json`
-  adds `kimi` and `zai` readings without changing the existing keys. Both use the active OpenCode credential in memory.
-- **Grok subscription quota:** plain `bash scripts/oc.sh usage` also shows Grok's account-wide weekly pool,
-  or focus it with `--provider grok`; `--json` adds the normalized `grok` reading. The meter uses whole points,
-  rounded up, and resets at the billing period end. At 100% Grok refuses (overage off); no overage balance is shown.
-  The reader uses the active xAI subscription OAuth, not the metered API key. When that key is active, the sole
-  saved subscription is still readable and marked inactive. Expired or rejected tokens show an auth-needed or
-  stale reading: OpenCode refreshes it on its next Grok call. Usage never refreshes or activates a credential
-  and never makes a model call. This replaces the scratch `grok-sub/grok_check.py billing` reader.
-- **OpenRouter prepaid credit:** plain `oc.sh usage` also prints the lifetime balance remaining of total credit and
-  current-key usage, or use `oc.sh usage --provider openrouter`; `--json` adds the normalized `openrouter` reading.
-  The balance is `total_credits - total_usage`, never resets, and warns below $50 by default; a configured key limit
-  is separate. A `/credits` 403 leaves that balance unknown rather than zero while `/key` usage still shows.
+- **Every subscription in one call:** `bash scripts/oc.sh usage` prints every enabled account in adapter order:
+  Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine). `--json` preserves
+  today's raw `claude`, `chatgpt`, `claude_accounts` and provider keys and adds `subscriptions`, the normalized
+  snapshot with registry metadata, per-provider active ids and one reading per account. `bash scripts/oc.sh
+  subscriptions snapshot [--provider P] [--refresh-only]` prints that same snapshot object. A focused read uses
+  `--account P:LABEL`, or `--provider P --account LABEL`, and adds `subscription`; a bare `--account LABEL` still
+  means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
+  credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.
+- **Kimi Code and z.ai:** the plain output includes Kimi's five-hour/monthly windows and z.ai's five-hour/weekly
+  credit windows, read with the account's saved OpenCode credential in memory. Focus one with `--provider kimi`
+  or `--provider zai`; the raw `kimi` and `zai` JSON keys remain beside the normalized snapshot.
+- **Grok subscription quota:** the plain output shows the account-wide weekly pool, or focus it with `--provider grok`.
+  The meter uses whole points, rounded up, and resets at the billing period end; above 100% it reads 100 used / 0 left
+  with an exhaustion note. At 100% Grok refuses (overage off); no overage balance is shown. The reader uses the saved
+  xAI subscription OAuth, not the metered API key. When that key is active, the sole subscription is still readable and
+  marked inactive. Expired or rejected tokens show an auth-needed or stale reading: OpenCode refreshes it on its next
+  Grok call. Usage never refreshes or activates a credential and never makes a model call. This replaces the scratch
+  `grok-sub/grok_check.py billing` reader.
+- **OpenRouter prepaid credit:** the plain output shows the lifetime balance remaining of total credit and current-key
+  usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
+  warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
+  that balance unknown rather than zero while `/key` usage still shows.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.

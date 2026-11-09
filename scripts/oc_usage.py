@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""oc_usage.py — subscription quota: Claude Max, ChatGPT, Kimi Code and the z.ai GLM Coding Plan.
+"""oc_usage.py — every subscription's quota in one call: Claude, ChatGPT, Kimi, z.ai, Grok and OpenRouter.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
-    bash …/oc.sh usage --json
-    bash …/oc.sh usage --account work     # that Claude account explicitly, selected or not (Claude only)
-    bash …/oc.sh usage --provider chatgpt --account work --json    # one configured ChatGPT/Codex account
-    bash …/oc.sh usage --provider chatgpt --list-accounts [--json] # configured entries + live active OpenCode account
-    bash …/oc.sh usage --provider kimi [--json]                     # Kimi Code subscription quota
-    bash …/oc.sh usage --provider zai [--json]                      # z.ai GLM Coding Plan quota
+    bash …/oc.sh usage --json                             # raw legacy keys + normalized `subscriptions`
+    bash …/oc.sh usage --account work                     # a bare label still means Claude
+    bash …/oc.sh usage --account kimi:main --json         # any provider's P:LABEL account → `subscription`
+    bash …/oc.sh usage --provider chatgpt --account work --json
+    bash …/oc.sh usage --provider chatgpt --list-accounts [--json]
+    bash …/oc.sh subscriptions snapshot [--provider P] [--refresh-only]  # the same normalized snapshot object
+
+The private registry holds account labels, order, settings and credential references, never secrets. Plain text shows
+every enabled account in ADAPTERS order; --json adds the normalized `subscriptions` snapshot without changing raw keys.
+Focused calls read only what they name (the merged bare-Claude-label census excepted) and add `subscription`.
 
 Spends no model quota on any provider:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
@@ -16,8 +20,9 @@ Spends no model quota on any provider:
     reading names the account it belongs to (label, epoch and a stable login identity, never the token).
     Extra usage keeps its enabled/disabled state, provider minor-unit monthly limit and spend, and cap headroom.
     The monthly spending allowance is NOT a prepaid balance; an unreported balance stays unknown ([ap:6932VR]).
-    `--account ‹label›` reads that named account for the legacy `claude` value — resolved against the live native
-    logins, never selecting it, never touching ChatGPT. Plain and named CLI calls also list every enrolled Claude
+    `--account ‹label›` reads that named Claude account for the legacy `claude` value — resolved against the live native
+    logins, never selecting it, never touching ChatGPT. `--account P:‹label›` names any provider's account instead.
+    Plain and named CLI calls also list every enrolled Claude
     account in enrolment order under `claude_accounts`; the selected-for-new-work account is marked. A due login gets
     one detached native renewal per account, while the caller returns at once with its stale last-good reading or
     "not available yet — refresh triggered; retry in about a minute" and `retry_at`.
@@ -26,11 +31,12 @@ Spends no model quota on any provider:
     Primary quota is read first; its 429 stops all GETs, while a secondary banked-only 429 never hides healthy quota.
     --refresh deliberately renews an expired/near-expiry login through that account's own native Claude Code
     /context command (no model turn, hooks, user plugins, MCP or saved session), then reads both endpoints.
-    --refresh-only asks for every reading without starting Claude or triggering a background renewal; automatic
-    callers keep that non-renewing contract. The existing 30s request minimum remains, except after a
-    renewal/local-auth recovery; provider backoff always wins.
+    --refresh-only forces only the primary read without starting Claude or triggering a background renewal; other
+    Claude accounts stay cache-first to protect the pane's child timeout. The existing 30s request minimum remains,
+    except after a renewal/local-auth recovery; provider backoff always wins.
     A failed refresh keeps last-good windows explicitly
-    historical with their original observed_at/age_seconds; it never restamps old quota as current.
+    historical with their original observed_at/age_seconds; it never restamps old quota as current. A failed detached
+    renewal has a short cooldown, shown as auth-needed/stale with its error instead of another native call each poll.
     If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
     (oc_backend.quota_line: seven-day only, no Fable). Banked limit resets come from a second GET,
     ?cedar_ember=1&skip_spend=1, sent with Claude Code's CLI User-Agent (any other agent is refused as "surface").
@@ -55,15 +61,22 @@ Spends no model quota on any provider:
     [--json]` shows the configured entries and OpenCode's live active ID/label without reading quota (never a
     credential value). Active state comes from the secret-free public GET /api/integration list — its first credential
     connection is the CLI's own "(active)" account — and is a configured binding, not a cryptographic identity proof.
-  • Kimi Code: GET https://api.kimi.ai/coding/v1/usages with the active `kimi-code-plan-global` OpenCode API key,
+  • Kimi Code: GET https://api.kimi.ai/coding/v1/usages with the registry account's `kimi-code-plan-global` OpenCode API key,
     Bearer auth, JSON Accept and an honest NEXUS-Harness User-Agent (Python's default urllib identity is Cloudflare-
     blocked). Ratio-only 5-hour, optional weekly and monthly windows use the percent unit (limit 100), never invented
     token/request counts; the Extra Usage wallet is a separate balance. The old Console-only claim is false: this is
     the official client's API-key route.
-  • z.ai GLM Coding Plan: GET https://api.z.ai/api/monitor/usage/quota/limit with the active `zai-coding-plan`
+  • z.ai GLM Coding Plan: GET https://api.z.ai/api/monitor/usage/quota/limit with the registry account's `zai-coding-plan`
     OpenCode API key as raw Authorization (NO Bearer) and Accept-Language en-US,en. `unit:3, number:5` is the rolling
     five-hour credit window and `unit:6, number:1` the weekly one; counts are credits, and exact percentages are
     computed from them when present. An absent first-use reset is unknown, not an error.
+  • Grok (xAI subscription): GET the Grok CLI billing endpoint with the saved subscription OAuth selected by credential
+    id, never the metered API key. The account-wide weekly percentage is coarse and rounded up; above 100% reads 100 used
+    / 0 left with an exhaustion note. At 100% Grok refuses because overage is off. Expired/rejected OAuth remains
+    auth-needed or historical: OpenCode refreshes it on its next Grok call. This reader never refreshes or activates.
+  • OpenRouter prepaid credit: GET /api/v1/key and /api/v1/credits with the account's saved inference key. The lifetime
+    balance is total_credits - total_usage, not a window, and warns below the registry's warn_below_usd (default $50).
+    Per-key usage and an optional key limit stay separate; a /credits 403 or failure leaves the balance unknown, not zero.
   • The API-key readers share `oc_usage_api.py`: one provider module plus one import registration line here adds a
     provider. Each resolves its active or `credential_id`-selected saved key through the public integration list and
     GET /api/credential in memory (never prints the secret response), uses short timeouts, and keeps an identity-keyed
@@ -75,8 +88,9 @@ Every ChatGPT reading names its source and age. On failure the last successful r
 treated as current (even across a reset). Cache: $XDG_STATE_HOME/opencode-companion/chatgpt-usage.json, or
 chatgpt-usage-<label>.json per configured account — a cache is never shown under another account. Tokens are never
 printed. Missing/revoked refresh credentials need `codex login`, not routine access-token expiry.
-Exit 0 when at least one provider answered, 1 when none did; a focused read (`--account`, or `--provider`) is 0
-when that reading succeeded and 1 when it did not. Study: [ap:K39RWO].
+Exit 0 when at least one account answered, 1 when none did; a named read is 0 iff its primary reading is ok, and
+`--provider P` for a new provider is 0 iff any of its accounts is ok. Malformed registry input is reported without
+changing those exit rules. Study: [ap:K39RWO].
 """
 
 from __future__ import annotations
@@ -1807,7 +1821,8 @@ def main(argv: list[str] | None = None) -> int:
     if claude is None:
         claude = claude_usage(**claude_options)
     chatgpt = chatgpt_account_usage(force_refresh=args.refresh_codex)
-    api_readings = oc_usage_api.read_all()
+    api_readings = ({name: oc_usage_api.read_provider(name, force=True) for name in oc_usage_api.PROVIDERS}
+                    if args.refresh_only else oc_usage_api.read_all())
     frame = None if claude.get("ok") else claude_frame_line()
     accounts, accounts_error = census(claude, frame)
     raws, frames = claude_raw(claude, frame, accounts)

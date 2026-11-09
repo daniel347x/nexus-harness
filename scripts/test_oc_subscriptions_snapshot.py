@@ -399,6 +399,17 @@ def test_provider_openrouter_applies_registry_warning_to_raw_and_snapshot(tmp_pa
     assert calls["new"] == [] and calls["read_provider"][0][0] == "openrouter"
 
 
+def test_default_refresh_only_forces_primary_and_new_providers_without_recursing(tmp_path, monkeypatch, capsys):
+    calls, _, _ = install_cli_fakes(tmp_path, monkeypatch)
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: pytest.fail("refresh-only uses forced individual reads"))
+    assert oc_usage.main(["--refresh-only", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert len(output["subscriptions"]["accounts"]) == 9
+    assert [(provider, kwargs.get("force")) for provider, kwargs in calls["read_provider"]] == [
+        ("kimi", True), ("zai", True), ("grok", True), ("openrouter", True)]
+    assert calls["new"] == []
+
+
 def test_malformed_registry_is_reported_without_changing_success_exit(tmp_path, monkeypatch, capsys):
     path = write_registry(tmp_path, "not json")
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
@@ -413,3 +424,18 @@ def test_malformed_registry_is_reported_without_changing_success_exit(tmp_path, 
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out
     assert text.startswith("❌ subscriptions.json: ") and "showing enrolled and discovered accounts" in text
+
+
+def test_main_installs_sigterm_keyboard_interrupt_for_verified_switch_rollback(tmp_path, monkeypatch, capsys):
+    import runpy
+    import signal as signal_module
+    registered = {}
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sys, "argv", ["oc_subscriptions.py", "list", "--json"])
+    monkeypatch.setattr(signal_module, "signal", lambda sig, handler: registered.setdefault(sig, handler))
+    with pytest.raises(SystemExit) as caught:
+        runpy.run_path(str(ROOT / "scripts/oc_subscriptions.py"), run_name="__main__")
+    assert caught.value.code == 0 and registered[signal_module.SIGTERM]
+    with pytest.raises(KeyboardInterrupt):
+        registered[signal_module.SIGTERM](signal_module.SIGTERM, None)
+    assert "only one" not in "\n".join(subs.UNSUPPORTED_SWITCH_REASONS.values())
