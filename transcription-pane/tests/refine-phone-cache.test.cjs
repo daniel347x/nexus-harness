@@ -47,6 +47,8 @@ function phoneFixture({hold=false}={}) {
         if(eventsMode==='changed') return json({schemaVersion:1,backend:'claude',status:'changed-context',error:'an earlier message Refine read was rewritten'},409);
         if(eventsMode==='generation') return json({schemaVersion:1,backend:'claude',status:'stale-generation',error:'Manager process replaced'},409);
         if(eventsMode==='network') throw new Error('network down');
+        if(eventsMode==='hang') return new Promise((_,reject)=>{ options.signal?.addEventListener('abort',()=>reject(Object.assign(new DOMException('Aborted','AbortError'))),{once:true}); });
+        if(eventsMode==='later-outage') return new Promise(resolve=>{ releaseProvider=()=>resolve(json({error:'bad gateway'},502)); });
         const info={...target,...pin,leafUuid,schemaVersion:1,backend:'claude'};
         return json({...info,status:'complete',events:[],targetInfo:info});
       }
@@ -162,6 +164,40 @@ test('explicit no-context Refine reads no context or events and still applies', 
   await f.refine('raw words');
   assert.equal(f.urls.some(u=>u.includes('/api/claude/context') || u.includes('/api/claude/events')), false);
   assert.equal(f.bodies.length, 1);
+});
+
+test('cancel during the pin read keeps the words and does not call the provider', async()=>{
+  const f=phoneFixture(), raw='raw words';
+  f.setEvents('hang');
+  const pending=f.run(raw);
+  for(let i=0;i<50 && !f.urls.some(u=>u.startsWith('/api/claude/events?'));i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/events?')), true);
+  assert.equal(await f.ctx.phone.refine(), 'cancelled');
+  assert.equal(await pending, 'cancelled');
+  assert.equal(f.bodies.length, 0);
+  kept(f, raw);
+});
+
+test('a late pin outage still keeps the words, and returning to the same Manager does not bless a stale Refine', async()=>{
+  const f=phoneFixture(), raw='raw words';
+  f.setEvents('later-outage');
+  const pending=f.run(raw);
+  for(let i=0;i<50 && !f.urls.some(u=>u.startsWith('/api/claude/events?'));i++) await new Promise(r=>setTimeout(r,10));
+  f.release();
+  assert.notEqual(await pending, 'applied');
+  assert.equal(f.bodies.length, 0);
+  kept(f, raw);
+  const held=phoneFixture({hold:true});
+  const again=held.run('walk away and back');
+  await held.untilProvider();
+  const revision=held.ctx.phone.state.selectionRevision;
+  held.ctx.phone.state.selected='cc-22222222-2222-4222-8222-222222222222';
+  held.ctx.phone.state.selectionRevision=revision+1;
+  held.ctx.phone.state.selected=held.target.executionId;
+  held.ctx.phone.state.selectionRevision=revision+2;
+  held.release();
+  assert.notEqual(await again, 'applied');
+  kept(held, 'walk away and back');
 });
 
 test('stale phone RA&S never sends and keeps the draft and original', async()=>{
