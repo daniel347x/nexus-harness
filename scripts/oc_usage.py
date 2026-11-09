@@ -110,6 +110,9 @@ import oc_usage_api  # the explicit API-key provider registry, credential select
 # A new API-key provider needs only its own module and one import here; import performs its one registration.
 import oc_usage_kimi  # noqa: F401
 import oc_usage_zai  # noqa: F401
+# Wave-2 registration slots (replace the marker with the import; separate lines keep their merges independent):
+# P5: import oc_usage_grok  # noqa: F401
+# P4: import oc_usage_openrouter  # noqa: F401
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
