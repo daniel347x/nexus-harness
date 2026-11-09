@@ -235,7 +235,7 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
 #   id=oc-usage-grok@render_grok,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render Grok's account-wide weekly used percentage and billing-period reset with whole-point rounding and the overage-off hard-stop fact; auth failures and historical readings remain explicit.,
+#   comment=Render Grok's account-wide weekly used percentage and billing-period reset with one rounding note from the source lines and the overage-off hard-stop fact; auth failures and historical readings remain explicit.,
 # ]
 def render_grok(reading: dict) -> list[str]:
     from oc_usage import when
@@ -255,7 +255,7 @@ def render_grok(reading: dict) -> list[str]:
             reset = window.get("resets_at")
             reset_text = ("recorded reset " if reading.get("stale") else "resets ") + when(reset) if reset is not None else "reset unknown"
             lines.append(f"   weekly pool     {api.fmt_percent(window.get('percent_used'))} used · "
-                         f"{api.fmt_percent(window.get('remaining'))} left · {reset_text} · whole points, rounded up")
+                         f"{api.fmt_percent(window.get('remaining'))} left · {reset_text}")
     lines.append("   at 100% Grok refuses (overage off)")
     return lines
 

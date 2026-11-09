@@ -254,7 +254,7 @@ def _locked(path: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ProviderError("another API-key usage reader is still in progress") from None
+                    raise ProviderError("another subscription usage reader is still in progress") from None
                 time.sleep(0.05)
         yield
 

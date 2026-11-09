@@ -135,7 +135,7 @@ def test_prepaid_and_top_up_metadata_never_become_overage(tmp_path):
     assert reading["provider_data"]["prepaid_balance_usd"] == 500
     assert set(reading["provider_data"]) == DETAIL
     text = "\n".join(grok.render_grok(reading))
-    assert "whole points, rounded up" in text and "at 100% Grok refuses (overage off)" in text
+    assert text.count("whole points, rounded up") == 1 and "at 100% Grok refuses (overage off)" in text
     assert "$500" not in text and "top up" not in text.lower()
 
 
@@ -339,7 +339,7 @@ def test_default_cli_adds_grok_without_changing_legacy_readings(monkeypatch, cap
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: BILLING)
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert {"claude", "chatgpt", "claude_frame_line", "kimi", "zai", "grok"} == set(data)
+    assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "grok"} | set(api.PROVIDERS) == set(data)
     assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
     assert data["grok"]["ok"] and data["grok"]["capabilities"]["at_limit"] == "stop"
     assert oc_usage.main([]) == 0
