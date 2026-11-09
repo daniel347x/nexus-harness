@@ -1792,7 +1792,7 @@
       return {backend:'claude',sessionRef:row.sessionRef,scopeRef:(row.scopes.find(s=>s.label==='main') || row.scopes[0]).scopeRef,
         executionId:typeof row.executionId==='string'?row.executionId:null,uuid:row.uuid || null,source:row.source || null,
         parentUuid:sub?row.parentUuid || null:null,agentId:sub && typeof row.agentId==='string'?row.agentId:null,title,label:ROLE_BADGE[realRole(row)] || 'Session',
-        program:sessionProgram(row)};  // a display hint for a star set in that view (the ★ list's This program)
+        program:sessionProgram(row),role:typeof row.role==='string'?row.role:null,displayRole:realRole(row),roleSource:typeof row.roleSource==='string'?row.roleSource:null};  // recorded role and program for the phone's read eligibility and a star set in that view; the label is display only
     }
     // The 📦 History row a sidebar descriptor or a glance id names (a Claude sessionRef or uuid, an OpenCode ses_ id) while
     // History is the list's source; null otherwise.
@@ -1804,7 +1804,12 @@
     function historyOpen(session) {
       const row=historyRow(session?.backend==='opencode'?session.id:session?.sessionRef),key=row?.archived?.key;
       if(!archived(row) || typeof key!=='string' || !ref(row.sessionRef) || !ref(row.scopes?.[0]?.scopeRef))return null;
-      return {backend:'history',key,sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,title:session.title || displayName(row),label:session.label || 'History'};
+      const oc=key.startsWith('opencode:');
+      const program=sessionProgram(row) || (/^[A-Z0-9]{6}$/.test(session?.program || '')?session.program:null);
+      // Recorded role facts for read eligibility. The label is display only; manager/managerClaim are not sent (no History Send target).
+      return {backend:'history',key,sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,title:session.title || displayName(row),label:session.label || 'History',program,
+        archivedBackend:oc?'opencode':'claude',role:typeof row.role==='string'?row.role:null,displayRole:typeof row.displayRole==='string'?row.displayRole:null,
+        roleSource:typeof row.roleSource==='string'?row.roleSource:null,ocRole:oc && typeof row.ocRole==='string'?row.ocRole:null,kind:typeof row.kind==='string'?row.kind:null};
     }
     function readable(row) { return sidebarOnly && ref(row?.sessionRef) && Array.isArray(row.scopes) && !!row.scopes[0]?.scopeRef; }
     function pressable(node,action) {
@@ -2189,10 +2194,15 @@
     //   id=opc-pane@managerConversation,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=D1's one condition on the desktop: is this conversation a Manager's? An OpenCode conversation by its server-validated Manager facts (a 📦 History copy by its archived Manager row), a Claude one by its registry role (realRole manager, a History copy's archived host role included) and never a subagent. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
+    //   comment=D1's one condition on the desktop: is this conversation a Manager's? A live OpenCode conversation by its server-validated Manager facts; a 📦 History OpenCode copy by the archived row's recorded kind/role/ocRole (never the cleared Send manager claim, a title or a label); a Claude one by its registry role (realRole manager, a History copy's archived host role included) and never a subagent. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
     // ]
+    function recordedOpenCodeManager(s) {
+      return !!s && (s.kind==='manager' || s.role==='Manager' || s.ocRole==='manager' || s.displayRole==='manager');
+    }
     function managerConversation(s) {
-      return !!s && (isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent');
+      if(!s)return false;
+      if(archived(s) && (s.archivedBackend==='opencode' || String(s.key || '').startsWith('opencode:')))return recordedOpenCodeManager(s);
+      return isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent';
     }
     function starContext() {
       const s=state.session;if(!s)return null;
@@ -2315,8 +2325,10 @@
       const key=starKey(session);return key?key.slice('session:'.length):null;
     }
     function sessionProgram(session=state.session) {
-      const core=!session?null:isOpenCode(session)?state.oc.rows.find(r=>r.id===session.id)?.program:session.lineage?.program;
-      return /^[A-Z0-9]{6}$/.test(core || '')?core:null;
+      if(!session)return null;
+      const listed=isOpenCode(session)?state.oc.rows.find(r=>r.id===session.id)?.program:null;
+      const core=[listed,session.program,session.lineage?.program].find(v=>/^[A-Z0-9]{6}$/.test(v || ''));
+      return core || null;
     }
     // The list's here(): the conversation on screen in this viewer (a view-only one included), never the Send target, and
     // its name as the ribbon shows it, for This conversation's second line (display only).
@@ -2966,7 +2978,8 @@
       // Phone: the whole conversation opens read-only in Chat; desktop: the row's ▤ icon opens it.
       const read=!sidebarOnly?element('span','· whole conversation: click ▤','glance-who'):
         claude?(who?.open?readChip(who.open,'Read conversation ›','glance-read'):null):
-        readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode'},'Read conversation ›','glance-read');
+        readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode',program:who?.program || null,
+          kind:who?.kind || null,role:who?.role || null,ocRole:who?.ocRole || null,displayRole:who?.displayRole || null},'Read conversation ›','glance-read');
       foot.append(element('span',id,'glance-id'),copy,refresh);if(read)foot.append(read);box.append(foot);
       if(read && large)read.addEventListener('click',closeLargeGlance); // off to Chat: the sheet is done
       return box;
@@ -3549,7 +3562,8 @@
         item.append(button);
         // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
         if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
-        actions.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r)}));
+        actions.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r),
+          kind:r.kind || null,role:typeof r.role==='string'?r.role:null,ocRole:roleName || null}));
       } else {
         // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance. A Manager entry: row = ▤, ▸ = children.
         const selected=ocSelected(r.id),openConversation=()=>{showPane('conversation');void openOpenCode(r);};item.classList.toggle('selected',selected);
@@ -3566,7 +3580,8 @@
       const note=noteBlock('session:opencode:'+r.id,it.key,noteTitle);if(note)item.append(note);
       const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
-      if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
+      if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r),
+        kind:r.kind || null,role:typeof r.role==='string'?r.role:null,ocRole:roleName || null});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
     }
     // ------------------------------------------------------------- the list's reading position
@@ -4619,13 +4634,14 @@
     //   id=opc-pane@historySession,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The viewer's 📦 History conversation object (openCodeSession's counterpart) from an archived row of either backend: backend history with its archived key and the row's own handles and one main scope, no target or Manager claim, so address reads /api/history/events and no live route, Inspect, Send, Refine target or context applies; an OpenCode row keeps its ses_ id, title and tree role word for its outline and header.,
+    //   comment=The viewer's 📦 History conversation object (openCodeSession's counterpart) from an archived row of either backend: backend history with its archived key and the row's own handles and one main scope, no target or Manager claim, so address reads /api/history/events and no live route, Inspect, Send, Refine target or context applies; recorded role and a known program stay as facts of their own (read eligibility and new captures), never as a Send claim; an OpenCode row keeps its ses_ id, title and tree role word for its outline and header.,
     // ]
     function historySession(row) {
       // Its backend is its archived key's (an OpenCode program row names backend opencode only when it is a Manager).
       const oc=String(row.archived?.key || '').startsWith('opencode:'),node=oc?state.tree?.byId.get(row.id):null;
+      const program=/^[A-Z0-9]{6}$/.test(row.program || '')?row.program:/^[A-Z0-9]{6}$/.test(row.lineage?.program || '')?row.lineage.program:null;
       return {...row,backend:'history',storeRef:'history',key:row.archived.key,archivedBackend:oc?'opencode':'claude',id:oc?row.id:null,
-        title:oc?row.title || row.id:row.title,ocRole:oc?(node?.backend==='opencode'?nodeRole(node):row.ocRole || null):null,
+        title:oc?row.title || row.id:row.title,ocRole:oc?(node?.backend==='opencode'?nodeRole(node):row.ocRole || null):null,program,
         targetRef:null,manager:null,managerClaim:null};
     }
     // @beacon[
@@ -5673,7 +5689,8 @@
     // are bookkeeping, not conversation: always a one-line flag. The rounds (seen-latest.js) read the same facts, from a
     // row on the page or a lean outline row (historyOutline): its uuid and time, the start of its text (a first line, an
     // OpenCode notice's command) and, past 2000 characters, its end (the rounds list previews both: a lean row's textEnd),
-    // a receipt's fields, History's stored turnEnd, a Claude task's run id (what woke a round), its existing item star and
+    // a receipt's fields, History's stored turnEnd, a Claude task's run id (what woke a round), its existing item star,
+    // isMeta and an existing originKind (a metadata row must not become the reply) and
     // every item key it carries (its own and its calls': the pill's notes badge places noted entries by them).
     // session: the conversation the event is from (the one on screen, or a Programs row's for its unread count).
     function rowFacts(event,calls,thinking,orphans,session=state.session) {
@@ -5684,14 +5701,17 @@
         oc:isOpenCode(session)?ocRowFacts(event,calls):null,uuid:typeof event.uuid==='string' && event.uuid?event.uuid:null,time:event.time,
         head:typeof event.text==='string' && !result?event.text.slice(0,2000):'',tail,receipt:result?event.receipt || {}:null,turnEnd:typeof event.turnEnd==='string'?event.turnEnd:null,runId:typeof event.runId==='string'?event.runId:null,
         star:event.star && typeof event.star==='object'?event.star:null,
+        ...(event.isMeta===true?{isMeta:true}:{}),...(typeof event.originKind==='string'?{originKind:event.originKind}:{}),
         keys:[event.star?.key,...(Array.isArray(event.calls)?event.calls.map(call=>call?.star?.key):[])].filter(key=>typeof key==='string')};
     }
     // One row as the rounds read it (seen-latest.js rounds): a displayed message (yours, the Manager's prose, tools or
     // thinking) carries its node; a lean outline row has none and says shown instead. A text cut at its start carries its
-    // end; a lean row cut without one (a server without textEnd) has an unknown end (null).
+    // end; a lean row cut without one (a server without textEnd) has an unknown end (null). isMeta and an existing
+    // originKind ride along so a metadata row cannot take the reply's read key.
     function roundItem(f,seq,node) {
       const content=!f.empty && !!(f.kind==='user'?f.text:f.kind==='assistant');
       return {seq,kind:f.kind,uuid:f.uuid,time:f.time,text:f.head,partial:f.partial,calls:f.calls,receipt:f.receipt,turnEnd:f.turnEnd,runId:f.runId,star:f.star,keys:f.keys || [],
+        ...(f.isMeta===true?{isMeta:true}:{}),...(typeof f.originKind==='string'?{originKind:f.originKind}:{}),
         ...(f.tail!==undefined?{end:f.tail}:!node && f.head.length>=2000?{end:null}:{}),node:content && node || null,...(node?{}:{shown:content})};
     }
     // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
@@ -6017,7 +6037,7 @@
     //   id=opc-pane@classifyClaudeTurns,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn or the round's end-of-turn receipt), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags. OpenCode blocks read "OpenCode · tools / answer / thinking", unusual rows keep a labelled readable line (synthetic, system, skill, shell, unknown type or part) and empty or encrypted reasoning is one quiet dim line. Lays out the window for the rounds (state.roundItems).,
+    //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn or the round's end-of-turn receipt; a metadata row is never that answer), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags. OpenCode blocks read "OpenCode · tools / answer / thinking", unusual rows keep a labelled readable line (synthetic, system, skill, shell, unknown type or part) and empty or encrypted reasoning is one quiet dim line. Lays out the window for the rounds (state.roundItems), forwarding isMeta and an existing originKind.,
     // ]
     function classify() {
       const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';let previousTools=false;
@@ -6037,6 +6057,7 @@
         else if(f.oc?.what){label=who+' · '+f.oc.what;if(f.kind==='shell')turn='turn-tools';}
         else if(f.kind==='assistant') {
           if(f.calls){turn='turn-tools';label=who+' · tools';toolsAhead=true;}
+          else if(f.isMeta===true)label=who+' · '+(f.originKind || 'recorded detail');
           else if(f.text){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
           else if(f.thinking){turn='turn-thinking';label=who+' · thinking';}
           else label=who;
@@ -6973,7 +6994,7 @@
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,
-      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager};
+      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

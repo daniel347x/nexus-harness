@@ -835,14 +835,27 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const title=str(s.title,400) ? s.title : null, label=str(s.label,40) ? s.label : null;
     // Its program core, when the sender knows it: a display hint for the ★ list's This program (setContext), never identity.
     const program=/^[A-Z0-9]{6}$/.test(s.program || '') ? s.program : null;
+    // Recorded role facts only, and only when the sender supplied them. A label or title is not one of them.
+    const facts={};
+    for (const [name,max] of [['role',40],['displayRole',40],['roleSource',80],['ocRole',40],['kind',40]]) {
+      if (str(s[name],max)) facts[name]=s[name];
+    }
+    if (s.archivedBackend === 'opencode' || s.archivedBackend === 'claude') facts.archivedBackend=s.archivedBackend;
     if (s.backend === 'opencode') return /^ses_[A-Za-z0-9]{8,64}$/.test(s.id || '') ?
-      {backend:'opencode',sessionRef:s.id,scopeRef:'main',executionId:null,title:title || s.id,label:label || 'OpenCode',program} : null;
-    // 📦 History: an archived conversation by its key and the handles its row carries; never a Manager, never promoted.
+      {backend:'opencode',sessionRef:s.id,scopeRef:'main',executionId:null,title:title || s.id,label:label || 'OpenCode',program,...facts} : null;
+    // 📦 History: an archived conversation by its key and the handles its row carries; never promoted, never a Send target.
     if (s.backend === 'history') return HISTORY_KEY.test(s.key || '') && str(s.sessionRef) && str(s.scopeRef) ?
-      {backend:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:null,title:title || s.key,label:label || 'History',program} : null;
+      {backend:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:null,title:title || s.key,label:label || 'History',program,...facts} : null;
     if (s.backend !== 'claude' || !str(s.sessionRef) || !str(s.scopeRef)) return null;
     return {backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:opt('executionId'),uuid:opt('uuid'),source:opt('source'),
-      parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session',program};
+      parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session',program,...facts};
+  }
+  // Recorded role facts, never a label, title or Send capability. Unknown is not Manager.
+  function recordedManager(s) {
+    if (!s || s.role === 'subagent' || s.kind === 'subagent' || s.displayRole === 'subagent') return false;
+    const oc=s.backend === 'opencode' || s.archivedBackend === 'opencode' || (s.backend === 'history' && String(s.key || '').startsWith('opencode:'));
+    if (oc) return s.kind === 'manager' || s.role === 'Manager' || s.ocRole === 'manager' || s.displayRole === 'manager';
+    return s.displayRole === 'manager' || s.role === 'manager' || s.role === 'Manager';
   }
   // @beacon[
   //   id=opc-pane@phoneOpenSession,
@@ -1001,9 +1014,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return row ? {seq:row.event.seq,epoch:chat.fileEpoch ?? null} : null;
   }
   // A listed Manager as Read ›'s open-session message, so the ★ list can show it read-only (never selected).
+  function knownProgram(row) {
+    const core=row?.program || row?.lineage?.program;
+    return /^[A-Z0-9]{6}$/.test(core || '') ? core : null;
+  }
   function managerView(row) {
-    const session=backendOf(row) === 'opencode' ? {backend:'opencode',id:mid(row),title:row.title || mid(row),label:'Manager'} :
-      {backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.executionId,uuid:row.uuid,source:'host',title:row.title || mid(row),label:'Manager'};
+    const program=knownProgram(row);
+    const session=backendOf(row) === 'opencode' ? {backend:'opencode',id:mid(row),title:row.title || mid(row),label:'Manager',program,
+      kind:typeof row.kind === 'string' ? row.kind : null,role:typeof row.role === 'string' ? row.role : null,ocRole:typeof row.ocRole === 'string' ? row.ocRole : null} :
+      {backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.executionId,uuid:row.uuid,source:row.source || 'host',title:row.title || mid(row),label:'Manager',program,
+        role:typeof row.role === 'string' ? row.role : null,displayRole:typeof row.displayRole === 'string' ? row.displayRole : null,roleSource:typeof row.roleSource === 'string' ? row.roleSource : null};
     return {type:'open-session',schemaVersion:1,session};
   }
   // The shown conversation's canonical session key, as the ☆ keys carry it (the desktop's starKey grammar, without
@@ -1020,7 +1040,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone ★ list's read-only jump: discover copies, resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then live host/native or OpenCode then History as before. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no Manager selection, draft or store change.,
+  //   comment=The phone ★ list's read-only jump: discover copies, resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then live host/native or OpenCode then History as before. A History open carries the resolver's recorded role and known program (a saved program only when the route has none); it never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
   // ]
   async function phoneShowItem(key, entry) {
     let where;
@@ -1063,8 +1083,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session'}))return true;
       }
     }
-    if (where.history && await view({backend:'history',key:where.history.key,sessionRef:where.history.sessionRef,scopeRef:where.history.scopeRef,
-      title:title || where.history.title || where.history.key,label:'History'}))return true;
+    if (where.history) {
+      const h=where.history, saved=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
+      const program=/^[A-Z0-9]{6}$/.test(h.program || '') ? h.program : saved;
+      if (await view({backend:'history',key:h.key,sessionRef:h.sessionRef,scopeRef:h.scopeRef,
+        title:title || h.title || h.key,label:label || 'History',program,
+        role:typeof h.role === 'string' ? h.role : null,displayRole:typeof h.displayRole === 'string' ? h.displayRole : null,
+        roleSource:typeof h.roleSource === 'string' ? h.roleSource : null,kind:typeof h.kind === 'string' ? h.kind : null,
+        ocRole:typeof h.ocRole === 'string' ? h.ocRole : null,archivedBackend:h.archivedBackend === 'opencode' || h.archivedBackend === 'claude' ? h.archivedBackend : null}))return true;
+    }
     if(state.view !== 'chat')showPhoneView('chat');
     notice(failure ? 'Cannot find that starred item: '+failure : missing ?
       'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' :
@@ -1871,7 +1898,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneClassify,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The desktop's turn roles on the phone: your messages green, final answers red (the last prose before your next message or the round's end-of-turn receipt, so a wake-up round's tools never turn the reply before it orange), mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered rows, and lays out the window for the rounds (chat.roundItems: displayed rows with their node and star, roundItem, plus chat.marks, in conversation order).,
+  //   comment=The desktop's turn roles on the phone: your messages green, final answers red (the last genuine prose before your next message or the round's end-of-turn receipt, so a wake-up round's tools never turn the reply before it orange, and a metadata row never becomes that answer), mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered rows, and lays out the window for the rounds (chat.roundItems: displayed rows with their node, star and isMeta, roundItem, plus chat.marks, in conversation order).,
   // ]
   function classify(ordered, chat) {
     const who=chat.label || 'Manager', you=chat.you || 'You';
@@ -1884,7 +1911,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       let kind;
       if (event.kind === 'user') { kind='m-user'; toolsAhead=false; }
       else if (row.calls.size) { kind='m-tools'; toolsAhead=true; }
-      else if (prose(event)) kind=!toolsAhead && !event.partial ? 'm-final' : 'm-mid';
+      else if (prose(event)) kind=event.isMeta===true || toolsAhead || event.partial ? 'm-mid' : 'm-final';
       else kind='m-thinking-row';
       if (row.kind !== kind) { row.node.className='m-row '+kind; row.kind=kind; }
       text(row.role,kind === 'm-user' ? you : event.partial ? who+' · writing…' : who);
@@ -1899,12 +1926,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // own and its calls'), by which the pill's notes badge places noted entries (seen-latest.js noted).
   const roundItem=(event,node,full=false)=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,text:event.text,
     partial:!!event.partial,calls:event.calls?.length || 0,receipt:null,turnEnd:typeof event.turnEnd === 'string' ? event.turnEnd : null,runId:null,star:event.star || null,
+    ...(event.isMeta===true ? {isMeta:true} : {}),...(typeof event.originKind === 'string' ? {originKind:event.originKind} : {}),
     keys:[event.star?.key,...(Array.isArray(event.calls) ? event.calls.map(call=>call?.star?.key) : [])].filter(key=>typeof key === 'string'),node,...(node ? {} : {shown:true,
       ...(typeof event.textEnd === 'string' ? {end:event.textEnd} : typeof event.text === 'string' && event.text.length >= 2000 ? {end:full ? event.text.slice(-600) : null} : {})})});
   // Events that show no row but matter to the rounds: the receipt that ends one; what woke one (an OpenCode notice,
   // a Claude task with its run id). A tool-result carrier says nothing about rounds.
   const MARKS=new Set(['result','task','synthetic','system']);
   const markItem=event=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,calls:0,node:null,
+    ...(event.isMeta===true ? {isMeta:true} : {}),...(typeof event.originKind === 'string' ? {originKind:event.originKind} : {}),
     text:typeof event.text === 'string' ? event.text.slice(0,2000) : '',receipt:event.receipt || null,turnEnd:typeof event.turnEnd === 'string' ? event.turnEnd : null,runId:event.runId || null});
   // A row the conversation shows: your prose, or the assistant's prose, tool calls or stored thinking.
   const visibleRow=event=>event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
@@ -2207,9 +2236,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@managerChat,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=D1's one condition on the phone: is the conversation in Chat a Manager's? The selected target always is (a registered Claude Manager or a validated OpenCode Manager); a viewed session is when the role it was opened with says Manager (the Programs frame's own realRole, a 📦 History copy's archived role, or the ★ list's managerView), the same label setContext reports. Anything else, or a role that cannot be told, is not a Manager: no dots, nothing unread. Stars and notes are unaffected.,
+  //   comment=D1's one condition on the phone: is the conversation in Chat a Manager's? The selected target always is (a registered Claude Manager or a validated OpenCode Manager). A viewed session is a Manager only from recorded role facts (the Programs frame's realRole or kind, a 📦 History copy's archived role, or the ★ list's managerView row), never from its label, title or Send capability. Anything else, or a role that cannot be told, is not a Manager: no dots, nothing unread. Stars and notes are unaffected.,
   // ]
-  function managerChat() { return state.viewing ? state.viewing.label === 'Manager' : !!state.target; }
+  function managerChat() { return state.viewing ? recordedManager(state.viewing) : !!state.target; }
   // The rounds' read state (marks.js round-reads) for the conversation in Chat: only a Manager conversation (managerChat),
   // watched by the first stamped item key on the page; null anywhere else, so nothing there is unread and no dot shows.
   function roundReads(chat) {
@@ -5609,7 +5638,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });
     globalThis.opcItemStars?.setContext(()=>{
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
-      return v ? {title:v.title,role:v.label,program:v.program || undefined} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined} : null;
+      const program=v ? v.program || undefined : knownProgram(t) || undefined;
+      return v ? {title:v.title,role:recordedManager(v) ? 'Manager' : v.label || null,program} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined,program} : null;
     });
     // A note line (item-stars.js noteLine) changing a row from a store change alone keeps Following at the newest message,
     // and otherwise the line being read where it is.
@@ -5727,7 +5757,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,READERS}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame

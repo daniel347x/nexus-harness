@@ -2901,7 +2901,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_resolve,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read-only Show-in-conversation resolver: discover live and History copies (a Claude forget tombstone is not live), or locate the stamped key through every page of the exact destination reader and return its own seq and epoch. Saved positions are never transferred between reader addresses; stars and stores stay untouched.,
+    #   comment=Read-only Show-in-conversation resolver: discover live and History copies (a Claude forget tombstone is not live), or locate the stamped key through every page of the exact destination reader and return its own seq and epoch. History discovery also projects the archived row's recorded role and known program, never a Send claim. Saved positions are never transferred between reader addresses; stars and stores stay untouched.,
     # ]
     def _item_resolve(self, store, key, reader=None):
         """Discover the conversation's copies, or find its exact item in the page's chosen destination reader.
@@ -2950,9 +2950,21 @@ class Handler(BaseHTTPRequestHandler):
             rows = [r for r in (found.get('claude') or []) + (found.get('opencode') or [])
                     if isinstance(r, dict) and (r.get('archived') or {}).get('key') == session]
             if rows:
-                answer['history'] = {'key': session, 'sessionRef': rows[0].get('sessionRef'),
-                                     'scopeRef': ((rows[0].get('scopes') or [{}])[0]).get('scopeRef'),
-                                     'title': rows[0].get('title')}
+                row = rows[0]
+                lineage = row.get('lineage') if isinstance(row.get('lineage'), dict) else {}
+                program = row.get('program') if isinstance(row.get('program'), str) else lineage.get('program')
+                if not (isinstance(program, str) and len(program) == 6 and program.isalnum() and program == program.upper()):
+                    program = None
+                def recorded(name):
+                    value = row.get(name)
+                    return value if isinstance(value, str) and value else None
+                answer['history'] = {'key': session, 'sessionRef': row.get('sessionRef'),
+                                     'scopeRef': ((row.get('scopes') or [{}])[0]).get('scopeRef'),
+                                     'title': row.get('title'), 'program': program,
+                                     'role': recorded('role'), 'displayRole': recorded('displayRole'),
+                                     'roleSource': recorded('roleSource'), 'kind': recorded('kind'),
+                                     'ocRole': recorded('ocRole'),
+                                     'archivedBackend': 'opencode' if session.startswith('opencode:') else 'claude'}
         except ReaderError:
             pass
         return answer

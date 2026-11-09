@@ -136,3 +136,31 @@ test('Live: task wake labels still use receipt origins and the live labelled tas
   assert.deepEqual(plain(make('description: Live task\nsummary: completed').rounds[0].info.wake),{icon:'⚙',kind:'task',label:'Live task'});
   assert.deepEqual(plain(make('<summary>Background command &quot;archive check&quot; completed</summary>').rounds[0].info.wake),{icon:'⚙',kind:'task',label:'Background command'});
 });
+
+const answerStar={key:'item:claude:cc-fixture@answer',ref:'answer-ref'};
+function metaRound(history, items) {
+  const s=fixture().read(items,{history,end:true});
+  const round=s.rounds.find(entry=>entry.info?.star===answerStar || entry.info?.readKey===answerStar.key);
+  assert.ok(round,'the answer still has a round');
+  assert.equal(round.info.readKey,answerStar.key,'a metadata row does not take the read key');
+  assert.equal(round.info.readTime,1700);
+  assert.equal(round.info.reply.star,answerStar);
+  assert.equal(String(round.info.reply?.text || '').includes('unknown part'),false);
+  assert.equal(s.rounds.some(entry=>String(entry.info?.reply?.text || '').includes('unknown part')),false);
+  return s;
+}
+test('U09 live: assistant isMeta after the answer keeps the answer read key',()=>{
+  metaRound(null,rows([
+    {kind:'user',text:'Dan asks'},
+    {text:'Genuine answer',star:answerStar,time:1700},
+    {text:'OpenCode · unknown part · future\nlabelled detail',isMeta:true,originKind:'future-part',time:1800},
+    {kind:'result',receipt:{subtype:'success'},shown:false}
+  ]));
+});
+test('U09 History: metadata in the same round as a tool-ended answer does not become the reply',()=>{
+  for (const history of ['claude','opencode']) metaRound(history,rows([
+    {kind:'user',text:'Dan asks'},
+    {text:'Genuine answer',star:answerStar,calls:1,time:1700},
+    {text:'Claude isMeta record\nlabelled detail',isMeta:true,originKind:'unknown',time:1800,...(history==='opencode'?{turnEnd:'succeeded'}:{})}
+  ]));
+});
