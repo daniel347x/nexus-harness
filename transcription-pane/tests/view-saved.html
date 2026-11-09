@@ -42,7 +42,7 @@
   fx.md=body=>{const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';return '# '+h+' 📋 The node called '+h+'\n\nBody of '+h+' links [ap:LINKA1], [ap:LINKB2], [ap:LINKC3] and [ap:LINKD4].\n';};
   window.opcProgramPosition=async()=>null;window.opcRevealSession=()=>true;window.opcViewMaximized=on=>on;window.opcShowTurn=()=>Promise.resolve(true);
   const mock=`
-    const fx=parent.viewSavedFixture,embed=frameElement.id==='m-glimpse-frame'?'phone':'desktop',store=fx.stores[embed];
+    const fx=parent.viewSavedFixture||parent.parent.viewSavedFixture,embed=frameElement.id==='m-glimpse-frame'?'phone':frameElement.id==='desktop-view-frame'?'desktop':'standalone',store=fx.stores[embed]||(fx.stores[embed]=new Map());
     addEventListener('error',e=>fx.errors.push(embed+': '+String(e.message||'resource error')));
     addEventListener('unhandledrejection',e=>fx.errors.push(embed+' rejection: '+String(e.reason?.message||e.reason)));
     Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
@@ -54,6 +54,11 @@
       if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ A Dock #wfy-ns--fav',description:'d'}],groups:[],errors:[]});
       if(u.pathname==='/api/glimpse/render'){fx.renders.push({embed,body});const markdown=fx.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-11-01T22:00:00Z',request:body});}
+      if((u.pathname==='/api/view/roots'||u.pathname==='/api/marks/view-roots')&&method==='GET'&&u.searchParams.get('versions')==='1'){
+        if(fx.failVersions)return json(503,{schemaVersion:1,error:'versions unavailable'});
+        const key=u.searchParams.get('key'),current=fx.roots.db.roots.find(r=>r.key===key)?.note||'current C';
+        return json(200,{schemaVersion:1,versions:[{id:'v',text:'kept V'},{id:'c',text:current}],current,versionCount:2,snapshotRevision:'rev-desktop'});
+      }
       if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(method,body,u.searchParams.get('key'));return json(r.status,r.body);}
       if(u.pathname==='/api/marks/view-roots'){
         if(method==='POST'&&body?.op==='note'){
@@ -62,6 +67,10 @@
           if(fx.failRootNotes)return json(502,{schemaVersion:1,status:'write-failure',error:'fixture publication failed'});
         }
         const r=fx.roots.mark(method,u.searchParams,body);return json(r.status,r.body);
+      }
+      if(u.pathname==='/api/marks/view-saved'&&method==='GET'&&u.searchParams.get('versions')==='1'){
+        if(fx.failVersions)return json(503,{schemaVersion:1,error:'versions unavailable'});
+        return json(200,{schemaVersion:1,versions:[{id:'a',text:'saved A'},{id:'b',text:'saved B'}],current:'saved B',versionCount:2,snapshotRevision:'rev-saved'});
       }
       if(u.pathname==='/api/marks/view-saved'){const r=fx.savedHandle(method,body,u.searchParams);return json(r.status,r.body);}
       throw new Error('No real transport permitted: '+url);
@@ -483,6 +492,36 @@
       check(embed+': oldest noted root stays accessible by its words',!!cardOf(v,expected[0]));
     }
     check('U02 root length/retention never changes independent saved-view notes or trails',same(fx.saved.entries,savedBefore));
+    {
+      const rootA=fx.roots.db.roots.find(r=>r.key===A);rootA.note='short C';
+      const v=await recent('desktop'),ed=beginNote(v);
+      ed.box.value='unsent U';ed.box.dispatchEvent(new v.w.Event('input',{bubbles:true}));
+      const door=v.g('roots-list').querySelector('.opc-note-versions-btn');
+      check('desktop inline note has a visible versions door',!!door&&door.textContent==='versions');
+      door.click();
+      await until(()=>v.g('roots-list').querySelector('.opc-note-version-text'),'desktop versions list');
+      const words=[...v.g('roots-list').querySelectorAll('.opc-note-version-text')].map(n=>n.textContent);
+      check('desktop versions door shows the exact returned words',words.includes('kept V')&&words.includes(fx.roots.db.roots.find(r=>r.key===A).note));
+      v.g('roots-list').querySelector('.opc-note-version-use').click();
+      await until(()=>fx.rootNotes.at(-1)?.body.text==='kept V','desktop use version');
+      check('desktop Use this version is an ordinary save without the current base and leaves the unsent buffer',
+        fx.rootNotes.at(-1).body.base===undefined&&fx.rootNotes.at(-1).body.key===A&&ed.box.isConnected&&ed.box.value==='unsent U');
+      const join=v.g('roots-list').querySelector('.opc-note-versions-join');
+      check('desktop Keep both joined is offered for the distinct versions',!!join);
+      join.click();
+      await until(()=>fx.rootNotes.at(-1)?.body.text?.includes('kept V')&&fx.rootNotes.at(-1).body.text.includes('---'),'desktop join');
+      check('desktop in-limit join posts the exact joined words without a base and still leaves U',
+        fx.rootNotes.at(-1).body.base===undefined&&ed.box.value==='unsent U');
+      fx.failVersions=true;door.click();door.click();
+      await until(()=>/unavailable/i.test(v.g('roots-list').querySelector('.opc-note-versions-status')?.textContent||''),'versions failed');
+      ed.box.value='ordinary after failed versions';ed.box.dispatchEvent(new v.w.Event('input',{bubbles:true}));ed.save();
+      await until(()=>fx.rootNotes.at(-1)?.body.text==='ordinary after failed versions','save after failed versions');
+      check('a failed versions read does not prevent an ordinary desktop Save',fx.roots.db.roots.find(r=>r.key===A).note==='ordinary after failed versions');
+      fx.failVersions=false;
+      const phone=await recent('phone'),phoneEd=beginNote(phone);
+      check('phone Recent-root notes still open the shared editor, not the inline box',!!document.querySelector('.opc-note-editor')&&!phone.g('roots-list').querySelector('textarea'));
+      phoneEd.cancel();
+    }
     // --- an older pane server (404): no ★, no switch, no ⋯ item; the list shows Recent roots
     fx.saved.status=404;
     const O=await load('phone');

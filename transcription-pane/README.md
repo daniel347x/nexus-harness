@@ -1271,7 +1271,7 @@ handling; no cross-origin OPTIONS grant; no-store):
   reported, even if canonical replacement may have happened. `GET ?key=K&versions=1` on these same aliases or note kinds
   reads exact distinct versions and `evidence` on demand, with `versionCount` and `snapshotRevision`; no polling or extra
   per-entry request. K is the existing item/session key, a `view:` entity key for saved views, or the native Recent-root key.
-  Distinct current/submitted/displaced/base strings count once each. The note line and Edit Note window show a quiet actual count after that on-demand read, with Use this version and Keep both joined as ordinary saves. A failed versions read says so and does not block Save. A join over 16,000 characters stays whole on screen and is not stored as the current note.
+  Distinct current/submitted/displaced/base strings count once each. The note line and Edit Note window show a quiet actual count after that on-demand read, with Use this version and Keep both joined as ordinary saves that omit base, so the prior current stays as displaced evidence, and a distinct unsent buffer stays for the next Save. Desktop Recent-root notes and a View page with no shared editor expose that same list in the inline note box. A failed versions read says so and does not block Save. Reopening an uncertain edit keeps its operation id and actual base; a View save whose reply never arrived is not a decided failure. A join over 16,000 characters stays whole on screen and is not stored as the current note.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -3733,7 +3733,7 @@ The **inner history**, browser-style:
   with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
   Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
-  Save sends the exact text with the base that edit began from and one operation id (the same id, and retry, if the reply never arrived). The card and reopened editor keep it whole. A quiet versions count appears after an on-demand read. On desktop you can keep typing while Save
+  Save sends the exact text with the base that edit began from and one operation id (the same id, and retry, if the reply never arrived). The card and reopened editor keep it whole. A quiet versions control in the inline box reads exact versions on demand; Use this version and Keep both joined keep the prior current, and a failed read does not block Save. On desktop, and in the saved-view inline fallback, you can keep typing while Save
   waits, including while another Save is queued: only the latest issued Save can close its unchanged submitted edit.
   Newer or restored words stay in the same focused box, labelled
   **Unsaved note edits**, for an ordinary next Save (button or Ctrl/Cmd+Enter). **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,

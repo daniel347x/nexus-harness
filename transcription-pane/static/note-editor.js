@@ -91,15 +91,16 @@
     return error.name !== 'TypeError';
   }
   // The captured edit this Save submits. Same text after an unacknowledged attempt keeps its id and retry; any other
-  // Save, including a further edit, allocates a fresh id. baseOverride is a version action's known current, not a
-  // substitute for a restored draft's own base.
+  // Save, including a further edit, allocates a fresh id. A reopened uncertain edit carries that id even when the
+  // page allocated no new unsettled row. baseOverride is only for a caller that already knows the buffer's own base.
   function submission(open, text, baseOverride) {
     const submitted = String(text ?? ''), key = open.key;
     const prior = key ? unsettled.get(key) : null;
     const same = !!(prior && prior.text === submitted && prior.editId === open.editId);
+    const carried = !same && open.carriedOperationId && open.carriedText === submitted && (!prior || prior.text !== submitted);
     const base = baseOverride !== undefined ? baseOverride : open.base;
-    const capture = { text: submitted, operationId: same ? prior.operationId : newOperationId(), retry: same,
-      editId: open.editId, key, ...(typeof base === 'string' ? { base } : {}) };
+    const capture = { text: submitted, operationId: same ? prior.operationId : carried ? open.carriedOperationId : newOperationId(),
+      retry: same || !!carried, editId: open.editId, key, ...(typeof base === 'string' ? { base } : {}) };
     if (key) unsettled.set(key, { operationId: capture.operationId, text: submitted, editId: open.editId, base: capture.base });
     return capture;
   }
@@ -712,13 +713,15 @@
   //   id=opc-pane@noteEditorInBackground,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A Refine & Save away from its window, one per note key (runs; open refuses that note meanwhile, saying so over the page): the note's key, saver, base, edit and begun passage are captured at the tap; the row status turns pending and the presentation closes at once, text already kept on this device. Only that operation's acknowledgement runs its afterSave and clears its own draft, never a newer editor's. cleanPassage refines with the window's own pipeline, the refined note replaces this device's copy over the same base, then the captured save; a lost reply keeps the same operation id for retry and does not invent an unsaved result. The copy goes only once that save succeeded, then the status turns done for DONE_MS. A failed Refine or save clears the status and toasts (notify, with Open to reopen the text); a reload or a closed page simply ends it, the text kept. Holds the page's screen hold until it lands.,
+  //   comment=A Refine & Save away from its window, one per note key (runs; open refuses that note meanwhile, saying so over the page): the note's key, saver, base, edit and begun passage are captured at the tap; the row status turns pending and the presentation closes at once, text already kept on this device. Only that operation's acknowledgement runs its afterSave and clears its own draft, never a newer editor's. cleanPassage refines with the window's own pipeline, the refined note replaces this device's copy over the same base, then the captured save; a lost reply keeps the same operation id for retry and does not invent an unsaved result. Open on that error reopens the same edit, base and operation. The copy goes only once that save succeeded, then the status turns done for DONE_MS. A failed Refine or save clears the status and toasts (notify, with Open to reopen the text); a reload or a closed page simply ends it, the text kept. Holds the page's screen hold until it lands.,
   // ]
   function inBackground(open, job) {
     const owned = { key: open.key, saver: open.saver, base: open.base, editId: open.editId, afterSave: open.afterSave,
-      name: open.name, args: open.args, loadVersions: open.loadVersions };
+      name: open.name, args: open.args, loadVersions: open.loadVersions, operationId: open.carriedOperationId || null };
     const controller = new AbortController(), release = holdAwake(), run = { controller, name: owned.name };
-    const reopen = () => globalThis.opcNoteEditor.open({ ...owned.args, afterSave: null });
+    // Open brings the same uncertain edit back: its edit, the base that buffer began from, and the operation whose reply never arrived.
+    const reopen = () => globalThis.opcNoteEditor.open({ ...owned.args, afterSave: null, editId: owned.editId, base: owned.base,
+      operationId: unsettled.get(owned.key)?.operationId || owned.operationId });
     runs.set(owned.key, run); mark(owned.key, 'pending', run);
     // The presentation closes at once. afterSave waits for this operation's acknowledgement, never the close.
     close();
@@ -732,6 +735,7 @@
         let result;
         try { result = await callSaver(owned.saver, capture); }
         catch (e) {
+          owned.operationId = capture.operationId;
           mark(owned.key, '', run);
           const lost = !replyReceived(e);
           notify('Refine & Save · ' + owned.name + ': refined, but ' + (lost ? 'the reply did not arrive' : 'not saved') + ': ' + (e?.message || 'not saved') + '. ' +
@@ -797,16 +801,49 @@
       if (current === open) paintButtons(open);
     }
   }
+  // A version choice is a fresh ordinary note intent. It omits base so the existing missing-base save keeps the prior
+  // current as displaced evidence; it does not reuse or retire the editor's unsent submission. A distinct buffer stays
+  // in this editor for the next Save: that acknowledgement is not a save of those words and does not clear their copy.
+  function versionCapture(open, text) {
+    return { text: String(text ?? ''), operationId: newOperationId(), retry: false, editId: open.editId, key: open.key };
+  }
+  async function applyVersion(open, text) {
+    if (open.saving || open.run || open.writing || open.picker) return false;
+    const submitted = String(text ?? '');
+    if (submitted.length > LIMIT) return false;
+    open.saving = true; paintButtons(open); say(open, 'Saving…');
+    const capture = versionCapture(open, submitted);
+    const distinct = open.box.value !== submitted;
+    try {
+      const result = await callSaver(open.saver, capture);
+      const still = current === open;
+      const buffer = still ? open.box.value : null;
+      if (still && buffer !== submitted) {
+        void loadVersions(open.key);
+        say(open, 'That version is saved. The words still in the note were not sent.');
+      } else if (still && buffer === submitted) {
+        finishOwned({ key: open.key, editId: open.editId, afterSave: open.afterSave }, capture, result);
+      }
+      return true;
+    } catch (e) {
+      if (current === open) say(open, 'Not saved: ' + (e?.message || 'unknown error') + ' · your text is kept here.', true);
+      return false;
+    } finally {
+      open.saving = false;
+      if (current === open) paintButtons(open);
+    }
+  }
 
   // @beacon[
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root has no subject. The buffer's base is the saved version it began from, including a restored draft's own base, never a freshly fetched note substituted for that base. Save passes that base and one operation id; afterSave runs only for that acknowledgement. Quiet versions sit beside the count and load on demand; a failed versions read does not block Save. Phone: the full visible screen and textEntry's shared ⌨; desktop: the original panel. Focus inside the tap raises the keyboard. Escape keeps unsaved text; Cancel drops it. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root has no subject. The buffer's base is the saved version it began from, including a restored draft's own base, never a freshly fetched note substituted for that base. A restored or reopened uncertain edit keeps its edit id and, when supplied or still unsettled, its operation id, so Save without another input settles that owned draft and a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. Quiet versions sit beside the count and load on demand; choosing one keeps the prior current and a distinct unsent buffer. A failed versions read does not block Save. Phone: the full visible screen and textEntry's shared ⌨; desktop: the original panel. Focus inside the tap raises the keyboard. Escape keeps unsaved text; Cancel drops it. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
   // ]
   let editSerial = 0;
   function open(args = {}) {
-    const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null, versions = null } = args || {};
+    const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null, versions = null,
+      editId: suppliedEditId = null, base: suppliedBase, operationId: suppliedOperationId = null } = args || {};
     if (typeof saver !== 'function' || !document.body) return false;
     // context.item: a starred item's key (context.call: true when the caller knows it is a tool call, for the buttons' words); context.session:
     // a session's key (and context.title, its name on the row).
@@ -821,10 +858,24 @@
     }
     if (current) close();
     const saved = String(text ?? ''), draft = readDraft(key), restored = !!draft && draft.text !== saved;
-    const editId = ++editSerial;
-    // A restored draft keeps the base it was written with. A missing base stays absent. A fresh open begins from the
-    // supplied saved text, which is not written back over a restored draft's base.
-    const base = restored ? (typeof draft.base === 'string' ? draft.base : undefined) : saved;
+    const noteKeyEarly = typeof key === 'string' && key ? key : null;
+    const prior = noteKeyEarly ? unsettled.get(noteKeyEarly) : null;
+    const showing = restored ? draft.text : saved;
+    const carryUnsettled = prior && prior.text === showing ? prior : null;
+    // Supplied identity, then the draft's own edit, then an unsettled submission of the text we are showing. A fresh
+    // serial is only for a new edit. Never substitute a fetched note for a restored or carried base.
+    const editId = suppliedEditId || (restored && draft.editId) || carryUnsettled?.editId || ++editSerial;
+    if (typeof editId === 'number' && editId >= editSerial) editSerial = editId;
+    let base;
+    if (suppliedBase !== undefined) base = typeof suppliedBase === 'string' ? suppliedBase : undefined;
+    else if (restored) base = typeof draft.base === 'string' ? draft.base : undefined;
+    else if (carryUnsettled && typeof carryUnsettled.base === 'string') base = carryUnsettled.base;
+    else base = saved;
+    const carriedOperationId = typeof suppliedOperationId === 'string' && suppliedOperationId
+      ? suppliedOperationId : carryUnsettled?.operationId || null;
+    if (carriedOperationId && noteKeyEarly && !unsettled.get(noteKeyEarly)) {
+      unsettled.set(noteKeyEarly, { operationId: carriedOperationId, text: showing, editId, ...(typeof base === 'string' ? { base } : {}) });
+    }
     const layer = el('div', 'opc-note-editor'), panel = el('div', 'opc-note-panel');
     // A note on an item shows that message; on the desktop everything else is the panel's working side, the box's sheets lying over that alone.
     const work = noteContext?.item && !config.sheet ? el('div', 'opc-note-work') : panel;
@@ -907,8 +958,8 @@
     const loadVersionsForOpen = typeof versions === 'function' ? versions : null;
     if (noteKey && loadVersionsForOpen) registerVersions(noteKey, loadVersionsForOpen);
     const state = { key: noteKey, editId, base, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
-      loadVersions: loadVersionsForOpen, versionsButton, versionsList,
-      name, args: { title, subtitle, text: saved, key, context, message, save: saver, versions: loadVersionsForOpen }, layer, work, box, entry, status, count: counter, shown,
+      loadVersions: loadVersionsForOpen, versionsButton, versionsList, carriedOperationId, carriedText: carriedOperationId ? showing : null,
+      name, args: { title, subtitle, text: saved, key, context, message, save: saver, versions: loadVersionsForOpen, editId, base, operationId: carriedOperationId }, layer, work, box, entry, status, count: counter, shown,
       refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton, run: null, saving: false, undoState: null, selection: null,
       write: writeButton, writeFull, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
@@ -1055,7 +1106,7 @@
     for (const version of state.versions || []) {
       const row = el('div', 'opc-note-version'), words = el('pre', 'opc-note-version-text'), use = el('button', 'opc-note-button opc-note-version-use', 'Use this version');
       words.textContent = version.text; use.type = 'button';
-      use.title = 'Save this exact version as the note. The words already here stay until that save is acknowledged.';
+      use.title = 'Save this exact version as the note. Words still being typed stay in the note; they are not this save.';
       use.addEventListener('pointerdown', event => event.preventDefault());
       use.addEventListener('click', () => actions.use(version.text, state.current));
       row.append(words, use); host.append(row);
@@ -1085,7 +1136,7 @@
     if (current !== open) return;
     paintVersionButton(open);
     fillVersions(open.versionsList, state || versionState(open.key), {
-      use: (text, currentText) => void save(open, text, { base: typeof currentText === 'string' ? currentText : open.saved }),
+      use: text => void applyVersion(open, text),
       join: joined => {
         if (joined.length > LIMIT) {
           const words = el('pre', 'opc-note-version-text'); words.textContent = joined;
@@ -1093,7 +1144,7 @@
             ' characters, over the 16,000 current-note limit, so it is not the current note. The full words stay here; nothing was cut.'), words);
           return;
         }
-        void save(open, joined, { base: versionState(open.key)?.current ?? open.saved });
+        void applyVersion(open, joined);
       },
     });
   }
