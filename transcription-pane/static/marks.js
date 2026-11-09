@@ -15,7 +15,15 @@
   // single-document kind.
   const SHAPES = Object.freeze({
     'round-reads': {shape: 'sharded', what: 'Read state'},
-    'view-saved': {shape: 'document', prefix: 'view:', what: 'Saved view change'},
+    'view-saved': {shape: 'document', prefix: 'view:', what: 'Saved view change', project(value, current) {
+      // A note command overlays its current saved copy, not its wire fields. Only the server stamps times.
+      if (Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry'].includes(field))
+          && ('text' in value || 'note' in value)) {
+        return current ? {...current, note: value.text ?? value.note} : null;
+      }
+      const {whole, ...entry} = value;  // whole is transport intent, never saved-entry state
+      return entry;
+    }},
     'stars': {shape: 'document', prefix: ['program:', 'session:'], what: 'Star'},
     'showcase': {shape: 'document', prefix: ['program:', 'session:'], what: 'Pin'},
     'bookmarks': {shape: 'document', prefix: 'program:', what: 'Bookmark'},
@@ -185,7 +193,7 @@
   //   id=opc-pane@opcMarks.document,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=A single-document kind's client (the marks layer's second shape: view-saved, and the marks that predate the layer, stars, showcase, bookmarks, session-notes and view-roots): the whole document read at once and on the shared cadence with rev; get(key) (a copy, or null), has, keys, entries() in the server's order; set(key, value) replaces an entry whole and remove(key) deletes it, both optimistic and serialized, the reply adopted (pending writes stay on top), a failure restored with one short note (error() keeps its reason); subscribe(fn) hears every change. A kind whose changes keep their own grammar (view-roots: Recent roots' visit, open, save, limit, describe) uses send(body) and lookup(fields) (answered {ok, status, data, error}, the reply adopted) and meta() (the reply's own fields beside the envelope). available only once the server answered; a 404 to a plain read makes it false for good. Keys are entity keys, checked by the kind's prefix (or prefixes) only; values are the kind's own JSON, which the server validates and stamps.,
+  //   comment=A single-document kind's shared client reads the whole document with rev and serializes optimistic writes. Saved-note commands project onto complete saved entries through the kind declaration; wire fields never become entry state. Pending commands stay ordered per key over each server reply or refresh until their own ACK; ordinary whole values and null removal keep their meanings. Failure restores the previous value and reports its honest reason. get and entries answer copies; subscribe hears changes. send and lookup retain view-roots' own grammar and meta fields. The server alone validates and stamps values; a plain-read 404 makes the kind unavailable.,
   // ]
   function documentKind(name, spec) {
     const route = '/api/marks/' + encodeURIComponent(name), entries = new Map(), pending = new Map(), listeners = new Set();
@@ -195,7 +203,14 @@
     const fits = key => typeof key === 'string' && key.length > 0 && key.length <= 512 && (!prefixes.length || prefixes.some(p => key.startsWith(p)));
     const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     function emit() { for (const fn of [...listeners]) { try { fn(); } catch (e) { console.error('marks listener', e); } } }
-    function apply(key, value) { if (value === null) entries.delete(key); else entries.set(key, copy(value)); }
+    function apply(key, value) {
+      const next = value === null ? null : spec.project ? spec.project(copy(value), entries.get(key)) : copy(value);
+      if (next === null) entries.delete(key); else entries.set(key, next);
+    }
+    function retire(key, command) {
+      const rest = (pending.get(key) || []).filter(item => item !== command);
+      if (rest.length) pending.set(key, rest); else pending.delete(key);
+    }
     // The server's document; pending writes stay on top until their own reply. The reply's own fields beside the envelope
     // (view-roots: the list's limit, limits and notedMax) are kept for meta(); a one-off answer (opened) is not.
     function adopt(data) {
@@ -205,7 +220,7 @@
       extras = rest;
       entries.clear();
       for (const [key, value] of Object.entries(data.entries)) if (fits(key) && object(value)) entries.set(key, value);
-      for (const [key, value] of pending) apply(key, value);
+      for (const [key, commands] of pending) for (const command of commands) apply(key, command.value);
       return true;
     }
     async function refresh() {
@@ -224,7 +239,12 @@
     // One POST per batch of at most 100 keys (the server's max_keys), in order, after every earlier write.
     function post(changes) {
       const keys = Object.keys(changes), before = new Map(keys.map(key => [key, entries.has(key) ? copy(entries.get(key)) : null]));
-      for (const key of keys) { pending.set(key, changes[key]); apply(key, changes[key]); }
+      // Keep in-flight commands in this existing pending owner: a later note must not hide a queued whole trail
+      // when a refresh or an earlier ACK rebuilds the projection. They are not a cache, retry log or replay authority.
+      const commands = new Map(keys.map(key => [key, {value: changes[key]}]));
+      for (const key of keys) {
+        pending.set(key, [...(pending.get(key) || []), commands.get(key)]); apply(key, changes[key]);
+      }
       emit();
       const run = chain.then(async () => {
         try {
@@ -233,14 +253,15 @@
             const data = await call(route, {method: 'POST', headers: {'Content-Type': 'application/json'},
               body: JSON.stringify({schemaVersion: 1, set: part})});
             writes++;
-            for (const key of Object.keys(part)) if (pending.get(key) === part[key]) pending.delete(key);
+            for (const key of Object.keys(part)) retire(key, commands.get(key));
             adopt(data); emit();
           }
           return true;
         } catch (e) {
           for (const key of keys) {
-            if (pending.get(key) !== changes[key]) continue;
-            pending.delete(key);
+            const last = pending.get(key)?.at(-1) === commands.get(key);
+            retire(key, commands.get(key));
+            if (!last) continue;
             const was = before.get(key); if (was) entries.set(key, was); else entries.delete(key);
           }
           writes++; emit(); lastError = e.message || 'unknown error';

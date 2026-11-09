@@ -21,6 +21,7 @@ import threading
 from bookmarks import Bookmarks
 import item_keys
 import mark_document
+import note_saves
 from oc_pins import SessionPins
 import round_reads
 from session_notes import NOTE_LIMIT, SessionNotes
@@ -176,16 +177,32 @@ class DocumentKind:
             raise MarkError(400, 'schema', str(error)) from None
 
 
+# @beacon[
+#   id=opc-marks@ViewSavedKind,
+#   slice_labels=opc-pane,opc-marks,
+#   kind=ast,
+#   comment=Saved-view notes extend MarkDocument's existing locked publication with C8 field-only saves and exact versions. Explicit whole writes retain Save again and Undo; untagged stamped legacy note values take note-only precedence including equality and cannot roll back a newer trail. Ambiguous old deliberate Save again has the same cost. No second store or inferred intent.,
+# ]
 class ViewSavedKind(DocumentKind):
     """`view-saved`: View's saved views, keyed view:<root key>, one per root. Each is a frozen copy of a root's whole
     inner history (its trail) and cursor, with Dan's own note: {entries, cursor, note, device?} from the page, plus
     `saved` (server time of the trail's last change: the ★ or a Save again) and `noted` (of the note's), which a page
-    sends only to write an unstarred view back whole (Undo). Changed only by a Save again, its note, or unstarring;
-    never trimmed or counted with Recent roots."""
+    sends to restore a view (Undo). Field-only notes never replace a trail; whole:true marks intentional whole
+    writes. Untagged stamped legacy values take note-only precedence on an existing entry, including equality:
+    an old deliberate Save again with identical bytes may not recapture its trail. Intent cannot be inferred.
+    Missing entries retain whole creation/Undo. Never trimmed or counted with Recent roots."""
 
     name, mark, forms = 'view-saved', 'view_saved', frozenset({'view'})
     NOTE_MAX = 16000  # the Edit Note window's own limit (note-editor.js LIMIT)
     FIELDS = frozenset({'entries', 'cursor', 'note', 'device', 'saved', 'noted'})
+
+    def __init__(self, store=None):
+        super().__init__(store)
+        self.store.note_adapter = self._note_change
+
+    @staticmethod
+    def _note_only(value):
+        return isinstance(value, dict) and bool(set(value) & {'text', 'note'}) and set(value) <= note_saves.FIELDS
 
     @classmethod
     def content(cls, value):
@@ -203,7 +220,16 @@ class ViewSavedKind(DocumentKind):
         return {'entries': entries, 'cursor': cursor, 'note': note, **({'device': device} if device else {})}
 
     def check(self, key, value, old, now):
-        fresh, kept = self.content(value), old if isinstance(old, dict) else None
+        """Validate all changes before sidecars; retain the established whole-write timestamp rules."""
+        if self._note_only(value):
+            note_saves.request(self.name, key, value)
+            if old is None:
+                raise MarkError(404, 'missing', 'that view is no longer saved')
+            return old
+        if not isinstance(value, dict) or ('whole' in value and value['whole'] is not True):
+            raise ValueError('a whole saved-view write takes whole:true')
+        content = {f: v for f, v in value.items() if f != 'whole'}
+        fresh, kept = self.content(content), old if isinstance(old, dict) else None
         if kept is None:
             # A new entry keeps the times it brings (Undo writing an unstarred view back whole); a new ★ brings none.
             kept = {**fresh, **{f: value[f] for f in ('saved', 'noted') if _number(value.get(f))}}
@@ -214,6 +240,39 @@ class ViewSavedKind(DocumentKind):
         if fresh['note']:
             fresh['noted'] = kept['noted'] if kept.get('note') == fresh['note'] and _number(kept.get('noted')) else now
         return fresh
+
+    def _note_change(self, key, value, checked, old, now):
+        """Adapt under the actual document lock; stamped legacy notes, equal or changed, never replace a trail."""
+        current = (old or {}).get('note') or ''
+        field_only = self._note_only(value)
+        legacy_note = (value is not None and not field_only and old is not None and 'whole' not in value
+                       and bool({'saved', 'noted'} & set(value)))
+        payload = value if field_only else {'note': value.get('note', '') if value is not None else ''}
+        result = note_saves.save(note_saves.request(self.name, key, payload), current, self.store.path.parent / 'recovery')
+        if value is None:
+            return None, result
+        if old is None and not field_only:
+            return checked, result  # Creation/Undo keeps its supplied saved/noted timestamps exactly.
+        fresh = dict(old) if field_only or legacy_note else dict(checked)
+        fresh['note'] = result['current']
+        if result['current'] == current and old is not None:
+            if 'noted' in old:
+                fresh['noted'] = old['noted']
+            else:
+                fresh.pop('noted', None)
+        elif result['current']:
+            fresh['noted'] = now
+        else:
+            fresh.pop('noted', None)
+        return fresh, result
+
+    def note_versions(self, key):
+        try:
+            if entity(key) not in self.forms:
+                raise ValueError('a view:<root key> is required')
+            return self.store.note_versions(key)
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
 
     def accepts(self, value):
         try:
@@ -365,26 +424,41 @@ class BookmarksKind(PinsKind):
 
 class SessionNotesKind(PinsKind):
     """`session-notes`: one note per session (session_notes.SessionNotes, app-marks/session-notes.json), session keys
-    only: {note: text} sets it (line breaks kept, outer whitespace trimmed, at most NOTE_LIMIT characters; the first
-    pinned_at kept across edits), {note: ''} or null removes it. Independent of the star."""
+    only: field-only C8 or legacy {note}; null saves an empty note through the same owner. Independent of the star.
+    Batches still prevalidate then apply per key, not a new multi-key transaction engine."""
 
     name, forms, store_class = 'session-notes', frozenset({'session'}), SessionNotes
 
     def prepare(self, key, value):
         self.checked(key, value)
-        if value is None:
-            return lambda: self.store.set_note(key, '')
-        note = value.get('note')
-        if not isinstance(note, str) or len(note.replace('\r\n', '\n').replace('\r', '\n').strip()) > NOTE_LIMIT:
-            raise ValueError(f'a session note is {{note: text of at most {NOTE_LIMIT} characters}}')
-        return lambda: self.store.set_note(key, note)
+        payload = {'note': ''} if value is None else value if 'text' in value else {f: value[f] for f in note_saves.FIELDS if f in value}
+        note_saves.request('session', key, payload, normalize=note_saves.normalized)
+        return lambda: self.store.save_note(key, payload)
+
+    def write(self, shard, body):
+        try:
+            changes = [(key, self.prepare(key, value)) for key, value in body['set'].items()]
+            results = {}
+            for key, change in changes:
+                last = change()
+                results[key] = {f: last[f] for f in note_saves.RESULT_FIELDS if f in last}
+            return note_saves.attach(self.envelope(last['snapshotRevision'], last['notes']), results, last['snapshotRevision'])
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
+
+    def note_versions(self, key):
+        try:
+            self.form(key)
+            return self.store.note_versions(key)
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
 
 
 # @beacon[
 #   id=opc-marks@ViewRootsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Recent roots over the unchanged Library store: GET and POST set/op/describe use the store's locked list/revision snapshots, never a later stat on an older list. Cards are keyed view:<root key> with limit/limits/notedMax (null: every noted root stays); ?key adds its inner history without a visit. Notes use the shared 16000-character contract; aliases keep their existing shapes.,
+#   comment=Recent roots over the unchanged Library store: set and op notes/removals delegate to its C8 saver and retain locked note outcomes with list/revision snapshots. Cards stay keyed view:<root key> with uncapped older noted roots; aliases keep history metadata and exact-version query meanings.,
 # ]
 class ViewRootsKind(LegacyKind):
     """`view-roots`: View's Recent roots, each root's card keyed `view:<root key>` (Recent roots' own root key), whose
@@ -419,6 +493,7 @@ class ViewRootsKind(LegacyKind):
                'limit': listed['limit'], 'limits': listed['limits'], 'notedMax': listed['notedMax']}
         if 'opened' in listed:
             out['opened'] = listed['opened']
+        out.update({f: listed[f] for f in note_saves.RESULT_FIELDS if f in listed})
         return out
 
     def read(self, shard, rev):
@@ -439,19 +514,29 @@ class ViewRootsKind(LegacyKind):
             raise ValueError('a view:<root key> is required')
         if value is None:
             return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root}, snapshot=snapshot)
-        note = value.get('note') if isinstance(value, dict) else None
-        # Both the set facade and direct op use the store's one note-length contract, never a shorter caller limit.
-        if not isinstance(note, str) or len(note.strip()) > view_roots.NOTE_MAX:
-            raise ValueError(f'a root note is {{note: text of at most {view_roots.NOTE_MAX} characters}}, or null to remove the root')
-        return lambda: self.store.apply({'schemaVersion': 1, 'op': 'note', 'key': root, 'note': note}, snapshot=snapshot)
+        if not isinstance(value, dict):
+            raise ValueError('a root note is an object, or null to remove the root')
+        payload = value if 'text' in value else {f: value[f] for f in note_saves.FIELDS if f in value}
+        note_saves.request('view-roots', key, payload, normalize=str.strip)
+        return lambda: self.store.apply({'schemaVersion': 1, 'op': 'note', 'key': root, **payload}, snapshot=snapshot)
+
+    def note_versions(self, key):
+        try:
+            # Existing marks ?key addresses the native root key, not the view: join prefix.
+            return self.store.note_versions(key)
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
 
     def write(self, shard, body):
         """Keep per-op legacy mutations; return the last op's own locked snapshot, not a post-lock reread/stat."""
         try:
+            results = {}
             if 'op' not in body:
-                changes = [self.prepare(key, value, snapshot=True) for key, value in body['set'].items()]
-                for change in changes:
+                changes = [(key, self.prepare(key, value, snapshot=True)) for key, value in body['set'].items()]
+                for key, change in changes:
                     revision, listed = change()
+                    if 'outcome' in listed:
+                        results[key] = {f: listed[f] for f in note_saves.RESULT_FIELDS if f in listed}
             elif body.get('op') == 'describe':
                 if self.metadata is None:
                     raise ValueError('describe needs the pane server’s metadata reader')
@@ -462,7 +547,10 @@ class ViewRootsKind(LegacyKind):
             raise MarkError(404, 'missing', str(error)) from None
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
-        return self.envelope(revision, listed)
+        reply = self.envelope(revision, listed)
+        if 'op' not in body and len(changes) > 1:
+            reply = {k: v for k, v in reply.items() if k not in note_saves.RESULT_FIELDS}
+        return note_saves.attach(reply, results, revision)
 
 
 KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, StarsKind, ShowcaseKind, BookmarksKind,

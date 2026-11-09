@@ -2131,7 +2131,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "[ap:XUWU84] *For the Manager* for a quick program; the seeding reads for a full one). Reuse doctrine and "
         "material already read, not live overlap observations. "
         + routing + "Quickly do every preparatory check a Manager would before launching: quota on "
-        "both providers (`oc.sh usage`), network / modem trouble, Claude host and OpenCode health, running programs "
+        "every subscription (`oc.sh usage`), network / modem trouble, Claude host and OpenCode health, running programs "
         "that touch the same repository or files, the Project Maps, Residue and the Board for conflicts or anything "
         "urgent. These are quick reads in your own background time; launch when your route calls for it. "
         "A real blocker means do not launch: write your receipt and end at once with the reason so the doorbell rings. "

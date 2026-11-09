@@ -65,7 +65,8 @@ prompt. `scripts/claude_headless/manager.py::compose_manager_prompt` produces th
 * **Body only.** The frontmatter (`description`, `mode`, `model`, `permissions`) is removed, so no
   OpenCode agent metadata reaches a native prompt.
 * **Native mechanics.** Five exact doctrine passages that described OpenCode-only mechanics are
-  replaced (each anchor must match exactly once, or composition refuses): the native Workflowy tool
+  replaced (each anchor must match exactly once; a drifted one is skipped with a loud warning, as
+  below, never refusing the launch): the native Workflowy tool
   names and native connection reporting; `context_status` bound explicitly to native
   `mcp__context__context_status` with no arguments; OpenCode's oversized-output stub and `read` limits
   (Claude Code's own Read limit and saved-result handling instead); and OpenCode's `grep`/`glob`
@@ -126,7 +127,7 @@ primary persona, open a fresh Manager. No manual setup or home-directory copy is
 | `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH="16384"` | `config/claude-headless-settings.json.env`; all eight Workflowy descriptions are sent whole instead of four being cut at 4096. | Remove to restore native default truncation (not recommended). |
 | `ENABLE_TOOL_SEARCH="false"` | Same profile env; eager first-request schemas on Max, so the Manager's opening Workflowy availability check is meaningful. | Remove/set true only with a ToolSearch-aware runtime and a tool-set review; current opening check assumes eager tools. |
 | `attribution:{commit:"",pr:""}`, `includeGitInstructions:false` | Same profile. No generated coauthor/model footer or conversation-start git-status reminder; honors the golden rule, does **not** turn off or configure cryptographic Git signing. | Remove/set native defaults to restore reminders/attribution intentionally. |
-| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. Manager-controlled quick work uses native Agent with `manager-quick`; a job that rests on this conversation forks it with `oc.sh seat quick --fork-self` (below); Conductor-owned work that must outlive the conversation uses `oc.sh quick`. `--fork-from` names an OpenCode source only (no native-UUID `--fork-from`). Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
+| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. Manager-controlled quick work uses native Agent with `manager-quick`; a job that rests on this conversation forks it with `oc.sh seat quick --fork-self` (below); Conductor-owned work that must outlive the conversation uses `oc.sh quick`. `--fork-from` names an OpenCode source only (no native-UUID `--fork-from`). Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; a drifted anchor skips that one replacement with a loud warning and fails the drift test, never refusing a launch. Do not restore missing-tool or automatic-summary promises. |
 | Launch-local `manager-quick` definition → `--agents` file | `scripts/claude_headless/quick_agent.py` reads the ONE `quick-worker/AGENTS.md` and prepends native mechanics. `build_launch` regenerates private `agents.json` on every Manager launch/resume (a fork of a Manager carries the base's stored `agents.json` byte-identically); source and generated hashes recorded. `model:inherit`, **tools omitted** to inherit shell/file and Workflowy MCP tools; `disallowedTools:[Agent]` prevents native grandchildren. No project/global agent installation. | Change the one doctrine or native preamble, then launch a fresh process; never edit a per-run snapshot. Remove Agent from role tools to disable new calls. |
 | `CLAUDE_CODE_FORK_SUBAGENT="0"` (`MANAGER_REQUEST_ENV`) | `scripts/claude_headless/launch.py`; set on every Manager generation (fresh or resumed) and recorded as `request_env`. Keeps Claude Code's own native fork subagent (Agent's `subagent_type:"fork"`, on by default in 2.1.302) off: the Manager's quick work goes through its own seat fork (`oc.sh seat quick --fork-self`, below) under the quota guard and seat cap. A fork of a Manager and its resumes re-apply the base's recorded value byte-identically, so its first call still reads the base from the prompt cache. | Change `MANAGER_REQUEST_ENV` in `launch.py` and restart the host; the value changes the Agent tool description on every request. |
 | Residual OpenCode watchlist, optional `--strict`; composition preflight before every restart | `manager.py`, Manager launcher, `restart.py`. Exact anchors catch drift (a warning; the drift test fails); residual warnings catch new unsupported mechanics outside them. Restart checks/publishes before any host contact; only `--launch-manager` (or `--strict`) refuses on a composition that fails outright, preserving the exact composer error; a plain restart or `--resume` only warns. | Edit the short watchlist after review; omit strict to warn only. |
@@ -238,7 +239,9 @@ independent. Unknown stays query-only/reconcilable. Full restart is available ev
 current default, because other logins may still have running processes; historical zero-spawn
 receipts from the older UI remain history only. Manager readiness and notice delivery have their own states.
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
-deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
+deadlines do not pin the old login. Once the switch reaches its destination, the host tells each affected
+program's current Conductor once which waits ended, and it re-arms its own (never a Manager; the Manager's
+index keeps its own, standalone and unresolved waits). Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
 A host crash in the sub-second window before an observer retirement's intentional-close reason
 commits can bring a Conductor back for one small recovery turn; it creates no second writer and
@@ -287,8 +290,20 @@ effects, service state and status/recover commands. The refused request's empty 
 that the old host was never signalled or replaced.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
-(for example, `third`). This resolves the actual enrolled login, reads its own weekly/model-specific
-quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
+(for example, `third`). A bare label still means Claude; any provider accepts `--account P:LABEL`, or
+`--provider P --account LABEL`. The focused JSON keeps today's raw reading and adds the normalized
+`subscription`. Plain `oc.sh usage` shows every enabled subscription account in adapter order, and its
+`--json` adds `subscriptions`: the same normalized snapshot printed by `oc.sh subscriptions snapshot`.
+One `oc.sh usage --json` call, reading `subscriptions.accounts`, therefore replaces the watch's per-account
+`--account` reads; its judgment is unchanged. The raw `claude`, `chatgpt`, `claude_accounts` and provider keys
+remain for existing consumers. Claude's raw, census and normalized readings share one provider read per account.
+
+A Claude login due for renewal gets one detached native zero-turn `/context` renewal per account: the call returns
+immediately with that account's last-good reading marked stale and its true age, or `not available yet — refresh
+triggered; retry in about a minute` with `retry_at`. A failed renewal has a short cooldown and an auth-needed/stale
+error rather than another native call on every poll. `--refresh` remains the deliberate synchronous renewal;
+`--refresh-only` forces only the primary read and never renews or triggers a background renewal. Unknown room stays
+unknown, never zero or another account's number.
 
 For a deliberate full restart, keep the affected program/current-Conductor and in-flight/wait list in its
 ordinary session record, then queue this as the **last action of the turn**. The current host's full
@@ -300,9 +315,9 @@ bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MAN
 
 The current observer-aware host retains a master recovery index and one report per affected program,
 including nested helpers and immediate parents. Workflowy publication and missing Manager/notice delivery
-never hold switching. After verified service recovery, one durable notice is eligible for the current Manager;
-it resolves current Conductors on either backend, reconciles real results and re-arms wanted waits rather
-than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
+never hold switching. After verified service recovery, one durable notice is eligible for the current Manager,
+and each affected program's current Conductor (either backend) gets its own notice from the host, once, and
+re-arms its own wanted waits; the Manager reconciles what is left rather than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
 Publication-uncertain capture is retained locally and reconciled by its stable AP-ID, never duplicated.
 The exact host API and native no-wake boundary are in `claude-headless-host.md`.
 
@@ -410,13 +425,14 @@ Repeat these checks for each non-default enrolled label, using it as B and the s
 The scratch parity/native loopback acceptance is not a real-Max enrollment or UI activation
 receipt. Real checks above remain operator work; build/test workers never run them.
 
-### One weekly watch, Claude and ChatGPT
+### One weekly watch, every subscription
 
-The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
-and [ap:PMY39V] (ChatGPT). First read `oc.sh managers`: the primary runs its own check-in and
+The on-demand Manager procedure [ap:XLM018] covers Claude and ChatGPT under [ap:4Y02WI] and
+[ap:PMY39V], and now reads every subscription through the same one-call snapshot. First read
+`oc.sh managers`: the primary runs its own check-in and
 self-started quota loop only while **no selected watch has confirmed current coverage**.
 `Watch:` / JSON distinguishes the selected page from starting, covering, overdue, stopped or
-unknown health. A covering watch checks liveness and both providers; the primary keeps judgment
+unknown health. A covering watch checks liveness and every subscription's quota; the primary keeps judgment
 and action. On the bridge's factual notice, re-read coverage, stop only your own timers (Claude
 `TaskStop`, OpenCode your own background shell), then acknowledge the current revision with
 `oc.sh timer --coverage-ack REV`. Fallback means check at once and restore your own cadence,
@@ -474,12 +490,13 @@ shows their saved IDs. The binding is operator-supplied, not a token-identity co
 `oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
 active OpenCode ID from the secret-free integration API. `chatgpt_accounts list --json` shows the
 saved native logins beside that label mapping. `--provider chatgpt --json` reads
-that active binding; add `--account work` for the other quota. Existing `--account work` alone
-still means Claude. Per-home renewal state and account/binding-specific caches never pool
-credentials or stale readings. Missing/unmapped/unreachable active status stays UNKNOWN.
-With no registry, plain usage retains the default Codex-only reading, not a verified OpenCode
-match. Full enrollment/manual commands: [ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance
-with new turns and active-ID/quota readback remains operator work, not a synthetic-test claim.
+that active binding; add `--account work` or `--account chatgpt:work` for the other quota, with the
+normalized `subscription` beside the unchanged raw `chatgpt`. Existing bare `--account work` alone still
+means Claude. Per-home renewal state and account/binding-specific caches never pool credentials or stale
+readings. Missing/unmapped/unreachable active status stays UNKNOWN. With no ChatGPT registry, plain usage
+retains the default Codex-only reading, not a verified OpenCode match. Full enrollment/manual commands:
+[ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance with new turns and active-ID/quota readback remains
+operator work, not a synthetic-test claim.
 
 ### New Manager from the pane (no shell needed)
 
@@ -554,7 +571,7 @@ boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, 
 `🍴 Result` (`node.append_note` with `text_file`). With no hint to draw on, the Manager runs a plain boom itself.
 On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
-can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),
+can do, the Manager does not. The forklift quickly checks every subscription's quota (`oc.sh usage`),
 network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
 or files, Project Maps, Residue and Board for conflicts or anything urgent, then routes and launches when called for. A real
 blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.

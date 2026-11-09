@@ -60,7 +60,7 @@ def coverage_instruction():
         return ('Coverage instruction: selected watch covers; stop ONLY your own check-in and self-started quota '
                 'timers, no duplicate sweep or re-arm. Re-read oc.sh managers before acting.')
     return ('Coverage instruction: no selected watch has confirmed current coverage (' + watch.get('health', 'unknown')
-            + '); check programs and both providers quota now, then restore your own cadence while needed. '
+            + '); check programs and the quota of every subscription (oc.sh usage) now, then restore your own cadence while needed. '
             'Never revive quota50.py; never stop another session\'s timer.')
 
 

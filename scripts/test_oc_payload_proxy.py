@@ -147,6 +147,8 @@ def test_route_mapping():
     assert proxy.route("/openrouter/api/v1/chat/completions")[2] == "/api/v1/chat/completions"
     assert proxy.route("/openai/v1/responses")[1] == "https://api.openai.com"
     assert proxy.route("/kimi/coding/v1/chat/completions") == ("kimi", "https://api.kimi.ai", "/coding/v1/chat/completions")
+    assert proxy.route("/zai/api/coding/paas/v4/chat/completions") == ("zai", "https://api.z.ai",
+                                                                      "/api/coding/paas/v4/chat/completions")
     assert proxy.route("/v1/messages") == ("anthropic", proxy.DEFAULT_UPSTREAM, "/v1/messages")
 
 
@@ -166,6 +168,8 @@ def test_every_proxied_provider_in_the_config_has_its_route():
         name, origin, _ = proxy.route(url.split("4097", 1)[1])
         assert name == ("anthropic" if provider == "anthropic" else url.split("/")[3]), provider
     assert config["providers"]["kimi-code-plan-global"]["settings"]["baseURL"] == "http://127.0.0.1:4097/kimi/coding/v1"
+    # The GLM Coding Plan's own chat-completions endpoint, not the metered API's /api/paas/v4.
+    assert config["providers"]["zai-coding-plan"]["settings"]["baseURL"] == "http://127.0.0.1:4097/zai/api/coding/paas/v4"
 
 
 KIMI_RISK = (b'{"error":{"message":"You\'ve reached your concurrent request limit. Please wait for your ongoing requests '
@@ -269,6 +273,114 @@ def test_kimi_reply_headers_about_quota_are_logged(run_proxy, monkeypatch):
         assert rec["kimi_429"] == "account_limit" and rec["kimi_headers"] == {"x-ratelimit-remaining": "0"}
         assert "x-request-id" in rec["kimi_header_names"] and rec["user_agent"] == OPENCODE_UA
         assert rec["model"] == "k3.1-pro" and rec["reasoning_effort"] == "max" and rec["prompt_cache_key"] is True
+    finally:
+        up.close()
+
+
+def zai_error(code: str, message: str) -> bytes:
+    return json.dumps({"error": {"code": code, "message": message}}).encode()
+
+
+ZAI_RATE = zai_error("1302", "Rate limit reached for requests")
+ZAI_OVERLOAD = zai_error("1305", "The service may be temporarily overloaded, please try again later")
+ZAI_FAIR_USE = zai_error("1313", "Your account's current usage pattern does not comply with the Fair Usage Policy and your "
+                                 "request frequency has been limited.")
+ZAI_WINDOW = zai_error("1308", "Usage limit reached for 5 hour. Your limit will reset at 2026-11-09 03:00:00")
+ZAI_WEEKLY = zai_error("1310", "Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-11-15 00:00:00")
+
+
+def post_zai(base: str, session: str = "ses_zai"):
+    req = urllib.request.Request(base + "/zai/api/coding/paas/v4/chat/completions",
+                                 data=json.dumps({"model": "glm-5.3", "reasoning_effort": "max",
+                                                  "thinking": {"type": "enabled", "clear_thinking": False}}).encode(),
+                                 method="POST",
+                                 headers={"Content-Type": "application/json", "x-opencode-session-id": session,
+                                          "User-Agent": OPENCODE_UA, "Authorization": "Bearer synthetic-key"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def test_zai_429_kinds():
+    import gzip
+    k = proxy.zai_429_kind
+    assert k(ZAI_RATE, None) == "transient" and k(gzip.compress(ZAI_OVERLOAD), "gzip") == "transient"
+    assert k(ZAI_FAIR_USE, None) == "fair_use" and k(zlib_deflate(ZAI_FAIR_USE), "deflate") == "fair_use"
+    assert k(b'{"error":{"code":1313,"message":"limited"}}', None) == "fair_use"           # a numeric code too
+    for code in ("1113", "1308", "1309", "1310", "1311", "1314", "1315", "1316", "1317", "1318", "1319", "1320", "1321"):
+        assert k(zai_error(code, "anything"), "identity") == "account_limit", code
+    assert k(zai_error("1399", "Rate limit reached for requests"), None) == "account_limit"   # an unknown code: stop
+    assert k(b"Rate limit reached for requests", None) == "transient"                      # no code: the message
+    assert k(b'{"error":{"message":"something new"}}', None) == "account_limit"
+    assert k(b"", None) == "unreadable" and k(b"\x00garbage", "br") == "unreadable"
+    assert k(gzip.compress(ZAI_FAIR_USE)[:30], "gzip") != "transient"                        # cut: never transient
+
+
+@pytest.mark.parametrize("body,kind", [(ZAI_FAIR_USE, "fair_use"), (ZAI_WINDOW, "account_limit"),
+                                       (ZAI_WEEKLY, "account_limit"), (b"", "unreadable")])
+def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false(run_proxy, monkeypatch, body, kind):
+    """The Fair Usage restriction (Dan's stop sign) and every used-up window, balance or plan: one upstream call, the
+    body unchanged, and x-should-retry: false so OpenCode's own retry does not send it again either."""
+    up = Upstream([429], retry_after="0", error_body=body, error_headers={"x-should-retry": "true"})
+    records = []
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
+        monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        code, headers, got = post_zai(base)
+        assert code == 429 and len(up.calls) == 1 and got == body
+        assert headers.get_all("x-should-retry") == ["false"]
+        assert "ses_zai" not in proxy.status_payload("ses_zai")["sessions"]
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:
+            time.sleep(0.02)
+        assert records[0]["zai_429"] == kind
+    finally:
+        up.close()
+
+
+@pytest.mark.parametrize("body", [ZAI_RATE, ZAI_OVERLOAD])
+def test_zai_transient_429_keeps_a_short_backoff_then_passes_unchanged(run_proxy, monkeypatch, body):
+    up = Upstream([429], retry_after="0", error_body=body)
+    try:
+        base = run_proxy(up.origin, route_max_retries={"zai": 2})
+        monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
+        code, headers, got = post_zai(base, session="ses_zai_busy")
+        assert code == 429 and len(up.calls) == 3 and got == body                 # 2 retries, not the general 10
+        assert headers.get_all("x-should-retry") is None
+        s = proxy.status_payload("ses_zai_busy")["sessions"]["ses_zai_busy"]
+        assert s["phase"] == "gave_up" and s["max_retries"] == 2
+    finally:
+        up.close()
+
+
+def test_zai_default_budget_is_short():
+    assert proxy.RETRY_DEFAULTS["route_max_retries"]["zai"] == 5
+
+
+def test_zai_transient_429_then_success_and_opencodes_user_agent_reaches_zai_unchanged(run_proxy, monkeypatch):
+    up = Upstream([429, 200], retry_after="0", error_body=ZAI_RATE,
+                  error_headers={"X-RateLimit-Remaining": "0", "X-Request-Id": "r1"})
+    records = []
+    try:
+        base = run_proxy(up.origin)
+        monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
+        monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
+        monkeypatch.setattr(proxy, "log_line", records.append)
+        code, _, got = post_zai(base)
+        assert code == 200 and b"data: one" in got and up.calls == ["/api/coding/paas/v4/chat/completions"] * 2
+        for seen in up.seen_headers:
+            assert [v for k, v in seen if k.lower() == "user-agent"] == [OPENCODE_UA]   # one, byte-identical
+            assert [v for k, v in seen if k.lower() == "authorization"] == ["Bearer synthetic-key"]
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:
+            time.sleep(0.02)
+        rec = records[0]
+        assert rec["model"] == "glm-5.3" and rec["reasoning_effort"] == "max" and rec["user_agent"] == OPENCODE_UA
+        assert rec["thinking"] == {"type": "enabled", "clear_thinking": False} and "zai_header_names" in rec
     finally:
         up.close()
 

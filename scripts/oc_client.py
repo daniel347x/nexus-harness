@@ -311,6 +311,18 @@ def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | N
     return oc_request("POST", f"/api/session/{sid}/prompt", body)
 
 
+_ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def new_message_id(now_ms: float) -> str:
+    """A native msg_ id in OpenCode's own ascending form (Identifier.create: 12 hex of ms·4096+counter, 14 base62), for
+    oc_prompt's `id`: chosen and recorded before the send, so a resend after a lost reply is the same input, admitted
+    once. Mint it from the current millisecond: OpenCode orders a session's messages by id."""
+    import secrets
+    value = (int(now_ms) * 0x1000 + 1) & ((1 << 48) - 1)
+    return "msg_" + f"{value:012x}" + "".join(secrets.choice(_ID_CHARS) for _ in range(14))
+
+
 def oc_wait(sid: str, timeout: int = 3600) -> tuple[int, Any]:
     """Block until the session is idle (204), or until `timeout` seconds pass (raises TimeoutError)."""
     return oc_request("POST", f"/api/experimental/session/{sid}/wait", None, timeout=timeout)

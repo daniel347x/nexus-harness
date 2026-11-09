@@ -25,6 +25,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
   (`--check` checks the candidate config only). What it does: `docs/server-lifecycle.md`.
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
+- **Strands:** a config reload or an OpenCode restart ends background shells (a Conductor's `oc_seat wait`, a test
+  run) without waking their idle owners. `bash scripts/oc.sh strands` lists them (read-only); `--wake` notifies each
+  owner once; `restart_oc_server.sh` sweeps after every reload and restart, and `--install` adds the every-2-minute
+  timer (`--status`). Why and how: `docs/server-lifecycle.md` § Background shells across reloads and restarts.
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
 - **ChatGPT accounts:** `bash scripts/oc.sh chatgpt_accounts use LABEL` selects a label mapped in
@@ -33,6 +37,28 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `--timeout 30` bounds each catalog pass, `--probe-timeout 180` each probe; rollback has its own budgets.
   `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
   fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
+- **Every subscription in one call:** `bash scripts/oc.sh usage` prints every enabled account in adapter order:
+  Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine). `--json` preserves
+  today's raw `claude`, `chatgpt`, `claude_accounts` and provider keys and adds `subscriptions`, the normalized
+  snapshot with registry metadata, per-provider active ids and one reading per account. `bash scripts/oc.sh
+  subscriptions snapshot [--provider P] [--refresh-only]` prints that same snapshot object. A focused read uses
+  `--account P:LABEL`, or `--provider P --account LABEL`, and adds `subscription`; a bare `--account LABEL` still
+  means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
+  credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.
+- **Kimi Code and z.ai:** the plain output includes Kimi's five-hour/monthly windows and z.ai's five-hour/weekly
+  credit windows, read with the account's saved OpenCode credential in memory. Focus one with `--provider kimi`
+  or `--provider zai`; the raw `kimi` and `zai` JSON keys remain beside the normalized snapshot.
+- **Grok subscription quota:** the plain output shows the account-wide weekly pool, or focus it with `--provider grok`.
+  The meter uses whole points, rounded up, and resets at the billing period end; above 100% it reads 100 used / 0 left
+  with an exhaustion note. At 100% Grok refuses (overage off); no overage balance is shown. The reader uses the saved
+  xAI subscription OAuth, not the metered API key. When that key is active, the sole subscription is still readable and
+  marked inactive. Expired or rejected tokens show an auth-needed or stale reading: OpenCode refreshes it on its next
+  Grok call. Usage never refreshes or activates a credential and never makes a model call. This replaces the scratch
+  `grok-sub/grok_check.py billing` reader.
+- **OpenRouter prepaid credit:** the plain output shows the lifetime balance remaining of total credit and current-key
+  usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
+  warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
+  that balance unknown rather than zero while `/key` usage still shows.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.
@@ -232,7 +258,9 @@ waves are named by what they mean. Newer reports, decisions and messages, and th
 Curation/dispositions, take precedence over stale card/state/status cells. Implemented, tested, reviewed,
 accepted and activated remain distinct. `--no-summary` disables account display and generation, including
 research; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
-`claude-opus-5-5:high`, an unsuffixed model retains medium). A running or expanded program's Conductors are
+`claude-opus-5-5:high`, an unsuffixed model retains medium). `--research-agent AGENT` or
+`OC_VIEW_RESEARCH_AGENT` selects the investigating quick agent (default `quick-grok47sub-high`, Grok 4.7 at
+high); an unknown name warns and uses the next default, and never refuses. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
@@ -314,8 +342,14 @@ abandoned programs. It protects the unhinted ordinary fallback (or newest usable
 and waits. Durable research/fork APs, marker APs and native History are not cache garbage.
 
 **Research.** `--research` implies verbose NOW, with or without a hint; `--no-summary` still wins. A needed build
-uses the same owner, account cadence and sealed writer, with a visible programless `quick-sol61-high` gatherer
-on ordinary `openai/gpt-6.1-sol#high`, never a target Conductor or fake target liveness. A new focus receives the
+uses the same owner, account cadence and sealed writer, with a visible programless quick gatherer. The
+default is `quick-grok47sub-high` (`xai/grok-4.7#high`); `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names
+any registered quick agent, and the model and level come from that agent's file, so a Claude agent starts on
+Claude Code. An unknown name warns and uses the next default. A Grok start that refuses before a session exists
+(quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a refusal after
+the seat exists keeps the one-hour failed-key retry. The displayed account names the investigator's actual
+model. A cached research answer is reused when another agent is chosen: the account key is program, hint and
+mode, not the investigator. `--refresh` rebuilds. The gatherer is never a target Conductor or fake target liveness. A new focus receives the
 last actual full packet, a fresh identities-only inventory and its current focus/context; missing/stale/partial
 coverage is supplemented rather than presumed complete. A same-key research delta gets one prepared changed-AP
 file and normally approves it unchanged with one manifest `file` line; deeper reading and recorded questions to
@@ -335,7 +369,7 @@ append replies use invocation recovery/readback, never blind copying. A caller c
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update` and `notes` fields describe origin, coverage and
 pending/terminal replacement. Named JSON requires `-v` (or research's implied verbose);
@@ -560,7 +594,7 @@ loop. An unreadable/stale bridge, a live process alone or an open page proves no
 - On a notice or an old timer ring, re-read `oc.sh managers --json`. While covering, stop
   **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your
   own task; OpenCode: your own background shell). Let an active sweep finish. On fallback,
-  check programs and both providers' quota **at once**, using the retained last check, then
+  check programs and every subscription's quota (`oc.sh usage`) **at once**, using the retained last check, then
   restore your own cadence under [ap:XLM018], not a fresh blind 45-minute delay. Never
   revive `quota50.py`. Keep Dan's separately requested reminders and any deliberately
   requested faster stall loop; that loop stays under its own owner.

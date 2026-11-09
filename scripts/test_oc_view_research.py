@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -101,8 +102,10 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     baseline = tmp_path / "selected-baseline.txt"
     launches, waits, usage = fake_native(monkeypatch, wf, f"file {baseline}\n", waits=(2, 2, 0), allocation_check=check)
     result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=progress))
-    assert launches == [{"agent": "quick-sol61-high", "socket": "[ap:GATHER]", "model": "openai/gpt-6.1-sol#high",
-                         "variant": "high", "program": None, "parent_seat": None, "lookup_conductor": False,
+    expected = research.research_launch(research.DEFAULT_RESEARCH_AGENT)
+    assert expected["agent"] == "quick-grok47sub-high" and expected["model"].startswith("xai/grok-4.7")
+    assert launches == [{"agent": expected["agent"], "socket": "[ap:GATHER]", "model": expected["model"],
+                         "variant": expected["variant"], "program": None, "parent_seat": None, "lookup_conductor": False,
                          "map_handles": [], "title": "Boom research · Gapless handoff"}]
     assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
     assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:ANSWER]",
@@ -480,6 +483,93 @@ def test_invalid_manifest_is_readable_and_does_not_invent_default_selection():
     with pytest.raises(research.ResearchError, match="could not be parsed") as failure:
         asyncio.run(research.render_manifest("an-invented-item [ap:SOURCE]"))
     assert failure.value.details["manifest"] == "an-invented-item [ap:SOURCE]"
+
+
+def test_research_agent_choice_uses_flag_then_env_then_grok_and_never_refuses(monkeypatch, capsys):
+    monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
+    assert research.research_agent_choice(None) == research.DEFAULT_RESEARCH_AGENT
+    assert research.research_agent_choice("quick-sol61-high") == "quick-sol61-high"
+    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, "quick-opus55-high")
+    assert research.research_agent_choice(None) == "quick-opus55-high"
+    assert research.research_agent_choice("quick-glm53sub-high") == "quick-glm53sub-high"
+    assert research.research_agent_choice("not-a-quick-agent") == "quick-opus55-high"
+    assert "not-a-quick-agent" in capsys.readouterr().err
+    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, "also-not-registered")
+    assert research.research_agent_choice(None) == research.DEFAULT_RESEARCH_AGENT
+    assert "also-not-registered" in capsys.readouterr().err
+    assert research.research_launch("quick-sol61-high")["model"].startswith("openai/gpt-6.1-sol")
+    assert research.research_launch("quick-opus55-high")["model"].startswith("anthropic/")
+
+
+def test_named_research_agent_is_the_seat_that_starts(tmp_path, monkeypatch):
+    wf = FakeWF()
+    launches, _, _ = fake_native(monkeypatch, wf, f"file {tmp_path / 'selected-baseline.txt'}\n")
+    run = run_record(tmp_path, researchAgent="quick-sol61-high")
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert launches[0]["agent"] == "quick-sol61-high"
+    assert launches[0]["model"].startswith("openai/gpt-6.1-sol")
+    assert result["investigator"]["agent"] == "quick-sol61-high"
+    assert result["investigator"]["fallback"] is False
+    assert "gpt-6.1-sol" in result["investigator"]["model"]
+
+
+def test_grok_start_refusal_falls_back_once_to_glm_and_not_to_gpt(tmp_path, monkeypatch, capsys):
+    wf = FakeWF()
+    launches = []
+
+    def start(**kwargs):
+        launches.append(kwargs)
+        if kwargs["agent"] == research.DEFAULT_RESEARCH_AGENT:
+            raise SystemExit("creating the quick session → 429: weekly pool exhausted")
+        print(f"⚡ QUICK WORKER ses_GLM_FALLBACK · {kwargs['agent']}", flush=True)
+        output_manifest(wf.prompt).write_text(f"file {tmp_path / 'selected-baseline.txt'}\n", encoding="utf-8")
+        return "ses_GLM_FALLBACK"
+
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    monkeypatch.setattr(research.seat, "wait_any", lambda sid, max_s: 0)
+    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {
+        "gatherer": {"sessionId": sid, "status": "available", "model": "zai-coding-plan/glm-5.3", "effort": "high",
+                     "input": 1, "output": 1, "reasoning": 0, "cache_read": 0, "cache_write": 0, "cost": 0},
+        "helpers": []})
+    result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
+    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.GROK_START_FALLBACK]
+    assert launches[1]["model"].startswith("zai-coding-plan/glm-5.3")
+    assert not any("gpt-6.1-sol" in item["model"] or item["agent"].startswith("quick-sol") for item in launches)
+    assert result["investigator"]["agent"] == research.GROK_START_FALLBACK
+    assert result["investigator"]["fallback"] is True
+    assert result["investigator"]["requested"] == research.DEFAULT_RESEARCH_AGENT
+    assert "fell back once" in research.investigator_line(result["investigator"])
+    assert "429" in capsys.readouterr().err
+
+
+def test_grok_refusal_after_a_session_exists_does_not_start_a_second_seat(tmp_path, monkeypatch):
+    wf = FakeWF()
+    launches = []
+
+    def start(**kwargs):
+        launches.append(kwargs["agent"])
+        print("⚡ QUICK WORKER ses_ALLOCATED · quick-grok47sub-high", flush=True)
+        raise SystemExit("creating the quick session → 429: too late, the seat exists")
+
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    with pytest.raises(research.ResearchError, match="429") as failure:
+        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=lambda **kw: None))
+    assert launches == [research.DEFAULT_RESEARCH_AGENT]
+    assert failure.value.details["sessionId"] == "ses_ALLOCATED"
+
+
+def test_non_grok_start_refusal_does_not_fall_back(tmp_path, monkeypatch):
+    wf = FakeWF()
+    launches = []
+
+    def start(**kwargs):
+        launches.append(kwargs["agent"])
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    with pytest.raises(research.ResearchError, match="connection refused"):
+        asyncio.run(research.gather_research(run_record(tmp_path, researchAgent="quick-opus55-high"), source_bundle(), wf=wf))
+    assert launches == ["quick-opus55-high"]
 
 
 def test_packet_reuse_and_useful_supplement_have_distinct_gathering_actions(tmp_path):

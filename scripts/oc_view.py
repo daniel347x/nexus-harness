@@ -31,12 +31,14 @@ Usage:
     oc.sh view -v                               # NOW, rich: per running/needs-you program the 📇 card, the current
                                                 #   Conductor's newest five messages + latest tool call, the previous
                                                 #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
-                                                #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --all)
+                                                #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --research-agent AGENT, --all)
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
     oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
     oc.sh view "[ap:PROG]" -v --hint-file hint.txt  # same focus from UTF-8 text; - reads stdin
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
     oc.sh view "[ap:PROG]" --research             # visible research behind the same immediate account view
+                                                 #   investigator: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
+                                                 #   else quick-grok47sub-high (Grok 4.7); an unknown name warns and uses the default
                                                 #   A Manager's FORK BOOM runs this from a fork of its conversation:
                                                 #   the hint is Dan's or implied by the discussion, inline or a file,
                                                 #   one boom or several; wait on a pending socket, rerun without
@@ -1463,7 +1465,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Routes existing selectors and hints plus NOW research and deliberate background rebuild; research implies verbose while no-summary wins and named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors and hints plus NOW research and deliberate background rebuild; research implies verbose while no-summary wins, --research-agent chooses the investigator, and named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account/research options without changing classic selectors."""
@@ -1484,6 +1486,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary")
     ap.add_argument("--research", action="store_true",
                     help="imply verbose NOW: investigate with a visible programless research seat, then the same sealed writer; known account now, researched replacement later; a hit starts no agent")
+    ap.add_argument("--research-agent", metavar="AGENT", default=None,
+                    help="--research: the investigating quick agent (default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-high); an unknown name warns and uses the default")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
     hints = ap.add_mutually_exclusive_group()
@@ -1547,6 +1551,7 @@ def main(argv: list[str] | None = None) -> None:
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
+                                          ("--research-agent", args.research_agent),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
                                           ("--research", args.research), ("--refresh", args.refresh)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
@@ -1568,7 +1573,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --hint, --hint-file, --research, --refresh and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --research, --refresh and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

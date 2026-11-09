@@ -11,6 +11,16 @@ import oc_usage
 
 NOW = 1_792_200_000.0
 
+
+@pytest.fixture(autouse=True)
+def empty_subscription_registry(monkeypatch, tmp_path):
+    """CLI legacy-shape tests never discover Dan's real accounts or readers."""
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+
+
 CLAUDE_PAYLOAD = {
     "seven_day": {"utilization": 53.0, "resets_at": "2026-10-18T21:00:00+00:00"},
     "seven_day_opus": None,
@@ -650,6 +660,7 @@ def test_usage_account_cli_is_claude_only_and_keeps_the_json_keys(monkeypatch, c
     reading = {"ok": True, "plan": "max", "windows": [{"label": "weekly", "percent": 41, "resets_at": NOW}],
                "account": {"label": "work", "epoch": 3, "identity": "w" * 64}}
     monkeypatch.setattr(oc_usage, "account_usage", lambda label: (reading, None))
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("--account must not read ChatGPT"))
     assert oc_usage.main(["--account", "work", "--json", "--refresh-codex"]) == 0
     data = json.loads(capsys.readouterr().out)
@@ -661,6 +672,7 @@ def test_usage_account_cli_prints_one_claude_line_and_fails_clearly(monkeypatch,
     reading = {"ok": False, "error": "❌ cannot read the work Claude account: not enrolled",
                "account": {"label": "work", "epoch": None, "identity": None}}
     monkeypatch.setattr(oc_usage, "account_usage", lambda label: (reading, None))
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("--account must not read ChatGPT"))
     assert oc_usage.main(["--account", "work"]) == 1
     output = capsys.readouterr().out
@@ -885,8 +897,10 @@ def test_plain_usage_uses_the_account_aware_chatgpt_read(monkeypatch, capsys):
     chatgpt = {"ok": True, "plan": "pro", "windows": [], "models": {}, "source": "stub", "notes": [],
                "account": {"label": "work"}}
     monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
     monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("plain usage must resolve the account"))
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {})  # keep this legacy-shape test offline
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["claude"]["ok"] and data["chatgpt"]["account"]["label"] == "work"
@@ -896,6 +910,7 @@ def test_provider_claude_reads_only_claude(monkeypatch, capsys):
     claude = {"ok": True, "plan": "max", "windows": [], "account": {"label": "personal", "epoch": 0,
                                                                     "identity": "p" * 64}}
     monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda *a, **k: pytest.fail("no ChatGPT read"))
     assert oc_usage.main(["--provider", "claude", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)

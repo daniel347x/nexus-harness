@@ -54,8 +54,11 @@ def newest_downloadable(releases: list[dict], asset: str = ASSET) -> str | None:
 
 
 def run(cmd: list[str], timeout: int) -> tuple[int | None, str]:
+    # The systemd user timer runs with a minimal PATH; `claude`, `npm` and `node` live in ~/.local/bin.
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), env.get("PATH", "")])
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return done.returncode, (done.stdout or "") + (done.stderr or "")
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, f"{type(error).__name__}: {error}"

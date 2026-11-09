@@ -234,6 +234,8 @@ class Supervisor:
         self.quota_wake = QuotaWake(host, clock)
         from .watch_coordination import WatchCoordination
         self.watch = WatchCoordination(host, clock)
+        from .conductor_notice import ConductorNotices
+        self.conductor_notices = ConductorNotices(host, clock)
 
     # @beacon[
     #   id=opc@Supervisor.incident,
@@ -676,6 +678,7 @@ class Supervisor:
         now = self.clock()
         self.quota_wake.tick(now)
         self.watch.tick(now)
+        self.conductor_notices.tick(now)
         for session in list(self.host.sessions.values()):
             try:
                 self.observe_silence(session, now)

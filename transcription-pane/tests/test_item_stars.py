@@ -298,6 +298,7 @@ class Store(unittest.TestCase):
         self.assertEqual(self.store.retained_notes(), {})
         self.assertEqual(self.store.retained_noted(), {})
         self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
+        self.assertIn(original['note'], {v['text'] for v in self.store.note_versions(self.key)['versions']})
         self.assertEqual(self.store.star(self.key, self.capture('never recapture')), (expected, 'restored'))
         self.assertEqual(self.captures, 1)
 

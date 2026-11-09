@@ -274,7 +274,7 @@ class ViewSavedRoute(RouteCase):
         view = {'entries': trail('[ap:LINKA1]', '[ap:LINKB2]'), 'cursor': 1, 'note': '', 'device': 'phone'}
         status, written = self.request(SAVED, 'POST', saved({VIEW: view}))
         assert status == 200 and written['entries'] == {VIEW: {**view, 'saved': 1000.0}}
-        assert self.request(SAVED) == (200, written)
+        assert self.request(SAVED) == (200, {k: v for k, v in written.items() if k not in marks.note_saves.RESULT_FIELDS})
         assert self.request(SAVED + '?rev=' + quote(written['revision'], safe=''))[1] == {
             'schemaVersion': 1, 'kind': 'view-saved', 'revision': written['revision'], 'unchanged': True}
         # The note alone changes: saved and device stay (the trail was saved on the phone); noted is stamped.

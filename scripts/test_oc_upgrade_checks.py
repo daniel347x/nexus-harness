@@ -42,7 +42,7 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6/
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01")
+              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -52,7 +52,9 @@ ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/s
               "core/src/session/runner/step.ts", "core/src/session/runner/publish-llm-event.ts",
               "core/src/session/message-updater.ts", "core/src/session/execution.ts", "core/src/bus.ts", "core/src/plugin/host.ts",
               "plugin/src/promise/event.ts", "plugin/src/promise/plugin.ts", "plugin/src/promise/adapter.ts",
-              "ai/src/route/transport/http.ts", "ai/src/protocols/openai-freeform.ts", "core/src/mcp/connection.ts")
+              "ai/src/route/transport/http.ts", "ai/src/protocols/openai-freeform.ts", "core/src/mcp/connection.ts",
+              "core/src/job.ts", "core/src/job/list.ts", "core/src/shell/result.ts", "core/src/session/sql.ts",
+              "protocol/src/groups/job.ts")
 
 # Minimal witnesses for the pre-existing (pre-§9) checks, so a bash-level green run exercises the real script.
 PREEXISTING_WITNESSES = {
@@ -105,7 +107,7 @@ def failure_count(output: str) -> int:
 def row_marks(output: str) -> dict:
     marks = {}
     for line in output.splitlines():
-        match = re.match(r"^  ([✅❌]) (UP-\d\d|WR-01) ", line)
+        match = re.match(r"^  ([✅❌]) (UP-\d\d|WR-\d\d) ", line)
         if match:
             marks[match.group(2)] = match.group(1)
     return marks
@@ -683,6 +685,23 @@ def test_restart_contract_change_fails_check_at_bash_exit4(tmp_path, rel, old, n
     assert result.returncode == 4, result.stdout + result.stderr
     assert row_marks(result.stdout)['WR-01'] == '❌', result.stdout
     assert rel in result.stdout
+
+
+@pytest.mark.parametrize('rel,old,new', [
+    ('core/src/session/execution/restart.ts', 'resume: false', 'resume: true'),
+    ('core/src/session/execution/restart.ts', '"Command cancelled because the server restarted"', '"Cancelled"'),
+    ('core/src/job.ts', 'if (status !== "cancelled") yield* persistBackground(next)', 'yield* persistBackground(next)'),
+    ('core/src/job/list.ts', 'const status = sameGeneration ? live.info.status : row.status', 'const status = row.status'),
+    ('core/src/shell/result.ts', '<shell id=', '<job id='),
+    ('core/src/session/sql.ts', '"session_inbox"', '"session_queue"'),
+    ('protocol/src/groups/job.ts', '"/api/experimental/job"', '"/api/job"'),
+])
+def test_strand_source_change_fails_wr02(tmp_path, rel, old, new):
+    """WR-02: the records oc_strands reads, and the resume:false gap it covers, are pinned for review."""
+    output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
+    assert row_marks(output)['WR-02'] == '❌', output
+    assert rel in output
+
 
 def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
     home = fake_home(tmp_path)

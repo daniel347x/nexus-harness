@@ -66,3 +66,30 @@ def _no_live_quota_usage(monkeypatch):
     """Admission tests inject entitlement, never read a real account's OAuth endpoint/cache."""
     import oc_backend
     monkeypatch.setattr(oc_backend, "_quota_usage", lambda account, now: {"ok": False})
+
+
+@pytest.fixture(autouse=True)
+def _no_live_workflowy_daemon(monkeypatch):
+    """The default Workflowy clients find the LIVE daemon by themselves (the broker token file, OpenCode's MCP config);
+    the host's stdlib publisher can now use them. A test reaches only the daemon it names in WORKFLOWY_MCP_URL (or by
+    patching _mcp_url); anything else fails at once, before a connection: never a live read or write, never a hang."""
+    import os
+    import oc_common
+    import oc_view
+    def fixture_only():
+        url = os.environ.get("WORKFLOWY_MCP_URL")
+        if not url:
+            raise RuntimeError("tests never reach the live Workflowy daemon: set WORKFLOWY_MCP_URL to a fixture")
+        return url
+    monkeypatch.setattr(oc_view, "_mcp_url", fixture_only)
+    monkeypatch.setattr(oc_common, "_mcp_url", fixture_only)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_conductor_resolution(monkeypatch):
+    """The host's default current-Conductor resolver reads live Workflowy and OpenCode (a post-switch Conductor
+    notice, a report's route). Tests inject their own; one that reaches the default here fails as unresolved."""
+    from claude_headless import observer_recovery
+    async def refuse(program):
+        raise RuntimeError("tests inject the current-Conductor resolver; the live one is never called")
+    monkeypatch.setattr(observer_recovery, "resolve_current_conductor", refuse)

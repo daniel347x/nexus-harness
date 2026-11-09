@@ -151,7 +151,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history shared Recent roots and saved views and the name-first header with navigation Recent/Saved menu and maximize. Saved doors pick Saved for this opening without changing the remembered All/Saved switch. Phone Recent-root notes use the same Edit Note window and keyboard-at-end as saved-view notes through startNote; the desktop inline box keeps newer input across queued Save ACKs through the same saveNote writer. Names/descriptions retain their 256-character middle cuts and cards grow around whole Markdown notes. Navigation source/pop-up depth metadata and ordered saves stay shared.,
+    //   comment=Owns View's inner history shared Recent roots saved views and name-first header. Saved note callers send text only while intentional trail saves and Undo carry whole:true through the same kind; no editor or retry owner changes. Saved doors keep their opening-only mode; Recent-root editors retain queued ACK settlement and cards keep whole Markdown notes with 256-character name/description cuts.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -474,7 +474,7 @@ const opcViewHistory = (() => {
       if (!editing) return false;
       if (editing.saved) {
         const vkey = savedKey(editing.key), now = saved?.get(vkey);
-        const ok = now ? await saved.set(vkey, {...now, note: editing.text.slice(0, SAVED_NOTE_MAX)}) : false;
+        const ok = now ? await saved.set(vkey, {text: editing.text.slice(0, SAVED_NOTE_MAX)}) : false;
         if (ok && outer.editing === editing) outer.editing = null;
         paintPanel(!!ok); return !!ok;
       }
@@ -546,7 +546,7 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewSavedStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A ★ on a Recent-roots card: unlit, saves a frozen copy (view-saved, keyed view:‹root key›) of that root's whole inner history and cursor (the root on screen from this page's own history, any other from Recent roots' copy read without a visit) with the card's note copied once; lit, unstars it with a ten-second Undo (unstarSaved, undoUnstar) that writes the copy back whole.,
+    //   comment=A ★ explicitly saves a whole frozen copy through the existing view-saved kind; note-only writes carry text instead so they cannot replace a newer trail. Lit stars unstar with the existing ten-second Undo whose whole-copy intent is explicit too.,
     // ]
     async function starRoot(key) {
       if (!savedOn() || views.busy.has(key)) return false;
@@ -556,7 +556,7 @@ const opcViewHistory = (() => {
       try {
         const trail = await trailOf(card);
         if (!trail) { outer.note = 'That root could not be read back to save it; open it, then ★ Save this view in ⋯.'; return false; }
-        return await saved.set(savedKey(key), {...trail, note: card.note || '', ...(device ? {device} : {})});
+        return await saved.set(savedKey(key), {...trail, note: card.note || '', ...(device ? {device} : {}), whole: true});
       } finally { views.busy.delete(key); paintPanel(); }
     }
     // ⋯ → ★ Save this view, or ↻ Save again (⋯, or the saved card of the root on screen): from where you are now. A first
@@ -566,7 +566,7 @@ const opcViewHistory = (() => {
       if (!savedOn() || !key || !snap) return Promise.resolve(false);
       const had = saved.get(savedKey(key)), listed = outer.list.find(c => c.key === key);
       const value = {...(had || {note: listed?.note || ''}), entries: snap.entries, cursor: snap.cursor, ...(device ? {device} : {})};
-      return saved.set(savedKey(key), value).then(ok => {
+      return saved.set(savedKey(key), {...value, whole: true}).then(ok => {
         if (ok) note?.(had ? 'Saved again: this view now keeps where you are.' : 'Saved: this view stays in Recent roots → ★ Saved until you unstar it.');
         return ok;
       });
@@ -582,7 +582,7 @@ const opcViewHistory = (() => {
     function undoUnstar() {
       const undo = views.undo; if (!undo) return Promise.resolve(false);
       views.undo = null; clearTimeout(views.undoTimer); paintUndo();
-      return saved.set(undo.key, undo.value);  // the copy back whole: its trail, note and times
+      return saved.set(undo.key, {...undo.value, whole: true});  // explicit whole Undo: trail, note and times
     }
     // Unstarred · Undo, above the list for ten seconds.
     function paintUndo() {
@@ -614,7 +614,7 @@ const opcViewHistory = (() => {
       if (ed?.open) {
         const t = rootText(savedCard(key, value)?.root || {handle: key}, false);
         return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey,
-          save: text => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved'); return saved.set(vkey, {...now, note: text}); }});
+          save: text => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved'); return saved.set(vkey, {text}); }});
       }
       outer.editing = {key, text: value.note || '', saved: true}; paintPanel(true);
       const area = $('roots-list')?.querySelector?.('textarea');

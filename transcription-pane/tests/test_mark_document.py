@@ -103,6 +103,19 @@ class MarkDocumentStore(unittest.TestCase):
             self.store.write({'view:node:ap:OTHER1': {'n': 2}, KEY: {'n': 'x'}}, stamped)
         assert self.store.path.read_bytes() == before
 
+    def test_direct_document_write_cannot_bypass_saved_note_adapter(self):
+        kind = marks.ViewSavedKind(self.store)
+        first = self.store.write({KEY: {'entries': [{'handle': '[ap:ROOT01]', 'how': 'node'}],
+                                      'cursor': 0, 'note': 'opened words', 'device': 'phone'}}, kind.check)
+        cached = first['entries'][KEY]
+        self.clock.now = 2000.0
+        later = self.store.write({KEY: {**cached, 'entries': cached['entries'] + [{'handle': '[ap:LATER1]'}],
+                                       'cursor': 1, 'note': 'later words', 'device': 'desktop', 'whole': True}}, kind.check)
+        self.clock.now = 3000.0
+        saved = self.store.write({KEY: {**cached, 'note': 'captured note'}}, kind.check)
+        assert saved['entries'][KEY] == {**later['entries'][KEY], 'note': 'captured note', 'noted': 3000.0}
+        assert {'opened words', 'later words', 'captured note'} <= {v['text'] for v in kind.note_versions(KEY)['versions']}
+
     def test_entries_the_kind_refuses_are_dropped_on_read(self):
         self.store.path.parent.mkdir(parents=True)
         self.store.path.write_text(json.dumps({'schemaVersion': 1, 'kind': 'view-saved',

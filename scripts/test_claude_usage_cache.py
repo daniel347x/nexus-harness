@@ -13,6 +13,16 @@ import pytest
 import oc_usage as usage
 
 NOW = 1792909000.0
+
+
+@pytest.fixture(autouse=True)
+def empty_subscription_registry(monkeypatch, tmp_path):
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+
+
 PAYLOAD = {"seven_day": {"utilization": 12, "resets_at": NOW + 86400}}
 BANKED = {"cedar_ember": {"eligible": False, "ineligible_reason": "no_grant", "grants": []}}
 
@@ -207,6 +217,7 @@ def test_manual_cli_forwards_force_and_never_reads_chatgpt_for_a_named_claude(mo
     seen = []
     monkeypatch.setattr(usage, "account_usage", lambda label, **kw: seen.append((label, kw)) or
                         ({"ok": False, "rate_limited": True, "retry_at": NOW + 500}, None))
+    monkeypatch.setattr(usage, "claude_account_census", lambda *a, **k: [])
     monkeypatch.setattr(usage, "chatgpt_account_usage", lambda **kw: pytest.fail("Claude-only"))
     assert usage.main(["--account", "work", "--refresh", "--json"]) == 1
     assert seen == [("work", {"force": True, "renew": True})]
@@ -480,5 +491,6 @@ def test_provider_backoff_prevents_even_a_deliberate_native_renewal(tmp_path, mo
 def test_refresh_only_cli_is_a_nonrenewing_force_read(monkeypatch, capsys):
     seen = []
     monkeypatch.setattr(usage, 'account_usage', lambda label, **kw: seen.append((label, kw)) or ({'ok': True}, None))
+    monkeypatch.setattr(usage, 'claude_account_census', lambda *a, **k: [])
     assert usage.main(['--account', 'work', '--refresh-only', '--json']) == 0
     assert seen == [('work', {'force': True})]

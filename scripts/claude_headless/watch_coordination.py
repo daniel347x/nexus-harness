@@ -332,7 +332,7 @@ class WatchCoordination:
                        'self-started quota timers (Claude TaskStop, OpenCode your own background shell). Let a sweep '
                        'already in progress finish; do not arm a duplicate recurring loop.' if value['covering'] else
                        'No selected watch has confirmed current coverage. Re-read current coverage, check programs '
-                       'and both providers quota NOW, and restore your own check-in and quota cadence while needed. '
+                       'and the quota of every subscription (oc.sh usage) NOW, and restore your own check-in and quota cadence while needed. '
                        'Use the retained last check below, not a fresh 45-minute delay. Never revive quota50.py.')
         return (f"WATCH COVERAGE NOTICE — factual coordination, not Dan and not a continuation of an old turn.\n"
                 f"Revision {value['revision']}; selected {value.get('selected')}; health {value['health']}. "

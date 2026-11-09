@@ -209,6 +209,8 @@ def summary_wire(result: dict | None) -> dict:
         out["live"] = live
     if "update" in result:
         out["update"] = update_wire(result["update"], json_mode=bool(result.get("_json")))
+    if isinstance(result.get("investigator"), dict):
+        out["investigator"] = result["investigator"]
     return out
 
 
@@ -232,6 +234,10 @@ def summary_lines(result: dict) -> list[str]:
     else:
         how = f"cached from {clock(result['at'] * 1000)}" if result.get("cached") and result.get("at") else f"{result.get('seconds')} s"
         lines.append(f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · {_tokens(result.get('usage') or {})}")
+        from oc_view_research import investigator_line
+        investigated = investigator_line(result.get("investigator"))
+        if investigated:
+            lines.append("   " + investigated)
         lines.extend("   " + line for line in (result.get("text") or "").split("\n"))
     for note in result.get("notes") or []:
         lines.append("   (" + note + ")")
@@ -269,18 +275,23 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner for ordinary and research modes.,
+#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner for ordinary and research modes, and one resolved research investigator is passed through for the whole call.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, research=False,
-                   refresh=False, json_mode=False) -> dict:
+                   refresh=False, json_mode=False, research_agent=None) -> dict:
     """No full source reads, prepared files, gatherer or sealed call runs on this foreground path."""
     from oc_view_run import observe
     model, effort = model_choice(model)
+    agent = None
+    if research:
+        from oc_view_research import research_agent_choice
+        agent = research_agent_choice(research_agent)
     out = {}
     for row in rows:
         try:
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
-                                      mode="research" if research else "summary", refresh=refresh, json_mode=json_mode)
+                                      mode="research" if research else "summary", refresh=refresh, json_mode=json_mode,
+                                      research_agent=agent)
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

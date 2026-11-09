@@ -161,10 +161,10 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work.,
+#   comment=Claims or joins one local detached run per requested account and writer configuration; the research investigator is stored on the run and does not split that configuration; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
-            json_mode=False, now=None, start=None, check_unknown=False):
+            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None):
     """Only claims and small receipts here; expensive observation and admission belong to the owner."""
     from oc_view_cache import choose_action
     now = time.time() if now is None else now
@@ -223,6 +223,7 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                "reason": action.get("reason"), "refresh": bool(refresh), "state": "launching", "row": row,
                "startedAt": now, "finishedAt": None, "result": None, "markers": [], "sessionId": None,
                "usage": {}, "error": None, "nextAutomaticAt": None, "json": json_mode,
+               "researchAgent": research_agent,
                "previousAt": ((entry or {}).get("account") or {}).get("at")}
         from oc_doorbell import nearest_runtime
         run["callerRuntime"] = nearest_runtime(os.environ)
@@ -268,10 +269,10 @@ def _packet_metadata(cache):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Serves the requested or labelled program fallback account and response-time native messages before quota; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
+#   comment=Serves the requested or labelled program fallback account and response-time native messages before quota, copying a stored investigator onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-            cache=None, now=None, probe=None, start=None, live_reader=None, marker=None):
+            cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None):
     """Foreground account observation. No gathering, research agent or writer is called here."""
     from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint
     from oc_view_story import recent_messages
@@ -292,7 +293,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
              "purposeChanged": purpose_changed or (probe or {}).get("purposeChanged", False)}
     run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
                   refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
-                  check_unknown=probe.get("changed") is None)
+                  check_unknown=probe.get("changed") is None, research_agent=research_agent)
     # Start ordinary work first. Optional text notification is never its dependency.
     if not json_mode and mode == "summary" and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
         try:
@@ -312,6 +313,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         result["text"] = (label + "\n\n" if label else "") + account["text"]
         if live.get("text"):
             result["text"] += "\n\n" + live["text"]
+        if isinstance((displayed or {}).get("investigator"), dict):
+            result["investigator"] = displayed["investigator"]
     else:
         failed = run and run.get("state") == "failed"
         quota = bool(((requested or {}).get("attempt") or {}).get("quotaRefused"))
@@ -512,16 +515,20 @@ def _save_run(cache, run, **changes):
 #   id=oc-view-run@publish_answer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Publishes exact LF answer bytes under a persisted canonical invocation key; re-entry confirms by readback or recovers the original append without a duplicate write.,
+#   comment=Publishes exact LF answer bytes under a persisted canonical invocation key, naming the investigator's actual model when research recorded one; re-entry confirms by readback or recovers the original append without a duplicate write.,
 # ]
 async def publish_answer(cache, run, account, *, wf):
     """Exact append with a canonical key; re-entry reads back or recovers, never duplicates."""
     from workflowy_invocation import mint_invocation_id
     scratch = Path(run["scratch"])
     output = scratch / "answer.txt"
-    payload = (f"## Boom account · {run['runId']}\n\n"
-               f"Written by {account.get('model')}:{account.get('effort')} · generated at {account.get('at')} · "
-               f"account {account.get('account') or 'unknown'}\n\n" + account["text"] + "\n")
+    from oc_view_research import investigator_line
+    investigated = investigator_line(run.get("investigator"))
+    header = (f"Written by {account.get('model')}:{account.get('effort')} · generated at {account.get('at')} · "
+              f"account {account.get('account') or 'unknown'}")
+    if investigated:
+        header += "\n" + investigated
+    payload = f"## Boom account · {run['runId']}\n\n{header}\n\n" + account["text"] + "\n"
     output.write_text(payload.replace("\r\n", "\n").replace("\r", "\n"), encoding="utf-8", newline="\n")
     expected = output.read_text(encoding="utf-8")
     if run.get("answerAcknowledged"):
@@ -558,6 +565,7 @@ def _entry_after(run, previous, account, bundle):
             "lastFullAt": previous.get("lastFullAt") if delta and previous else account["at"],
             "deltaCount": int((previous or {}).get("deltaCount") or 0) + 1 if delta else 0,
             "cardPurpose": _purpose((run.get("row") or {}).get("card")),
+            **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
             "attempt": {"state": "ready", "at": account["at"], "runId": run["runId"], "nextAutomaticAt": None, "error": None},
             "lastUse": time.time(), **({"compactText": (previous or {}).get("compactText")} if run["mode"] == "summary" and run.get("hint") is None else {})}
 
@@ -812,7 +820,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 if orientation and orientation in selected.get("text", ""):
                     orientation = ""
                 bundle = {**bundle, **selected, "cut": cut, "orientation": orientation, "history": "", "overlays": ""}
-                _save_run(cache, run, usage=selected.get("usage") or {}, sessionId=selected.get("sessionId") or run.get("sessionId"))
+                _save_run(cache, run, usage=selected.get("usage") or {},
+                          sessionId=selected.get("sessionId") or run.get("sessionId"),
+                          investigator=selected.get("investigator") or run.get("investigator"))
             # Native messages are current context, not a generation trigger.
             # Refresh them after preparation/research using the gathered registry,
             # without rewriting files an active gatherer may still be reading.
