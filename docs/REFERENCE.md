@@ -36,6 +36,13 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 - **Subscription quota:** `bash scripts/oc.sh usage` prints Claude Max and ChatGPT, then Kimi Code's five-hour/monthly
   windows and z.ai's five-hour/weekly credit windows. Use `--provider kimi` or `--provider zai` for one; `--json`
   adds `kimi` and `zai` readings without changing the existing keys. Both use the active OpenCode credential in memory.
+- **Grok subscription quota:** plain `bash scripts/oc.sh usage` also shows Grok's account-wide weekly pool,
+  or focus it with `--provider grok`; `--json` adds the normalized `grok` reading. The meter uses whole points,
+  rounded up, and resets at the billing period end. At 100% Grok refuses (overage off); no overage balance is shown.
+  The reader uses the active xAI subscription OAuth, not the metered API key. When that key is active, the sole
+  saved subscription is still readable and marked inactive. Expired or rejected tokens show an auth-needed or
+  stale reading: OpenCode refreshes it on its next Grok call. Usage never refreshes or activates a credential
+  and never makes a model call. This replaces the scratch `grok-sub/grok_check.py billing` reader.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.
