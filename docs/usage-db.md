@@ -25,7 +25,15 @@ duplicates a call. A build's `--program` is a recorded focus, not an ingestion
 exclusion: the shared ledger stays complete; `report --program` selects it.
 `--since` accepts durations such as `48h` or an ISO timestamp with a timezone;
 `--until` is exclusive and defaults to now. A narrower build never deletes older
-data. Native transcript cursors and the OpenAI tap's byte offset are durable.
+data.
+
+`usage_db report` takes the same window flags. `--program`, `--role`, `--model`,
+`--level`, `--provider` and `--account` select the rows; `--hours-per-week`
+(default 168) is the workload target for seats-per-quota figures;
+`--weekly-glm-credits` (default 140,000, the GLM Coding Plan Max week) is the
+allotment the GLM Flash seat budgets are drawn against; `--summary` omits the
+full matrix from Markdown (JSON always keeps it); `--json` prints the structured
+report; `--output PATH` writes either form to a file instead of stdout. Native transcript cursors and the OpenAI tap's byte offset are durable.
 OpenCode uses its creation-time index, revisits unsettled calls, and extracts
 scalar usage and tool names in SQL before Python receives any row.
 

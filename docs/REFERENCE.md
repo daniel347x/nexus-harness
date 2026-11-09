@@ -699,7 +699,9 @@ and records the subscription meters. Normal success is quiet; `--json` prints
 the build receipt. `usage_db report` gives program × seat type × model × thinking
 level statistics, a by-phase cut, cache-read distributions, drain per seat hour and conditional
 GLM Flash seat budgets. Each build also stamps `phase` and `activity`. `usage_db phases` restamps every loaded call. `--program`, `--role`, `--model`, `--level`, `--provider`
-and `--account` select the report; `--hours-per-week` selects the workload target.
+and `--account` select the report; `--hours-per-week` selects the workload target,
+`--weekly-glm-credits` the GLM week the Flash budgets use (default 140,000),
+`--summary` drops the full matrix from Markdown and `--output PATH` writes to a file.
 `usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db timers --install` (once per machine) keeps it filled and backed up: a
