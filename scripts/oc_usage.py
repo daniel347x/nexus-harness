@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""oc_usage.py — how much of each subscription is left: Claude Max (incl. Fable's own weekly limit) and the ChatGPT plan.
+"""oc_usage.py — subscription quota: Claude Max, ChatGPT, Kimi Code and the z.ai GLM Coding Plan.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
     bash …/oc.sh usage --json
     bash …/oc.sh usage --account work     # that Claude account explicitly, selected or not (Claude only)
     bash …/oc.sh usage --provider chatgpt --account work --json    # one configured ChatGPT/Codex account
     bash …/oc.sh usage --provider chatgpt --list-accounts [--json] # configured entries + live active OpenCode account
+    bash …/oc.sh usage --provider kimi [--json]                     # Kimi Code subscription quota
+    bash …/oc.sh usage --provider zai [--json]                      # z.ai GLM Coding Plan quota
 
-Spends no model quota on either side:
+Spends no model quota on any provider:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
     Code's own OAuth token from the SELECTED account's login folder (~/.claude for the default account, or the
     account's own CLAUDE_CONFIG_DIR) → weekly (all models) and every model-scoped weekly limit (Fable today). Every
@@ -49,11 +51,27 @@ Spends no model quota on either side:
     [--json]` shows the configured entries and OpenCode's live active ID/label without reading quota (never a
     credential value). Active state comes from the secret-free public GET /api/integration list — its first credential
     connection is the CLI's own "(active)" account — and is a configured binding, not a cryptographic identity proof.
+  • Kimi Code: GET https://api.kimi.ai/coding/v1/usages with the active `kimi-code-plan-global` OpenCode API key,
+    Bearer auth, JSON Accept and an honest NEXUS-Harness User-Agent (Python's default urllib identity is Cloudflare-
+    blocked). Ratio-only 5-hour, optional weekly and monthly windows use the percent unit (limit 100), never invented
+    token/request counts; the Extra Usage wallet is a separate balance. The old Console-only claim is false: this is
+    the official client's API-key route.
+  • z.ai GLM Coding Plan: GET https://api.z.ai/api/monitor/usage/quota/limit with the active `zai-coding-plan`
+    OpenCode API key as raw Authorization (NO Bearer) and Accept-Language en-US,en. `unit:3, number:5` is the rolling
+    five-hour credit window and `unit:6, number:1` the weekly one; counts are credits, and exact percentages are
+    computed from them when present. An absent first-use reset is unknown, not an error.
+  • The API-key readers share `oc_usage_api.py`: one provider module plus one import registration line here adds a
+    provider. Each resolves its active or `credential_id`-selected saved key through the public integration list and
+    GET /api/credential in memory (never prints the secret response), uses short timeouts, and keeps an identity-keyed
+    0600 last-good/backoff cache under $XDG_STATE_HOME/opencode-companion/api-key-usage/. New providers are read
+    concurrently in the default call; --json adds top-level keys. Readings follow the locked contract [ap:LCTHYT] §3:
+    schemaVersion/id/provider/account/ok/status/source/observed_at/age_seconds/stale/error/retry_at/windows/balances/
+    banked_resets/models/capabilities/provider_data/notes. Null never means zero.
 Every ChatGPT reading names its source and age. On failure the last successful reading is explicitly STALE, never
 treated as current (even across a reset). Cache: $XDG_STATE_HOME/opencode-companion/chatgpt-usage.json, or
 chatgpt-usage-<label>.json per configured account — a cache is never shown under another account. Tokens are never
 printed. Missing/revoked refresh credentials need `codex login`, not routine access-token expiry.
-Exit 0 when at least one provider answered, 1 when neither did; a focused read (`--account`, or `--provider`) is 0
+Exit 0 when at least one provider answered, 1 when none did; a focused read (`--account`, or `--provider`) is 0
 when that reading succeeded and 1 when it did not. Study: [ap:K39RWO].
 """
 
@@ -88,6 +106,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_backend  # the Claude account selector (label/config dir/epoch/identity) and the host frame fallback
 import chatgpt_accounts  # the ChatGPT label → CODEX_HOME/OpenCode-credential registry and the live active-account read
+import oc_usage_api  # the explicit API-key provider registry, credential selection and normalized last-good cache
+# A new API-key provider needs only its own module and one import here; import performs its one registration.
+import oc_usage_kimi  # noqa: F401
+import oc_usage_zai  # noqa: F401
+# Wave-2 registration slots (replace the marker with the import; separate lines keep their merges independent):
+# P5: import oc_usage_grok  # noqa: F401
+# P4: import oc_usage_openrouter  # noqa: F401
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
@@ -138,10 +163,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # never forward credentials to a redirect target
 
 
-def _request_json(url: str, headers: dict, body: dict | None = None) -> Any:
+def _request_json(url: str, headers: dict, body: dict | None = None, timeout: float | None = None) -> Any:
     req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=TIMEOUT) as r:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=TIMEOUT if timeout is None else timeout) as r:
             return json.loads(r.read(2 * 1024 * 1024))
     except urllib.error.HTTPError as e:
         code = ""
@@ -159,8 +184,8 @@ def _request_json(url: str, headers: dict, body: dict | None = None) -> Any:
         raise RuntimeError(f"request failed ({type(e).__name__})") from None
 
 
-def http_json(url: str, headers: dict) -> Any:
-    return _request_json(url, headers)
+def http_json(url: str, headers: dict, timeout: float | None = None) -> Any:
+    return _request_json(url, headers, timeout=timeout)
 
 
 def refresh_codex_token(refresh_token: str) -> dict:
@@ -1148,8 +1173,9 @@ def render_chatgpt_accounts(data: dict) -> list[str]:
     return lines
 
 
-def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None) -> list[str]:
-    """The human lines; `chatgpt=None` renders a Claude-only reading (an explicit --account read)."""
+def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
+           api_readings: dict[str, dict] | None = None) -> list[str]:
+    """The human lines; optional API-key readings append after the unchanged Claude/ChatGPT blocks."""
     lines = []
     if claude is not None:
         if claude.get("ok") or claude.get("stale"):
@@ -1185,6 +1211,8 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None) ->
             lines.append(f"   banked resets   unavailable: {claude['reset_credits_error']}")
     if chatgpt is not None:
         lines.extend(render_chatgpt(chatgpt))
+    for name, reading in (api_readings or {}).items():
+        lines.extend(oc_usage_api.PROVIDERS[name]["render"](reading))
     return lines
 
 
@@ -1209,20 +1237,21 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: --refresh deliberately renews a due Claude login with native zero-turn /context before reading; --refresh-only is the non-renewing force read for automatic callers. Shared endpoint TTLs/backoff and account provenance remain; GPT's independent Codex renewal and OpenCode credentials are untouched.,
+#   comment=Subscription quota CLI: Claude/ChatGPT flags, JSON keys and exit behavior stay compatible while registered API-key providers add focused/default reads and additive JSON keys. --refresh deliberately renews only a due Claude login; --refresh-only is its non-renewing force read. API-key readers share normalized stale/backoff and credential-safe rendering.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
                                  epilog="ChatGPT: each configured account renews only its own Codex OAuth (private atomic "
-                                        "backup); OpenCode credentials are never changed. Do not run Codex login/refresh "
-                                        "concurrently. Failed readings fall back explicitly STALE with age. Active-account "
-                                        "state is OpenCode's public integration list, not a verified provider identity.")
-    ap.add_argument("--provider", choices=("claude", "chatgpt"), metavar="{claude,chatgpt}",
-                    help="read only this provider (default: both); with --account it says which kind of account the "
-                         "label names")
+                                        "backup); OpenCode credentials are never changed. Kimi and z.ai read their active "
+                                        "OpenCode API keys without printing them. Failed readings fall back explicitly "
+                                        "STALE with age. Active-account state is a configured binding, not identity proof.")
+    provider_choices = ("claude", "chatgpt", *oc_usage_api.PROVIDERS)
+    ap.add_argument("--provider", choices=provider_choices, metavar="{" + ",".join(provider_choices) + "}",
+                    help="read only this provider (default: Claude, ChatGPT and every registered API-key provider); "
+                         "with --account it says which kind of account the label names")
     ap.add_argument("--account", metavar="LABEL",
-                    help="read this account explicitly: any enrolled Claude label by default, or with "
-                         "--provider chatgpt a configured ChatGPT account; nothing is selected or switched")
+                    help="read this account explicitly: any enrolled Claude label by default, a configured ChatGPT "
+                         "account with --provider chatgpt, or `main` with --provider kimi/zai; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
@@ -1242,6 +1271,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.refresh_codex:
             ap.error("--list-accounts reads no quota and cannot refresh Codex OAuth")
         return _list_accounts(json_output=args.json)
+    if args.provider in oc_usage_api.PROVIDERS:
+        reading = oc_usage_api.read_provider(args.provider, account=args.account)
+        if args.json:
+            print(json.dumps({"provider": args.provider, "account_requested": args.account,
+                              args.provider: reading}, indent=1))
+        else:
+            print("\n".join(oc_usage_api.PROVIDERS[args.provider]["render"](reading)))
+        return 0 if reading.get("ok") else 1
     if args.provider == "chatgpt":
         reading = chatgpt_account_usage(args.account, force_refresh=args.refresh_codex)
         if args.json:
@@ -1264,12 +1301,14 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(render(claude, None, frame)))
         return 0 if claude.get("ok") else 1
     claude, chatgpt = claude_usage(**claude_options), chatgpt_account_usage(force_refresh=args.refresh_codex)
+    api_readings = oc_usage_api.read_all()
     frame = None if claude.get("ok") else claude_frame_line()
     if args.json:
-        print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}, indent=1))
+        print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame,
+                          **api_readings}, indent=1))
     else:
-        print("\n".join(render(claude, chatgpt, frame)))
-    return 0 if claude.get("ok") or chatgpt.get("ok") else 1
+        print("\n".join(render(claude, chatgpt, frame, api_readings)))
+    return 0 if claude.get("ok") or chatgpt.get("ok") or any(r.get("ok") for r in api_readings.values()) else 1
 
 
 if __name__ == "__main__":
