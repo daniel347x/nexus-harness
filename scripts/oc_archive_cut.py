@@ -606,7 +606,7 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
         kind = ("the program root" if identifier == root_id else "Working notes" if is_working_notes(row, root_id)
                 else "Doctrine pointers" if title(row).startswith("📚 Doctrine pointers") else "a Dock" if row.get("is_dock") else None)
         pieces = finished_pieces(identifier)
-        if kind or len(pieces) >= 2:
+        if kind in ("the program root", "Working notes") or pieces and (kind or len(pieces) >= 2):
             size = sum(program[i]["self_bytes"] for p in pieces for i in members[p])
             warnings.append(f"keep_writable_names_folder: {label(row)} ({kind or 'a folder'}) keeps {len(pieces)} finished "
                             f"pieces ({size_text(size)}) beneath it whole; name living pages one by one, or narrow it "

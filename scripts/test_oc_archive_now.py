@@ -127,6 +127,13 @@ class KeepOverrides(unittest.TestCase):
         self.assertIn("Working notes", folder[0])
         self.assertIn("--narrow-keep " + self.working["uuid"][:8], folder[0])
 
+    def test_a_kept_dock_with_nothing_finished_beneath_it_does_not_warn(self):
+        dock = row(5, "📁 Audit Dock", is_dock=True)
+        plan = A.plan_cut(ROOT, [*self.rows, dock, row(6, "open finding", dock["uuid"])], {}, state([dock["uuid"][:8]]))
+        self.assertFalse([w for w in plan["warnings"] if w.startswith("keep_writable_names_folder")])
+        empty_working = A.plan_cut(ROOT, [self.working], {}, state([self.working["uuid"][:8]]))
+        self.assertTrue([w for w in empty_working["warnings"] if w.startswith("keep_writable_names_folder")])
+
     def test_narrow_keep_judges_children_one_by_one_and_hard_keeps_still_win(self):
         handle = self.working["uuid"][:8]
         plan = A.plan_cut(ROOT, self.rows, {}, state([handle + " Working notes", "[ap:NAMED1]"]), narrow=[handle])
