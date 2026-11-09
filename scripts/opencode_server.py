@@ -449,11 +449,22 @@ def restart_proxy(cfg: dict) -> None:
         raise RuntimeError(f'payload proxy restart failed; see the lifecycle outcome above and {proxy_sh}')
 
 
+def sweep_strands(what: str) -> None:
+    """A config reload and every restart end background shells without waking their idle owners (OpenCode delivers
+    those notices from inside its own process): run the strand sweep once now (oc_strands.after_lifecycle, ~12 s), so
+    a planned operation wakes them at once; its timer covers the rest. Never fails the operation."""
+    try:
+        import oc_strands
+        oc_strands.after_lifecycle(what, out=lambda line: print(line, flush=True))
+    except Exception as e:  # noqa: BLE001
+        print(f'⚠️  Strand sweep after the {what} did not run ({e}); `oc.sh strands --wake` runs it.', flush=True)
+
+
 # @beacon[
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared probe and installer: activate reloads only changed config; warm refuses only running OpenCode Managers then SIGTERMs and awaits exact exit before service start with proxy untouched; default guarded restart and check-only retain their lifecycle.,
+#   comment=Shared probe and installer: activate reloads only changed config; warm refuses only running OpenCode Managers then SIGTERMs and awaits exact exit before service start with proxy untouched; default guarded restart and check-only retain their lifecycle. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
 # ]
 def main() -> int:
     check_only = '--check' in sys.argv[1:]
@@ -497,6 +508,7 @@ def main() -> int:
                 raise RuntimeError(f'Files were installed, but config reload completion was not confirmed: {e}. '
                                    'OpenCode and the proxy were not restarted.') from e
             print('Reloaded OpenCode once: opencode.json changed (POST /api/location/reload).', flush=True)
+            sweep_strands('config reload')
         else:
             print('No reload: opencode.json is unchanged.', flush=True)
         print('Plugins and agent files hot-load automatically; agent updates reach running sessions at their next turn. '
@@ -557,6 +569,7 @@ def main() -> int:
         time.sleep(2)
     for name, st in states.items():
         print(f'  MCP {name}: {st}', flush=True)
+    sweep_strands('warm restart' if warm else 'restart')
     if states.get('workflowy') != 'connected':
         if gate and not gate[3]:
             # The daemon was down before the restart: the restart itself succeeded, and says plainly what is missing.

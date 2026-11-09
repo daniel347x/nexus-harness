@@ -163,6 +163,8 @@ class LifecycleTests(unittest.TestCase):
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))  # unit logic never takes the real lifecycle lock
         self.probe = self.stack.enter_context(patch.object(s, 'probe_candidate_config', return_value=None))
         self.reload = self.stack.enter_context(patch.object(s, 'oc_call', return_value=None, create=True))
+        # Unit logic never sweeps the live service; which paths sweep is asserted below.
+        self.strands = self.stack.enter_context(patch.object(s, 'sweep_strands'))
         # Activation must never enter any of these restart-only owners, even while sessions run.
         self.restart_only = {}
         for name in ('service_pid', 'oc_status', 'workflowy_gate', 'ensure_service_settings', 'restart_proxy'):
@@ -214,12 +216,14 @@ class LifecycleTests(unittest.TestCase):
         self.probe.side_effect, self.reload.side_effect = probe, reload
         self.assertEqual(self.invoke('--activate'), 0)
         self.reload.assert_called_once_with('POST', '/api/location/reload')
+        self.strands.assert_called_once_with('config reload')
         self.assertEqual((self.config / 'opencode.json.bak-prev-sync').read_bytes(), self.old_config)
 
     def test_unchanged_config_never_reloads_even_on_repeated_activation(self):
         self.assertEqual(self.invoke('--activate'), 0)
         self.assertEqual(self.invoke('--activate'), 0)
         self.reload.assert_not_called()
+        self.strands.assert_not_called()
         self.assertFalse((self.config / 'opencode.json.bak-prev-sync').exists())
 
     def test_malformed_config_is_diagnosed_by_probe_and_installs_nothing(self):
@@ -280,6 +284,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(order, ['daemon', 'probe', 'install', 'ensure_service_settings', 'restart_proxy', 'service'])
         self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'restart'])
         self.reload.assert_not_called()
+        self.strands.assert_called_once_with('restart')
 
     def warm_setup(self, sessions):
         self.restart_only['workflowy_gate'].side_effect = lambda cfg: None
@@ -316,6 +321,7 @@ class LifecycleTests(unittest.TestCase):
         self.restart_only['oc_status'].assert_not_called()
         self.restart_only['restart_proxy'].assert_not_called()
         self.reload.assert_not_called()
+        self.strands.assert_called_once_with('warm restart')
 
     def test_manager_check_only_never_probes_or_installs(self):
         self.warm_setup({})
@@ -383,6 +389,13 @@ def test_manager_check_accepts_a_closed_port_but_refuses_a_running_manager_and_s
     with patch.object(s, 'oc_get', side_effect=TimeoutError('scratch timeout')):
         with unittest.TestCase().assertRaises(TimeoutError):
             s.check_running_managers()
+
+
+def test_strand_sweep_failure_never_fails_the_operation(capsys):
+    import oc_strands
+    with patch.object(oc_strands, 'after_lifecycle', side_effect=RuntimeError('scratch')):
+        s.sweep_strands('config reload')
+    assert 'Strand sweep after the config reload did not run (scratch)' in capsys.readouterr().out
 
 
 class RestartQueueTests(unittest.TestCase):

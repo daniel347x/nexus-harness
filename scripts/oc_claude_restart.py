@@ -18,6 +18,8 @@ beyond the pre-stop queue budget. Popups use its service/Manager/notice facts, n
 
 Every argument except --timeout and --interval is passed to claude_restart.sh unchanged. In guarded mode, run it as
 the LAST action of the turn; warm mode has no end-turn wait. Log: /tmp/opencode/oc_claude_restart.log
+
+  oc.sh claude_restart --status ‹ID› | --operations                  # read-only: run in the foreground, never queued
 """
 from __future__ import annotations
 
@@ -39,6 +41,14 @@ def refusal_reason(out: str) -> str:
         if "REFUSED" in line or "refusing" in line:
             return line.split(" dead historical records")[0][:600]
     return (out.strip().splitlines() or ["(no output)"])[-1][:600]
+
+
+def read_only(args) -> bool:
+    """--status ID and --operations only read the retained journal (the engine's read-only modes): they never need
+    the queue, its operation ID or its pop-up; --recover acts and stays queued."""
+    from claude_headless.restart import build_parser
+    parsed, _ = build_parser().parse_known_args(args)
+    return bool(parsed.status or parsed.operations) and not parsed.recover
 
 
 def bind_operation(args):
@@ -203,7 +213,7 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
 #   id=opc@queued_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Validate warm grammar before effects, allocate the request ID before detach and return QUEUED with status/recover; warm never asks the Manager to end its turn; child/recover keep the same mode and journal.,
+#   comment=Validate warm grammar before effects, allocate the request ID before detach and return QUEUED with status/recover; warm never asks the Manager to end its turn; child/recover keep the same mode and journal. Read-only --status/--operations run the engine in the foreground: no queued job, operation ID or pop-up.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -214,6 +224,10 @@ def main() -> int:
     ap.add_argument("--_script", default=str(HERE / "claude_restart.sh"), help=argparse.SUPPRESS)
     ap.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
     a, passthrough = ap.parse_known_args()
+    if not a._worker and read_only(passthrough):
+        # A read must never queue a lifecycle job: once it did, the engine refused the appended --operation-id and
+        # Dan got a "restart failed, outcome unknown" pop-up for a listing (11-08).
+        return subprocess.run(["bash", a._script, *passthrough]).returncode
     request = queue_request(passthrough)
     passthrough, operation_id = bind_operation(passthrough)
     if a._worker:
