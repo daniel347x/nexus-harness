@@ -252,7 +252,104 @@
     globalThis.fetch=realFetch;localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
+  async function runCrossPagePickup(record) {
+    const H = globalThis.ConversationHarness, frames = new Set();
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const assert = (condition, message) => { if (!condition) throw Error(message); };
+    const scenario = async (name, run) => { try { await run(); record('U06 cross-page ' + name, true); } catch (error) { record('U06 cross-page ' + name + ': ' + error.message, false); } finally { for (const actor of [...frames]) actor.remove(); } };
+    let actorId = 0;
+    async function mount(storage, adapterFactory = value => value) {
+      const frame = document.createElement('iframe'); frame.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px'; document.body.append(frame);
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.srcdoc = '<!doctype html><body></body>'; await loaded;
+      const w = frame.contentWindow, d = w.document, id = 'U06 pickup ' + (++actorId), saves = [];
+      const connection = storage.connect(id, change => { const event = new w.Event('storage'); Object.defineProperty(event, 'key', { value: change.key }); w.dispatchEvent(event); });
+      const adapter = adapterFactory(connection);
+      Object.defineProperty(w, 'localStorage', { configurable: true, value: adapter });
+      w.confirm = () => true;
+      w.fetch = () => Promise.reject(Error('inert'));
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+        await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
+      }
+      const E = w.opcNoteEditor;
+      const actor = { frame, w, d, storage, adapter, E, saves,
+        node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
+        open(key, text, save = value => { saves.push(value); return true; }) { return E.open({ title: 'Invented pickup note', key, text, save }); },
+        type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
+        tap(selector) { actor.node(selector).click(); },
+        escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
+        remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
+      frames.add(actor); return actor;
+    }
+    const stale = (storage, key, text, base) => noteRecoveryFixture.entries(storage, key).filter(entry => entry.record.text === text && entry.record.base === base);
+    const S = 'saved note S', T = 'Words dictated before the page went away\n', C = 'Corrected words saved after the reload';
+    await scenario('Save finishes the picked-up draft; the same page and a new page show the saved note, and a quick Save submits it', async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-save', D1 = await mount(storage);
+      D1.open(key, S); D1.type(T); D1.escape();
+      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T && entry.record.base === S);
+      assert(source, 'Escape did not keep exact T over S');
+      D1.remove();
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && /Cancel drops it\./.test(D2.node('.opc-note-restored')?.textContent || ''), 'D2 was not offered exact T');
+      assert(storage.getItem(source.physical) === source.value, 'opening consumed the source');
+      D2.type(C); D2.tap('.opc-note-save'); await sleep(20);
+      assert(D2.saves.at(-1) === C && !D2.E.isOpen(), 'Save did not submit C');
+      assert(!stale(storage, key, T, S).length, 'T over S remained after Save: ' + noteRecoveryFixture.serialized(storage, key));
+      D2.open(key, C);
+      assert(D2.box().value === C && !D2.node('.opc-note-restored'), 'reopen in D2 did not show saved C without a banner');
+      D2.escape();
+      const D3 = await mount(storage); D3.open(key, C);
+      assert(D3.box().value === C && !D3.node('.opc-note-restored'), 'new page D3 did not show saved C');
+      D3.tap('.opc-note-save'); await sleep(20);
+      assert(D3.saves.at(-1) === C && D3.saves.at(-1) !== T, 'a quick Save resubmitted the stale draft');
+      assert(!stale(storage, key, T, S).length, 'T over S returned after D3 Save');
+    });
+    await scenario('Cancel finishes the picked-up draft; the same page and a new page show the saved note', async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-cancel', D1 = await mount(storage);
+      D1.open(key, S); D1.type(T); D1.escape(); D1.remove();
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && /Cancel drops it\./.test(D2.node('.opc-note-restored')?.textContent || ''), 'Cancel pickup was not offered T');
+      D2.tap('.opc-note-cancel'); await sleep(10);
+      assert(!D2.saves.length && !D2.E.isOpen(), 'Cancel saved or stayed open');
+      D2.open(key, S);
+      assert(D2.box().value === S && !D2.node('.opc-note-restored'), 'reopen after Cancel offered T again: ' + D2.box().value);
+      D2.escape();
+      const D3 = await mount(storage); D3.open(key, S);
+      assert(D3.box().value === S && !D3.node('.opc-note-restored'), 'new page after Cancel offered T again: ' + D3.box().value);
+      assert(!stale(storage, key, T, S).length, 'T over S remained after Cancel');
+    });
+    for (const action of ['Save', 'Cancel']) await scenario('a live newer source survives ' + action, async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-live-' + action, D1 = await mount(storage);
+      D1.open(key, S); D1.type(T);
+      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T);
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && storage.getItem(source.physical) === source.value, 'the live copy consumed the source');
+      const T2 = 'Newer source words after the copy\n';
+      D1.type(T2);
+      assert(D1.box().value === T2, 'the source editor lost its newer words before settlement');
+      if (action === 'Save') { D2.type(C); D2.tap('.opc-note-save'); } else D2.tap('.opc-note-cancel');
+      await sleep(20);
+      assert(noteRecoveryFixture.entries(storage, key).some(entry => entry.record.text === T2 && entry.record.base === S), action + ' deleted the newer source tuple');
+      assert(D1.box().value === T2 && D1.E.isOpen(), action + ' cleared the live source editor');
+      if (action === 'Save') assert(D2.saves.at(-1) === C, 'Save submitted the stale draft instead of C');
+    });
+    await scenario('a write at the copied-source deletion boundary survives', async () => {
+      const storage = H.makeStorage(), key = 'session:pickup-boundary', D1 = await mount(storage);
+      D1.open(key, S); D1.type(T);
+      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T);
+      let D2, fired = false;
+      D2 = await mount(storage, adapter => ({ ...adapter, get length() { return adapter.length; }, removeItem(itemKey) {
+        if (!fired && itemKey === source.physical) { fired = true; D1.type('words written at the deletion boundary\n'); }
+        return adapter.removeItem(itemKey);
+      } }));
+      D2.open(key, S); D2.tap('.opc-note-cancel'); await sleep(20);
+      assert(fired, 'source removal did not run');
+      assert(D1.box().value === 'words written at the deletion boundary\n', 'the source editor lost the boundary write');
+      assert(noteRecoveryFixture.entries(storage, key).some(entry => entry.record.text === 'words written at the deletion boundary\n'), 'the boundary write was not stored');
+    });
+  }
   await runOwnedNoteRecovery(record,true);
+  try { await runCrossPagePickup(record); } catch (error) { record('U06 cross-page exception: ' + (error.stack || error.message), false); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();

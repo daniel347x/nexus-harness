@@ -86,11 +86,23 @@
   //   id=opc-pane@settleNoteEdit,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so later input, Save and close/reopen keep working. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
+  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save or Cancel may also finish the exact source version copied into that edit, after its durable tuple with the recovered base is verified; failure keeps the source and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so later input, Save and close/reopen keep working. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
   // ]
   function settleEdit(open, captured = open.edit, settled = open.noteText) {
+    // Explicit Save/Cancel only. Opening, Escape and close do not call this. Failure keeps the copied source.
+    const finished = edits().restore(captured.record.id, { settleCopied: true });
+    const copiedUnverified = finished?.outcome === 'memoryOnly';
+    const noteUnverified = () => {
+      if (!copiedUnverified) return;
+      open.recoveryUnverified = true;
+      if (open.local) open.local.textContent = 'not kept locally';
+    };
     const latest = edits().read(captured.record.id);
-    if (latest?.record.rev !== captured.record.rev) return edits().clear(captured.record.id, captured.witness);
+    if (latest?.record.rev !== captured.record.rev) {
+      const cleared = edits().clear(captured.record.id, captured.witness);
+      noteUnverified();
+      return cleared;
+    }
     const replacement = current && current !== open && current.edit?.record?.id === captured.record.id &&
       current.edit.record.rev === captured.record.rev ? current : null;
     if (replacement) {
@@ -118,6 +130,7 @@
       settledOk = cleared;
     }
     if (replacement?.recovery?.open) paintRecovery(replacement);
+    noteUnverified();
     return settledOk;
   }
   // The existing recovered-text surface, expanded on demand rather than an opening gate. Each version exposes its
@@ -796,7 +809,7 @@
         }
         receipts.delete(captured);
         settleEdit(open, captured, next);
-        if (open.edit?.outcome === 'memoryOnly') notify('Refine & Save · ' + name + ': saved; recovery is not kept locally. This page still holds its full original and any parked result.', { error: false, reopen });
+        if (open.edit?.outcome === 'memoryOnly' || open.recoveryUnverified) notify('Refine & Save · ' + name + ': saved; recovery is not kept locally. This page still holds its full original and any parked result.', { error: false, reopen });
         // The note has landed (the caller's store repainted it): a brief done cue on its row, then nothing.
         mark(key, 'done', run);
         setTimeout(() => { if (statuses.get(key)?.run === run) mark(key, '', run); }, DONE_MS);
@@ -868,7 +881,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one desktop/phone Edit Note window with unchanged caller/context gestures message view length and Delete confirmation. Prefix discovery restores words with their own base; automatic opening non-consumingly copies foreign recovery while explicit Restore can adopt a verified exact version. Durable Undo parked results and all recovery versions use the existing recovery surface without an opening gate. Save/Cancel settle only their edit; Escape keeps complete memory and reports not kept locally honestly. Existing background run refusal and listener retirement remain.,
+  //   comment=Opens the one desktop/phone Edit Note window with unchanged caller/context gestures message view length and Delete confirmation. Prefix discovery restores words with their own base; automatic opening non-consumingly copies foreign recovery while explicit Restore can adopt a verified exact version. Durable Undo parked results and all recovery versions use the existing recovery surface without an opening gate. Save/Cancel settle their edit and may finish the exact copied source version; Escape and close keep an unresolved source. Failed local settlement stays memory-only and does not refuse Save. Existing background run refusal and listener retirement remain.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
@@ -1045,7 +1058,7 @@
     window.removeEventListener('storage', open.onStorage);
     document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
-    if (open.edit?.outcome === 'memoryOnly') notify(open.name + ': not kept locally; this page still holds the complete edit. A reload cannot recover memory-only words.',
+    if (open.edit?.outcome === 'memoryOnly' || open.recoveryUnverified) notify(open.name + ': not kept locally; this page still holds the complete edit. A reload cannot recover memory-only words.',
       { reopen: () => globalThis.opcNoteEditor.open({ ...open.args, afterSave: null }) });
     if (open.edit && open.edit.record.text === open.edit.record.base && open.edit.record.original === null && open.edit.record.parked == null)
       edits().clear(open.edit.record.id, open.edit.witness);

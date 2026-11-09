@@ -4,6 +4,8 @@
  * including when no durable version has ever held them. Replacing that memory tuple keeps those words until a
  * verified recovery owner has them. Moving them into unverified current text, in this record or another, is not that transfer.
  * Total write failure is still not a promise that a reload can recover them.
+ * A non-consuming copy remembers the exact source witness. Explicit settlement may remove only that witness after
+ * the adopter's durable tuple with the recovered base is verified; opening never does.
  * The editor owns UI/jobs; this module alone owns persisted note edits and their memory-only counterparts. */
 (function (root) {
   'use strict';
@@ -24,7 +26,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. Failed persistence or unreadable storage keeps the complete memory record; a never-durable original or parked string is retained in that memory until a verified recovery owner holds those exact words, including when a later write succeeds. Equality with unverified current text, in this record or another, is not that transfer. Clear never treats an unavailable read as verified removal. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A non-consuming copy keeps the exact source witness; explicit settlement may remove only that witness after the adopter's durable tuple with the recovered base is verified. Failed persistence or unreadable storage keeps the complete memory record and the source; a never-durable original or parked string is retained until a verified recovery owner holds those exact words, including when a later write succeeds. Equality with unverified current text, in this record or another, is not that transfer. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -216,16 +218,62 @@
       state.record = next;
       return publish(state);
     }
-    // Automatic reopen copies a foreign recovery without consuming it. An explicit Restore can adopt: complete copy
-    // first, then only that source version. A newer source-tab revision always has a different physical key.
-    function restore(source, { consume = true } = {}) {
+    // Automatic reopen copies a foreign recovery without consuming it, and remembers that exact source witness.
+    // Explicit Restore adopts at once: complete copy first, then only that source version. A later explicit
+    // Save or Cancel may finish the remembered witness the same way, without searching by note key or text.
+    // A newer source-tab revision always has a different physical key and is never that witness.
+    function restore(source, options = {}) {
+      if (options.settleCopied) return settleCopied(typeof source === 'string' ? source : source?.record?.id);
+      const consume = options.consume !== false;
       const entry = typeof source === 'string' ? read().find(e => e.record.id === source) : source;
       if (!valid(entry?.record)) return null;
       const state = live.get(entry.record.id);
       if (state && state.record.owner === owner && state.record.rev === entry.record.rev) return outcome(state);
       const result = begin(entry.record);
-      if (consume && result.outcome === 'kept' && entry.witness) remove(entry.witness);
+      const created = result?.record ? live.get(result.record.id) : null;
+      if (created && entry.witness && created.record.id !== entry.record.id) {
+        created.copiedFrom = {
+          id: entry.record.id, owner: entry.record.owner, rev: entry.record.rev,
+          base: entry.record.base, original: entry.record.original, parked: entry.record.parked ?? null,
+          witness: { key: entry.witness.key, value: entry.witness.value },
+        };
+      }
+      if (consume && result.outcome === 'kept' && entry.witness) {
+        remove(entry.witness);
+        if (created) created.copiedFrom = null;
+      }
       return result;
+    }
+    // Finish the exact source captured when this record was copied. Not a foreign-version search: the witness
+    // was stored on this live state at copy time. Failure keeps that source and does not throw.
+    function settleCopied(id) {
+      const state = live.get(id);
+      const copied = state?.copiedFrom;
+      if (!copied?.witness) return null;
+      const needed = [copied.original, copied.parked].filter(text => text != null);
+      const durableBase = (record, witness) => !!witness && get(witness.key) === witness.value && record?.base === copied.base;
+      const adopterKept = durableBase(state.record, state.kept ? state.witness : null) || stored().some(entry =>
+        entry.record.id === state.record.id && entry.record.owner === owner && durableBase(entry.record, entry.witness));
+      // Protected words must already sit on a verified record other than the source. The source itself is not that owner.
+      const protectedElsewhere = !needed.length || needed.every(text => {
+        for (const other of live.values()) {
+          if (other.record.id === copied.id) continue;
+          if (![other.record.text, other.record.original, other.record.parked].includes(text)) continue;
+          if (other.kept && other.witness && get(other.witness.key) === other.witness.value) return true;
+        }
+        return stored().some(entry => entry.record.id !== copied.id && words(entry.record).includes(text));
+      });
+      if (!adopterKept || !protectedElsewhere || (state.witness && copied.witness.key === state.witness.key)) {
+        return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
+      }
+      const current = get(copied.witness.key);
+      if (current === null) { state.copiedFrom = null; return outcome(state); }
+      if (current !== copied.witness.value) { state.copiedFrom = null; return outcome(state); }
+      if (!remove(copied.witness)) {
+        return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
+      }
+      state.copiedFrom = null;
+      return outcome(state);
     }
     // Explicit settlement/discard removes only the captured version. A unique full original or parked result cannot
     // disappear with it: the editor settles that tuple against the saved/base text and keeps its recovery controls.

@@ -367,6 +367,77 @@ test('U06 unreadable storage after a durable edit keeps its complete memory reco
   assert.equal(recovered[0].outcome, 'memoryOnly');
 });
 
+test('U06 explicit settlement of a non-consuming copy removes only the captured source witness', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B');
+  const source = A.begin(fields('Words dictated before the page went away\n'));
+  const copied = B.restore(source, { consume: false });
+  assert.equal(f.storage.getItem(source.witness.key), source.witness.value, 'opening consumed the source');
+  assert.equal(copied.record.base, 'saved base');
+  assert.equal(copied.record.owner, 'B');
+  const edited = B.transition(copied.record.id, { text: 'Corrected words saved after the reload' });
+  assert.equal(edited.record.base, 'saved base', 'typing replaced the recovered base');
+  const finished = B.restore(edited.record.id, { settleCopied: true });
+  assert.equal(finished.outcome, 'kept');
+  assert.equal(f.storage.getItem(source.witness.key), null, 'the captured source remained an automatic candidate');
+  assert.equal(f.storage.getItem(edited.witness.key), edited.witness.value, 'settlement discarded the adopter');
+  assert.equal(B.restore(edited.record.id, { settleCopied: true }), null, 'a second finish rediscovered a source');
+});
+
+test('U06 explicit settlement leaves a newer source revision and a write at the source deletion boundary', () => {
+  const f = fixture(), adapter = f.storage.connect('B', () => {}), A = f.owner('A'), B = f.owner('B', adapter);
+  const source = A.begin(fields('copied source words'));
+  const copied = B.restore(source, { consume: false });
+  const newer = A.transition(source.record.id, { text: 'newer source words after the copy' });
+  const finished = B.restore(copied.record.id, { settleCopied: true });
+  assert.equal(finished.outcome, 'kept');
+  assert.equal(f.storage.getItem(source.witness.key), null);
+  assert.equal(f.storage.getItem(newer.witness.key), newer.witness.value, 'settlement deleted the newer source revision');
+  const again = A.begin(fields('boundary source words', { key: 'session:boundary' }));
+  const copy = B.restore(again, { consume: false });
+  const remove = adapter.removeItem.bind(adapter);
+  let atBoundary = null, fired = false;
+  adapter.removeItem = key => {
+    if (!fired && key === again.witness.key) {
+      fired = true;
+      atBoundary = A.transition(again.record.id, { text: 'words written at the deletion boundary' });
+    }
+    return remove(key);
+  };
+  B.restore(copy.record.id, { settleCopied: true });
+  assert.equal(fired, true, 'the source removal did not run');
+  assert.equal(f.storage.getItem(atBoundary.witness.key), atBoundary.witness.value, 'the write at the deletion boundary was lost');
+  assert.equal(f.storage.getItem(again.witness.key), null);
+});
+
+test('U06 failed copied-source verification keeps the source and does not throw', () => {
+  const f = fixture(), A = f.owner('A'), source = A.begin(fields('source exact words', { original: 'only full original' }));
+  f.storage.fail();
+  const B = f.owner('B'), copied = B.restore(source, { consume: false });
+  assert.equal(copied.outcome, 'memoryOnly');
+  assert.equal(f.storage.getItem(source.witness.key), source.witness.value);
+  const finished = B.restore(copied.record.id, { settleCopied: true });
+  assert.equal(finished.outcome, 'memoryOnly');
+  assert.equal(finished.sourceKept, true);
+  assert.equal(f.storage.getItem(source.witness.key), source.witness.value, 'failed verification removed the only durable source');
+  f.storage.recover();
+  assert.doesNotThrow(() => B.restore(copied.record.id, { settleCopied: true }));
+});
+
+test('U06 copied-source settlement keeps a sole original on the verified adopter and does not clear a foreign newer key', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B'), C = f.owner('C');
+  const source = A.begin(fields('source current', { original: 'sole full original' }));
+  const foreign = C.begin(fields('foreign newer words'));
+  const copied = B.restore(source, { consume: false });
+  assert.equal(copied.record.original, 'sole full original');
+  const finished = B.restore(copied.record.id, { settleCopied: true });
+  assert.equal(finished.outcome, 'kept');
+  assert.equal(f.storage.getItem(source.witness.key), null);
+  assert.equal(f.storage.getItem(foreign.witness.key), foreign.witness.value, 'settlement cleared an unrelated owner');
+  const held = JSON.parse(f.storage.getItem(copied.witness.key));
+  assert.equal(held.original, 'sole full original');
+  assert.equal(held.base, 'saved base');
+});
+
 test('U06 failed clear read-back is not reported as a successful exact removal', () => {
   const f = fixture(), adapter = f.storage.connect('A', () => {}), get = adapter.getItem;
   let unreadable = false;

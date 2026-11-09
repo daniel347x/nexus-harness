@@ -2687,7 +2687,7 @@ extra index or store. Save, Delete note and Cancel affect only their captured ed
 version survives even a late background acknowledgement. A same-document replacement that reopened this recovery
 before the acknowledgement remains usable when that acknowledgement arrives before its next input: the acknowledgement
 settles only the captured version and cannot disable the replacement. The next open automatically offers unsaved words with their
-**own base**, without consuming another editor's source recovery. **Recovery** shows all discovered versions and exact
+**own base**, without consuming another editor's source recovery. A later page's explicit Save or Cancel finishes exactly that copied source version once its own durable copy still has the recovered base; opening, Escape and closing do not, and a newer source revision stays. **Recovery** shows all discovered versions and exact
 full originals/parked results on demand; explicit Restore copies durably before removing only its exact source version.
 The full pre-Refine/pre-writer original and a valid result parked beside later input remain recoverable with current
 words after reload. Save/Cancel retain unique originals and unresolved parked words; only fully resolved, unreferenced
@@ -5014,6 +5014,7 @@ clearing it) and RA&S's outline on the session row (a dim line for a first note,
  owned recovery adds scheduled two-owner Save/Cancel and exact-delete interleavings, explicit Restore followed by a
  newer source version, legacy own-base restoration, late Save/background acknowledgements after replacement, acknowledgement-before-input after close/reopen, never-durable original and parked replacement through a later successful write, using that never-durable original through Undo or Recovery and correcting it before storage returns, successive Recovery use of the retained original and the other current copy before either correction, pane
  reload and view changes, durable pre-transform originals/parked results, honest quota failure and independent origins.
+ Cross-page Save and Cancel after Escape and page removal, reopen in the same document and a newly mounted document, a live newer source, and a write at the copied-source deletion boundary are in those same selections; they are not a cold-data or native-device proof.
  The Node `edit-records.test.cjs` also faults read-back, order-index races/orphan discovery, immutable tuple publication,
  failed adoption, opaque identity delimiters, exact witnesses and protected retirement; old-editor behavioral failures
  are retained separately from a missing-module/import failure.
