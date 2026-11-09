@@ -40,7 +40,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import sqlite3
 import subprocess
 import sys
@@ -62,7 +61,6 @@ KEEP_S = 30 * 86400         # ledger entries outlive their evidence by this long
 MAX_WAKES = 50              # notices per sweep, a bound on any surprise
 EASTERN = ZoneInfo("America/New_York")
 NOTICE = re.compile(r'<shell id="([^"]+)" state="([a-z_]+)" command="(.*?)">\n', re.S)
-_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
 class Unreadable(RuntimeError):
@@ -140,10 +138,10 @@ def busy_sessions(get: Callable) -> set[str]:
 
 
 def message_id(now_ms: float) -> str:
-    """A native msg_ id in OpenCode's own ascending form (Identifier.create: 12 hex of ms·4096+counter, 14 base62),
-    chosen before the send so a resend after a lost reply is the same input, admitted once."""
-    value = (int(now_ms) * 0x1000 + 1) & ((1 << 48) - 1)
-    return "msg_" + f"{value:012x}" + "".join(secrets.choice(_CHARS) for _ in range(14))
+    """A native msg_ id chosen before the send (oc_client.new_message_id: OpenCode's ascending form), so a resend
+    after a lost reply is the same input, admitted once."""
+    from oc_client import new_message_id
+    return new_message_id(now_ms)
 
 
 def clock(ms: float) -> str:

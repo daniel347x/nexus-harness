@@ -93,10 +93,14 @@ def _route(value):
 
 
 async def resolve_current_conductor(program):
-    """Use the shared extant registry binding without blocking the host's event loop."""
-    from oc_common import current_conductor
+    """Use the shared extant registry binding without blocking the host's event loop.
+
+    The host runs on a stdlib-only python3 (claude_host.sh), so every Workflowy call it makes goes
+    through the stdlib WorkflowyHTTP client, never the FastMCP/SDK one (``fastmcp`` is not there).
+    """
+    from oc_common import WorkflowyHTTP, current_conductor
     # current_conductor includes synchronous backend inventory calls after its Workflowy read.
-    return await asyncio.to_thread(lambda: asyncio.run(current_conductor(program)))
+    return await asyncio.to_thread(lambda: asyncio.run(current_conductor(program, workflowy=WorkflowyHTTP)))
 
 
 class PublicationError(RuntimeError):
@@ -165,8 +169,8 @@ async def update_page(workflowy, page, note):
 @asynccontextmanager
 async def _client(injected):
     if injected is None:
-        from oc_common import Workflowy
-        injected = Workflowy()
+        from oc_common import WorkflowyHTTP  # stdlib only: the host's python3 has no fastmcp
+        injected = WorkflowyHTTP()
     elif callable(injected) and not hasattr(injected, 'call'):
         injected = injected()
     if hasattr(injected, '__aenter__'):
@@ -602,6 +606,10 @@ class ObserverRecovery:
         route_problem = next((route.get('problem') for route in record['routes'].values() if route.get('problem')), None)
         if route_problem:
             lines.append('Routing obstacle: ' + notice_value(route_problem))
+        if record.get('conductor_notices'):
+            lines.append(f"Each affected program's current Conductor ({len(record['conductor_notices'])}) gets its own "
+                         'notice from the host, once, and re-arms its own waits; `--status` shows each delivery. '
+                         'Yours: Manager, standalone and unresolved waits, and any program notice not sent.')
         rows = record['observations']
         lines.append(f"Observers: {len(rows)}; stopped/detached: {sum(row.get('status') in ('stopped', 'detached') for row in rows)}; "
                      f"failed/uncertain: {sum(row.get('status') in ('stop_failed', 'stop_uncertain', 'stop_intended') for row in rows)}; "

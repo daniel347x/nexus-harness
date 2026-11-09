@@ -1,6 +1,7 @@
 """Observer recovery publications: isolated SQLite + Workflowy wire fixtures, never production."""
 import asyncio
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 import types
@@ -471,12 +472,94 @@ def test_program_inherited_from_opencode_immediate_parent_when_owner_has_no_prog
 
 def test_default_resolver_runs_existing_backend_inventory_off_main_loop(monkeypatch):
     main_thread = threading.get_ident()
-    async def current(program):
+    stdlib_client = object()
+    async def current(program, *, workflowy):
         assert threading.get_ident() != main_thread
-        assert program == '[ap:PROG1]'
+        assert program == '[ap:PROG1]' and workflowy is stdlib_client
         return ('ses_successor', 3)
-    monkeypatch.setitem(__import__('sys').modules, 'oc_common', types.SimpleNamespace(current_conductor=current))
+    monkeypatch.setitem(__import__('sys').modules, 'oc_common',
+                        types.SimpleNamespace(current_conductor=current, WorkflowyHTTP=stdlib_client))
     assert asyncio.run(resolve_current_conductor('[ap:PROG1]')) == ('ses_successor', 3)
+
+
+REGISTRY = '```yaml\nprogram_interface:\n  sessions:\n    - number: 4\n      opencode_session_id: ses_current\n```\n'
+
+
+class DaemonFixture(BaseHTTPRequestHandler):
+    """A Workflowy MCP daemon on the wire (initialize, tools/call, DELETE): node.read, point.capture, node.edit."""
+    pages, calls = {}, []
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, body):
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        for header, value in (('Content-Type', 'application/json'), ('Mcp-Session-Id', 'fixture'),
+                              ('Content-Length', str(len(raw)))):
+            self.send_header(header, value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_DELETE(self):
+        self.answer({})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if 'id' not in body:
+            self.send_response(202)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if body['method'] == 'initialize':
+            return self.answer({'jsonrpc': '2.0', 'id': body['id'], 'result': {
+                'protocolVersion': '2025-03-26', 'capabilities': {}, 'serverInfo': {'name': 'fixture', 'version': '1'}}})
+        family, verb = body['params']['name'], body['params']['arguments']['verb']
+        params = body['params']['arguments']['params']
+        self.calls.append(family + '.' + verb)
+        if verb == 'read':
+            page = self.pages.get(params['node_handle'])
+            text = ('[name: not editable] ' + page['name'] + '\n\n' + page['note'] if page else
+                    json.dumps({'success': False, 'error': {'code': 'node_not_found', 'message': 'no such node'}}))
+        elif verb == 'point.capture':
+            self.pages[params['ap_id']] = {'name': params['name'], 'note': params['content']}
+            text = json.dumps({'success': True, 'uuid': str(uuid.uuid4()), 'root_node_ids': ['fixture']})
+        else:
+            self.pages[params['node_handle']]['note'] = params['note']
+            text = json.dumps({'success': True})
+        self.answer({'jsonrpc': '2.0', 'id': body['id'], 'result': {'content': [{'type': 'text', 'text': text}]}})
+
+
+def test_host_default_client_and_resolver_publish_without_fastmcp(store, monkeypatch):
+    """The host runs on a stdlib-only python3 (claude_host.sh): its publisher and its current-Conductor resolver
+    must need neither fastmcp nor the MCP SDK. Live, every publication failed with ModuleNotFoundError: fastmcp."""
+    import sys
+    import oc_common
+    from claude_headless import observer_recovery
+    for name in ('fastmcp', 'mcp', 'mcp.client', 'mcp.client.streamable_http', 'mcp.shared', 'mcp.shared._httpx_utils'):
+        monkeypatch.setitem(sys.modules, name, None)  # the host's interpreter: neither is importable
+    handler = type('Daemon', (DaemonFixture,), {'pages': {'[ap:PROG1]': {'name': 'Program one', 'note': REGISTRY}},
+                                                'calls': []})
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv('WORKFLOWY_MCP_URL', f'http://127.0.0.1:{server.server_port}/mcp')
+    monkeypatch.setenv('WORKFLOWY_BROKER_TOKEN', 'fixture')
+    # The real default resolver (conftest refuses it), with its OpenCode and Claude-host inventories injected.
+    monkeypatch.setattr(observer_recovery, 'resolve_current_conductor', resolve_current_conductor)
+    monkeypatch.setattr(oc_common, 'sessions_by_id', lambda sessions=None: {'ses_current': {'id': 'ses_current'}})
+    monkeypatch.setattr(oc_common, 'claude_live_checker', lambda: (lambda sid: False))
+    try:
+        recovery = ObserverRecovery(store)  # exactly the host's construction: default client and resolver
+        recovery.stage('switch-1', [observation(status='detached')])
+        record = asyncio.run(recovery.publish('switch-1'))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert record['publication']['status'] == 'confirmed', record['publication']
+    assert record['routes']['[ap:PROG1]'] == {'status': 'resolved', 'backend': 'opencode',
+                                              'session': 'ses_current', 'number': 4}
+    assert {page['ap_id'] for page in record['pages'].values()} <= set(handler.pages)
+    assert handler.calls.count('anchor.point.capture') == 2
 
 
 @pytest.mark.parametrize('reply', [

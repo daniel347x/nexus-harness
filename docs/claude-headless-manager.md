@@ -239,7 +239,9 @@ independent. Unknown stays query-only/reconcilable. Full restart is available ev
 current default, because other logins may still have running processes; historical zero-spawn
 receipts from the older UI remain history only. Manager readiness and notice delivery have their own states.
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
-deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
+deadlines do not pin the old login. Once the switch reaches its destination, the host tells each affected
+program's current Conductor once which waits ended, and it re-arms its own (never a Manager; the Manager's
+index keeps its own, standalone and unresolved waits). Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
 A host crash in the sub-second window before an observer retirement's intentional-close reason
 commits can bring a Conductor back for one small recovery turn; it creates no second writer and
@@ -301,9 +303,9 @@ bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MAN
 
 The current observer-aware host retains a master recovery index and one report per affected program,
 including nested helpers and immediate parents. Workflowy publication and missing Manager/notice delivery
-never hold switching. After verified service recovery, one durable notice is eligible for the current Manager;
-it resolves current Conductors on either backend, reconciles real results and re-arms wanted waits rather
-than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
+never hold switching. After verified service recovery, one durable notice is eligible for the current Manager,
+and each affected program's current Conductor (either backend) gets its own notice from the host, once, and
+re-arms its own wanted waits; the Manager reconciles what is left rather than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
 Publication-uncertain capture is retained locally and reconciled by its stable AP-ID, never duplicated.
 The exact host API and native no-wake boundary are in `claude-headless-host.md`.
 

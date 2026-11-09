@@ -4313,7 +4313,8 @@ class Host:
             self.loop_lag_task.cancel()
             await asyncio.gather(self.loop_lag_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
-            alarm_tasks = [task for task in self.supervisor.quota_wake.tasks.values() if not task.done()]
+            alarm_tasks = [task for task in [*self.supervisor.quota_wake.tasks.values(),
+                                             *self.supervisor.conductor_notices.tasks.values()] if not task.done()]
             for task in alarm_tasks:
                 task.cancel()
             await asyncio.gather(*alarm_tasks, return_exceptions=True)

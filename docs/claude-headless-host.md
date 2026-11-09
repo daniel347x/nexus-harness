@@ -930,15 +930,28 @@ for one small recovery turn; it creates no second writer and never automatically
 Conductor's own waits, direct workers and helpers with immediate parents. Manager, standalone and unresolved
 ownership have separate index sections. Reports resolve current extant Conductors on either backend at
 publication/recovery time; a historical Conductor SID is provenance, not the destination. Independent
-background publication never holds the switch. A verified switch stages one exact-UUID index notice to the
+background publication never holds the switch; it runs in the host on the stdlib `WorkflowyHTTP` client,
+because the host's python3 has no FastMCP or MCP SDK. A verified switch stages one exact-UUID index notice to the
 current registered Manager through the existing receipt/reconnect path; it does not wake/resume every leaf.
 The index and notice can remain locally pending while Workflowy or a Manager is unavailable. Pre-stop
 refusal/cancellation retains partial effects but does not trigger exhausted-account recovery inference.
 A post-stop failure is deliberately eligible once verified service returns: old-selector restoration
 is a failed switch with old service ready, not completion; committed-target recovery continues there.
 The shared finalizer handles normal/recover/restore/bound-host evidence without waiting for publication.
-The Manager coordinates
-current Conductors, inspects actual results/errors/sockets and re-arms only obligations still wanted.
+
+**Each affected program's current Conductor is told directly** (`conductor_notice.py`), so no retired wait
+depends on a Manager remembering it. Only a switch that reached its destination with verified service (never a
+restored old login, a warm or a plain restart) stages, in the finalizer's admission, one entry per program report
+in the operation's own row (`conductor_notices`). The host's supervision tick resolves that program's current
+Conductor at delivery (registry and live sessions, either backend; never a Manager), records recipient, message
+id and text before any send, and sends one labelled `🔁 ACCOUNT SWITCH NOTICE … not Dan.` naming the retired waits
+and asking it to re-arm only what it still needs. A retry reconciles that exact id (the host receipt, OpenCode's
+prompt evidence) and never sends twice. An ended Claude Conductor is resumed first through `resume_snapshot`
+(same UUID, its live-owner/witness/owner-lock guards, on the new-work login); a generation still running on the
+login the switch left is never sent to; a busy Conductor takes it as a steer at its next tool step. An undeliverable
+notice retries every 30 s and is recorded `expired` after 6 h, never sent late; `--status` shows each delivery.
+The Manager's index notice says so and leaves the Manager its own, standalone and unresolved waits, and any
+program notice not sent; the Manager still inspects actual results/errors/sockets where it coordinates.
 
 Page AP-IDs and create intent are durable before publication. Lost create replies reconcile the same AP-ID;
 the Workflowy capture API supplies no caller idempotency token, so an ambiguous missing cached read is **not**
