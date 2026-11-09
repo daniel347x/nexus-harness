@@ -1118,20 +1118,232 @@ def snapshot(provider: str | None = None, *, force: bool = False) -> dict:
 
 
 # =============================================================================
-# UNIT 7 / P9 · SWITCHING SECTION — P9 fills SWITCHES and replaces only the stub.
+# UNIT 7 / P9 · SWITCHING SECTION — wrappers over the existing account engines.
 # =============================================================================
 SWITCH_MODES: dict[str, tuple[str, ...]] = {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
-SWITCHES: dict[str, Callable] = {}
+UNSUPPORTED_SWITCH_REASONS = {
+    "grok": "only one Grok subscription is enrolled; the other xAI credential is metered API billing, not a subscription switch, and no second subscription exists to prove activation and rollback",
+    "kimi": "only one Kimi account is enrolled; no second subscription exists to prove activation and rollback, and no concurrency or refusal probe is permitted",
+    "zai": "only one z.ai account is enrolled; no second subscription exists to prove activation and rollback",
+    "openrouter": "only one OpenRouter key on one prepaid account is enrolled; no second key exists to prove a switch, and creating a key is outside this build",
+}
+
+
+def _switch_result(item: Account, mode: str | None, phase: str, attempted: bool, from_id: str | None,
+                   detail: str, proof: dict | None = None, command: str | None = None,
+                   native: dict | None = None) -> dict:
+    return {"schemaVersion": 1, "ok": phase in {"confirmed", "unchanged"}, "id": item.id, "mode": mode,
+            "phase": phase, "attempted": bool(attempted), "from": from_id,
+            "detail": _clean_text(detail) or f"{item.provider} switch failed", "proof": proof,
+            "command": command, "native": native or {}}
+
+
+def _expected_account(registry: Registry, item: Account, expected_active: str | None) -> Account | None:
+    if expected_active is None:
+        return None
+    expected = _resolve_account(registry, expected_active)
+    if expected.provider != item.provider:
+        raise RegistryError(f"expected active account {expected.id} is not a {item.provider} account")
+    return expected
+
+
+def _claude_selector(row: Any) -> dict | None:
+    if not isinstance(row, dict) or not isinstance(row.get("label"), str):
+        return None
+    return {"label": row.get("label"), "identity": row.get("identity"), "epoch": row.get("epoch")}
+
+
+def _claude_native(native: dict) -> dict:
+    running = []
+    for row in native.get("running_accounts") or []:
+        if not isinstance(row, dict):
+            continue
+        running.append({"label": row.get("label"), "identity": row.get("identity"),
+                        "epoch": row.get("epoch"), "count": row.get("count")})
+    return {"action": native.get("action"), "changed": native.get("changed"),
+            "restarted": native.get("restarted"), "account": _claude_selector(native.get("account")),
+            "running_accounts": running,
+            "running_accounts_available": native.get("running_accounts_available")}
+
+
+def _switch_claude(item: Account, mode: str, expected_active: str | None,
+                   registry: Registry, ctx: Context) -> dict:
+    if mode == "migrate":
+        try:
+            previous_label = ctx.selected_account().get("label")
+        except Exception:  # noqa: BLE001
+            previous_label = None
+        command = (f"oc.sh claude_restart --account {item.label} --close-idle "
+                   "--resume ‹EXACT_MANAGER_UUID› --notify-manager")
+        return _switch_result(
+            item, mode, "manager_action", False, f"claude:{previous_label}" if previous_label else None,
+            "the Manager must run this guarded Claude migration as the last act of its turn; "
+            "the registry did not restart or switch anything", command=command)
+
+    expected = _expected_account(registry, item, expected_active)
+    try:
+        before = ctx.selected_account()
+        before_label = before.get("label")
+    except Exception as exc:  # noqa: BLE001
+        if expected is not None:
+            return _switch_result(item, mode, "failed", False, None,
+                                  f"the current Claude default could not be read ({type(exc).__name__}); nothing was selected")
+        before, before_label = {}, None
+    from_id = f"claude:{before_label}" if before_label else None
+    if expected is not None and before_label != expected.label and before_label != item.label:
+        return _switch_result(item, mode, "conflict", False, from_id,
+                              f"the Claude default changed since this view; expected {expected.label}, "
+                              f"found {before_label or 'unknown'}; nothing was selected")
+
+    import oc_claude_accounts
+    from oc_backend import SeatError
+    try:
+        native = oc_claude_accounts.use(item.label)
+    except (ValueError, OSError, RuntimeError, SeatError) as exc:
+        return _switch_result(item, mode, "failed", True, from_id, str(exc))
+    selector = _claude_selector(native.get("account"))
+    public_native = _claude_native(native)
+    if selector is None or selector["label"] != item.label:
+        actual = selector["label"] if selector else "unknown"
+        return _switch_result(item, mode, "failed", True, from_id,
+                              f"the Claude selector readback did not confirm {item.label}; found {actual}",
+                              proof=selector, native=public_native)
+    changed = native.get("changed") is True
+    phase = "confirmed" if changed else "unchanged"
+    detail = (f"{item.label} is now Claude's default for new work" if changed else
+              f"{item.label} is already Claude's default for new work; selector readback confirmed it")
+    detail += "; running and admitted sessions keep their login; no restart or model call."
+    return _switch_result(item, mode, phase, changed, from_id, detail,
+                          proof=selector, native=public_native)
+
+
+def _chatgpt_proof(proof: Any) -> dict | None:
+    if not isinstance(proof, dict):
+        return None
+    result = {key: proof.get(key) for key in
+              ("credential_id", "model", "answer", "scope", "probed", "cleanupWarning") if key in proof}
+    if isinstance(proof.get("locations"), list):
+        result["location_count"] = len(proof["locations"])
+    if result.get("cleanupWarning") is not None:
+        result["cleanupWarning"] = _clean_text(result["cleanupWarning"])
+    return result
+
+
+def _chatgpt_native(native: dict) -> dict:
+    result = {key: native.get(key) for key in
+              ("ok", "phase", "attempted", "fromCredentialId", "label", "nativeProblem", "restored")
+              if key in native}
+    for key in ("detail", "error"):
+        if key in native:
+            result[key] = _clean_text(native.get(key))
+    for key in ("proof", "rollbackProof"):
+        if key in native:
+            result[key] = _chatgpt_proof(native.get(key))
+    if isinstance(native.get("activeAtFinish"), dict):
+        active = native["activeAtFinish"]
+        result["activeAtFinish"] = {key: active.get(key) for key in
+                                    ("known", "credential_id", "credential_label")}
+    return result
+
+
+def _chatgpt_account_id(ctx: Context, credential_id: Any) -> str | None:
+    if not isinstance(credential_id, str):
+        return None
+    try:
+        registry = ctx.chatgpt_registry() or {}
+    except Exception:  # noqa: BLE001
+        return None
+    for label, binding in registry.items():
+        if getattr(binding, "credential_id", None) == credential_id:
+            return f"chatgpt:{label}"
+    return None
+
+
+def _switch_chatgpt(item: Account, mode: str, expected_active: str | None,
+                    registry: Registry, ctx: Context) -> dict:
+    expected = _expected_account(registry, item, expected_active)
+    import chatgpt_accounts
+    import chatgpt_readiness
+    import oc_chatgpt_accounts
+    try:
+        target = chatgpt_accounts.account_for_label(item.label)
+        expected_credential = None
+        if expected is not None:
+            expected_binding = chatgpt_accounts.account_for_label(expected.label)
+            expected_credential = expected_binding.credential_id
+            if not expected_credential:
+                raise RegistryError(f"expected active account {expected.id} has no mapped OpenCode credential")
+        native = oc_chatgpt_accounts.use_account(target, expected_active_id=expected_credential)
+    except (chatgpt_readiness.ReadinessError, chatgpt_accounts.RegistryError) as exc:
+        return _switch_result(item, mode, "failed", False, None, str(exc))
+
+    from_id = _chatgpt_account_id(ctx, native.get("fromCredentialId"))
+    attempted = native.get("attempted") is True
+    if native.get("ok"):
+        phase = "confirmed" if attempted else "unchanged"
+    elif native.get("restored") is True:
+        phase = "restored"
+    elif native.get("phase") in {"conflict", "changed"}:
+        phase = "conflict"
+    else:
+        phase = "failed"
+    proof = _chatgpt_proof(native.get("proof") or native.get("rollbackProof"))
+    detail = native.get("detail") or "ChatGPT switch failed"
+    return _switch_result(item, mode, phase, attempted, from_id, detail,
+                          proof=proof, native=_chatgpt_native(native))
+
+
+SWITCHES: dict[str, Callable] = {"claude": _switch_claude, "chatgpt": _switch_chatgpt}
 
 
 # @beacon[
 #   id=oc-subscriptions@switch_account,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Unit-7 switch stub in its own merge section; P9 wires Claude and ChatGPT to their existing engines and fills SWITCHES.,
+#   comment=Switch Claude new-work or ChatGPT active accounts through their existing proof/rollback engines; Claude migrate returns the Manager command and the other four providers stay honestly unsupported.,
 # ]
 def switch_account(ref: str, mode: str | None = None, *, expected_active: str | None = None) -> dict:
-    raise NotImplementedError("not built yet (unit 7)")
+    registry = _current_registry()
+    item = _resolve_account(registry, ref)
+    modes = SWITCH_MODES.get(item.provider, ())
+    selected_mode = (modes[0] if modes else None) if mode is None else mode
+    wrapper = SWITCHES.get(item.provider)
+    if wrapper is None:
+        return _switch_result(item, selected_mode, "unsupported", False, None,
+                              UNSUPPORTED_SWITCH_REASONS[item.provider])
+    if selected_mode not in modes:
+        raise RegistryError(f"{item.provider} switch mode must be one of {', '.join(modes)}")
+    try:
+        return wrapper(item, selected_mode, expected_active, registry, Context())
+    except RegistryError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - native exceptions may carry secrets or response bodies
+        return _switch_result(item, selected_mode, "failed", True, None,
+                              f"{item.provider} switch failed ({type(exc).__name__})")
+
+
+# @beacon[
+#   id=oc-subscriptions@use_command,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Emit the normalized subscription switch result as JSON or a short detail plus any Manager command; confirmed and unchanged exit zero, every other phase exits one.,
+# ]
+def _use_command(args: argparse.Namespace) -> int:
+    try:
+        result = switch_account(args.ref, mode=args.mode)
+    except RegistryError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "phase": "failed", "detail": str(exc)}, ensure_ascii=False))
+        else:
+            print(str(exc))
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(result["detail"])
+        if result["command"]:
+            print(result["command"])
+    return 0 if result["phase"] in {"confirmed", "unchanged"} else 1
 # ================================== END UNIT 7 ================================
 
 
@@ -1228,7 +1440,7 @@ def _check_command(as_json: bool) -> int:
 #   id=oc-subscriptions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh subscriptions CLI: working list/check commands plus registered unit-5 snapshot and unit-7 use stubs with exit 2.,
+#   comment=The oc.sh subscriptions CLI: working list/check, a registered unit-5 snapshot stub, and unit-7 use through the existing Claude and ChatGPT engines.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh subscriptions", description=__doc__.splitlines()[0])
@@ -1255,11 +1467,7 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc))
             return 2
     if args.command == "use":
-        try:
-            switch_account(args.ref, mode=args.mode)
-        except NotImplementedError as exc:
-            print(str(exc))
-            return 2
+        return _use_command(args)
     return 2
 
 

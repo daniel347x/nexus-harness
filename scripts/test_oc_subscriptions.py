@@ -497,23 +497,19 @@ def test_check_notes_wide_mode_without_invalidating(tmp_path, monkeypatch, capsy
     assert "OK " in output
 
 
-def test_cli_snapshot_and_use_are_registered_stubs(capsys):
+def test_cli_snapshot_is_a_registered_stub(capsys):
     assert subs.main(["snapshot"]) == 2
     assert capsys.readouterr().out.strip() == "not built yet (unit 5)"
     assert subs.main(["snapshot", "--provider", "kimi", "--refresh-only"]) == 2
-    capsys.readouterr()
-    assert subs.main(["use", "claude:home", "--mode", "new_work", "--json"]) == 2
-    assert capsys.readouterr().out.strip() == "not built yet (unit 7)"
+    assert capsys.readouterr().out.strip() == "not built yet (unit 5)"
 
 
 def test_public_adapter_order_switch_constants_and_sections():
     assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
-    assert subs.SWITCHES == {}
+    assert set(subs.SWITCHES) == {"claude", "chatgpt"}
     with pytest.raises(NotImplementedError, match="unit 5"):
         subs.snapshot()
-    with pytest.raises(NotImplementedError, match="unit 7"):
-        subs.switch_account("claude:home")
 
 
 def test_public_example_and_schema_have_no_private_labels_or_ids():
@@ -534,7 +530,7 @@ def test_no_secret_in_any_cli_output(tmp_path, monkeypatch, capsys):
     assert subs.main(["list", "--json"]) == 0
     assert subs.main(["check", "--json"]) == 0
     assert subs.main(["snapshot"]) == 2
-    assert subs.main(["use", "kimi:main"]) == 2
+    assert subs.main(["use", "kimi:main"]) == 1
     output = capsys.readouterr().out
     assert secret not in output
     assert "/api/credential" not in output
