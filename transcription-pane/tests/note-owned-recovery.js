@@ -359,4 +359,83 @@
     root.u06RecoveryObservations = observations;
   }
   root.runOwnedNoteRecovery = runOwnedNoteRecovery;
+
+  async function runProtectedSourceSettlement(record) {
+    const H = root.ConversationHarness, frames = new Set();
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const until = async (fn, label) => { for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(5); } throw Error(label + ' did not settle'); };
+    const assert = (condition, message) => { if (!condition) throw Error(message); };
+    const scenario = async (name, run) => { try { await run(); record('U06 ' + name, true); } catch (error) { record('U06 ' + name + ': ' + error.message, false); } finally { for (const actor of [...frames]) actor.remove(); } };
+    let actorId = 0;
+    async function mount(storage) {
+      const frame = document.createElement('iframe'); frame.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px'; document.body.append(frame);
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.srcdoc = '<!doctype html><body></body>'; await loaded;
+      const w = frame.contentWindow, d = w.document, id = 'U06 protected history ' + (++actorId), calls = [], saves = [];
+      const connection = storage.connect(id, change => { const event = new w.Event('storage'); Object.defineProperty(event, 'key', { value: change.key }); w.dispatchEvent(event); });
+      Object.defineProperty(w, 'localStorage', { configurable: true, value: connection });
+      w.confirm = () => true;
+      w.fetch = () => Promise.reject(Error('No live transport is permitted in this isolated fixture.'));
+      for (const asset of ['refine-defaults.js', 'refine-core.js', 'edit-records.js', 'note-editor.js']) {
+        await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
+      }
+      const core = w.opcRefineCore;
+      w.opcRefineCore = { ...core, callWithRetry: options => new Promise((resolve, reject) => { calls.push({ options, resolve }); options.signal?.addEventListener('abort', () => reject(Object.assign(Error('cancelled'), { userCanceled: true })), { once: true }); }) };
+      w.opcRefineSettings = () => ({ provider: 'anthropic', model: 'fixture', apiKey: 'inert fixture key', thinking: 'medium' });
+      const E = w.opcNoteEditor;
+      const actor = { w, d, E, calls, saves,
+        node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
+        open(key, text) { return E.open({ title: 'Invented protected history note', key, text, save: value => { saves.push(value); return true; } }); },
+        type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
+        tap(selector) { actor.node(selector).click(); },
+        escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
+        remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
+      frames.add(actor); return actor;
+    }
+    const S = 'Saved note before dictation', O = 'Exact full dictated original with an independent detail\n ';
+    const R1 = 'First Refine result retaining the original', T = 'Second Refine result before the source page goes away';
+    const C = 'Corrected note saved after recovery';
+    for (const action of ['Save', 'Cancel']) await scenario('protected source history after two Refines does not become the next draft on ' + action, async () => {
+      const storage = H.makeStorage(), key = 'session:protected-history-' + action, D1 = await mount(storage);
+      D1.open(key, S); D1.type(O);
+      for (const [index, result] of [R1, T].entries()) {
+        D1.tap('.opc-note-refine');
+        await until(() => D1.calls.length === index + 1, 'Refine request');
+        D1.calls[index].resolve({ text: result });
+        await until(() => D1.box().value === result && !D1.node('.opc-note-save').disabled, 'Refine result');
+      }
+      const before = entries(storage, key);
+      const selected = before.find(entry => entry.record.text === T);
+      const protectedOlder = before.find(entry => entry.record.original === O);
+      assert(selected && protectedOlder && selected.record.id === protectedOlder.record.id && selected.physical !== protectedOlder.physical, 'real Refine did not leave protected history beside the latest source');
+      D1.escape(); D1.remove();
+      const D2 = await mount(storage); D2.open(key, S);
+      assert(D2.box().value === T && !!D2.node('.opc-note-restored'), 'D2 was not offered exact T with the restored banner');
+      assert(storage.getItem(selected.physical) === selected.value && storage.getItem(protectedOlder.physical) === protectedOlder.value, 'opening consumed a source revision');
+      if (action === 'Save') { D2.type(C); D2.tap('.opc-note-save'); } else D2.tap('.opc-note-cancel');
+      await until(() => !D2.E.isOpen(), 'Explicit settlement');
+      if (action === 'Save') assert(D2.saves.at(-1) === C, 'Save did not submit C');
+      else assert(!D2.saves.length, 'Cancel called the saver');
+      assert(storage.getItem(selected.physical) === null, 'the selected latest witness remained');
+      assert(entries(storage, key).some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(O)), 'exact O was dropped at settlement');
+      const saved = action === 'Save' ? C : S;
+      D2.open(key, saved);
+      assert(D2.box().value === saved && !D2.node('.opc-note-restored'), 'reopen offered protected history: ' + D2.box().value);
+      D2.node('.opc-note-recovery').open = true;
+      await until(() => [...D2.d.querySelectorAll('.opc-note-recovery pre')].some(node => node.textContent === O), 'same-page Recovery lost exact O');
+      D2.escape(); D2.remove();
+      const D3 = await mount(storage); D3.open(key, saved);
+      assert(D3.box().value === saved && !D3.node('.opc-note-restored'), 'new page offered protected history: ' + D3.box().value);
+      D3.node('.opc-note-recovery').open = true;
+      await until(() => [...D3.d.querySelectorAll('.opc-note-recovery pre')].some(node => node.textContent === O), 'newly mounted Recovery lost exact O');
+      D3.tap('.opc-note-save');
+      await until(() => !D3.E.isOpen(), 'Quick Save');
+      assert(D3.saves.at(-1) === saved, 'quick Save submitted protected history: ' + D3.saves.at(-1));
+      const after = entries(storage, key);
+      const newest = after.filter(entry => !after.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
+      assert(!newest.some(entry => entry.record.text === R1 || entry.record.text === T), 'retained history is still an automatic current candidate');
+      assert(after.some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(O)), 'quick Save dropped exact O');
+    });
+  }
+  root.runProtectedSourceSettlement = runProtectedSourceSettlement;
 })(globalThis);

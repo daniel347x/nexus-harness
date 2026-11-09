@@ -423,6 +423,64 @@ test('U06 failed copied-source verification keeps the source and does not throw'
   assert.doesNotThrow(() => B.restore(copied.record.id, { settleCopied: true }));
 });
 
+test('U06 explicit settlement does not promote protected source history into the next automatic draft', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B');
+  const S = 'Saved note before dictation', O = 'Exact full dictated original with an independent detail\n ';
+  const R1 = 'First Refine result retaining the original', T = 'Second Refine result before the source page goes away';
+  const started = A.begin(fields(O, { base: S, key: 'session:protected-history' }));
+  const withOriginal = A.transition(started.record.id, { text: R1, original: O });
+  const latest = A.transition(withOriginal.record.id, { text: T, original: R1 });
+  const before = records(f.storage).filter(entry => entry.record.id === latest.record.id);
+  const protectedOlder = before.find(entry => entry.record.original === O && entry.record.text === R1);
+  assert.ok(protectedOlder, 'the only full original was not retained on an older source revision');
+  assert.notEqual(protectedOlder.key, latest.witness.key);
+  const copied = B.restore(latest, { consume: false });
+  assert.equal(copied.record.text, T);
+  assert.equal(f.storage.getItem(latest.witness.key), latest.witness.value, 'opening consumed the latest source');
+  assert.equal(f.storage.getItem(protectedOlder.key), protectedOlder.value, 'opening consumed protected history');
+  const edited = B.transition(copied.record.id, { text: 'Corrected note saved after recovery' });
+  const finished = B.restore(edited.record.id, { settleCopied: true });
+  assert.equal(finished.outcome, 'kept');
+  assert.equal(f.storage.getItem(latest.witness.key), null, 'the captured latest source remained an automatic candidate');
+  assert.equal(f.storage.getItem(protectedOlder.key), protectedOlder.value, 'settlement rewrote the protected history key');
+  B.transition(edited.record.id, { text: 'Corrected note saved after recovery', base: 'Corrected note saved after recovery' });
+  const after = records(f.storage).filter(entry => entry.record.key === 'session:protected-history');
+  assert.ok(after.some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(O)), 'settlement dropped the only full original');
+  const sourceNewest = after.filter(entry => entry.record.id === latest.record.id && !after.some(other =>
+    other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
+  assert.equal(sourceNewest.length, 1);
+  assert.equal(sourceNewest[0].record.text, sourceNewest[0].record.base, 'protected history remained the newest unresolved source draft');
+  assert.equal(sourceNewest[0].record.original, O);
+  const newest = after.filter(entry => !after.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
+  assert.ok(!newest.some(entry => entry.record.text !== entry.record.base), 'a retained revision was still an automatic current candidate: ' + JSON.stringify(newest.map(entry => tuple(entry.record))));
+  const fresh = f.owner('C').read({ key: 'session:protected-history' });
+  const freshNewest = fresh.filter(entry => !fresh.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
+  assert.ok(!freshNewest.some(entry => entry.record.text === R1 || entry.record.text === T), 'a fresh reader still selects protected history as current');
+  assert.ok(fresh.some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(O)), 'fresh Recovery lost exact O');
+  assert.equal(B.restore(edited.record.id, { settleCopied: true }), null, 'a second finish rediscovered a source');
+});
+
+test('U06 protected-history settlement leaves a newer source revision automatic and keeps the original', () => {
+  const f = fixture(), A = f.owner('A'), B = f.owner('B');
+  const O = 'Exact full dictated original with an independent detail\n ';
+  const started = A.begin(fields(O, { original: null }));
+  const older = A.transition(started.record.id, { text: 'first result', original: O });
+  const latest = A.transition(older.record.id, { text: 'copied latest', original: 'first result' });
+  const protectedOlder = records(f.storage).find(entry => entry.record.original === O);
+  const copied = B.restore(latest, { consume: false });
+  const newer = A.transition(latest.record.id, { text: 'newer source words after the copy' });
+  const finished = B.restore(copied.record.id, { settleCopied: true });
+  assert.equal(finished.outcome, 'kept');
+  assert.equal(f.storage.getItem(newer.witness.key), newer.witness.value, 'settlement hid or deleted the newer source revision');
+  assert.equal(f.storage.getItem(protectedOlder.key), protectedOlder.value, 'settlement rewrote protected history while a newer revision remained');
+  const read = f.owner('C').read({ key: 'session:fixture' });
+  const newest = read.filter(entry => entry.record.id === latest.record.id && !read.some(other =>
+    other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
+  assert.equal(newest.length, 1);
+  assert.equal(newest[0].record.text, 'newer source words after the copy');
+  assert.ok(read.some(entry => entry.record.original === O), 'the newer revision path dropped the only full original');
+});
+
 test('U06 copied-source settlement keeps a sole original on the verified adopter and does not clear a foreign newer key', () => {
   const f = fixture(), A = f.owner('A'), B = f.owner('B'), C = f.owner('C');
   const source = A.begin(fields('source current', { original: 'sole full original' }));
