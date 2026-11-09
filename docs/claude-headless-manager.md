@@ -290,14 +290,20 @@ effects, service state and status/recover commands. The refused request's empty 
 that the old host was never signalled or replaced.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
-(for example, `third`). This resolves the actual enrolled login, reads its own weekly/model-specific
-quota and labels it; no ChatGPT/Codex read is made. Plain and named calls also return every enrolled
-Claude account in `claude_accounts`, in enrolment order, while the legacy `claude` reading stays the
-selected or named one. A login due for renewal gets one detached native zero-turn `/context` renewal
-per account: the call returns immediately with that account's last-good reading marked stale and its
-true age, or `not available yet — refresh triggered; retry in about a minute` with `retry_at`.
-`--refresh` remains the deliberate synchronous renewal; `--refresh-only` remains a forced, wholly
-non-renewing read for automatic callers. Unknown room stays unknown.
+(for example, `third`). A bare label still means Claude; any provider accepts `--account P:LABEL`, or
+`--provider P --account LABEL`. The focused JSON keeps today's raw reading and adds the normalized
+`subscription`. Plain `oc.sh usage` shows every enabled subscription account in adapter order, and its
+`--json` adds `subscriptions`: the same normalized snapshot printed by `oc.sh subscriptions snapshot`.
+One `oc.sh usage --json` call, reading `subscriptions.accounts`, therefore replaces the watch's per-account
+`--account` reads; its judgment is unchanged. The raw `claude`, `chatgpt`, `claude_accounts` and provider keys
+remain for existing consumers. Claude's raw, census and normalized readings share one provider read per account.
+
+A Claude login due for renewal gets one detached native zero-turn `/context` renewal per account: the call returns
+immediately with that account's last-good reading marked stale and its true age, or `not available yet — refresh
+triggered; retry in about a minute` with `retry_at`. A failed renewal has a short cooldown and an auth-needed/stale
+error rather than another native call on every poll. `--refresh` remains the deliberate synchronous renewal;
+`--refresh-only` forces only the primary read and never renews or triggers a background renewal. Unknown room stays
+unknown, never zero or another account's number.
 
 For a deliberate full restart, keep the affected program/current-Conductor and in-flight/wait list in its
 ordinary session record, then queue this as the **last action of the turn**. The current host's full
@@ -419,10 +425,11 @@ Repeat these checks for each non-default enrolled label, using it as B and the s
 The scratch parity/native loopback acceptance is not a real-Max enrollment or UI activation
 receipt. Real checks above remain operator work; build/test workers never run them.
 
-### One weekly watch, Claude and ChatGPT
+### One weekly watch, every subscription
 
-The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
-and [ap:PMY39V] (ChatGPT). First read `oc.sh managers`: the primary runs its own check-in and
+The on-demand Manager procedure [ap:XLM018] covers Claude and ChatGPT under [ap:4Y02WI] and
+[ap:PMY39V], and now reads every subscription through the same one-call snapshot. First read
+`oc.sh managers`: the primary runs its own check-in and
 self-started quota loop only while **no selected watch has confirmed current coverage**.
 `Watch:` / JSON distinguishes the selected page from starting, covering, overdue, stopped or
 unknown health. A covering watch checks liveness and both providers; the primary keeps judgment
@@ -483,12 +490,13 @@ shows their saved IDs. The binding is operator-supplied, not a token-identity co
 `oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
 active OpenCode ID from the secret-free integration API. `chatgpt_accounts list --json` shows the
 saved native logins beside that label mapping. `--provider chatgpt --json` reads
-that active binding; add `--account work` for the other quota. Existing `--account work` alone
-still means Claude. Per-home renewal state and account/binding-specific caches never pool
-credentials or stale readings. Missing/unmapped/unreachable active status stays UNKNOWN.
-With no registry, plain usage retains the default Codex-only reading, not a verified OpenCode
-match. Full enrollment/manual commands: [ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance
-with new turns and active-ID/quota readback remains operator work, not a synthetic-test claim.
+that active binding; add `--account work` or `--account chatgpt:work` for the other quota, with the
+normalized `subscription` beside the unchanged raw `chatgpt`. Existing bare `--account work` alone still
+means Claude. Per-home renewal state and account/binding-specific caches never pool credentials or stale
+readings. Missing/unmapped/unreachable active status stays UNKNOWN. With no ChatGPT registry, plain usage
+retains the default Codex-only reading, not a verified OpenCode match. Full enrollment/manual commands:
+[ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance with new turns and active-ID/quota readback remains
+operator work, not a synthetic-test claim.
 
 ### New Manager from the pane (no shell needed)
 

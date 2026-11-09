@@ -191,10 +191,19 @@ def _mask_expired(reading: dict, now: float) -> None:
             window.update(used=None, remaining=None, percent_used=None)
 
 
+def _carry_plan(good: dict, account: dict) -> dict:
+    """Public integration metadata has no plan; retain the provider-reported one on cache hits."""
+    if account.get("plan") is not None:
+        return account
+    cached = good.get("account") if isinstance(good.get("account"), dict) else {}
+    return {**account, "plan": cached.get("plan")}
+
+
 def _cached(good: dict | None, spec: dict[str, Any], account: dict, now: float,
             error: str, retry_at: float | None = None, status: str = "stale") -> dict:
     if not isinstance(good, dict):
         return _base_reading(spec, account, error, status=status, retry_at=retry_at)
+    account = _carry_plan(good, account)
     result = copy.deepcopy(good)
     observed = result.get("observed_at")
     result.update(id=f"{spec['id']}:{account.get('label') or 'main'}", account=account,
@@ -205,6 +214,7 @@ def _cached(good: dict | None, spec: dict[str, Any], account: dict, now: float,
 
 
 def _fresh(good: dict, account: dict, now: float) -> dict:
+    account = _carry_plan(good, account)
     result = copy.deepcopy(good)
     observed = result.get("observed_at")
     result.update(account=account, ok=True, status="ok", stale=False, error=None, retry_at=None,
@@ -318,6 +328,9 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
             state.update(retry_at=retry, rate_limit_count=count)
             detail += f"; retry at {int(retry)}"
             status = "rate_limited"
+        elif isinstance(error, AuthNeededError) or (isinstance(error, UsageHTTPError) and error.status in (401, 403)):
+            status = "auth_needed"
+            state.update(retry_at=0)
         else:
             state.update(retry_at=0)
         reading = _cached(good, spec, account, now, detail, retry, status=status)
@@ -333,7 +346,7 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 #   id=oc-usage-api@read_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch an explicit provider reader (Grok OAuth spec['read']) when registered; otherwise resolve active or credential_id-selected API keys, serialize same-account reads, honor fresh-cache and persisted 429 Retry-After/backoff, allow declared composite-fetch (spec['fetch']) and empty-reading (spec['allow_empty']) adapters, emit the locked normalized contract, and retain identity-matched last-good readings with true age and explicit status on failure.,
+#   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings.,
 # ]
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
@@ -362,7 +375,6 @@ def read_provider(name: str, *, credential_id: str | None = None,
             return _read_locked(spec, public_account, key, identity, path, fetch, current, fixed_now, force)
     except Exception as error:  # noqa: BLE001 - includes credential/cache admission failures
         detail = _safe_error(error)
-        status = "auth_needed" if isinstance(error, AuthNeededError) else "unavailable"
         account_meta = locals().get("public_account")
         if not isinstance(account_meta, dict):
             account_meta = _account(identity=credential_id, active=None)
@@ -374,6 +386,7 @@ def read_provider(name: str, *, credential_id: str | None = None,
         if "path" in locals() and "identity" in locals():
             candidate = _read_state(path, identity)
             good = candidate.get("last_good") if isinstance(candidate.get("last_good"), dict) else None
+        status = "auth_needed" if isinstance(error, AuthNeededError) else "stale" if good else "unavailable"
         current = time.time() if now is None else now
         return _cached(good, spec, account_meta, current, detail, status=status)
 
@@ -391,6 +404,16 @@ def read_all() -> dict[str, dict]:
             except Exception as error:  # noqa: BLE001 - one adapter must never break the default CLI
                 readings[name] = _base_reading(PROVIDERS[name], _account(), _safe_error(error))
     return readings
+
+
+def account_suffix(reading: dict, *, include_plan: bool = True) -> str:
+    """The registry header's plan, label and tri-state active marker."""
+    account = reading.get("account") if isinstance(reading.get("account"), dict) else {}
+    plan = account.get("plan") or reading.get("plan") or reading.get("plan_type")
+    label = account.get("label") or "main"
+    active = account.get("active")
+    marker = " · active" if active is True else " · not active" if active is False else ""
+    return (f" ({plan})" if include_plan and plan else "") + f" · {label}" + marker
 
 
 def source_lines(reading: dict) -> list[str]:
@@ -422,4 +445,5 @@ def fmt_money(value: Any, currency: str | None = None) -> str:
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
         return "?"
     prefix = "$" if not currency or currency == "$" else currency + " "
-    return prefix + f"{value:,.2f}"
+    sign = "-" if value < 0 else ""
+    return sign + prefix + f"{abs(value):,.2f}"

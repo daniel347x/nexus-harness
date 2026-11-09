@@ -12,6 +12,16 @@ import oc_usage_kimi as kimi
 import oc_usage_openrouter as openrouter
 
 NOW = 1_794_200_000.0
+
+
+@pytest.fixture(autouse=True)
+def empty_subscription_registry(monkeypatch, tmp_path):
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+
+
 OPENROUTER_KEY = "sk-or-v1-fixture-secret"
 OTHER_SECRET = "must-never-leak-other-provider"
 MASKED_LABEL = "sk-or-v1-masked-label-must-not-leak"
@@ -149,12 +159,20 @@ def test_key_limit_is_a_separate_resetting_balance_and_renders():
     assert key_limit["id"] == "key:limited-fixture" and key_limit["kind"] == "key_limit"
     assert key_limit["scope"] == "key" and key_limit["total"] == 100
     assert key_limit["remaining"] == 24.5 and key_limit["used"] == 75.5
-    assert key_limit["period"] == "weekly" and key_limit["reset_semantics"] == "timestamp"
+    assert key_limit["period"] == "weekly" and key_limit["reset_semantics"] == "unknown"
     reading = {"ok": True, "stale": False, "source": "fixture", "observed_at": NOW,
                "account": {"label": "main", "binding": "fixture"}, "balances": [key_limit],
                "provider_data": parsed["provider_data"], "notes": []}
     text = "\n".join(openrouter.render_openrouter(reading))
     assert "$24.50 left of $100.00 · resets weekly" in text
+
+
+def test_key_limit_with_no_reset_is_never_not_unknown():
+    body = copy.deepcopy(LIMITED_KEY_BODY)
+    body["data"]["limit_reset"] = None
+    parsed = openrouter.parse_openrouter(bundle(key=body))
+    key_limit = parsed["balances"][1]
+    assert key_limit["period"] == "lifetime" and key_limit["reset_semantics"] == "never"
 
 
 def test_credits_403_with_an_unlimited_key_is_a_real_key_reading_not_empty(tmp_path):
@@ -195,6 +213,19 @@ def test_other_credits_failure_is_unknown_balance_while_key_still_shows(tmp_path
     assert "HTTP 503" in reading["notes"][0] and "per-key usage remains available" in reading["notes"][0]
 
 
+def test_credits_transport_failure_uses_shared_safe_error_text(tmp_path):
+    def failed(url, headers):
+        if url == openrouter.KEY_URL:
+            return copy.deepcopy(KEY_BODY)
+        raise RuntimeError("request failed (URLError)")
+
+    reading = openrouter.openrouter_usage(fetch=failed, credential_get=credential_get,
+                                          now=NOW, cache_dir=tmp_path)
+    assert reading["ok"] and reading["provider_data"]["credits_endpoint"] == "failed"
+    assert "lifetime balance is unavailable (request failed (URLError))" in reading["notes"][0]
+    assert "(RuntimeError)" not in reading["notes"][0]
+
+
 def test_warn_setting_applies_immediately_even_to_a_fresh_cached_balance(tmp_path):
     calls = []
     first = openrouter.openrouter_usage(fetch=successful_fetch(calls), credential_get=credential_get,
@@ -215,7 +246,7 @@ def test_low_balance_warning_uses_the_configured_threshold_and_negative_values(t
                                           warn_below_usd=25, now=NOW, cache_dir=tmp_path)
     assert reading["balances"][0]["remaining"] == -50 and reading["balances"][0]["low"] is True
     text = "\n".join(openrouter.render_openrouter(reading))
-    assert "balance $-50.00 of $100.00 lifetime credit · no reset · ⚠️ below $25" in text
+    assert "balance -$50.00 of $100.00 lifetime credit · no reset · ⚠️ below $25" in text
     reading["balances"][0]["warn_below"] = 0
     assert "⚠️ below $0" in "\n".join(openrouter.render_openrouter(reading))
 
@@ -286,8 +317,11 @@ def test_existing_single_endpoint_provider_still_uses_the_default_fetch(tmp_path
 def test_focused_cli_uses_the_two_endpoint_hook_and_additive_json_without_leaks(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(api, "STATE_DIR", tmp_path)
     monkeypatch.setattr(oc_client, "oc_get", lambda route, timeout=10: route_data(credentials(), route))
+    import oc_subscriptions as subs
     calls = []
     monkeypatch.setattr(oc_usage, "http_json", successful_fetch(calls))
+    normalized = {"id": "openrouter:main", "provider": "openrouter", "ok": True, "status": "ok", "account": {}}
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: [normalized])
     assert oc_usage.main(["--provider", "openrouter", "--json"]) == 0
     output = capsys.readouterr().out
     data = json.loads(output)
@@ -308,7 +342,7 @@ def test_default_cli_includes_openrouter_text_and_json_additively(tmp_path, monk
     monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert set(data) == {"claude", "claude_accounts", "chatgpt", "claude_frame_line", "openrouter"}
+    assert set(data) == {"claude", "claude_accounts", "chatgpt", "claude_frame_line", "openrouter", "subscriptions"}
     assert data["openrouter"]["provider_data"]["credits_endpoint"] == "ok"
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out

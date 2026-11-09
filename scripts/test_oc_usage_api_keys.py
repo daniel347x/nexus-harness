@@ -12,6 +12,16 @@ import oc_usage_kimi as kimi
 import oc_usage_zai as zai
 
 NOW = 1_794_200_000.0
+
+
+@pytest.fixture(autouse=True)
+def empty_subscription_registry(monkeypatch, tmp_path):
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+
+
 KIMI_KEY = "sk-kimi-fixture-secret"
 ZAI_KEY = "zai-fixture-secret"
 OTHER_SECRET = "must-never-leak-other-provider"
@@ -283,9 +293,11 @@ def test_missing_credential_and_server_failure_are_explicit_unknown_without_trac
 
 
 def test_cli_focused_read_uses_real_credential_seam_and_never_prints_key(tmp_path, monkeypatch, capsys):
+    import oc_subscriptions as subs
     monkeypatch.setattr(api, "STATE_DIR", tmp_path)
     monkeypatch.setattr(oc_client, "oc_get", lambda route, timeout=10: route_data(credentials(), route))
     monkeypatch.setattr(oc_usage, "http_json", lambda url, headers, timeout=None: KIMI_BODY)
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: [_normalized("kimi")])
     assert oc_usage.main(["--provider", "kimi", "--json"]) == 0
     output = capsys.readouterr().out
     data = json.loads(output)
@@ -319,7 +331,7 @@ def test_default_json_is_additive_and_text_keeps_existing_prefix(monkeypatch, ca
     assert extended[:len(baseline)] == baseline
     assert oc_usage.main(["--json"]) == 0  # the new provider answered even though both legacy readings failed
     data = json.loads(capsys.readouterr().out)
-    assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai"} == set(data)
+    assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "subscriptions"} == set(data)
     assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
 
 
@@ -330,7 +342,38 @@ def test_legacy_focused_modes_never_touch_api_provider_registry(monkeypatch, cap
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
     assert oc_usage.main(["--provider", "claude", "--json"]) == 1
     data = json.loads(capsys.readouterr().out)
-    assert set(data) == {"claude", "chatgpt", "claude_frame_line", "claude_accounts"}
+    assert set(data) == {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "subscriptions"}
+
+
+def test_fresh_and_stale_cache_hits_keep_provider_plan(tmp_path):
+    import copy
+    body = copy.deepcopy(KIMI_BODY)
+    body["user"] = {"user_level_name": "LEVEL_ULTRA"}
+    first = kimi.kimi_usage(fetch=lambda u, h: body, credential_get=credential_get, now=NOW, cache_dir=tmp_path)
+    assert first["account"]["plan"] == "Ultra"
+    fresh = kimi.kimi_usage(fetch=lambda *a: pytest.fail("fresh cache"), credential_get=credential_get,
+                            now=NOW + 30, cache_dir=tmp_path)
+    assert fresh["account"]["plan"] == "Ultra"
+    stale = kimi.kimi_usage(fetch=lambda *a: (_ for _ in ()).throw(oc_usage.UsageHTTPError(503)),
+                            credential_get=credential_get, now=NOW + 120, cache_dir=tmp_path)
+    assert stale["status"] == "stale" and stale["account"]["plan"] == "Ultra"
+
+
+@pytest.mark.parametrize("last_good", [False, True])
+def test_rejected_key_is_auth_needed_with_historical_data_when_available(tmp_path, last_good):
+    if last_good:
+        kimi.kimi_usage(fetch=lambda u, h: KIMI_BODY, credential_get=credential_get, now=NOW, cache_dir=tmp_path)
+    reading = kimi.kimi_usage(fetch=lambda *a: (_ for _ in ()).throw(oc_usage.UsageHTTPError(401)),
+                              credential_get=credential_get, now=NOW + 120, cache_dir=tmp_path)
+    assert reading["status"] == "auth_needed" and reading["stale"] is last_good
+
+
+def test_lock_admission_failure_with_last_good_is_stale(tmp_path, monkeypatch):
+    kimi.kimi_usage(fetch=lambda u, h: KIMI_BODY, credential_get=credential_get, now=NOW, cache_dir=tmp_path)
+    monkeypatch.setattr(api, "_locked", lambda path: (_ for _ in ()).throw(api.ProviderError("reader in progress")))
+    reading = kimi.kimi_usage(fetch=lambda *a: pytest.fail("lock admission failed"), credential_get=credential_get,
+                              now=NOW + 120, cache_dir=tmp_path)
+    assert reading["status"] == "stale" and reading["observed_at"] == NOW
 
 
 def test_argparse_help_lists_new_providers(capsys):

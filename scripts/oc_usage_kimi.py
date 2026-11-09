@@ -168,7 +168,7 @@ def parse_kimi(body: Any) -> dict:
 def render_kimi(reading: dict) -> list[str]:
     """Kimi's human block; ratio-only counts stay honest and the wallet stays separate."""
     from oc_usage import when
-    title = "🌙 Kimi Code subscription"
+    title = "🌙 Kimi Code subscription" + api.account_suffix(reading)
     if not reading.get("ok") and not reading.get("stale"):
         lines = [f"{title}: unavailable: {reading.get('error')}"]
         if reading.get("retry_at"):

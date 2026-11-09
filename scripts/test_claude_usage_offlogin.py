@@ -12,6 +12,17 @@ import oc_usage as U
 
 
 NOW = 1_793_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def empty_subscription_registry(monkeypatch, tmp_path):
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+    monkeypatch.setattr(U, "CLAUDE_CACHE_DIR", tmp_path / "claude-cache")
+
+
 SECRET_ACCESS = "NEVER-PRINT-ACCESS"
 SECRET_REFRESH = "NEVER-PRINT-REFRESH"
 
@@ -117,8 +128,13 @@ def test_spawn_failure_is_honest_and_secret_free(tmp_path, monkeypatch):
 
     result = U.trigger_claude_renewal(account, _reading(), now=NOW, spawn=failed)
     assert result["status"] == "failed" and result["error"].endswith("(ValueError)")
+    assert result["retry_at"] == NOW + U.CLAUDE_RENEWAL_RETRY
     assert SECRET_REFRESH not in json.dumps(result)
-    assert not list((tmp_path / "cache").glob("*.renewal.json"))
+    markers = list((tmp_path / "cache").glob("*.renewal.json"))
+    assert len(markers) == 1 and json.loads(markers[0].read_text())["status"] == "failed"
+    cooled = U.trigger_claude_renewal(account, _reading(), now=NOW + 1,
+                                      spawn=lambda *a, **k: pytest.fail("cooldown must not respawn"))
+    assert cooled["status"] == "cooldown" and cooled["retry_at"] == result["retry_at"]
 
 
 def _census_fixture(tmp_path, monkeypatch):
@@ -198,7 +214,7 @@ def test_census_failed_spawn_does_not_claim_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(U, "trigger_claude_renewal", lambda *a, **k: {
         "status": "failed", "retry_at": None, "error": "could not start background Claude renewal (OSError)"})
     rows = U.claude_account_census(primary, now=NOW)
-    assert rows[0]["status"] == "unavailable" and rows[1]["status"] == "stale"
+    assert rows[0]["status"] == "auth_needed" and rows[1]["status"] == "stale"
     assert not rows[0]["reading"].get("refresh_triggered")
     assert rows[0]["reading"]["renewal_error"].endswith("(OSError)")
 
@@ -253,6 +269,7 @@ def test_main_json_preserves_legacy_claude_and_adds_account_census(monkeypatch, 
     monkeypatch.setattr(U, "claude_usage", lambda **kw: primary)
     monkeypatch.setattr(U, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "offline"})
     monkeypatch.setattr(U, "claude_account_census", lambda *a, **k: rows)
+    monkeypatch.setattr(U.oc_usage_api, "read_all", lambda: {})
     assert U.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["claude"] == original
@@ -274,7 +291,7 @@ def test_main_refresh_only_keeps_force_and_disables_background_renewal(monkeypat
     monkeypatch.setattr(U, "claude_account_census", census)
     assert U.main(["--account", "work", "--refresh-only", "--json"]) == 0
     assert seen["allow_renewal"] is False
-    assert seen["args"][3] == {"force": True}
+    assert seen["args"][3] == {}  # B2: only the primary --refresh-only read is forced.
     assert json.loads(capsys.readouterr().out)["claude_accounts"] == []
 
 
@@ -322,3 +339,32 @@ def test_explicit_refresh_skips_background_only_for_its_primary(monkeypatch, cap
     monkeypatch.setattr(U, "claude_account_census", census)
     assert U.main(["--account", "work", "--refresh", "--json"]) == 0
     assert seen["allow_renewal"] is True and seen["skip_renewal_label"] == "work"
+
+
+def test_failed_worker_records_cooldown_and_cleanup_preserves_it(tmp_path, monkeypatch):
+    account, path = _login(tmp_path)
+    _patch_login(monkeypatch, tmp_path, account, path)
+    key = U.hashlib.sha256(account["identity"].encode()).hexdigest()
+    owner = "worker-owner"
+    marker = tmp_path / "cache" / (key + ".renewal.json")
+    marker.parent.mkdir()
+    marker.write_text(json.dumps({"owner": owner, "expires_at": NOW + 100}))
+    failed = _reading("work", needs_login=True, local_auth_error=True, error="native renewal did not produce a current token")
+    result = U._record_claude_renewal_failure(key, owner, failed, now=NOW)
+    assert result["status"] == "failed" and result["retry_at"] == NOW + 60
+    U._clear_claude_renewal(key, owner)
+    assert marker.exists() and json.loads(marker.read_text())["status"] == "failed"
+    cooled = U.trigger_claude_renewal(account, _reading(), now=NOW + 1,
+                                      spawn=lambda *a, **k: pytest.fail("cooldown must not respawn"))
+    assert cooled["status"] == "cooldown" and "native renewal" in cooled["error"]
+
+
+def test_refresh_triggered_render_has_clock_line_and_far_reset_has_date():
+    reading = _reading("work", refresh_triggered=True, status="refresh_triggered", retry_at=NOW,
+                       error=U.CLAUDE_RENEWAL_MESSAGE)
+    lines = U.render(reading, None)
+    expected = U.time.strftime("%H:%M", U.time.localtime(round(NOW / 60) * 60))
+    assert any(f"⏳ not available yet — refresh triggered; retry about {expected}" in line for line in lines)
+    near = U.when(NOW + 86400, now=NOW)
+    far = U.when(NOW + 10 * 86400, now=NOW)
+    assert len(near.split()) == 2 and len(far.split()) == 3  # weekday+time versus weekday+date+time

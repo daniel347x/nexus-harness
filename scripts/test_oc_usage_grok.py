@@ -70,6 +70,10 @@ def getter(connections=None, credentials=None):
 
 @pytest.fixture(autouse=True)
 def no_live_network(monkeypatch, tmp_path):
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
     monkeypatch.setattr(api, "STATE_DIR", tmp_path)
     monkeypatch.setattr(oc_client, "oc_get", getter())
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: pytest.fail("unexpected live provider GET"))
@@ -96,13 +100,22 @@ def test_whole_point_ceiling_and_resolution(value, expected):
     assert window["scope"] == "account" and window["model"] is None
 
 
-@pytest.mark.parametrize("value", [None, True, "invalid", float("nan"), float("inf"), -1, 101])
+@pytest.mark.parametrize("value", [None, True, "invalid", float("nan"), float("inf"), -1])
 def test_unreported_or_invalid_percentage_is_unknown_not_zero(value):
     body = copy.deepcopy(BILLING)
     body["config"]["creditUsagePercent"] = value
     window = grok.parse_grok(body)["windows"][0]
     assert window["percent_used"] is window["used"] is window["remaining"] is None
     assert window["limit"] == 100 and window["percent_resolution"] == 1
+
+
+def test_over_one_hundred_is_exhausted_not_unknown():
+    body = copy.deepcopy(BILLING)
+    body["config"]["creditUsagePercent"] = 101
+    parsed = grok.parse_grok(body)
+    window = parsed["windows"][0]
+    assert window["percent_used"] == window["used"] == 100 and window["remaining"] == 0
+    assert "provider reports over 100%; pool exhausted" in parsed["notes"]
 
 
 def test_missing_percentage_and_reset_do_not_refuse_other_known_fields():
@@ -238,7 +251,7 @@ def test_401_is_auth_needed_or_stale_with_native_refresh_note(tmp_path, last_goo
         raise oc_usage.UsageHTTPError(401)
 
     reading = read(tmp_path, fetch=rejected, credential_get=get, now=NOW + 120)
-    assert reading["status"] == ("stale" if last_good else "auth_needed")
+    assert reading["status"] == "auth_needed"
     assert reading["stale"] is last_good and not reading["ok"]
     assert "HTTP 401" in reading["error"] and grok.REFRESH_NOTE in reading["error"]
     assert get.calls == ["/api/integration", "/api/credential"]
@@ -316,11 +329,13 @@ def test_credentials_and_extra_body_fields_never_reach_output_cache_or_logs(tmp_
     assert "5% used" in text and "95% left" in text
     assert set(reading["provider_data"]) == DETAIL
     assert reading["provider_data"]["product_usage"] == [{"product": "Api", "usage_percent": 5.0}]
+    import oc_subscriptions as subs
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: [reading])
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: BILLING)
     assert oc_usage.main(["--provider", "grok", "--json"]) == 0
     captured = capsys.readouterr()
     output = json.loads(captured.out)
-    assert set(output) == {"provider", "account_requested", "grok"}
+    assert set(output) == {"provider", "account_requested", "grok", "subscriptions"}
     assert output["provider"] == "grok" and output["grok"]["ok"]
     assert captured.err == "" and caplog.text == ""
     files = list(tmp_path.iterdir())
@@ -339,7 +354,8 @@ def test_default_cli_adds_grok_without_changing_legacy_readings(monkeypatch, cap
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: BILLING)
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "grok"} | set(api.PROVIDERS) == set(data)
+    assert ({"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "grok", "subscriptions"}
+            | set(api.PROVIDERS)) == set(data)
     assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
     assert data["grok"]["ok"] and data["grok"]["capabilities"]["at_limit"] == "stop"
     assert oc_usage.main([]) == 0

@@ -11,6 +11,16 @@ import oc_usage
 
 NOW = 1_792_200_000.0
 
+
+@pytest.fixture(autouse=True)
+def empty_subscription_registry(monkeypatch, tmp_path):
+    """CLI legacy-shape tests never discover Dan's real accounts or readers."""
+    import oc_subscriptions as subs
+    registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+
+
 CLAUDE_PAYLOAD = {
     "seven_day": {"utilization": 53.0, "resets_at": "2026-10-18T21:00:00+00:00"},
     "seven_day_opus": None,

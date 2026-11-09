@@ -98,7 +98,7 @@ def render_zai(reading: dict) -> list[str]:
     """Z.AI's human block, with exact counts and a truthful first-use reset unknown."""
     from oc_usage import when
     level = (reading.get("provider_data") or {}).get("level")
-    title = f"🔷 z.ai GLM Coding Plan ({level or 'plan unknown'})"
+    title = f"🔷 z.ai GLM Coding Plan ({level or 'plan unknown'})" + api.account_suffix(reading, include_plan=False)
     if not reading.get("ok") and not reading.get("stale"):
         lines = [f"{title}: unavailable: {reading.get('error')}"]
         if reading.get("retry_at"):
