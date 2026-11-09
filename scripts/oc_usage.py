@@ -1477,7 +1477,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: legacy Claude/ChatGPT readings and flags stay compatible while every enrolled Claude account appears under claude_accounts and registered API-key providers add focused/default reads and additive JSON keys. Due Claude logins renew in detached oc_usage.py workers; --refresh keeps deliberate synchronous renewal and --refresh-only stays non-renewing. Default text is Claude census, ChatGPT, then registered providers; any ok reading admits exit 0.,
+#   comment=Subscription quota CLI: legacy Claude/ChatGPT readings and flags stay compatible while every enrolled Claude account appears under claude_accounts and registered subscription providers (including Grok OAuth) add focused/default reads and additive JSON keys. Due Claude logins renew in detached oc_usage.py workers; --refresh keeps deliberate synchronous renewal and --refresh-only stays non-renewing. Default text is Claude census, ChatGPT, then registered providers; any ok reading admits exit 0.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -1491,7 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
                          "with --account it says which kind of account the label names")
     ap.add_argument("--account", metavar="LABEL",
                     help="read this account explicitly: any enrolled Claude label by default, a configured ChatGPT "
-                         "account with --provider chatgpt, or `main` with --provider kimi/zai; nothing is switched")
+                         "account with --provider chatgpt, or `main` with --provider kimi/zai/grok; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
