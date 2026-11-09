@@ -327,7 +327,7 @@ def sweep(*, wake: bool = True, quiet: bool = False, out: Callable[[str], None] 
         for sid, mine in list(owners.items())[:MAX_WAKES]:
             if sid in busy and all(loss.cause == "restart" for loss in mine):
                 continue
-            mid, text = message_id(now()), compose(mine)
+            mid, text = message_id(now() * 1000), compose(mine)
             for loss in mine:
                 ledger.note(loss, "pending", now_ms, wake=mid)
             ledger.wakes[mid] = {"session": sid, "keys": [loss.key for loss in mine], "text": text,
@@ -386,7 +386,9 @@ def after_lifecycle(what: str, *, out: Callable[[str], None] = print, sleep: Cal
 def render(report: Report, ledger: Ledger | None, busy: set[str] | None) -> str:
     if not report.losses:
         return "No background shell is waiting on a notice OpenCode will not deliver."
-    lines = [f"{len(report.losses)} background shell(s) OpenCode ended without telling their owner:"]
+    handled = sum(1 for loss in report.losses if ledger and loss.key in ledger.entries)
+    lines = [f"{len(report.losses)} background shell(s) OpenCode ended without telling their owner"
+             + (f" ({handled} already notified or recorded by the sweep: see the status column):" if handled else ":")]
     for loss in sorted(report.losses, key=lambda item: item.at_ms):
         entry = (ledger.entries.get(loss.key) if ledger else None) or {}
         owner = "busy" if busy and loss.session in busy else "idle" if busy is not None else "?"

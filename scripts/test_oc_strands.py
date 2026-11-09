@@ -125,6 +125,15 @@ def test_a_missing_inbox_table_is_unreadable(tmp_path):
 def test_message_ids_are_opencode_shaped_and_ascending():
     a, b = S.message_id(NOW_MS), S.message_id(NOW_MS + 1)
     assert a.startswith("msg_") and len(a) == 4 + 26 and a < b
+    # OpenCode's own id sh_1bdf16e12001… (the throwaway repro, 11-08 20:34:38 EST) encodes 1794188078610 ms:
+    assert S.message_id(1794188078610)[4:16] == "1bdf16e12001"
+
+
+def test_the_sweep_mints_ids_from_the_current_millisecond(tmp_path):
+    seed(tmp_path)
+    fake = FakeOpenCode([loss("sh_1", "ses_A")])
+    run(fake, tmp_path)
+    assert fake.sent[0][2][4:16] == S.message_id(NOW_MS)[4:16]
 
 
 # ---------------------------------------------------------------- the sweep
