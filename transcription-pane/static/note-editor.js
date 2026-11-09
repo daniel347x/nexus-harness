@@ -881,7 +881,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one desktop/phone Edit Note window with unchanged caller/context gestures message view length and Delete confirmation. Prefix discovery restores words with their own base; automatic opening non-consumingly copies foreign recovery while explicit Restore can adopt a verified exact version. Only the newest unresolved revision of an edit is automatic current text. A settled original-only revision, including protected source history finished by explicit Save or Cancel, stays in Recovery and is not offered as the current draft. Durable Undo parked results and all recovery versions use the existing recovery surface without an opening gate. Save/Cancel settle their edit and may finish the exact copied source version; Escape and close keep an unresolved source. Failed local settlement stays memory-only and does not refuse Save. Existing background run refusal and listener retirement remain.,
+  //   comment=Opens the one desktop/phone Edit Note window with unchanged caller/context gestures message view length and Delete confirmation. Prefix discovery restores words with their own base; automatic opening non-consumingly copies foreign recovery while explicit Restore can adopt a verified exact version. Only the newest unresolved revision of an edit is automatic current text. A higher-revision text-equals-base record of that edit id, including protected source history finished under the settling tab, shadows older unresolved history so it stays in Recovery and is not offered as the current draft; it does not hide a newer source revision. Durable Undo parked results and all recovery versions use the existing recovery surface without an opening gate. Save/Cancel settle their edit and may finish the exact copied source version; Escape and close keep an unresolved source. Failed local settlement stays memory-only and does not refuse Save. Existing background run refusal and listener retirement remain.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
@@ -901,9 +901,12 @@
     const saved = String(text ?? ''), drafts = readDraft(key);
     // Old immutable snapshots kept for unique originals are shown, but only the newest version of each edit is an
     // automatic current-text candidate. Prefer the unresolved current edit to settled original-only recovery.
-    // Explicit Save/Cancel leaves protected source history under a newer same-owner revision whose text equals its
-    // base, so this selector cannot promote that history after the copied latest witness is gone.
-    const latest = drafts.filter(entry => !drafts.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
+    // Explicit Save/Cancel shadows protected source history with a higher-revision text-equals-base record of that
+    // same edit id, written under the settling tab so it cannot share the source tab's next physical key. A newer
+    // source revision is not older than that marker and stays the automatic candidate.
+    const shadowedHistory = entry => entry.record.text !== entry.record.base && drafts.some(other =>
+      other.record.id === entry.record.id && other.record.text === other.record.base && other.record.rev > entry.record.rev);
+    const latest = drafts.filter(entry => !drafts.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev) && !shadowedHistory(entry));
     const selected = latest.find(entry => entry.record.text !== entry.record.base) || latest[0];
     let edit = selected ? edits().restore(selected, { consume: false }) : edits().begin({ targetKind: 'note', key: key || '', base: saved, text: saved });
     // A settled original-only record supplies alternatives, not obsolete current words. Reuse this owner's edit rather

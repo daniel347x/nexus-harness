@@ -6,8 +6,9 @@
  * Total write failure is still not a promise that a reload can recover them.
  * A non-consuming copy remembers the exact source witness and the older same-owner witnesses present then.
  * Explicit settlement may remove only that captured witness after the adopter's durable tuple with the recovered
- * base is verified, and then leaves a same-owner settled-evidence revision so protected history is not the next
- * automatic current draft. Opening never does. The older keys stay; they are not rewritten or rediscovered later.
+ * base is verified, and then leaves a text-equals-base evidence revision of that edit id under the settling tab.
+ * That key is not the source tab's next revision, so a source publication during the finish cannot be overwritten
+ * and cannot overwrite the marker. Opening never settles. The older keys stay; they are not rewritten or rediscovered later.
  * The editor owns UI/jobs; this module alone owns persisted note edits and their memory-only counterparts. */
 (function (root) {
   'use strict';
@@ -28,7 +29,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A non-consuming copy keeps the exact source witness and the older same-owner witnesses captured then. Explicit settlement may remove only that captured witness after the adopter's durable tuple with the recovered base is verified, then writes one same-owner text-equals-base evidence revision so protected history stays in Recovery and is not the next automatic current draft. A newer source revision is left alone. Failed persistence or unreadable storage keeps the complete memory record and the source; a never-durable original or parked string is retained until a verified recovery owner holds those exact words, including when a later write succeeds. Equality with unverified current text, in this record or another, is not that transfer. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A non-consuming copy keeps the exact source witness and the older same-owner witnesses captured then. Explicit settlement may remove only that captured witness after the adopter's durable tuple with the recovered base is verified, then writes one text-equals-base evidence revision of that edit id under the settling tab, never the source tab's next physical key, so protected history stays in Recovery and is not the next automatic current draft. A newer source revision keeps its own key and is left alone, including a publication that lands during that evidence write. Failed persistence or unreadable storage keeps the complete memory record and the source; a never-durable original or parked string is retained until a verified recovery owner holds those exact words, including when a later write succeeds. Equality with unverified current text, in this record or another, is not that transfer. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -228,11 +229,14 @@
         item.record.rev < entry.record.rev && item.witness.key !== entry.witness.key)
         .map(item => ({ key: item.witness.key, value: item.witness.value }));
     }
-    // One new immutable revision under the source's own id and owner. Never rewrites an existing key.
+    // One new immutable revision. Never rewrites an existing key. The caller chooses an owner the source
+    // publisher does not use: this writer must not target that tab's next id/owner/revision key.
     function writeSettledEvidence(record) {
       if (!valid(record)) return null;
       const witness = { key: physical(record), value: JSON.stringify(record) };
-      if (get(witness.key) !== null) return null;
+      const current = get(witness.key);
+      if (current === witness.value) return witness;
+      if (current !== null) return null;
       try {
         store().setItem(witness.key, witness.value);
         if (store().getItem(witness.key) !== witness.value) return null;
@@ -240,10 +244,11 @@
       return witness;
     }
     // After the captured latest witness is gone, an older revision kept for a unique original would become the
-    // newest of that source and the editor would offer its stale text. Write one same-owner revision whose text
-    // equals its base and which carries those protected words, so Recovery still has them and the existing
-    // newest-revision selector does not treat them as the current draft. A newer source revision already
-    // occupies that place and is left untouched. The captured older keys stay byte-exact.
+    // newest of that source tab and the editor would offer its stale text. Write one revision of that same edit
+    // id whose text equals its base and which carries those protected words, under this settling tab. The source
+    // publisher allocates only its own next revision, so the two continuations cannot share a physical key, including
+    // when the source publishes after this scan and during this write. A newer source revision already stored is
+    // left untouched. The captured older keys stay byte-exact.
     function settleProtectedHistory(copied) {
       const history = Array.isArray(copied.history) ? copied.history : [];
       if (!history.length) return true;
@@ -267,10 +272,12 @@
       });
       if (carrier.original == null && carrier.parked == null) return false;
       const base = typeof carrier.base === 'string' ? carrier.base : '';
+      // Keep the captured history time so this marker sorts behind the finishing tab's own later settled edit.
+      // A later Save then finishes that edit, not this marker, and the source tab's next key stays untouched.
       const witness = writeSettledEvidence({
-        id: copied.id, owner: copied.owner, targetKind: carrier.targetKind, key: carrier.key,
+        id: copied.id, owner, targetKind: carrier.targetKind, key: carrier.key,
         base, text: base, original: carrier.original, parked: carrier.parked ?? null,
-        rev: copied.rev + 1, at: now(),
+        rev: copied.rev + 1, at: carrier.at,
       });
       return !!witness && get(witness.key) === witness.value;
     }
@@ -304,8 +311,8 @@
     }
     // Finish the exact source captured when this record was copied. Not a foreign-version search: the witness
     // was stored on this live state at copy time. Failure keeps that source and does not throw. Once that
-    // witness is gone, protected history captured with it is settled as same-owner evidence rather than left
-    // as the next automatic current draft.
+    // witness is gone, protected history captured with it is settled as evidence under this tab rather than left
+    // as the next automatic current draft. That evidence does not occupy the source tab's next key.
     function settleCopied(id) {
       const state = live.get(id);
       const copied = state?.copiedFrom;

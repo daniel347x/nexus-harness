@@ -432,8 +432,13 @@
       await until(() => !D3.E.isOpen(), 'Quick Save');
       assert(D3.saves.at(-1) === saved, 'quick Save submitted protected history: ' + D3.saves.at(-1));
       const after = entries(storage, key);
-      const newest = after.filter(entry => !after.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev));
-      assert(!newest.some(entry => entry.record.text === R1 || entry.record.text === T), 'retained history is still an automatic current candidate');
+      const automatic = after.filter(entry => {
+        const newerSame = after.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev);
+        const shadowed = entry.record.text !== entry.record.base && after.some(other => other.record.id === entry.record.id && other.record.text === other.record.base && other.record.rev > entry.record.rev);
+        return !newerSame && !shadowed;
+      });
+      assert(!automatic.some(entry => entry.record.text === R1 || entry.record.text === T), 'retained history is still an automatic current candidate');
+      assert(after.some(entry => entry.record.id === protectedOlder.record.id && entry.record.owner !== protectedOlder.record.owner && entry.record.text === entry.record.base), 'finish did not leave settling-tab evidence beside the source history');
       assert(after.some(entry => [entry.record.text, entry.record.original, entry.record.parked].includes(O)), 'quick Save dropped exact O');
     });
   }
