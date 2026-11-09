@@ -7,9 +7,10 @@
     oc.sh usage_db sample
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
+    oc.sh usage_db phases                      # stamp phase and activity on every loaded call
     oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
 
-Build, sample and backup are quiet on success; --json prints the compact receipt.
+Build, sample, backup and phases are quiet on success; --json prints the compact receipt.
 Report and query print requested data. Source databases and native transcripts
 are read-only.
 """
@@ -45,11 +46,12 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Incrementally loads native OpenCode and deduplicated Claude responses into the independent ledger, enriches GPT tiers, prices GLM and records a quota snapshot on every successful build.,
+#   comment=Incrementally loads native OpenCode and deduplicated Claude responses into the independent ledger, enriches GPT tiers, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
 # ]
 def build(db, args, since, until):
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
+    from usage_db_phases import stamp_phases
     from usage_db_quota import import_history, sample
     started = time.time()
     receipt = {"since": since, "until": until, "program": args.program, "warnings": []}
@@ -60,6 +62,7 @@ def build(db, args, since, until):
         receipt["claude"] = ingest_claude(db, args.projects_root, records, since, until)
         receipt["classification"] = classify_sessions(db, source, records)
     receipt["tap"] = ingest_tap(db, args.tap, since, until)
+    receipt["phases"] = stamp_phases(db, since, until, args.opencode_db, args.host_db)
     # Single subscription routes identify their pool, unlike OpenAI/xAI's
     # credential-dependent routes. Never infer a historical account from now.
     db.execute("UPDATE calls SET billing_account='main',billing_evidence='Single Coding Plan provider route' WHERE provider IN ('zai-coding-plan','kimi-code-plan-global') AND billing_account IS NULL")
@@ -174,7 +177,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, sample, report, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, sample, report, phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -184,7 +187,7 @@ def main(argv=None):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
-    for name in ("build", "report", "sample", "query", "backup"):
+    for name in ("build", "report", "sample", "query", "backup", "phases"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -192,6 +195,9 @@ def main(argv=None):
             command.add_argument("--since", default="48h", help="duration or inclusive ISO timestamp with timezone")
             command.add_argument("--until", help="exclusive ISO timestamp with timezone; default now")
             command.add_argument("--program", help="program AP handle; build keeps the shared source ledger complete and report filters it")
+        if name == "phases":
+            command.add_argument("--since", help="duration or inclusive ISO timestamp; omit to stamp every loaded call")
+            command.add_argument("--until", help="exclusive ISO timestamp with timezone; default no upper bound")
         if name == "build":
             command.add_argument("--opencode-db", type=Path, default=OC_DB)
             command.add_argument("--host-db", type=Path, default=HOST_DB)
@@ -224,6 +230,16 @@ def main(argv=None):
                     from oc_history_settings import load as library_settings
                     dest = Path(library_settings().library_dir) / "usage-db"
                 result = backup(db, args.db.expanduser().resolve(), dest, args.keep_days)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                return 0
+            if args.command == "phases":
+                from usage_db_phases import stamp_phases
+                until = stamp(args.until, now) if args.until else None
+                since = stamp(args.since, until or now) if args.since else None
+                if since is not None and until is not None and since >= until:
+                    parser.error("--since must precede --until")
+                result = stamp_phases(db, since, until)
                 if args.json:
                     print(json.dumps(result, indent=2))
                 return 0

@@ -697,8 +697,8 @@ Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The l
 native Claude responses into `~/.local/state/opencode-companion/usage.sqlite`
 and records the subscription meters. Normal success is quiet; `--json` prints
 the build receipt. `usage_db report` gives program × seat type × model × thinking
-level statistics, cache-read distributions, drain per seat hour and conditional
-GLM Flash seat budgets. `--program`, `--role`, `--model`, `--level`, `--provider`
+level statistics, a by-phase cut, cache-read distributions, drain per seat hour and conditional
+GLM Flash seat budgets. Each build also stamps `phase` and `activity`. `usage_db phases` restamps every loaded call. `--program`, `--role`, `--model`, `--level`, `--provider`
 and `--account` select the report; `--hours-per-week` selects the workload target.
 `usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
@@ -731,7 +731,8 @@ Only implementers' job-context phases are classified in this default view. **The
 program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
 calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
 segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
-the socket's title or its `session_role:` line. Each flat RESULT leg is a job socket; leg/unit labels come from its
+the socket's title or its `session_role:` line. A quick worker's role is the role word there; one with no role word
+stays unclassified, and the pane shows its context and wall clock only, not an implementer phase split. Each flat RESULT leg is a job socket; leg/unit labels come from its
 title, and same-session follow-ups remain separate jobs.
 Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
 reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. CLI startup and the pane's

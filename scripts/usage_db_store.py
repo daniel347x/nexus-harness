@@ -24,6 +24,7 @@ CALL_COLUMNS = {
     "source_cost_usd": "REAL", "usage_known": "INTEGER", "peak": "INTEGER",
     "glm_credits": "REAL", "glm_peak_credits": "REAL", "glm_offpeak_credits": "REAL",
     "api_proxy_usd": "REAL", "source_updated_at": "REAL",
+    "phase": "TEXT", "phase_n": "INTEGER", "activity": "TEXT", "segment_id": "TEXT",
 }
 SESSION_COLUMNS = {
     "id": "TEXT PRIMARY KEY", "backend": "TEXT", "program_root": "TEXT",
@@ -39,7 +40,7 @@ SESSION_COLUMNS = {
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opens only the independent usage ledger and initializes normalized tables and query views without touching source databases.,
+#   comment=Opens only the independent usage ledger, adds any missing call columns including phase and activity, and rebuilds the query view without touching source databases.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -76,16 +77,29 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS calls_response ON calls(response_id);
         CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_root, seat_role);
         CREATE INDEX IF NOT EXISTS quota_window_time ON quota_readings(provider,account,window,observed_at);
-        CREATE VIEW IF NOT EXISTS call_details AS
+    """)
+    _ensure_columns(db)
+    db.execute("DROP VIEW IF EXISTS call_details")
+    db.execute("""
+        CREATE VIEW call_details AS
           SELECT c.*, s.program_root, p.name AS program_name, p.kind AS program_kind,
                  s.seat_role, s.agent, s.conductor_number, s.socket,
                  s.parent_session, s.fork_parent, s.fork_point, s.attribution,
                  s.role_evidence, s.first_call AS session_first_call,
                  s.last_call AS session_last_call, s.title AS session_title
           FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-          LEFT JOIN programs p ON p.id=s.program_root;
+          LEFT JOIN programs p ON p.id=s.program_root
     """)
     return db
+
+
+def _ensure_columns(db):
+    """Add ledger columns a database created before them does not have. Never drops or rewrites a row."""
+    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS)):
+        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 def state_get(db, key, default=None):

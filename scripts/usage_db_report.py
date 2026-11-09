@@ -157,7 +157,7 @@ def targets(rows, hours, weekly_credits):
 #   id=usage-db-report@make_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix with token distributions, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     where, params = where_clause(since, until, **filters)
@@ -203,7 +203,9 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                     "parallel_seats_for_budget": fit["weekly_budget_points"] / (rate * slope * hours),
                     "weekly_budget_points": fit["weekly_budget_points"], "budget_period": fit["budget_period"],
                     "hours_per_seat": hours, "condition": fit["status"]})
-    return {"schema": "usage-db-report/1", "since": iso(since), "until": iso(until), "filters": filters,
+    phased = phase_cut(rows)
+    return {"schema": "usage-db-report/2", "since": iso(since), "until": iso(until), "filters": filters,
+            "by_phase": phased, "by_activity": activity_cut(rows),
             "total": aggregate(rows, (), window_hours)[0] if rows else {}, "programs": programs, "roles": role_rows,
             "pools": by_pool, "matrix": matrix, "glm_targets": targets(rows, hours, weekly_credits),
             "glm_by_period": aggregate([r for r in rows if r["provider"] == "zai-coding-plan"], ("seat_role", "model", "thinking_level", "peak"), window_hours),
@@ -224,8 +226,60 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                        f"GPT priority is weighted by {FAST_MULTIPLIER} as the supplied subscription-use proxy; it is not an independently fitted multiplier.",
                        "GLM Flash targets reprice observed workloads at 2.3 fresh, 0.56 cached and 8 output credits per 10,000 tokens at peak, half off-peak. Reasoning is charged once as output.",
                        "Level comparisons are observational workload cohorts, not controlled evidence that changing thinking level causes the measured difference.",
+                        "Phase is forward-only within a job segment: a call's phase is the latest boundary already crossed, and a later read does not move it back. Activity is what that call did.",
+                        "An absent boundary is not guessed. Conductors, helpers, Managers and roles without a phase reading have activity only; phase stays NULL. Unreadable sessions stay NULL.",
+                        "Phase wall time is the span of that phase's calls inside each segment, including gaps between them, plus a recorded final duration. It is not CPU time. Context growth is last context minus first inside that segment-phase.",
                        "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours and persisted call-account identity would improve them.",
                        "Monthly meter budgets are prorated to a week using a 30.4375-day average month, rather than spending a whole month every week. A continuous Singapore calendar week has 20 peak and 148 off-peak hours."]}
+
+
+def _segment_span(calls):
+    wall = growth = 0
+    growth_known = False
+    segments = defaultdict(list)
+    for call in calls:
+        segments[call.get("segment_id") or call["session_id"]].append(call)
+    for grouped in segments.values():
+        wall += max(call["timestamp"] + (call["duration_ms"] or 0) / 1000 for call in grouped) - min(call["timestamp"] for call in grouped)
+        ordered = [call["context_tokens"] for call in sorted(grouped, key=lambda call: (call["timestamp"], call["id"])) if call["context_tokens"] is not None]
+        if ordered:
+            growth += ordered[-1] - ordered[0]
+            growth_known = True
+    return wall / 3600, growth if growth_known else None
+
+
+def phase_cut(rows):
+    """Tokens, calls, wall hours and context growth by seat role and forward-only phase. NULL phase is its own row."""
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[(row.get("seat_role") or "unknown", row.get("phase_n"), row.get("phase"))].append(row)
+    role_reads = defaultdict(int)
+    for row in rows:
+        role_reads[row.get("seat_role") or "unknown"] += row["cache_read"] or 0
+    out = []
+    for (role, number, phase), calls in grouped.items():
+        wall, growth = _segment_span(calls)
+        reads = sum(call["cache_read"] or 0 for call in calls)
+        out.append({"seat_role": role, "phase_n": number, "phase": phase or "unplaced",
+                    "round_trips": len(calls), "sessions": len({call["session_id"] for call in calls}),
+                    "cache_read": reads, "cache_write": sum(call["cache_write"] or 0 for call in calls),
+                    "input_uncached": sum(call["input_uncached"] or 0 for call in calls),
+                    "output": sum(call["output"] or 0 for call in calls),
+                    "reasoning": sum(call["reasoning"] or 0 for call in calls),
+                    "share_of_role_cache_read": reads / role_reads[role] if role_reads[role] else None,
+                    "wall_hours": wall, "context_growth": growth})
+    return sorted(out, key=lambda row: (row["seat_role"], row["phase_n"] is None, row["phase_n"] or 0, row["phase"]))
+
+
+def activity_cut(rows):
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[(row.get("seat_role") or "unknown", row.get("activity") or "unplaced")].append(row)
+    out = []
+    for (role, activity), calls in grouped.items():
+        out.append({"seat_role": role, "activity": activity, "round_trips": len(calls),
+                    "cache_read": sum(call["cache_read"] or 0 for call in calls)})
+    return sorted(out, key=lambda row: (row["seat_role"], -row["cache_read"]))
 
 
 def number(value, digits=1):
@@ -238,6 +292,18 @@ def render(report, detail=True):
              "## Totals by program", "", "| Program | Trips | Cache read M | Cache write M | Fresh M | Output M | Reasoning M | GLM credits |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for r in report["programs"]:
         lines.append("| " + " | ".join([r["program_root"], str(r["round_trips"]), *[number((r["tokens"][k]["total"] or 0) / 1e6, 3) if r["tokens"][k]["total"] is not None else "unknown" for k in TOKENS[:5]], number(r["glm_credits"])]) + " |")
+    lines += ["", "## By phase", "",
+              "Phase is forward-only inside a job segment. Activity is what that call did. Unplaced means the phase could not be determined.",
+              "Wall hours are the span of the phase's calls in each segment, including gaps. Context growth is last context minus first, in millions of tokens.",
+              "", "| Seat type | Phase | Trips | Cache read M | Share of role's reads | Wall hours | Context growth M |",
+              "|---|---|---:|---:|---:|---:|---:|"]
+    for row in report.get("by_phase") or []:
+        lines.append("| " + " | ".join([
+            row["seat_role"], f"{row['phase_n'] or '—'} {row['phase']}", str(row["round_trips"]),
+            number(row["cache_read"] / 1e6, 3),
+            number(None if row["share_of_role_cache_read"] is None else 100 * row["share_of_role_cache_read"], 1),
+            number(row["wall_hours"], 2),
+            number(None if row["context_growth"] is None else row["context_growth"] / 1e6, 3)]) + " |")
     lines += ["", "## Drain by seat type", "", "| Seat type | Trips | Seat hours | Trips / seat hour | Cache read M | Read M / seat hour | GLM credits / seat hour | API proxy $ / seat hour |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for r in report["roles"]:
         read = r["tokens"]["cache_read"]["total"]

@@ -166,3 +166,49 @@ For useful Claude/GPT/Kimi fits, collect a reading about every five minutes for
 hours across varied workloads. Whole-point rounding, stale meters, outside
 client traffic and missing account provenance limit precision. `usage_db sample`
 is a one-shot building block; no timer or cron entry is installed by this command.
+
+## Phase and activity
+
+Every build stamps the calls it loaded. `usage_db phases` restamps every loaded
+call (or a `--since` window). A normal run is quiet.
+
+`calls.phase` is the job phase already reached. It only moves forward: once a
+segment is in phase 3, a later read is still phase 3. `calls.phase_n` is 1–4,
+the same position in every role that has a reading, so phase 2 can be compared
+across roles. `calls.activity` is what that call did (source read, edit,
+Workflowy read, test, report writing, helper, prose, …). `calls.segment_id` is
+`session_id#n`; a follow-up job in the same session is its own segment.
+
+The role is `sessions.seat_role`. A quick worker with no role word is not treated
+as an implementer. Where a boundary cannot be determined, `phase` stays NULL.
+
+| Role | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| implementer | loading | recon (first source read) | implementation (first edit) | finalization (first own-socket write after the last edit) |
+| findings auditor, adjudicator | loading | reading the target | judging | verdict |
+| RECON, spec author, prompt author | loading | reading | writing | report |
+| Conductor, helper, Manager, and every other role | activity only | | | |
+
+Implementer boundaries are telemetry's own. For the other readings, phase 2
+starts at the first source, doc or Workflowy read that is not the worker's own
+socket; phase 3 at the first non-report write; phase 4 at the first report after
+that write, or at the first report if there is no other write. An opaque command
+is not used as a read boundary.
+
+```sql
+SELECT phase_n, phase, count(*) AS calls, sum(cache_read) AS cache_read
+FROM call_details WHERE seat_role='implementer'
+GROUP BY phase_n, phase ORDER BY phase_n;
+
+SELECT phase_n, phase, count(*) AS calls, sum(cache_read) AS cache_read
+FROM call_details WHERE seat_role='findings auditor'
+GROUP BY phase_n, phase ORDER BY phase_n;
+
+SELECT segment_id, phase, activity, count(*) AS calls, sum(cache_read) AS cache_read
+FROM calls WHERE session_id='ses_…'
+GROUP BY 1, 2, 3 ORDER BY 1, min(timestamp);
+```
+
+`usage_db report` prints the same cut: calls, cache read, share of that role's
+reads, wall hours and context growth per phase. Wall hours are the span of the
+phase's calls inside each segment, including gaps, not CPU time.

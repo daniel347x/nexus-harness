@@ -1063,18 +1063,38 @@ ROLE_RULES = (  # (role, pattern) on a session or socket title, first match wins
     ("FINDINGS AUDITOR", re.compile(r"\bFINDINGS AUDITOR\b|· Findings ·|\bAudit \d|\bspec audit\b|\bpost-revision audit\b")),
     ("ADJUDICATOR", re.compile(r"\bADJUDICATOR\b")),
 )
+# Mixed-case and role words the uppercase rules miss. Used only when ROLE_RULES misses, so an existing
+# first-match (CONSOLIDATOR before "spec author") is unchanged. A quick worker's role is this word; none stays unclassified.
+ROLE_WORDS = (
+    ("CONDUCTOR", re.compile(r"\bconductor\b", re.I)),
+    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b", re.I)),
+    ("PROMPT AUTHOR", re.compile(r"\bprompt author\b", re.I)),
+    ("SPEC AUTHOR", re.compile(r"\bspec author\b", re.I)),
+    ("CONSOLIDATOR", re.compile(r"\bconsolidator\b", re.I)),
+    ("CONSOLIDATION AUDITOR", re.compile(r"\bconsolidation auditor\b", re.I)),
+    ("RECON", re.compile(r"\brecon\b", re.I)),
+    ("TEST ANALYST", re.compile(r"\btest analyst\b", re.I)),
+    ("NAVIGATOR", re.compile(r"\bnavigator\b", re.I)),
+    ("PLANNER", re.compile(r"\bplanner\b", re.I)),
+    ("FOCUSED AUDITOR", re.compile(r"\bfocused auditor\b", re.I)),
+    ("WHOLE-UNIT AUDITOR", re.compile(r"\bwhole-?unit auditor\b", re.I)),
+    ("FINDINGS AUDITOR", re.compile(r"\bfindings auditor\b|· Findings ·|\baudit \d|\bspec audit\b|\bpost-revision audit\b", re.I)),
+    ("ADJUDICATOR", re.compile(r"\badjudicat", re.I)),
+    ("IMPLEMENTER", re.compile(r"\bimplementer\b", re.I)),
+    ("STRICTNESS PASS", re.compile(r"\bstrictness(?: pass)?\b", re.I)),
+)
 SUPPORTED = {"IMPLEMENTER"}
 
 
 def role_of_title(title: str) -> str | None:
+    """The role word in a session or socket title, or None. No role word is not an implementer."""
     t = title or ""
     for role, rx in ROLE_RULES:
         if rx.search(t):
             return role
-    # a quick worker's own description, e.g. '⚡ quick worker · Astra implementer: install …' (never a prompt author's)
-    if re.search(r"quick worker|⚡ QUICK", t) and re.search(r"\bimplementer\b", t, re.I) \
-            and not re.search(r"recon|audit|author|adjudicat", t, re.I):
-        return "IMPLEMENTER"
+    for role, rx in ROLE_WORDS:
+        if rx.search(t):
+            return role
     return None
 
 
@@ -1082,7 +1102,7 @@ def role_of_label(value: str) -> str | None:
     """A socket's `session_role:` value (up to three words, e.g. 'IMPLEMENTER · agent …' captured as IMPLEMENTER) → a
     role name: the longest leading run of words that names a role exactly, else None."""
     words = (value or "").replace("_", " ").upper().split()
-    names = {role for role, _rx in ROLE_RULES} | {"STRICTNESS"}
+    names = {role for role, _rx in ROLE_RULES} | {role for role, _rx in ROLE_WORDS} | {"STRICTNESS"}
     for n in range(len(words), 0, -1):
         v = " ".join(words[:n])
         if v in names:
@@ -1741,13 +1761,13 @@ def point(call: tuple | None, how: str = "") -> dict | None:
 #   id=oc-telemetry@analyze_segment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Places job boundaries: first source contents (shell-parsed flagged; uncertain earlier output flagged without guessing), first real edit (tools outrank shell), first own write after the last file edit (earlier reports flagged); prep gap, activity growth, largest items and helpers.,
+#   comment=Places job boundaries and retains each classified call: first source contents, first real edit, first own write after the last file edit; an uncertain read is flagged, not used as a boundary.,
 # ]
 def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> dict:
     """Place boundaries from classified calls, retaining uncertain earlier source candidates as review flags."""
     seg = {"index": None, "start_idx": steps[a]["i"], "end_idx": steps[b - 1]["i"], "follow_up": a > 0,
            "t_start": steps[a]["t"], "t_end": max(s["t"] for s in steps[a:b]) or steps[a]["t"],
-           "flags": [], "categories": {}}
+           "flags": [], "categories": {}, "placed": []}
     occs = [s for s in steps[a:b] if s["k"] == "assistant" and s.get("occ")]
     seg["tokens_start"] = occs[0]["occ"] if occs else None
     seg["tokens_end"] = occs[-1]["occ"] if occs else None
@@ -1761,6 +1781,10 @@ def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> d
             seg["categories"][cat] = seg["categories"].get(cat, 0) + 1
             rec = (s["i"], s["t"], s.get("occ") or 0, cat, note, c.get("desc", c["tool"]), c)
             calls.append(rec)
+            handle = (c.get("h") or {}).get("node_handle") or (c.get("h") or {}).get("parent_handle") or ""
+            seg["placed"].append({"idx": s["i"], "id": s.get("id"), "cat": cat,
+                                  "weight": (c.get("out_len") or 0) + (c.get("in_len") or 0),
+                                  "own": bool(handle) and handle in ctx["own"]})
             weights.setdefault(s["i"], []).append((GROUP.get(cat, "tests_shell"), c.get("out_len", 0) + c["in_len"]))
             if cat == "delegate":
                 ctx["helper_sids"].update(x for x in c.get("sids", []) if x != sid)
@@ -1902,9 +1926,11 @@ def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> d
 
 
 def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
-    """(role, source) from the session title, then the socket's own title line, then its `session_role:` line; a quick
-    worker that names no role anywhere is read as an implementer (its boundaries are the same; one that never edits
-    shows no edit)."""
+    """(role, source) from the session title, then the role word in the socket's own title, then its `session_role:` line.
+
+    A quick worker's role is that word. One with no role word stays unclassified: it is not an implementer, and the
+    programs pane shows context and wall clock only, never a phase split.
+    """
     if s.get("agent") == "conductor" or s.get("host_role") == "conductor":
         return "CONDUCTOR", "agent"
     if s.get("kind") == "helper" or s.get("host_role") == "helper":
@@ -1921,8 +1947,6 @@ def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
         r = role_of_label(ctx["srole"])
         if r:
             return r, "socket session_role"
-    if re.search(r"quick worker", s.get("title", ""), re.I):
-        return "IMPLEMENTER", "quick worker"
     return None, ""
 
 
