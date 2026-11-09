@@ -52,6 +52,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   const el = id => {
     if (!elements.has(id)) elements.set(id, {
       value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {}, options: [], dataset:{},
+      get ownerDocument() { return ctx.document; },
       replaceChildren(...children) { this.children=children; this.options=children; this.value=children[0]?.value || ''; },
       focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
       add(o) { this.options.push(o); if (!this.value) this.value = o.value; }, showModal() {}, close() {}, addEventListener(name, fn) { this['on'+name] = fn; },

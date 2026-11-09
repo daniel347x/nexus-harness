@@ -5,6 +5,7 @@
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
 <script src="../static/note-editor.js"></script>
+<script src="startup-focus-browser.js"></script>
 <script>
 // note-editor.js alone, on a page standing in for both hosts (the desktop panel, then the phone's whole-screen sheet). The
 // provider call is stubbed (opcRefineCore.callWithRetry); everything else is the real refine-core.js and refine-defaults.js.
@@ -25,6 +26,7 @@
   globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({options,resolve,reject});
     options.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('Refine canceled.'),{userCanceled:true})),{once:true});})};
   try {
+    checks.push(...await runStartupFocusChecks('notes'));
     localStorage.clear();
     // ---- open, multi-line, focus, on the page's body (the desktop's large panel)
     const saves=[];let answer=()=>true;

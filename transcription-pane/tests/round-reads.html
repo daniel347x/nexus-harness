@@ -1,6 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Round reads: a round is unread or read only by Dan's own marks — actual /m page and desktop viewer, actual marks.js, one in-memory store</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1000px;height:700px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
+<script src="conversation-harness.cjs"></script>
 <script>
 // U1's regressions on both devices, against the actual pages and the actual marks.js over one fake /api/marks/round-reads
 // kept HERE (the parent), so every page load (a reload, the other device) talks to the same "server":
@@ -22,10 +23,12 @@
   // ---- the store, as /api/marks/round-reads answers (round_reads.py): one document per conversation (the session part
   // of any stamped item key), since = the baseline (a reply older than it counts read unless marked), a revision per write.
   const T0=1760000000,SINCE=1760500000;
-  const RR={docs:{},revs:{},gets:[],peeks:[],posts:[],gone:false};
-  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.peeks=[];RR.posts=[];RR.gone=false;};
+  const RR={docs:{},revs:{},gets:[],peeks:[],posts:[],gone:false,transport:null};
+  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.peeks=[];RR.posts=[];RR.gone=false;RR.transport=null;};
   const sessionOf=key=>typeof key==='string'&&key.startsWith('item:')&&key.lastIndexOf('@')>5?key.slice(5,key.lastIndexOf('@')):null;
-  window.roundReads=(url,init)=>{
+  window.roundReads=(url,init,host)=>{
+    // U10 schedules use the maintained C13 owner: protocol effects commit before held/lost ACK delivery.
+    if(RR.transport)return RR.transport.fetch(url,init,{host,tab:host}).then(async response=>({status:response.status,data:{...await response.json(),since:SINCE}}));
     const err=(status,code)=>({status,data:{schemaVersion:1,status:code,error:code}});
     if(RR.gone)return err(404,'missing');
     const u=new URL(url,location.href),doc=s=>RR.docs[s]||(RR.docs[s]={}),rev=s=>String(RR.revs[s]||0);
@@ -57,13 +60,13 @@
     return {uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}]};};
   const host=(n,role,title)=>({source:'host',role,...ids(n),generation:1,title,createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
   const M=host(7,'Manager','Reads Manager'),W=host(8,'Conductor','Reads Conductor');
-  window.F={M,W,EM:[],EW:[],requests:[],errors:[],reply:false,replies:[],subs:[],gold:null};
+  window.F={M,W,M2:null,EM:[],EW:[],EM2:[],requests:[],errors:[],reply:false,replies:[],subs:[],gold:null};
   // A fresh store and a fresh pair of conversations: the Manager's three rounds from before since, the Conductor's after.
   // A round's state as the engine holds it, by its reply: true read, false unread (the code before U1 has no read: its
   // seen-ness, false while unseen), undefined when it is not listed.
   const roundState=(s,word)=>{const e=s.rounds?.find(r=>r.info?.reply?.head?.startsWith(word+' answer'));return e?(e.read!==undefined?e.read:e.seen):undefined;};
   const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
-    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];F.replies=[];F.subs=[];F.gold=null;return C;};
+    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.M2=null;F.EM2=[];F.requests=[];F.errors=[];F.replies=[];F.subs=[];F.gold=null;return C;};
   try {
     const base=new URL('../static/',location.href),read=async name=>{const r=await fetch(new URL(name,base));return r.ok?r.text():'';};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -88,10 +91,10 @@
       const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
+        if(url.startsWith('/api/marks/')){const r=await parent.roundReads(url,init,'phone');return reply(r.data,r.status);}
         if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
-        const c=[fixture.M,fixture.W].find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:fixture.EM;
+        const c=[fixture.M,fixture.W,fixture.M2].filter(Boolean).find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:c===fixture.M2?fixture.EM2:fixture.EM;
         const who={source:'host',role:c.role,executionId:c.executionId,generation:c.generation,targetRef:c.targetRef,uuid:c.uuid};
         if(url.startsWith('/api/claude/sessions'))return reply(env({sessions:[fixture.M],hasMore:false,status:'complete'}));
         if(url.startsWith('/api/claude/state'))return reply(env({...who,capabilities:c.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false,background_tasks:{}}}));
@@ -140,11 +143,11 @@
       const row=(c,ref,title)=>({sessionRef:ref,uuid:c.uuid,title,sessionLabel:title,cwd:'/work',source:'host',role:c.role,state:'ready',lifecycle:'live',
         executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
-        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/marks/')){const r=await parent.roundReads(url,init,'desktop');return new Response(JSON.stringify(r.data),{status:r.status});}
         if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
-        else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
+        else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1'),...(fixture.M2?[row(fixture.M2,'s3','Manager-Session-2')]:[])],hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
-        else if(url.startsWith('/api/claude/events')){const E=q.sessionRef==='s2'?fixture.EW:fixture.EM;
+        else if(url.startsWith('/api/claude/events')){const E=q.sessionRef==='s2'?fixture.EW:q.sessionRef==='s3'?fixture.EM2:fixture.EM;
           data=envelope({sessionRef:q.sessionRef,scopeRef:'scope-'+q.sessionRef,fileEpoch:'epoch-'+q.sessionRef,leafRef:'leaf',targetRef:'target-'+q.sessionRef,
             events:E.slice(-90).map(e=>JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta'});}
         else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
@@ -168,7 +171,7 @@
       const dstate=word=>roundState(drounds(),word);
       const ddot=text=>{const n=drow(text)?.querySelector('.event-read');return n&&!n.hidden?n.textContent:'';};
       const dsay=()=>JSON.stringify({pill:badge.textContent,lit:badge.dataset.unseen||'',above:drounds().above,below:drounds().below,total:drounds().total,follow:dapi.state.follow});
-      const open=async(ref,last)=>{await until(()=>dapi.state.inventory?.length===2,'desktop inventory');
+      const open=async(ref,last)=>{await until(()=>dapi.state.inventory?.length>=2,'desktop inventory');
         await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef===ref));
         await until(()=>dapi.state.session?.sessionRef===ref&&!dapi.state.loading&&drow(last),'desktop open '+ref);
         await until(()=>!dw.opcMarks||ref!=='s1'||dw.opcMarks.kind('round-reads').available,'desktop store',200).catch(()=>{});await sleep(80);};
@@ -176,6 +179,50 @@
     };
     // Both frames emptied (their timers gone) before a scenario loads its own pages.
     const blank=async()=>{for(const id of ['phone','desk']){const f=document.getElementById(id),loaded=new Promise(r=>f.onload=r);f.srcdoc='<!doctype html><p>idle '+(++loads)+'</p>';await loaded;}};
+
+    // CV-06 has two independent discriminators: a navigation during a committed-but-held ACK, then an acknowledged
+    // command whose offered Undo is clicked from another Manager. Existing same-view controls remain in rounds-pill.
+    window.u10ReadEvidence=[];
+    async function capturedReadCases(){
+    for(const device of ['phone','desktop'])await scenario(device+' CV-06',async()=>{
+      const A=fresh();A.round('Fourth');A.round('Fifth');F.M2=host(9,'Manager','Reads Manager Two');
+      const B=conversation(F.M2.uuid,'b');B.later();B.round('Bone');B.round('Btwo');F.EM2=B.E;
+      const reader=ConversationHarness.makeReader({fixtures:[],origin:location.origin});RR.transport=reader;
+      const seed=()=>reader.marks.set('round-reads:'+A.session,{revision:10,entries:{[A.keyOf('Opening')]:{read:true,at:T0},[A.keyOf('Fourth')]:{read:false,at:T0}}});seed();
+      await blank();const page=device==='phone'?await phone():await desktop();
+      if(device==='phone')await page.ready();else await page.open('s1','Fifth answer');
+      const w=page.w||page.dw,d=page.d||page.dd,reads=w.opcMarks.kind('round-reads'),rounds=page.rounds||page.drounds;
+      const el=name=>device==='phone'?page.el(name):page.de('history-'+name);
+      const paint=()=>JSON.stringify({session:reads.session(),total:rounds().total,pill:(page.pill||page.badge).textContent,
+        keys:rounds().rounds.map(entry=>[entry.info.readKey,entry.read]),rows:el(device==='phone'?'messages':'events').textContent});
+      const openA=async()=>{if(device==='phone'){page.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:M.sessionRef,scopeRef:M.scopes[0].scopeRef,
+          executionId:M.executionId,uuid:M.uuid,source:'host',title:M.title,label:'Manager'}},{readOnly:true});await until(()=>page.has('Fifth answer')&&page.settled(),'CV-06 A reopen');}else await page.open('s1','Fifth answer');await reads.refresh();await sleep(40);};
+      const openB=async()=>{if(device==='phone'){const m=F.M2;page.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:m.sessionRef,scopeRef:m.scopes[0].scopeRef,
+          executionId:m.executionId,uuid:m.uuid,source:'host',title:m.title,label:'Manager'}});await until(()=>page.api.state.viewing&&page.has('Btwo answer')&&page.settled(),'CV-06 B open');}
+        else await page.open('s3','Btwo answer');await until(()=>reads.session()===B.session&&rounds().total===2,'CV-06 B marks');await sleep(40);};
+      const tapMark=async()=>{(page.pill||page.badge).click();await until(()=>!el('rounds-seen').hidden&&!el('rounds-seen').disabled,'CV-06 offered command');el('rounds-seen').click();};
+      const posts=()=>reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/marks/round-reads');
+      const values=()=>reader.marks.get('round-reads:'+A.session)?.entries||{};
+      for(const phase of ['held ACK','acknowledged Undo']){
+        if(phase==='acknowledged Undo'){seed();await openA();}
+        check(device+' CV-06 '+phase+': A has explicit false, absence and an unrelated true entry',rounds().total===2&&reads.explicit(A.keyOf('Fourth'))?.read===false&&reads.explicit(A.keyOf('Fifth'))===null&&reads.explicit(A.keyOf('Opening'))?.read===true);
+        if(phase==='held ACK')reader.plan({id:'cv06-'+device,lane:'ack',path:'/api/marks/round-reads',hold:true});
+        const start=posts().length;await tapMark();await until(()=>posts().length===start+1,'CV-06 accepted POST');
+        check(device+' CV-06 '+phase+': A commits the original known keys before navigation',values()[A.keyOf('Fourth')]?.read===true&&values()[A.keyOf('Fifth')]?.read===true&&posts().at(-1).body.session===A.session);
+        if(phase==='acknowledged Undo')await until(()=>d.querySelector('.rounds-toast'),'CV-06 toast offered in A');
+        await openB();const before=paint();if(phase==='held ACK'){reader.release('cv06-'+device);await sleep(80);}
+        const toast=d.querySelector('.rounds-toast');record(device+' CV-06 '+phase+': accepted A completion offers Undo from B',toast?.textContent==='Marked 2 readUndo');
+        const undoStart=posts().length;if(toast){toast.querySelector('.rounds-toast-undo').click();await sleep(80);}
+        record(device+' CV-06 '+phase+': Undo from B restores A false and absence, preserving explicit true',
+          values()[A.keyOf('Fourth')]?.read===false&&!Object.hasOwn(values(),A.keyOf('Fifth'))&&values()[A.keyOf('Opening')]?.read===true);
+        record(device+' CV-06 '+phase+': one captured A Undo, zero B writes',posts().length===undoStart+1&&posts().at(-1).body.session===A.session&&
+          JSON.stringify(posts().at(-1).body.set)===JSON.stringify({[A.keyOf('Fourth')]:false,[A.keyOf('Fifth')]:null})&&posts().every(r=>r.body.session===A.session));
+        record(device+' CV-06 '+phase+': no A result or Undo paints into B',before===paint()&&reads.explicit(A.keyOf('Fourth'))===null&&rounds().total===2);
+      }
+      window.u10ReadEvidence.push({device,case:'CV-06',requests:reader.requests,mutations:reader.mutations,receipts:reader.receipts});
+      check(device+' CV-06: no uncaught actual-page errors',F.errors.length===0);
+    });
+    }
 
     // ================================================================ R1 · Following at the bottom: three rounds arrive
     await scenario('phone R1',async()=>{
@@ -554,8 +601,9 @@
         !!g&&q.dw.getComputedStyle(reply).right==='-6px'&&Math.abs(mid(g)-mid(last))<=4&&rects.every(x=>!overlap(x,g))&&Math.abs(prose.getBoundingClientRect().right-g.right)<=4);
     });
 
+    await capturedReadCases();
   } catch(e) { checks.push({name:e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,u10ReadEvidence:window.u10ReadEvidence},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>

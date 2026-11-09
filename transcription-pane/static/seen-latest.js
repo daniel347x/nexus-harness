@@ -457,15 +457,23 @@
     toast.append(label, button); doc.body.append(toast);
     return toast;
   }
-  // Mark all read (both pages): every listed round still unread is written read in one store write, the row-level cue
-  // goes quiet, and the toast offers Undo, which writes back the previous explicit values (null where there was none).
+  // @beacon[
+  //   id=opc-rounds@markAllRead,
+  //   slice_labels=opc-pane,opc-rounds,opc-marks,
+  //   kind=ast,
+  //   comment=The shared desktop/phone Mark all read command captures currently known unread keys in the one marks client. Its ten-second Undo closes over the owner-bound receipt, restoring previous bool/null values even from another conversation. Partial and uncertain completions retain Undo and are labelled honestly; this is not outline-through-boundary discovery.,
+  // ]
   async function markAllRead(doc, rounds, reads, tracker) {
     const keys = (rounds?.rounds || []).filter(entry => entry.read === false && entry.info.readKey).map(entry => entry.info.readKey);
     tracker?.quiet?.();
     if (!reads?.available || !keys.length) return 0;
-    const previous = await reads.setMany(Object.fromEntries(keys.map(key => [key, true])));
-    if (previous) undoToast(doc, 'Marked ' + keys.length + ' read', () => reads.setMany(previous));
-    return previous ? keys.length : 0;
+    const receipt = await reads.setMany(Object.fromEntries(keys.map(key => [key, true])));
+    if (!receipt) return 0;
+    const confirmed = receipt.chunks.filter(chunk => chunk.state === 'confirmed').reduce((n, chunk) => n + chunk.keys.length, 0);
+    const uncertain = receipt.disposition === 'uncertain';
+    if (confirmed || uncertain) undoToast(doc, receipt.ok ? 'Marked ' + confirmed + ' read' :
+      'Marked ' + confirmed + ' read; ' + (uncertain ? 'completion uncertain' : 'remaining changes not saved'), () => reads.undo(receipt));
+    return confirmed;
   }
   // The finished round (an entry of rounds().rounds) a message belongs to: by its uuid, the round's reply, its judged row
   // or one of Dan's messages in it; else by its row on the page (node), one of the round's rows. Null for the round under

@@ -245,7 +245,18 @@
     reply(M+'\nDan asked whether Friday is too soon.\n'+M+'\nSecond.');await sleep(20);
     check('…and its blocks come back as a message\'s do, several on the sheet',$$('.opc-note-block').length===2);
     tap($('.opc-note-picker-cancel'));E.close();context=()=>json(200,ctx);
-    globalThis.fetch=realFetch;localStorage.clear();
+    // The shared route's 502 subscription-witness errors leave the phone's exact note/accepted blocks recoverable.
+    // test_note_writer.py reaches the real Handler and writer for each init witness; here only HTTP is inert.
+    E.configure({sheet:true});context=()=>json(200,ctx);
+    for(const witness of ['missing','null','API key','unknown']){
+      openItem('Saved note before my edits');
+      const before='My exact words\n\nAccepted block A\n\n---\n\nAccepted block B',n=writes.length;type(before);tap($('.opc-note-write'));await writesReach(n+1);
+      reply(null,502,{schemaVersion:1,status:'route',error:'Claude Code did not prove the subscription login (apiKeySource must be none, never an API key); nothing was sent back'});await sleep(10);
+      check('phone '+witness+' route error: no output picker or save, exact note and accepted blocks stay editable and saved as a device draft',editor().dataset.layout==='sheet'&&box().value===before&&!box().readOnly&&
+        !$('.opc-note-picker')&&status().includes('did not prove the subscription login')&&JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'{}').text===before);
+      E.close();
+    }
+    E.configure({sheet:false});globalThis.fetch=realFetch;localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

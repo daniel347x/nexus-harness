@@ -399,6 +399,199 @@
     return {measurements,probes,fixtureHashes};
   }
 
+  // @beacon[
+  //   id=opc-pane-tests@measureCapturedReadOperations,
+  //   slice_labels=opc-pane,opc-conversation,opc-rounds,opc-marks,
+  //   kind=ast,
+  //   comment=Actual-shell MN6 schedule: a 2001-key captured round-reads setMany whose first committed chunk is held, a disjoint second-tab marks.set and an unrelated held inert Refine beside a switch to a Manager B, then owner-bound receipt Undo from B; a later host generation renewal while a chunk is held proves the remaining chunk and a marks refresh, and a pane remount observes committed marks while explicitly not reusing the destroyed page receipt.,
+  // ]
+  async function measureCapturedReadOperations(){
+    const fixtures=H.SOURCES.map(source=>H.makeScaleFixture({source,rows:120})),library=await H.makeLibraryFixture({count:8,fixture:fixtures[0]}),
+      reader=H.makeReader({fixtures,library,origin:location.origin}),settings={refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'},
+      shared=H.makeStorage(settings),actors=[],stage={};
+    const A=fixtures.find(f=>f.source==='host-stored'),B=fixtures.find(f=>f.source==='host-replay'),
+      aKey=A.events.find(e=>e.star)?.star.key,bKey=B.events.find(e=>e.star)?.star.key,
+      capturedKeys=Array.from({length:2001},(_,i)=>'item:'+A.sessionKey+'@mn6_captured_'+i),
+      falseKey=capturedKeys[0],absentKey=capturedKeys[1],independentKey=A.events.filter(e=>e.star)[1].star.key,
+      noteKey=Object.keys(library.entries)[5],refined='Refined fixture note — complete inert response.';
+    // Fixture server store: one captured explicit false, all other captured keys absent (previous null).
+    reader.marks.set('round-reads:'+A.sessionKey,{entries:{[falseKey]:{read:false,at:1792400100}},revision:1});
+    const bounded=(promise,what,ms=15000)=>Promise.race([promise,new Promise((_,reject)=>setTimeout(()=>reject(Error('MN6 '+what+' did not settle (fixture bounded wait)')),ms))]),
+      storeOf=actor=>actor.w.opcMarks?.kind?.('round-reads') || null,
+      marksPostRows=()=>reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/marks/round-reads')
+        .map(r=>({request:r.id,tab:r.tab,host:r.host,owner:r.body?.session ?? null,keys:Object.keys(r.body?.set || {}).length,rule:r.rule,status:r.status,delivered:Number.isFinite(r.deliveredAt)})),
+      marksPosts=()=>reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/marks/round-reads').length,
+      aShard=()=>reader.marks.get('round-reads:'+A.sessionKey),
+      shardSummary=()=>{const doc=aShard();return doc?Object.fromEntries(Object.entries(doc.entries).map(([key,value])=>[key,value.read])):{}};
+    const receiptSummary=receipt=>receipt?{operationId:receipt.operationId,session:receipt.session,ok:receipt.ok,state:receipt.state,disposition:receipt.disposition,
+      keys:receipt.keys.length,chunks:receipt.chunks.map(chunk=>({index:chunk.index,keys:chunk.keys.length,state:chunk.state,disposition:chunk.disposition,attempts:chunk.attempts,error:chunk.error})),
+      committedChunks:[...receipt.committedChunks],
+      previousValueCounts:receipt.previousValues?{true:Object.values(receipt.previousValues).filter(value=>value===true).length,
+        false:Object.values(receipt.previousValues).filter(value=>value===false).length,none:Object.values(receipt.previousValues).filter(value=>value===null).length}:null,
+      capturedSample:receipt.previousValues?{[falseKey]:receipt.previousValues[falseKey],[absentKey]:receipt.previousValues[absentKey]}:null}:null;
+    const ensure=async(actor,sessionKey,key,what)=>{
+      await until(()=>!!storeOf(actor),what,4000);
+      const store=storeOf(actor);
+      if(store.session()!==sessionKey)store.watch(key);
+      if(!store.available)await store.refresh();
+      await until(()=>store.session()===sessionKey&&store.available,what,4000);
+      return store;
+    };
+    try{
+      window.conversationFixtureEvidence={runs,observations,timings,availability,errors,phase:'captured-read-operations:mount'};
+      const desktop=await mountConversationShell({device:'desktop',id:'tab-A',reader,storage:shared});actors.push(desktop);
+      const other=await mountConversationShell({device:'desktop',id:'tab-B',reader,storage:shared});actors.push(other);
+      const phone=await mountConversationShell({device:'phone',id:'phone-A',reader,storage:H.makeStorage(settings)});actors.push(phone);
+      check('MN6 actual desktop sessions frame is the direct child of its actual editor parent',desktop.w.frameElement.id==='claude-sessions-frame'&&desktop.w.parent===desktop.editor.w&&desktop.w.origin===desktop.editor.w.origin);
+      check('MN6 the second desktop tab shares the first tab actual origin storage',desktop.storage===other.storage&&other.storage.snapshot().entries.pane_backend_v1==='claude');
+      check('MN6 the phone is the actual m.html shell, not a native iPhone claim',phone.device==='phone'&&phone.frame.classList.contains('fixture-phone')&&typeof phone.w.opcMarks?.kind==='function');
+      for(const actor of actors)await actor.dispatch({type:'open',source:'host-stored'});
+      const aStore=await ensure(desktop,A.sessionKey,aKey,'MN6 tab-A actual marks watch A');
+      await ensure(other,A.sessionKey,aKey,'MN6 tab-B actual marks watch A');
+      await ensure(phone,A.sessionKey,aKey,'MN6 phone actual marks watch A');
+      await until(()=>aStore.explicit(falseKey)?.read===false,'MN6 seeded explicit false adopted by the actual A client',2000);
+      check('MN6 the actual round-reads facade exposes receipt undo and reconcile beside its boolean set and setMany',typeof aStore.undo==='function'&&
+        typeof aStore.reconcile==='function'&&typeof aStore.setMany==='function'&&typeof aStore.set==='function');
+      stage.before=marksPosts();
+      window.conversationFixtureEvidence.phase='captured-read-operations:held-captured-set';
+      reader.plan({id:'mn6-captured-chunk-0',lane:'ack',tab:desktop.id,path:'/api/marks/round-reads',hold:true});
+      const capturedPending=aStore.setMany(Object.fromEntries(capturedKeys.map(key=>[key,true])));
+      await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='mn6-captured-chunk-0'),'MN6 first captured chunk committed and held',4000);
+      const capturedHeld=[...reader.pending.values()].find(p=>p.request.rule==='mn6-captured-chunk-0').request,heldDoc=aShard();
+      check('MN6 first 2000-key captured chunk is committed before its ACK is held',capturedHeld.body.session===A.sessionKey&&Object.keys(capturedHeld.body.set).length===2000&&
+        heldDoc&&Object.keys(heldDoc.entries).length===2000&&heldDoc.entries[falseKey]?.read===true&&
+        reader.mutations.some(m=>m.request===capturedHeld.id&&Object.keys(m.body.set).length===2000));
+      const independent=await storeOf(other).set(independentKey,true);
+      await until(()=>aShard()?.entries[independentKey]?.read===true,'MN6 second desktop tab disjoint mark committed during the held ACK',2000);
+      const independentRequest=reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/marks/round-reads'&&r.tab===other.id&&r.body?.session===A.sessionKey).at(-1);
+      check('MN6 a disjoint actual marks.set from the second tab commits on A while the initiator ACK is held',independent===true&&!!independentRequest&&
+        Object.keys(independentRequest.body.set).length===1&&independentRequest.body.set[independentKey]===true);
+      window.conversationFixtureEvidence.phase='captured-read-operations:held-refine';
+      await desktop.dispatch({type:'noteOpen',key:noteKey,text:'MN6 note before inert Refine'});
+      reader.plan({id:'mn6-refine',path:'/__fixture__/refine',tab:desktop.id,hold:true});
+      await desktop.dispatch({type:'noteRAS'});
+      await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='mn6-refine'),'MN6 unrelated note inert Refine held',4000);
+      const refineHeld=[...reader.pending.values()].find(p=>p.request.rule==='mn6-refine').request,noteView=desktop.snapshot().noteEditor;
+      check('MN6 actual note editor RA&S holds one inert Refine request on an unrelated note while A marks are held',refineHeld.path==='/__fixture__/refine'&&
+        refineHeld.tab===desktop.id,{noteEditorOpen:noteView.open,pendingNoteWork:noteView.pending.length});
+      window.conversationFixtureEvidence.phase='captured-read-operations:switch-to-B';
+      await desktop.dispatch({type:'open',source:'host-replay'});
+      const bStore=await ensure(desktop,B.sessionKey,bKey,'MN6 initiating view B actual marks watch');
+      const bPaint=()=>{const snapshot=desktop.snapshot(),store=storeOf(desktop);return {session:store?.session() || null,viewId:snapshot.viewId,
+        explicitA:[falseKey,absentKey,independentKey].map(key=>store?.explicit(key) || null),
+        allCapturedAbsent:capturedKeys.every(key=>!store?.explicit(key)),
+        rowsB:snapshot.rows.every(row=>!row.itemKey || row.itemKey.startsWith('item:'+B.sessionKey+'@')),
+        roundsB:snapshot.rounds.entries.every(entry=>!entry.readKey || entry.readKey.startsWith('item:'+B.sessionKey+'@'))};};
+      const bPaintBefore=bPaint();
+      check('MN6 the switched A client paints only B: no captured A key is explicit and both rows and rounds are B',bPaintBefore.session===B.sessionKey&&
+        bPaintBefore.explicitA.every(value=>value===null)&&bPaintBefore.allCapturedAbsent&&bPaintBefore.rowsB&&bPaintBefore.roundsB);
+      const bWrites=()=>reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/marks/round-reads'&&r.body?.session===B.sessionKey);
+      window.conversationFixtureEvidence.phase='captured-read-operations:release-captured';
+      const requestsBeforeRelease=reader.requests.length;
+      reader.release('mn6-captured-chunk-0');
+      const capturedReceipt=await bounded(capturedPending,'MN6 accepted captured operation finish');
+      const capturedChunk2=reader.requests.find(r=>r.method==='POST'&&r.path==='/api/marks/round-reads'&&r.tab===desktop.id&&Object.keys(r.body?.set || {}).length===1&&
+        capturedKeys.some(key=>Object.hasOwn(r.body.set,key)));
+      check('MN6 the released ACK lets the remaining 1-key captured chunk finish from the now-B client',capturedReceipt?.ok===true&&capturedReceipt.chunks.length===2&&
+        capturedReceipt.chunks.map(chunk=>chunk.keys.length).join(',')==='2000,1'&&capturedReceipt.chunks.every(chunk=>chunk.state==='confirmed')&&
+        capturedReceipt.committedChunks.join(',')==='0,1'&&!!capturedChunk2&&reader.requests.indexOf(capturedChunk2)>=requestsBeforeRelease);
+      check('MN6 all 2001 captured keys plus the independent mark are committed after the held chunk finishes',capturedKeys.every(key=>aShard()?.entries[key]?.read===true)&&
+        aShard()?.entries[independentKey]?.read===true&&Object.keys(aShard()?.entries || {}).length===2002);
+      const bPaintAfterRelease=bPaint();
+      check('MN6 finishing A chunks writes no B shard and paints no A entry in B',bWrites().length===0&&!reader.marks.has('round-reads:'+B.sessionKey)&&
+        JSON.stringify(bPaintBefore)===JSON.stringify(bPaintAfterRelease));
+      stage.afterCaptured=marksPosts();
+      window.conversationFixtureEvidence.phase='captured-read-operations:undo-from-B';
+      const undoReceipt=await bounded(bStore.undo(capturedReceipt),'MN6 Undo from B'),
+        undoAfterShard=aShard(),undoShardCount=Object.keys(undoAfterShard?.entries || {}).length;
+      check('MN6 the captured receipt kept its bool/null previous values',capturedReceipt.previousValues?.[falseKey]===false&&capturedReceipt.previousValues?.[absentKey]===null&&capturedReceipt.previousValues?.[capturedKeys[100]]===null);
+      check('MN6 undo(receipt) from B restores captured false and absence without touching the independent mark',undoReceipt?.ok===true&&undoReceipt.session===A.sessionKey&&
+        undoReceipt.committedChunks.join(',')==='0,1'&&undoAfterShard?.entries[falseKey]?.read===false&&
+        !Object.hasOwn(undoAfterShard?.entries || {},absentKey)&&capturedKeys.slice(2).every(key=>!Object.hasOwn(undoAfterShard?.entries || {},key))&&
+        undoAfterShard?.entries[independentKey]?.read===true&&undoShardCount===2);
+      const bPaintAfterUndo=bPaint();
+      check('MN6 Undo from B stays owner-bound: no B shard POST and an unchanged B paint',bWrites().length===0&&!reader.marks.has('round-reads:'+B.sessionKey)&&
+        JSON.stringify(bPaintBefore)===JSON.stringify(bPaintAfterUndo));
+      stage.afterUndo=marksPosts();
+      const phoneStore=await ensure(phone,A.sessionKey,aKey,'MN6 actual phone marks rewatch A');
+      await phoneStore.refresh();
+      await until(()=>phoneStore.explicit(falseKey)?.read===false,'MN6 actual phone refresh sees the restored false/absence',2000);
+      check('MN6 the actual phone sees the restored false/absence and the independent mark on A',phoneStore.session()===A.sessionKey&&
+        phoneStore.explicit(absentKey)===null&&phoneStore.explicit(independentKey)?.read===true);
+      window.conversationFixtureEvidence.phase='captured-read-operations:release-refine';
+      const marksBeforeRefine=JSON.stringify({shard:shardSummary(),b:bPaint()});
+      reader.release('mn6-refine');
+      await until(()=>reader.library.entries[noteKey].note===refined,'MN6 actual note save after inert Refine',6000);
+      await sleep(10);
+      const notePosts=reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/item-stars'&&r.body?.key===noteKey);
+      check('MN6 the released inert Refine saves the unrelated actual note through its ordinary setter',reader.library.entries[noteKey].note===refined&&
+        notePosts.at(-1)?.body?.note===refined);
+      check('MN6 the unrelated note save leaves every mark unchanged and writes no B shard',marksBeforeRefine===JSON.stringify({shard:shardSummary(),b:bPaint()})&&bWrites().length===0);
+      window.conversationFixtureEvidence.phase='captured-read-operations:renewal-held';
+      await desktop.dispatch({type:'open',source:'host-stored'});
+      const renewalStore=await ensure(desktop,A.sessionKey,aKey,'MN6 tab-A A watch before Manager renewal');
+      await desktop.settle();
+      const renewalKeys=Array.from({length:2001},(_,i)=>'item:'+A.sessionKey+'@mn6_renew_'+i);
+      reader.plan({id:'mn6-renewal-chunk-0',lane:'ack',tab:desktop.id,path:'/api/marks/round-reads',hold:true});
+      const renewalPending=renewalStore.setMany(Object.fromEntries(renewalKeys.map(key=>[key,true])));
+      await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='mn6-renewal-chunk-0'),'MN6 renewal first chunk committed and held',4000);
+      const renewalHeldRequest=[...reader.pending.values()].find(p=>p.request.rule==='mn6-renewal-chunk-0').request,renewal=reader.renew('host-stored',{generation:2});
+      check('MN6 the current host Manager generation renews while the first captured chunk is held after commit',renewal.generation===2&&
+        reader.datasets.get('host-stored').descriptor.generation===2&&Object.keys(renewalHeldRequest.body.set).length===2000&&
+        Object.keys(aShard()?.entries || {}).length===2002,{fixtureGeneration:renewal.generation});
+      // The actual page, not just the fixture dataset, must present the renewed process generation before the ACK releases.
+      await desktop.dispatch({type:'open',source:'host-stored'});
+      await until(()=>desktop.api.state.session?.generation===2,'MN6 actual desktop adopts the renewed Manager generation',4000);
+      const presenterGenerationAfterRenewal=desktop.snapshot().processGeneration;
+      check('MN6 the actual desktop presenter holds the renewed Manager process generation before the held ACK is released',presenterGenerationAfterRenewal===2,
+        {fixtureGeneration:renewal.generation,presenterGeneration:presenterGenerationAfterRenewal});
+      reader.release('mn6-renewal-chunk-0');
+      const renewalReceipt=await bounded(renewalPending,'MN6 renewed captured operation finish');
+      const renewalChunk2=reader.requests.find(r=>r.method==='POST'&&r.path==='/api/marks/round-reads'&&r.tab===desktop.id&&Object.keys(r.body?.set || {}).length===1&&
+        renewalKeys.some(key=>Object.hasOwn(r.body.set,key)));
+      check('MN6 the accepted remaining renewal chunk survives the host generation renewal',renewalReceipt?.ok===true&&renewalReceipt.chunks.length===2&&
+        renewalReceipt.chunks.map(chunk=>chunk.keys.length).join(',')==='2000,1'&&renewalReceipt.committedChunks.join(',')==='0,1'&&!!renewalChunk2&&
+        renewalKeys.every(key=>aShard()?.entries[key]?.read===true));
+      window.conversationFixtureEvidence.phase='captured-read-operations:refresh-after-renewal';
+      await desktop.settle();
+      if(renewalStore.session()!==A.sessionKey)renewalStore.watch(aKey);
+      await desktop.dispatch({type:'markRefresh'});
+      await until(()=>renewalStore.explicit(renewalKeys[0])?.read===true&&renewalStore.explicit(renewalKeys[2000])?.read===true,
+        'MN6 actual marks refresh sees both renewed chunks after the Manager renewal',4000);
+      check('MN6 actual marks refresh after renewal reads both chunks and the pre-renewal captured marks',renewalStore.explicit(renewalKeys[0])?.read===true&&
+        renewalStore.explicit(renewalKeys[2000])?.read===true&&renewalStore.explicit(falseKey)?.read===false&&renewalStore.explicit(independentKey)?.read===true);
+      stage.afterRenewal=marksPosts();
+      window.conversationFixtureEvidence.phase='captured-read-operations:pane-reset';
+      await desktop.dispatch({type:'paneReset'});
+      const remounted=await ensure(desktop,A.sessionKey,aKey,'MN6 remounted page actual marks watch A');
+      await remounted.refresh();
+      await until(()=>remounted.explicit(renewalKeys[0])?.read===true&&remounted.explicit(renewalKeys[2000])?.read===true&&
+        remounted.explicit(falseKey)?.read===false&&remounted.explicit(independentKey)?.read===true,'MN6 remounted actual page observes committed marks',6000);
+      const receiptDurability={persisted:false,recovered:false,
+        note:'No receipt was durably persisted or recovered across the pane reset; only the fixture store marks are observed. This fixture asserts no same-client receipt gate; a valid captured receipt belongs to its captured session, not to the page that witnessed it.'};
+      check('MN6 pane reset observes committed marks from the fixture store and reports no durably persisted or recovered receipt',
+        renewalKeys.every(key=>aShard()?.entries[key]?.read===true)&&aShard()?.entries[falseKey]?.read===false&&
+        aShard()?.entries[independentKey]?.read===true,{receiptDurability,freshStoreObserved:remounted.session()===A.sessionKey});
+      const marksRows=marksPostRows(),counts={capturedKeys:capturedKeys.length,capturedChunkSizes:[2000,1],
+        capturedSetPosts:stage.afterCaptured-stage.before-1,independentMarkPosts:1,
+        undoPosts:stage.afterUndo-stage.afterCaptured,renewalSetPosts:stage.afterRenewal-stage.afterUndo,
+        totalMarksPosts:marksRows.length,postsToB:bWrites().length,
+        aMarksEntriesAfterUndo:undoShardCount,aMarksEntriesAfterRenewal:Object.keys(aShard()?.entries || {}).length,
+        renewedProcessGeneration:{fixture:renewal.generation,presenter:presenterGenerationAfterRenewal},
+        views:{initiator:'host-stored',switchedTo:'host-replay'}};
+      observations.push({matrix:'MN6-captured-read-operations',bPaintBefore,bPaintAfterRelease,bPaintAfterUndo,receiptDurability,
+        phaseCounts:{before:stage.before,afterUndo:stage.afterUndo,afterRenewal:stage.afterRenewal},boundedWaits:'observer-only fixture waits; no production deadline'});
+      availability.push({measurement:'MN6',status:'partial',performed:'Actual desktop parent/sessions, a second same-origin desktop tab on shared makeStorage and the actual phone shell over the C13 in-memory fixture transport: held-after-commit 2001-key captured set, disjoint cross-tab set, held inert Refine, A to B switch, receipt Undo from B, actual presenter generation consumption, marks refresh and pane remount.',
+        unperformed:'Fixture Chrome only: no native iPhone/WebKit, no production server or durable process-loss/publication claim; no receipt was durably persisted or recovered across the pane reset.'});
+      return {counts,receiptDurability,commands:{marks:marksRows,notes:reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/item-stars')
+          .map(r=>({request:r.id,tab:r.tab,host:r.host,key:r.body?.key || null,note:typeof r.body?.note==='string'?r.body.note.slice(0,80):null,status:r.status})),
+          refine:reader.requests.filter(r=>r.path==='/__fixture__/refine').map(r=>({request:r.id,tab:r.tab,host:r.host,status:r.status,delivered:Number.isFinite(r.deliveredAt)}))},
+        receipts:{captured:receiptSummary(capturedReceipt),undo:receiptSummary(undoReceipt),renewal:receiptSummary(renewalReceipt)},
+        namedChecks:checks.map(({name,passed})=>({name,passed})),
+        limitations:'Actual desktop parent/sessions, second same-origin desktop tab on shared makeStorage and actual phone shell, all over the C13 in-memory fixture transport. Fixture Chrome only; not native iPhone/WebKit and not a process-loss or durable-publication claim. No receipt was durably persisted or recovered across the pane reset; only the fixture store marks are observed, and no same-client receipt gate is asserted.'};
+    }finally{for(const actor of actors)actor.dispose();}
+  }
+
   try{
     check('fixture origin is ephemeral loopback, never production',/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(location.origin)&&!['9911','9899'].includes(location.port));
     const manifest=await(await fetch('fixtures/conversation/manifest.json')).json(),traceFile=await(await fetch('fixtures/conversation/traces.json')).json();
@@ -558,6 +751,10 @@
       for(const actor of actors)actor.dispose();
       availability.push({measurement:'MN5',status:'partial',why:'Actual browser setter/editor/storage interleavings over an in-memory fixture Library; not proof of production file-lock publication or durable kept-version semantics.'});
       window.conversationFixtureEvidence={runs,observations,timings,availability,errors,environment:{userAgent:navigator.userAgent,origin:location.origin,deviceEvidence:'headless desktop Chrome only'}};
+    }else if(scenario==='captured-read-operations'){
+      const mn6=await measureCapturedReadOperations();
+      window.conversationFixtureEvidence={runs,observations,timings,availability,errors,mn6,phase:'captured-read-operations:complete',
+        environment:{userAgent:navigator.userAgent,origin:location.origin,deviceEvidence:'headless fixture Chrome only; not native iPhone/WebKit; no process-loss durability claim'}};
     }else{
     const fixtures=H.SOURCES.map(source=>H.makeScaleFixture({source,rows:120})),reader=H.makeReader({fixtures,origin:location.origin});
     const desktop=await mountConversationShell({device:'desktop',id:'desktop-A',reader});
