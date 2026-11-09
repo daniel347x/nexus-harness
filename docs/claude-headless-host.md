@@ -927,7 +927,9 @@ A crash in the sub-second window before the intentional-close reason commits can
 for one small recovery turn; it creates no second writer and never automatically continues a Manager.
 
 `observer_recoveries` retains one master index and one report per affected **program**, including the
-Conductor's own waits, direct workers and helpers with immediate parents. Manager, standalone and unresolved
+Conductor's own waits, direct workers and helpers with immediate parents. The index is captured into the newest
+Manager-Session-NNN Dock (`index_parent`, the rule `verify_manager_session` uses), never the Manager Sessions root,
+which holds permanent pages only; with no session Dock it stays local and pending. Manager, standalone and unresolved
 ownership have separate index sections. Reports resolve current extant Conductors on either backend at
 publication/recovery time; a historical Conductor SID is provenance, not the destination. Independent
 background publication never holds the switch; it runs in the host on the stdlib `WorkflowyHTTP` client,

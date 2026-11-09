@@ -95,6 +95,20 @@ def observation(oid='one', *, program='[ap:PROG1]', session='cc-helper', parent=
             'watched_work': 'untouched; observer exit/idle is not accepted worker completion'}
 
 
+SESSION_DOCK = '26900000-0000-4000-8000-000000000269'
+
+
+def SESSION_DOCKS(root):
+    """The cache-only child inventory of the Manager Sessions root: permanent pages and session Docks."""
+    assert root == MANAGER_DOCK
+    rows = [{'depth': 0, 'uuid': 'adee3c89-5cf4-4c77-8887-a7c08b28f5cf', 'name': '🛰️ MANAGER SESSIONS'},
+            {'depth': 1, 'uuid': 'residue-uuid', 'name': '[ap:3J7T4A] Residue'},
+            {'depth': 1, 'uuid': 'older-dock', 'name': 'Manager-Session-268 — earlier'},
+            {'depth': 1, 'uuid': SESSION_DOCK, 'name': '[ap:XYZ123] Manager-Session-269 — today'},
+            {'depth': 1, 'uuid': 'board-uuid', 'name': '[ap:QHUADA] The Board'}]
+    return json.dumps({'success': True, 'rows': rows})
+
+
 class WorkflowyFixture:
     """Wire-level call interface with explicit effects/lost replies and exact note reads."""
     def __init__(self, store=None, operation='switch-1'):
@@ -109,6 +123,8 @@ class WorkflowyFixture:
         self.calls.append((family, verb, deepcopy(params)))
         if self.hook:
             await self.hook(family, verb, params)
+        if (family, verb) == ('glimpse', 'run'):
+            return SESSION_DOCKS(params['root_handle'])
         if verb == 'read':
             if self.read_failure:
                 raise ConnectionError('Workflowy unavailable')
@@ -208,7 +224,11 @@ def test_full_reports_nested_both_backend_targets_manager_standalone_unknown_and
                      'store:23', 'WORKSOCKET', 'stable PARTIAL', 'UNTOUCHED', 'replacement startup failed'):
             assert text in program
         assert 'ses_current' in program and record['routes']['[ap:PROG1]']['backend'] == 'opencode'
-        assert all(family in ('node', 'anchor') for family, _, _ in wf.calls)
+        # The index goes into the newest Manager-Session Dock, never the Manager Sessions root (permanent pages only).
+        assert record['pages']['master']['parent'] == SESSION_DOCK
+        assert wf.pages[record['pages']['master']['ap_id']]['parent'] == SESSION_DOCK
+        assert MANAGER_DOCK not in {params['parent_handle'] for _, verb, params in wf.calls if verb == 'point.capture'}
+        assert all(family in ('node', 'anchor') or (family, verb) == ('glimpse', 'run') for family, verb, _ in wf.calls)
         assert not {'send', 'resume', 'steer', 'stop_task'} & {verb for _, verb, _ in wf.calls}
         assert recovery.read('switch-1')['observations'] == rows  # reporting never mutates target/owner facts
     asyncio.run(scenario())
@@ -521,8 +541,11 @@ class DaemonFixture(BaseHTTPRequestHandler):
             page = self.pages.get(params['node_handle'])
             text = ('[name: not editable] ' + page['name'] + '\n\n' + page['note'] if page else
                     json.dumps({'success': False, 'error': {'code': 'node_not_found', 'message': 'no such node'}}))
+        elif (family, verb) == ('glimpse', 'run'):
+            text = SESSION_DOCKS(params['root_handle'])
         elif verb == 'point.capture':
-            self.pages[params['ap_id']] = {'name': params['name'], 'note': params['content']}
+            self.pages[params['ap_id']] = {'name': params['name'], 'note': params['content'],
+                                           'parent': params['parent_handle']}
             text = json.dumps({'success': True, 'uuid': str(uuid.uuid4()), 'root_node_ids': ['fixture']})
         else:
             self.pages[params['node_handle']]['note'] = params['note']
@@ -560,6 +583,29 @@ def test_host_default_client_and_resolver_publish_without_fastmcp(store, monkeyp
                                               'session': 'ses_current', 'number': 4}
     assert {page['ap_id'] for page in record['pages'].values()} <= set(handler.pages)
     assert handler.calls.count('anchor.point.capture') == 2
+    assert handler.pages[record['pages']['master']['ap_id']]['parent'] == SESSION_DOCK
+
+
+def test_with_no_session_dock_the_index_is_never_captured_into_the_root(store):
+    async def scenario():
+        wf = WorkflowyFixture(store)
+        wf_call = wf.call
+        async def only_permanent_pages(family, verb, params):
+            if (family, verb) == ('glimpse', 'run'):
+                return json.dumps({'success': True, 'rows': [
+                    {'depth': 0, 'uuid': 'adee3c89-5cf4-4c77-8887-a7c08b28f5cf', 'name': 'MANAGER SESSIONS'},
+                    {'depth': 1, 'uuid': 'residue-uuid', 'name': '[ap:3J7T4A] Residue'}]})
+            return await wf_call(family, verb, params)
+        wf.call = only_permanent_pages
+        recovery = service(store, wf)
+        recovery.stage('switch-1', [observation()])
+        record = await recovery.publish('switch-1')
+        master = record['pages']['master']
+        assert record['publication']['status'] == 'pending' and master['create_state'] == 'not_issued'
+        assert 'never captured into the Manager Sessions root' in master['problem']
+        assert master['parent'] == MANAGER_DOCK and master['ap_id'] not in wf.pages
+        assert record['pages']['[ap:PROG1]']['publication'] == 'confirmed'
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('reply', [

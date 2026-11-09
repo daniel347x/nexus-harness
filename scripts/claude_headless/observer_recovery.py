@@ -148,6 +148,17 @@ async def read_page(workflowy, handle):
     raise RuntimeError('Workflowy read was not an exact live note (archives are not publication confirmation)')
 
 
+async def index_parent(workflowy):
+    """Where a master index is captured: the newest Manager-Session-NNN Dock (oc_common.newest_session_row, the
+    rule verify_manager_session uses), from the cache-only child inventory. Never the Manager Sessions root itself."""
+    from oc_common import cached_children, newest_session_row
+    _, rows = await cached_children(workflowy, MANAGER_DOCK)
+    found = newest_session_row(rows)
+    if not found or not found[1].get('uuid'):
+        raise RuntimeError('no Manager-Session-NNN Dock found; the index is never captured into the Manager Sessions root')
+    return found[1]['uuid']
+
+
 async def create_page(workflowy, page, note):
     """Explicit retained AP-ID, not an invented caller-UUID/idempotency guarantee."""
     reply = _reply(await workflowy.call('anchor', 'point.capture', {
@@ -476,6 +487,9 @@ class ObserverRecovery:
                 self._patch_page(operation_id, key, problem=CAPTURE_LIMITATION)
                 return
             else:
+                if str(page['parent']).startswith(MANAGER_DOCK):
+                    # The Manager Sessions root holds permanent pages only, never an automatic capture.
+                    page = self._patch_page(operation_id, key, parent=await index_parent(workflowy))['pages'][key]
                 self._patch_page(operation_id, key, create_state='issued', create_intended_hash=_digest(body),
                                  create_intended_at=self.clock(), problem='Capture issued; exact content readback pending.')
                 await create_page(workflowy, page, body)
