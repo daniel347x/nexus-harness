@@ -295,6 +295,17 @@ def test_number_and_handle_boundaries_not_identifiers(detector):
     assert not detector.detect("`DECISION[ap:ABC123]` https://host.test/DECISION[ap:ABC123]").triggered
 
 
+def test_a_field_triggered_by_joins_alone_is_small_and_a_glue_field_is_not(detector):
+    join_only = "rsync -a --from0 --files-from=- backup at3 on mainabc1234 follow to-do[ap:MC2MWN]"
+    result = detector.detect(join_only)
+    assert result.triggered and not result.glue
+    glue = ("oldbyteassertionfailure scheduleddesktop overnightdelegation stilltoverify " * 5).strip()
+    result = detector.detect(glue)
+    assert result.triggered and result.glue and not result.joins
+    both = detector.detect(glue + " at3")
+    assert both.triggered and both.glue and both.joins
+
+
 def test_mask_does_not_add_spaces_or_change_offsets(detector):
     text = "😀 " + "oldbyteassertionfailure scheduleddesktop " * 20 + "`code with spaces`"
     result = detector.detect(text)
@@ -322,7 +333,8 @@ def test_cli_clean_is_silent_and_hits_are_not_refusals(tmp_path, capsys):
     assert capsys.readouterr().out == ""
     note.write_text("Paused at20:51:35.")
     assert main([str(note), "--vocabulary", str(vocabulary)]) == 0
-    assert json.loads(capsys.readouterr().out)["triggered"] is True
+    output = json.loads(capsys.readouterr().out)
+    assert output["triggered"] is True and output["glue"] is False
 
 
 # The ordinary-Sol whole-field repair gate: inserted ASCII spaces only, kept in prose,
@@ -368,3 +380,17 @@ def test_whole_field_bridge_keeps_each_original_when_refused(capsys, monkeypatch
     results = json.loads(capsys.readouterr().out)["results"]
     assert results[0] == {"valid": True, "text": "the unit landed", "inserted": 1, "dropped": 0}
     assert results[1] == {"valid": False, "text": "keep", "inserted": 0, "dropped": 0}
+
+
+def test_bridge_emits_the_glue_class_beside_each_result(capsys, monkeypatch, tmp_path):
+    vocabulary = tmp_path / "words.json"
+    vocabulary.write_text(json.dumps({word: 20 for word in
+                                      "old byte assertion failure scheduled desktop overnight delegation still to verify".split()}))
+    glue = ("oldbyteassertionfailure scheduleddesktop stilltoverify " * 5).strip()
+    request = {"texts": ["rsync -a --from0 --files-from=- backup at3 on mainabc1234 follow to-do[ap:MC2MWN]",
+                         glue, "plain readable prose"]}
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(request)))
+    assert main(["--bridge", "--vocabulary", str(vocabulary)]) == 0
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert [result["triggered"] for result in results] == [True, True, False]
+    assert [result["glue"] for result in results] == [False, True, False]

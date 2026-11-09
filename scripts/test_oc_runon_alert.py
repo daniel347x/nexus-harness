@@ -1,13 +1,19 @@
 """Targeted alert tests; no live host, provider or Workflowy writes."""
 import asyncio
+import io
 import json
 
-from oc_runon_alert import alert_text, notify_manager, publish_alert
+import pytest
+
+import oc_runon_alert
+from oc_runon_alert import SKIPPED_NOTICE, alert_text, notify_manager, publish_alert, short_joins_only
 
 
 PAYLOAD = {"label": "TEST", "session": "ses_test", "model": {"providerID": "openai", "id": "gpt-6.1-sol-fast"},
            "tool": "workflowy_node", "verb": "append_note", "target": "[ap:TARGET]", "call": "call_test",
            "message": "msg_test", "hits": [{"field": "text", "excerpt": "Known glued text for a labelled test."}]}
+
+DETECTION = {**PAYLOAD, "label": "DETECTION"}
 
 
 def test_notice_has_source_and_label_and_is_bounded():
@@ -85,3 +91,83 @@ def test_notice_and_capture_errors_remain_in_local_receipt_without_retry(tmp_pat
     assert result["status"] == "notice failed"
     assert "Daemon unavailable" in result["capture_error"]
     assert next(tmp_path.glob("*.json")).is_file()
+
+
+def test_only_a_false_glue_class_on_every_hit_counts_as_short_joins_only():
+    small, glue = {"field": "text", "glue": False}, {"field": "text", "glue": True}
+    assert short_joins_only({"hits": [small]})
+    assert short_joins_only({"hits": [small, small]})
+    for hits in ([glue], [small, glue], [{"field": "text"}], [{"field": "text", "glue": "short-join"}],
+                 [{"field": "text", "glue": None}], ["not-a-dict"], []):
+        assert not short_joins_only({"hits": hits})
+    assert not short_joins_only({})
+
+
+def test_short_joins_only_payload_skips_the_notice_but_still_captures(tmp_path):
+    counts = {"notice": 0, "capture": 0}
+    def notify(text):
+        counts["notice"] += 1
+        return {"status": "notice accepted", "recipient": "cc-manager"}
+    async def capture(parent, text, label):
+        counts["capture"] += 1
+        assert label == "detection"
+        return "[ap:SMALL]"
+    payload = {**DETECTION, "hits": [
+        {"field": "text", "excerpt": "rsync -a --from0 --files-from=-", "glue": False},
+        {"field": "note", "excerpt": "Paused at3 on mainabc1234.", "glue": False}]}
+    result = asyncio.run(publish_alert(payload, "parent", tmp_path, capture, notify))
+    assert counts == {"notice": 0, "capture": 1}
+    assert result["status"] == SKIPPED_NOTICE
+    receipt = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert receipt["notice"] == {"status": SKIPPED_NOTICE}
+    assert receipt["anchor"] == "[ap:SMALL]"
+
+
+@pytest.mark.parametrize("hits", [
+    [{"field": "text", "excerpt": "oldbyteassertionfailure scheduleddesktop", "glue": True}],
+    [{"field": "text", "excerpt": "at3", "glue": False},
+     {"field": "note", "excerpt": "oldbyteassertionfailure scheduleddesktop", "glue": True}],
+    [{"field": "text", "excerpt": "at3"}],
+    [{"field": "text", "excerpt": "at3", "glue": "unknown"}],
+])
+def test_a_glue_or_unclassified_hit_still_notifies(tmp_path, hits):
+    notices = []
+    def notify(text):
+        notices.append(text)
+        return {"status": "notice accepted", "recipient": "cc-manager"}
+    async def capture(parent, text, label):
+        return "[ap:CAPTURED]"
+    result = asyncio.run(publish_alert({**DETECTION, "hits": hits}, "parent", tmp_path, capture, notify))
+    assert len(notices) == 1
+    assert result["status"] == "notice accepted"
+    assert result["anchor"] == "[ap:CAPTURED]"
+
+
+def test_a_test_label_notifies_even_when_every_hit_is_a_short_join(tmp_path):
+    notices = []
+    def notify(text):
+        notices.append(text)
+        return {"status": "notice accepted", "recipient": "cc-manager"}
+    async def capture(parent, text, label):
+        assert label == "test"
+        return "[ap:PROOF]"
+    payload = {**PAYLOAD, "hits": [{"field": "text", "excerpt": "Paused at3.", "glue": False}]}
+    result = asyncio.run(publish_alert(payload, "parent", tmp_path, capture, notify))
+    assert len(notices) == 1 and "TEST" in notices[0]
+    assert result["status"] == "notice accepted"
+
+
+def test_main_exits_zero_for_a_skipped_notice_and_one_for_a_failed_one(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    async def skipped(payload, parent, root):
+        return {"status": SKIPPED_NOTICE, "receipt_path": str(root / "skipped.json")}
+    monkeypatch.setattr(oc_runon_alert, "publish_alert", skipped)
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    assert oc_runon_alert.main(["--parent", "p"]) == 0
+    assert "not confirmed" not in capsys.readouterr().err
+    async def failed(payload, parent, root):
+        return {"status": "notice failed", "receipt_path": str(root / "failed.json")}
+    monkeypatch.setattr(oc_runon_alert, "publish_alert", failed)
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    assert oc_runon_alert.main(["--parent", "p"]) == 1
+    assert "not confirmed" in capsys.readouterr().err

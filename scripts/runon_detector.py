@@ -111,10 +111,17 @@ class Detection:
     legacy_handle_adjacencies: int
 
     @property
+    def glue(self) -> bool:
+        # The dense-prose trigger path: low space-per-letter density with at
+        # least two segmented runs. A field that triggers without it fired on a
+        # join alone (one word glued to a number or handle): the small category.
+        return (self.legacy.h1 or self.prose.h1) and len(self.prose.runs) >= 2
+
+    @property
     def triggered(self) -> bool:
         # Retain the raw-density trigger, and also score the eligible value text:
         # YAML indentation must not hide dense damaged prose in scalar values.
-        return ((self.legacy.h1 or self.prose.h1) and len(self.prose.runs) >= 2) or bool(self.joins)
+        return self.glue or bool(self.joins)
 
 
 # @beacon[
@@ -468,7 +475,7 @@ def apply_replacements(texts: list[str], replacements: object) -> dict:
 #   id=opc-runon@RunOnDetector,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Frozen-vocabulary Leg 1 thresholds with English-only two-letter segments plus protected-prose and indentation-free YAML-value density or citation/number boundaries; never rewrites or blocks a write.,
+#   comment=Frozen-vocabulary Leg 1 thresholds with English-only two-letter segments plus protected-prose and indentation-free YAML-value density or citation/number boundaries, each detection classified as glue or a short join by its own trigger path; never rewrites or blocks a write.,
 # ]
 class RunOnDetector:
     """A cheap candidate gate with explicit vocabulary and measurable blind spots.
@@ -570,7 +577,7 @@ class RunOnDetector:
 #   id=opc-runon@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only file CLI and one-shot JSON bridge over the same detector, sparse replacement application, the final space validator and the whole-field repair gate; no second classifier or persistent process.,
+#   comment=Read-only file CLI and one-shot JSON bridge over the same detector, sparse replacement application, the final space validator, the whole-field repair gate, and the per-result glue/short-join class from the detector's own trigger paths; no second classifier or persistent process.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -609,13 +616,14 @@ def main(argv: list[str] | None = None) -> int:
             candidates = sorted((*result.prose.runs, *result.joins), key=lambda item: item.start)
             first = candidates[0].start if candidates else 0
             results.append({"triggered": result.triggered,
+                            "glue": result.glue,
                             "excerpt": text[max(0, first - 60):first + 220] if result.triggered else "",
                             "candidates": [asdict(item) for item in candidates[:6]]})
         print(json.dumps({"results": results}, ensure_ascii=False))
         return 0
     result = detector.detect(args.file.read_text(encoding="utf-8"))
     if args.json or result.triggered:
-        print(json.dumps({**asdict(result), "triggered": result.triggered}, ensure_ascii=False))
+        print(json.dumps({**asdict(result), "triggered": result.triggered, "glue": result.glue}, ensure_ascii=False))
     return 0  # This observes; it is never a refusal or a failed write.
 
 
