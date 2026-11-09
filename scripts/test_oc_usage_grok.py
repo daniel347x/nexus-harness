@@ -139,6 +139,15 @@ def test_prepaid_and_top_up_metadata_never_become_overage(tmp_path):
     assert "$500" not in text and "top up" not in text.lower()
 
 
+def test_at_one_hundred_percent_reading_stays_available_without_launch_controls(tmp_path):
+    body = copy.deepcopy(BILLING)
+    body["config"]["creditUsagePercent"] = 100
+    reading = read(tmp_path, fetch=lambda u, h: body)
+    assert reading["ok"] and reading["status"] == "ok"
+    assert reading["windows"][0]["remaining"] == 0
+    assert reading["balances"] == [] and reading["capabilities"]["at_limit"] == "stop"
+
+
 def test_default_chooses_public_active_oauth_not_first_secret_row(tmp_path):
     get = getter([connection(), connection("cred_old")],
                  [oauth("cred_old", OTHER_ACCESS), oauth()])
