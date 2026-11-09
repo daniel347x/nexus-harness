@@ -23,11 +23,20 @@ def cached_quota(account):
         return ""
 
 
+def use_account(account, *, directory="/tmp", timeout=CATALOG_TIMEOUT, probe_timeout=PROBE_TIMEOUT,
+                expected_active_id=None):
+    """Run the existing activation/proof/rollback engine in process for CLI and registry callers."""
+    if not account.credential_id:
+        raise accounts.RegistryError(f"{account.label} has no mapped opencode_credential_id")
+    checker = ChatGptReadiness(directory=directory, timeout=timeout, probe_timeout=probe_timeout)
+    return checker.use(account.credential_id, label=account.label, expected_active_id=expected_active_id)
+
+
 # @beacon[
 #   id=opc@chatgpt_accounts_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh chatgpt_accounts use LABEL waits for observed Location catalogs and one exact Sol Fast OK then reports; failures switch back and verify the prior login. Status is catalog-only read-only; list uses existing public mapping/inventory. No restart or quota gate.,
+#   comment=oc.sh chatgpt_accounts use LABEL shares its in-process activation/catalog/exact-Sol-Fast-OK/verified-rollback wrapper with the subscriptions registry. Status is catalog-only read-only; list uses existing public mapping/inventory. No restart or quota gate.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -49,16 +58,14 @@ def main(argv=None):
             result = accounts.list_accounts()
             print(json.dumps(result, indent=2))
             return 0 if result["active"]["known"] else 1
-        checker = ChatGptReadiness(directory=args.directory, timeout=args.timeout,
-                                  probe_timeout=getattr(args, "probe_timeout", PROBE_TIMEOUT))
         if args.verb == "use":
             account = accounts.account_for_label(args.label)
-            if not account.credential_id:
-                raise accounts.RegistryError(f"{args.label} has no mapped opencode_credential_id")
-            result = checker.use(account.credential_id, label=account.label)
+            result = use_account(account, directory=args.directory, timeout=args.timeout,
+                                 probe_timeout=getattr(args, "probe_timeout", PROBE_TIMEOUT))
             if result["ok"]:
                 result["detail"] += cached_quota(account)
         else:
+            checker = ChatGptReadiness(directory=args.directory, timeout=args.timeout)
             result = checker.check()
             active, proof = result["active"], result["proof"]
             label = checker._label(active["credential_id"], active["credential_label"])
