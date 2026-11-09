@@ -231,3 +231,22 @@ WHERE s.seat_role='Conductor' GROUP BY s.id ORDER BY carried DESC;
 `usage_db report` prints the same cut: calls, cache read, share of that role's
 reads, wall hours and context growth per phase. Wall hours are the span of the
 phase's calls inside each segment, including gaps, not CPU time.
+
+It also prints **Conductor loading**, and `--json` carries the same fields under
+`conductor_loading`. The rows are input tokens (`context_tokens`: fresh + cache
+read + cache write) for Conductor sessions that have a `loaded_context`, per
+backend and in total. The report's filters apply to the rows and to the three
+denominators. Subscription-only input is every call whose provider is not
+`openrouter`. The base is the session's first call, even when that call is
+outside the window.
+
+| Row | What it counts |
+|---|---|
+| Loading calls' own | Input of the calls that build the load, from call 0 up to but not including the first ACT. The base is inside this number. |
+| Base inside them | Call 0's context (system prompt, tool schemas, ignition) re-sent by each loading call. It would be there with no loading. |
+| Load above the base | Loading calls' own input minus that base. The load being read while it is still being built. |
+| Base carry | Call 0's context re-sent by every call after loading. Not caused by loading. |
+| Loaded-above-base carry | `(loaded context - base)` re-sent by every later call, split into active, wrap-up and post-handoff. The re-reading after the load is built. |
+| Growth after loading | What later calls hold beyond the loaded context. Not loading. A call with no recorded context is omitted here and still counted in the carry. |
+| Loading, both aspects, above the base | Load above the base, plus the loaded-above-base carry. Its share of Conductor, fleet and subscription-only input is the figure. |
+| Re-reads per loaded token | Those two parts, each divided by the loaded tokens counted once per session. How many times one loaded token is sent before the session ends. |

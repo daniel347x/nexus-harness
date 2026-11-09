@@ -153,11 +153,146 @@ def targets(rows, hours, weekly_credits):
     return sorted(out, key=lambda r: (r["seat_role"], r["source_provider"] != "zai-coding-plan", -r["sample_calls"]))
 
 
+_BACKEND_LABELS = {"claude": "Claude Code", "opencode": "OpenCode", "unknown": "Unknown"}
+_BACKEND_ORDER = {"claude": 0, "opencode": 1}
+LOADING_PARTS = (
+    ("loading_own", "Loading calls' own"),
+    ("base_in_loading", "· base inside them"),
+    ("load_above_base", "· load above the base"),
+    ("base_carry", "Base carry"),
+    ("above_base_carry", "Loaded-above-base carry"),
+    ("carry_active", "· active"),
+    ("carry_wrap_up", "· wrap-up"),
+    ("carry_post_handoff", "· post-handoff"),
+    ("growth", "Growth after loading"),
+    ("loading_above_base", "Loading, both aspects, above the base"),
+)
+_LOADING_RAW = ("sessions", "conductor_input", "loading_own", "base_in_loading", "base_carry",
+                "above_base_carry", "carry_active", "carry_wrap_up", "carry_post_handoff",
+                "carry_other", "growth")
+# Base is the session's first call, so the window is applied after first_value, not inside it.
+_RANKED_CONDUCTOR = """
+    SELECT c.session_id, c.phase, c.context_tokens AS ctx, c.timestamp,
+           c.provider, c.model, c.thinking_level, c.billing_account,
+           s.loaded_context AS L, coalesce(s.backend, 'unknown') AS backend,
+           s.program_root, s.seat_role,
+           first_value(c.context_tokens) OVER (
+               PARTITION BY c.session_id
+               ORDER BY c.timestamp, c.step_index, c.id) AS base
+    FROM calls c
+    JOIN sessions s ON s.id = c.session_id
+    WHERE s.seat_role = 'Conductor' AND s.loaded_context IS NOT NULL
+"""
+
+
+def _loading_where(since, until, filters):
+    clauses, params = ["timestamp>=?", "timestamp<?"], [since, until]
+    for key, column in (("program", "program_root"), ("role", "seat_role"), ("level", "thinking_level"),
+                        ("account", "billing_account"), ("provider", "provider")):
+        if filters.get(key):
+            clauses.append(column + "=?")
+            params.append(filters[key])
+    if filters.get("model"):
+        clauses.append("model LIKE ?")
+        params.append("%" + filters["model"] + "%")
+    return " AND ".join(clauses), params
+
+
+def _loading_shares(row, denominators):
+    keys = [key for key, _label in LOADING_PARTS] + ["carry_other"]
+    return {key: {name: (row[key] / whole if whole else None) for name, whole in denominators.items()}
+            for key in keys}
+
+
+def _loading_rereads(load_above, carry, loaded):
+    if not loaded:
+        return {"rereads_loading": None, "rereads_after": None, "rereads": None}
+    return {"rereads_loading": load_above / loaded, "rereads_after": carry / loaded,
+            "rereads": (load_above + carry) / loaded}
+
+
+def _pack_loading(raw, loaded_tokens, denominators, backend=None):
+    load_above = raw["loading_own"] - raw["base_in_loading"]
+    carry = raw["above_base_carry"]
+    packed = {"sessions": raw["sessions"], "loaded_tokens": loaded_tokens,
+              "conductor_input": raw["conductor_input"], "loading_own": raw["loading_own"],
+              "base_in_loading": raw["base_in_loading"], "load_above_base": load_above,
+              "base_carry": raw["base_carry"], "above_base_carry": carry,
+              "carry_active": raw["carry_active"], "carry_wrap_up": raw["carry_wrap_up"],
+              "carry_post_handoff": raw["carry_post_handoff"], "carry_other": raw["carry_other"],
+              "growth": raw["growth"], "loading_above_base": load_above + carry}
+    packed.update(_loading_rereads(load_above, carry, loaded_tokens))
+    packed["shares"] = _loading_shares(packed, denominators)
+    if backend is not None:
+        packed["backend"] = backend
+        packed["label"] = _BACKEND_LABELS.get(backend, backend)
+    return packed
+
+
+# @beacon[
+#   id=usage-db-report@conductor_loading,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Decomposes Conductor input for sessions with a loaded context into loading calls, the base, the carry above the base by phase and growth, and reports loading above the base as a share of Conductor, fleet and subscription-only input plus re-reads per loaded token.,
+# ]
+def conductor_loading(db, since, until, **filters):
+    """Input-token Conductor loading. The base is the session's first call, even when it falls outside the window.
+
+    Sums honour the report filters. A call with no phase matches neither the loading sums nor the carry.
+    A call with no recorded context is skipped by the sums that need it and still counted in the carry.
+    """
+    where, params = _loading_where(since, until, filters)
+    grouped = f"""
+        WITH ranked AS ({_RANKED_CONDUCTOR}),
+        windowed AS (SELECT * FROM ranked WHERE {where})
+        SELECT backend,
+               count(DISTINCT session_id) AS sessions,
+               coalesce(sum(ctx), 0) AS conductor_input,
+               coalesce(sum(CASE WHEN phase = 'loading' THEN ctx END), 0) AS loading_own,
+               coalesce(sum(CASE WHEN phase = 'loading' THEN base END), 0) AS base_in_loading,
+               coalesce(sum(CASE WHEN phase != 'loading' THEN base END), 0) AS base_carry,
+               coalesce(sum(CASE WHEN phase != 'loading' THEN L - base END), 0) AS above_base_carry,
+               coalesce(sum(CASE WHEN phase = 'active' THEN L - base END), 0) AS carry_active,
+               coalesce(sum(CASE WHEN phase = 'wrap-up' THEN L - base END), 0) AS carry_wrap_up,
+               coalesce(sum(CASE WHEN phase = 'post-handoff' THEN L - base END), 0) AS carry_post_handoff,
+               coalesce(sum(CASE WHEN phase IS NOT NULL AND phase != 'loading'
+                                  AND phase NOT IN ('active', 'wrap-up', 'post-handoff')
+                             THEN L - base END), 0) AS carry_other,
+               coalesce(sum(CASE WHEN phase != 'loading' THEN ctx - L END), 0) AS growth
+        FROM windowed GROUP BY backend
+    """
+    loaded_sql = f"""
+        WITH ranked AS ({_RANKED_CONDUCTOR}),
+        windowed AS (SELECT * FROM ranked WHERE {where})
+        SELECT max(backend) AS backend, max(L) AS L, max(base) AS base
+        FROM windowed GROUP BY session_id
+    """
+    raw_rows = [{key: int(row[key]) for key in _LOADING_RAW} | {"backend": row["backend"]}
+                for row in db.execute(grouped, params)]
+    loaded = defaultdict(int)
+    for row in db.execute(loaded_sql, params):
+        if row["L"] is not None and row["base"] is not None:
+            loaded[row["backend"]] += int(row["L"]) - int(row["base"])
+    fleet_where, fleet_params = where_clause(since, until, **filters)
+    fleet_row = db.execute(
+        "SELECT coalesce(sum(context_tokens), 0) AS fleet, "
+        "coalesce(sum(CASE WHEN provider != 'openrouter' THEN context_tokens END), 0) AS subscription "
+        "FROM call_details WHERE " + fleet_where, fleet_params).fetchone()
+    denominators = {"conductor": sum(row["conductor_input"] for row in raw_rows),
+                    "fleet": int(fleet_row["fleet"]), "subscription": int(fleet_row["subscription"])}
+    backends = [_pack_loading(raw, loaded[raw["backend"]], denominators, raw["backend"]) for raw in raw_rows]
+    backends.sort(key=lambda row: (_BACKEND_ORDER.get(row["backend"], 9), row["backend"]))
+    total_raw = {key: sum(row[key] for row in backends) for key in _LOADING_RAW}
+    return {"basis": "context_tokens", "subscription_excludes": "openrouter",
+            "denominators": denominators, "backends": backends,
+            "total": _pack_loading(total_raw, sum(row["loaded_tokens"] for row in backends), denominators)}
+
+
 # @beacon[
 #   id=usage-db-report@make_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     where, params = where_clause(since, until, **filters)
@@ -206,6 +341,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
     phased = phase_cut(rows)
     return {"schema": "usage-db-report/2", "since": iso(since), "until": iso(until), "filters": filters,
             "by_phase": phased, "by_activity": activity_cut(rows),
+            "conductor_loading": conductor_loading(db, since, until, **filters),
             "total": aggregate(rows, (), window_hours)[0] if rows else {}, "programs": programs, "roles": role_rows,
             "pools": by_pool, "matrix": matrix, "glm_targets": targets(rows, hours, weekly_credits),
             "glm_by_period": aggregate([r for r in rows if r["provider"] == "zai-coding-plan"], ("seat_role", "model", "thinking_level", "peak"), window_hours),
@@ -229,6 +365,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                         "Phase is forward-only within a job segment: a call's phase is the latest boundary already crossed, and a later read does not move it back. Activity is what that call did.",
                         "An absent boundary is not guessed. Helpers, Managers and roles without a phase reading have activity only; phase stays NULL. Unreadable sessions stay NULL. A Conductor's loading ends at its first ACT; loaded_context and act_kind are stored on the session.",
                         "Phase wall time is the span of that phase's calls inside each segment, including gaps between them, plus a recorded final duration. It is not CPU time. Context growth is last context minus first inside that segment-phase.",
+                        "Conductor loading is input tokens for sessions with a loaded_context. The base is the first call. Loading calls and the later carry add; only the part above the base is caused by loading. Shares use this report's filters. Subscription-only input excludes provider openrouter.",
                        "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours and persisted call-account identity would improve them.",
                        "Monthly meter budgets are prorated to a week using a 30.4375-day average month, rather than spending a whole month every week. A continuous Singapore calendar week has 20 peak and 148 off-peak hours."]}
 
@@ -286,6 +423,73 @@ def number(value, digits=1):
     return "unknown" if value is None else f"{value:,.{digits}f}"
 
 
+def _token_cell(value, unit, digits, suffix):
+    return "unknown" if value is None else f"{value / unit:.{digits}f}{suffix}"
+
+
+def _pct(fraction):
+    return "—" if fraction is None else f"{100 * fraction:.1f}%"
+
+
+def _reads(value):
+    return "—" if value is None else f"{value:.1f}"
+
+
+def _conductor_loading_lines(loading):
+    backends = loading["backends"]
+    total = loading["total"]
+    if not backends:
+        return ["", "## Conductor loading", "",
+                "No Conductor session with a loaded context matches this report."]
+    den = loading["denominators"]
+    peak = max([abs(total[key]) for key, _label in LOADING_PARTS] + [abs(v) for v in den.values()])
+    if peak >= 1e9:
+        unit, digits, suffix, unit_name = 1e9, 2, "B", "billions"
+    elif peak >= 1e6:
+        unit, digits, suffix, unit_name = 1e6, 2, "M", "millions"
+    elif peak >= 1e3:
+        unit, digits, suffix, unit_name = 1e3, 1, "K", "thousands"
+    else:
+        unit, digits, suffix, unit_name = 1, 0, "", "tokens"
+    parts = []
+    show_other = any(row["carry_other"] for row in backends)
+    for key, label in LOADING_PARTS:
+        if key == "growth" and show_other:
+            parts.append(("carry_other", "· other phase"))
+        parts.append((key, label))
+    headers = ["Part", *[row["label"] for row in backends], "Total", "of Conductor", "of fleet", "of subscription"]
+    lines = ["", "## Conductor loading", "",
+             "Input tokens (fresh + cache read + cache write) for Conductor sessions with a loaded context. "
+             "The base is the first call (system prompt, tool schemas and ignition) and would be there with no loading. "
+             "Loading calls and the later carry are different calls, so they add; only the part above the base is caused by loading.",
+             "",
+             "Token columns are " + unit_name + ". Shares use Conductor "
+             + _token_cell(den["conductor"], unit, digits, suffix) + ", fleet "
+             + _token_cell(den["fleet"], unit, digits, suffix) + ", subscription-only "
+             + _token_cell(den["subscription"], unit, digits, suffix) + " (not openrouter).",
+             "",
+             "| " + " | ".join(headers) + " |",
+             "| " + " | ".join(["---"] + ["---:"] * (len(headers) - 1)) + " |"]
+    for key, label in parts:
+        cells = [label, *[_token_cell(row[key], unit, digits, suffix) for row in backends],
+                 _token_cell(total[key], unit, digits, suffix),
+                 _pct(total["shares"][key]["conductor"]), _pct(total["shares"][key]["fleet"]),
+                 _pct(total["shares"][key]["subscription"])]
+        lines.append("| " + " | ".join(cells) + " |")
+    session_bits = ", ".join(f"{row['label']} {row['sessions']:,}" for row in backends)
+    read_bits = "; ".join(
+        f"{row['label']} {_reads(row['rereads_loading'])} + {_reads(row['rereads_after'])}" for row in backends)
+    fleet_bits = ", ".join(
+        f"{row['label']} {_pct(row['shares']['loading_above_base']['fleet'])}" for row in backends)
+    lines += ["",
+              f"Sessions with a loaded context: {session_bits} ({total['sessions']:,}).",
+              "Re-reads per loaded token: " + _reads(total["rereads"]) + " ("
+              + _reads(total["rereads_loading"]) + " while loading + "
+              + _reads(total["rereads_after"]) + " after); " + read_bits + ".",
+              "Loading above the base, of the fleet: " + fleet_bits + "."]
+    return lines
+
+
 def render(report, detail=True):
     lines = ["# Where the tokens go", "", f"Window: [{report['since']}, {report['until']}).", "",
              "Seat-hour rates include observed waits and idle gaps; they are budget baselines, not busy-only rates.", "",
@@ -304,6 +508,8 @@ def render(report, detail=True):
             number(None if row["share_of_role_cache_read"] is None else 100 * row["share_of_role_cache_read"], 1),
             number(row["wall_hours"], 2),
             number(None if row["context_growth"] is None else row["context_growth"] / 1e6, 3)]) + " |")
+    if report.get("conductor_loading"):
+        lines += _conductor_loading_lines(report["conductor_loading"])
     lines += ["", "## Drain by seat type", "", "| Seat type | Trips | Seat hours | Trips / seat hour | Cache read M | Read M / seat hour | GLM credits / seat hour | API proxy $ / seat hour |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for r in report["roles"]:
         read = r["tokens"]["cache_read"]["total"]
