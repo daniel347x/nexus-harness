@@ -49,6 +49,29 @@ class RoleLadder(unittest.TestCase):
              "metadata": {"quick": True, "forked_from": "cc-manager"}}
         self.assertEqual(role(s, forked=True)[0], "fork / forklift")
 
+    def test_a_managers_forklift_is_not_a_recon_for_its_task_words(self):
+        s = {"title": "Manager-Session-229 ▸ 🚜 forklift · Forklift: deep recon of beacon block errors",
+             "metadata": {"quick": True, "forked_from": "cc-manager"}}
+        self.assertEqual(role(s, forked=True)[0], "fork / forklift")
+
+    def test_a_quick_slot_is_not_overridden_by_task_words(self):
+        s = {"title": "[ap:CWI4ZP]-001 ▸ ⚡ quick worker · [ap:HDDSMU] · QUICK · Report bloat: consolidation recon",
+             "metadata": {"quick": True}}
+        self.assertEqual(role(s)[0], "quick worker")
+
+    def test_a_quick_job_without_a_slot_takes_no_role_from_free_text(self):
+        s = {"title": "[ap:U7TWLE]-001 ▸ ⚡ quick worker · Toolkit: prompt-writing recon role", "metadata": {"quick": True}}
+        self.assertEqual(role(s)[0], "quick worker")
+
+    def test_the_own_slot_wins_over_a_role_word_in_the_detail(self):
+        s = {"title": "[ap:Z362II]-008 ▸ seat · [ap:41P3BJ] · implementer · N06b's prompts · resident recon A",
+             "metadata": {"kind": "seat"}}
+        self.assertEqual(role(s)[0], "implementer")
+
+    def test_a_recon_slot_is_still_recon(self):
+        s = {"title": "[ap:6MU3WV]-170 ▸ ⚡ quick worker · [ap:S3X29O] · RECON · recon · U06", "metadata": {"quick": True}}
+        self.assertEqual(role(s)[0], "RECON")
+
     def test_no_evidence_stays_unknown(self):
         self.assertEqual(role({"title": "[ap:Q2M7XJ]-003 ▸ seat · [ap:FWXG83]", "metadata": {"kind": "seat"}})[0],
                          "unknown")

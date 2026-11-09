@@ -118,7 +118,12 @@ thinking level and billing-account filters, `--json`, and `--output PATH`.
   `pre_pass`, or forked by other (non-quick) seats with no role of its own, is
   `pre-pass / base`, whatever role its dispatch named; a fork whose socket names
   no role is `pre-pass fork` (`fork_parent` names its base). A Manager's quick
-  forks are `fork / forklift`.
+  forks are `fork / forklift`, whatever their task words. A title's role word
+  counts in the launcher's own role slot (`… ▸ kind · [ap:S] · ROLE · detail`)
+  before the rest of the title; `QUICK` or `WORKER` in that slot means the
+  socket named no role, and a quick job's free-text title never names one, so a
+  task word such as "recon" does not make a session a RECON. `oc_seat` fills the
+  slot from the socket's dispatch, else from the role manual the socket cites.
 - **Seat hours** sum each observed leg's first-to-last call span, including
   waits and idle gaps, plus its recorded final call duration. They are neither
   busy-only hours nor CPU time. A single call without a duration has no rate.

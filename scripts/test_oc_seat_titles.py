@@ -524,3 +524,31 @@ def test_all_time_claude_reader_is_used_not_the_lossy_socket_listing_wrapper(mon
     sequence = oc_seat.SocketRunNumber("[ap:SOCKET]", spawn=lambda work: work())
     assert sequence.stamp("old title") == "old title · #8"
     assert calls == ["[ap:SOCKET]"]
+
+
+def test_cited_role_manual_names_the_role_only_in_a_workers_own_socket():
+    assert oc_seat.cited_manual("Fill UnitSpec W2-U6. Manual [ap:COQHBV] (held). Recipe UNIT SPEC [ap:CITJB7].") == "[ap:COQHBV]"
+    assert oc_seat.cited_manual("dispatch:\n  manual: \"[ap:OXSX01]\"\n  agent: x\n") == "[ap:OXSX01]"
+    assert oc_seat.cited_manual("Write the PROMPT AUTHOR prompt; target manual [ap:OXSX01]") is None
+    assert oc_seat.cited_manual("dispatch:\n  prompt_for:\n    manual: [ap:OXSX01]\n") is None
+    assert oc_seat.cited_manual("no manual cited here") is None
+    assert oc_seat.manual_role_name("Role manual · SPEC AUTHOR — dispatch schema, required reads") == "SPEC AUTHOR"
+    assert oc_seat.manual_role_name("🛠️ Role manual · IMPLEMENTER — the role that changes") == "IMPLEMENTER"
+    assert oc_seat.manual_role_name("🔍 Role manual · WHOLE-UNIT AUDITOR (legacy name WHOLE-SESSION AUDITOR) — one role") \
+        == "WHOLE UNIT AUDITOR"
+    assert oc_seat.manual_role_name("Block · UNIT SPEC — one unit's locked contract") is None
+
+
+def test_a_role_less_fork_socket_takes_its_role_from_the_cited_manual(monkeypatch, capsys):
+    monkeypatch.setattr(oc_seat, "program_title_source",
+                        lambda s: ("Fork · A10 · W2-U6 the cut", "You are a fork. Manual [ap:COQHBV] (held).\n", ""))
+    monkeypatch.setattr(oc_seat, "manual_role", lambda note: "SPEC AUTHOR" if "[ap:COQHBV]" in note else None)
+    title = oc_seat.program_socket_title("[ap:5EJJ7O]", None, agent="opus55-max")
+    assert title.startswith("[ap:5EJJ7O] · SPEC AUTHOR · ")
+    assert "role for [ap:5EJJ7O] unknown" not in capsys.readouterr().out
+
+
+def test_a_quick_job_never_reads_a_manual(monkeypatch):
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda s: ("job", "Manual [ap:COQHBV]\n", ""))
+    monkeypatch.setattr(oc_seat, "manual_role", lambda note: (_ for _ in ()).throw(AssertionError("read")))
+    assert " · QUICK" in oc_seat.program_socket_title("[ap:S]", None, agent="a", quick=True)

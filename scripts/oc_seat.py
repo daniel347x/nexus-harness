@@ -656,7 +656,7 @@ class SocketRunNumber:
 #   id=oc-seat@socket_title,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The shared start-time title tail: socket then own role/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
+#   comment=The shared start-time title tail: socket then own role (declared, else the role manual the socket cites)/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
 # ]
 def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False,
                  quick: bool = False, run_number: SocketRunNumber | None = None) -> str:
@@ -717,6 +717,46 @@ def title_role(name: str, note: str) -> str | None:
     return value.replace("_", " ") if value and len(value) <= 64 else None
 
 
+def cited_manual(note: str) -> str | None:
+    """The role manual a socket cites as its own (`manual: [ap:X]` in its dispatch, or `Manual [ap:X]` in its prose).
+
+    Never in an author's socket: a prompt author cites its TARGET's manual, which is not its own role.
+    """
+    head = re.split(r"\n(?:\.\.\.|…)", note, maxsplit=1)[0]
+    if re.search(r"(?im)^[ \t]*prompt_for:|\bprompt[ _-]author\b", head):
+        return None
+    m = (re.search(r"(?m)^[ \t]+(?:role_)?manual:[ \t]*['\"]?(\[ap:[A-Za-z0-9]{6}\])", head)
+         or re.search(r"(?i)\b(?:role[ _-])?manual\b:?[ \t]*['\"]?(\[ap:[A-Za-z0-9]{6}\])", head))
+    return m[1] if m else None
+
+
+def manual_role_name(name: str) -> str | None:
+    """`🛠️ Role manual · IMPLEMENTER — …` → IMPLEMENTER; the manual's own title is the roster, so no second one here."""
+    m = re.search(r"Role manual\s*·\s*([A-Z][A-Z0-9 _-]*[A-Z0-9])", name or "")
+    if not m:
+        return None
+    value = re.sub(r"[\s_-]+", " ", m[1]).strip()
+    value = "WHOLE UNIT AUDITOR" if value == "WHOLE SESSION AUDITOR" else value
+    return value if len(value) <= 64 else None
+
+
+def manual_role(note: str) -> str | None:
+    """The role named by the manual a socket cites, from one bounded read of the manual's title; None on any failure."""
+    handle = cited_manual(note)
+    if not handle:
+        return None
+
+    async def _read():
+        async with Workflowy() as wf:
+            return await wf.call("node", "read", {"node_handle": handle, "max_lines": 1})
+    try:
+        raw = asyncio.run(_read())
+        name = next((line.partition("] ")[2] for line in str(raw).splitlines() if line.startswith("[name:")), "")
+    except Exception:  # noqa: BLE001 — display enrichment cannot refuse execution
+        return None
+    return manual_role_name(name)
+
+
 def title_in_chain(ancestors: str) -> bool:
     """Toolkit chains have their own ancestor heading; audit/task prose is never a parent link."""
     for line in ancestors.splitlines():
@@ -759,6 +799,9 @@ def program_socket_title(socket: str, title: str | None, *, agent: str | None, q
         failed = True
         print(f"⚠️  socket title lookup for {socket} failed ({type(e).__name__}); role unknown", flush=True)
     role = title_role(name, note)
+    if not role and not failed and not quick:
+        # No declared role: the role manual the socket cites names it (a pre-pass fork's socket often has only that).
+        role = manual_role(note)
     if not role:
         # A quick job with no declared role is simply a quick worker; a dispatched worker without one is unusual.
         role = "QUICK" if quick else "WORKER"

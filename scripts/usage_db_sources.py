@@ -49,6 +49,15 @@ def model_parts(model):
     return provider or None, name or None, level or None
 
 
+NO_ROLE_SLOTS = {"QUICK", "WORKER"}  # oc_seat's own words when a socket declares no role
+
+
+def own_role_slot(title):
+    """The launcher's role slot: the segment right after the socket in ``… ▸ kind · [ap:S] · ROLE · detail``."""
+    m = re.search(r"▸[^·]*·\s*(?:\[ap:[A-Za-z0-9]{6}\]|\b[0-9a-f]{8}\b)\s*·\s*([^·]+?)\s*(?:·|$)", title or "")
+    return m[1] if m else None
+
+
 def role(session, conductor=False, forked=False, forked_by=0):
     """One session's ledger role and the evidence for it, first match wins.
 
@@ -66,10 +75,21 @@ def role(session, conductor=False, forked=False, forked_by=0):
         return "helper", "Stored helper metadata"
     if md.get("pre_pass") or md.get("kind") in ("base", "warm"):
         return "pre-pass / base", "Stored base metadata"
+    # A Manager's fork or forklift has no seat role; its title is free task
+    # text ("… recon of beacon errors"), never a role word.
+    if md.get("forked_from") and md.get("quick"):
+        return "fork / forklift", "Stored quick fork metadata"
     raw = str(md.get("seat_role") or "")
     # A worker's task can mention a Conductor without becoming a Conductor.
-    # Prefer its explicit role; the shared title parser remains the fallback.
-    existing = role_of_label(raw) or role_of_title(title)
+    # Prefer its explicit role, then the launcher's own role slot (the segment
+    # after the socket); the shared title parser remains the fallback, except
+    # when that slot says the launcher found no role (QUICK, WORKER) or a quick
+    # job's title has no slot: task words such as "recon" are not a role.
+    slot = own_role_slot(title)
+    existing = role_of_label(raw) or (role_of_label(slot) if slot else None)
+    if not existing and not (slot and slot.upper() in NO_ROLE_SLOTS) \
+            and not (slot is None and (md.get("quick") or "quick worker" in title.lower())):
+        existing = role_of_title(title)
     if existing:
         return {"CONDUCTOR": "Conductor", "RECON": "RECON"}.get(existing, existing.lower()), "Shared telemetry role parser"
     # These roles are not yet in telemetry's vocabulary. Inspect only the own
@@ -89,8 +109,6 @@ def role(session, conductor=False, forked=False, forked_by=0):
             return label, "Stored role or leading title role"
     if session.get("agent") in ("manager", "manager-gpt") and not md.get("quick"):
         return "Manager", "Stored Manager agent"
-    if md.get("forked_from") and md.get("quick"):
-        return "fork / forklift", "Stored quick fork metadata"
     if md.get("quick") or "quick worker" in title.lower():
         return "quick worker", "Stored quick metadata"
     if forked_by:
