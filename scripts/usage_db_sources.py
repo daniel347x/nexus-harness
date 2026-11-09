@@ -1,0 +1,333 @@
+"""Read-only OpenCode extraction, shared ownership classification and usage-tap enrichment."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from oc_claude_usage import read_host
+from oc_claude_view import session_of
+from oc_running import program_handle
+from oc_telemetry import role_of_label, role_of_title
+from oc_view_entries import ViewEntries
+from usage_db_store import state_get, state_put, upsert_call, upsert_session
+
+OC_DB = Path.home() / ".local/share/opencode/opencode.db"
+HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
+TAP = Path.home() / ".local/state/opencode-companion/openai-usage.jsonl"
+
+
+def open_source(path):
+    db = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
+def decoded(value, default=None):
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        return default
+
+
+def model_parts(model):
+    model = decoded(model, model)
+    if isinstance(model, dict):
+        return model.get("providerID"), model.get("id"), model.get("variant")
+    ref, _, level = str(model or "").partition("#")
+    provider, _, name = ref.partition("/")
+    return provider or None, name or None, level or None
+
+
+def role(session, conductor=False):
+    md = session.get("metadata") or {}
+    title = session.get("title") or ""
+    if conductor or session.get("agent") == "conductor":
+        return "Conductor", "Shared view classification"
+    if md.get("kind") == "helper":
+        return "helper", "Stored helper metadata"
+    if md.get("pre_pass") or md.get("kind") in ("base", "warm"):
+        return "pre-pass / base", "Stored base metadata"
+    raw = str(md.get("seat_role") or "")
+    # A worker's task can mention a Conductor without becoming a Conductor.
+    # Prefer its explicit role; the shared title parser remains the fallback.
+    existing = role_of_label(raw) or role_of_title(title)
+    if existing:
+        return {"CONDUCTOR": "Conductor", "RECON": "RECON"}.get(existing, existing.lower()), "Shared telemetry role parser"
+    # These roles are not yet in telemetry's vocabulary. Inspect only the own
+    # role slot after the socket, not task words such as an implementer's audit.
+    own = raw.replace("_", " ").lower()
+    tail = re.split(r"\[ap:[A-Z0-9]+\]", title)[-1].lower()
+    for label, pattern in (
+        ("pre-pass / base", r"pre[ -]pass|\bbase\b"),
+        ("adjudicator / verdict", r"adjudicat|\bverdict\b"),
+        ("Navigator", r"\bnavigator\b"),
+        ("test analyst", r"\btest analyst\b"),
+        ("planner", r"\bplanner\b"),
+        ("findings auditor", r"\bauditor\b|\bfindings\b"),
+    ):
+        if re.search(pattern, own) or re.match(r"\s*[· ▸⚡]*(?:" + pattern + ")", tail):
+            return label, "Stored role or leading title role"
+    if session.get("agent") in ("manager", "manager-gpt") and not md.get("quick"):
+        return "Manager", "Stored Manager agent"
+    if md.get("forked_from") and md.get("quick"):
+        return "fork / forklift", "Stored quick fork metadata"
+    if md.get("quick") or "quick worker" in title.lower():
+        return "quick worker", "Stored quick metadata"
+    return "unknown", "No supported own role evidence"
+
+
+# @beacon[
+#   id=usage-db-sources@classify_sessions,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; unknowns retain their evidence.,
+# ]
+def classify_sessions(db, source, records):
+    sessions = []
+    forks = {}
+    for row in source.execute("SELECT id,parent_id,title,agent,model,metadata,time_created,time_updated,fork_session_id,fork_boundary FROM session_v2"):
+        md = decoded(row["metadata"], {}) or {}
+        sessions.append({"id": row["id"], "parentID": row["parent_id"], "title": row["title"] or "",
+                         "agent": row["agent"], "model": decoded(row["model"], {}), "metadata": md,
+                         "time": {"created": row["time_created"], "updated": row["time_updated"]}})
+        forks[row["id"]] = (row["fork_session_id"], row["fork_boundary"])
+    for record in records.values():
+        s = session_of(record)
+        if s.get("id"):
+            sessions.append(s)
+            labels = record.get("labels") or {}
+            first = record.get("fork_first_call") or {}
+            forks[s["id"]] = (record.get("forked_from") or labels.get("seat_base"),
+                               labels.get("fork_entry") or first.get("message_id") or labels.get("fork_call"))
+    # Already ingested native children are real jobs, not part of a Manager's
+    # conversation. Supply their parent link to the same shared grouping owner.
+    known = {s["id"] for s in sessions}
+    for row in db.execute("SELECT * FROM sessions WHERE backend='claude' AND id LIKE '%/agent-%'"):
+        if row["id"] not in known:
+            md = decoded(row["metadata"], {}) or {}
+            md["quick"] = True
+            md.pop("forked_from", None)
+            sessions.append({"id": row["id"], "parentID": row["parent_session"],
+                             "title": row["title"] or "", "agent": md.get("agent_type") or "native subagent",
+                             "model": {"providerID": row["provider"], "id": row["model"]},
+                             "backend": "claude", "metadata": md, "time": {}})
+    view = ViewEntries(sessions)
+    conductors = {s["id"]: e.numbers.get(s["id"]) for e in view.groups.values() for s in e.conductors}
+    for s in sessions:
+        sid = s["id"]
+        previous = db.execute("SELECT metadata FROM sessions WHERE id=?", (sid,)).fetchone()
+        md = {**(decoded(previous[0], {}) or {} if previous else {}), **(s.get("metadata") or {})}
+        s["metadata"] = md
+        owner = view.owners.owner(sid)
+        key = view.keys.get(sid, ("session", sid))
+        entry = view.groups.get(key)
+        root = owner.identity if owner.kind == "program" else ":".join(str(x) for x in key)
+        name = view.owners.program_names.get(root) if owner.kind == "program" else None
+        name = name or (entry.label if entry else root)
+        db.execute("INSERT INTO programs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,attribution=excluded.attribution",
+                   (root, name, key[0], owner.evidence + ("; " + owner.problem if owner.problem else "")))
+        provider, model, level = model_parts(s.get("model"))
+        seat_role, role_evidence = role(s, sid in conductors)
+        fork_parent, fork_point = forks.get(sid, (None, None))
+        upsert_session(db, {"id": sid, "backend": s.get("backend") or "opencode", "program_root": root,
+            "conductor_number": conductors.get(sid) or md.get("conductor_n"), "seat_role": seat_role,
+            "agent": s.get("agent") or md.get("agent"), "provider": provider, "model": model,
+            "thinking_level": level or md.get("variant"),
+            "parent_session": s.get("parentID") or md.get("parent_seat") or md.get("conductor_sid"),
+            "socket": md.get("socket"), "fork_parent": fork_parent or md.get("forked_from"),
+            "fork_point": fork_point, "title": s.get("title"), "metadata": json.dumps(md),
+            "attribution": owner.evidence + ("; " + owner.problem if owner.problem else ""),
+            "role_evidence": role_evidence})
+    return {"sessions_classified": len(sessions), "groups": len(view.groups)}
+
+
+# @beacon[
+#   id=usage-db-sources@ingest_opencode,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Uses the source time index before set-based JSON extraction; excludes exact fork-copy ids and revisits unsettled calls while upserting one logical provider response per native message.,
+# ]
+def ingest_opencode(db, source, since, until):
+    key = "opencode:" + str(source.execute("PRAGMA database_list").fetchone()[2])
+    previous = state_get(db, key, {})
+    # The index is on creation, not update. Revisit recent starts plus every
+    # unfinished row already in the ledger; delayed tool settlement is not lost.
+    low = max(since, previous.get("until", since) - 300) if previous.get("since", since + 1) <= since else since
+    pending = [r[0].removeprefix("opencode:") for r in db.execute(
+        "SELECT id FROM calls WHERE source='opencode' AND (usage_known=0 OR finish IS NULL OR duration_ms IS NULL)")]
+    query = """SELECT id,session_id,seq,time_created,time_updated,
+        json_extract(data,'$.model','$.tokens','$.time','$.providerState','$.finish','$.error','$.cost') AS fields,
+        (SELECT json_group_array(json_object('name',json_extract(t.value,'$.name'),
+                  'parallel',json_extract(t.value,'$.state.input.tool_uses')))
+         FROM json_each(data,'$.content') t WHERE json_extract(t.value,'$.type')='tool') AS tools
+        FROM session_message WHERE {where}
+        AND type IN ('assistant','compaction')
+        AND length(id)-length(replace(id,'_',''))=1"""
+    diagnostics = Counter()
+    def consume(rows):
+        for row in rows:
+            if not since <= row["time_created"] / 1000 < until:
+                continue
+            model, tokens, clock, provider_state, finish, error, cost = json.loads(row["fields"])
+            model, clock, provider_state = model or {}, clock or {}, provider_state or {}
+            names = []
+            for tool in json.loads(row["tools"] or "[]"):
+                parallel = decoded(tool.get("parallel"), [])
+                if parallel and "parallel" in str(tool.get("name")):
+                    names.extend(str(p.get("recipient_name") or p.get("name") or "unknown") for p in parallel)
+                else:
+                    names.append(tool.get("name") or "unknown")
+            usage = tokens or {}
+            cache = usage.get("cache") or {}
+            known = isinstance(tokens, dict)
+            start = (clock.get("created") or row["time_created"]) / 1000
+            def duration(field):
+                value = clock.get(field)
+                return max(0, value - start * 1000) if value is not None else None
+            error_code = None
+            if error:
+                text = json.dumps(error)
+                found = re.search(r'\b(1308|1310|1313|1311|1302|429|QuotaExceeded)\b', text)
+                error_code = found.group(0) if found else (error.get("name") or "provider error" if isinstance(error, dict) else str(error)[:120])
+            tier = provider_state.get("serviceTier") or ("priority" if str(model.get("id", "")).endswith("-fast") else None)
+            call = {"id": "opencode:" + row["id"], "session_id": row["session_id"], "timestamp": start,
+                "step_index": row["seq"], "provider": model.get("providerID"), "model": model.get("id"),
+                "thinking_level": model.get("variant"), "input_uncached": usage.get("input"),
+                "cache_read": cache.get("read"), "cache_write": cache.get("write"),
+                "output": usage.get("output"), "reasoning": usage.get("reasoning"),
+                "context_tokens": sum((usage.get("input") or 0, cache.get("read") or 0, cache.get("write") or 0)) if known else None,
+                "tool_count": len(names), "tool_names": json.dumps(names), "duration_ms": duration("completed"),
+                "streamed_duration_ms": duration("streamed"), "source": "opencode",
+                "response_id": provider_state.get("responseId"), "service_tier": tier,
+                "finish": finish, "error_code": error_code, "source_cost_usd": cost,
+                "usage_known": int(known), "source_updated_at": row["time_updated"] / 1000,
+                "billing_evidence": "Provider credential is not persisted on this source call"}
+            # Do not erase service-tier/response enrichment on a later native update.
+            if call["response_id"] is None:
+                call.pop("response_id")
+            if call["service_tier"] is None:
+                call.pop("service_tier")
+            diagnostics["changed_calls"] += upsert_call(db, call)
+            diagnostics["rows_selected"] += 1
+    consume(source.execute(query.format(where="time_created>=? AND time_created<?"), (int(low * 1000), int(until * 1000))))
+    for offset in range(0, len(pending), 400):
+        ids = pending[offset:offset + 400]
+        consume(source.execute(query.format(where="id IN (" + ",".join("?" for _ in ids) + ")"), ids))
+    state_put(db, key, {"since": min(since, previous.get("since", since)), "until": max(until, previous.get("until", until))})
+    return dict(diagnostics)
+
+
+# @beacon[
+#   id=usage-db-sources@ingest_tap,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Streams the OpenAI tap from a persisted byte offset, enriches exact native responses, and counts usage-bearing direct responses absent from native sessions under an explicit unattributed group without duplicating native calls.,
+# ]
+def ingest_tap(db, path, since, until):
+    if not path.exists():
+        return {"status": "Usage tap is unavailable"}
+    key = "tap:" + str(path)
+    stat = path.stat()
+    old = state_get(db, key, {})
+    cursor = old.get("offset", 0)
+    if old.get("inode") != stat.st_ino or cursor > stat.st_size or since < old.get("since", since) or old.get("schema") != 3:
+        cursor = 0
+    diagnostics = Counter()
+    with path.open("rb") as stream:
+        stream.seek(cursor)
+        while stream.tell() < stat.st_size:
+            begin = stream.tell()
+            line = stream.readline(stat.st_size - begin)
+            if not line.endswith(b"\n"):
+                stream.seek(begin)
+                break
+            try:
+                row = json.loads(line)
+                at = datetime.fromisoformat(row["time"].replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError, TypeError):
+                diagnostics["malformed_lines"] += 1
+                continue
+            # Stage later observations too: a historical --until must not move
+            # the byte cursor past observations a future build still needs.
+            if at < since:
+                continue
+            usage = row.get("usage")
+            # Retain scalar accounting only; old body_head/request text never lands.
+            payload = {k: row.get(k) for k in ("session", "model", "response_id", "response_service_tier", "usage", "ms", "status", "call_id", "agent", "kind", "reasoning", "response_model", "event_counts")}
+            rid = row.get("response_id")
+            identity = "response:" + rid if rid else hashlib.sha256(line).hexdigest()
+            db.execute("INSERT INTO tap_observations VALUES (?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,service_tier=excluded.service_tier",
+                       (identity, row.get("session"), at, rid, row.get("response_service_tier"), row.get("model"), json.dumps(payload)))
+            diagnostics["observations"] += 1
+        cursor = stream.tell()
+    state_put(db, key, {"offset": cursor, "inode": stat.st_ino, "since": min(since, old.get("since", since)), "schema": 3})
+    # New native rows may arrive after the tap, so revisit unmatched witnesses.
+    observations = db.execute("SELECT * FROM tap_observations WHERE timestamp>=? AND timestamp<? AND (matched_call IS NULL OR matched_call LIKE 'tap:%')", (since, until)).fetchall()
+    for row in observations:
+        candidates = db.execute("SELECT id FROM calls WHERE response_id=? AND source='opencode'", (row["response_id"],)).fetchall() if row["response_id"] else []
+        payload = json.loads(row["payload"])
+        usage = payload.get("usage") or {}
+        if not candidates and all(isinstance(usage.get(k), int) for k in ("input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens")):
+            # Exact usage tuple in one session, close in time; no closest-row guess.
+            candidates = db.execute("""SELECT id FROM calls WHERE source='opencode' AND session_id=? AND timestamp BETWEEN ? AND ?
+                AND context_tokens=? AND cache_read=? AND output+reasoning=? AND reasoning=?""",
+                (row["session_id"], row["timestamp"] - 3600, row["timestamp"] + 5,
+                 usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"], usage["reasoning_tokens"])).fetchall()
+        if len(candidates) == 1:
+            cid = candidates[0][0]
+            db.execute("UPDATE calls SET response_id=coalesce(response_id,?), service_tier=coalesce(?,service_tier) WHERE id=?",
+                       (row["response_id"], row["service_tier"], cid))
+            db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
+            if row["matched_call"] and row["matched_call"].startswith("tap:"):
+                db.execute("DELETE FROM calls WHERE id=?", (row["matched_call"],))
+            diagnostics["matched"] += 1
+        elif not candidates and row["response_id"] and usage and row["session_id"] and not db.execute(
+                "SELECT 1 FROM calls WHERE session_id=? AND source='opencode' LIMIT 1", (row["session_id"],)).fetchone():
+            fields = ("input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens")
+            if not all(isinstance(usage.get(k), int) for k in fields):
+                continue
+            sid = row["session_id"]
+            existing = db.execute("SELECT id FROM sessions WHERE id=?", (sid,)).fetchone()
+            if not existing:
+                root = "unattributed:openai-tap"
+                db.execute("INSERT OR IGNORE INTO programs VALUES (?,?,?,?)", (root,
+                    "Unattributed direct OpenAI traffic", "unattributed", "Provider response is recorded; program ownership is unavailable"))
+                upsert_session(db, {"id": sid, "backend": "proxy", "program_root": root,
+                    "seat_role": "unknown", "agent": payload.get("agent"), "title": sid,
+                    "attribution": "Usage-tap identity without a native session record",
+                    "role_evidence": "No native seat role is recorded",
+                    "metadata": json.dumps({"kind": payload.get("kind"), "source": "OpenAI usage tap"})})
+            provider, model, level = model_parts(payload.get("model"))
+            if model is None:
+                model, provider = provider, "openai"
+            cid = "tap:" + row["response_id"]
+            write = usage.get("cache_write_tokens") or 0
+            read = usage["cached_tokens"]
+            reasoning = usage["reasoning_tokens"]
+            events = payload.get("event_counts") or {}
+            tool_count = events.get("response.function_call_arguments.done")
+            upsert_call(db, {"id": cid, "session_id": sid, "timestamp": row["timestamp"],
+                "provider": provider or "openai", "model": model or payload.get("response_model"),
+                "thinking_level": level or (payload.get("reasoning") or {}).get("effort"),
+                "input_uncached": usage["input_tokens"] - read - write, "cache_read": read,
+                "cache_write": write, "output": usage["output_tokens"] - reasoning, "reasoning": reasoning,
+                "context_tokens": usage["input_tokens"], "tool_count": tool_count, "tool_names": None,
+                "duration_ms": payload.get("ms"), "streamed_duration_ms": payload.get("ms"),
+                "source": "tap", "response_id": row["response_id"], "service_tier": row["service_tier"],
+                "usage_known": 1, "finish": "provider response recorded",
+                "billing_evidence": "Historical account is absent from the usage tap"})
+            db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
+            diagnostics["supplemental_direct_calls"] += 1
+    diagnostics["unmatched"] = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    return dict(diagnostics)

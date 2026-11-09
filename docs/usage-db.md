@@ -1,0 +1,129 @@
+# Where the tokens go
+
+`oc.sh usage_db` keeps a permanent, incremental SQLite ledger of model responses
+from OpenCode and native Claude Code. It does not replace `oc.sh usage`, which
+reads subscription meters. It never changes source databases, transcripts,
+accounts, running sessions or runtime configuration, and makes no model calls.
+
+The default database is `~/.local/state/opencode-companion/usage.sqlite`, outside
+git. Override it with `OC_USAGE_DB` or `--db PATH`. Run through the launcher:
+
+```bash
+bash scripts/oc.sh usage_db build --since 48h
+bash scripts/oc.sh usage_db build --since 48h --json
+bash scripts/oc.sh usage_db report --since 48h
+bash scripts/oc.sh usage_db report --program '[ap:ZN65YR]' --json
+bash scripts/oc.sh usage_db report --role implementer --model glm --hours-per-week 40
+bash scripts/oc.sh usage_db report --provider openai --level xhigh --summary
+bash scripts/oc.sh usage_db sample
+bash scripts/oc.sh usage_db sample --import-file /absolute/usage-receipt.json
+```
+
+A successful build or sample is quiet unless `--json` is supplied. Each build
+also records a current `oc.sh usage --json` snapshot. Repeating a build never
+duplicates a call. A build's `--program` is a recorded focus, not an ingestion
+exclusion: the shared ledger stays complete; `report --program` selects it.
+`--since` accepts durations such as `48h` or an ISO timestamp with a timezone;
+`--until` is exclusive and defaults to now. A narrower build never deletes older
+data. Native transcript cursors and the OpenAI tap's byte offset are durable.
+OpenCode uses its creation-time index, revisits unsettled calls, and extracts
+scalar usage and tool names in SQL before Python receives any row.
+
+## Query it later
+
+`programs`, `sessions`, `calls`, `quota_readings` and `prices` are ordinary tables.
+`call_details` joins calls to their program, seat role, socket and session metadata.
+Clocks are UTC epoch seconds; durations are milliseconds. The `builds` table keeps
+compact extraction receipts. Unknown fields remain SQL `NULL`.
+
+```bash
+bash scripts/oc.sh usage_db query --file /absolute/question.sql
+bash scripts/oc.sh usage_db query 'SELECT program_root, seat_role, model, thinking_level, count(*) AS trips, sum(cache_read) AS cache_read FROM call_details GROUP BY 1,2,3,4 ORDER BY cache_read DESC'
+bash scripts/oc.sh usage_db query 'SELECT session_id, max(timestamp) AS latest, max(context_tokens) AS largest_context, count(*) AS trips FROM calls WHERE timestamp >= unixepoch()-3000 GROUP BY session_id'
+```
+
+The query command runs SQL against this independent ledger, not a source store.
+Direct SQLite access is also available for new questions and analysis. Reports support program, role, provider, model substring,
+thinking level and billing-account filters, `--json`, and `--output PATH`.
+
+## Counting and rates
+
+- **One round trip** is one native OpenCode logical response, or one native
+  Claude provider message id. Parallel tools attach to that response as a count
+  and names; they do not each reread the cache. Exact OpenCode fork-copy ids are
+  excluded. Claude reuses `oc_claude_usage`'s fork boundary and maximum-counter
+  merge rules, so copied base history stays with the base.
+- OpenCode buckets are disjoint: fresh input, cache read, cache write, visible
+  output and reasoning. Context size is fresh plus read plus write at that call.
+  Native Claude reports output **including thinking** but no reasoning-token
+  split; its reasoning column remains unknown and is never added twice.
+- Missing usage is not a zero-token success. Failed/refused native responses
+  retain their error code. Internal retry attempts without separately persisted
+  usage cannot be recovered as distinct calls. Retained native sources do not
+  cover every direct diagnostic API call, Refine call or external client. The
+  OpenAI tap supplements usage-bearing direct responses absent from native
+  sessions; unavailable program ownership stays in a separate unattributed
+  group. These responses can have unknown tool names or thinking level.
+- Session ownership reuses `ViewEntries` / `RunningOwners`, the shared native
+  host projection, and telemetry's role parsers. Metadata and title evidence,
+  conflicts and unknown roles remain visible. Manager conversations, native
+  children, Manager-direct jobs and helpers are included.
+- **Seat hours** sum each observed leg's first-to-last call span, including
+  waits and idle gaps, plus its recorded final call duration. They are neither
+  busy-only hours nor CPU time. A single call without a duration has no rate.
+  Reports also give trips per whole observation-window hour. Context-growth
+  bins and the last 50 minutes' callers are included in JSON.
+
+## Prices and targeting
+
+GLM plan rates are credits per 10,000 tokens: plain GLM-5.3 uses 6.9 fresh,
+1.7 cached and 24 completion; Flash uses 2.3, 0.56 and 8. Reasoning is charged
+once as completion. Weekday 14:00–18:00 in `Asia/Singapore` is peak; all other
+times cost half. These are the published rates reconciled in [ap:JJS65Y].
+The weekly Max allowance is 140,000 credits.
+
+Flash targets **reprice an observed role/model/level cohort at Flash rates**.
+The arithmetic is exact for those tokens and that cadence, not a claim that
+Flash works at another model's speed or produces identical work. The report says
+which source model was observed. A fractional parallel-seat result is a duty
+cycle, not a restriction. Choose the actual weekly hours with `--hours-per-week`;
+the default is 168. Peak and off-peak are separate counterfactuals, not a promised
+schedule. Thinking-level cohorts are observational, not controlled comparisons.
+
+Other providers' public token-class list prices are stored as **dollar proxies**,
+not subscription bills. Catalog prices come from the local OpenCode model catalog;
+Kimi K3.1 Pro's explicit price-page source is retained. The proxy omits the API
+long-context surcharge for subscription comparisons. Claude's default cache-write
+TTL price may understate a one-hour write; GPT priority uses the supplied 2.5×
+subscription-use approximation. Neither assumption is a fitted quota formula.
+
+## Meter calibration
+
+Quota readings keep their source, account, observation clock, sample clock,
+age, reset, units and original normalized window. Builds import retained meter
+receipts and known sourced manual points, then append a fresh snapshot. Repeated
+underlying observations are not treated as independent samples.
+
+The report pairs increasing readings inside one reset period with attributable
+call traffic, then fits a **single slope through the origin against the fixed
+public-price proxy**. It reports intervals and residual error. It does not pretend
+that correlated fresh/cache/output traffic independently identifies every token
+weight. Declining/reset intervals and Kimi's rolling five-hour expiry are explicit
+non-calibration cases. Monthly Kimi readings can support a non-rolling fit.
+
+Historical GPT account and xAI credential identity are not present on ordinary
+OpenCode message rows or the usage tap. They remain unknown; today's selected
+account is never assigned backwards. Native Claude retains recorded account and
+epoch evidence where available. Unknown account traffic prevents an account fit
+rather than silently mixing pools. GLM and Kimi's single Coding Plan routes
+  identify their own `main` pool.
+
+Monthly meter budgets are prorated to a week using a 30.4375-day average month;
+a report never spends the whole monthly pool every week. Continuous GLM calendar
+weeks also have a mixed-price figure in JSON: 20 peak hours and 148 off-peak hours
+in Singapore. Neither arithmetic supplies an assumption about Dan's work schedule.
+
+For useful Claude/GPT/Kimi fits, collect a reading about every five minutes for
+hours across varied workloads. Whole-point rounding, stale meters, outside
+client traffic and missing account provenance limit precision. `usage_db sample`
+is a one-shot building block; no timer or cron entry is installed by this command.

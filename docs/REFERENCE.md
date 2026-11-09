@@ -691,6 +691,20 @@ Downloads time whole coordinator refresh cycles (including joins/waits/publicati
 The watch reports 21 locations/subsets without cleaning any; tool-results is already included in Claude projects and is not added twice.
 Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The later daily report reuses this API and result, not a second measurement owner.
 
+## Usage database: every model response by program and seat
+
+`bash scripts/oc.sh usage_db build --since 48h` incrementally loads OpenCode and
+native Claude responses into `~/.local/state/opencode-companion/usage.sqlite`
+and records the subscription meters. Normal success is quiet; `--json` prints
+the build receipt. `usage_db report` gives program × seat type × model × thinking
+level statistics, cache-read distributions, drain per seat hour and conditional
+GLM Flash seat budgets. `--program`, `--role`, `--model`, `--level`, `--provider`
+and `--account` select the report; `--hours-per-week` selects the workload target.
+`usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
+SQL against the independent ledger. It makes no model calls or runtime changes.
+See [the usage database method and examples](usage-db.md) for source coverage,
+fork exclusion, unknown account provenance and the limits of quota fitting.
+
 ## Telemetry: context and wall clock per phase
 
 `oc.sh telemetry "[ap:PROG]"` prints one line per implementer job segment; `--sid SID` does one session

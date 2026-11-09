@@ -1,0 +1,111 @@
+"""Published token-class prices; GLM credits are exact arithmetic, dollars are proxies."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import time
+from zoneinfo import ZoneInfo
+
+GLM = {"glm-5.3": (6.9, 1.7, 24.0), "glm-5.3-flash": (2.3, 0.56, 8.0)}
+SINGAPORE = ZoneInfo("Asia/Singapore")
+FAST_MULTIPLIER = 2.5  # Subscription-use proxy, not a published token weighting.
+
+
+def is_peak(stamp):
+    local = datetime.fromtimestamp(stamp, SINGAPORE)
+    return int(local.weekday() < 5 and 14 <= local.hour < 18)
+
+
+def glm_cost(row, model="glm-5.3-flash", peak=True):
+    rates = GLM[model]
+    return ((row.get("input_uncached") or 0) * rates[0] +
+            ((row.get("cache_read") or 0) + (row.get("cache_write") or 0)) * rates[1] +
+            ((row.get("output") or 0) + (row.get("reasoning") or 0)) * rates[2]) / 10000 * (1 if peak else 0.5)
+
+
+# @beacon[
+#   id=usage-db-prices@seed_prices,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Stores sourced GLM peak and off-peak credit rates plus observed-model public API list prices; subscription routes never acquire a fabricated zero-dollar price.,
+# ]
+def seed_prices(db, catalog=None):
+    catalog = catalog or Path.home() / ".cache/opencode/models.json"
+    try:
+        models = json.loads(catalog.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        models = {}
+    now = time.time()
+    def add(provider, model, token, period, minimum, unit, per, rate, source):
+        if rate is not None:
+            db.execute("INSERT INTO prices VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,model,token_class,period,context_min) DO UPDATE SET rate=excluded.rate,source=excluded.source,observed_at=excluded.observed_at",
+                       (provider, model, token, period, minimum, unit, per, rate, source, now))
+    for model, (fresh, read, out) in GLM.items():
+        for period, multiplier in (("peak", 1), ("off-peak", 0.5)):
+            for token, rate in (("input_uncached", fresh), ("cache_read", read), ("cache_write", read), ("output", out), ("reasoning", out)):
+                add("zai-coding-plan", model, token, period, 0, "credits", 10000, rate * multiplier,
+                    "https://docs.z.ai/devpack/overview; [ap:JJS65Y]. Cache-write price is a cached-input proxy; observed writes are zero.")
+    for provider, model in db.execute("SELECT DISTINCT provider,model FROM calls WHERE provider IS NOT NULL AND model IS NOT NULL"):
+        base = model.removesuffix("-fast")
+        catalog_models = models.get(provider, {}).get("models", {})
+        cost = catalog_models.get(base, {}).get("cost") or {}
+        source = "https://models.dev/api.json via local OpenCode catalog"
+        if not cost and base.rsplit("-", 1)[-1].isdigit():
+            family = base.rsplit("-", 1)[0]
+            cost = catalog_models.get(family, {}).get("cost") or {}
+            if cost:
+                source += "; dated model uses its undated family as a proxy"
+        if provider == "kimi-code-plan-global" and model in ("k3.1-pro", "k3.1-pro-highspeed"):
+            cost = {"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 10}
+            if model.endswith("highspeed"):
+                cost.update(input=4, cache_write=4, output=20)
+            source = "https://platform.kimi.ai/docs/pricing/chat; https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
+        # Native Claude transcripts sometimes use a dated model suffix.
+        if provider == "anthropic" and not cost:
+            for name, item in models.get("anthropic", {}).get("models", {}).items():
+                if base.startswith(name):
+                    cost = item.get("cost") or {}
+                    break
+        if not cost or not any(cost.get(k) for k in ("input", "output", "cache_read")):
+            continue
+        mapping = {"input_uncached": "input", "cache_read": "cache_read", "cache_write": "cache_write", "output": "output", "reasoning": "output"}
+        for token, key in mapping.items():
+            add(provider, model, token, "standard", 0, "USD", 1000000, cost.get(key), source)
+        for tier in cost.get("tiers", []):
+            minimum = (tier.get("tier") or {}).get("size")
+            if minimum:
+                for token, key in mapping.items():
+                    add(provider, model, token, "standard", minimum, "USD", 1000000, tier.get(key), source)
+
+
+# @beacon[
+#   id=usage-db-prices@price_calls,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Prices actual GLM call buckets at the Singapore weekday peak schedule and stores no-long-context API-weighted subscription proxies with an explicit GPT priority multiplier.,
+# ]
+def price_calls(db):
+    db.create_function("usage_peak", 1, is_peak, deterministic=True)
+    db.execute("UPDATE calls SET peak=usage_peak(timestamp)")
+    for model, (fresh, read, out) in GLM.items():
+        expression = "(input_uncached*? + (cache_read+cache_write)*? + (output+coalesce(reasoning,0))*?)/10000.0"
+        db.execute(f"UPDATE calls SET glm_peak_credits={expression}, glm_offpeak_credits=({expression})/2 WHERE provider='zai-coding-plan' AND model=? AND usage_known=1",
+                   (fresh, read, out, fresh, read, out, model))
+    db.execute("UPDATE calls SET glm_credits=CASE WHEN peak=1 THEN glm_peak_credits ELSE glm_offpeak_credits END WHERE provider='zai-coding-plan'")
+    rates = {}
+    for p in db.execute("SELECT * FROM prices WHERE unit='USD' AND context_min=0"):
+        rates.setdefault((p["provider"], p["model"]), {})[p["token_class"]] = p["rate"] / p["per_tokens"]
+    updates = []
+    for row in db.execute("SELECT * FROM calls WHERE usage_known=1"):
+        price = rates.get((row["provider"], row["model"]))
+        if not price:
+            continue
+        values = dict(row)
+        if any(values.get(k) and k not in price for k in ("input_uncached", "cache_read", "cache_write", "output", "reasoning")):
+            continue
+        total = sum((values.get(k) or 0) * rate for k, rate in price.items())
+        if row["provider"] == "openai" and row["service_tier"] == "priority":
+            total *= FAST_MULTIPLIER
+        updates.append((total, row["id"]))
+    db.executemany("UPDATE calls SET api_proxy_usd=? WHERE id=?", updates)
