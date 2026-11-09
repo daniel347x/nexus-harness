@@ -1,7 +1,7 @@
 ---
-description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] GLM-5.3-Flash (Z.ai) via OpenRouter, at about a third of the FlashX price: the metered path. Prefer quick-glm53sub-flash-high / quick-glm53sub-flash-max on the Coding Plan when the plan window has room. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3-FlashX via OpenRouter. The plan refuses it at high and at max (HTTP 429 code 1311). Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
-model: openrouter/z-ai/glm-5.3-flash
+model: openrouter/z-ai/glm-5.3-flashx
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}

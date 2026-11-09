@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] GLM-5.3-FlashX (Z.ai) via OpenRouter, fast tokens: use it when the human is waiting. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: 'retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars. The helper fallback is now quick-glm53sub-flash-high on the Coding Plan. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
 model: openrouter/z-ai/glm-5.3-flashx
 permissions:

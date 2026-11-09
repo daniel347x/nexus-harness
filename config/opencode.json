@@ -131,11 +131,6 @@
             "reasoning": { "effort": "max" }
           }
         },
-        "z-ai/glm-5.3-flash": {
-          "body": {
-            "reasoning": { "effort": "max" }
-          }
-        },
         "z-ai/glm-5.3-prime": {
           "body": {
             "reasoning": { "effort": "max" }
