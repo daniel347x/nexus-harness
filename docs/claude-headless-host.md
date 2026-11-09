@@ -1460,7 +1460,7 @@ guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (
 Bash `tool_use` id), `fork_mode`. Its first message says it is a fork doing one job for the Manager, that the
 call above created it (shown interrupted, or stopped in its copy) and must never run again, that its
 job is what was asked just before that call, and that the quick worker's `AGENTS.md` is its working
-rules. A forklift is the Manager for its one job: quickly check both providers' quota (`oc.sh usage`),
+rules. A forklift is the Manager for its one job: quickly check every subscription's quota (`oc.sh usage`),
 network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
 or files, Project Maps, Residue and Board for conflicts or anything urgent, then route and launch when called for. These are
 reads in its background time, not a new scripted gate: real blockers mean no launch and an immediate

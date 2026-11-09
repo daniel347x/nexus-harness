@@ -87,7 +87,7 @@ def test_runtime_no_missing_subagent_or_fork_route():
     assert '`--fork-from` is OpenCode\'s: a Claude conversation cannot be forked into OpenCode' in text
     assert 'oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"' in text
     for words in ('zero preparation', 'back to Dan in under 15 s', 'any check the forklift can do, you do not',
-                  'Manager for that one', 'both providers', 'network / modem trouble', 'no other existing AP',
+                  'Manager for that one', 'every subscription', 'network / modem trouble', 'no other existing AP',
                   'slightly discouraged but encouraged when of clear value', 'AP-ID', 'read the result Anchor Point'):
         assert words in text
     assert 'The one exception takes no id' in text

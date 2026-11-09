@@ -133,7 +133,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,
   back to Dan in under 15 s; any check the forklift can do, you do not. It is the Manager for that one
-  job: quick reads of both providers' quota (`oc.sh usage`), network / modem trouble, Claude host and
+  job: quick reads of every subscription's quota (`oc.sh usage`), network / modem trouble, Claude host and
   OpenCode health, running programs touching the same repository or files, Project Maps, Residue and
   Board for conflicts or anything urgent, then route and launch when called for. A real blocker rings at once without launching;
   minor issues go in its final message, not a launch gate. Its writes stay its own program's records

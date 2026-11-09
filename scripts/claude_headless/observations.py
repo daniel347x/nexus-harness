@@ -98,17 +98,20 @@ def _argv_observation(argv):
         if args[:1] in (['seat'], ['claude']):
             return _argv_observation(['oc_seat.py', *args[1:]])
         if args[:1] == ['usage']:
+            providers = ('claude', 'chatgpt', 'kimi', 'zai', 'grok', 'openrouter')
             options = list(args[1:])
             while options:
                 option = options.pop(0)
-                if option in ('--json', '--refresh'):
+                if option in ('--json', '--refresh', '--refresh-only'):
                     continue
                 key, separator, value = option.partition('=')
                 if key in ('--account', '--provider'):
                     if not separator and options:
                         value = options.pop(0)
-                    if (key == '--account' and valid_label(value)) or (
-                            key == '--provider' and value in ('claude', 'chatgpt')):
+                    provider, colon, label = value.partition(':')
+                    if (key == '--account' and (valid_label(value) or (
+                            colon and provider in providers and valid_label(label)))) or (
+                            key == '--provider' and value in providers):
                         continue
                 return [], 'unrecognised usage arguments'
             return [{'kind': 'quota_poll', 'argv': args}], None

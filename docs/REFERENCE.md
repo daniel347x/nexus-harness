@@ -583,7 +583,7 @@ loop. An unreadable/stale bridge, a live process alone or an open page proves no
 - On a notice or an old timer ring, re-read `oc.sh managers --json`. While covering, stop
   **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your
   own task; OpenCode: your own background shell). Let an active sweep finish. On fallback,
-  check programs and both providers' quota **at once**, using the retained last check, then
+  check programs and every subscription's quota (`oc.sh usage`) **at once**, using the retained last check, then
   restore your own cadence under [ap:XLM018], not a fresh blind 45-minute delay. Never
   revive `quota50.py`. Keep Dan's separately requested reminders and any deliberately
   requested faster stall loop; that loop stays under its own owner.

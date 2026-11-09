@@ -592,7 +592,7 @@ class Relay(BaseHTTPRequestHandler):
                 set_state(witness, phase=("recovered" if status not in retryable else "gave_up"), route=name,
                           model=summary.get("model"), attempt=attempt, max_retries=status_retries,
                           last_status=status, next_try_at=None)
-            if name in ROUTE_429_KIND:   # the subscriptions' quota shows in their consoles: keep what replies say about it
+            if name in ROUTE_429_KIND:   # keep what replies say about the plan's quota, beside oc.sh usage's own reading
                 summary[f"{name}_headers"] = {k.lower(): v for k, v in resp.getheaders()
                                               if any(w in k.lower() for w in ("limit", "quota", "usage", "remaining", "reset"))}
                 summary[f"{name}_header_names"] = sorted({k.lower() for k, _ in resp.getheaders()})

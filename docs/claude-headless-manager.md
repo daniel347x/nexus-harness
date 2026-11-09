@@ -432,7 +432,7 @@ The on-demand Manager procedure [ap:XLM018] covers Claude and ChatGPT under [ap:
 `oc.sh managers`: the primary runs its own check-in and
 self-started quota loop only while **no selected watch has confirmed current coverage**.
 `Watch:` / JSON distinguishes the selected page from starting, covering, overdue, stopped or
-unknown health. A covering watch checks liveness and both providers; the primary keeps judgment
+unknown health. A covering watch checks liveness and every subscription's quota; the primary keeps judgment
 and action. On the bridge's factual notice, re-read coverage, stop only your own timers (Claude
 `TaskStop`, OpenCode your own background shell), then acknowledge the current revision with
 `oc.sh timer --coverage-ack REV`. Fallback means check at once and restore your own cadence,
@@ -571,7 +571,7 @@ boom, titled `Boom · ‹what›`: Dan's hint, or else the conversation itself, 
 `🍴 Result` (`node.append_note` with `text_file`). With no hint to draw on, the Manager runs a plain boom itself.
 On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
-can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),
+can do, the Manager does not. The forklift quickly checks every subscription's quota (`oc.sh usage`),
 network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
 or files, Project Maps, Residue and Board for conflicts or anything urgent, then routes and launches when called for. A real
 blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.
