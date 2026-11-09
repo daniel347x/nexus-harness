@@ -99,7 +99,7 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
         assert any(event.get("sessionId") == native_id for event in events)
         assert not any(event.get("phase") in ("ready", "publishing", "summarizing") for event in events)
 
-    baseline = tmp_path / "selected-baseline.txt"
+    baseline = tmp_path / "deterministic-packet.txt"
     launches, waits, usage = fake_native(monkeypatch, wf, f"file {baseline}\n", waits=(2, 2, 0), allocation_check=check)
     result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=progress))
     expected = research.research_launch(research.DEFAULT_RESEARCH_AGENT)
@@ -114,7 +114,7 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert result["sessionId"] == "ses_ACTUAL_NATIVE_ID"
     assert result["usage"] == usage
     assert "sealed" not in result["usage"]
-    assert result["gatheringAction"] == "regather"
+    assert result["gatheringAction"] == "approve"  # the whole deterministic packet, approved
     assert "Whole historical report" in result["text"]
     assert "Whole Ledger and Curation" in result["text"]
     assert capsys.readouterr() == ("", "")
@@ -123,84 +123,70 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert wf.prompt.count(str(tmp_path / "research-manifest.txt")) == 1
 
 
-def test_same_key_delta_approves_one_prepared_file_without_rereading_changed_aps(tmp_path, monkeypatch):
+def changes_bundle(**changes):
+    return {"text": "Changed AP 1\nChanged AP 2\nChanged overlay\n", "items": [{"id": "changed-1"}],
+            "cut": {"nodes": {"changed-1": {"fingerprint": "new", "incorporated": True}}},
+            "coverage": {"status": "complete", "omissions": ["Unchanged since the base account"]}, **changes}
+
+
+def test_delta_hands_off_the_base_and_the_changes_file_and_can_approve_it_whole(tmp_path, monkeypatch):
     wf = FakeWF()
-    run = run_record(tmp_path, kind="delta", hint="What remains?",
-                     previous={"mode": "research", "hint": "What remains?", "account": "Previous model-written base.",
-                               "cut": {"nodes": {"old": 90}}})
-    prepared = tmp_path / "prepared-delta.txt"
-    fake_native(monkeypatch, wf, f"file {prepared}\n")
-    bundle = source_bundle(text="Changed AP 1\nChanged AP 2\nCurrent overlay\n")
-    result = asyncio.run(research.gather_research(run, bundle, wf=wf))
-    assert prepared.read_text() == bundle["text"]
-    assert not (tmp_path / "selected-baseline.txt").exists()
-    assert result["manifest"] == f"file {prepared}\n"
-    assert result["gatheringAction"] == "supplement"
-    assert "Read this prepared update once." in wf.prompt
-    assert "Do not redo the research" in wf.prompt
-    assert "noticeably improve the context" in wf.prompt
-    assert all((family, verb) == ("anchor", "point.capture") for family, verb, _ in wf.calls)
+    run = run_record(tmp_path, kind="delta", hint=None, mode="summary", gathererParent="[ap:MGRDOC]", result=None)
+    base = {"account": {"text": "Previous model-written base."}, "cut": {"nodes": {"old": {"fingerprint": "a"}}}}
+    changes = tmp_path / "changes-since-base.txt"
+    fake_native(monkeypatch, wf, f"file {changes}\n")
+    bundle = source_bundle(changes=changes_bundle())
+    result = asyncio.run(research.gather_research(run, bundle, base=base, wf=wf))
+    assert changes.read_text() == bundle["changes"]["text"]
+    assert (tmp_path / "base-account.md").read_text() == "Previous model-written base."
+    assert (tmp_path / "deterministic-packet.txt").read_text() == bundle["text"]
+    assert wf.calls[0][2]["parent_handle"] == "[ap:MGRDOC]"  # no answer AP without --research
+    assert result["manifest"] == f"file {changes}\n" and result["gatheringAction"] == "approve"
+    for phrase in ("Select what the base does not already reflect", "Select, never answer",
+                   "plans, scopes, the Ledger and state only when they changed", "not select"):
+        assert phrase in wf.prompt
+    assert "older records the base lacks" not in wf.prompt
     dependency = result["dependencies"][0]
-    assert dependency["sha256"] == hashlib.sha256(bundle["text"].encode()).hexdigest()
-    assert dependency["provenance"]["cut"] == bundle["cut"]
-    assert result["coverage"]["omissions"] == ["Redundant old account"]
+    assert dependency["sha256"] == hashlib.sha256(bundle["changes"]["text"].encode()).hexdigest()
+    assert dependency["provenance"]["cut"] == bundle["changes"]["cut"]
 
 
-@pytest.mark.parametrize(("stored_hint", "requested_hint"), [(None, "Question"), ("Question", None), ("A", "B")])
-def test_changed_hint_all_directions_supply_packet_fresh_identities_and_current_focus(tmp_path, stored_hint, requested_hint):
-    packet = {"text": "Prior selected actual bodies.", "hint": stored_hint,
-              "manifest": "ap [ap:OLDAP1]\n", "items": [{"handle": "[ap:OLDAP1]", "full": False, "windows": [[8, 12]],
-                                                            "text": "DO NOT REPEAT LARGE SOURCE IN CATALOGUE"}],
-              "coverage": {"status": "partial", "omissions": ["Other focus omitted older plan."]}}
+def test_question_delta_builds_on_the_standing_account_and_seeks_older_records(tmp_path):
     inventory = [{"handle": "[ap:OLDAP1]", "windows": [[1, 40]], "text": "DO NOT PUT AP BODY IN INVENTORY"},
                  {"handle": "[ap:NEWAP1]", "note": "DO NOT PUT NOTE IN INVENTORY", "class": "plan",
                   "nested": {"body": "DO NOT PUT NESTED BODY IN INVENTORY", "modifiedAt": 333}}]
-    result = research.prepare_research(run_record(tmp_path, kind="focus", hint=requested_hint),
-                                       source_bundle(inventory=inventory), packet=packet)
-    assert result["changedHint"] is True
-    assert Path(result["packetPath"]).read_text() == packet["text"]
+    base = {"account": {"text": "The standing account."}}
+    result = research.prepare_research(run_record(tmp_path, kind="delta", hint="Question"),
+                                       source_bundle(inventory=inventory, changes=changes_bundle()), base=base)
     fresh = Path(result["inventoryPath"]).read_text()
-    assert "DO NOT PUT" not in fresh
-    assert "NEWAP1" in fresh and "modifiedAt" in fresh
-    assert json.loads((tmp_path / "previous-gathering.json").read_text())["manifest"] == packet["manifest"]
-    assert "DO NOT REPEAT" not in (tmp_path / "previous-gathering.json").read_text()
+    assert "DO NOT PUT" not in fresh and "NEWAP1" in fresh and "modifiedAt" in fresh
     assert Path(result["currentPath"]).read_text() == source_bundle()["currentText"]
-    assert "coverage correspondence" in result["prompt"]
-    assert "fill missing, stale or insufficient sources" in result["prompt"]
-    assert "none to hint, hint to none, and hint A to hint B" in result["prompt"]
-    assert result["prompt"].rstrip().endswith(json.dumps(requested_hint))
+    assert result["delta"] and Path(result["basePath"]).read_text() == "The standing account."
+    assert "standing account, written without this question" in result["prompt"]
+    assert "older records the base lacks for this question" in result["prompt"]
+    assert result["prompt"].rstrip().endswith(json.dumps("Question"))
 
 
-def test_different_shared_gathering_hint_keeps_prepared_delta_and_exposes_correspondence_inputs(tmp_path):
-    run = run_record(tmp_path, kind="delta", hint="A", previous={"mode": "research", "hint": "A", "account": "Base A"})
-    result = research.prepare_research(run, source_bundle(), packet={"hint": "B", "text": "Gathering for B", "manifest": "ap B"})
-    assert result["sameKeyDelta"] and result["changedHint"]
-    assert Path(result["baselinePath"]).name == "prepared-delta.txt"
-    assert "one manifest line" in result["prompt"]
-    assert "Fresh identities-only inventory" in result["prompt"]
-    assert "previous-gathering.txt" in result["prompt"]
-    assert "does not erase this account's own research history" in result["prompt"]
-
-
-def test_same_hint_new_messages_do_not_invalidate_reusable_packet_and_refresh_does_regather(tmp_path):
-    packet = {"hint": None, "text": "Useful earlier bodies", "manifest": "ap [ap:OLDAP1]"}
-    reuse = research.prepare_research(run_record(tmp_path), source_bundle(currentText="A newer native message"), packet=packet)
-    assert reuse["packetPath"] is not None and not reuse["changedHint"]
-    assert "New Conductor messages do not invalidate reusable packet material" in reuse["prompt"]
-    refresh = research.prepare_research(run_record(tmp_path / "refresh", regather=True), source_bundle(), packet=packet)
-    assert refresh["packetPath"] is None
-    assert "explicitly regathers from current sources" in refresh["prompt"]
-    assert "Useful earlier bodies" not in refresh["prompt"]
+def test_full_build_hands_off_the_fresh_packet_with_a_budget_never_an_old_gathering(tmp_path):
+    old = {"hint": "B", "text": "An older gathering for another question", "manifest": "ap B"}
+    result = research.prepare_research(run_record(tmp_path, kind="full", hint="A"), source_bundle(), packet=old)
+    assert Path(result["packetPath"]).read_text() == source_bundle()["text"]
+    assert not result["delta"] and result["basePath"] is None and result["changesPath"] is None
+    assert not list(tmp_path.glob("previous-gathering*")) and "older gathering" not in result["prompt"]
+    assert "Budget:" in result["prompt"] and f"{result['aimCharacters']:,} characters" in result["prompt"]
+    assert "answers the question" in result["prompt"]
+    # A delta without a usable base account is a full hand-off.
+    assert not research.prepare_research(run_record(tmp_path / "nobase", kind="delta"), source_bundle(), base={})["delta"]
 
 
 def test_prompt_allows_useful_supplement_outside_sources_and_recorded_questions_not_final_writing(tmp_path):
     prompt = research.prepare_research(run_record(tmp_path), source_bundle())["prompt"]
     for phrase in ("APs anywhere", "archived handles and line windows", "repository files/code", "native session histories",
                    "Follow maps and slices", "observed revisions/hashes", "current Conductor", "ask '[ap:TARGET]'",
-                   "recorded Q&A", "No steers, rulings", "do not draft the final answer", "you do not publish an account",
-                   "<saved file>.provenance.json", "node.search has no output_file", "read quota or total research deadline"):
+                   "recorded Q&A", "No steers, rulings", "do not draft the account", "You do not publish an account",
+                   "<saved file>.provenance.json", "node.search has no output_file", "Select, never answer",
+                   "the owner trims anything over the writer's ceiling"):
         assert phrase in prompt
-    assert "no new context cap" in prompt
 
 
 def test_per_item_systemexit_and_exception_are_gaps_without_weakening_oc_pack(tmp_path):
@@ -572,9 +558,9 @@ def test_non_grok_start_refusal_does_not_fall_back(tmp_path, monkeypatch):
     assert launches == ["quick-opus55-high"]
 
 
-def test_packet_reuse_and_useful_supplement_have_distinct_gathering_actions(tmp_path):
-    prepared = {"sameKeyDelta": False, "packetPath": str(tmp_path / "packet.txt")}
-    reused = [{"kind": "file", "locator": prepared["packetPath"], "status": "rendered"}]
-    assert research._gathering_action({}, prepared, reused) == "reuse"
-    assert research._gathering_action({}, prepared, reused + [{"kind": "ap", "locator": "[ap:EXTRA1]", "status": "rendered"}]) == "supplement"
-    assert research._gathering_action({"regather": True}, prepared, reused) == "regather"
+def test_gathering_action_names_whole_approval_or_a_selection(tmp_path):
+    prepared = {"delta": False, "packetPath": str(tmp_path / "packet.txt"), "changesPath": None}
+    approved = [{"kind": "file", "locator": prepared["packetPath"], "status": "rendered"}]
+    assert research._gathering_action({}, prepared, approved) == "approve"
+    assert research._gathering_action({}, prepared, approved + [{"kind": "ap", "locator": "[ap:EXTRA1]", "status": "rendered"}]) == "select"
+    assert research._gathering_action({}, {**prepared, "delta": True}, [{"kind": "ap", "locator": "[ap:X]", "status": "rendered"}]) == "delta-select"

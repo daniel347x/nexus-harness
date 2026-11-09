@@ -307,9 +307,9 @@ def _card_text(card, keys):
 
 # @beacon[
 #   id=oc-view-story@select_sources,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions and actual quick legs with measured coverage; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+#   comment=Selects whole reports Ledger decisions and actual quick legs with measured coverage; a delta carries only records changed since the base cut (orientation and overlays only when they changed) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
@@ -493,6 +493,11 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         item["programRecord"] = versions[item["id"]]["programRecord"]
     old_nodes = (previous_cut or {}).get("nodes") or {}
     changed_ids = {identifier for identifier, version in versions.items() if _different(old_nodes.get(identifier), version)}
+    # A change a gathered delta was offered but did not incorporate stays a change:
+    # it is offered again until an account actually incorporates it. It never makes
+    # an update due on its own (only real record changes do).
+    offered_ids = changed_ids | {identifier for identifier in versions
+                                 if (old_nodes.get(identifier) or {}).get("pendingChange")}
     # Disappearing from one discovery scope is not proof of new work: archive
     # relocation or a moved container can change discovery without changing a
     # source. Direct registry references above still recover those reports.
@@ -515,9 +520,12 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             continue
         if not item["eligible"]:
             reason = item["reason"]
-        elif delta and previous_cut is not None and item["id"] not in changed_ids and item["section"] != "orientation" and item["section"] != "overlays":
-            if not (item["class"] in {"brief", "decision", "human"} and item.get("conductor") in changed_reports):
-                reason = "Unchanged historical self note; prior account retains this evidence"
+        elif delta and previous_cut is not None and item["id"] not in offered_ids:
+            # A delta carries changed records only: orientation and overlays (plans,
+            # scopes, Ledger, ConductorState, the root) too, only when they changed.
+            if item["section"] != "history" or not (item["class"] in {"brief", "decision", "human"}
+                                                    and item.get("conductor") in changed_reports):
+                reason = "Unchanged since the base account; the base retains this evidence"
         size = len(_render(item))
         if reason is None and item["priority"] >= 2 and total + size > target * 4:
             reason = "Secondary explanation/working-note fallback omitted before the primary chronological spine at the soft input target"
@@ -542,13 +550,14 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     # not magically incorporate unread or deliberately omitted sources.
     for identifier, version in versions.items():
         if delta and identifier not in changed_ids and identifier in old_nodes:
-            for field in ("incorporated", "pending", "ranges", "omissions"):
+            for field in ("incorporated", "pending", "ranges", "omissions", "pendingChange"):
                 if field in old_nodes[identifier]:
                     version[field] = old_nodes[identifier][field]
         own = [item for item in selected if item["id"] == identifier]
         if own:
             version["ranges"] = [list(window) for window in _merge_ranges([tuple(window) for item in own for window in item["ranges"]])]
             version["incorporated"], version["pending"] = True, False
+            version.pop("pendingChange", None)
             count = own[0]["lineCount"]
             version["omissions"] = _missing_ranges(version["ranges"], count)
         elif any(item["id"] == identifier for item in omitted):
@@ -556,7 +565,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
 
     purpose_card = (card or {}).get("purpose") or {}
     purpose_card = purpose_card.get("text") if isinstance(purpose_card, dict) else purpose_card
-    orientation = [item for item in selected if item["section"] == "orientation"]
+    # The purpose fingerprint covers every orientation source, selected or not: a delta
+    # (which carries orientation only when it changed) fingerprints the same purpose.
+    orientation = [item for item in candidates if item["section"] == "orientation" and item["eligible"]
+                   and item["text"] is not None]
     purpose_fingerprint = _hash([purpose_card, [(item["id"], item["class"], item["text"]) for item in orientation]])
     sections = {name: "\n\n".join(_render(item) for item in selected if item["section"] == name)
                 for name in section_order}
@@ -834,12 +846,12 @@ def _finalize(result, current=None):
 
 # @beacon[
 #   id=oc-view-story@gather_program,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls.,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
-                         regather=False, delta=False, current=None):
+                         regather=False, delta=False, current=None, changes_cut=None):
     """Gather one program with whole large responses; never print on success.
 
     ``current`` may be the owner's already-read current_material dictionary. A
@@ -847,12 +859,15 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     checks identities, versions and windows, never its old hint or model prose.
     Owned connections use the existing fresh-socket stdlib client, not the SDK's
     size-limited SSE decoder; injected clients must support complete source replies.
+    ``changes_cut`` (a base account's cut) adds ``result["changes"]``: the delta
+    selection against that cut from the same rows, without current material.
     """
     if wf is None:
         from oc_seal import SealClient
         async with SealClient() as client:
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
-                                        packet=packet, regather=regather, delta=delta, current=current)
+                                        packet=packet, regather=regather, delta=delta, current=current,
+                                        changes_cut=changes_cut)
     missing, rows, interface = [], [], {}
     try:
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
@@ -897,6 +912,11 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
     result["gatheringAction"] = _apply_packet(result, packet, regather)
+    if changes_cut is not None:
+        changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions)
+        changes["handle"] = result["handle"]
+        changes["coverage"]["missing"].extend(missing)
+        result["changes"] = _finalize(changes)
     if current is None:
         registry = result["registry"]
         native = _sessions(sessions)

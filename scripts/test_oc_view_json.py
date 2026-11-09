@@ -473,7 +473,8 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
 @pytest.mark.parametrize("text,expected", [
     ('Focus on 📇 Owed.\nNow: what changed?\n\n', 'Focus on 📇 Owed.\nNow: what changed?'),
     (" \t\nKeep trailing spaces \t \n\n", " \t\nKeep trailing spaces \t "),
-    ("one\r\ntwo\r\n", "one\r\ntwo\r"),
+    ("one\r\ntwo\r\n", "one\ntwo"),  # one normalization: CR line endings become LF
+    ("one\rtwo\r", "one\ntwo"),
     ("Question\u2028Now: focus\u2029\n", "Question\u2028Now: focus\u2029"),
     ("", ""),
     (" \t\n\n", " \t"),
@@ -679,7 +680,9 @@ def test_help_advertises_the_summary_default(capsys):
     assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
     assert S.DEFAULT_MODEL in output.out and not output.err
     assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
-    assert "--research" in output.out and "--research-agent" in output.out and "quick-grok47sub-high" in output.out
+    words = " ".join(output.out.split()).replace("quick- grok", "quick-grok")
+    assert "--research" in output.out and "--research-agent" in output.out and "quick-grok47sub-high" in words
+    assert "--wait SECONDS" in output.out and "--wait-on RUN" in output.out
     assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
 
 
@@ -756,3 +759,63 @@ def test_starred_beyond_order_is_preserved_and_not_promoted_into_entries(world):
 @pytest.mark.parametrize("value", [None, 0, -1, float("nan"), float("inf"), True])
 def test_unknown_wire_clocks_are_null(world, value):
     assert N.wire_time(value) is None and N.wire_time(value, seconds=True) is None
+
+
+def _pending_then_ready(calls):
+    def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
+                research_agent=None):
+        calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh})
+        if len(calls) == 1:
+            return {**S.summary_result("skipped", model=model, effort=effort,
+                                       error="The first account is being prepared in the background."),
+                    "update": {"runId": "run-1", "program": "program-uuid", "state": "gathering", "kind": "focus"},
+                    "cache": {"focusMatched": None}}
+        return {"status": "ready", "text": "FOR: The finished answer.", "at": NOW / 1000, "cached": True,
+                "model": model, "effort": effort, "seconds": 1, "usage": {}, "error": None,
+                "cache": {"focusMatched": True}}
+    return observe
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_wait_returns_the_finished_account_or_exits_2_with_one_wait_on_line(world, capsys, monkeypatch, finished):
+    populated(world)
+    calls, waited = [], []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: waited.append((pending, seconds)) or
+                        ([] if finished else pending))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "30"])
+    out = capsys.readouterr().out
+    assert waited == [([("program-uuid", "run-1")], 30)]
+    assert calls[0] == {"hint": "What now?", "json_mode": True, "refresh": False}  # a waiting caller needs no marker AP
+    if finished:
+        assert raised.value.code == 0 and len(calls) == 2 and "The finished answer." in out
+        assert "--wait-on" not in out
+    else:
+        assert raised.value.code == 2 and len(calls) == 1
+        lines = [line for line in out.splitlines() if "--wait-on run-1 --wait 30" in line]
+        assert len(lines) == 1 and "never resending the question" in lines[0]
+
+
+def test_wait_on_resumes_the_build_without_resending_the_question(world, capsys, monkeypatch):
+    populated(world)
+    calls = [None]  # the first observation already happened in the earlier call
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid",
+                                                            "target": "AAAAAA", "hint": "What now?"})
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and calls[1]["hint"] == "What now?"
+    assert "The finished answer." in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        V.main(["--wait-on", "run-1", "AAAAAA"])
+    assert "give no program, question or --refresh" in capsys.readouterr().err
+
+
+def test_a_ready_requested_account_returns_at_once_with_wait(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(R, "wait_runs", lambda *a, **kw: pytest.fail("A cached answer needs no wait"))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "AAAAAA", "--wait", "540"])
+    assert raised.value.code == 0

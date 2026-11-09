@@ -57,11 +57,12 @@ there is no citation-per-paragraph quota. Never invent a plan, handle, acceptanc
 FOCUS_SYSTEM = """
 The final JSON string is Dan's question or focus. Answer it directly; adapt coverage, length and emphasis while
 retaining purpose, material contrary evidence, current obligations and necessary perspective. Even a request for
-only the past day retains a very brief earlier trajectory and what led up to that day. Ordinary source selection
-does not change with the hint. Research evidence may be selected to answer it. Do not erase the overall journey.
+only the past day retains a very brief earlier trajectory and what led up to that day. The evidence is either the
+whole program packet or a selection made for this question. Do not erase the overall journey.
 """
 
-DELTA = """Here is the prior model-written base account and here is new or revised evidence. Merge them into a
+DELTA = """Here is a prior model-written base account and the evidence selected since it: records new or revised
+after the base was written and, for a question, older records selected for that question. Merge them into a
 brand new account. You may rewrite purpose, trajectory, ordering and conclusions where evidence requires it;
 do not merely append an update. Preserve still-relevant facts and correct obsolete statements. The prior account
 contains no deterministic live-message appendix. Size and format the replacement to the developments and focus."""
@@ -113,11 +114,38 @@ def _card(card, keys) -> str:
     return "\n\n".join(parts)
 
 
+COVERAGE_EXAMPLES = 5
+
+
+def coverage_text(coverage) -> str:
+    """Counts and the first few omissions; the complete list stays in the run receipt and the account entry."""
+    coverage = coverage if isinstance(coverage, dict) else {}
+    lines = [f"Status: {coverage.get('status') or 'unknown'}"
+             + (" · some sources were trimmed or windowed" if coverage.get("trimmed") else "")]
+    if coverage.get("selectedItems") is not None:
+        lines.append(f"Selected sources: {coverage.get('selectedItems')} of {coverage.get('candidateItems')} the gatherer listed.")
+    for key, label in (("missing", "Unread or missing"), ("omissions", "Deliberately omitted"), ("gaps", "Gaps"),
+                       ("ceiling", "Dropped to fit the writer's ceiling")):
+        values = [value for value in coverage.get(key) or [] if value]
+        if not values:
+            continue
+        lines.append(f"{label}: {len(values)}")
+        for value in values[:COVERAGE_EXAMPLES]:
+            if isinstance(value, dict):
+                where = value.get("handle") or value.get("locator") or value.get("id") or value.get("class") or "?"
+                lines.append(f"- {where} · {value.get('class') or value.get('kind') or ''} · {value.get('reason') or ''}".rstrip(" ·"))
+            else:
+                lines.append(f"- {value}")
+        if len(values) > COVERAGE_EXAMPLES:
+            lines.append(f"- … and {len(values) - COVERAGE_EXAMPLES} more (the full list is in the run receipt)")
+    return "\n".join(lines)
+
+
 # @beacon[
 #   id=oc-view-summary@build_prompt,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Composes measured chronological sources or a prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with Now and the exact JSON hint last.,
+#   comment=Composes measured chronological sources or a prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with a compact coverage section, Now and the exact JSON hint last.,
 # ]
 def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None) -> str:
     """One long source-labelled user message; selection belongs to the collector, not a final string crop."""
@@ -141,7 +169,7 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
         material = material.get("text")
     if material and not (not bundle.get("history") and not bundle.get("overlays") and material in (bundle.get("text") or "")):
         parts.append("## Newest current Conductor / primary-worker material\n" + material)
-    parts.append("## Source coverage\n" + json.dumps(bundle.get("coverage") or {}, ensure_ascii=False, sort_keys=True))
+    parts.append("## Source coverage\n" + coverage_text(bundle.get("coverage")))
     parts.append(f"Now: {now if now is not None else time.time()}")
     from oc_view_cache import effective_hint
     focus = effective_hint(hint)
@@ -190,7 +218,7 @@ def summary_wire(result: dict | None) -> dict:
            "cached": bool(result.get("cached")) if ready else False, "model": result.get("model"),
            "effort": result.get("effort"), "seconds": result.get("seconds"), "usage": result.get("usage") or {},
            "error": result.get("error")}
-    for key in ("mode", "coverage", "notes"):
+    for key in ("mode", "coverage", "notes", "build"):
         if key in result:
             out[key] = result[key]
     if "cache" in result:
@@ -273,25 +301,25 @@ def state_text(row, window) -> str:
 
 # @beacon[
 #   id=oc-view-summary@summarize_rows,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner for ordinary and research modes, and one resolved research investigator is passed through for the whole call.,
+#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner, --research only forcing the gathered route, and one resolved investigator is passed through for the whole call; a waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, research=False,
-                   refresh=False, json_mode=False, research_agent=None) -> dict:
+                   refresh=False, json_mode=False, research_agent=None, wait=False) -> dict:
     """No full source reads, prepared files, gatherer or sealed call runs on this foreground path."""
     from oc_view_run import observe
+    from oc_view_research import research_agent_choice
     model, effort = model_choice(model)
-    agent = None
-    if research:
-        from oc_view_research import research_agent_choice
-        agent = research_agent_choice(research_agent)
+    # Any build over the budget may need the investigator, so it is resolved once here.
+    agent = research_agent_choice(research_agent)
     out = {}
     for row in rows:
         try:
+            # A caller that waits in this call polls the local receipt: no marker AP.
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
-                                      mode="research" if research else "summary", refresh=refresh, json_mode=json_mode,
-                                      research_agent=agent)
+                                      mode="research" if research else "summary", refresh=refresh,
+                                      json_mode=json_mode or wait, research_agent=agent)
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

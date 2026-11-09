@@ -17,6 +17,7 @@ snapshot, including selections, omissions and verbose material; JSON never rende
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import math
@@ -828,7 +829,8 @@ async def build_now(args) -> NowSnapshot:
                                            structured=True, hint=getattr(args, "hint", None),
                                            research=getattr(args, "research", False), refresh=getattr(args, "refresh", False),
                                            json_mode=getattr(args, "json", False),
-                                           research_agent=getattr(args, "research_agent", None))
+                                           research_agent=getattr(args, "research_agent", None),
+                                           wait=getattr(args, "wait", None) is not None)
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))
@@ -914,16 +916,50 @@ def snapshot_wire(snapshot: NowSnapshot) -> dict:
 
 # @beacon[
 #   id=oc-view-now@run_now,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; machine diagnostics go to stderr and JSON has no wake footer or modal; incomplete observation exits 2 with its usable envelope.,
+#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; --wait/--wait-on poll the local build receipts and observe once more when the requested account is ready, else exit 2 with one --wait-on line; machine diagnostics go to stderr and JSON has no wake footer or modal; incomplete observation exits 2 with its usable envelope.,
 # ]
+def pending_builds(snapshot, *, refresh=False) -> list:
+    """(program, runId) of each requested account still being built: a fallback or nothing is shown, or --refresh."""
+    pending = []
+    for detail in snapshot.details.values():
+        summary = detail.summary or {}
+        run = summary.get("update") or {}
+        if not run.get("runId") or run.get("state") in ("ready", "failed"):
+            continue
+        if refresh or not (summary.get("cache") or {}).get("focusMatched"):
+            pending.append((run.get("program"), run["runId"]))
+    return pending
+
+
+def wait_on_line(pending, seconds) -> str:
+    runs = " ".join(f"--wait-on {run_id}" for _, run_id in pending)
+    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    return (f"⏳ Still building after {seconds} s. Wait again, never resending the question: "
+            f"`bash {launcher} view {runs} --wait {seconds or 540}` (exit 2 again: rerun the same line).")
+
+
 async def run_now(args) -> int:
     """Collect once, then choose the text or machine projection, never a separately owned observation path."""
     machine = getattr(args, "json", False)
+    wait = getattr(args, "wait", None)
+    unfinished = []
     try:
         with contextlib.redirect_stdout(sys.stderr) if machine else contextlib.nullcontext():
-            snapshot = await build_now(args)
+            snapshot = None
+            pending = list(getattr(args, "wait_on_runs", None) or [])
+            if not pending:
+                snapshot = await build_now(args)
+                if wait is not None:
+                    pending = pending_builds(snapshot, refresh=getattr(args, "refresh", False))
+            if pending:
+                from oc_view_run import wait_runs
+                unfinished = await asyncio.to_thread(wait_runs, pending, wait or 0)
+                if snapshot is None or len(unfinished) < len(pending):
+                    # Observe once more: the finished account is now the requested one. Never re-trigger a refresh.
+                    args.refresh = False
+                    snapshot = await build_now(args)
     except Exception as error:  # noqa: BLE001 — a valid machine request still has one explicit failure envelope
         if not machine:
             if isinstance(error, ValueError):
@@ -936,9 +972,15 @@ async def run_now(args) -> int:
     envelope = snapshot_wire(snapshot)
     if machine:
         print(json.dumps(envelope, ensure_ascii=False, allow_nan=False))
+        if unfinished:
+            print(wait_on_line(unfinished, wait), file=sys.stderr)
+            return 2
         return 0 if envelope["status"] == "ok" else 2
     print("\n".join(render_now(snapshot)))
-    if any(r.group == "running" for r in snapshot.rows):
+    if unfinished:
+        print(wait_on_line(unfinished, wait))
+        return 2
+    if any(r.group == "running" for r in snapshot.rows) and wait is None:
         from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
         print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return 0 if envelope["status"] == "ok" else 2

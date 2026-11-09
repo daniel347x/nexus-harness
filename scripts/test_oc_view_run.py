@@ -47,7 +47,7 @@ def window():
 
 
 def requested(cache, **kw):
-    key = C.account_key(PROGRAM, kw.get("hint"), kw.get("mode", "summary"))
+    key = C.account_key(PROGRAM, kw.get("hint"))
     return R.request(cache, key=key, configuration=CONFIG, row=row_data(), now=10000,
                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())), **kw)
 
@@ -58,7 +58,7 @@ def account(at=9000, text="FOR: Useful.\n\nTHE STORY SO FAR: Built the first par
 
 
 def seed(cache, *, at=9000, mode="summary", hint=None, **kw):
-    key = C.account_key(PROGRAM, hint, mode)
+    key = C.account_key(PROGRAM, hint)
     entry = {"program": PROGRAM, "mode": mode, "hint": hint, "account": account(at), "configuration": CONFIG,
              "cut": {"nodes": {"one": {"hash": "old"}}}, "deltaCount": 0, "lastFullAt": at,
              "estimatedTokens": 100000, "purposeFingerprint": "same", "cardPurpose": R._purpose(row().card), **kw}
@@ -133,6 +133,8 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
         return original_post(client, body)
 
     monkeypatch.setattr(oc_common.WorkflowyHTTP, "_post", fresh_post)
+    # This is a transport check: keep the large packet on the direct route.
+    monkeypatch.setattr(C, "BUDGET_TOKENS", 10 ** 9)
     with serving(peer) as url:
         monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
         monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
@@ -143,7 +145,7 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
             run = requested(cache, json_mode=True)
             result = await R.owner(cache, run["runId"], writer=lambda *a, **k: account(11000),
                                    quota=lambda: (None, "Fixture quota"), clock=lambda: 11000)
-            assert result["state"] == "ready"
+            assert result["state"] == "ready", result.get("error")
             assert result["localPublished"]
             return cache.load_gathering()
 
@@ -178,7 +180,7 @@ def test_cross_focus_fallback_and_cold_response_are_truthful(cache):
     result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question", mode="research",
                        cache=cache, now=10000, json_mode=True, live_reader=lambda *a, **k: live,
                        start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
-    assert result["status"] == "ready" and "not yet the requested research answer" in result["text"]
+    assert result["status"] == "ready" and "Showing the standing account; the answer to this question is not ready yet." in result["text"]
     assert result["cache"]["displayed"] == {"mode": "summary", "hint": None} and not result["cache"]["focusMatched"]
     assert result["at"] == 9000 and result["update"]["kind"] == "focus"
     other = C.Cache("87654321-1234-1234-1234-123456789abc", root=cache.root, scratch=cache.scratch)
@@ -337,26 +339,120 @@ def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(ca
     assert cache.load_entry(key)["account"] == before["account"]
 
 
-def test_new_research_focus_receives_packet_and_identity_inventory_without_body_regather(cache, monkeypatch):
-    seed(cache)
-    cache.store_gathering({**bundle(), "text": "Old selected history", "hint": None, "policy": T.POLICY})
-    run = requested(cache, mode="research", hint="New question", json_mode=True)
-    async def no_bodies(*a, **kw):
-        raise AssertionError("Changed-focus research must correspond the packet first")
-    no_bodies.__module__ = "oc_view_story"
-    async def metadata(*a, **kw):
-        return {"program": PROGRAM, "handle": HANDLE, "inventory": [{"id": "missing-for-old-focus", "ranges": None}],
-                "changed": None, "purposeChanged": None, "cut": {"nodes": {}}, "coverage": {"status": "complete"}}
-    async def research(run, sources, *, packet, **kw):
-        assert packet["text"] == "Old selected history" and packet["hint"] is None
-        assert sources["inventory"] == [{"id": "missing-for-old-focus", "ranges": None}]
-        assert "Fresh source identities" in sources["text"] and run["hint"] == "New question"
-        return {"text": "Old history and a useful outside supplement.", "items": [], "coverage": {"status": "complete"}, "gatheringAction": "supplement"}
-    monkeypatch.setattr(T, "probe_program", metadata)
+def sized_bundle(characters, **extra):
+    value = bundle()
+    value.update(text="Whole report. " + "x" * characters, **extra)
+    return value
+
+
+def selection(sections, size):
+    """A rendered gatherer selection shaped like render_manifest's result."""
+    rows, parts = [], []
+    for order in range(1, sections + 1):
+        body = f"Section {order} " + "y" * size
+        rows.append({"order": order, "kind": "ap", "locator": f"[ap:SRC{order:03d}]", "status": "rendered",
+                     "characters": len(body), **({"orientation": True} if order == 1 else {})})
+        parts.append(["ap", f"[ap:SRC{order:03d}]", body, ""])
+    import oc_pack
+    return {"text": oc_pack.compose("Boom research", parts, "Selected."), "items": rows, "sections": parts,
+            "name": "Boom research", "opening": "Selected.", "coverage": {"status": "complete"},
+            "sessionId": "ses_gatherer", "usage": {}}
+
+
+def test_small_packet_goes_direct_with_the_whole_packet(cache):
+    run = requested(cache, json_mode=True)
+    prompts = []
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=lambda *a, **k: asyncio.sleep(0, result=sized_bundle(220_000)),
+                                 researcher=lambda *a, **k: (_ for _ in ()).throw(AssertionError("No gatherer under the budget")),
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready" and (result["route"], result["kind"]) == ("direct", "full")
+    assert "x" * 220_000 in prompts[0] and result["plan"]["estimatedTokens"] <= C.BUDGET_TOKENS
+    entry = cache.load_entry(run["key"])
+    assert entry["build"]["route"] == "direct" and entry["build"]["actualTokens"] == 10
+    assert entry["build"]["estimatedTokens"] == result["plan"]["estimatedTokens"]
+
+
+@pytest.mark.parametrize("trimmed", [False, True], ids=["trim-fails-drops", "trim-turn-fits"])
+def test_huge_packet_routes_to_the_gatherer_and_the_writer_never_exceeds_the_ceiling(cache, monkeypatch, trimmed):
+    import oc_view_research
     monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=no_bodies, researcher=research,
-                                writer=lambda *a, **kw: account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
-    assert result["state"] == "ready" and result["answerAcknowledged"]
+    trims = []
+    async def trim(run, bundle, *, target_characters, **kw):
+        trims.append(target_characters)
+        if not trimmed:
+            raise RuntimeError("Fixture: the gatherer could not take the trim turn")
+        return selection(4, 200_000)
+    monkeypatch.setattr(oc_view_research, "trim_research", trim)
+    run = requested(cache, json_mode=True)
+    prompts, gathered = [], []
+    async def gatherer(run, packet, *, base=None, **kw):
+        gathered.append((run["kind"], base))
+        return selection(10, 200_000)  # about 909K Opus tokens: over the ceiling
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=lambda *a, **k: asyncio.sleep(0, result=sized_bundle(3_500_000)),
+                                 researcher=gatherer, writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["kind"]) == ("gathered", "full") and gathered == [("full", None)]
+    assert result["plan"]["estimatedTokens"] > C.BUDGET_TOKENS and len(trims) == 1
+    assert len(prompts) == 1 and C.opus_tokens(prompts[0]) <= C.CEILING_TOKENS
+    assert "x" * 10_000 not in prompts[0]  # the deterministic packet never reaches the writer whole
+    ceiling = result["ceiling"]
+    if trimmed:
+        assert ceiling["trim"]["characters"] and not ceiling["dropped"]
+    else:
+        assert "error" in ceiling["trim"] and ceiling["dropped"]
+        assert "Section 1 " in prompts[0]  # orientation is never dropped
+        assert "Dropped to fit the writer's ceiling" in prompts[0]
+    stored = cache.load_gathering()
+    assert stored["mode"] == "deterministic" and "x" * 3_500_000 in stored["text"]
+
+
+def test_new_question_over_budget_is_a_delta_on_the_standing_account(cache, monkeypatch):
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    standing_key, standing = seed(cache, at=10500, lastFullAt=10500)
+    run = requested(cache, hint="What needs my decision?", json_mode=True)
+    assert run["key"] != standing_key
+    seen, prompts = [], []
+    async def gather(*a, changes_cut=None, **kw):
+        seen.append(changes_cut)
+        return sized_bundle(900_000, changes={"text": "Only the new report.", "items": [{"id": "one"}],
+                                              "cut": {"nodes": {}}, "coverage": {"status": "complete"}})
+    async def gatherer(run, packet, *, base=None, **kw):
+        assert base["account"]["text"] == standing["account"]["text"] and packet["changes"]["text"] == "Only the new report."
+        return selection(3, 1_000)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["kind"], result["baseKey"]) == ("gathered", "delta", standing_key)
+    assert seen == [standing["cut"]]
+    assert standing["account"]["text"] in prompts[0] and "What needs my decision?" in prompts[0]
+    entry = cache.load_entry(run["key"])
+    assert entry["builtOnStanding"] and entry["build"]["base"] == {"key": standing_key, "at": 10500}
+    assert cache.load_entry(standing_key)["account"] == standing["account"]
+
+
+def test_research_cut_reoffers_a_skipped_change_until_incorporated():
+    packet = {"cut": {"nodes": {"kept": {"fingerprint": "a", "incorporated": True},
+                                "new": {"fingerprint": "n2", "handle": "[ap:NEWREC]"}}}}
+    base = {"cut": {"nodes": {"kept": {"fingerprint": "a", "incorporated": True}, "new": {"fingerprint": "n1", "incorporated": True}}}}
+    changes = {"items": [{"id": "new"}]}
+    skipped = R._research_cut(packet, {"items": []}, base, changes=changes)
+    assert skipped["nodes"]["new"]["pendingChange"] and not skipped["nodes"]["new"]["incorporated"]
+    assert skipped["nodes"]["kept"]["incorporated"] and "pendingChange" not in skipped["nodes"]["kept"]
+    read = {"items": [{"status": "rendered", "calls": [{"family": "node", "verb": "read", "params": {"node_handle": "[ap:NEWREC]"}}]}]}
+    taken = R._research_cut(packet, read, {"cut": skipped}, changes=changes)
+    assert taken["nodes"]["new"]["incorporated"] and "pendingChange" not in taken["nodes"]["new"]
+
+
+def test_wait_runs_returns_unfinished_and_stops_when_ready(cache):
+    run = requested(cache, json_mode=True)
+    ticks = iter(range(100))
+    pending = R.wait_runs([(PROGRAM, run["runId"])], 3, root=cache.root, sleep=lambda s: None, clock=lambda: next(ticks))
+    assert pending == [(PROGRAM, run["runId"])]
+    R._save_run(cache, run, state="ready")
+    assert R.wait_runs([(PROGRAM, run["runId"])], 3, root=cache.root, sleep=lambda s: None) == []
 
 
 class TriggerWF(FakeWF):
@@ -405,7 +501,7 @@ def trigger_case(tmp_path, monkeypatch, *, mode="summary", packet=True, uuid_ref
     first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
                                         current={"text": "", "messages": [], "errors": []}))
     cache = C.Cache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
-    key = C.account_key(uid(1), None, mode)
+    key = C.account_key(uid(1), None)
     before = {"hint": None, "mode": mode, "account": account(NOW - age), "configuration": CONFIG,
               "cut": first["cut"], "purposeFingerprint": first["purposeFingerprint"],
               "purposeSources": first["purposeSources"], "reportVersions": first["reportVersions"],
@@ -440,14 +536,13 @@ def observe_trigger(case, *, now=NOW, hint=None, refresh=False, effort="high", m
         case.calls["quota"].append(True)
         return None, "Fake quota; no live admission"
 
-    async def research(run, sources, *, packet, **kwargs):
-        case.calls["research"].append({"sources": sources, "packet": packet})
-        # A fake gatherer can still follow real outside source reads. Its actual
-        # rendered witnesses, not the identities-only list, become incorporated.
-        actual = await T.gather_program(run["target"], wf=wf, previous_cut=case.before["cut"],
-                                        packet=packet, delta=run["kind"] == "delta", current=case.current)
-        return {"text": actual["text"], "coverage": actual["coverage"], "sessionId": "ses_fake_research",
-                "items": [{"status": "rendered", "file": {"provenance": {"cut": actual["cut"]}}}]}
+    async def research(run, sources, *, base=None, **kwargs):
+        case.calls["research"].append({"sources": sources, "base": base, "kind": run["kind"]})
+        # A fake gatherer approves the whole deterministic changes file (a delta) or
+        # packet (a full build); its rendered witnesses become incorporated.
+        chosen = sources["changes"] if run["kind"] == "delta" else sources
+        return {"text": chosen["text"], "coverage": chosen["coverage"], "sessionId": "ses_fake_research",
+                "items": [{"status": "rendered", "file": {"provenance": {"cut": chosen["cut"]}}}]}
 
     run = observed.get("update")
     result = (asyncio.run(R.owner(case.cache, run["runId"], wf=wf, researcher=research, writer=write,
@@ -500,23 +595,31 @@ def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_p
         source["modified_at"] = NOW + 10
     omitted = [source["id"] for source in case.rows[-2:]]
     _, result, wf = observe_trigger(case, now=NOW + 20, metadata_omitted=omitted)
-    assert result["state"] == "ready" and result["localPublished"] and result["kind"] == "delta"
+    assert result["state"] == "ready" and result["localPublished"]
     assert len(case.calls["writer"]) == len(case.calls["quota"]) == 1
     prompt = case.calls["writer"][0]
     assert prompt.count("Accumulated program continuation.") == 2
     assert "Useful revised outside context." in prompt and case.current["text"] in prompt
     after = case.cache.load_entry(case.key)
-    assert after["deltaCount"] == 2 and after["lastFullAt"] == case.before["lastFullAt"]
     assert after["account"]["at"] == NOW + 20
     assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
     assert after["cut"]["nodes"][uid(90)]["fingerprint"] != case.before["cut"]["nodes"][uid(90)]["fingerprint"]
     assert after["cut"]["messages"]["msg_new"]["incorporated"]
     if mode == "research":
-        assert len(case.calls["research"]) == 1 and result["answerAcknowledged"]
+        # Forced gathering: the due update is a delta on the base account.
+        assert (result["route"], result["kind"]) == ("gathered", "delta") and result["answerAcknowledged"]
+        assert after["deltaCount"] == 2 and after["lastFullAt"] == case.before["lastFullAt"]
+        assert case.before["account"]["text"] in prompt and "Prior model-written base account" in prompt
+        assert len(case.calls["research"]) == 1 and case.calls["research"][0]["base"]["account"]
+        changes = case.calls["research"][0]["sources"]["changes"]["text"]
+        assert "Accumulated program continuation." in changes and "Earlier program history." not in changes
         assert any(item["id"] == uid(90) and item["inProgram"] is False
                    for item in case.calls["research"][0]["sources"]["inventory"])
-        assert "Useful revised outside context." not in case.calls["research"][0]["packet"]["text"]
     else:
+        # Under the budget every due update is a full rebuild from the whole packet.
+        assert (result["route"], result["kind"]) == ("direct", "full")
+        assert after["deltaCount"] == 0 and after["lastFullAt"] == NOW + 20
+        assert "Prior model-written base account" not in prompt and "Earlier program history." in prompt
         assert not case.calls["research"] and not wf.effects.calls
 
 
@@ -554,7 +657,7 @@ def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch
     _, result, _ = observe_trigger(case, hint=hint, effort=effort, refresh=exception == "refresh")
     assert result["state"] == "ready" and result["localPublished"] and len(case.calls["writer"]) == 1
     assert "Outside material useful to this authorized build." in case.calls["writer"][0]
-    after = case.cache.load_entry(C.account_key(uid(1), hint, mode))
+    after = case.cache.load_entry(C.account_key(uid(1), hint))
     assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
     assert after["account"]["effort"] == effort and after["hint"] == hint
     assert result["regather"] is (exception == "refresh")
@@ -630,13 +733,14 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
     assert version["incorporated"] and version["fingerprint"] != case.before["cut"]["nodes"][record["id"]]["fingerprint"]
     assert version["modifiedAt"] == NOW - 50
     assert any(verb == "read" and params["node_handle"] == record["name"].split()[0] for _, verb, params in wf.calls)
-    if record_kind == "registry-report":
-        assert normal["kind"] == "delta" and normal_entry["deltaCount"] == 2
+    if mode == "research":
+        assert (normal["route"], normal["kind"]) == ("gathered", "delta") and normal_entry["deltaCount"] == 2
         assert normal_entry["lastFullAt"] == case.before["lastFullAt"]
-        assert "(archived)" in case.calls["writer"][0]
     else:
-        assert normal["kind"] == "full" and not normal["regather"]
+        assert (normal["route"], normal["kind"]) == ("direct", "full") and not normal["regather"]
         assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
+    if record_kind == "registry-report":
+        assert "(archived)" in case.calls["writer"][0]
 
 
 @pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])

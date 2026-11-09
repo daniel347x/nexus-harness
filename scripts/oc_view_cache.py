@@ -21,26 +21,48 @@ import time
 import mark_files
 
 
-POLICY = "boom-story-r3"
+POLICY = "boom-one-r4"
 ROOT = Path.home() / ".local/state/opencode-companion/view-summaries/v2"
 SCRATCH = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-research")
 HOUR = 3600
 DAY = 24 * HOUR
 IDLE_SECONDS = 7 * DAY
 SWEEP_SECONDS = 6 * HOUR
-SMALL_TOKENS = 32_000
 TERMINAL = {"ready", "failed", "cancelled"}
+# Real Opus tokens run about 1.7x characters/4 on program evidence (the boom's own
+# receipts): characters / 2.2 is the estimate. At or under the budget the writer
+# reads the whole packet; over it the gatherer selects. No writer prompt is ever
+# sent over the ceiling.
+CHARS_PER_TOKEN = 2.2
+BUDGET_TOKENS = 300_000
+CEILING_TOKENS = 700_000
+MAX_DELTAS = 3
+
+
+def opus_tokens(value):
+    """Estimated Opus tokens for a text (or a character count)."""
+    count = value if isinstance(value, int) else len(value or "")
+    return math.ceil(count / CHARS_PER_TOKEN)
+
+
+def normalize_hint(text):
+    """One normalization for --hint, --hint-file PATH and --hint-file -: line endings become LF and
+    trailing newlines go, so the same words make one key whichever way they arrived."""
+    if text is None:
+        return None
+    return str(text).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
 def effective_hint(text):
-    """Whitespace-only is absent; every character of a nonblank hint is identity."""
+    """Whitespace-only is absent (the standing account); otherwise the normalized question is identity."""
+    text = normalize_hint(text)
     return text if text is not None and text.strip() else None
 
 
-def account_key(program_uuid, hint, mode):
-    """Full SHA-256 of compact, unescaped UTF-8 JSON, independent of the writer."""
-    value = json.dumps([program_uuid, effective_hint(hint), mode],
-                       ensure_ascii=False, separators=(",", ":"))
+def account_key(program_uuid, hint):
+    """One account per program x question: full SHA-256 of compact UTF-8 JSON, independent of the
+    writer and of how the account is built (direct or gathered). The empty question is the standing key."""
+    value = json.dumps([program_uuid, effective_hint(hint)], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -82,9 +104,10 @@ def _generation(entry):
 
 
 def _fallback(entries):
-    ordinary = {key: entry for key, entry in entries.items()
-                if _usable(entry) and entry.get("mode") == "summary" and effective_hint(entry.get("hint")) is None}
-    candidates = ordinary or {key: entry for key, entry in entries.items() if _usable(entry)}
+    """The newest standing (unhinted) account of any build or earlier mode, else the newest of any kind."""
+    standing = {key: entry for key, entry in entries.items()
+                if _usable(entry) and effective_hint(entry.get("hint")) is None}
+    candidates = standing or {key: entry for key, entry in entries.items() if _usable(entry)}
     return max(candidates, key=lambda key: (_generation(candidates[key]), key), default=None)
 
 
@@ -243,9 +266,9 @@ class Cache:
 
 # @beacon[
 #   id=oc-view-cache@choose_action,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure shared cadence policy gives refresh and failed-attempt hour their precedence then distinguishes focused builds cheap unknown probes hourly deltas and source-regathering drift recovery; age or messages alone never spend a call.,
+#   comment=Pure cadence policy: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -254,6 +277,8 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     outside dependencies are current context/provenance, not change triggers.
     A `probe` action asks the background owner to establish cheap freshness; it
     is not permission to invent a changed result or start a model full build.
+    A `delta` here means "an update is due"; the owner measures the packet and
+    plan_build decides whether it really runs as a delta or as a full rebuild.
     """
     now = time.time() if now is None else now
     entry, probe = entry or {}, probe or {}
@@ -294,22 +319,64 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     if probe.get("changed") is not True:
         return action("probe", "Program freshness is unknown; establish changes in the background without a speculative model call.")
 
-    # Drift recovery takes precedence over the small-bundle reuse path: the
-    # next due update after three deltas or a day must refresh source coverage.
-    if (_number(entry.get("deltaCount")) or 0) >= 3:
-        return action("full", "Three successful deltas have accumulated; regather for the next due update.", True)
+    # Drift recovery: the next due update after three deltas or a day is a full rebuild.
+    # A question built on the standing account is as fresh as that base; plan_build checks it.
+    if entry.get("builtOnStanding"):
+        return action("delta", "At least one hour has passed and program records changed; an update is due.")
+    if (_number(entry.get("deltaCount")) or 0) >= MAX_DELTAS:
+        return action("full", "Three successful deltas have accumulated; the next due update is a full rebuild.", True)
     last_full_at = _number(entry.get("lastFullAt"))
     if last_full_at is not None and now >= last_full_at + DAY:
         return action("full", "The last full account is at least 24 hours old and program records changed.", True)
-    estimated = _number(probe.get("estimatedTokens"))
-    if estimated is None:
-        estimated = _number(entry.get("estimatedTokens"))
-    delta = _number(probe.get("deltaTokens"))
-    if estimated is not None and estimated <= SMALL_TOKENS:
-        return action("full", "The changed program fits a small full account; reuse and supplement source material.")
-    if estimated is not None and delta is not None and delta >= estimated:
-        return action("full", "The due delta is as large as a full selection; build a full account instead.")
-    return action("delta", "At least one hour has passed and program records changed; merge all unincorporated evidence.")
+    return action("delta", "At least one hour has passed and program records changed; an update is due.")
+
+
+def full_owed(base, configuration, now=None):
+    """Why a delta cannot build on this base account (None when it can)."""
+    now = time.time() if now is None else now
+    if not _usable(base):
+        return "There is no base account to build on; this is a full build."
+    previous = base.get("configuration") or {}
+    if any(previous.get(key) != configuration.get(key) for key in ("model", "effort", "policy")):
+        return "The base account was written under another writer or policy; this is a full build."
+    if (_number(base.get("deltaCount")) or 0) >= MAX_DELTAS:
+        return "The base account already carries three deltas; this is a full rebuild."
+    last_full_at = _number(base.get("lastFullAt"))
+    if last_full_at is None or now >= last_full_at + DAY:
+        return "The base account's last full build is a day old or unknown; this is a full rebuild."
+    return None
+
+
+# @beacon[
+#   id=oc-view-cache@plan_build,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it a gathered delta on the base account (the standing account for a question) unless a full is owed, else a gathered full build.,
+# ]
+def plan_build(action, *, estimated, base, configuration, forced=False, changes_estimated=None, now=None):
+    """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
+    `forced` is --research (dig now: the gatherer even under the budget);
+    `changes_estimated` measures the deterministic changes file since the base's cut."""
+    over = forced or (estimated is not None and estimated > BUDGET_TOKENS)
+
+    def plan(kind, route, reason):
+        return {"kind": kind, "route": route, "reason": reason, "overBudget": over,
+                "estimatedTokens": estimated, "changesEstimatedTokens": changes_estimated}
+
+    if not over:
+        return plan("full", "direct", "The whole packet fits the budget; the writer reads all of it with the question.")
+    why = "--research digs with the gatherer." if forced and not (estimated or 0) > BUDGET_TOKENS else \
+        "The packet is over the budget; the gatherer selects the evidence."
+    if (action or {}).get("kind") == "full" or (action or {}).get("regather"):
+        return plan("full", "gathered", why + " " + ((action or {}).get("reason") or "A full rebuild is owed."))
+    owed = full_owed(base, configuration, now)
+    if owed:
+        return plan("full", "gathered", why + " " + owed)
+    if changes_estimated is None:
+        return plan("full", "gathered", why + " The changes since the base could not be measured; this is a full build.")
+    if changes_estimated > BUDGET_TOKENS:
+        return plan("full", "gathered", why + " The changes since the base are themselves over the budget; this is a full rebuild.")
+    return plan("delta", "gathered", why + " A delta: the base account plus what the gatherer selects from the changes since it.")
 
 
 def _mtime(path):

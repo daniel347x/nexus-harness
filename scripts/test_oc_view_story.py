@@ -290,7 +290,7 @@ def test_soft_selection_drops_working_fallback_before_any_original_report_or_cur
     assert any(item["id"] == uid(40) and "soft input target" in item["reason"] for item in result["coverage"]["omissions"])
 
 
-def test_delta_sees_an_old_continuation_even_at_a_coarse_clock_tie_and_keeps_whole_ledger():
+def test_delta_sees_an_old_continuation_even_at_a_coarse_clock_tie_and_leaves_unchanged_overlays_to_the_base():
     rows, interface = program(3)
     rows += [node(30, "LEDGER", "Ledger", "Old cell.\n\n## Curation\nThe later fate settles it.\n")]
     before = S.select_sources(rows, interface)
@@ -301,7 +301,16 @@ def test_delta_sees_an_old_continuation_even_at_a_coarse_clock_tie_and_keeps_who
     assert [item["conductor"] for item in delta["items"] if item["class"] == "report"] == [1]
     assert "CONTINUATION BODY 1" in delta["text"]
     assert "A newly appended continuation" in delta["text"]
-    assert "The later fate settles it." in delta["text"]
+    # Overlays (plans, scopes, the Ledger, state, the root) travel only when they changed.
+    assert "The later fate settles it." not in delta["text"]
+    assert not [item for item in delta["items"] if item["section"] in ("overlays", "orientation")]
+    assert any(item["id"] == uid(30) and "Unchanged since the base" in item["reason"] for item in delta["coverage"]["omissions"])
+    assert delta["purposeFingerprint"] == before["purposeFingerprint"]
+    assert delta["cut"]["nodes"][uid(30)]["incorporated"]  # the base still holds the Ledger
+    ledger = deepcopy(changed)
+    ledger[-1]["note"] += "Curation: a newer disposition.\n"
+    revised = S.select_sources(ledger, interface, previous_cut=before["cut"], delta=True)
+    assert "Curation: a newer disposition." in revised["text"] and "The later fate settles it." in revised["text"]
     assert delta["cut"]["nodes"][uid(102)]["incorporated"]
     assert before["cut"]["nodes"][uid(101)]["modifiedAt"] == delta["cut"]["nodes"][uid(101)]["modifiedAt"]
     assert before["cut"]["nodes"][uid(101)]["fingerprint"] != delta["cut"]["nodes"][uid(101)]["fingerprint"]
@@ -890,3 +899,23 @@ def test_successful_collection_prints_nothing(capsys):
     rows, interface = program(1)
     gather(rows)
     assert capsys.readouterr().out == ""
+
+
+def test_a_change_a_delta_skipped_is_offered_again_until_incorporated():
+    rows, interface = program(2)
+    before = S.select_sources(rows, interface)
+    changed = deepcopy(rows)
+    changed[-1]["note"] += "\nA continuation the gatherer skipped.\n"
+    first = S.select_sources(changed, interface, previous_cut=before["cut"], delta=True)
+    assert "A continuation the gatherer skipped." in first["text"]
+    # The gathered delta did not render it: its cut marks the change pending.
+    cut = deepcopy(first["cut"])
+    cut["nodes"][changed[-1]["id"]].update(incorporated=False, pendingChange=True)
+    again = S.select_sources(changed, interface, previous_cut=cut, delta=True)
+    assert again["changed"] is False  # a pending change alone never makes an update due
+    assert "A continuation the gatherer skipped." in again["text"]
+    assert again["cut"]["nodes"][changed[-1]["id"]]["incorporated"]
+    assert "pendingChange" not in again["cut"]["nodes"][changed[-1]["id"]]
+    cut["nodes"][changed[-1]["id"]].update(incorporated=True, pendingChange=False)
+    quiet = S.select_sources(changed, interface, previous_cut=cut, delta=True)
+    assert "A continuation the gatherer skipped." not in quiet["text"]

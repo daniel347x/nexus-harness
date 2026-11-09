@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""One detached boom run owner: deterministic ordinary updates and visible research.
+"""One detached boom run owner: measures the program packet, routes and builds one account.
 
 Foreground requests claim or join a small local receipt. Preparation and the
 sealed writer run here, with a new process session, DEVNULL stdio and no inherited
-descriptors. Ordinary publication is local; text callers may attach marker-only
-APs. Research publishes its exact LF answer file before its compatible cache.
+descriptors. Under the budget the writer reads the whole packet (direct); over it a
+gatherer selects (gathered), as a delta on the base account when an update is due.
+Publication is local; text callers may attach marker-only APs. An explicit --research
+publishes its exact LF answer file before its compatible cache.
 The existing ``seat wait --socket`` surface reads these same receipts.
 """
 from __future__ import annotations
@@ -267,20 +269,21 @@ def _packet_metadata(cache):
 
 # @beacon[
 #   id=oc-view-run@observe,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested or labelled program fallback account and response-time native messages before quota, copying a stored investigator onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
+#   comment=Serves the requested account (program x question) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator and build record onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None):
-    """Foreground account observation. No gathering, research agent or writer is called here."""
+    """Foreground account observation. No gathering, research agent or writer is called here.
+    `mode` is the request ("research" forces the gathered route); it is recorded, never keyed."""
     from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
     now = time.time() if now is None else now
     hint = effective_hint(hint)
     cache = cache or Cache(canonical_program(row.handle))
-    key = account_key(cache.directory.name, hint, mode)
+    key = account_key(cache.directory.name, hint)
     configuration = {"model": model, "effort": effort, "policy": POLICY}
     requested = cache.load_entry(key)
     displayed_key, displayed = cache.display(key)
@@ -307,8 +310,11 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         result = {**account, "status": "ready", "error": None, "cached": True}
         label = ""
         if not own:
-            focus = "unhinted" if displayed.get("hint") is None else "another focus"
-            label = f"Earlier {focus} {displayed.get('mode') or 'summary'} account; this is not yet the requested {mode} answer."
+            shown = ("the standing account" if displayed.get("hint") is None else "the answer to another question")
+            if (displayed.get("configuration") or {}).get("policy") != POLICY:
+                shown = "an earlier boom's " + ("standing account" if displayed.get("hint") is None else "answer to another question")
+            wanted = "the answer to this question" if hint is not None else "the current standing account"
+            label = f"Showing {shown}; {wanted} is not ready yet."
             notes.append(label)
         result["text"] = (label + "\n\n" if label else "") + account["text"]
         if live.get("text"):
@@ -327,7 +333,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     packet = _packet_metadata(cache)
     at = (account or {}).get("at")
     result.update(mode=mode, live=live, update=run, notes=notes, _json=json_mode,
-                  coverage=(displayed or {}).get("coverage"),
+                  coverage=(displayed or {}).get("coverage"), build=(displayed or {}).get("build"),
                   cache={"action": "fallback" if account and not own else "pending" if run and run.get("state") not in TERMINAL else "hit" if account else "none",
                          "reason": (run or {}).get("reason") or "Known account; no eligible replacement requested.",
                          "focusMatched": own if account else None,
@@ -553,26 +559,48 @@ async def publish_answer(cache, run, account, *, wf):
     _save_run(cache, run, answerAcknowledged=True, publication="acknowledged")
 
 
-def _entry_after(run, previous, account, bundle):
+def _actual_tokens(account):
+    usage = (account or {}).get("usage") or {}
+    values = [usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    return sum(v for v in values if isinstance(v, int)) if any(isinstance(v, int) for v in values) else None
+
+
+def _entry_after(run, previous, account, bundle, base=None):
+    """The stored account. A question's delta is built on the standing account, so its freshness is that
+    base's (checked by plan_build), never a chain of its own answers."""
+    previous, base = previous or {}, base or {}
     delta = run["kind"] == "delta"
-    return {**(previous or {}), "program": run["program"], "hint": run.get("hint"), "mode": run["mode"],
-            "account": account, "configuration": run["configuration"], "cut": bundle.get("cut"),
-            "purposeFingerprint": bundle.get("purposeFingerprint"), "watermark": bundle.get("watermark"),
-            "purposeSources": bundle.get("purposeSources") or (previous or {}).get("purposeSources"),
-            "reportVersions": bundle.get("reportVersions"), "coverage": bundle.get("coverage"),
-            "manifest": [{k: v for k, v in x.items() if k != "text"} for x in bundle.get("items") or []],
-            "dependencies": bundle.get("dependencies") or [], "estimatedTokens": bundle.get("fullEstimatedTokens") or bundle.get("estimatedTokens"),
-            "lastFullAt": previous.get("lastFullAt") if delta and previous else account["at"],
-            "deltaCount": int((previous or {}).get("deltaCount") or 0) + 1 if delta else 0,
-            "cardPurpose": _purpose((run.get("row") or {}).get("card")),
-            **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
-            "attempt": {"state": "ready", "at": account["at"], "runId": run["runId"], "nextAutomaticAt": None, "error": None},
-            "lastUse": time.time(), **({"compactText": (previous or {}).get("compactText")} if run["mode"] == "summary" and run.get("hint") is None else {})}
+    on_standing = delta and run.get("baseKey") not in (None, run["key"])
+    plan = run.get("plan") or {}
+    build = {"route": run.get("route") or ("gathered" if run.get("mode") == "research" else "direct"),
+             "kind": run["kind"], "request": run.get("mode"), "reason": run.get("reason"),
+             "estimatedTokens": plan.get("estimatedTokens"), "changesEstimatedTokens": plan.get("changesEstimatedTokens"),
+             "promptEstimatedTokens": run.get("estimatedTokens"), "actualTokens": _actual_tokens(account),
+             "base": {"key": run.get("baseKey"), "at": (base.get("account") or {}).get("at")} if delta else None,
+             "ceiling": run.get("ceiling"), "runId": run["runId"],
+             **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {})}
+    entry = {**previous, "program": run["program"], "hint": run.get("hint"), "mode": run["mode"],
+             "account": account, "configuration": run["configuration"], "cut": bundle.get("cut"),
+             "purposeFingerprint": bundle.get("purposeFingerprint"), "watermark": bundle.get("watermark"),
+             "purposeSources": bundle.get("purposeSources") or previous.get("purposeSources"),
+             "reportVersions": bundle.get("reportVersions"), "coverage": bundle.get("coverage"),
+             "manifest": [{k: v for k, v in x.items() if k != "text"} for x in bundle.get("items") or []],
+             "dependencies": bundle.get("dependencies") or [], "estimatedTokens": plan.get("estimatedTokens"),
+             "lastFullAt": previous.get("lastFullAt") if delta and previous else None if delta else account["at"],
+             "deltaCount": int(previous.get("deltaCount") or 0) + 1 if delta else 0,
+             "builtOnStanding": on_standing, "build": build,
+             "cardPurpose": _purpose((run.get("row") or {}).get("card")),
+             **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
+             "attempt": {"state": "ready", "at": account["at"], "runId": run["runId"], "nextAutomaticAt": None, "error": None},
+             "lastUse": time.time(), **({"compactText": previous.get("compactText")} if run.get("hint") is None else {})}
+    if not isinstance(run.get("investigator"), dict) or run.get("route") == "direct":
+        entry.pop("investigator", None)
+    return entry
 
 
 # @beacon[
 #   id=oc-view-run@owner,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
 #   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering research and writer waits; freshness ownership and local or byte-exact research publication remain unchanged.,
 # ]
@@ -671,18 +699,30 @@ async def _purpose_probe(wf, run, previous, metadata):
         return metadata.get("purposeChanged")  # Unknown remains qualified, not invented unchanged evidence.
 
 
-def _research_cut(bundle, selected, previous):
-    """Metadata seen is not research evidence incorporated; carry only actual rendered source witnesses."""
+def _research_cut(bundle, selected, previous, *, changes=None):
+    """Metadata seen is not research evidence incorporated; carry only actual rendered source witnesses.
+
+    On a delta (`changes` = the deterministic changes bundle offered to the gatherer), an
+    unchanged record keeps the base's own incorporation, and an offered change the
+    gatherer did not render becomes `pendingChange`: offered again by the next delta."""
     import copy
     cut = copy.deepcopy(bundle.get("cut") or {"nodes": {}, "messages": {}})
     old = (previous.get("cut") or {}).get("nodes") or {}
+    offered = {item.get("id") for item in (changes or {}).get("items") or []}
     for identifier, version in cut.get("nodes", {}).items():
         before = old.get(identifier) or {}
-        if not (before.get("incorporated") and before.get("fingerprint") is not None and
-                before.get("fingerprint") == version.get("fingerprint")):
-            version.update(incorporated=False, ranges=[], deliberatelyOmitted=["Not selected for this research focus."])
+        same = before.get("fingerprint") is not None and before.get("fingerprint") == version.get("fingerprint")
+        if changes is not None and same and identifier not in offered:
+            for field in ("incorporated", "pending", "ranges", "omissions", "deliberatelyOmitted", "pendingChange"):
+                if field in before:
+                    version[field] = before[field]
+            continue
+        if not (before.get("incorporated") and same and not before.get("pendingChange")):
+            version.update(incorporated=False, ranges=[], deliberatelyOmitted=["Not selected by the gatherer."])
+            if changes is not None and identifier in offered:
+                version["pendingChange"] = True
     for item in selected.get("items") or []:
-        if item.get("status") == "missing":
+        if item.get("status") in ("missing", "dropped"):
             continue
         provenance = (item.get("file") or {}).get("provenance") or {}
         for identifier, version in (provenance.get("cut") or {}).get("nodes", {}).items():
@@ -693,23 +733,128 @@ def _research_cut(bundle, selected, previous):
         for identifier, version in cut.get("nodes", {}).items():
             if identifier in handles or version.get("handle") in handles:
                 version.update(incorporated=True, pending=False)
+                version.pop("pendingChange", None)
+                version.pop("deliberatelyOmitted", None)
     return cut
 
 
+def _no_generation(cache, run, scratch, reason, clock, **extra):
+    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True, reason=reason, **extra)
+    shutil.rmtree(scratch)
+    return run
+
+
+def _drop_oldest(bundle, excess, *, direct):
+    """Drop selected evidence oldest-first (never orientation) until `excess` characters are gone; recorded."""
+    from oc_view_story import _render
+    dropped, freed = [], 0
+    if direct:
+        items = list(bundle.get("items") or [])
+        for item in sorted((i for i in items if i.get("section") == "history"),
+                           key=lambda i: (i.get("createdAt") if i.get("createdAt") is not None else 0, i.get("order", 0))):
+            if freed >= excess:
+                break
+            size = len(_render(item)) + 2
+            dropped.append({"handle": item["handle"], "id": item["id"], "class": item["class"], "characters": size,
+                            "reason": "Dropped (oldest first) to fit the writer's ceiling"})
+            freed += size
+        gone = {row["id"] for row in dropped}
+        bundle["items"] = [i for i in items if i["id"] not in gone]
+        bundle["history"] = "\n\n".join(_render(i) for i in bundle["items"] if i.get("section") == "history")
+        for identifier in gone:
+            version = ((bundle.get("cut") or {}).get("nodes") or {}).get(identifier)
+            if version is not None:
+                version.update(incorporated=False, ranges=[], deliberatelyOmitted=["Dropped to fit the writer's ceiling."])
+        return dropped
+    import oc_pack as pack
+    sections, items = list(bundle.get("sections") or []), [dict(row) for row in bundle.get("items") or []]
+    for position, row in enumerate(items):
+        if freed >= excess:
+            break
+        if row.get("orientation") or row.get("status") in ("missing", "dropped") or position >= len(sections):
+            continue
+        size = len(str(sections[position][2] or "")) + 64
+        row["status"] = "dropped"
+        dropped.append({"locator": row.get("locator"), "kind": row.get("kind"), "characters": size,
+                        "reason": "Dropped (oldest first) to fit the writer's ceiling"})
+        freed += size
+    kept = [section for section, row in zip(sections, items) if row.get("status") != "dropped"]
+    if dropped:
+        kept.append(("text", "ceiling", f"{len(dropped)} selected source(s), about {freed} characters, were dropped "
+                     "oldest-first to fit the writer's ceiling: " + ", ".join(str(r["locator"]) for r in dropped), ""))
+    bundle.update(items=items, sections=kept, text=pack.compose(bundle.get("name") or "Boom research", kept,
+                                                                 bundle.get("opening") or "Selected research evidence."))
+    return dropped
+
+
+# @beacon[
+#   id=oc-view-run@within_ceiling,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The 700K ceiling guard before every writer call: one trim-to-N turn for the gatherer, then oldest-first drops of selected evidence (never orientation), then a middle crop of current messages; every omission recorded in coverage and on the receipt; never calls the writer over the ceiling.,
+# ]
+async def _within_ceiling(cache, run, bundle, current, build, *, trim=None, wf=None, progress=None):
+    """Never call the writer over the ceiling: one "trim to N" turn for the gatherer, then oldest-first drops,
+    then a middle crop of the current messages. Every omission is recorded in coverage and on the receipt."""
+    from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, opus_tokens
+    from oc_view_story import _crop_message
+    prompt = build(bundle, current)
+    if opus_tokens(prompt) <= CEILING_TOKENS:
+        return prompt, bundle, current
+    limit = int(CEILING_TOKENS * CHARS_PER_TOKEN) - 4096
+    record = {"before": opus_tokens(prompt), "trim": None, "dropped": [], "currentCropped": 0}
+    direct = run.get("route") == "direct"
+    if not direct and trim is not None and run.get("sessionId"):
+        target = max(0, len(bundle.get("text") or "") - (len(prompt) - limit))
+        try:
+            selected = await trim(run, bundle, target_characters=target, wf=wf, progress=progress)
+            bundle = {**bundle, **selected}
+            record["trim"] = {"targetCharacters": target, "characters": len(selected.get("text") or "")}
+        except Exception as error:  # the drops below still guarantee the ceiling
+            record["trim"] = {"targetCharacters": target, "error": str(error) or type(error).__name__}
+        prompt = build(bundle, current)
+    if opus_tokens(prompt) > CEILING_TOKENS:
+        bundle = {**bundle, "coverage": dict(bundle.get("coverage") or {})}
+        record["dropped"] = _drop_oldest(bundle, len(prompt) - limit, direct=direct)
+        bundle["coverage"]["ceiling"] = record["dropped"]
+        prompt = build(bundle, current)
+    if opus_tokens(prompt) > CEILING_TOKENS and isinstance(current, dict) and current.get("text"):
+        room = max(0, len(current["text"].encode("utf-8")) - (len(prompt) - limit) * 4)
+        text, removed = _crop_message(current["text"], room)
+        current = {**current, "text": text}
+        record["currentCropped"] = removed
+        prompt = build(bundle, current)
+    record["after"] = opus_tokens(prompt)
+    _save_run(cache, run, ceiling=record)
+    if opus_tokens(prompt) > CEILING_TOKENS:
+        raise RuntimeError(f"The writer prompt is still {record['after']} estimated tokens after trimming; "
+                           f"no writer call is made over the {CEILING_TOKENS} ceiling.")
+    return prompt, bundle, current
+
+
+# @beacon[
+#   id=oc-view-run@execute,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=One build: metadata probe, the deterministic packet with the changes since the delta base, the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta on the base account when due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering.,
+# ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock):
-    """Resolve program-record triggers before preparing or publishing either mode's account."""
-    from oc_view_cache import choose_action
+    """Measure, route and build one account: the whole packet under the budget, a gatherer's selection over it
+    (a delta on the base account when one is due), never a writer prompt over the ceiling."""
+    from oc_view_cache import account_key, choose_action, opus_tokens, plan_build, _usable
     scratch = Path(run["scratch"])
     if run.get("state") == "summarizing" and not load_json(scratch / "generation.json"):
         # The one-shot writer owns its process/pipes. After owner loss its
         # unobserved result is not permission to launch a duplicate model call.
         raise RuntimeError("The owner stopped during the sealed call and no result was retained. The original call was not replayed; its outcome is unobservable.")
+    standing_key = account_key(run["program"], None)
     while True:
         previous = cache.load_entry(run["key"]) or {}
-        packet = None if run.get("regather") else cache.load_gathering()
+        base = previous if run["key"] == standing_key else (cache.load_entry(standing_key) or {})
         recovered = load_json(scratch / "generation.json")
         if recovered and recovered.get("account", {}).get("text"):
             account, bundle = recovered["account"], recovered["bundle"]
+            packet, base = recovered.get("packet") or bundle, recovered.get("base") or base
         else:
             _save_run(cache, run, state="gathering")
             row = _row(run["row"])
@@ -717,68 +862,50 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             if asyncio.iscoroutine(current):
                 current = await current
             frozen = load_json(scratch / "research-input.json")
-            resuming = bool(run["mode"] == "research" and run.get("sessionId") and run.get("manifestPath") and
+            resuming = bool(run.get("route") == "gathered" and run.get("sessionId") and run.get("manifestPath") and
                             run.get("gathererSocket") and frozen)
             if resuming:
-                bundle, packet, previous = frozen["bundle"], frozen.get("packet"), frozen.get("previous") or previous
+                packet, previous, base = frozen["packet"], frozen.get("previous") or previous, frozen.get("base") or {}
                 _save_run(cache, run, resumeGatherer=True)
-            elif gather.__module__ == "oc_view_story" and (run["kind"] == "probe" or
-                    run["mode"] == "research" and packet and run["kind"] != "delta" and not run.get("regather")):
-                from oc_view_story import probe_program
-                metadata = await probe_program(run["target"], wf=wf,
-                                               previous_cut=previous.get("cut") or (packet or {}).get("cut"),
-                                               purpose_sources=previous.get("purposeSources") or (packet or {}).get("purposeSources"))
-                purpose = await _purpose_probe(wf, run, previous, metadata) if previous else metadata.get("purposeChanged")
-                action = choose_action(previous, run["configuration"], probe={"changed": metadata.get("changed"),
-                                       "purposeChanged": purpose, "estimatedTokens": previous.get("estimatedTokens")},
-                                       refresh=run.get("refresh", False), now=clock())
-                if run["kind"] == "probe" and not action.get("kind"):
-                    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True,
-                              reason=action.get("reason"), freshness="metadata-only")
-                    await complete_markers(cache, run, wf=wf)
-                    shutil.rmtree(scratch)
-                    return run
-                if (run["mode"] == "research" and packet and run["kind"] != "delta" and
-                        action.get("kind") != "probe" and not action.get("regather")):
-                    # New research focus: previous actual packet, a fresh
-                    # identities-only list, and current context, not all AP bodies.
-                    # Unknown due-ness is not a new focus: it still needs the
-                    # collector below to distinguish program progress from context.
-                    bundle = {**metadata, "text": "Fresh source identities are in the supplied inventory. Select from the previous full gathering and supplement missing/stale/partial sources.",
-                              "items": [], "purposeFingerprint": previous.get("purposeFingerprint") or packet.get("purposeFingerprint"),
-                              "purposeSources": packet.get("purposeSources") or [],
-                              "watermark": previous.get("watermark"), "registry": (cache.load_program() or {}).get("registry") or [],
-                              "current": current, "gatheringAction": "supplement", "estimatedTokens": previous.get("estimatedTokens"),
-                              "fullEstimatedTokens": previous.get("estimatedTokens"), "policy": packet.get("policy")}
-                    _save_run(cache, run, kind=action.get("kind") or "focus", regather=False)
-                else:
-                    if action.get("kind") and action["kind"] != "probe":
-                        _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False))
-                    bundle = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
-                                          previous_cut=previous.get("cut"), packet=packet, regather=run.get("regather", False),
-                                          delta=run["kind"] in ("delta", "probe"), current=current)
             else:
-                bundle = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
-                                      previous_cut=previous.get("cut"), packet=packet, regather=run.get("regather", False),
-                                      delta=run["kind"] in ("delta", "probe"), current=current)
-            purpose_changed = bool(previous.get("purposeFingerprint") and bundle.get("purposeFingerprint") != previous["purposeFingerprint"])
-            probe = {"changed": bundle.get("changed"), "purposeChanged": purpose_changed,
-                     "estimatedTokens": bundle.get("fullEstimatedTokens") or previous.get("estimatedTokens") or bundle.get("estimatedTokens"),
-                     "deltaTokens": bundle.get("estimatedTokens")}
-            if not resuming and (run["kind"] in ("probe", "delta") or purpose_changed and not run.get("regather")):
-                action = choose_action(previous, run["configuration"], probe=probe, refresh=run.get("refresh", False), now=clock())
-                if not action.get("kind") or action["kind"] == "probe":
-                    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True,
-                              reason=action.get("reason") or "No eligible new program records; the known account was reused.")
-                    await complete_markers(cache, run, wf=wf)
-                    shutil.rmtree(scratch)
-                    return run
-                _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
-                if run["kind"] != "delta":
-                    bundle = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
-                                          previous_cut=previous.get("cut"), packet=packet, regather=run.get("regather", False),
-                                          delta=False, current=current)
-            _save_run(cache, run, observedCut=bundle.get("cut"), gatheringAction=bundle.get("gatheringAction"))
+                if run["kind"] == "probe" and gather.__module__ == "oc_view_story":
+                    # Cheap metadata first: an unchanged program spends no body read and no model call.
+                    from oc_view_story import probe_program
+                    metadata = await probe_program(run["target"], wf=wf, previous_cut=previous.get("cut"),
+                                                   purpose_sources=previous.get("purposeSources"))
+                    purpose = await _purpose_probe(wf, run, previous, metadata) if previous else metadata.get("purposeChanged")
+                    action = choose_action(previous, run["configuration"], probe={"changed": metadata.get("changed"),
+                                           "purposeChanged": purpose}, refresh=run.get("refresh", False), now=clock())
+                    if not action.get("kind"):
+                        await complete_markers(cache, run, wf=wf)
+                        return _no_generation(cache, run, scratch, action.get("reason"), clock, freshness="metadata-only")
+                    if action["kind"] != "probe":
+                        _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
+                # The deterministic packet: one cached scry, the whole program, plus the
+                # changes since the delta base's cut from the same rows.
+                packet = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
+                                      previous_cut=previous.get("cut"), packet=None, regather=run.get("regather", False),
+                                      delta=False, current=current, changes_cut=base.get("cut") if _usable(base) else None)
+                purpose_changed = bool(previous.get("purposeFingerprint") and packet.get("purposeFingerprint") != previous["purposeFingerprint"])
+                if run["kind"] in ("probe", "delta") or purpose_changed and not run.get("regather"):
+                    action = choose_action(previous, run["configuration"], probe={"changed": packet.get("changed"),
+                                           "purposeChanged": purpose_changed}, refresh=run.get("refresh", False), now=clock())
+                    if not action.get("kind") or action["kind"] == "probe":
+                        await complete_markers(cache, run, wf=wf)
+                        return _no_generation(cache, run, scratch, action.get("reason") or
+                                              "No eligible new program records; the known account was reused.", clock)
+                    _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
+                # Measure the direct route (the whole packet plus the question) and route by size.
+                direct = prompt_builder(packet, card=run["row"].get("card"), prior=None, current=current,
+                                        hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+                changes = packet.get("changes")
+                plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
+                                  estimated=opus_tokens(direct), base=base, configuration=run["configuration"],
+                                  forced=run.get("mode") == "research", now=clock(),
+                                  changes_estimated=opus_tokens(changes.get("text") or "") if changes else None)
+                _save_run(cache, run, route=plan["route"], kind=plan["kind"], reason=plan["reason"], plan=plan,
+                          baseKey=(standing_key if plan["kind"] == "delta" else None))
+            _save_run(cache, run, observedCut=packet.get("cut"), gatheringAction=run.get("route"))
             if run["mode"] == "summary" and not run.get("json") and not run.get("markers"):
                 # A metadata-only check creates no notification garbage. Attach
                 # the optional marker only once actual generation is selected.
@@ -800,39 +927,44 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 await complete_markers(cache, run, wf=wf)
                 shutil.rmtree(scratch)
                 return run
-            if run["mode"] == "research":
-                if not run.get("result"):
+            delta = run["kind"] == "delta"
+            bundle, trim = packet, None
+            if run["route"] == "direct":
+                packet.pop("changes", None)
+            if run["route"] == "gathered":
+                from oc_view_research import gather_research, trim_research
+                if run["mode"] == "research" and not run.get("result"):
+                    # An explicit --research keeps its byte-exact answer AP.
                     _save_run(cache, run, result=await _capture(wf, run, ordinary=False, cache=cache))
-                if researcher is None:
-                    from oc_view_research import gather_research
-                    researcher = gather_research
-                _save_run(cache, run, previous=previous)
+                if not run.get("gathererParent"):
+                    _save_run(cache, run, gathererParent=run.get("result") or await result_parent(wf, run))
+                researcher = researcher or gather_research
                 if not resuming:
-                    write_json(scratch / "research-input.json", {"bundle": bundle, "packet": packet, "previous": previous})
+                    write_json(scratch / "research-input.json", {"packet": packet, "previous": previous,
+                                                                 "base": base if delta else None})
                 async def progress(**changes):
                     state = changes.pop("phase", None)
                     _save_run(cache, run, **({"state": state} if state else {}), **changes)
-                selected = await researcher(run, bundle, packet=packet, wf=wf, progress=progress)
-                # The renderer's actual selected bodies are the research evidence;
-                # deterministic framing/current material still belongs to this owner.
-                cut = _research_cut(bundle, selected, previous)
-                orientation = bundle.get("orientation") or ""
+                selected = await researcher(run, packet, base=base if delta else None, wf=wf, progress=progress)
+                orientation = packet.get("orientation") or ""
                 if orientation and orientation in selected.get("text", ""):
                     orientation = ""
-                bundle = {**bundle, **selected, "cut": cut, "orientation": orientation, "history": "", "overlays": ""}
+                bundle = {key: value for key, value in packet.items() if key != "changes"}
+                bundle.update(selected, orientation=orientation, history="", overlays="")
                 _save_run(cache, run, usage=selected.get("usage") or {},
                           sessionId=selected.get("sessionId") or run.get("sessionId"),
                           investigator=selected.get("investigator") or run.get("investigator"))
+                trim = trim_research
             # Native messages are current context, not a generation trigger.
             # Refresh them after preparation/research using the gathered registry,
             # without rewriting files an active gatherer may still be reading.
             latest_row = _row(run["row"])
-            latest_row.registry = bundle.get("registry") or []
-            latest_row.quick = bundle.get("quick")
+            latest_row.registry = packet.get("registry") or []
+            latest_row.quick = packet.get("quick")
             current = current_reader(latest_row)
             if asyncio.iscoroutine(current):
                 current = await current
-            if run["mode"] == "summary" and "measurements" in bundle:
+            if run["route"] == "direct" and "measurements" in bundle:
                 from oc_view_story import _finalize
                 bundle.setdefault("cut", {})["messages"] = {}
                 bundle = _finalize(bundle, current)
@@ -843,12 +975,22 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                         {"sessionId": m.get("sessionId"), "at": m.get("at"), "fingerprint": _hash(m.get("text") or ""), "incorporated": True}
                     for m in current.get("messages") or []}
             _save_run(cache, run, state="rendering")
-            prompt = prompt_builder(bundle, card=run["row"].get("card"),
-                                    prior=previous.get("account") if run["kind"] == "delta" else None,
-                                    current=current, hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+            prior = base.get("account") if delta else None
+
+            def build(source, material):
+                return prompt_builder(source, card=run["row"].get("card"), prior=prior, current=material,
+                                      hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+
+            prompt, bundle, current = await _within_ceiling(cache, run, bundle, current, build, trim=trim, wf=wf)
+            if run["route"] == "gathered":
+                # The renderer's actual selected bodies (after any trim or drop) are the evidence.
+                messages = (bundle.get("cut") or {}).get("messages") or {}
+                bundle["cut"] = _research_cut(packet, bundle, base if delta else previous,
+                                              changes=packet.get("changes") if delta else None)
+                bundle["cut"]["messages"] = messages
             (scratch / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
             _save_run(cache, run, state="summarizing", promptCharacters=len(prompt), promptBytes=len(prompt.encode("utf-8")),
-                      estimatedTokens=(len(prompt) + 3) // 4)
+                      estimatedTokens=opus_tokens(prompt))
             def call():
                 with writer_slot(cache.directory.parent):
                     return writer(prompt, run["configuration"]["model"], run["configuration"]["effort"], hint=run.get("hint"))
@@ -857,11 +999,14 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 raise RuntimeError(account.get("error") or "The account writer returned no useful text.")
             account["runId"] = run["runId"]
             # This recovery file prevents regenerating after publication/storage loss.
-            write_json(scratch / "generation.json", {"account": account, "bundle": bundle})
+            write_json(scratch / "generation.json", {"account": account, "bundle": bundle,
+                                                     "packet": None if bundle is packet else
+                                                     {key: value for key, value in packet.items() if key != "changes"},
+                                                     "base": base if delta else None})
         _save_run(cache, run, state="publishing", usage={**(run.get("usage") or {}), "sealed": {
                   "usage": account.get("usage") or {}, "model": account.get("model"), "effort": account.get("effort"),
                   "account": account.get("account"), "seconds": account.get("seconds")}})
-        if run["mode"] == "research":
+        if run["mode"] == "research" and run.get("result"):
             await publish_answer(cache, run, account, wf=wf)
             if not run.get("terminalMarkerAcknowledged"):
                 _reply(await wf.call("node", "append_note", {"node_handle": run["result"],
@@ -872,11 +1017,12 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             old_at = (current_entry.get("account") or {}).get("at") or 0
             if old_at > (account.get("at") or 0) and (current_entry.get("account") or {}).get("runId") != run["runId"]:
                 raise RuntimeError("A newer account generation already exists; this late result was retained, not overwritten.")
-            if run["kind"] != "delta":
-                cache.store_gathering({**bundle, "text": bundle.get("text") or "", "gatheredAt": clock(),
-                                       "hint": run.get("hint"), "mode": run["mode"], "policy": bundle.get("policy") or run["configuration"]["policy"],
-                                       "accountPolicy": run["configuration"]["policy"]})
-            entry = _entry_after(run, previous, account, bundle)
+            # The shared gathering is always the deterministic packet, whichever route wrote the account.
+            stored = {key: value for key, value in packet.items() if key not in ("changes", "sections")}
+            cache.store_gathering({**stored, "text": stored.get("text") or "", "gatheredAt": clock(),
+                                   "hint": None, "mode": "deterministic", "policy": stored.get("policy") or run["configuration"]["policy"],
+                                   "accountPolicy": run["configuration"]["policy"]})
+            entry = _entry_after(run, previous, account, bundle, base=base)
             cache.save_entry(run["key"], entry)
             meta = cache.load_program() or {}
             meta.update(handle=run["target"], registry=bundle.get("registry"), lastUse=clock(),
@@ -890,7 +1036,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             _save_run(cache, run, kind="full", regather=True, refresh=True, fullOwed=False, previousAt=account["at"],
                       state="gathering", answerAcknowledged=False, appendStarted=False, appendInvocation=None,
                       terminalMarkerAcknowledged=False, resumeGatherer=False, sessionId=None, gathererSocket=None,
-                      manifestPath=None, gathererInputs=None,
+                      manifestPath=None, gathererInputs=None, route=None, plan=None, baseKey=None, ceiling=None,
                       priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}])
             continue
         _save_run(cache, run, state="ready", finishedAt=clock(), error=None, nextAutomaticAt=None)
@@ -909,6 +1055,25 @@ def find_run(run_id, *, root=None, program=None):
         if value and value.get("runId") == run_id:
             return value
     return None
+
+
+# @beacon[
+#   id=oc-view-run@wait_runs,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The --wait / --wait-on poll: reads the local run receipts every two seconds until each build is ready or failed or the wait ends; returns the unfinished (program, run) pairs; no Workflowy marker or socket is involved.,
+# ]
+def wait_runs(pending, seconds, *, root=None, sleep=time.sleep, clock=time.monotonic):
+    """Wait on local build receipts; returns the (program, runId) pairs still running at the deadline."""
+    deadline = clock() + max(0, seconds)
+    pending = list(dict.fromkeys(pending))
+    while True:
+        # A receipt that no longer exists is not waited on: the next view shows what the cache holds.
+        pending = [(program, run_id) for program, run_id in pending
+                   if (find_run(run_id, root=root, program=program) or {"state": "ready"}).get("state") not in TERMINAL]
+        if not pending or clock() >= deadline:
+            return pending
+        sleep(min(2.0, max(0.0, deadline - clock())))
 
 
 def main(argv=None):

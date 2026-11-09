@@ -32,17 +32,19 @@ Usage:
                                                 #   Conductor's newest five messages + latest tool call, the previous
                                                 #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
                                                 #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --research-agent AGENT, --all)
-    oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
-    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
-    oc.sh view "[ap:PROG]" -v --hint-file hint.txt  # same focus from UTF-8 text; - reads stdin
+    oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age: its
+                                                #   standing account (one verbose boom: under ~300K tokens the writer
+                                                #   reads the whole program; over it a gatherer selects; deltas keep
+                                                #   big programs cheap; no writer prompt ever exceeds 700K)
+    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # an account answering a question (its own cache key)
+    oc.sh view "[ap:PROG]" -v --hint-file - --wait 540 <<'EOF'   # agents: the question on stdin (quoted heredoc),
+    What needs my decision?                     #   one call returns the finished account; exit 2 prints one
+    EOF                                         #   --wait-on line to run again (never resend the question)
+    oc.sh view --wait-on RUN --wait 540         # keep waiting on that build, then show its account
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
-    oc.sh view "[ap:PROG]" --research             # visible research behind the same immediate account view
-                                                 #   investigator: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
+    oc.sh view "[ap:PROG]" --research             # dig now: the gatherer even under the budget (implies -v)
+                                                 #   gatherer: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
                                                  #   else quick-grok47sub-high (Grok 4.7); an unknown name warns and uses the default
-                                                #   A Manager's FORK BOOM runs this from a fork of its conversation:
-                                                #   the hint is Dan's or implied by the discussion, inline or a file,
-                                                #   one boom or several; wait on a pending socket, rerun without
-                                                #   --refresh, then append final output once byte-exact to its Result
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -83,10 +85,13 @@ Running/recent share lean headers and session rows; recent shows active sessions
     entered either when --records is given (records replaces its live enrichment); alone it is unchanged.
     Default running makes no Workflowy call.
 
-NOW summaries display known purpose/story/status and native last-hour messages immediately. Eligible ordinary
-and research replacements use one detached owner, shared exact-focus accounts and one full gathering per program.
-Ordinary JSON publishes locally with no AP and polls; ordinary text waits use only a completed marker AP;
-research retains its byte-exact answer AP. Failed/quota-refused keys wait an hour before automatic retry, including
+NOW summaries display the known account (program x question; the empty question is the standing account, the
+fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. It
+measures the whole program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of
+it with the question; over it a Grok gatherer selects the evidence, and a due update is a delta (the base account
+plus what the gatherer selects from the deterministic changes since it; a question builds on the standing account).
+A full rebuild follows a cold key, three deltas, 24 hours, a purpose or policy change, --refresh, or changes over the
+budget. No writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including
 cold keys; --refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
 
 Options:
@@ -1463,9 +1468,9 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 
 # @beacon[
 #   id=oc-view@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors and hints plus NOW research and deliberate background rebuild; research implies verbose while no-summary wins, --research-agent chooses the investigator, and named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --research (dig now; implies verbose; no-summary wins), --research-agent, --refresh, and --wait / --wait-on (a build receipt's program and question, never resent); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account/research options without changing classic selectors."""
@@ -1485,17 +1490,20 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--refresh", action="store_true",
                     help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary")
     ap.add_argument("--research", action="store_true",
-                    help="imply verbose NOW: investigate with a visible programless research seat, then the same sealed writer; known account now, researched replacement later; a hit starts no agent")
+                    help="imply verbose NOW and dig now: the build this call starts uses the gatherer even under the budget, and publishes a byte-exact answer AP; the account and its cache key are the same as without it; a hit starts no agent")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
-                    help="--research: the investigating quick agent (default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-high); an unknown name warns and uses the default")
+                    help="the gatherer for builds over the budget or --research (default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-high); an unknown name warns and uses the default")
+    ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
+                    help="NOW: when the requested account is not ready (or with --refresh), wait up to SECONDS for its build in this call, then show it; past the wait, exit 2 with one --wait-on line")
+    ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
+                    help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="focus coverage and length; ordinary gathering is hint-independent and reuses shared context, not a forced refresh; also --json -v/--research; no effect without a summary; alternatively --hint-file PATH")
+                       help="a question (or focus) for the account: one cached account per program x question (over the budget it builds on the standing account); also --json -v/--research; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
-                       help="same as --hint, read from a UTF-8 file (- for stdin); strips trailing newlines like shell substitution; "
-                            "how a Manager's fork boom passes a long hint")
+                       help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
@@ -1526,8 +1534,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-modal", action="store_true")
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
-    ap.epilog = ("Ordinary JSON updates publish locally with no Workflowy AP; poll the same request. Ordinary text waits use only a marker AP "
-                 "and seat wait --socket, then rerun without --refresh. Research retains an answer AP. Failed/quota-refused keys wait one hour "
+    ap.epilog = ("Accounts publish locally; JSON callers poll the same request, text callers pass --wait (or rerun). Without --wait a text build "
+                 "may leave a marker AP for seat wait --socket. --research also publishes a byte-exact answer AP. Failed/quota-refused keys wait one hour "
                  "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account.")
     args = ap.parse_args(argv)
     if args.research:
@@ -1541,7 +1549,25 @@ def main(argv: list[str] | None = None) -> None:
                     args.hint = source.read()
         except (OSError, UnicodeError) as error:
             ap.exit(2, f"{ap.prog}: error: --hint-file {args.hint_file!r}: {error}\n")
-        args.hint = args.hint.rstrip("\n")
+    from oc_view_cache import normalize_hint
+    args.hint = normalize_hint(args.hint)
+    if args.wait is not None and args.wait < 0:
+        ap.error("--wait expects a nonnegative number of seconds")
+    args.wait_on_runs = []
+    if args.wait_on:
+        if args.program or args.hint is not None or args.refresh:
+            ap.error("--wait-on resumes an earlier build's wait: give no program, question or --refresh")
+        from oc_view_run import find_run
+        runs = [find_run(run_id) for run_id in args.wait_on]
+        missing = [run_id for run_id, run in zip(args.wait_on, runs) if not run]
+        if missing:
+            ap.error(f"--wait-on {missing[0]}: no such boom build receipt")
+        if len({run.get("hint") for run in runs}) > 1:
+            ap.error("--wait-on builds for different questions: wait on each separately")
+        args.program = list(dict.fromkeys(run["target"] for run in runs))
+        args.hint, args.verbose = runs[0].get("hint"), True
+        args.wait = 540 if args.wait is None else args.wait
+        args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
     if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
         ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")
@@ -1553,7 +1579,8 @@ def main(argv: list[str] | None = None) -> None:
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
-                                          ("--research", args.research), ("--refresh", args.refresh)) if given]
+                                          ("--research", args.research), ("--refresh", args.refresh),
+                                          ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
     if args.json:
@@ -1573,7 +1600,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --research, --refresh and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --research, --refresh, --wait, --wait-on and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

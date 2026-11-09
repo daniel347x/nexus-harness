@@ -1,4 +1,4 @@
-"""Visible Boom reconnaissance and render-only context selection, not a run owner.
+"""The boom's gatherer: visible evidence selection for any build over the budget (or --research), not a run owner.
 
 ``gather_research(run, bundle, packet=None, wf=None, progress=None)`` is the async
 adapter used by oc_view_run. It prepares host-readable inputs, captures a child
@@ -41,6 +41,7 @@ import sys
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 import oc_common as common
 import oc_pack as pack
@@ -177,12 +178,6 @@ def _packet_hint(packet: dict) -> tuple[bool, object]:
     return False, None
 
 
-def _same_key_delta(run: dict) -> bool:
-    previous = run.get("previous") or {}
-    return (run.get("kind") == "delta" and previous.get("mode", "research") == "research"
-            and previous.get("hint") == run.get("hint"))
-
-
 def _source_catalog(bundle: dict) -> dict:
     return {key: _identities_only(bundle[key]) for key in
             ("items", "inventory", "coverage", "measurements", "cut", "registry", "purposeFingerprint", "watermark", "dependencies")
@@ -191,90 +186,81 @@ def _source_catalog(bundle: dict) -> dict:
 
 # @beacon[
 #   id=oc-view-research@prepare_research,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Prepares one manifest hand-off with a deterministic delta or baseline and changed-focus packet correspondence inputs without source rereads.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on a delta the base account and the deterministic changes file) and its select-never-answer brief with the selection budget and the writer's ceiling.,
 # ]
-def prepare_research(run: dict, bundle: dict, *, packet: dict | None = None) -> dict:
+def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
 
-    There is exactly one output manifest path. Same-key deltas have exactly one
-    prepared-delta.txt containing the owner's already-collected changes. Prior
-    packet material and the fresh identities-only inventory are separate inputs,
-    so an earlier question's omissions cannot masquerade as complete coverage.
+    `bundle` is the fresh deterministic packet (everything the collector selects,
+    whole), with `bundle["changes"]` on a delta. `base` is the delta's base
+    account entry: the key's own previous account, or for a question the
+    program's standing account. There is exactly one output manifest path.
+    `packet` (an older stored gathering) is accepted for compatibility and unused:
+    the fresh deterministic packet supersedes it.
     """
+    from oc_view_cache import BUDGET_TOKENS, CEILING_TOKENS, CHARS_PER_TOKEN, opus_tokens
     scratch = pack.host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
     manifest_path = str(scratch / "research-manifest.txt")
-    delta = _same_key_delta(run)
-    baseline_path = _write(scratch / ("prepared-delta.txt" if delta else "selected-baseline.txt"),
-                           str(bundle.get("text") or ""))
-    _write(Path(baseline_path + ".provenance.json"), _json(_source_catalog(bundle)))
+    delta = run.get("kind") == "delta" and isinstance(base, dict) and isinstance(base.get("account"), dict)
+    packet_path = _write(scratch / "deterministic-packet.txt", str(bundle.get("text") or ""))
+    _write(Path(packet_path + ".provenance.json"), _json(_source_catalog(bundle)))
     inventory = bundle.get("inventory", bundle.get("items", []))
     inventory_path = _write(scratch / "fresh-identities.json", _json(_identities_only(inventory)))
     current = bundle.get("currentText") or bundle.get("current") or ""
     current_path = _write(scratch / "current-context.txt", current if isinstance(current, str) else _json(current))
-    previous_path = _write(scratch / "prior-account.json", _json(run.get("previous") or {}))
-    packet = packet if packet and not run.get("regather") else None
-    packet_path = None
-    packet_catalog = None
-    changed_hint = False
-    if packet:
-        packet_path = _write(scratch / "previous-gathering.txt", str(packet.get("text") or ""))
-        catalog = _identities_only({key: value for key, value in packet.items() if key != "text"})
-        packet_catalog = _write(scratch / "previous-gathering.json", _json(catalog))
-        _write(Path(packet_path + ".provenance.json"), _json(catalog))
-        known, old_hint = _packet_hint(packet)
-        changed_hint = not known or old_hint != run.get("hint")
+    base_path = changes_path = None
+    base_text = ""
+    if delta:
+        base_text = str(base["account"].get("text") or "")
+        base_path = _write(scratch / "base-account.md", base_text)
+        changes = bundle.get("changes") or {}
+        changes_path = _write(scratch / "changes-since-base.txt", str(changes.get("text") or ""))
+        _write(Path(changes_path + ".provenance.json"), _json(_source_catalog(changes)))
+    frame = opus_tokens(str(bundle.get("orientation") or "")) + opus_tokens(base_text) + \
+        opus_tokens(current if isinstance(current, str) else _json(current))
+    aim = max(60_000, BUDGET_TOKENS - frame)
+    aim_chars, ceiling_chars = int(aim * CHARS_PER_TOKEN), int((CEILING_TOKENS - frame) * CHARS_PER_TOKEN)
+    question = run.get("hint") is not None
 
     title = str(run.get("title") or run.get("target") or run.get("program") or "program")
     target = str(run.get("target") or run.get("program"))
     launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
     prompt = [
-        "You are a QUICK WORKER doing Boom research: source selection for a separate sealed writer, not the final account.",
-        f"Research target: {title} ({target}). Run: {run['runId']}.",
-        "Purpose: help Dan recover the program's purpose, journey and substantial remaining work before its current tip, "
-        "and give the writer the best relevant evidence for his question. Read purpose/SkyView and current Brief material "
-        "in the selected baseline; they frame the research, not authority to change the program.",
+        "You are a QUICK WORKER selecting evidence for the boom. A separate sealed writer writes the account; "
+        "you select, you never answer.",
+        f"Target: {title} ({target}). Run: {run['runId']}. Build: {'a delta on a base account' if delta else 'a full account'}.",
+        "Purpose: give the writer the evidence it needs to recover the program's purpose, journey and substantial "
+        "remaining work before its current tip" + (", and to answer Dan's question below." if question else "."),
         f"Output manifest: {manifest_path}",
-        f"Fresh identities-only inventory (no AP bodies): {inventory_path}",
-        f"Deterministic source coverage, measurements and cut index: {baseline_path}.provenance.json",
-        f"Prior model account and successful cut, for orientation rather than source truth: {previous_path}",
-        f"Newest current Conductor/primary-worker context: {current_path}",
+        f"The deterministic packet: every program record the collector selects, whole, in source order: {packet_path} "
+        "(its sources, windows and cut are in the .provenance.json beside it).",
+        f"Fresh identities-only inventory of every candidate record: {inventory_path}",
+        f"Newest current Conductor/primary-worker context (the writer receives it anyway): {current_path}",
     ]
     if delta:
         prompt += [
-            "This is a same-key research delta with an unchanged effective hint. The owner already collected changed "
-            "program APs, overlays, current context, measurements and source qualifications into one prepared file. "
-            "Do not reread those APs merely to recreate this update.",
-            "Read this prepared update once. Unless additional investigation would noticeably improve the context, "
-            "approve it unchanged for the summarizer by writing this one manifest line:",
-            f"file {baseline_path}",
-            "Do not redo the research that led to the existing account. If the update exposes an omission or newly "
-            "relevant older/outside material, supplement it where useful; deeper investigation is genuinely allowed.",
+            f"The base account, which the writer receives whole: {base_path}",
+            f"The changes since the base: {changes_path}. It holds every record new or revised since the base was "
+            "written (plans, scopes, the Ledger and state only when they changed), plus changes an earlier delta did "
+            "not select. Select what the base does not already reflect. When all of it matters and fits, approve it "
+            f"whole with the one manifest line `file {changes_path}`.",
         ]
+        if question:
+            prompt.append("The base is the program's standing account, written without this question. Also select the "
+                          "older records the base lacks for this question: find them through the inventory and the packet.")
     else:
-        prompt.append(f"Selected deterministic baseline packet, with source bodies and qualifications: {baseline_path}")
-    if packet:
-        prompt += [
-            f"Last self-contained full gathering, available by file: {packet_path}",
-            f"Its prior manifest, source identities/windows/versions and coverage: {packet_catalog}",
-            "The previous gathering is reusable evidence, never an assurance of completeness. Correspond its included "
-            "identities and full/partial windows against the fresh identities-only inventory; fill missing, stale or "
-            "insufficient sources for today's question. If matching is brittle, regather the relevant material. Use "
-            "catalogue files instead of ingesting the entire large packet at every step.",
-            ("The stored gathering's hint differs from the current hint, or its served hint is unknown. This applies in "
-             "every direction: none to hint, hint to none, and hint A to hint B. Explicit coverage correspondence and "
-             "filling stale/missing/partial sources are required; do not assume the previous focus included everything."
-             if changed_hint else "The stored gathering served this same hint; reuse established evidence and supplement where useful."),
-            "New Conductor messages do not invalidate reusable packet material. They are current context, not a reason "
-            "to redo earlier research. A different shared gathering focus also does not erase this account's own research history.",
-        ]
-    elif run.get("regather"):
-        prompt.append("This run explicitly regathers from current sources; do not substitute an older cached gathering.")
+        prompt.append("Select from the packet, and from anything else worth reading, the evidence for a good account"
+                      + (" that answers the question." if question else ". Prefer whole reports, decisions and the Ledger."))
     prompt += [
+        f"Budget: your selection should render to about {aim_chars:,} characters (about {aim:,} Opus tokens at "
+        f"{CHARS_PER_TOKEN} characters per token); the writer adds orientation, current messages"
+        + (", the base account" if delta else "") + " and the question. Never more than about "
+        f"{max(aim_chars, ceiling_chars):,} characters: the owner trims anything over the writer's ceiling, oldest first.",
         "Read-only sources are unrestricted: APs anywhere, archived handles and line windows, reports/sockets, saved "
         "searches/sifts/estates, Project Maps/documentation, repository files/code, native session histories and useful "
         "references. Follow maps and slices for mapped code; distinguish primary snippets from named worktree bytes "
@@ -294,20 +280,18 @@ def prepare_research(run: dict, bundle: dict, *, packet: dict | None = None) -> 
         "ap subtree shortcut. Preserve archive labels, source line numbers, clocks, selected/omitted reasons and gaps.",
         "Save search/sift/estate/render reports out of band, then include their actual text with file. A render with "
         "output_file returns an acknowledgement, NOT a source body. node.search has no output_file. Preserve query, "
-        "scope, exact parameters and page completeness, paging when completeness matters. A saved result describes "
-        "that search then, not completeness for a different question. A <saved file>.provenance.json sidecar can carry "
-        "these facts, source windows/clocks/archive origin and coverage/dependencies for the renderer.",
-        "Short source-linked road signs are useful; do not draft the final answer or copy source prose into a new "
-        "summary instead of selecting it. The owner always adds orientation, prior base on a delta, newest current "
-        "material and the effective hint; you do not publish an account or write the answer AP. After saving the manifest, "
-        "put a brief selection/recovery receipt under ## Result in your own socket.",
-        "Optimize elapsed time without weakening evidence. There is no new context cap, read quota or total research deadline.",
-        "Effective hint (JSON, null means none): " + json.dumps(run.get("hint"), ensure_ascii=True),
+        "scope, exact parameters and page completeness, paging when completeness matters. A <saved file>.provenance.json "
+        "sidecar can carry these facts, source windows/clocks/archive origin and coverage/dependencies for the renderer.",
+        "Select, never answer: short source-linked road signs are useful; do not draft the account or copy source prose "
+        "into a new summary instead of selecting it. You do not publish an account or write any answer AP. After saving "
+        "the manifest, put a brief selection receipt under ## Result in your own socket.",
+        "Optimize elapsed time without weakening evidence.",
+        "Effective question (JSON, null means none: the program's standing account): " + json.dumps(run.get("hint"), ensure_ascii=True),
     ]
     return {"prompt": "\n\n".join(prompt) + "\n", "manifestPath": manifest_path,
-            "baselinePath": baseline_path, "packetPath": packet_path, "inventoryPath": inventory_path,
-            "currentPath": current_path, "priorPath": previous_path, "changedHint": changed_hint,
-            "sameKeyDelta": delta, "logPath": str(scratch / "gatherer.log")}
+            "baselinePath": packet_path, "packetPath": packet_path, "inventoryPath": inventory_path,
+            "currentPath": current_path, "basePath": base_path, "changesPath": changes_path,
+            "delta": delta, "aimCharacters": aim_chars, "logPath": str(scratch / "gatherer.log")}
 
 
 async def _notify(progress, **updates):
@@ -506,6 +490,7 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     ordered = [("ap", handle, "Project Map") for handle in parsed["maps"]]
     if parsed["skyview"]:
         ordered.append(("ap", parsed["skyview"], parsed["skyview_note"] or "SkyView"))
+    orienting = len(ordered)  # maps and SkyView frame the evidence; the ceiling guard never drops them
     ordered.extend(parsed["items"])
     owned = None
     connection_error = None
@@ -520,7 +505,8 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
         for order, item in enumerate(ordered, 1):
             kind, locator, note = item
             reads = _ResearchReads(wf)
-            row = {"order": order, "kind": kind, "locator": locator, "note": note, "status": "rendered"}
+            row = {"order": order, "kind": kind, "locator": locator, "note": note, "status": "rendered",
+                   **({"orientation": True} if order <= orienting else {})}
             try:
                 rendered = await pack.render_items([item], wf=reads)
                 section = rendered[0]
@@ -576,7 +562,8 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     finally:
         if owned is not None and wf is not None:
             await owned.__aexit__(None, None, None)
-    text = pack.compose(name, sections, "Selected research evidence in source order; gaps and qualifications are not empty sources.")
+    opening = "Selected research evidence in source order; gaps and qualifications are not empty sources."
+    text = pack.compose(name, sections, opening)
     merged = copy.deepcopy(coverage or {})
     merged["deterministic"] = copy.deepcopy(coverage or {})
     merged["sourceCoverages"] = copy.deepcopy(file_coverages)
@@ -598,19 +585,17 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
                   selectedItems=sum(row["status"] != "missing" for row in items), candidateItems=len(items),
                   selectedCharacters=sum(row["characters"] for row in items), selectedBytes=sum(row["bytes"] for row in items),
                   items=[{key: value for key, value in row.items() if key not in ("calls", "file")} for row in items])
-    return {"text": text, "items": items, "coverage": merged, "dependencies": dependencies, "manifest": manifest}
+    return {"text": text, "items": items, "coverage": merged, "dependencies": dependencies, "manifest": manifest,
+            "sections": [list(section) for section in sections], "name": name, "opening": opening}
 
 
 def _gathering_action(run, prepared, items):
-    if run.get("regather"):
-        return "regather"
-    if prepared["sameKeyDelta"]:
-        return "supplement"
+    """How the selection relates to the deterministic hand-off: whole files approved or a selection."""
     evidence = [row for row in items if row["kind"] != "text" and row["status"] != "missing"]
-    uses_packet = any(row["kind"] == "file" and row["locator"] == prepared["packetPath"] for row in evidence)
-    if uses_packet:
-        return "reuse" if all(row["kind"] == "file" and row["locator"] == prepared["packetPath"] for row in evidence) else "supplement"
-    return "regather"
+    whole = {prepared.get("packetPath"), prepared.get("changesPath")} - {None}
+    if evidence and all(row["kind"] == "file" and row["locator"] in whole for row in evidence):
+        return "approve"
+    return "delta-select" if prepared.get("delta") else "select"
 
 
 def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known):
@@ -649,22 +634,20 @@ def _existing_inputs(run: dict) -> dict:
         raise ResearchError("Collect-existing research needs this cycle's recorded seat, socket and manifest identities.", **known)
     scratch = pack.host_path(str(run["scratch"]))
     inputs = dict(run.get("gathererInputs") or {})
-    delta = inputs.get("sameKeyDelta", _same_key_delta(run))
-    packet = scratch / "previous-gathering.txt"
-    return {"sameKeyDelta": delta, "changedHint": inputs.get("changedHint", False),
-            "baselinePath": inputs.get("baselinePath") or str(scratch / ("prepared-delta.txt" if delta else "selected-baseline.txt")),
-            "packetPath": inputs.get("packetPath") or (str(packet) if packet.is_file() and not run.get("regather") else None),
+    packet = str(scratch / "deterministic-packet.txt")
+    return {"delta": inputs.get("delta", run.get("kind") == "delta"), "baselinePath": inputs.get("baselinePath") or packet,
+            "packetPath": inputs.get("packetPath") or packet, "changesPath": inputs.get("changesPath"),
             **inputs, "manifestPath": str(pack.host_path(str(known["manifestPath"]))),
             "logPath": str(pack.host_path(str(run.get("logPath") or inputs.get("logPath") or scratch / "gatherer.log")))}
 
 
 # @beacon[
 #   id=oc-view-research@gather_research,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or explicitly recollects one visible programless quick research seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT) then returns its rendered manifest, native usage and investigator provenance without writing an account.,
+#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT) for a full or delta selection, then returns its rendered manifest, native usage and investigator provenance without writing an account.,
 # ]
-async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, progress=None) -> dict:
+async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None) -> dict:
     """Gather selected actual bodies for oc_view_run's existing render/write tail.
 
     Only the gatherer child socket is captured here. Account cache, sealed
@@ -677,7 +660,7 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
     A Grok start that refuses before a session exists falls back once to GLM.
     """
     resuming = run.get("resumeGatherer") is True
-    prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, packet=packet)
+    prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, base=base)
     recovery = {key: prepared[key] for key in ("manifestPath", "logPath", "baselinePath", "packetPath")}
     recovery.update(runId=run["runId"], result=run.get("result"), resumeGatherer=resuming,
                     sessionId=run["sessionId"] if resuming else None,
@@ -692,7 +675,8 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
             socket, sid = run["gathererSocket"], run["sessionId"]
         else:
             reply = await wf.call("anchor", "point.capture", {
-                "parent_handle": run["result"], "name": "🔬 Boom research · " + str(run.get("title") or "program"),
+                "parent_handle": run.get("gathererParent") or run["result"],
+                "name": "🔬 Boom research · " + str(run.get("title") or "program"),
                 "content": prepared["prompt"], "ap_id": "auto"})
             captured = json.loads(reply) if isinstance(reply, str) else reply
             socket = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
@@ -755,3 +739,55 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
     finally:
         if owned is not None and wf is not None:
             await owned.__aexit__(None, None, None)
+
+
+# @beacon[
+#   id=oc-view-research@trim_research,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The ceiling guard's one trim-to-N turn: a child socket under the gatherer's socket with per-item rendered sizes, a follow-up to the same seat, then the re-rendered manifest; any failure raises so the owner drops oldest-first instead.,
+# ]
+async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
+    """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence."""
+    sid, socket, manifest = run.get("sessionId"), run.get("gathererSocket"), run.get("manifestPath")
+    if not (sid and socket and manifest and wf is not None):
+        raise ResearchError("The trim turn needs the gatherer's recorded seat, socket, manifest and a source connection.")
+    log_path = str(pack.host_path(str(run.get("logPath") or Path(str(run["scratch"])) / "gatherer.log")))
+    sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
+             for row in bundle.get("items") or [] if row.get("status") != "missing"]
+    content = "\n\n".join([
+        "Trim your boom selection: the same task and the same manifest file.",
+        f"Your manifest {manifest} rendered {len(bundle.get('text') or ''):,} characters, which with the writer's frame "
+        f"is over its ceiling. Rewrite that manifest so it renders to at most {target_characters:,} characters: drop or "
+        "window the least necessary items and keep the most important evidence. Select, never answer.",
+        "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
+        "Then put a one-line receipt under ## Result in this socket."])
+    try:
+        reply = await wf.call("anchor", "point.capture", {
+            "parent_handle": socket, "name": "✂️ Boom trim · " + str(run.get("title") or "program"),
+            "content": content, "ap_id": "auto"})
+        captured = json.loads(reply) if isinstance(reply, str) else reply
+        child = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
+        if not child:
+            raise ResearchError("The trim socket capture returned no AP-ID.")
+        await _notify(progress, phase="gathering", trimSocket=child)
+        args = SimpleNamespace(sid=sid, socket=child, model=None, variant=None, extend=False, check_only=False,
+                               force=False, window=None, land_by=None, no_wait=True, timeout=WAIT_SECONDS)
+        code = await asyncio.to_thread(_quiet_call, log_path, seat.cmd_resume, args)
+        if code:
+            raise ResearchError(f"The gatherer did not take the trim turn (resume exit {code}).")
+        while True:
+            code = await asyncio.to_thread(_quiet_call, log_path, seat.wait_any, sid, WAIT_SECONDS)
+            if code != 2:
+                break
+        if code != 0:
+            raise ResearchError(f"The trim turn could not be collected (native wait exit {code}).")
+        text = pack.host_path(str(manifest)).read_text(encoding="utf-8")
+    except ResearchError:
+        raise
+    except (SystemExit, Exception) as error:
+        raise ResearchError(f"The trim turn failed: {error}") from error
+    coverage = (bundle.get("coverage") or {}).get("deterministic", bundle.get("coverage"))
+    rendered = await render_manifest(text, wf=wf, name=str(run.get("title") or "Boom research"), coverage=coverage)
+    rendered["trimmed"] = True
+    return rendered

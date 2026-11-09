@@ -40,7 +40,7 @@ def account(*, at=NOW - vc.HOUR, hint=None, mode="summary", configuration=None, 
 
 
 def save_account(cache, *, hint=None, mode="summary", **kwargs):
-    key = vc.account_key(cache.program_uuid, hint, mode)
+    key = vc.account_key(cache.program_uuid, hint)
     cache.save_entry(key, account(hint=hint, mode=mode, **kwargs))
     return key
 
@@ -76,20 +76,28 @@ def idle_program(cache):
 def test_exact_unicode_hint_identity_and_fixed_utf8_key():
     hint = '  Why\nNow: unchanged\u2028\u2029 café 雪 "quoted"  '
     assert vc.effective_hint(hint) == hint
-    expected = hashlib.sha256(json.dumps([PROGRAM, hint, "research"], ensure_ascii=False,
+    expected = hashlib.sha256(json.dumps([PROGRAM, hint], ensure_ascii=False,
                                          separators=(",", ":")).encode("utf-8")).hexdigest()
-    assert vc.account_key(PROGRAM, hint, "research") == expected
+    assert vc.account_key(PROGRAM, hint) == expected
     assert len(expected) == 64
-    assert vc.account_key(PROGRAM, hint, "research") != vc.account_key(PROGRAM, hint.strip(), "research")
-    assert vc.account_key(PROGRAM, hint, "research") != vc.account_key(PROGRAM, hint, "summary")
-    assert vc.account_key(PROGRAM, "Question", "summary") != vc.account_key(PROGRAM, "question", "summary")
-    assert vc.account_key(PROGRAM, "a b", "summary") != vc.account_key(PROGRAM, "a  b", "summary")
+    assert vc.account_key(PROGRAM, hint) != vc.account_key(PROGRAM, hint.strip())
+    assert vc.account_key(PROGRAM, "Question") != vc.account_key(PROGRAM, "question")
+    assert vc.account_key(PROGRAM, "a b") != vc.account_key(PROGRAM, "a  b")
+
+
+def test_hint_forms_normalize_to_one_key():
+    """--hint, --hint-file PATH and --hint-file - (a heredoc, possibly with Windows line endings) make one key."""
+    inline = "What needs my decision?\nAnd why?"
+    for variant in (inline + "\n", inline + "\r\n", inline + "\n\n", "What needs my decision?\r\nAnd why?\r\n"):
+        assert vc.normalize_hint(variant) == inline
+        assert vc.account_key(PROGRAM, variant) == vc.account_key(PROGRAM, inline)
+    assert vc.normalize_hint("  spaced  ") == "  spaced  "
 
 
 @pytest.mark.parametrize("hint", [None, "", " \t\n\r", "\u2028\u2029"])
 def test_effectively_unhinted_keys_share_identity(hint):
     assert vc.effective_hint(hint) is None
-    assert vc.account_key(PROGRAM, hint, "summary") == vc.account_key(PROGRAM, None, "summary")
+    assert vc.account_key(PROGRAM, hint) == vc.account_key(PROGRAM, None)
 
 
 def test_default_roots_and_account_path(monkeypatch, tmp_path):
@@ -113,13 +121,13 @@ def test_requested_account_beats_newer_fallback_and_keeps_writer_provenance(cach
     assert entry["account"]["at"] == NOW - 600
     assert vc.choose_action(entry, CONFIG, now=NOW)["kind"] == "focus"
     # Writer properties are compatibility/provenance, not logical key inputs.
-    assert requested == vc.account_key(PROGRAM, "My question", "research")
+    assert requested == vc.account_key(PROGRAM, "My question")
 
 
-def test_unhinted_ordinary_fallback_beats_newer_research_and_cold_failed_entry(cache):
+def test_unhinted_standing_fallback_beats_newer_question_and_cold_failed_entry(cache):
     ordinary = save_account(cache, at=NOW - 10_000)
     save_account(cache, hint="Another question", mode="research", at=NOW)
-    requested = vc.account_key(PROGRAM, "New question", "research")
+    requested = vc.account_key(PROGRAM, "New question")
     cache.save_entry(requested, {"hint": "New question", "mode": "research",
                                  "attempt": {"state": "failed", "at": NOW}})
     key, entry = cache.display(requested)
@@ -131,7 +139,7 @@ def test_unhinted_ordinary_fallback_beats_newer_research_and_cold_failed_entry(c
 def test_newest_usable_other_fallback_keeps_actual_focus_label(cache):
     save_account(cache, hint="Old question", mode="research", at=NOW - 100)
     newest = save_account(cache, hint="Newer question", mode="research", at=NOW)
-    empty = vc.account_key(PROGRAM, None, "summary")
+    empty = vc.account_key(PROGRAM, None)
     cache.save_entry(empty, {"hint": None, "mode": "summary", "account": {"status": "ready", "text": " \n"}})
     key, entry = cache.display("missing")
     assert key == newest and entry["hint"] == "Newer question" and entry["mode"] == "research"
@@ -379,22 +387,60 @@ def test_full_age_only_selects_full_for_due_new_program_material(last_full, kind
                             {"changed": True}, now=NOW)["kind"] is None
 
 
-@pytest.mark.parametrize("tokens,kind", [(500, "full"), (32_000, "full"), (32_001, "delta")])
-def test_small_due_full_can_reuse_and_supplement(tokens, kind):
-    result = vc.choose_action(account(), CONFIG, {"changed": True, "estimatedTokens": tokens}, now=NOW)
-    assert result["kind"] == kind and not result["regather"]
+def test_standing_fallback_takes_the_newest_unhinted_account_of_any_earlier_mode(cache):
+    # Earlier boom versions keyed the mode; their entries stay readable as fallbacks.
+    legacy = hashlib.sha256(json.dumps([PROGRAM, None, "research"], separators=(",", ":")).encode()).hexdigest()
+    cache.save_entry(legacy, account(mode="research", at=NOW - 10))
+    save_account(cache, at=NOW - 500)
+    save_account(cache, hint="A question", at=NOW)
+    key, entry = cache.display(vc.account_key(PROGRAM, "Another question"))
+    assert key == legacy and entry["hint"] is None and entry["mode"] == "research"
 
 
-def test_small_estimate_falls_back_to_entry_and_drift_still_regathers():
-    assert vc.choose_action(account(estimatedTokens=1000), CONFIG, {"changed": True}, now=NOW)["kind"] == "full"
-    result = vc.choose_action(account(deltaCount=3, estimatedTokens=1000), CONFIG, {"changed": True}, now=NOW)
-    assert result["kind"] == "full" and result["regather"]
+def test_question_built_on_the_standing_account_has_no_own_delta_count():
+    entry = account(deltaCount=5, lastFullAt=NOW - 3 * vc.DAY, builtOnStanding=True)
+    result = vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)
+    assert result["kind"] == "delta" and not result["regather"]
 
 
-@pytest.mark.parametrize("delta,kind", [(99_999, "delta"), (100_000, "full"), (150_000, "full")])
-def test_uneconomic_delta_uses_full_without_invented_ratio(delta, kind):
-    result = vc.choose_action(account(), CONFIG, {"changed": True, "deltaTokens": delta}, now=NOW)
-    assert result["kind"] == kind and not result["regather"]
+def base(**extra):
+    return account(**{"at": NOW - 600, "lastFullAt": NOW - 600, "deltaCount": 0, **extra})
+
+
+@pytest.mark.parametrize("estimated", [1_000, 100_000, vc.BUDGET_TOKENS])
+def test_under_budget_every_build_is_a_full_direct_rebuild(estimated):
+    for kind in ("delta", "focus", "full"):
+        plan = vc.plan_build({"kind": kind}, estimated=estimated, base=base(), configuration=CONFIG,
+                             changes_estimated=10, now=NOW)
+        assert (plan["route"], plan["kind"], plan["overBudget"]) == ("direct", "full", False)
+
+
+def test_over_budget_due_update_is_a_gathered_delta_on_a_fresh_base():
+    plan = vc.plan_build({"kind": "delta"}, estimated=vc.BUDGET_TOKENS + 1, base=base(), configuration=CONFIG,
+                         changes_estimated=40_000, now=NOW)
+    assert (plan["route"], plan["kind"]) == ("gathered", "delta")
+    forced = vc.plan_build({"kind": "focus"}, estimated=5_000, base=base(), configuration=CONFIG, forced=True,
+                           changes_estimated=1_000, now=NOW)
+    assert (forced["route"], forced["kind"]) == ("gathered", "delta") and "--research" in forced["reason"]
+
+
+@pytest.mark.parametrize("why,kwargs", [
+    ("no base", {"base": {}}),
+    ("three deltas", {"base": base(deltaCount=3)}),
+    ("a day", {"base": account(at=NOW - 600, lastFullAt=NOW - vc.DAY, deltaCount=1)}),
+    ("another writer", {"base": base(configuration={**CONFIG, "effort": "medium"})}),
+    ("changes over budget", {"changes_estimated": vc.BUDGET_TOKENS + 1}),
+    ("changes unmeasured", {"changes_estimated": None}),
+    ("owed full", {"action": {"kind": "full", "regather": True, "reason": "Explicit refresh."}}),
+])
+def test_over_budget_full_rebuild_is_owed(why, kwargs):
+    params = {"action": {"kind": "delta"}, "base": base(), "changes_estimated": 10_000, **kwargs}
+    plan = vc.plan_build(params.pop("action"), estimated=900_000, configuration=CONFIG, now=NOW, **params)
+    assert (plan["route"], plan["kind"]) == ("gathered", "full"), why
+
+
+def test_opus_estimate_is_characters_over_two_point_two():
+    assert vc.opus_tokens("x" * 2200) == 1000 and vc.opus_tokens(3_552_238) == 1_614_654
 
 
 def test_access_to_program_b_globally_cleans_abandoned_a_and_protects_fallback(cache):
