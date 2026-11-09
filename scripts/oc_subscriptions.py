@@ -186,6 +186,8 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return [], False
+    except UnicodeDecodeError:
+        raise RegistryError(f"{path}: not UTF-8 text") from None
     except OSError as exc:
         raise RegistryError(f"{path}: cannot read registry ({type(exc).__name__})") from None
     try:
@@ -348,9 +350,9 @@ def _merge(file_accounts: list[Account], path: Path, source: str, error: str | N
     return Registry(merged, source, str(path), error, notes)
 
 
-def _current_registry(path: str | None = None) -> Registry:
+def _current_registry(path: str | None = None, ctx: Context | None = None) -> Registry:
     where = registry_path(path)
-    ctx = Context()
+    ctx = ctx or Context()
     try:
         file_accounts, exists = _validate_file(where)
     except RegistryError as exc:
@@ -492,9 +494,7 @@ def _slug(value: Any) -> str:
     return (slug or "main")[:32].strip("-") or "main"
 
 
-def unreferenced_credentials() -> list[dict]:
-    registry = _current_registry()
-    ctx = Context()
+def _unreferenced_credentials(registry: Registry, ctx: Context) -> list[dict]:
     try:
         integrations = ctx.integrations()
     except Exception:  # noqa: BLE001
@@ -532,6 +532,10 @@ def unreferenced_credentials() -> list[dict]:
                            "id": credential["id"], "label": credential.get("label"),
                            "entry": json.dumps(entry, ensure_ascii=False, separators=(",", ":"))})
     return result
+
+
+def unreferenced_credentials() -> list[dict]:
+    return _unreferenced_credentials(_current_registry(), Context())
 
 
 def _number(value: Any) -> bool:
@@ -654,7 +658,9 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
     if provider == "claude":
         extra = (raw or {}).get("extra_usage") if isinstance(raw, dict) else None
         enabled = isinstance(extra, dict) and extra.get("is_enabled") is True and extra.get("spend_limit_reached") is not True
-        at_limit = "unknown" if not isinstance(extra, dict) else "extra_usage" if enabled else "stop"
+        at_limit = ("unknown" if not isinstance(extra, dict) or
+                    (isinstance(raw, dict) and raw.get("ok") is True and extra.get("is_enabled") is None)
+                    else "extra_usage" if enabled else "stop")
         return {**common, "quota_kind": "both", "renew": "background", "switch_modes": ["new_work", "migrate"],
                 "running_account_semantics": "keep_login", "switch_spends_quota": False,
                 "at_limit": at_limit, "model_families": ["anthropic/"]}
@@ -811,9 +817,12 @@ def _claude_balances(raw: dict) -> list[dict]:
 # ]
 def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
     transformed = dict(raw)
+    error_text = str(raw.get("error") or "").lower()
+    not_enrolled = "not enrolled" in error_text or "no usable enrolled native login" in error_text
     if raw.get("status") == "disabled":
         status = "disabled"
-    elif raw.get("needs_login") is True or (raw.get("local_auth_error") is True and raw.get("needs_login") is not False):
+    elif (raw.get("needs_login") is True or not_enrolled or
+          (raw.get("local_auth_error") is True and raw.get("needs_login") is not False)):
         status = "auth_needed"
     elif raw.get("rate_limited") is True:
         status = "rate_limited"
@@ -948,11 +957,24 @@ def normalize_chatgpt(account: Account, raw: dict, ctx: Context) -> dict:
 
 def _read_claude_raw(account: Account, options: ReadOptions, ctx: Context) -> dict:
     import oc_usage
-    raw, frame = oc_usage.account_usage(account.label, now=ctx.now, force=options.force,
-                                        renew=options.renew == "deliberate")
+    raw, frame, resolved = oc_usage.account_usage(account.label, force=options.force,
+                                                  renew=options.renew == "deliberate", return_account=True)
     raw = dict(raw)
     if frame:
         raw["_frame_line"] = frame
+    if options.renew == "auto" and resolved is not None:
+        renewal = oc_usage.trigger_claude_renewal(resolved, raw)
+        if renewal and renewal.get("status") in {"started", "in_flight"}:
+            raw["refresh_triggered"] = True
+            raw["retry_at"] = renewal["retry_at"]
+            if not raw.get("windows"):
+                raw.update(status="refresh_triggered", error=oc_usage.CLAUDE_RENEWAL_MESSAGE,
+                           message=oc_usage.CLAUDE_RENEWAL_MESSAGE)
+            else:
+                raw["note"] = "Claude login renewal is in flight."
+        elif renewal and renewal.get("status") == "failed":
+            raw["renewal_error"] = renewal["error"]
+            raw["note"] = renewal["error"]
     return raw
 
 
@@ -971,12 +993,28 @@ def _context_get(ctx: Context) -> Callable[..., Any]:
 def _read_chatgpt_raw(account: Account, options: ReadOptions, ctx: Context) -> dict:
     import oc_usage
     return oc_usage.chatgpt_account_usage(None if account.label == "default" else account.label,
-                                          now=ctx.now, force_refresh=options.force, get=_context_get(ctx))
+                                          force_refresh=options.force, get=_context_get(ctx))
 
 
-def _read_unavailable(account: Account, options: ReadOptions, ctx: Context) -> dict:
-    return {"ok": False, "status": "unavailable", "error": "reader wired in unit 5",
-            "windows": [], "balances": [], "banked_resets": None, "models": None, "notes": []}
+def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Context) -> dict:
+    """Call the existing reader by saved credential id; never by the display label."""
+    import oc_usage
+    credential_id = account.credentials[0].get("id")
+    if provider == "kimi":
+        return oc_usage.oc_usage_kimi.kimi_usage(credential_id=credential_id, force=options.force)
+    if provider == "zai":
+        return oc_usage.oc_usage_zai.zai_usage(credential_id=credential_id, force=options.force)
+    if provider == "grok":
+        return oc_usage.oc_usage_grok.grok_usage(credential_id=credential_id, force=options.force)
+    if provider == "openrouter":
+        return oc_usage.oc_usage_openrouter.openrouter_usage(
+            credential_id=credential_id, force=options.force,
+            warn_below_usd=account.settings["warn_below_usd"])
+    raise RegistryError(f"unknown provider {provider!r}")
+
+
+def _new_reader(provider: str) -> Callable[[Account, ReadOptions, Context], dict]:
+    return lambda account, options, ctx: _read_new_raw(provider, account, options, ctx)
 
 
 def _claude_capabilities(account: Account, raw: dict | None) -> dict:
@@ -1007,7 +1045,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 #   id=oc-subscriptions@ADAPTERS,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The six built-in provider adapters in display order; Claude and ChatGPT wrap today's readers, while the other four leave explicit unit-5 reader stubs.,
+#   comment=The six built-in provider adapters in display order; each wraps its existing reader by account, with saved credential ids and OpenRouter's warning setting passed through.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
@@ -1015,18 +1053,22 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("chatgpt", "ChatGPT plan", "enrolled", None, {}, "chatgpt", _discover_chatgpt, _active_chatgpt,
             _read_chatgpt_raw, normalize_chatgpt, _chatgpt_capabilities),
     Adapter("kimi", "Kimi Code", "opencode", "kimi-code-plan-global", {"region": "global"}, "kimi",
-            _new_discover("kimi"), _new_active("kimi"), _read_unavailable, _new_normalize, _new_capabilities("kimi")),
+            _new_discover("kimi"), _new_active("kimi"), _new_reader("kimi"), _new_normalize, _new_capabilities("kimi")),
     Adapter("zai", "Z.AI GLM Coding Plan", "opencode", "zai-coding-plan", {}, "zai",
-            _new_discover("zai"), _new_active("zai"), _read_unavailable, _new_normalize, _new_capabilities("zai")),
+            _new_discover("zai"), _new_active("zai"), _new_reader("zai"), _new_normalize, _new_capabilities("zai")),
     Adapter("grok", "Grok", "opencode", "xai", {}, "grok",
-            _new_discover("grok"), _new_active("grok"), _read_unavailable, _new_normalize, _new_capabilities("grok")),
+            _new_discover("grok"), _new_active("grok"), _new_reader("grok"), _new_normalize, _new_capabilities("grok")),
     Adapter("openrouter", "OpenRouter", "opencode", "openrouter", {"warn_below_usd": 50}, "openrouter",
-            _new_discover("openrouter"), _new_active("openrouter"), _read_unavailable, _new_normalize,
+            _new_discover("openrouter"), _new_active("openrouter"), _new_reader("openrouter"), _new_normalize,
             _new_capabilities("openrouter")),
 )}
 
 
-def _read_usage_account(item: Account, options: ReadOptions, ctx: Context) -> dict:
+_NO_RAW = object()
+
+
+def _read_usage_account(item: Account, options: ReadOptions, ctx: Context, raw: Any = _NO_RAW,
+                        raw_readings: dict[str, dict] | None = None) -> dict:
     adapter = ADAPTERS[item.provider]
     try:
         active = adapter.active([item], ctx).get(item.id)
@@ -1034,12 +1076,14 @@ def _read_usage_account(item: Account, options: ReadOptions, ctx: Context) -> di
         active = None
     if not item.enabled:
         raw = {"status": "disabled", "windows": [], "balances": [], "notes": []}
-    else:
+    elif raw is _NO_RAW:
         try:
             raw = adapter.read_raw(item, options, ctx)
         except Exception as exc:  # noqa: BLE001 - exception text may contain a response body or secret
             raw = {"status": "unavailable", "error": f"{item.provider} reader failed ({type(exc).__name__})",
                    "windows": [], "balances": []}
+    if raw_readings is not None:
+        raw_readings[item.id] = raw
     try:
         reading = adapter.normalize(item, raw, ctx)
     except Exception as exc:  # noqa: BLE001
@@ -1048,6 +1092,34 @@ def _read_usage_account(item: Account, options: ReadOptions, ctx: Context) -> di
     reading["account"]["active"] = active
     reading["capabilities"] = adapter.capabilities(item, raw)
     return reading
+
+
+def _read_selected(registry: Registry, provider: str | None = None, *, providers: Any = None,
+                   force: bool = False, renew: str = "auto", ctx: Context | None = None,
+                   raw_readings: dict[str, dict] | None = None) -> list[dict]:
+    """Read a registry selection, reusing any caller-supplied raw readings by account id."""
+    if provider is not None and provider not in ADAPTERS:
+        raise RegistryError(f"unknown provider {provider!r}; built-in: {', '.join(PROVIDERS)}")
+    if renew not in RENEW_VALUES:
+        raise RegistryError(f"renew must be one of {', '.join(sorted(RENEW_VALUES))}")
+    wanted = set(providers) if providers is not None else None
+    selected = [a for a in registry.accounts
+                if (provider is None or a.provider == provider) and (wanted is None or a.provider in wanted)]
+    ctx = ctx or Context()
+    groups = [[a for a in selected if a.provider == name] for name in PROVIDERS]
+    groups = [group for group in groups if group]
+    options = ReadOptions(force=force, renew=renew)
+
+    def read_group(group: list[Account]) -> list[dict]:
+        return [_read_usage_account(item, options, ctx, raw_readings.get(item.id, _NO_RAW)
+                                    if raw_readings is not None else _NO_RAW, raw_readings)
+                for item in group]
+
+    if len(groups) < 2:
+        return read_group(groups[0]) if groups else []
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        readings = list(pool.map(read_group, groups))
+    return [reading for group in readings for reading in group]
 
 
 # @beacon[
@@ -1071,25 +1143,7 @@ def read_usage(ref: str, *, force: bool = False, renew: str = "auto") -> dict:
 #   comment=Read every selected account with providers concurrent and each provider's accounts sequential, sharing one per-call Context and fixed output order.,
 # ]
 def read_all(provider: str | None = None, *, force: bool = False, renew: str = "auto") -> list[dict]:
-    if provider is not None and provider not in ADAPTERS:
-        raise RegistryError(f"unknown provider {provider!r}; built-in: {', '.join(PROVIDERS)}")
-    if renew not in RENEW_VALUES:
-        raise RegistryError(f"renew must be one of {', '.join(sorted(RENEW_VALUES))}")
-    registry = _current_registry()
-    selected = [a for a in registry.accounts if provider is None or a.provider == provider]
-    ctx = Context()
-    groups = [[a for a in selected if a.provider == name] for name in PROVIDERS]
-    groups = [group for group in groups if group]
-    options = ReadOptions(force=force, renew=renew)
-
-    def read_group(group: list[Account]) -> list[dict]:
-        return [_read_usage_account(item, options, ctx) for item in group]
-
-    if len(groups) < 2:
-        return read_group(groups[0]) if groups else []
-    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        readings = list(pool.map(read_group, groups))
-    return [reading for group in readings for reading in group]
+    return _read_selected(_current_registry(), provider, force=force, renew=renew)
 
 
 def renew(ref: str) -> dict:
@@ -1104,16 +1158,38 @@ def renew(ref: str) -> dict:
 
 
 # =============================================================================
-# UNIT 5 / P7 · SNAPSHOT SECTION — P7 replaces this self-contained stub only.
+# UNIT 5 / P7 · SNAPSHOT SECTION — one normalized view for agents and the watch.
 # =============================================================================
+def _snapshot_from_readings(registry: Registry, readings: list[dict], generated_at: float,
+                            provider: str | None = None) -> dict:
+    """Project already-read normalized accounts into the public snapshot envelope."""
+    providers = []
+    for name in PROVIDERS:
+        if provider is not None and name != provider:
+            continue
+        group = [reading for reading in readings if reading.get("provider") == name]
+        active = next((reading["id"] for reading in group
+                       if isinstance(reading.get("account"), dict) and reading["account"].get("active") is True), None)
+        providers.append({"provider": name, "title": ADAPTERS[name].title,
+                          "quota_kind": _static_capabilities(name, None)["quota_kind"], "active": active,
+                          "accounts": [reading["id"] for reading in group]})
+    return {"schemaVersion": 1, "generated_at": generated_at, "registry": _registry_json(registry),
+            "providers": providers, "accounts": readings}
+
+
 # @beacon[
 #   id=oc-subscriptions@snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Unit-5 snapshot stub; the registry and normalized-reading pieces are in place, and P7 fills this separate section.,
+#   comment=Build the cache-first registry snapshot in adapter order with registry metadata, per-provider active ids and every normalized account reading.,
 # ]
 def snapshot(provider: str | None = None, *, force: bool = False) -> dict:
-    raise NotImplementedError("not built yet (unit 5)")
+    if provider is not None and provider not in ADAPTERS:
+        raise RegistryError(f"unknown provider {provider!r}; built-in: {', '.join(PROVIDERS)}")
+    registry = _current_registry()
+    ctx = Context()
+    readings = _read_selected(registry, provider, force=force, renew="never" if force else "auto", ctx=ctx)
+    return _snapshot_from_readings(registry, readings, time.time(), provider)
 # ================================== END UNIT 5 ================================
 
 
@@ -1347,16 +1423,29 @@ def _use_command(args: argparse.Namespace) -> int:
 # ================================== END UNIT 7 ================================
 
 
+# @beacon[
+#   id=oc-subscriptions@snapshot_command,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Print the normalized snapshot as exactly one JSON object; exit zero when any selected account reading is ok, otherwise one.,
+# ]
+def _snapshot_command(args: argparse.Namespace) -> int:
+    result = snapshot(provider=args.provider, force=args.refresh_only)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if any(reading.get("ok") is True for reading in result["accounts"]) else 1
+
+
 def _registry_json(registry: Registry) -> dict:
     return {"source": registry.source, "path": registry.path, "error": registry.error,
             "warnings": list(registry.warnings)}
 
 
 def _list_command(as_json: bool) -> int:
-    registry = _current_registry()
-    rows = _status_from_registry(registry, None, Context())
+    ctx = Context()
+    registry = _current_registry(ctx=ctx)
+    rows = _status_from_registry(registry, None, ctx)
     try:
-        unreferenced = unreferenced_credentials()
+        unreferenced = _unreferenced_credentials(registry, ctx)
     except Exception:  # noqa: BLE001
         unreferenced = []
     if as_json:
@@ -1440,7 +1529,7 @@ def _check_command(as_json: bool) -> int:
 #   id=oc-subscriptions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh subscriptions CLI: working list/check, a registered unit-5 snapshot stub, and unit-7 use through the existing Claude and ChatGPT engines.,
+#   comment=The oc.sh subscriptions CLI: list/check, the normalized snapshot, and use through the existing Claude and ChatGPT engines.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh subscriptions", description=__doc__.splitlines()[0])
@@ -1461,11 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return _check_command(args.json)
     if args.command == "snapshot":
-        try:
-            snapshot(provider=args.provider, force=args.refresh_only)
-        except NotImplementedError as exc:
-            print(str(exc))
-            return 2
+        return _snapshot_command(args)
     if args.command == "use":
         return _use_command(args)
     return 2

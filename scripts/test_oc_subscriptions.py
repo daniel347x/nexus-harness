@@ -427,14 +427,15 @@ def test_clean_text_redacts_secrets_paths_and_emails_but_keeps_source():
     assert subs._clean_text(subs.SOURCE["claude"]) == subs.SOURCE["claude"]
 
 
-def test_four_stub_adapters_return_unavailable_with_capabilities(tmp_path, monkeypatch):
-    rows = [document(provider)[ "accounts"][0] for provider in ("kimi", "zai", "grok", "openrouter")]
+def test_four_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
+    rows = [document(provider)["accounts"][0] for provider in ("kimi", "zai", "grok", "openrouter")]
     path = write_registry(tmp_path, {"schemaVersion": 1, "accounts": rows})
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    monkeypatch.setattr(subs, "_read_new_raw", lambda provider, account, options, ctx: {
+        "status": "ok", "ok": True, "observed_at": NOW, "windows": [], "balances": [], "notes": []})
     for provider in ("kimi", "zai", "grok", "openrouter"):
         result = subs.read_usage(f"{provider}:main")
-        assert result["status"] == "unavailable" and result["ok"] is False
-        assert result["error"] == "reader wired in unit 5"
+        assert result["status"] == "ok" and result["ok"] is True
         assert result["capabilities"]["read_usage"] is True
         assert result["capabilities"]["renew"] == "none"
         assert result["capabilities"]["switch_modes"] == []
@@ -467,6 +468,7 @@ def test_adapter_exception_is_secret_free_unavailable(tmp_path, monkeypatch):
 def test_renew_none_adds_note(tmp_path, monkeypatch):
     path = write_registry(tmp_path, document("kimi", "main"))
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    monkeypatch.setattr(subs, "_read_new_raw", lambda *args: {"status": "unavailable", "error": "offline"})
     result = subs.renew("kimi:main")
     assert result["status"] == "unavailable"
     assert result["notes"][-1] == "this provider has no deliberate renewal"
@@ -497,19 +499,32 @@ def test_check_notes_wide_mode_without_invalidating(tmp_path, monkeypatch, capsy
     assert "OK " in output
 
 
-def test_cli_snapshot_is_a_registered_stub(capsys):
-    assert subs.main(["snapshot"]) == 2
-    assert capsys.readouterr().out.strip() == "not built yet (unit 5)"
-    assert subs.main(["snapshot", "--provider", "kimi", "--refresh-only"]) == 2
-    assert capsys.readouterr().out.strip() == "not built yet (unit 5)"
+def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeypatch, capsys):
+    path = write_registry(tmp_path, document("kimi", "main"))
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    seen = []
+
+    def raw(provider, account, options, ctx):
+        seen.append((provider, options.force, options.renew))
+        return {"status": "ok", "ok": True, "observed_at": NOW, "windows": [], "balances": []}
+
+    monkeypatch.setattr(subs, "_read_new_raw", raw)
+    assert subs.main(["snapshot"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["schemaVersion"] == 1 and [a["id"] for a in output["accounts"]] == ["kimi:main"]
+    assert subs.main(["snapshot", "--provider", "kimi", "--refresh-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["providers"][0]["provider"] == "kimi"
+    assert seen == [("kimi", False, "auto"), ("kimi", True, "never")]
 
 
-def test_public_adapter_order_switch_constants_and_sections():
+def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
     assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
     assert set(subs.SWITCHES) == {"claude", "chatgpt"}
-    with pytest.raises(NotImplementedError, match="unit 5"):
-        subs.snapshot()
+    result = subs.snapshot()
+    assert result["schemaVersion"] == 1 and result["accounts"] == []
+    assert [row["provider"] for row in result["providers"]] == list(subs.ADAPTERS)
 
 
 def test_public_example_and_schema_have_no_private_labels_or_ids():
@@ -527,10 +542,13 @@ def test_no_secret_in_any_cli_output(tmp_path, monkeypatch, capsys):
     path = write_registry(tmp_path, document("kimi", "main"))
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
     monkeypatch.setattr(subs, "unreferenced_credentials", lambda: [])
+    monkeypatch.setattr(subs, "_read_new_raw", lambda *args: {
+        "status": "unavailable", "error": f"Bearer {secret}", "windows": [], "balances": []})
     assert subs.main(["list", "--json"]) == 0
     assert subs.main(["check", "--json"]) == 0
-    assert subs.main(["snapshot"]) == 2
+    assert subs.main(["snapshot"]) == 1
     assert subs.main(["use", "kimi:main"]) == 1
     output = capsys.readouterr().out
     assert secret not in output
+    assert "Bearer <redacted>" in output
     assert "/api/credential" not in output
