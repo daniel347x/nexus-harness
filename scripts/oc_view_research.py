@@ -2,8 +2,9 @@
 
 ``gather_research(run, bundle, packet=None, wf=None, progress=None)`` is the async
 adapter used by oc_view_run. It prepares host-readable inputs, captures a child
-socket below the owner's research answer AP, starts an ordinary non-Fast Sol
-quick seat, and renders its file manifest through oc_pack. It never writes an
+socket below the owner's research answer AP, starts one registered quick seat
+(default ``quick-grok47sub-high``; model and level come from that agent's file),
+and renders its file manifest through oc_pack. It never writes an
 account, publishes an answer, owns a cache, or decides whether research is due.
 The caller still supplies orientation, the prior model account, current material
 and the effective hint to the one sealed writer.
@@ -33,8 +34,11 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import re
 import shlex
+import sys
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -43,10 +47,13 @@ import oc_pack as pack
 import oc_seat as seat
 
 
-GATHERER_AGENT = "quick-sol61-high"
-GATHERER_MODEL = "openai/gpt-6.1-sol#high"
-GATHERER_EFFORT = "high"
+DEFAULT_RESEARCH_AGENT = "quick-grok47sub-high"
+RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
+# A Grok start refusal falls back here once. Never the CAST row's Sol fallback.
+GROK_START_FALLBACK = "quick-glm53sub-high"
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
+_QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
+_START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b")
 _WINDOW_KEYS = ("start_line", "end_line", "offset", "limit")
 _BODY_KEYS = {"text", "body", "note", "content", "rendered", "renderedtext", "currenttext", "account"}
 
@@ -57,6 +64,88 @@ class ResearchError(RuntimeError):
     def __init__(self, message: str, **details):
         super().__init__(message)
         self.details = details
+
+
+def _registered_quick(agent: str) -> bool:
+    return bool(_QUICK_AGENT.fullmatch(agent or "")) and (seat.REPO / "agents" / "agent" / f"{agent}.md").is_file()
+
+
+# @beacon[
+#   id=oc-view-research@research_agent_choice,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Resolves the research investigator from an explicit name, OC_VIEW_RESEARCH_AGENT or quick-grok47sub-high; an unknown name warns and uses the default, never refuses.,
+# ]
+def research_agent_choice(value=None) -> str:
+    """The investigator for this research call. A missing name is the env, then the built-in default.
+
+    An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else
+    Grok). This never raises: a headless boom must not stop because a flag was mistyped.
+    """
+    explicit = (value or "").strip() if value is not None else ""
+    env = (os.environ.get(RESEARCH_AGENT_ENV) or "").strip()
+    if explicit:
+        if _registered_quick(explicit):
+            return explicit
+        fallback = env if _registered_quick(env) else DEFAULT_RESEARCH_AGENT
+        print(f"⚠️  research agent {explicit!r} is not a registered quick agent; using {fallback}", file=sys.stderr)
+        return fallback
+    if env and _registered_quick(env):
+        return env
+    if env:
+        print(f"⚠️  research agent {env!r} is not a registered quick agent; using {DEFAULT_RESEARCH_AGENT}",
+              file=sys.stderr)
+    return DEFAULT_RESEARCH_AGENT
+
+
+def research_launch(agent: str) -> dict:
+    """Model and level from the agent file, the same pins ``start_quick`` would derive. No second table."""
+    model = seat.agent_model(agent)
+    variant = seat.agent_variant(agent)
+    return {"agent": agent, "model": f"{model}#{variant}" if variant else model, "variant": variant}
+
+
+def _grok_launch(launch: dict) -> bool:
+    model = str(launch.get("model") or "")
+    return model.startswith("xai/") or "grok" in str(launch.get("agent") or "")
+
+
+def _start_refusal(error) -> bool:
+    """A refusal visible on the start call itself: quota 429/402, a 5xx, or OpenCode unreachable."""
+    if isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError)):
+        return True
+    return bool(_START_REFUSAL.search(str(error)))
+
+
+def _model_text(value) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.split("#", 1)[0]
+    if isinstance(value, dict) and value.get("providerID") and value.get("id"):
+        return f"{value['providerID']}/{value['id']}"
+    return None
+
+
+def investigator_of(launch: dict, usage=None) -> dict:
+    """The seat that actually started, preferring the session's own model when usage recorded one."""
+    gatherer = (usage or {}).get("gatherer") if isinstance(usage, dict) else None
+    gatherer = gatherer if isinstance(gatherer, dict) else {}
+    return {"agent": launch.get("agent"),
+            "model": _model_text(gatherer.get("model")) or _model_text(launch.get("model")),
+            "effort": gatherer.get("effort") or launch.get("variant"),
+            "requested": launch.get("requested") or launch.get("agent"),
+            "fallback": bool(launch.get("fallback"))}
+
+
+def investigator_line(info) -> str | None:
+    """One provenance sentence naming the investigator's actual model, or None when research did not run."""
+    if not isinstance(info, dict) or not (info.get("model") or info.get("agent")):
+        return None
+    model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
+    pinned = f"{model}:{effort}" if model and effort else (model or agent)
+    who = f"{pinned} ({agent})" if agent and pinned != agent else pinned
+    if info.get("fallback") and info.get("requested") and info.get("requested") != agent:
+        return f"Investigated by {who}; {info['requested']} refused at start, fell back once"
+    return f"Investigated by {who}"
 
 
 def _json(value) -> str:
@@ -239,7 +328,7 @@ class _SeatLog:
         self.stream.flush()
         self.pending += text
         for line in self.pending.splitlines():
-            match = re.match(r"^⚡ QUICK WORKER (ses_[A-Za-z0-9_]+)\s", line)
+            match = re.match(r"^⚡ QUICK WORKER ((?:ses_|cc-)[A-Za-z0-9_-]+)\s", line)
             if match and not self.seen:
                 self.seen = True
                 self.allocated(match.group(1))
@@ -524,6 +613,35 @@ def _gathering_action(run, prepared, items):
     return "regather"
 
 
+def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known):
+    """Start the chosen seat. A Grok refusal before any session id falls back once to GLM, never to GPT."""
+    requested = agent
+    launch = research_launch(agent)
+    try:
+        sid = _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated)
+    except (SystemExit, Exception) as error:
+        if session_known() or not _grok_launch(launch) or not _start_refusal(error) or not _registered_quick(GROK_START_FALLBACK):
+            raise
+        print(f"⚠️  {requested} refused at start ({error}); falling back once to {GROK_START_FALLBACK}, not to GPT",
+              file=sys.stderr)
+        launch = research_launch(GROK_START_FALLBACK)
+        try:
+            sid = _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated)
+        except (SystemExit, Exception) as fallback_error:
+            raise SystemExit(f"{requested} refused at start ({error}); fallback {GROK_START_FALLBACK} also failed: "
+                             f"{fallback_error}") from fallback_error
+        launch["fallback"] = True
+    launch["requested"] = requested
+    launch.setdefault("fallback", False)
+    return sid, launch
+
+
+def _start_one(launch, *, socket, title, log_path, allocated):
+    return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
+                       model=launch["model"], variant=launch["variant"], program=None, parent_seat=None,
+                       lookup_conductor=False, map_handles=[], title=title)
+
+
 def _existing_inputs(run: dict) -> dict:
     """Adopt only the owner's explicit same-cycle collect request, never infer it."""
     known = {key: run.get(key) for key in ("sessionId", "gathererSocket", "manifestPath")}
@@ -544,7 +662,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Starts or explicitly recollects one visible programless ordinary Sol research seat then returns its rendered manifest and native usage to the common Boom run owner without writing an account.,
+#   comment=Starts or explicitly recollects one visible programless quick research seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT) then returns its rendered manifest, native usage and investigator provenance without writing an account.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, progress=None) -> dict:
     """Gather selected actual bodies for oc_view_run's existing render/write tail.
@@ -554,6 +672,9 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
     A missing manifest after a stopped gatherer is a failure, never approval.
     Explicit resumeGatherer collects the same recorded seat and leaves all input
     files unchanged. A stale sessionId alone never implies a resume or a new run.
+    The investigator is ``run['researchAgent']`` when the caller resolved one, else
+    the flag/env/default choice. Its model and level come from the agent file.
+    A Grok start that refuses before a session exists falls back once to GLM.
     """
     resuming = run.get("resumeGatherer") is True
     prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, packet=packet)
@@ -587,12 +708,14 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
             recovery["sessionId"] = sid
             asyncio.run_coroutine_threadsafe(_notify(progress, sessionId=sid, phase="gathering"), loop).result()
 
+        launch = None
         if not resuming:
-            sid = await asyncio.to_thread(_quiet_call, prepared["logPath"], seat.start_quick,
-                                          allocated=allocated, agent=GATHERER_AGENT, socket=socket,
-                                          model=GATHERER_MODEL, variant=GATHERER_EFFORT,
-                                          program=None, parent_seat=None, lookup_conductor=False, map_handles=[],
-                                          title="Boom research · " + str(run.get("title") or "program"))
+            sid, launch = await asyncio.to_thread(
+                _launch_gatherer, research_agent_choice(run.get("researchAgent")), socket=socket,
+                title="Boom research · " + str(run.get("title") or "program"), log_path=prepared["logPath"],
+                allocated=allocated, session_known=lambda: recovery.get("sessionId"))
+            recovery["investigator"] = investigator_of(launch)
+            await _notify(progress, investigator=recovery["investigator"])
         if recovery["sessionId"] != sid:
             recovery["sessionId"] = sid
             await _notify(progress, sessionId=sid, phase="gathering")
@@ -601,6 +724,8 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
             if code != 2:
                 break
         usage = await asyncio.to_thread(_quiet_call, prepared["logPath"], _collect_native_usage, sid)
+        if launch:
+            recovery["investigator"] = investigator_of(launch, usage)
         if code != 0:
             raise ResearchError(f"Research gatherer could not be collected (native wait exit {code}); its known seat is retained.",
                                 nativeWaitExit=code)
@@ -608,13 +733,15 @@ async def gather_research(run: dict, bundle: dict, *, packet=None, wf=None, prog
         if not manifest_file.is_file() or not manifest_file.read_text(encoding="utf-8").strip():
             raise ResearchError("Research gatherer stopped without a nonempty manifest file; no source approval was invented.")
         manifest = manifest_file.read_text(encoding="utf-8")
-        await _notify(progress, phase="rendering", sessionId=sid, usage=usage)
+        await _notify(progress, phase="rendering", sessionId=sid, usage=usage,
+                      investigator=recovery.get("investigator"))
         rendered = await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
                                          coverage=bundle.get("coverage"))
         action = _gathering_action(run, prepared, rendered["items"])
         await _notify(progress, phase="rendering", gatheringAction=action)
         rendered.update(usage=usage, sessionId=sid, gathererSocket=socket,
-                        gatheringAction=action, artifacts=recovery)
+                        gatheringAction=action, artifacts=recovery,
+                        investigator=recovery.get("investigator"))
         return rendered
     except (SystemExit, Exception) as error:
         if recovery["sessionId"] and usage["gatherer"].get("sessionId") is None:

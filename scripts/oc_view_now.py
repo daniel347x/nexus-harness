@@ -827,7 +827,8 @@ async def build_now(args) -> NowSnapshot:
         summaries = await asyncio.to_thread(summarize_rows, targets, window, model=getattr(args, "summary_model", None), records=records,
                                            structured=True, hint=getattr(args, "hint", None),
                                            research=getattr(args, "research", False), refresh=getattr(args, "refresh", False),
-                                           json_mode=getattr(args, "json", False))
+                                           json_mode=getattr(args, "json", False),
+                                           research_agent=getattr(args, "research_agent", None))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))

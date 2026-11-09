@@ -255,7 +255,9 @@ waves are named by what they mean. Newer reports, decisions and messages, and th
 Curation/dispositions, take precedence over stale card/state/status cells. Implemented, tested, reviewed,
 accepted and activated remain distinct. `--no-summary` disables account display and generation, including
 research; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
-`claude-opus-5-5:high`, an unsuffixed model retains medium). A running or expanded program's Conductors are
+`claude-opus-5-5:high`, an unsuffixed model retains medium). `--research-agent AGENT` or
+`OC_VIEW_RESEARCH_AGENT` selects the investigating quick agent (default `quick-grok47sub-high`, Grok 4.7 at
+high); an unknown name warns and uses the next default, and never refuses. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
@@ -337,8 +339,14 @@ abandoned programs. It protects the unhinted ordinary fallback (or newest usable
 and waits. Durable research/fork APs, marker APs and native History are not cache garbage.
 
 **Research.** `--research` implies verbose NOW, with or without a hint; `--no-summary` still wins. A needed build
-uses the same owner, account cadence and sealed writer, with a visible programless `quick-sol61-high` gatherer
-on ordinary `openai/gpt-6.1-sol#high`, never a target Conductor or fake target liveness. A new focus receives the
+uses the same owner, account cadence and sealed writer, with a visible programless quick gatherer. The
+default is `quick-grok47sub-high` (`xai/grok-4.7#high`); `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names
+any registered quick agent, and the model and level come from that agent's file, so a Claude agent starts on
+Claude Code. An unknown name warns and uses the next default. A Grok start that refuses before a session exists
+(quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a refusal after
+the seat exists keeps the one-hour failed-key retry. The displayed account names the investigator's actual
+model. A cached research answer is reused when another agent is chosen: the account key is program, hint and
+mode, not the investigator. `--refresh` rebuilds. The gatherer is never a target Conductor or fake target liveness. A new focus receives the
 last actual full packet, a fresh identities-only inventory and its current focus/context; missing/stale/partial
 coverage is supplemented rather than presumed complete. A same-key research delta gets one prepared changed-AP
 file and normally approves it unchanged with one manifest `file` line; deeper reading and recorded questions to
@@ -358,7 +366,7 @@ append replies use invocation recovery/readback, never blind copying. A caller c
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update` and `notes` fields describe origin, coverage and
 pending/terminal replacement. Named JSON requires `-v` (or research's implied verbose);

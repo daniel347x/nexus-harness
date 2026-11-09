@@ -66,9 +66,10 @@ def world(monkeypatch, tmp_path):
         return {"text": "FOR: Fixture purpose.\nSTATUS:\n- Waiting for Dan.", "model": model, "effort": effort,
                 "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
 
-    def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False):
+    def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
+                research_agent=None):
         """Project pre-completed fake background work; lifecycle behavior is tested in test_oc_view_run."""
-        data.observations.append((row.handle, hint, mode, refresh, json_mode))
+        data.observations.append((row.handle, hint, mode, refresh, json_mode, research_agent))
         if data.summary_status:
             return S.summary_result(data.summary_status, model=model, effort=effort, error="Fixture account unavailable")
         effective = hint if hint and hint.strip() else None
@@ -678,7 +679,8 @@ def test_help_advertises_the_summary_default(capsys):
     assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
     assert S.DEFAULT_MODEL in output.out and not output.err
     assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
-    assert "--research" in output.out and "--refresh" in output.out and "one hour" in " ".join(output.out.split())
+    assert "--research" in output.out and "--research-agent" in output.out and "quick-grok47sub-high" in output.out
+    assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
 
 
 def test_research_implies_verbose_and_preserves_named_any_age_and_order(world, capsys):
