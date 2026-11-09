@@ -84,6 +84,17 @@ def test_only_a_switch_that_reached_its_destination_stages_one_notice_per_progra
         assert 'gets its own notice' not in ObserverRecovery(store).notice_text(operation)
 
 
+def test_a_staging_failure_never_fails_the_finalizer_or_the_manager_notice(store, monkeypatch):
+    switch(store, 'op', [own_wait('cc-conductor')])
+    def broken(*args):
+        raise RuntimeError('synthetic staging failure')
+    monkeypatch.setattr(conductor_notice, 'stage', broken)
+    record = finalize(store, 'op')
+    assert record['transition']['service']['state'] == 'ready' and not record.get('conductor_notices')
+    assert record['facts']['conductor_notice_problem'] == 'RuntimeError: synthetic staging failure'
+    assert store.get('quota_checks', '', 'observer-switch:op')['status'] == 'scheduled'
+
+
 def test_compose_names_the_waits_and_says_nothing_else_wakes_it(store):
     rows = [own_wait('cc-conductor'),
             observation('helper', session='cc-helper', target={'socket': '[ap:WORKSOCKET]'}, status='raced_completion')]

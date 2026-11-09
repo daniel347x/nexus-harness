@@ -354,7 +354,10 @@ def finalize_service(store, operation_id, health, selector, witness_fn, *, sourc
         # A switch that reached its destination owes each affected program's current Conductor one notice
         # (conductor_notice.py); staged here, in the same admission, before the Manager's index is due.
         from .conductor_notice import stage as stage_conductor_notices
-        record = stage_conductor_notices(owner, operation_id, time.time())
+        try:
+            record = stage_conductor_notices(owner, operation_id, time.time())
+        except Exception as error:  # never fails the finalizer; the operation's facts say what was not staged
+            record = owner.update(operation_id, conductor_notice_problem=type(error).__name__ + ': ' + str(error)[:300])
         if authorized:
             key = transition['recipe']['episode_id']
             episode = store.get('quota_checks', '', key)
