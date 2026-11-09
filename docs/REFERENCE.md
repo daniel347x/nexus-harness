@@ -256,122 +256,137 @@ Curation/dispositions, take precedence over stale card/state/status cells. Imple
 accepted and activated remain distinct. `--no-summary` disables account display and generation, including
 research; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
 `claude-opus-5-5:high`, an unsuffixed model retains medium). `--research-agent AGENT` or
-`OC_VIEW_RESEARCH_AGENT` selects the investigating quick agent (default `quick-grok47sub-high`, Grok 4.7 at
-high); an unknown name warns and uses the next default, and never refuses. A running or expanded program's Conductors are
+`OC_VIEW_RESEARCH_AGENT` selects the gatherer for builds over the budget (default `quick-grok47sub-high`, Grok
+4.7 at high); an unknown name warns and uses the next default, and never refuses. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
 
-`--hint "What needs my decision?"` focuses coverage, length and emphasis, using hint-independent ordinary
-source selection rather than investigating further. Even a recent-period hint retains a brief earlier trajectory.
-For one program:
-`oc.sh view "[ap:PROG]" -v --hint "What changed, and what should I try?"`. The answer can adapt the usual
-three-part account while retaining material contrary evidence, current obligations and source gaps.
-Alternatively, `--hint-file PATH` reads the same hint from a UTF-8 file (`-` reads stdin), stripping trailing
-newlines like `--hint "$(cat file)"`; the two flags are mutually exclusive. Empty or whitespace-only hints add no focus.
-Each exact effective hint has its own account; whitespace-only is null, while nonblank case, internal spaces and
-Unicode separators are preserved. Model/effort/semantic policy are compatibility properties, not extra logical
-key fields. A hint is not a forced full refresh. The hint has no effect without a summary; `--no-summary` wins.
-A Manager's **fork boom** (*Manager forks and forklifts*, below) runs the same command from a fork of its
-conversation: the hint is Dan's or implied by the discussion, inline or by `--hint-file`, one boom or several, each
-with `--no-modal`. If an update is pending, the fork arms `oc.sh seat wait --socket "[ap:RESULT]" --max 3000`
-in its own background shell (exit 2: re-arm), then reruns the same view **without `--refresh`**. Only that final
-LF UTF-8 output is appended once, byte-exact with `node.append_note text_file`, to the fork's own Result. An
-ordinary run's AP is only a wait stub, never an account copy. If its marker cannot be created, rerun view to poll.
-On failure, retain and label the fallback/error/next retry time rather than force another attempt.
+**One verbose boom, with a question every time (empty allowed).** `-v` shows the program's **standing account**
+(the empty question); `--hint "What changed, and what should I try?"` asks a question, and each exact question
+has its own cached account (one per program × question). The answer adapts the usual three-part account while
+retaining a brief earlier trajectory, material contrary evidence, current obligations and source gaps. Agents pass
+the question on stdin with a quoted heredoc and wait in the same call:
+
+```bash
+oc.sh view "[ap:PROG]" -v --hint-file - --wait 540 <<'EOF'
+What needs my decision?
+EOF
+```
+
+`--hint TEXT`, `--hint-file PATH` and `--hint-file -` are mutually exclusive and normalized identically (line
+endings become LF, trailing newlines go), so the same words make one key; whitespace-only is the standing
+account; case, internal spaces and Unicode separators are preserved. Model/effort/policy are compatibility
+properties, not key fields. `--wait SECONDS` returns at once when the requested account is ready; otherwise (or
+with `--refresh`) it waits for that build and prints the finished account. Past the wait it exits 2 with one
+`--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`), never resending the question. A
+waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
+final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
 
 **Immediate display and the common background owner.** A verbose request displays its requested account first,
-or an explicitly labelled unhinted ordinary program account, or its newest other focus/mode. Its generation time,
-writer and coverage remain those of the account actually shown. With no program account it returns the useful
-core/card and live messages, `summary.status: skipped` and a first-account pending descriptor, not a made-up
-summary or a wait for the model. Recent messages are collected from the native hour set, including relevant
-handoff Conductors and a quick job's primary worker, deduplicated and chronological. The total display starts at
-64 KiB UTF-8 including framing; retain the newest suffix and head/tail excerpts with explicit omitted counts.
-It is not an AP-change dump, a model-input cap, a stored model conclusion or another model addendum.
+or the newest standing account (labelled; an earlier boom version's accounts stay readable as fallbacks), or the
+newest answer to another question. Its generation time, writer and coverage remain those of the account actually
+shown. With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
+descriptor, not a made-up summary or a wait for the model. Recent messages are collected from the native hour
+set, including relevant handoff Conductors and a quick job's primary worker, deduplicated and chronological. The
+total display starts at 64 KiB UTF-8 including framing; retain the newest suffix and head/tail excerpts with
+explicit omitted counts. It is not an AP-change dump, a model-input cap or a stored model conclusion.
 
-`--refresh` deliberately requests a background full-source rebuild, bypassing account/gathering reuse and a
-failed-attempt wait, not Workflowy's global cache or provider caching. Ordinary source changes (reports,
-continuations, quick legs and any note-bearing program record) wait inside the key's successful-generation hour;
-new/missing or incompatible keys and changed purpose/SkyView/Brief/assignment are exceptions. New native
-messages alone, outside AP/file changes and saved-query changes are **not** automatic generation triggers.
-Unknown metadata is checked behind the displayed account; it is not permission for a speculative model call.
-After an hour, changed program material receives a delta merging the prior model base with all accumulated
-changes, current plan/state/whole Ledger and the current running Conductor/worker. Small eligible bundles use
-full accounts; after three successful deltas, 24-hour full age or an uneconomic delta, the next **due** update is
-full. Age alone spends nothing. Purpose/policy/drift fulls regather; new focus/model-only builds can reuse or
-supplement. Explicit full work can upgrade unstarted work or remain owed behind a useful running delta.
+**Budget, ceiling and route.** The background owner gathers the deterministic packet (one cached scry, seconds),
+composes the direct prompt (the whole packet plus the question) and estimates Opus tokens as characters ÷ 2.2
+(characters ÷ 4 undercounts about 1.7×). **At or under 300K** the sealed writer reads all of it: the *direct*
+route, and every build is a full one. **Over 300K** a gatherer selects the evidence: the *gathered* route.
+`--research` forces the gathered route for the build it starts ("dig now"); it never changes the key. **No writer
+prompt exceeds 700K**: over it, the gatherer gets one "trim to N" turn with its per-item sizes, then selected
+evidence is dropped oldest-first (never the maps or SkyView), then the current messages are cropped in the middle;
+every omission is recorded in the prompt's coverage section and on the receipt. Size is never a failure.
+
+**Updates and deltas.** Ordinary source changes (reports, continuations, quick legs and any note-bearing program
+record) wait inside the key's successful-generation hour; new or incompatible keys and changed
+purpose/SkyView/Brief/assignment are exceptions. New native messages alone, outside AP/file changes and
+saved-query changes are **not** generation triggers; age alone spends nothing; unknown freshness is a free
+metadata probe behind the displayed account. When an update is due: under the budget it is a full rebuild from
+the whole packet; over it, it is a **delta**: the base account plus what the gatherer selects from a
+deterministic **changes file**, every record changed since the base's cut (plans, scopes, Ledger, ConductorState
+and the root only when they changed). The base is the key's previous account for the standing account, and the
+**standing account** for a question, never another question's answer; a question over the budget asks the
+gatherer also for the older records the base lacks for it. A change offered to a delta but not selected stays
+`pendingChange` and is offered again until an account incorporates it; it never makes an update due by itself.
+A **full rebuild** is owed after a missing or incompatible base, three deltas, 24 hours since the base's last full
+build, a purpose/SkyView/Brief or collection-policy change, `--refresh`, or a changes file itself over the
+budget. Explicit full work can upgrade unstarted work or remain owed behind a useful running build.
 
 **Failure and affordability.** A failed or quota-refused attempt, including a cold key, preserves the successful
 account/cut/time/counters but starts a one-hour automatic retry wait. The terminal error and next eligibility stay
-visible; even a changed focus's configuration/purpose exception does not bypass its own failed-attempt wait.
+visible; even a changed question's configuration/purpose exception does not bypass its own failed-attempt wait.
 Explicit `--refresh` retries immediately. Reading a cached account precedes Max quota admission; unknown quota
 retains the existing warning/attempt behavior, with no account switching or silent provider fallback. One sealed
 tool-free `note_writer.write` call produces an account; the existing six writer slots are shared across owners
-and checkouts, not six per process. Preparation/research never consumes a writer slot. Provider cached reads still
-consume allowance; own account hits avoid model/agent work. Native research usage and sealed usage are separate.
+and checkouts, not six per process. Preparation and gathering never consume a writer slot. Own account hits avoid
+model/agent work. Native gatherer usage and sealed usage are separate.
 
 **Evidence and storage.** `oc_view_story` walks the complete numeric registry, whole report notes including dated
 continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and
 selected explanatory human/Navigator accounts. It preserves completed/child-Dock/archive provenance, directly
 follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
-invented reports/waves. Unicode characters, UTF-8 bytes and estimated tokens (about four characters/token) are
-separate measurements. Selection drops redundant secondary material before the primary chronological spine;
-cuts and unread sources are distinct, with no final assembled-prompt head crop or display-flag history cutoff.
-Observed source versions, not writer completion time, define the successful cut; changes arriving during work
-remain new. Archive relocation of unchanged content is not progress. The background owner and standalone
-collector reuse the seal path's fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK's
-1 MiB SSE event limit and stale sockets after research/writer waits, without trimming sources or disabling
-archive discovery. References absent from the program inventory
-use whole shallow cached notes first, retaining archive provenance and the supported whole-note fallback.
-Reference expansion follows program records, explicit seed/registry/actual-job records even outside discovery,
-and linked human explanations; other outside context does not recursively import unrelated program histories.
+invented reports/waves. Unicode characters, UTF-8 bytes and estimated tokens are separate measurements.
+Selection drops redundant secondary material before the primary chronological spine; cuts and unread sources are
+distinct, with no final assembled-prompt head crop or display-flag history cutoff. Observed source versions, not
+writer completion time, define the successful cut; changes arriving during work remain new. Archive relocation
+of unchanged content is not progress. The background owner and standalone collector reuse the seal path's
+fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK's 1 MiB SSE event limit and stale
+sockets after gatherer/writer waits. References absent from the program inventory use whole shallow cached notes
+first, retaining archive provenance and the supported whole-note fallback. Reference expansion follows program
+records, explicit seed/registry/actual-job records even outside discovery, and linked human explanations; other
+outside context does not recursively import unrelated program histories.
 
 Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
 `gathering.md`/`gathering.json`, `program.json`, small `accounts/<full SHA-256 key>/entry.json` and
-`runs/<run id>/run.json` receipts. The key serializes `[canonical program UUID, effective hint or null, mode]` as
-fixed compact UTF-8 JSON. The one latest full gathering is shared across hints and summary/research; deltas do
-not pretend to be complete gatherings. Legacy prompt-hash files are not promoted into story accounts. Atomic
-local publication/flock claims coalesce work; owner loss resumes the same run and reconciles known effects.
-Large run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
-Successful publication removes transient scratch only after saving reusable source bytes. One six-hour-throttled
-global sweep covers **all** owned program caches and run scratch after seven days since last cache use, including
-abandoned programs. It protects the unhinted ordinary fallback (or newest usable other if none), active owners
-and waits. Durable research/fork APs, marker APs and native History are not cache garbage.
+`runs/<run id>/run.json` receipts. The key serializes `[canonical program UUID, effective question or null]` as
+fixed compact UTF-8 JSON. The gathering is always the latest **deterministic packet**, whichever route wrote
+the account; a gatherer's selection belongs to its account entry (`manifest`, `build`). Each entry's `build`
+records the route, kind (full or delta), the request (`summary` or `research`), the direct estimate, the changes
+estimate, the final prompt estimate, the writer's actual input tokens, the base and any ceiling trimming. Atomic
+local publication/flock claims coalesce work; owner loss resumes the same run and reconciles known effects. Large
+run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
+Successful publication removes transient scratch. One six-hour-throttled global sweep covers **all** owned
+program caches and run scratch after seven days since last cache use, including abandoned programs. It protects
+the standing fallback (or newest usable other if none), active owners and waits. Durable research/gatherer APs,
+marker APs and native History are not cache garbage.
 
-**Research.** `--research` implies verbose NOW, with or without a hint; `--no-summary` still wins. A needed build
-uses the same owner, account cadence and sealed writer, with a visible programless quick gatherer. The
-default is `quick-grok47sub-high` (`xai/grok-4.7#high`); `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names
-any registered quick agent, and the model and level come from that agent's file, so a Claude agent starts on
-Claude Code. An unknown name warns and uses the next default. A Grok start that refuses before a session exists
-(quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a refusal after
-the seat exists keeps the one-hour failed-key retry. The displayed account names the investigator's actual
-model. A cached research answer is reused when another agent is chosen: the account key is program, hint and
-mode, not the investigator. `--refresh` rebuilds. The gatherer is never a target Conductor or fake target liveness. A new focus receives the
-last actual full packet, a fresh identities-only inventory and its current focus/context; missing/stale/partial
-coverage is supplemented rather than presumed complete. A same-key research delta gets one prepared changed-AP
-file and normally approves it unchanged with one manifest `file` line; deeper reading and recorded questions to
-the **current Conductor** through `oc.sh ask` remain available when useful, never steers or rulings. APs anywhere,
-archives, maps/slices, code/files, session histories and saved queries are legitimate sources. Ordered manifests
-render through `oc_pack` as a library, without a parked seat or registry change; per-item research gaps do not
+**The gatherer.** A visible programless quick seat: default `quick-grok47sub-high` (`xai/grok-4.7#high`);
+`--research-agent` or `OC_VIEW_RESEARCH_AGENT` names any registered quick agent, and the model and level come
+from that agent's file. An unknown name warns and uses the next default. A Grok start that refuses before a
+session exists (quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a
+refusal after the seat exists keeps the one-hour failed-key retry. Its socket (`🔬 Boom research · …`) goes under
+the caller's Manager Session receipt Dock, or under the answer AP with `--research`. It receives the deterministic
+packet file, an identities-only inventory, the current messages and, on a delta, the base account and the changes
+file, with a **select, never answer** brief and a selection budget (about 300K tokens less the writer's frame).
+It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
+code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask`, never steers
+or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
 weaken seat-base abort-on-error behavior. Read windows/archive labels/query paging and source hashes remain
 provenance. A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
+The displayed account names the gatherer's actual model.
 
-Ordinary publication is local only. **Ordinary JSON creates no Workflowy AP**, including when joining a text-marked
-run, and exposes null `update.result`/`update.doorbell`; poll the same view. Text callers may get a marker-only AP
-and the existing `seat wait --socket` descriptor, not an armed-wait claim. The owner completes the marker at either
-terminal outcome; marker failure is a notification warning, never a failed local update. Research instead appends
-the exact LF answer file to its answer AP, acknowledges publication, then publishes its compatible cache. Lost
-append replies use invocation recovery/readback, never blind copying. A caller closing does not cancel work.
+Publication is local. **JSON creates no Workflowy AP** and exposes null `update.result`/`update.doorbell`; poll
+the same view. Text callers without `--wait` may get a marker-only AP and the existing `seat wait --socket`
+descriptor; the owner completes the marker at either terminal outcome, and marker failure is only a warning.
+`--research` also appends the exact LF answer file to its answer AP, acknowledges publication, then publishes
+its cache. Lost append replies use invocation recovery/readback, never blind copying. A caller closing does not
+cancel work.
 
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint` and `--hint-file` retain the NOW meanings above. A focused answer stays
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint`, `--hint-file`, `--wait` and
+`--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr). An answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
-Optional `mode`, `cache`, `coverage`, `live`, common `update` and `notes` fields describe origin, coverage and
-pending/terminal replacement. Named JSON requires `-v` (or research's implied verbose);
-classic/running/recent selectors and detail/modal flags are incompatible and keep argparse's stderr/exit 2
-errors. Without `--json`, existing text commands and defaults remain available.
+Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
+actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. Named JSON
+requires `-v` (or research's implied verbose); classic/running/recent selectors and detail/modal flags are
+incompatible and keep argparse's stderr/exit 2 errors. Without `--json`, existing text commands and defaults
+remain available.
 
 The Boom v1 envelope has `schemaVersion: 1`, `mode` (`list` or explicitly selected `program`), `asOf`, normalized
 `since`, `all`, `status`, `sourceStatus`, `notes`, `counts`, `omitted`, `starredBeyond`, `entries` and `error`.
@@ -490,9 +505,9 @@ Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `ru
 including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
 `--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
 a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
-conversation as the hint, chooses `--hint` or `--hint-file`, one boom or several, redirects each to a file and
-waits on any returned boom socket and rereads without `--refresh`, then appends the final output once byte-exact
-to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
+conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` with a quoted heredoc, one boom or
+several, redirects each to a file (exit 2: run its `--wait-on` line again), then appends the final output once
+byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
 and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). The call makes either AP before the fork's
 first message and prints its AP-ID on its first line; the fork fills it in, and its final message leads with that ID.
 The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
@@ -537,7 +552,8 @@ Ordinary exit 0 means local account publication, or a completed metadata check t
 research exit 0 means an acknowledged answer publication, with its durable terminal AP as fallback. Marker
 completion alone, an idle gatherer and a model return are not success. Exit 2 is pending/re-arm, 4 terminal failure,
 5 unknown, and ordinary socket/SID handover and not-found semantics remain. After ready, rerun view without
-`--refresh`; an ordinary marker contains no account. JSON callers poll rather than create a wait AP.
+`--refresh`; an ordinary marker contains no account. JSON callers poll, and `--wait` callers wait on the local
+receipt, rather than create a wait AP.
 
 An idle OpenCode session that still owns a running background shell (its end resumes the session) is still running
 for `seat wait` and `seat info`, as a Claude session's `bg-wait` is: the wait names the shell once and takes one settle
