@@ -1,0 +1,112 @@
+"""Ledger role labels for pre-passes and their forks (usage_db_sources.role / classify_sessions, usage_db_phases)."""
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from usage_db_phases import family_of  # noqa: E402
+from usage_db_sources import classify_sessions, role  # noqa: E402
+from usage_db_store import connect  # noqa: E402
+
+PROG = "[ap:ZN65YR]"
+
+
+def claude_record(uuid, title, **labels):
+    return {"execution_id": f"cc-{uuid}", "native_uuid": uuid, "role": "worker", "agent": "opus55-max",
+            "program": PROG, "socket": labels.pop("socket", None), "forked_from": labels.pop("forked_from", None),
+            "labels": {"title": title, **labels}}
+
+
+class RoleLadder(unittest.TestCase):
+    def test_role_less_fork_is_a_pre_pass_fork(self):
+        s = {"title": "[ap:ZN65YR]-072 ▸ fork · [ap:5EJJ7O] · WORKER · Fork · A10 · W2-U6",
+             "metadata": {"kind": "fork", "forked_from": "cc-base"}}
+        self.assertEqual(role(s, forked=True)[0], "pre-pass fork")
+
+    def test_a_fork_with_a_role_keeps_it(self):
+        s = {"title": "[ap:6MU3WV]-168 ▸ seat · [ap:0DMZ6W] · PROMPT AUTHOR · U05", "metadata": {}}
+        self.assertEqual(role(s, forked=True)[0], "prompt author")
+
+    def test_prose_worker_is_a_role(self):
+        s = {"title": "[ap:JF1AS0]-001 ▸ fork · [ap:K333JC] · PROSE WORKER · README", "metadata": {"kind": "fork"}}
+        self.assertEqual(role(s, forked=True)[0], "prose worker")
+
+    def test_pre_pass_label_wins_over_the_dispatch_role(self):
+        s = {"title": "[ap:ZN65YR]-071 ▸ seat · [ap:JCAL6Y] · RECON · Pre-pass · Wave 2 specs",
+             "metadata": {"kind": "seat", "pre_pass": True}}
+        self.assertEqual(role(s)[0], "pre-pass / base")
+
+    def test_a_forked_seat_with_no_role_is_a_base(self):
+        s = {"title": "[ap:L6AOKV]-001 ▸ seat · 8c2fa560 · WORKER · Fork check · base", "metadata": {"kind": "seat"}}
+        self.assertEqual(role(s, forked_by=2)[0], "pre-pass / base")
+
+    def test_a_managers_quick_fork_stays_a_fork(self):
+        s = {"title": "Manager-Session-272 ▸ ⚡ quick fork worker · x",
+             "metadata": {"quick": True, "forked_from": "cc-manager"}}
+        self.assertEqual(role(s, forked=True)[0], "fork / forklift")
+
+    def test_no_evidence_stays_unknown(self):
+        self.assertEqual(role({"title": "[ap:Q2M7XJ]-003 ▸ seat · [ap:FWXG83]", "metadata": {"kind": "seat"}})[0],
+                         "unknown")
+
+    def test_phase_readings(self):
+        self.assertEqual(family_of("pre-pass / base"), "recon")
+        self.assertEqual(family_of("pre-pass fork"), "author")
+        self.assertEqual(family_of("RECON"), "recon")
+
+
+class Classification(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.db = connect(root / "ledger.sqlite")
+        src = sqlite3.connect(root / "oc.sqlite")
+        src.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, title TEXT, agent TEXT, model TEXT,"
+                    " metadata TEXT, time_created INTEGER, time_updated INTEGER, fork_session_id TEXT,"
+                    " fork_boundary TEXT)")
+        src.commit()
+        src.row_factory = sqlite3.Row
+        self.src = src
+
+    def tearDown(self):
+        self.db.close()
+        self.src.close()
+        self.tmp.cleanup()
+
+    def roles(self, records):
+        classify_sessions(self.db, self.src, {r["native_uuid"]: r for r in records})
+        return {sid: (seat_role, json.loads(md or "{}")) for sid, seat_role, md in
+                self.db.execute("SELECT id, seat_role, metadata FROM sessions")}
+
+    def test_claude_pre_pass_and_its_forks(self):
+        base = claude_record("base", "[ap:ZN65YR]-071 ▸ seat · [ap:JCAL6Y] · RECON · Pre-pass · Wave 2 specs",
+                             kind="seat", seat_role="lead", pre_pass=True, socket="[ap:JCAL6Y]")
+        fork = claude_record("fork1", "[ap:ZN65YR]-072 ▸ fork · [ap:5EJJ7O] · WORKER · Fork · A10",
+                             kind="fork", seat_base="cc-base", forked_from="cc-base")
+        author = claude_record("fork2", "[ap:ZN65YR]-072 ▸ fork · [ap:AAAAAA] · PROMPT AUTHOR · U4",
+                               kind="fork", seat_base="cc-base", forked_from="cc-base")
+        got = self.roles([base, fork, author])
+        self.assertEqual(got["cc-base"][0], "pre-pass / base")
+        self.assertTrue(got["cc-base"][1].get("pre_pass"))
+        self.assertEqual(got["cc-fork1"][0], "pre-pass fork")
+        self.assertEqual(got["cc-fork1"][1].get("seat_base"), "cc-base")
+        self.assertEqual(got["cc-fork2"][0], "prompt author")
+
+    def test_unlabelled_seat_forked_by_seats_is_a_base_but_not_by_quick_forks(self):
+        seat = claude_record("seat", "[ap:L6AOKV]-001 ▸ seat · 8c2fa560 · WORKER · Fork check", kind="seat")
+        child = claude_record("child", "[ap:L6AOKV]-001 ▸ fork · ab231eaf · WORKER · Fork 2",
+                              kind="fork", forked_from="cc-seat")
+        lone = claude_record("lone", "[ap:L6AOKV]-001 ▸ seat · 11111111 · WORKER · alone", kind="seat")
+        quick_child = claude_record("qchild", "x ▸ ⚡ quick fork worker · y", quick=True, forked_from="cc-lone")
+        got = self.roles([seat, child, lone, quick_child])
+        self.assertEqual(got["cc-seat"][0], "pre-pass / base")
+        self.assertEqual(got["cc-child"][0], "pre-pass fork")
+        self.assertEqual(got["cc-lone"][0], "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -114,7 +114,11 @@ thinking level and billing-account filters, `--json`, and `--output PATH`.
 - Session ownership reuses `ViewEntries` / `RunningOwners`, the shared native
   host projection, and telemetry's role parsers. Metadata and title evidence,
   conflicts and unknown roles remain visible. Manager conversations, native
-  children, Manager-direct jobs and helpers are included.
+  children, Manager-direct jobs and helpers are included. A seat labelled
+  `pre_pass`, or forked by other (non-quick) seats with no role of its own, is
+  `pre-pass / base`, whatever role its dispatch named; a fork whose socket names
+  no role is `pre-pass fork` (`fork_parent` names its base). A Manager's quick
+  forks are `fork / forklift`.
 - **Seat hours** sum each observed leg's first-to-last call span, including
   waits and idle gaps, plus its recorded final call duration. They are neither
   busy-only hours nor CPU time. A single call without a duration has no rate.
@@ -194,7 +198,7 @@ as an implementer. Where a boundary cannot be determined, `phase` stays NULL.
 |---|---|---|---|---|
 | implementer | loading | recon (first source read) | implementation (first edit) | finalization (first own-socket write after the last edit) |
 | findings auditor, adjudicator | loading | reading the target | judging | verdict |
-| RECON, spec author, prompt author | loading | reading | writing | report |
+| RECON, pre-pass / base, spec author, prompt author, pre-pass fork | loading | reading | writing | report |
 | Conductor | loading | active (first ACT) | wrap-up | post-handoff |
 | helper, Manager, and every other role | activity only | | | |
 

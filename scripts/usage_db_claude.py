@@ -694,6 +694,8 @@ class _ClaudeIngest:
                 "conductor_n": labels.get("conductor_n"),
                 "manager_session": labels.get("manager_session"),
                 "seat_role": labels.get("seat_role"),
+                "pre_pass": labels.get("pre_pass"),
+                "seat_base": labels.get("seat_base"),
                 "variant": record.get("requested_effort"),
                 "forked_from": record.get("forked_from"),
                 "agent_type": agent_type, "agent_id": agent or None,

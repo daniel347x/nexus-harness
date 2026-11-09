@@ -49,7 +49,15 @@ def model_parts(model):
     return provider or None, name or None, level or None
 
 
-def role(session, conductor=False):
+def role(session, conductor=False, forked=False, forked_by=0):
+    """One session's ledger role and the evidence for it, first match wins.
+
+    ``forked`` says the session is itself a fork (it has a fork parent);
+    ``forked_by`` counts the non-quick sessions forked from it. A pre-pass is
+    a seat other seats fork, so its own reading is ``pre-pass / base`` whatever
+    role its dispatch named; a fork whose socket names no role is a
+    ``pre-pass fork`` (a seat-base fork too), not an unknown.
+    """
     md = session.get("metadata") or {}
     title = session.get("title") or ""
     if conductor or session.get("agent") == "conductor":
@@ -75,6 +83,7 @@ def role(session, conductor=False):
         ("test analyst", r"\btest analyst\b"),
         ("planner", r"\bplanner\b"),
         ("findings auditor", r"\bauditor\b|\bfindings\b"),
+        ("prose worker", r"\bprose worker\b"),
     ):
         if re.search(pattern, own) or re.match(r"\s*[· ▸⚡]*(?:" + pattern + ")", tail):
             return label, "Stored role or leading title role"
@@ -84,6 +93,10 @@ def role(session, conductor=False):
         return "fork / forklift", "Stored quick fork metadata"
     if md.get("quick") or "quick worker" in title.lower():
         return "quick worker", "Stored quick metadata"
+    if forked_by:
+        return "pre-pass / base", f"Forked by {forked_by} seat(s); no own role"
+    if forked or md.get("kind") == "fork" or md.get("seat_base"):
+        return "pre-pass fork", "Fork of a pre-pass or seat base; its socket names no role"
     return "unknown", "No supported own role evidence"
 
 
@@ -91,7 +104,7 @@ def role(session, conductor=False):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; unknowns retain their evidence.,
+#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; carries the host's pre_pass and seat_base labels, counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
 # ]
 def classify_sessions(db, source, records):
     sessions = []
@@ -107,6 +120,10 @@ def classify_sessions(db, source, records):
         if s.get("id"):
             sessions.append(s)
             labels = record.get("labels") or {}
+            # The shared view projection drops these two labels; the role ladder needs them.
+            for key in ("pre_pass", "seat_base"):
+                if labels.get(key):
+                    s.setdefault("metadata", {})[key] = labels[key]
             first = record.get("fork_first_call") or {}
             forks[s["id"]] = (record.get("forked_from") or labels.get("seat_base"),
                                labels.get("fork_entry") or first.get("message_id") or labels.get("fork_call"))
@@ -124,6 +141,10 @@ def classify_sessions(db, source, records):
                              "backend": "claude", "metadata": md, "time": {}})
     view = ViewEntries(sessions)
     conductors = {s["id"]: e.numbers.get(s["id"]) for e in view.groups.values() for s in e.conductors}
+    # A seat that non-quick seats fork is a pre-pass; a Manager's quick forks do not make it one.
+    quick = {s["id"] for s in sessions if (s.get("metadata") or {}).get("quick")}
+    forked_by = Counter(parent for child, (parent, _point) in forks.items()
+                        if parent and child not in quick)
     for s in sessions:
         sid = s["id"]
         previous = db.execute("SELECT metadata FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -138,8 +159,9 @@ def classify_sessions(db, source, records):
         db.execute("INSERT INTO programs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,attribution=excluded.attribution",
                    (root, name, key[0], owner.evidence + ("; " + owner.problem if owner.problem else "")))
         provider, model, level = model_parts(s.get("model"))
-        seat_role, role_evidence = role(s, sid in conductors)
         fork_parent, fork_point = forks.get(sid, (None, None))
+        seat_role, role_evidence = role(s, sid in conductors, forked=bool(fork_parent),
+                                        forked_by=forked_by.get(sid, 0))
         upsert_session(db, {"id": sid, "backend": s.get("backend") or "opencode", "program_root": root,
             "conductor_number": conductors.get(sid) or md.get("conductor_n"), "seat_role": seat_role,
             "agent": s.get("agent") or md.get("agent"), "provider": provider, "model": model,

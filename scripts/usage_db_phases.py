@@ -59,10 +59,10 @@ def family_of(seat_role):
         return "conductor"
     if role in ("adjudicator", "adjudicator / verdict") or "auditor" in role:
         return "auditor"
-    if role == "recon":
-        return "recon"
-    if role in ("spec author", "prompt author"):
-        return "author"
+    if role in ("recon", "pre-pass / base"):
+        return "recon"  # a pre-pass is a reading job: loading, reading, its Result
+    if role in ("spec author", "prompt author", "pre-pass fork"):
+        return "author"  # a pre-pass fork writes from inherited reading (prompt, spec, consolidation)
     return None
 
 
