@@ -1,6 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Reply on the desktop: the actual index.html markup, the actual app.js wire, the actual drafts store, reply view and journalled Send, with inert IO</title>
 <style>body{margin:0}iframe{width:1400px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
 <pre id="results">running…</pre>
+<script src="startup-focus-browser.js"></script>
 <script>
 // One fresh editor page per scenario in a same-origin frame: index.html with app.js's main() left out and wire() run for a selected Manager,
 // so nothing polls. fetch answers only the routes these flows use, and anything else throws: no live IO.
@@ -50,6 +51,7 @@
   // ✍️ Short, both blocks ticked, OK: the view on its first pill.
   async function pills(e){e.w.openTurn();e.$('.opc-note-save').click();await sleep(20);for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);}
   try {
+    checks.push(...await runStartupFocusChecks('reply'));
     // ---- the ordinary path: staged, journalled, one POST; the main draft and caret never move
     let e=await editor();
     check('wire finishes on the actual markup and the view opens over the page',!!e.w.page&&e.w.openTurn()&&!!e.d.querySelector('.opc-reply'));

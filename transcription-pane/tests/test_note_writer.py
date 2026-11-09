@@ -1,11 +1,13 @@
 """Claude writes the note (note_writer.py, POST /api/note-writer): the one sealed Claude Code call, with a FAKE CLI.
 
 The fake CLI is a small script in a scratch folder that records its argument vector, working folder, environment and
-stdin, then plays one scenario (a reply, an API-key route, tools, a CLI error, silence, a hang with a child process).
+stdin, then plays one scenario (a reply, an API-key route, a missing or nonliteral subscription witness, tools, a CLI
+error, silence, a hang with a child process).
 The selected account, the switch gate and the base environment are injected: the real CLI, Dan's login, the Library
 and the real WSL state are never touched.
 """
 import scratch_settings  # noqa: F401
+import functools
 import http.client
 import json
 import os
@@ -40,13 +42,24 @@ def save():
 def say(frame):
     sys.stdout.write(json.dumps(frame) + '\n'); sys.stdout.flush()
 init = {'type': 'system', 'subtype': 'init', 'apiKeySource': 'none', 'tools': [], 'mcp_servers': [], 'model': 'claude-opus-5-5'}
+mode, _, timing = mode.partition(':')
 if mode == 'silent':
     save(); sys.exit(3)
 if mode == 'apikey':
     init['apiKeySource'] = 'ANTHROPIC_API_KEY'
+if mode == 'keyoauth':
+    init['apiKeySource'] = 'CLAUDE_CODE_OAUTH_TOKEN'
+if mode == 'keyunknown':
+    init['apiKeySource'] = 'unknown'
+if mode == 'keymissing':
+    init.pop('apiKeySource', None)
+if mode == 'keynull':
+    init['apiKeySource'] = None
 if mode == 'tools':
     init['tools'] = ['Read']
-if mode in ('hang', 'gone', 'apikey', 'tools'):
+if mode == 'mcp':
+    init['mcp_servers'] = [{'name': 'fixture'}]
+if timing == 'hold' or mode in ('hang', 'gone', 'apikey', 'tools', 'mcp'):
     child = subprocess.Popen(['sleep', '60'])
     facts['child'] = child.pid
     save(); say(init)
@@ -155,11 +168,55 @@ class Writer(unittest.TestCase):
         facts = self.facts()
         self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
 
+    def test_a_missing_or_null_subscription_witness_is_refused_even_after_a_reply(self):
+        for mode in ('keymissing', 'keynull'):
+            with self.subTest(mode=mode):
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    self.run_writer(mode)
+                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
+                self.assertNotIn('NOTE-BLOCK', str(caught.exception), 'the note text is never evidence')
+                self.assertTrue(dead(self.facts()['pid']), 'the finished CLI is gone')
+
+    def test_unknown_or_other_witnesses_are_refused_after_the_reply(self):
+        for mode in ('keyunknown', 'keyoauth'):
+            with self.subTest(mode=mode):
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    self.run_writer(mode)
+                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
+                self.assertNotIn('NOTE-BLOCK', str(caught.exception), 'the note text is never evidence')
+
+    def test_a_nonliteral_witness_in_a_held_init_stops_the_call_and_its_child(self):
+        for mode in ('keymissing', 'keynull', 'keyunknown', 'keyoauth'):
+            with self.subTest(mode=mode):
+                started = time.monotonic()
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    self.run_writer(mode + ':hold', limit=4)
+                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
+                self.assertLess(time.monotonic() - started, 10, 'refused at the held init, not when the fake wait ends')
+                facts = self.facts()
+                self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
+
+    def test_the_literal_none_witness_returns_the_note_text_exactly(self):
+        user = 'The subject: one message.'
+        reply = self.run_writer('ok', user=user)
+        self.assertEqual(reply['route']['apiKeySource'], 'none', 'the witness the init frame gave')
+        expected = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from %d characters.' % len(user)
+        self.assertEqual(reply['text'], expected)
+
     def test_tools_or_mcp_in_the_init_frame_are_refused(self):
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('tools')
-        self.assertEqual(caught.exception.status, 'route')
-        self.assertTrue(dead(self.facts()['child']))
+        for mode in ('tools', 'mcp'):
+            with self.subTest(mode=mode):
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    self.run_writer(mode)
+                self.assertEqual(caught.exception.status, 'route')
+                self.assertTrue(dead(self.facts()['child']))
+
+    def test_only_the_literal_string_none_is_a_subscription_witness(self):
+        for value in (None, '', False, 0, [], {}, 'NONE', 'None', 'unknown', 'ANTHROPIC_API_KEY'):
+            with self.subTest(value=value):
+                self.assertIsNotNone(note_writer._unsealed({'apiKeySource': value, 'tools': [], 'mcp_servers': []}))
+        self.assertIsNotNone(note_writer._unsealed({'tools': [], 'mcp_servers': []}))
+        self.assertIsNone(note_writer._unsealed({'apiKeySource': 'none', 'tools': [], 'mcp_servers': []}))
 
     def test_the_time_limit_kills_the_whole_process_group(self):
         started = time.monotonic()
@@ -338,6 +395,94 @@ class Route(unittest.TestCase):
         self.assertFalse(heard.is_set(), 'a page still waiting is not gone')
         raw.close()
         self.assertTrue(heard.wait(5), 'the closed connection stops the call')
+
+
+class RouteThroughWriter(unittest.TestCase):
+    """POST /api/note-writer into the actual note_writer.write, the fake CLI and the login injected beneath it."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='note-writer-route-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.cli = self.root / 'claude'
+        self.cli.write_text('#!' + sys.executable + '\n' + FAKE, encoding='utf-8')
+        self.cli.chmod(0o755)
+        self.record = self.root / 'record.json'
+        self.gates, self.selects = [], 0
+
+    @contextmanager
+    def gate(self, shared=False):
+        self.gates.append(shared)
+        yield
+
+    def select(self):
+        self.selects += 1
+        return dict(ACCOUNT)
+
+    def base(self, mode):
+        return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.root), 'FAKE_RECORD': str(self.record),
+                'FAKE_MODE': mode, 'KEEP_ME': 'yes'}
+
+    def serve(self, mode, limit=10):
+        """The pane's own ephemeral server; its note_writer injection calls the actual write with the fake CLI."""
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        httpd.note_writer = functools.partial(note_writer.write, cli=str(self.cli), workdir=self.root / 'scratch',
+                                              select=self.select, gate=self.gate, base_env=self.base(mode), limit=limit)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd
+
+    def post(self, httpd, body):
+        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=20)
+        data = json.dumps(body).encode('utf-8')
+        connection.request('POST', '/api/note-writer', body=data,
+                           headers={'Content-Type': 'application/json', 'Content-Length': str(len(data))})
+        response = connection.getresponse()
+        reply = json.loads(response.read() or b'null')
+        connection.close()
+        return response.status, reply
+
+    def good(self, **extra):
+        return {'schemaVersion': 1, 'system': 'S', 'user': 'U', 'model': 'claude-opus-5-5', 'effort': 'medium', **extra}
+
+    def test_the_literal_none_witness_answers_the_note_text_exactly(self):
+        httpd = self.serve('ok')
+        self.assertIs(httpd.note_writer.func, note_writer.write, 'the route is served by the actual writer')
+        user = 'The subject: one message.'
+        status, reply = self.post(httpd, self.good(user=user))
+        self.assertEqual(status, 200)
+        expected = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from %d characters.' % len(user)
+        self.assertEqual(reply['text'], expected)
+        self.assertEqual(reply['route'], {'apiKeySource': 'none', 'tools': 0, 'mcpServers': 0})
+        self.assertEqual((reply['account'], reply['durationMs'], reply['usage']['output_tokens']), ('work', 1234, 20))
+        self.assertEqual((self.selects, self.gates), (1, [True]), 'the real call captured one account under the held gate')
+        self.assertNotIn('status', reply)
+
+    def test_missing_or_null_witnesses_are_refused_with_no_output_text(self):
+        for mode in ('keymissing', 'keynull'):
+            with self.subTest(mode=mode):
+                status, reply = self.post(self.serve(mode), self.good())
+                self.assertEqual(status, 502)
+                self.assertEqual((reply.get('schemaVersion'), reply.get('status')), (1, 'route'))
+                self.assertNotIn('text', reply)
+                self.assertNotIn('NOTE-BLOCK', json.dumps(reply), 'the note text is never passed off as evidence')
+
+    def test_an_api_key_unknown_or_other_witness_is_refused_with_no_output_text(self):
+        for mode in ('apikey', 'keyoauth', 'keyunknown'):
+            with self.subTest(mode=mode):
+                status, reply = self.post(self.serve(mode), self.good())
+                self.assertEqual(status, 502)
+                self.assertEqual((reply.get('schemaVersion'), reply.get('status')), (1, 'route'))
+                self.assertNotIn('text', reply)
+                self.assertNotIn('NOTE-BLOCK', json.dumps(reply), 'the note text is never passed off as evidence')
+
+    def test_a_held_init_with_a_nonliteral_witness_is_refused_and_its_child_stopped(self):
+        started = time.monotonic()
+        status, reply = self.post(self.serve('keymissing:hold', limit=4), self.good())
+        self.assertEqual((status, reply.get('status')), (502, 'route'))
+        self.assertLess(time.monotonic() - started, 10, 'refused at the held init, not when the fake wait ends')
+        facts = json.loads(self.record.read_text())
+        self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
 
 
 if __name__ == '__main__':

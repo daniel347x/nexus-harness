@@ -1766,7 +1766,9 @@ current behavior only.
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
   **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
-  `{letter}` the sub-session letter, `{name}` the whole name.
+  `{letter}` the sub-session letter, `{name}` the whole name. A saved default that arrives after that
+   box is already open does not replace words typed into it meanwhile; an untouched box still receives the saved text,
+   and reopening a sub-session keeps text already in its opening box.
 * **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) starts the next
   sub-session of the newest primary in Manager Sessions: its number is the highest listed, its
   letter the one after the highest letter that number already has (`a` when none; a skipped letter
@@ -1877,7 +1879,10 @@ and only once Refine has applied its result does the ordinary Send send the whol
 to. A failed or canceled Refine, a changed target, or text edited meanwhile sends nothing and keeps the text; the
 status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
 Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
-and holds one pane-activity lease across both steps. The phone's RA&S is the same (see *Phone Manager page*).
+and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
+the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
+Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
+The phone's RA&S is the same (see *Phone Manager page*).
 
 ### Several drafts, each refining in the background (desktop and phone)
 
@@ -2682,6 +2687,15 @@ and focus goes into the box at once so the keyboard comes up. **Desktop:** a lar
 page around the sessions frame (`item-stars.js` `noteEditor`), as the reply view does, so it has the whole window. A session's note keeps
 its single column in the frame.
 
+Slow saved-target validation at startup, moving to the current Manager, and a Send or Refine finishing underneath
+leave Reply, the page's item-note editor and the sessions frame's note editor in charge of their own focus and caret.
+They also leave a newer focused control alone. An ordinary uncovered startup still focuses the main draft; there is
+no extra startup wait or focus owner. A context View whose read finishes while Reply or either note host is open
+does not publish that dialog over the newer editor; an uncovered View still opens, including when context is missing.
+The existing New Manager and sub-session forms likewise leave a newer focus alone when their suggested defaults arrive,
+including a control in the sessions document. A default that arrives after the form is open does not replace words
+typed into that destination meanwhile, or the caret that edit chose; an untouched box still receives the saved text.
+
 On the phone every note box (items, calls, sessions, saved views, Recent roots and notes with no subject) has **⌨** in its
 reserved lower-right column while the keyboard is down: the main draft's end-caret, scroll-to-end and synchronous tap-focus
 behaviour, never a blur. Focus alone does not hide it; the measured keyboard does. The reply view uses the same `textEntry`.
@@ -2791,8 +2805,10 @@ transcripts, does not count it either), `--safe-mode`, no setting sources, hooks
 commands, in its own process group in `~/.local/state/opencode-companion/transcription-pane/note-writer/`. It runs on the
 account selected for new work (`accounts.capture_selection`, under the account-switch gate: during a switch it answers *try
 again once it settles*), in an environment with every API key, token and provider override removed (`sanitize_environment`);
-the CLI's first frame must report `apiKeySource: none` with no tools or MCP servers, else the call is stopped and refused, so
-there is no API-key fallback. It stops after 300 s, when the page goes away (its connection closes), or on any failure,
+the CLI's first frame must explicitly report the literal string `apiKeySource: 'none'` with no tools or MCP servers.
+A missing, null, key-based or unknown witness is a route failure, including when a reply already arrived; it is never
+filled in as `none` in the result. The existing note and accepted blocks stay recoverable on failure; there is no
+API-key fallback. It stops after 300 s, when the page goes away (its connection closes), or on any failure,
 killing its whole process group, and a running call holds `start.sh restart` like a Send. Activation: the guarded pane
 restart (the route is new), then reload the desktop pane and `/m`.
 
@@ -5022,6 +5038,17 @@ cleared, cleared by a failed Refine or save, two notes independent, none for the
 dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows; RA&B's four choices on screen above that unchanged row, trusted taps keeping the selection and keyboard-up focus, each chaining to the exact chosen writer, and immediate Cancel; the shared holding box at 430 and 360 px (RA&B and direct ✍️ Short / Full: the stub and the box on screen, a real tap on the stub's Cancel or Stop Claude, the sheet above the box, real taps on its ticks and OK, a real tap on a pulsing pill with the next words landing there, one block taking the words with no tap, and ⌨ in the holding box).
 `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short and Ctrl/⌘+Enter the short one; RA&B's four choices across both layouts, with selection, multiple breaks, no break and fenced breaks, stops and menu closing; Stop Claude on the stub, every shortcut waiting while held, the mode said in the status, ✍️ Full giving way on a pill). Its holding checks cover RA&B unchanged and direct ✍️ in both modes/layouts: immediate hold before context arrives, the writer getting the instruction alone, one block taking the words with the caret's place kept, a draft staying first, the sheet above the box, the pulsing pick surviving a reopen, every stop, failure, close and reload pouring the words back into the instruction, blank instructions, another round through ＋, a tool call, the phone's tap rule and help.
 `reply-desktop` also checks RA&B on the actual editor page, every Send shortcut still starting Short after a Full RA&B choice, and each shortcut and ✍️ Full opening the same holding box, waiting during it, then giving its words and caret to a block without touching the hidden main draft; and RA&B → Send with the view closed mid-Refine going as one journalled POST.
+Its shared `startup-focus-browser.js` traces and `note-editor` execute the actual automatic `app.js` startup while
+validation is held, then open Reply, an item note or a framed session note and insert subsequent words through the
+actual active editing document. They record the parent/frame focus and exact carets, failed validation, changed
+generation, replacement pane, two independent editor pages and unrelated background RA&S, plus uncovered startup
+and newer deliberate focus controls. `u08-chain-focus` holds a context View, the actual sessions-form default reads
+and main-box Refine & Send, then checks that a newer editor's words and caret survive; uncovered View, untouched
+defaults and ordinary Send remain controls. It is isolated Chrome, not native iPhone/WebKit, Wispr or cold real data.
+`startup-focus.test.cjs` and `send.test.cjs` cover the existing async owners;
+`test_note_writer.py` drives missing/null/nonliteral/valid witnesses through both fake CLI timing paths and the real
+injectable HTTP route. `note-writer` keeps the phone's exact input and accepted blocks on those route errors.
+These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or cold-real-data assurance.
 `reply-send-hosts` uses both actual page hosts and their ordinary Send, never a fake `host.send`: Claude and OpenCode Managers, an empty or nonempty main draft, one or two drafted blocks, and the reply view open or closed during Refine or the writer. It checks the empty holding box, verified staging into a separate draft, one journalled Send of both sections without another Refine or tap, and the main draft staying untouched. Only transport is inert; these checks do not establish which stop occurred on a physical iPhone.
 
 `reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
