@@ -1,5 +1,5 @@
 ---
-description: GLM-5.3-Flash (Z.ai) via OpenRouter, the standard-speed sibling of glm53-flashx at about a third of its price (cache read about $0.03 per M vs $0.09). A clear step up from DeepSeek V4.1 Flash; use it for overnight or unattended runs, and glm53-flashx only when the human is waiting (much faster tokens). Reasoning effort pinned to MAX in opencode.json (providers.openrouter.models["z-ai/glm-5.3-flash"].body.reasoning), as for flashx. OpenRouter only (no direct Z.ai provider is configured). Added Manager-Session-088.
+description: GLM-5.3-Flash (Z.ai) via OpenRouter, the standard-speed sibling of glm53-flashx at about a third of its price (cache read about $0.03 per M vs $0.09). A clear step up from DeepSeek V4.1 Flash; use it for overnight or unattended runs, and glm53-flashx only when the human is waiting (much faster tokens). Reasoning effort pinned to MAX in opencode.json (providers.openrouter.models["z-ai/glm-5.3-flash"].body.reasoning), as for flashx. The Coding Plan twins glm53sub-flash-high and glm53sub-flash-max are the preferred route (flat rate, Z.AI's own endpoint); this OpenRouter file remains the metered path, and OpenRouter may serve the same 2026-08-26 weights from a third-party host. Added Manager-Session-088.
 mode: subagent
 model: openrouter/z-ai/glm-5.3-flash
 permissions:

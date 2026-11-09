@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] GLM-5.3-Flash (Z.ai) via OpenRouter, at about a third of the FlashX price: use it for unattended or overnight work. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] GLM-5.3-Flash (Z.ai) via OpenRouter, at about a third of the FlashX price: the metered path. Prefer quick-glm53sub-flash-high / quick-glm53sub-flash-max on the Coding Plan when the plan window has room. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
 model: openrouter/z-ai/glm-5.3-flash
 permissions:
