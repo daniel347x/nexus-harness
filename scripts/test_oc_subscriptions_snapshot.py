@@ -198,6 +198,20 @@ def test_read_selected_reuses_raw_by_id_and_snapshot_projects_registry(tmp_path,
     assert result["accounts"] == readings
 
 
+def test_quota_guard_inputs_and_outcomes_are_unchanged_with_registry_present(tmp_path, monkeypatch):
+    import oc_backend as backend
+    from test_claude_extra_usage import ACCOUNT, guard, reading, record
+
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
+    baseline = guard(monkeypatch, [record()], reading())
+    path = write_registry(tmp_path, document("claude", "third"))
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    assert [item.id for item in subs.load(str(path)).accounts] == ["claude:third"]
+    with_registry = guard(monkeypatch, [record()], reading())
+    assert with_registry["quota"] == baseline["quota"]
+    assert with_registry["busy_seats"] == baseline["busy_seats"] and with_registry["cap"] == baseline["cap"]
+
+
 def test_list_command_uses_one_context_and_one_integration_get(tmp_path, monkeypatch, capsys):
     calls = []
     integrations = [{"id": "kimi-code-plan-global", "connections": [
@@ -216,3 +230,186 @@ def test_list_command_uses_one_context_and_one_integration_get(tmp_path, monkeyp
     output = json.loads(capsys.readouterr().out)
     assert output["accounts"][0]["id"] == "kimi:default"
     assert calls == [True]
+
+
+def nine_account_document():
+    rows = []
+    for provider, label in [("claude", "personal"), ("claude", "work"), ("claude", "third"),
+                            ("chatgpt", "personal"), ("chatgpt", "work"), ("kimi", "main"),
+                            ("zai", "main"), ("grok", "main"), ("openrouter", "main")]:
+        changes = {}
+        if provider == "openrouter":
+            changes["settings"] = {"warn_below_usd": 50}
+        rows.append(document(provider, label, **changes)["accounts"][0])
+    return {"schemaVersion": 1, "accounts": rows}
+
+
+def install_cli_fakes(tmp_path, monkeypatch):
+    """Nine configured accounts, every transport fake; return call records and raw readings."""
+    path = write_registry(tmp_path, nine_account_document())
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    selected = {"label": "third", "identity": "login-third", "epoch": 3}
+    monkeypatch.setattr(claude_native, "selected_account", lambda: selected)
+    bindings = {label: chatgpt_accounts.Account(label, Path(f"/native/{label}"), f"cred_chatgpt_{label}")
+                for label in ("personal", "work")}
+    monkeypatch.setattr(chatgpt_accounts, "load_registry", lambda: bindings)
+    integrations = [{"id": "openai", "connections": [{"type": "credential", "id": "cred_chatgpt_work"}]}]
+    for provider in ("kimi", "zai", "grok", "openrouter"):
+        integrations.append({"id": subs.ADAPTERS[provider].integration, "connections": [
+            {"type": "credential", "id": f"cred_{provider}_main"}]})
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: integrations)
+
+    raws = {}
+    for provider, label in [("claude", "personal"), ("claude", "work"), ("claude", "third"),
+                            ("chatgpt", "personal"), ("chatgpt", "work"), ("kimi", "main"),
+                            ("zai", "main"), ("grok", "main"), ("openrouter", "main")]:
+        raws[f"{provider}:{label}"] = ok_raw(provider, label)
+    raws["claude:third"]["windows"] = [{"label": "weekly", "kind": "weekly_all", "percent": 33,
+                                        "resets_at": NOW + 1000}]
+    rows = [{"label": label, "selected": label == "third", "status": "ok", "retry_at": None,
+             "reading": raws[f"claude:{label}"], "frame_line": None}
+            for label in ("personal", "work", "third")]
+    calls = {"claude": 0, "census": 0, "account": [], "chatgpt": [], "api": 0, "new": [], "read_provider": []}
+
+    def primary(**kwargs):
+        calls["claude"] += 1
+        return raws["claude:third"]
+
+    def named(label, **kwargs):
+        calls["account"].append((label, kwargs))
+        return raws[f"claude:{label}"], None
+
+    def census(*args, **kwargs):
+        calls["census"] += 1
+        return rows
+
+    def chatgpt(label=None, **kwargs):
+        calls["chatgpt"].append((label, kwargs))
+        if label is None:
+            label = "work"
+        return raws[f"chatgpt:{label}"]
+
+    def read_all():
+        calls["api"] += 1
+        return {provider: raws[f"{provider}:main"] for provider in ("kimi", "zai", "grok", "openrouter")}
+
+    def new(provider, account, options, ctx):
+        calls["new"].append((provider, account.id, options.force, options.renew))
+        return raws[f"{provider}:{account.label}"]
+
+    def read_provider(provider, **kwargs):
+        calls["read_provider"].append((provider, kwargs))
+        return raws[f"{provider}:main"]
+
+    monkeypatch.setattr(oc_usage, "claude_usage", primary)
+    monkeypatch.setattr(oc_usage, "account_usage", named)
+    monkeypatch.setattr(oc_usage, "claude_account_census", census)
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage", chatgpt)
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", read_all)
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_provider", read_provider)
+    monkeypatch.setattr(subs, "_read_new_raw", new)
+    return calls, raws, rows
+
+
+def test_default_cli_has_all_nine_in_order_and_reads_each_claude_once(tmp_path, monkeypatch, capsys):
+    calls, raws, rows = install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main(["--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    expected = ["claude:personal", "claude:work", "claude:third", "chatgpt:personal", "chatgpt:work",
+                "kimi:main", "zai:main", "grok:main", "openrouter:main"]
+    assert [reading["id"] for reading in output["subscriptions"]["accounts"]] == expected
+    assert output["claude"] == raws["claude:third"] and output["claude_accounts"] == rows
+    assert output["chatgpt"] == raws["chatgpt:work"]
+    assert all(output[provider] == raws[f"{provider}:main"] for provider in ("kimi", "zai", "grok", "openrouter"))
+    assert calls["claude"] == 1 and calls["census"] == 1 and calls["account"] == []
+    assert calls["api"] == 1 and calls["new"] == []  # active raw readings are reused, not repeated through the registry
+    assert [label for label, _ in calls["chatgpt"]] == [None, "personal"]
+
+
+def test_default_text_uses_registry_order_and_one_json_object_stays_clean(tmp_path, monkeypatch, capsys):
+    install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main([]) == 0
+    text = capsys.readouterr().out
+    for label in ("personal", "work", "third", "main"):
+        assert label in text
+    assert text.index("account personal") < text.index("account work") < text.index("account third")
+    assert "Kimi Code" in text and "z.ai" in text and "Grok" in text and "OpenRouter" in text
+
+
+def test_provider_claude_reuses_census_for_snapshot_and_touches_no_other_provider(tmp_path, monkeypatch, capsys):
+    calls, _, _ = install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main(["--provider", "claude", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert [row["id"] for row in output["subscriptions"]["accounts"]] == [
+        "claude:personal", "claude:work", "claude:third"]
+    assert calls["claude"] == 1 and calls["census"] == 1 and calls["account"] == []
+    assert calls["api"] == 0 and calls["new"] == [] and calls["chatgpt"] == []
+
+
+def test_named_claude_keeps_census_but_subscription_is_only_named(tmp_path, monkeypatch, capsys):
+    calls, _, rows = install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main(["--account", "work", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["account_requested"] == "work" and output["claude_accounts"] == rows
+    assert output["subscription"]["id"] == "claude:work" and "subscriptions" not in output
+    assert [label for label, _ in calls["account"]] == ["work"]
+    assert calls["census"] == 1 and calls["api"] == 0 and calls["chatgpt"] == []
+
+
+def test_chatgpt_focused_read_adds_only_normalized_subscription(tmp_path, monkeypatch, capsys):
+    calls, _, _ = install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main(["--provider", "chatgpt", "--account", "personal", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["subscription"]["id"] == "chatgpt:personal"
+    assert [label for label, _ in calls["chatgpt"]] == ["personal"]
+    assert calls["claude"] == 0 and calls["api"] == 0
+
+
+@pytest.mark.parametrize("argv", [
+    ["--account", "kimi:main", "--json"],
+    ["--provider", "kimi", "--account", "main", "--refresh-only", "--json"],
+])
+def test_new_provider_named_forms_read_only_that_credential(tmp_path, monkeypatch, capsys, argv):
+    calls, _, _ = install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main(argv) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["subscription"]["id"] == "kimi:main" and output["kimi"]["account"]["identity"] == "cred_kimi_main"
+    assert "subscriptions" not in output and calls["new"][-1][0] == "kimi"
+    assert calls["api"] == 0 and calls["claude"] == 0 and calls["chatgpt"] == []
+    if "--refresh-only" in argv:
+        assert calls["new"][-1][2:] == (True, "never")
+
+
+def test_provider_openrouter_applies_registry_warning_to_raw_and_snapshot(tmp_path, monkeypatch, capsys):
+    calls, raws, _ = install_cli_fakes(tmp_path, monkeypatch)
+    path = Path(__import__("os").environ[subs.REGISTRY_ENV])
+    data = json.loads(path.read_text())
+    for row in data["accounts"]:
+        if row["provider"] == "openrouter":
+            row["settings"]["warn_below_usd"] = 25
+    path.write_text(json.dumps(data))
+    balance = {"id": "credits", "kind": "prepaid", "scope": "account", "currency": "USD",
+               "total": 100, "used": 90, "remaining": 10, "period": "lifetime", "warn_below": 50, "low": False}
+    raws["openrouter:main"]["balances"] = [balance]
+    assert oc_usage.main(["--provider", "openrouter", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["openrouter"]["balances"][0]["warn_below"] == 25
+    assert output["openrouter"]["balances"][0]["low"] is True
+    assert output["subscriptions"]["accounts"][0]["balances"][0]["low"] is True
+    assert calls["new"] == [] and calls["read_provider"][0][0] == "openrouter"
+
+
+def test_malformed_registry_is_reported_without_changing_success_exit(tmp_path, monkeypatch, capsys):
+    path = write_registry(tmp_path, "not json")
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda **kw: {"ok": False, "error": "offline"})
+    monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **k: [])
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "offline", "notes": []})
+    monkeypatch.setattr(oc_usage, "claude_frame_line", lambda: None)
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {"kimi": ok_raw("kimi")})
+    assert oc_usage.main(["--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert "invalid JSON" in output["subscriptions"]["registry"]["error"]
+    assert oc_usage.main([]) == 0
+    text = capsys.readouterr().out
+    assert text.startswith("❌ subscriptions.json: ") and "showing enrolled and discovered accounts" in text

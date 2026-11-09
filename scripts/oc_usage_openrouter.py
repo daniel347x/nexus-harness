@@ -32,7 +32,7 @@ def _error_detail(error: BaseException) -> tuple[int | None, str]:
     status = getattr(error, "status", None)
     if isinstance(status, int) and not isinstance(status, bool):
         return status, f"HTTP {status}"
-    return None, type(error).__name__
+    return None, api._safe_error(error)
 
 
 def _read_endpoints(fetch: Callable[[str, dict], Any], headers: dict) -> dict:
@@ -104,7 +104,7 @@ def _key_limit(row: dict) -> dict | None:
         "remaining": remaining,
         "period": period,
         "resets_at": None,
-        "reset_semantics": "timestamp" if row["limit_reset"] else "never",
+        "reset_semantics": "unknown",
         "enabled": True,
         "warn_below": None,
         "low": None,
@@ -188,7 +188,7 @@ def _money_threshold(value: float) -> str:
 def render_openrouter(reading: dict) -> list[str]:
     """Render the lifetime allotment and independent key usage; never squeeze the balance into a window."""
     from oc_usage import when
-    title = "🔋 OpenRouter prepaid credit"
+    title = "🔋 OpenRouter prepaid credit" + api.account_suffix(reading)
     if not reading.get("ok") and not reading.get("stale"):
         lines = [f"{title}: unavailable: {reading.get('error')}"]
         if reading.get("retry_at"):

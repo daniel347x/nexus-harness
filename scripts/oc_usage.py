@@ -330,14 +330,16 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
         raise RuntimeError(message) from None
 
 
-def when(value: Any) -> str:
-    """Local 'Sun 17:00' from an epoch number or an ISO timestamp; '?' when unreadable."""
+def when(value: Any, now: float | None = None) -> str:
+    """Local weekday/time, with the date included when a reset is over six days out; '?' when unreadable."""
     try:
         if isinstance(value, (int, float)):
             ts = float(value)
         else:
             ts = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-        return time.strftime("%a %H:%M", time.localtime(round(ts / 60) * 60))  # 20:59:59.7 reads as 21:00
+        current = time.time() if now is None else now
+        pattern = "%a %m-%d %H:%M" if ts - current > 6 * 86400 else "%a %H:%M"
+        return time.strftime(pattern, time.localtime(round(ts / 60) * 60))  # 20:59:59.7 reads as 21:00
     except (TypeError, ValueError, OverflowError):
         return "?"
 
@@ -931,6 +933,9 @@ def trigger_claude_renewal(account: dict, reading: dict, now: float | None = Non
                         retry = current.get("retry_at")
                         if not isinstance(retry, (int, float)) or retry <= now:
                             retry = current["expires_at"]
+                        if current.get("status") == "failed":
+                            return {"status": "cooldown", "retry_at": retry,
+                                    "error": current.get("error") or "Claude login renewal failed recently"}
                         return {"status": "in_flight", "retry_at": retry}
                 except (OSError, ValueError):
                     pass
@@ -946,15 +951,15 @@ def trigger_claude_renewal(account: dict, reading: dict, now: float | None = Non
                       env=env, cwd=str(Path(__file__).resolve().parent), start_new_session=True, close_fds=True)
                 return {"status": "started", "retry_at": claim["retry_at"]}
             except Exception as error:
+                detail = "could not start background Claude renewal (" + type(error).__name__ + ")"
                 if owner is not None:
                     try:
                         current = json.loads(marker.read_text())
                         if isinstance(current, dict) and current.get("owner") == owner:
-                            marker.unlink()
+                            return _record_claude_renewal_failure_claim(marker, owner, label, now, detail)
                     except (OSError, ValueError):
                         pass
-                return {"status": "failed", "retry_at": None,
-                        "error": "could not start background Claude renewal (" + type(error).__name__ + ")"}
+                return {"status": "failed", "retry_at": None, "error": detail}
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
     except Exception as error:
@@ -962,8 +967,50 @@ def trigger_claude_renewal(account: dict, reading: dict, now: float | None = Non
                 "error": "could not claim background Claude renewal (" + type(error).__name__ + ")"}
 
 
+def _record_claude_renewal_failure_claim(marker: Path, owner: str, label: str, now: float, error: str) -> dict:
+    """Keep a short, secret-free failure marker so every caller does not launch another native renewal."""
+    detail = str(error or "Claude login renewal failed").replace("\r", " ").replace("\n", " ").strip()
+    retry_at = now + CLAUDE_RENEWAL_RETRY
+    claim = {"schemaVersion": 1, "owner": owner, "label": label, "status": "failed",
+             "started_at": now, "expires_at": retry_at, "retry_at": retry_at, "error": detail}
+    _atomic_private(marker, (json.dumps(claim) + "\n").encode())
+    return {"status": "failed", "retry_at": retry_at, "error": detail}
+
+
+def _record_claude_renewal_failure(key: str, owner: str, reading: dict, now: float | None = None) -> dict | None:
+    """The detached worker records only a genuine local-auth/native-renewal failure, not a quota HTTP failure."""
+    if not re.fullmatch(r"[0-9a-f]{64}", key or "") or not owner:
+        return None
+    if not (reading.get("needs_login") or reading.get("local_auth_error")):
+        return None
+    now = time.time() if now is None else now
+    marker = CLAUDE_CACHE_DIR / (key + ".renewal.json")
+    lock_path = CLAUDE_CACHE_DIR / (key + ".renewal.lock")
+    label = (reading.get("account") or {}).get("label") or "default"
+    error = reading.get("error") or "Claude login renewal failed; run a deliberate --refresh to see the account error"
+    try:
+        import fcntl
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            try:
+                current = json.loads(marker.read_text())
+                if not isinstance(current, dict) or current.get("owner") != owner:
+                    return None
+                return _record_claude_renewal_failure_claim(marker, owner, label, now, error)
+            except (OSError, ValueError):
+                return None
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except Exception:
+        return None
+
+
 def _clear_claude_renewal(key: str, owner: str) -> None:
-    """Finish only this worker's own claim; a crashed worker's marker is left to its TTL."""
+    """Finish only this worker's own live claim; its short failure cooldown and a crashed worker's marker remain."""
     if not re.fullmatch(r"[0-9a-f]{64}", key or "") or not owner:
         return
     marker = CLAUDE_CACHE_DIR / (key + ".renewal.json")
@@ -978,7 +1025,7 @@ def _clear_claude_renewal(key: str, owner: str) -> None:
                 return
             try:
                 current = json.loads(marker.read_text())
-                if isinstance(current, dict) and current.get("owner") == owner:
+                if isinstance(current, dict) and current.get("owner") == owner and current.get("status") != "failed":
                     marker.unlink()
             except (OSError, ValueError):
                 pass
@@ -992,7 +1039,7 @@ def _clear_claude_renewal(key: str, owner: str) -> None:
 #   id=oc-usage@claude_account_census,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read every enrolled Claude account in registry order through account_usage and the shared identity caches, reusing the legacy primary reading. Mark the actual new-work selection; for each due login trigger one detached renewal outside claude_usage, then return the locked ok/stale/refresh_triggered/auth_needed/rate_limited/unavailable status with retry_at and account-bound readings.,
+#   comment=Read every enrolled Claude account through account_usage and shared identity caches, reusing the legacy primary. Trigger at most one detached due-login renewal and hold a short failure cooldown, returning account-bound ok/stale/refresh_triggered/auth_needed/rate_limited/unavailable readings with retry_at.,
 # ]
 def claude_account_census(primary_reading: dict, primary_frame: str | None = None,
                           primary_label: str | None = None, read_options: dict | None = None,
@@ -1053,10 +1100,25 @@ def claude_account_census(primary_reading: dict, primary_frame: str | None = Non
                                      message=CLAUDE_RENEWAL_MESSAGE)
                 else:
                     projected["note"] = "Claude login renewal is in flight."
-            elif renewal and renewal.get("status") == "failed":
+            elif renewal and renewal.get("status") in {"failed", "cooldown"}:
+                error = renewal.get("error") or "Claude login renewal failed recently"
                 row["renewal"] = renewal
-                projected["renewal_error"] = renewal["error"]
-                projected["note"] = renewal["error"]
+                row["message"] = error
+                if renewal.get("retry_at") is not None:
+                    row["retry_at"] = renewal["retry_at"]
+                    projected["retry_at"] = renewal["retry_at"]
+                projected["renewal_error"] = error
+                projected["note"] = error
+                projected.pop("refresh_triggered", None)
+                if projected.get("ok") and not projected.get("stale"):
+                    pass  # a still-current reading stays ok; the renewal problem is additional information
+                elif projected.get("stale") or projected.get("windows"):
+                    row["status"] = "stale"
+                    projected["stale"] = True
+                    projected["status"] = "stale"
+                else:
+                    row["status"] = "auth_needed"
+                    projected.update(status="auth_needed", needs_login=True, local_auth_error=True, error=error)
         rows.append(row)
     return rows
 
@@ -1427,7 +1489,14 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None,
             lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
             if frame_line:
                 lines.append(f"   last host frame (no Fable limit): {frame_line}")
-        if claude.get("note"):
+        refreshing = claude.get("refresh_triggered") is True or claude.get("status") == "refresh_triggered"
+        if refreshing:
+            retry = claude.get("retry_at")
+            retry_text = time.strftime("%H:%M", time.localtime(round(retry / 60) * 60)) if isinstance(retry, (int, float)) else "?"
+            lines.append(f"   ⏳ not available yet — refresh triggered; retry about {retry_text}")
+            if claude.get("note") and claude["note"] != CLAUDE_RENEWAL_MESSAGE:
+                lines.append("   " + claude["note"])
+        elif claude.get("note"):
             lines.append("   " + claude["note"] + (f" Retry after {when(claude['retry_at'])}." if claude.get("retry_at") else ""))
         elif claude.get("stale") and claude.get("error"):
             lines.append("   current reading unavailable: " + claude["error"])
@@ -1456,6 +1525,64 @@ def render_claude_account_census(rows: list[dict]) -> list[str]:
     return lines
 
 
+def _compat_subscription_account(provider: str, label: str, raw: dict | None = None):
+    """A discovery-fallback identity only; a configured registry account always wins."""
+    import oc_subscriptions as subs
+    adapter = subs.ADAPTERS[provider]
+    credential = ({"kind": "enrolled"} if adapter.credential_kind == "enrolled" else
+                  {"kind": "opencode", "integration": adapter.integration, "id": None})
+    return subs.Account(provider, label, f"{provider}:{label}", True, None, (credential,),
+                        dict(adapter.settings), "discovered")
+
+
+def _preload_active_api_readings(registry, readings: dict[str, dict], raw_readings: dict[str, dict]) -> None:
+    """Reuse today's active-provider reads only where the registry names the same credential."""
+    for item in registry.accounts:
+        if item.provider not in oc_usage_api.PROVIDERS or item.id in raw_readings:
+            continue
+        raw = readings.get(item.provider)
+        if not isinstance(raw, dict):
+            continue
+        identity = (raw.get("account") or {}).get("identity")
+        credential_id = item.credentials[0].get("id")
+        if credential_id is None or identity == credential_id:
+            if item.provider == "openrouter":
+                oc_usage_openrouter._apply_warning(raw, item.settings["warn_below_usd"])
+            raw_readings[item.id] = raw
+
+
+def _render_subscription_blocks(readings: list[dict], raw_readings: dict[str, dict],
+                                claude_frames: dict[str, str | None] | None = None,
+                                fallback_api: dict[str, dict] | None = None,
+                                fallback_blocks: dict[str, list[str]] | None = None) -> list[str]:
+    """Render enabled registry accounts in adapter order, with legacy raw blocks for enrolled providers."""
+    import oc_subscriptions as subs
+    lines = []
+    frames = claude_frames or {}
+    fallback_api = fallback_api or {}
+    fallback_blocks = fallback_blocks or {}
+    for provider in subs.PROVIDERS:
+        group = [reading for reading in readings if reading.get("provider") == provider]
+        if not group and provider in fallback_blocks:
+            lines.extend(fallback_blocks[provider])
+            continue
+        if not group and provider in fallback_api:
+            lines.extend(oc_usage_api.PROVIDERS[provider]["render"](fallback_api[provider]))
+            continue
+        for reading in group:
+            if reading.get("status") == "disabled":
+                lines.append(f"🔋 {subs.ADAPTERS[provider].title} · {reading['account']['label']} · disabled")
+                continue
+            raw = raw_readings.get(reading["id"], reading)
+            if provider == "claude":
+                lines.extend(render(raw, None, frames.get(reading["id"])))
+            elif provider == "chatgpt":
+                lines.extend(render_chatgpt(raw))
+            else:
+                lines.extend(oc_usage_api.PROVIDERS[provider]["render"](reading))
+    return lines
+
+
 def _list_accounts(json_output: bool) -> int:
     """`--provider chatgpt --list-accounts`: the configured entries and OpenCode's live active ID/label; no quota read."""
     try:
@@ -1477,27 +1604,29 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: legacy Claude/ChatGPT readings and flags stay compatible while every enrolled Claude account appears under claude_accounts and registered subscription providers (including Grok OAuth) add focused/default reads and additive JSON keys. Due Claude logins renew in detached oc_usage.py workers; --refresh keeps deliberate synchronous renewal and --refresh-only stays non-renewing. Default text is Claude census, ChatGPT, then registered providers; any ok reading admits exit 0.,
+#   comment=Subscription quota CLI: legacy raw readings and call forms stay compatible while the registry adds every account in adapter order, P:L focused reads and normalized subscription/subscriptions JSON. Claude raw, census and snapshot share the same readings; due logins renew only in detached oc_usage.py workers, and exit status follows the call's contract.,
 # ]
 def main(argv: list[str] | None = None) -> int:
+    import oc_subscriptions as subs
+
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
-                                 epilog="ChatGPT: each configured account renews only its own Codex OAuth (private atomic "
-                                        "backup); OpenCode credentials are never changed. Kimi and z.ai read their active "
-                                        "OpenCode API keys without printing them. Failed readings fall back explicitly "
-                                        "STALE with age. Active-account state is a configured binding, not identity proof.")
+                                 epilog="Every subscription appears in one call. Claude and ChatGPT keep their account "
+                                        "bindings; Kimi, z.ai, Grok OAuth and OpenRouter read saved OpenCode credentials "
+                                        "without printing them. Use --account P:LABEL for any provider. Failed readings "
+                                        "fall back explicitly STALE with age; unknown is never zero or another account.")
     provider_choices = ("claude", "chatgpt", *oc_usage_api.PROVIDERS)
     ap.add_argument("--provider", choices=provider_choices, metavar="{" + ",".join(provider_choices) + "}",
-                    help="read only this provider (default: Claude, ChatGPT and every registered API-key provider); "
-                         "with --account it says which kind of account the label names")
-    ap.add_argument("--account", metavar="LABEL",
-                    help="read this account explicitly: any enrolled Claude label by default, a configured ChatGPT "
-                         "account with --provider chatgpt, or `main` with --provider kimi/zai/grok; nothing is switched")
+                    help="read only this provider (default: Claude, ChatGPT and every other subscription); "
+                         "with --account it selects the account kind")
+    ap.add_argument("--account", metavar="P:LABEL",
+                    help="read one account explicitly: a bare label means Claude; P:LABEL works for Claude, ChatGPT, "
+                         "Kimi, z.ai, Grok and OpenRouter; --provider P --account LABEL is equivalent; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
     ap.add_argument("--refresh", action="store_true", help="deliberately renew a due Claude login with native /context and refresh quota/banked resets; never bypasses provider backoff")
-    ap.add_argument("--refresh-only", action="store_true", help="refresh every Claude reading (30s minimum) without starting Claude, renewing its login, or triggering a background renewal; for automatic readers")
+    ap.add_argument("--refresh-only", action="store_true", help="force readings without starting Claude, renewing its login, or triggering a background renewal; provider backoff always wins")
     ap.add_argument("--refresh-codex", action="store_true",
                     help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
     args = ap.parse_args(argv)
@@ -1505,18 +1634,6 @@ def main(argv: list[str] | None = None) -> int:
     renewal_key = os.environ.get("OC_USAGE_RENEWAL_CACHE_KEY", "")
     if renewal_owner and renewal_key:
         atexit.register(_clear_claude_renewal, renewal_key, renewal_owner)
-    claude_options = ({'force': True, **({'renew': True} if args.refresh else {})}
-                      if args.refresh or args.refresh_only else {})
-
-    def census(primary, frame):
-        if renewal_owner:
-            return None, None  # the detached worker performs only its one legacy named read
-        try:
-            skip = (args.account or ((primary.get("account") or {}).get("label"))) if args.refresh else None
-            return (claude_account_census(primary, frame, args.account, claude_options,
-                                          allow_renewal=not args.refresh_only, skip_renewal_label=skip), None)
-        except Exception as error:
-            return [], "could not enumerate Claude accounts (" + type(error).__name__ + ")"
 
     if args.list_accounts:
         if args.provider != "chatgpt":
@@ -1526,24 +1643,116 @@ def main(argv: list[str] | None = None) -> int:
         if args.refresh_codex:
             ap.error("--list-accounts reads no quota and cannot refresh Codex OAuth")
         return _list_accounts(json_output=args.json)
-    if args.provider in oc_usage_api.PROVIDERS:
-        reading = oc_usage_api.read_provider(args.provider, account=args.account)
-        if args.json:
-            print(json.dumps({"provider": args.provider, "account_requested": args.account,
-                              args.provider: reading}, indent=1))
+
+    account_provider = account_label = None
+    if args.account is not None:
+        if ":" in args.account:
+            account_provider, account_label = args.account.split(":", 1)
+            if account_provider not in provider_choices or not account_label:
+                ap.error("--account must be LABEL or P:LABEL with a built-in provider")
+            if args.provider is not None and account_provider != args.provider:
+                ap.error("--account provider does not match --provider")
         else:
-            print("\n".join(oc_usage_api.PROVIDERS[args.provider]["render"](reading)))
-        return 0 if reading.get("ok") else 1
-    if args.provider == "chatgpt":
-        reading = chatgpt_account_usage(args.account, force_refresh=args.refresh_codex)
+            account_provider, account_label = args.provider or "claude", args.account
+
+    registry = subs._current_registry()
+    ctx = subs.Context()
+    renew_mode = "never" if args.refresh_only else "auto"
+    claude_options = ({'force': True, **({'renew': True} if args.refresh else {})}
+                      if args.refresh or args.refresh_only else {})
+    census_options = dict(claude_options)
+    census_options.pop("force", None)  # B2: only the primary read is forced; the pane's other accounts stay cache-first.
+
+    def find_account(ref):
+        try:
+            return subs._resolve_account(registry, ref)
+        except subs.RegistryError:
+            return None
+
+    def census(primary, frame):
+        if renewal_owner:
+            return None, None  # the detached worker performs only its one legacy named read
+        try:
+            skip = (account_label or ((primary.get("account") or {}).get("label"))) if args.refresh else None
+            return (claude_account_census(primary, frame, account_label, census_options,
+                                          allow_renewal=not args.refresh_only, skip_renewal_label=skip), None)
+        except Exception as error:
+            return [], "could not enumerate Claude accounts (" + type(error).__name__ + ")"
+
+    def claude_raw(primary, frame, rows):
+        raws, frames = {}, {}
+        for row in rows or []:
+            label = row.get("label")
+            if label:
+                raws[f"claude:{label}"] = row.get("reading") or {}
+                frames[f"claude:{label}"] = row.get("frame_line")
+        label = (primary.get("account") or {}).get("label") or account_label
+        if label:
+            raws.setdefault(f"claude:{label}", primary)
+            frames.setdefault(f"claude:{label}", frame)
+        return raws, frames
+
+    def registry_notice():
+        lines = []
+        if registry.error:
+            lines.append(f"❌ subscriptions.json: {registry.error}; showing enrolled and discovered accounts")
+        lines.extend(f"⚠️ {warning}" for warning in registry.warnings)
+        return lines
+
+    def normalized_one(item, raw):
+        return subs._read_usage_account(item, subs.ReadOptions(), ctx, raw)
+
+    if args.provider in oc_usage_api.PROVIDERS or account_provider in oc_usage_api.PROVIDERS:
+        provider = args.provider or account_provider
+        if account_label is not None:
+            ref = f"{provider}:{account_label}"
+            item = find_account(ref)
+            if item is None:
+                raw = oc_usage_api.read_provider(provider, account=account_label, force=args.refresh_only)
+                item = _compat_subscription_account(provider, account_label, raw)
+                reading = normalized_one(item, raw)
+            else:
+                raws = {}
+                reading = subs._read_usage_account(
+                    item, subs.ReadOptions(force=args.refresh_only, renew=renew_mode), ctx, raw_readings=raws)
+                raw = raws[item.id]
+            if args.json:
+                print(json.dumps({"provider": provider, "account_requested": args.account,
+                                  provider: raw, "subscription": reading}, indent=1))
+            else:
+                print("\n".join(registry_notice() + oc_usage_api.PROVIDERS[provider]["render"](reading)))
+            return 0 if reading.get("ok") else 1
+
+        primary = oc_usage_api.read_provider(provider, force=args.refresh_only)
+        raws = {}
+        _preload_active_api_readings(registry, {provider: primary}, raws)
+        readings = subs._read_selected(registry, provider, force=args.refresh_only,
+                                       renew=renew_mode, ctx=ctx, raw_readings=raws)
+        result = subs._snapshot_from_readings(registry, readings, time.time(), provider)
         if args.json:
-            print(json.dumps({"provider": "chatgpt", "account_requested": args.account, "chatgpt": reading}, indent=1))
+            print(json.dumps({"provider": provider, "account_requested": args.account,
+                              provider: primary, "subscriptions": result}, indent=1))
         else:
-            print("\n".join(render_chatgpt(reading)))
-        return 0 if reading.get("ok") else 1
-    if args.provider == "claude" or (args.provider is None and args.account is not None):
-        if args.account is not None:
-            claude, frame = account_usage(args.account, **claude_options)
+            lines = registry_notice() + _render_subscription_blocks(
+                readings, raws, fallback_api={provider: primary})
+            print("\n".join(lines))
+        return 0 if (any(reading.get("ok") for reading in readings) or primary.get("ok")) else 1
+
+    if args.provider == "chatgpt" or account_provider == "chatgpt":
+        raw = chatgpt_account_usage(account_label, force_refresh=args.refresh_codex)
+        label = account_label or (raw.get("account") or {}).get("label") or "default"
+        item = find_account(f"chatgpt:{label}") or _compat_subscription_account("chatgpt", label, raw)
+        reading = normalized_one(item, raw)
+        if args.json:
+            print(json.dumps({"provider": "chatgpt", "account_requested": args.account,
+                              "chatgpt": raw, "subscription": reading}, indent=1))
+        else:
+            print("\n".join(registry_notice() + render_chatgpt(raw)))
+        return 0 if raw.get("ok") else 1
+
+    if args.provider == "claude" or account_provider == "claude":
+        if account_label is not None:
+            claude, frame = account_usage(account_label, **claude_options)
         else:
             claude = None
             if not args.refresh:
@@ -1556,22 +1765,37 @@ def main(argv: list[str] | None = None) -> int:
             if claude is None:
                 claude = claude_usage(**claude_options)
             frame = None if claude.get("ok") else claude_frame_line()
+        if renewal_owner:
+            _record_claude_renewal_failure(renewal_key, renewal_owner, claude)
         accounts, accounts_error = census(claude, frame)
+        raws, frames = claude_raw(claude, frame, accounts)
+        readings = subs._read_selected(registry, "claude", renew=renew_mode, ctx=ctx, raw_readings=raws)
         if args.json:
             payload = {"claude": claude, "chatgpt": None, "claude_frame_line": frame}
             if accounts is not None:
                 payload["claude_accounts"] = accounts
             if accounts_error:
                 payload["claude_accounts_error"] = accounts_error
-            if args.account is not None:
+            if account_label is not None:
                 payload["account_requested"] = args.account
+                reading = next((row for row in readings if row["id"] == f"claude:{account_label}"), None)
+                if reading is None:
+                    item = _compat_subscription_account("claude", account_label, claude)
+                    reading = normalized_one(item, claude)
+                payload["subscription"] = reading
+            else:
+                payload["subscriptions"] = subs._snapshot_from_readings(registry, readings, time.time(), "claude")
             print(json.dumps(payload, indent=1))
         else:
-            lines = render_claude_account_census(accounts) if accounts else render(claude, None, frame)
+            if account_label is not None:
+                lines = render_claude_account_census(accounts) if accounts else render(claude, None, frame)
+            else:
+                lines = _render_subscription_blocks(readings, raws, frames)
             if accounts_error:
                 lines.append("   " + accounts_error)
-            print("\n".join(lines))
+            print("\n".join(registry_notice() + lines))
         return 0 if claude.get("ok") else 1
+
     claude = None
     if not args.refresh:
         try:
@@ -1586,6 +1810,16 @@ def main(argv: list[str] | None = None) -> int:
     api_readings = oc_usage_api.read_all()
     frame = None if claude.get("ok") else claude_frame_line()
     accounts, accounts_error = census(claude, frame)
+    raws, frames = claude_raw(claude, frame, accounts)
+    chatgpt_label = (chatgpt.get("account") or {}).get("label") or "default"
+    raws[f"chatgpt:{chatgpt_label}"] = chatgpt
+    _preload_active_api_readings(registry, api_readings, raws)
+    readings = []
+    for provider in subs.PROVIDERS:
+        readings.extend(subs._read_selected(
+            registry, provider, force=args.refresh_only if provider in oc_usage_api.PROVIDERS else False,
+            renew=renew_mode, ctx=ctx, raw_readings=raws))
+    result = subs._snapshot_from_readings(registry, readings, time.time())
     if args.json:
         payload = {"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}
         if accounts is not None:
@@ -1593,16 +1827,22 @@ def main(argv: list[str] | None = None) -> int:
         if accounts_error:
             payload["claude_accounts_error"] = accounts_error
         payload.update(api_readings)
+        payload["subscriptions"] = result
         print(json.dumps(payload, indent=1))
     else:
-        claude_lines = render_claude_account_census(accounts) if accounts else render(claude, None, frame)
+        fallback = {}
+        if not any(reading["provider"] == "claude" for reading in readings):
+            fallback["claude"] = (render_claude_account_census(accounts) if accounts else render(claude, None, frame))
+        if not any(reading["provider"] == "chatgpt" for reading in readings):
+            fallback["chatgpt"] = render_chatgpt(chatgpt)
+        lines = registry_notice() + _render_subscription_blocks(
+            readings, raws, frames, fallback_api=api_readings, fallback_blocks=fallback)
         if accounts_error:
-            claude_lines.append("   " + accounts_error)
-        api_lines = render(None, None, api_readings=api_readings)
-        print("\n".join(claude_lines + render_chatgpt(chatgpt) + api_lines))
+            lines.append("   " + accounts_error)
+        print("\n".join(lines))
     any_claude_ok = any((row.get("reading") or {}).get("ok") for row in accounts or [])
-    return 0 if (claude.get("ok") or chatgpt.get("ok") or any_claude_ok
-                 or any(r.get("ok") for r in api_readings.values())) else 1
+    return 0 if (any(reading.get("ok") for reading in readings) or claude.get("ok") or chatgpt.get("ok")
+                 or any_claude_ok or any(r.get("ok") for r in api_readings.values())) else 1
 
 
 if __name__ == "__main__":

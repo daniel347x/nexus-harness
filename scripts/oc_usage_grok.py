@@ -49,7 +49,7 @@ def _epoch(value: Any) -> float | None:
 #   id=oc-usage-grok@parse_grok,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project the Grok CLI billing config into one account-wide weekly percentage window with whole-point ceiling resolution and billing-period reset; retain only contract-allowlisted detail and never turn prepaid credit into subscription overage.,
+#   comment=Project the Grok CLI billing config into one coarse weekly window; values over 100 clamp to an exhausted 100/0 with a note, unknown stays null, and prepaid credit never becomes subscription overage.,
 # ]
 def parse_grok(body: Any) -> dict:
     """Normalize the coarse weekly meter; missing or invalid numbers stay unknown."""
@@ -65,7 +65,8 @@ def parse_grok(body: Any) -> dict:
     if end is None:
         end = _epoch(period.get("end"))
     raw_percent = _number(config.get("creditUsagePercent"))
-    percent = math.ceil(raw_percent) if raw_percent is not None and 0 <= raw_percent <= 100 else None
+    percent = (100 if raw_percent is not None and raw_percent > 100 else
+               math.ceil(raw_percent) if raw_percent is not None and 0 <= raw_percent <= 100 else None)
     products = config.get("productUsage")
     product_usage = []
     for row in products if isinstance(products, list) else []:
@@ -78,6 +79,8 @@ def parse_grok(body: Any) -> dict:
     unified = config.get("isUnifiedBillingUser")
     top_up = config.get("topUpMethod")
     notes = ["account-wide weekly pool; whole points, rounded up"]
+    if raw_percent is not None and raw_percent > 100:
+        notes.append("provider reports over 100%; pool exhausted")
     if percent is None:
         notes.append("weekly usage percentage is not reported or is invalid; it is unknown, not zero")
     if end is None:
@@ -210,7 +213,7 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
             reading = api._read_locked({**spec, "parse": parse}, public_account, token, identity,
                                        path, billing, current, now is not None, force)
             if rejected:
-                reading["status"] = "stale" if reading["stale"] else "auth_needed"
+                reading["status"] = "auth_needed"
                 state = api._read_state(path, identity)
                 state["latest"] = reading
                 try:
@@ -235,11 +238,11 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
 #   id=oc-usage-grok@render_grok,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render Grok's account-wide weekly used percentage and billing-period reset with one rounding note from the source lines and the overage-off hard-stop fact; auth failures and historical readings remain explicit.,
+#   comment=Render Grok's account-wide weekly percentage and reset with its plan/label/active header, one rounding note and the overage-off hard-stop fact; auth failures and historical readings remain explicit.,
 # ]
 def render_grok(reading: dict) -> list[str]:
     from oc_usage import when
-    title = "🛸 Grok subscription"
+    title = "🛸 Grok subscription" + api.account_suffix(reading)
     if reading.get("stale"):
         title += "  ⚠️ STALE — historical reading, NOT current quota"
     if not reading.get("ok") and not reading.get("stale"):

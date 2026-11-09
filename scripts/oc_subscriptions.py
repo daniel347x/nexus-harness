@@ -972,9 +972,20 @@ def _read_claude_raw(account: Account, options: ReadOptions, ctx: Context) -> di
                            message=oc_usage.CLAUDE_RENEWAL_MESSAGE)
             else:
                 raw["note"] = "Claude login renewal is in flight."
-        elif renewal and renewal.get("status") == "failed":
-            raw["renewal_error"] = renewal["error"]
-            raw["note"] = renewal["error"]
+        elif renewal and renewal.get("status") in {"failed", "cooldown"}:
+            error = renewal.get("error") or "Claude login renewal failed recently"
+            raw["renewal_error"] = error
+            raw["note"] = error
+            if renewal.get("retry_at") is not None:
+                raw["retry_at"] = renewal["retry_at"]
+            raw.pop("refresh_triggered", None)
+            if raw.get("ok") and not raw.get("stale"):
+                pass
+            elif raw.get("stale") or raw.get("windows"):
+                raw["status"] = "stale"
+                raw["stale"] = True
+            else:
+                raw.update(status="auth_needed", needs_login=True, local_auth_error=True, error=error)
     return raw
 
 
