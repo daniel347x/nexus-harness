@@ -36,6 +36,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 - **Subscription quota:** `bash scripts/oc.sh usage` prints Claude Max and ChatGPT, then Kimi Code's five-hour/monthly
   windows and z.ai's five-hour/weekly credit windows. Use `--provider kimi` or `--provider zai` for one; `--json`
   adds `kimi` and `zai` readings without changing the existing keys. Both use the active OpenCode credential in memory.
+- **OpenRouter prepaid credit:** plain `oc.sh usage` also prints the lifetime balance remaining of total credit and
+  current-key usage, or use `oc.sh usage --provider openrouter`; `--json` adds the normalized `openrouter` reading.
+  The balance is `total_credits - total_usage`, never resets, and warns below $50 by default; a configured key limit
+  is separate. A `/credits` 403 leaves that balance unknown rather than zero while `/key` usage still shows.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.

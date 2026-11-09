@@ -277,6 +277,7 @@ def _safe_error(error: BaseException) -> str:
 
 def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: str, path: Path,
                  fetch: Callable[[str, dict], Any], now: float, fixed_now: bool, force: bool) -> dict:
+    """Read through the default single GET or a provider's composite-fetch hook, then normalize."""
     state = _read_state(path, identity)
     good = state.get("last_good") if isinstance(state.get("last_good"), dict) else None
     retry_at = state.get("retry_at") if isinstance(state.get("retry_at"), (int, float)) else 0
@@ -287,9 +288,10 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
     if good and not force and isinstance(observed, (int, float)) and 0 <= now - observed < CACHE_TTL:
         return _fresh(good, account, now)
     try:
+        fetch = spec.get("fetch") or fetch
         body = fetch(spec["url"], spec["headers"](api_key))
         parsed = spec["parse"](body)
-        if not parsed.get("windows") and not parsed.get("balances"):
+        if not parsed.get("windows") and not parsed.get("balances") and not spec.get("allow_empty"):
             raise ProviderError("usage endpoint returned no quota windows or balances")
         if not fixed_now:
             now = time.time()
@@ -331,7 +333,7 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 #   id=oc-usage-api@read_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve one registered provider's active or credential_id-selected key, serialize same-account reads, honor fresh-cache and persisted 429 Retry-After/backoff, emit the locked normalized contract, and retain only identity-matched last-good readings with true age and explicit status on failure.,
+#   comment=Resolve one registered provider's active or credential_id-selected key, serialize same-account reads, honor fresh-cache and persisted 429 Retry-After/backoff, allow a declared composite-fetch/empty-reading adapter, emit the locked normalized contract, and retain only identity-matched last-good readings with true age and explicit status on failure.,
 # ]
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
