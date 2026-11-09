@@ -19,6 +19,7 @@ def empty_subscription_registry(monkeypatch, tmp_path):
     import oc_subscriptions as subs
     registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
     monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
     monkeypatch.setattr(U, "CLAUDE_CACHE_DIR", tmp_path / "claude-cache")
 
 
@@ -268,6 +269,7 @@ def test_main_json_preserves_legacy_claude_and_adds_account_census(monkeypatch, 
     monkeypatch.setattr(U, "claude_usage", lambda **kw: primary)
     monkeypatch.setattr(U, "chatgpt_account_usage", lambda **kw: {"ok": False, "error": "offline"})
     monkeypatch.setattr(U, "claude_account_census", lambda *a, **k: rows)
+    monkeypatch.setattr(U.oc_usage_api, "read_all", lambda: {})
     assert U.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["claude"] == original

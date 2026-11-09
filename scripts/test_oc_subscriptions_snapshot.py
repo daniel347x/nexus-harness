@@ -334,6 +334,18 @@ def test_default_text_uses_registry_order_and_one_json_object_stays_clean(tmp_pa
         assert label in text
     assert text.index("account personal") < text.index("account work") < text.index("account third")
     assert "Kimi Code" in text and "z.ai" in text and "Grok" in text and "OpenRouter" in text
+    claude_headers = [line for line in text.splitlines() if line.startswith("🔋 Claude Max")]
+    assert len(claude_headers) == 3 and claude_headers[2].endswith(" · selected for new work")
+    assert text.count(" · selected for new work") == 1
+
+
+def test_provider_claude_text_marks_only_the_selected_account(tmp_path, monkeypatch, capsys):
+    install_cli_fakes(tmp_path, monkeypatch)
+    assert oc_usage.main(["--provider", "claude"]) == 0
+    text = capsys.readouterr().out
+    claude_headers = [line for line in text.splitlines() if line.startswith("🔋 Claude Max")]
+    assert len(claude_headers) == 3 and claude_headers[2].endswith(" · selected for new work")
+    assert text.count(" · selected for new work") == 1
 
 
 def test_provider_claude_reuses_census_for_snapshot_and_touches_no_other_provider(tmp_path, monkeypatch, capsys):
@@ -354,6 +366,18 @@ def test_named_claude_keeps_census_but_subscription_is_only_named(tmp_path, monk
     assert output["subscription"]["id"] == "claude:work" and "subscriptions" not in output
     assert [label for label, _ in calls["account"]] == ["work"]
     assert calls["census"] == 1 and calls["api"] == 0 and calls["chatgpt"] == []
+
+
+def test_detached_worker_does_not_read_or_renew_other_registry_accounts(tmp_path, monkeypatch, capsys):
+    calls, _, _ = install_cli_fakes(tmp_path, monkeypatch)
+    monkeypatch.setenv("OC_USAGE_RENEWAL_WORKER", "worker-owner")
+    monkeypatch.setenv("OC_USAGE_RENEWAL_CACHE_KEY", "a" * 64)
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: pytest.fail("worker must not census the registry"))
+    assert oc_usage.main(["--account", "personal", "--refresh", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["subscription"]["id"] == "claude:personal" and "claude_accounts" not in output
+    assert [label for label, _ in calls["account"]] == ["personal"]
+    assert calls["census"] == 0 and calls["new"] == []
 
 
 def test_chatgpt_focused_read_adds_only_normalized_subscription(tmp_path, monkeypatch, capsys):
@@ -378,6 +402,15 @@ def test_new_provider_named_forms_read_only_that_credential(tmp_path, monkeypatc
     assert calls["api"] == 0 and calls["claude"] == 0 and calls["chatgpt"] == []
     if "--refresh-only" in argv:
         assert calls["new"][-1][2:] == (True, "never")
+
+
+def test_new_provider_exit_uses_registry_accounts_not_unregistered_legacy_active(tmp_path, monkeypatch, capsys):
+    registry = subs.Registry([], "compat", str(tmp_path / "absent.json"), None, [])
+    monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_provider", lambda provider, **kwargs: ok_raw(provider))
+    assert oc_usage.main(["--provider", "kimi", "--json"]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["kimi"]["ok"] is True and output["subscriptions"]["accounts"] == []
 
 
 def test_provider_openrouter_applies_registry_warning_to_raw_and_snapshot(tmp_path, monkeypatch, capsys):
@@ -430,6 +463,7 @@ def test_main_installs_sigterm_keyboard_interrupt_for_verified_switch_rollback(t
     import runpy
     import signal as signal_module
     registered = {}
+    monkeypatch.setattr(oc_client, "oc_get", lambda *args, **kwargs: [])
     monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
     monkeypatch.setattr(sys, "argv", ["oc_subscriptions.py", "list", "--json"])
     monkeypatch.setattr(signal_module, "signal", lambda sig, handler: registered.setdefault(sig, handler))

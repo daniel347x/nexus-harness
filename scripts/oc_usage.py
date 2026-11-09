@@ -899,7 +899,7 @@ def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None
 #   id=oc-usage@trigger_claude_renewal,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start the existing native --refresh worker detached for one due Claude login, never a model turn or selection. A per-identity expiring marker and nonblocking lock deduplicate concurrent callers; the caller keeps stale last-good or the exact pending message, provider backoff wins, and worker output stays off the terminal.,
+#   comment=Start the existing native --refresh worker detached for one due Claude login, never a model turn or selection. A per-identity marker and nonblocking lock deduplicate callers; started/in_flight/failed/cooldown results preserve backoff and prevent repeat native calls, and worker output stays off the terminal.,
 # ]
 def trigger_claude_renewal(account: dict, reading: dict, now: float | None = None,
                            spawn=subprocess.Popen) -> dict | None:
@@ -1539,7 +1539,7 @@ def render_claude_account_census(rows: list[dict]) -> list[str]:
     return lines
 
 
-def _compat_subscription_account(provider: str, label: str, raw: dict | None = None):
+def _compat_subscription_account(provider: str, label: str):
     """A discovery-fallback identity only; a configured registry account always wins."""
     import oc_subscriptions as subs
     adapter = subs.ADAPTERS[provider]
@@ -1589,7 +1589,10 @@ def _render_subscription_blocks(readings: list[dict], raw_readings: dict[str, di
                 continue
             raw = raw_readings.get(reading["id"], reading)
             if provider == "claude":
-                lines.extend(render(raw, None, frames.get(reading["id"])))
+                block = render(raw, None, frames.get(reading["id"]))
+                if block and reading["account"].get("active") is True:
+                    block[0] += " · selected for new work"
+                lines.extend(block)
             elif provider == "chatgpt":
                 lines.extend(render_chatgpt(raw))
             else:
@@ -1723,7 +1726,7 @@ def main(argv: list[str] | None = None) -> int:
             item = find_account(ref)
             if item is None:
                 raw = oc_usage_api.read_provider(provider, account=account_label, force=args.refresh_only)
-                item = _compat_subscription_account(provider, account_label, raw)
+                item = _compat_subscription_account(provider, account_label)
                 reading = normalized_one(item, raw)
             else:
                 raws = {}
@@ -1750,12 +1753,12 @@ def main(argv: list[str] | None = None) -> int:
             lines = registry_notice() + _render_subscription_blocks(
                 readings, raws, fallback_api={provider: primary})
             print("\n".join(lines))
-        return 0 if (any(reading.get("ok") for reading in readings) or primary.get("ok")) else 1
+        return 0 if any(reading.get("ok") for reading in readings) else 1
 
     if args.provider == "chatgpt" or account_provider == "chatgpt":
         raw = chatgpt_account_usage(account_label, force_refresh=args.refresh_codex)
         label = account_label or (raw.get("account") or {}).get("label") or "default"
-        item = find_account(f"chatgpt:{label}") or _compat_subscription_account("chatgpt", label, raw)
+        item = find_account(f"chatgpt:{label}") or _compat_subscription_account("chatgpt", label)
         reading = normalized_one(item, raw)
         if args.json:
             print(json.dumps({"provider": "chatgpt", "account_requested": args.account,
@@ -1783,7 +1786,8 @@ def main(argv: list[str] | None = None) -> int:
             _record_claude_renewal_failure(renewal_key, renewal_owner, claude)
         accounts, accounts_error = census(claude, frame)
         raws, frames = claude_raw(claude, frame, accounts)
-        readings = subs._read_selected(registry, "claude", renew=renew_mode, ctx=ctx, raw_readings=raws)
+        readings = ([] if renewal_owner else
+                    subs._read_selected(registry, "claude", renew=renew_mode, ctx=ctx, raw_readings=raws))
         if args.json:
             payload = {"claude": claude, "chatgpt": None, "claude_frame_line": frame}
             if accounts is not None:
@@ -1794,7 +1798,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload["account_requested"] = args.account
                 reading = next((row for row in readings if row["id"] == f"claude:{account_label}"), None)
                 if reading is None:
-                    item = _compat_subscription_account("claude", account_label, claude)
+                    item = _compat_subscription_account("claude", account_label)
                     reading = normalized_one(item, claude)
                 payload["subscription"] = reading
             else:

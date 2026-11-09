@@ -73,6 +73,7 @@ def no_live_network(monkeypatch, tmp_path):
     import oc_subscriptions as subs
     registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
     monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
     monkeypatch.setattr(api, "STATE_DIR", tmp_path)
     monkeypatch.setattr(oc_client, "oc_get", getter())
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: pytest.fail("unexpected live provider GET"))
@@ -328,6 +329,8 @@ def test_credentials_and_extra_body_fields_never_reach_output_cache_or_logs(tmp_
     assert "5% used" in text and "95% left" in text
     assert set(reading["provider_data"]) == DETAIL
     assert reading["provider_data"]["product_usage"] == [{"product": "Api", "usage_percent": 5.0}]
+    import oc_subscriptions as subs
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: [reading])
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: BILLING)
     assert oc_usage.main(["--provider", "grok", "--json"]) == 0
     captured = capsys.readouterr()

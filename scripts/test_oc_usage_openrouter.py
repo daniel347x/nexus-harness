@@ -19,6 +19,7 @@ def empty_subscription_registry(monkeypatch, tmp_path):
     import oc_subscriptions as subs
     registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
     monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
 
 
 OPENROUTER_KEY = "sk-or-v1-fixture-secret"
@@ -166,6 +167,14 @@ def test_key_limit_is_a_separate_resetting_balance_and_renders():
     assert "$24.50 left of $100.00 · resets weekly" in text
 
 
+def test_key_limit_with_no_reset_is_never_not_unknown():
+    body = copy.deepcopy(LIMITED_KEY_BODY)
+    body["data"]["limit_reset"] = None
+    parsed = openrouter.parse_openrouter(bundle(key=body))
+    key_limit = parsed["balances"][1]
+    assert key_limit["period"] == "lifetime" and key_limit["reset_semantics"] == "never"
+
+
 def test_credits_403_with_an_unlimited_key_is_a_real_key_reading_not_empty(tmp_path):
     def forbidden(url, headers):
         if url == openrouter.KEY_URL:
@@ -308,8 +317,11 @@ def test_existing_single_endpoint_provider_still_uses_the_default_fetch(tmp_path
 def test_focused_cli_uses_the_two_endpoint_hook_and_additive_json_without_leaks(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(api, "STATE_DIR", tmp_path)
     monkeypatch.setattr(oc_client, "oc_get", lambda route, timeout=10: route_data(credentials(), route))
+    import oc_subscriptions as subs
     calls = []
     monkeypatch.setattr(oc_usage, "http_json", successful_fetch(calls))
+    normalized = {"id": "openrouter:main", "provider": "openrouter", "ok": True, "status": "ok", "account": {}}
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: [normalized])
     assert oc_usage.main(["--provider", "openrouter", "--json"]) == 0
     output = capsys.readouterr().out
     data = json.loads(output)

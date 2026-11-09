@@ -104,7 +104,7 @@ def _key_limit(row: dict) -> dict | None:
         "remaining": remaining,
         "period": period,
         "resets_at": None,
-        "reset_semantics": "unknown",
+        "reset_semantics": "unknown" if row["limit_reset"] else "never",
         "enabled": True,
         "warn_below": None,
         "low": None,

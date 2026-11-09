@@ -19,6 +19,7 @@ def empty_subscription_registry(monkeypatch, tmp_path):
     import oc_subscriptions as subs
     registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
     monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
 
 
 KIMI_KEY = "sk-kimi-fixture-secret"
@@ -292,9 +293,11 @@ def test_missing_credential_and_server_failure_are_explicit_unknown_without_trac
 
 
 def test_cli_focused_read_uses_real_credential_seam_and_never_prints_key(tmp_path, monkeypatch, capsys):
+    import oc_subscriptions as subs
     monkeypatch.setattr(api, "STATE_DIR", tmp_path)
     monkeypatch.setattr(oc_client, "oc_get", lambda route, timeout=10: route_data(credentials(), route))
     monkeypatch.setattr(oc_usage, "http_json", lambda url, headers, timeout=None: KIMI_BODY)
+    monkeypatch.setattr(subs, "_read_selected", lambda *args, **kwargs: [_normalized("kimi")])
     assert oc_usage.main(["--provider", "kimi", "--json"]) == 0
     output = capsys.readouterr().out
     data = json.loads(output)

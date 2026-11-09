@@ -18,6 +18,7 @@ def empty_subscription_registry(monkeypatch, tmp_path):
     import oc_subscriptions as subs
     registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
     monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
 
 
 CLAUDE_PAYLOAD = {
