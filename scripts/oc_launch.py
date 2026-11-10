@@ -23,7 +23,7 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
       after the star. A failed card warns with its exact repair command and never abandons the launch.
       Quick programs were starred and carded when oc_quick created their root. Resumes, promotions and later launches never star;
      a failed star only warns, never blocks the launch. No Manager App/server is needed.
-  3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
+  3. compose the FIXED ignition sentence (the orientation lives in the global system prompt since Manager-Session-069), then one determined model/harness stamp when both are known (an unknown model stamps nothing; see compose_ignition):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
      A QUICK PROGRAM root (its `policy:` says `profile: quick`) gets the quick ignition instead, automatically:
@@ -180,13 +180,60 @@ def compose_row(n: int, entry_action: str, human_present: bool, authority: str, 
     )
 
 
+# Model-id tokens the Conductor's core maps to a block. One hit stamps; none or several stamp nothing.
+_IGNITION_FAMILIES = (
+    ("deepseek", "DeepSeek"),
+    ("gemini", "Gemini"),
+    ("claude", "Claude"),
+    ("grok", "Grok"),
+    ("kimi", "Kimi"),
+    ("glm", "GLM"),
+    ("gpt", "GPT"),
+)
+_IGNITION_HARNESS = {"claude": "Claude Code", "opencode": "OpenCode"}
+
+
+def _ignition_family(model_id: str) -> str | None:
+    """The one family named by the model id, or None when it names none or more than one."""
+    low = model_id.lower()
+    hits = [name for token, name in _IGNITION_FAMILIES if token in low]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _ignition_stamp(model: str | None, variant: str | None) -> str:
+    """The model/harness sentence, or '' when the id is unknown or the family is not recognized.
+
+    A missing stamp keeps today's frontier authority: the caller must not refuse or demote.
+    Harness is oc_backend.backend_for, not a second routing rule. announce=False: run() already
+    announced the Claude-backend switch before this sentence is composed."""
+    spec = (model or "").strip()
+    if not spec:
+        return ""
+    try:
+        parts = oc_backend.model_parts(spec)
+        backend = oc_backend.backend_for(spec.split("#", 1)[0], announce=False)
+    except oc_backend.SeatError:
+        return ""
+    family = _ignition_family(parts["model"])
+    harness = _IGNITION_HARNESS.get(backend)
+    if not family or not harness:
+        return ""
+    level = (variant or parts.get("variant") or "").strip() or None
+    shown = spec.split("#", 1)[0]
+    if level:
+        return f" Your model: {family} ({shown}, {level}); harness: {harness}."
+    return f" Your model: {family} ({shown}); harness: {harness}."
+
+
 # @beacon[
 #   id=auto-beacon@compose_ignition-ecq3,
 #   role=compose_ignition,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=The fixed Conductor ignition, plus model family, id, variant and harness when both are known; an unknown model stamps nothing.,
 # ]
-def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str]) -> str:
+def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str],
+                     model: str | None = None, variant: str | None = None) -> str:
     verb = "Resuming from" if resume else "Seeded program at"
     s = (f"You are the CONDUCTOR. Read {IGNITION_ROOT} and follow it. "
          f"{verb} {program}. Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
@@ -194,7 +241,7 @@ def compose_ignition(program: str, resume: bool, n: int, human_present: bool, br
         s += f" Brief: {briefs[0]}."
     elif briefs:
         s += " Briefs: " + ", ".join(briefs) + "."
-    return s
+    return s + _ignition_stamp(model, variant)
 
 
 # @beacon[
@@ -769,7 +816,10 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"⚠️  a quick program's Conductor follows {QUICK_PAGE} and reads no brief: --brief {briefs} is not sent")
             ignition = compose_quick_ignition(program, quick_job, args.resume, n, args.human_present)
         else:
-            ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
+            # Self-resume has already filled args.model / args.variant from the predecessor row
+            # (model_from_binding) or the Claude host record; a normal launch already has --model / --variant.
+            ignition = compose_ignition(program, args.resume, n, args.human_present, briefs,
+                                        args.model, args.variant)
         model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
             model_ref["variant"] = args.variant

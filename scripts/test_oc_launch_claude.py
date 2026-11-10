@@ -213,7 +213,8 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert labels["title"] == f"{PROG}-002 · scratch" and labels["kind"] == "conductor" and labels["registry_n"] == 2
     assert labels["model_ref"] == "anthropic/claude-opus-5-5#xhigh" and labels["quick_program"] is False
     assert env.host.system_prompt == sp.compose_conductor_prompt()["text"]            # the composed replace-mode prompt
-    assert env.host.sent == [oc_launch.compose_ignition(PROG, True, 2, False, [])]     # the same fixed ignition
+    assert env.host.sent == [oc_launch.compose_ignition(
+        PROG, True, 2, False, [], "anthropic/claude-opus-5-5", "xhigh")]     # the same ignition, stamp included
     rows = rows_of(env.wf.note)
     assert oc_binding.row_binding(rows[2]) == ("claude", eid)
     assert rows[2].get("opencode_session_id") is None and rows[2]["state"] == "registered"

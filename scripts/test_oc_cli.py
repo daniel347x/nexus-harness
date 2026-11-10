@@ -124,6 +124,33 @@ class Ignition(unittest.TestCase):
         s = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
         self.assertTrue(s.endswith("human_present: false."))
 
+    def test_claude_model_stamps_family_and_harness(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", True, 2, False, [],
+                                       "anthropic/claude-opus-5-5", "xhigh")
+        self.assertTrue(s.endswith(
+            " Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code."))
+        self.assertIn("Resuming from [ap:PROG]. Registry session number 002. human_present: false.", s)
+
+    def test_gpt_model_stamps_family_and_opencode(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"],
+                                       "openai/gpt-6.1-sol", "xhigh")
+        self.assertEqual(
+            s,
+            "You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. "
+            "Seeded program at [ap:PROG]. Registry session number 001. human_present: false. "
+            "Brief: [ap:X]. Your model: GPT (openai/gpt-6.1-sol, xhigh); harness: OpenCode.")
+
+    def test_unknown_model_stamps_nothing(self):
+        plain = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
+        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], "acme/not-a-model", "high"), plain)
+        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], "", "high"), plain)
+        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], None, None), plain)
+
+    def test_no_variant_omits_the_level(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", True, 12, False, [], "openai/gpt-6.1-sol", None)
+        self.assertTrue(s.endswith(" Your model: GPT (openai/gpt-6.1-sol); harness: OpenCode."))
+        self.assertNotIn(", );", s)
+
 
 class Steer(unittest.TestCase):
     def test_single_line(self):
