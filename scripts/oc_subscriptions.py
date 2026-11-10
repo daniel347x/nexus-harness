@@ -34,7 +34,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter")
+PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STATUSES = {"disabled", "auth_needed", "rate_limited", "refresh_triggered", "ok", "stale", "unavailable"}
 RENEW_VALUES = {"auto", "deliberate", "never"}
@@ -49,6 +49,7 @@ SOURCE = {
     "zai": "api/monitor/usage/quota/limit · OpenCode credential",
     "grok": "v1/billing · OpenCode credential",
     "openrouter": "api/v1/credits + api/v1/key · OpenCode credential",
+    "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
     "claude": {"opus_separate", "extra_usage", "frame_line", "needs_login", "account_stamp"},
@@ -58,6 +59,7 @@ ALLOWED_PROVIDER_DATA = {
     "grok": {"product_usage", "unified_billing", "period_start", "period_end", "prepaid_balance_usd",
              "top_up_method", "token_expires_at"},
     "openrouter": {"keys", "credits_endpoint"},
+    "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
 
@@ -240,8 +242,9 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
         refs = row.get("credentials")
         if not isinstance(refs, list) or not refs:
             raise _account_error(path, index, account_id, "credentials", "must be a non-empty array")
-        if adapter.credential_kind == "enrolled" and len(refs) != 1:
-            raise _account_error(path, index, account_id, "credentials", "enrolled accounts take exactly one reference")
+        if adapter.credential_kind in ("enrolled", "ledger") and len(refs) != 1:
+            raise _account_error(path, index, account_id, "credentials",
+                                 f"{adapter.credential_kind} accounts take exactly one reference")
         clean_refs = []
         for ref_index, ref in enumerate(refs):
             where = f"credentials[{ref_index}]"
@@ -251,7 +254,7 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
             if kind != adapter.credential_kind:
                 raise _account_error(path, index, account_id, where + ".kind",
                                      f"{provider} allows only {adapter.credential_kind!r}")
-            allowed = {"kind"} if kind == "enrolled" else {"kind", "integration", "id", "name"}
+            allowed = {"kind"} if kind in ("enrolled", "ledger") else {"kind", "integration", "id", "name"}
             extra = sorted(set(ref) - allowed)
             if extra:
                 raise _account_error(path, index, account_id, where, f"unknown field(s): {', '.join(extra)}")
@@ -293,9 +296,50 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
                                      "must be a number greater than or equal to 0")
         if provider == "kimi" and "region" in settings and settings["region"] not in ("global", "cn"):
             raise _account_error(path, index, account_id, "settings.region", "must be 'global' or 'cn'")
+        if provider == "ledger":
+            detail = _ledger_settings_error(settings)
+            if detail:
+                raise _account_error(path, index, account_id, "settings", detail)
         result.append(Account(provider, label, account_id, enabled, plan, tuple(clean_refs),
                               {**adapter.settings, **settings}, "file"))
     return result, True
+
+
+def _ledger_settings_error(settings: dict) -> str | None:
+    """A ledger account's settings: which OpenCode providers it counts, the allowance, and the windows."""
+    providers = settings.get("providers")
+    if not isinstance(providers, list) or not providers or not all(
+            isinstance(p, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", p) for p in providers):
+        return "providers must be a non-empty array of OpenCode provider ids"
+    limits = settings.get("limits")
+    if not isinstance(limits, dict) or not limits or not all(
+            isinstance(k, str) and k and _number(v) and v > 0 for k, v in limits.items()):
+        return "limits must map model ids (or '*') to list-price dollars per billing period, each greater than 0"
+    windows = settings.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return "windows must be a non-empty array"
+    ids: set[str] = set()
+    for row in windows:
+        if not isinstance(row, dict) or set(row) - {"id", "label", "seconds", "anchor", "share"}:
+            return "each window takes only id, label, seconds or anchor, and share"
+        window_id = row.get("id")
+        if not isinstance(window_id, str) or not LABEL_RE.fullmatch(window_id) or window_id in ids:
+            return "each window needs a unique id matching ^[a-z0-9][a-z0-9-]{0,31}$"
+        ids.add(window_id)
+        if "label" in row and (not isinstance(row["label"], str) or not 0 < len(row["label"]) <= 32):
+            return f"window {window_id}: label must be a string of at most 32 characters"
+        if not _number(row.get("share")) or not 0 < row["share"] <= 1:
+            return f"window {window_id}: share must be greater than 0 and at most 1"
+        if ("seconds" in row) == ("anchor" in row):
+            return f"window {window_id}: give exactly one of seconds (rolling) or anchor (billing month)"
+        if "seconds" in row and (type(row["seconds"]) is not int or row["seconds"] <= 0):
+            return f"window {window_id}: seconds must be a positive integer"
+        if "anchor" in row and (not isinstance(row["anchor"], str) or _epoch(row["anchor"]) is None):
+            return f"window {window_id}: anchor must be an ISO date-time (the plan's purchase time)"
+    concurrency = settings.get("concurrency")
+    if concurrency is not None and (type(concurrency) is not int or concurrency <= 0):
+        return "concurrency must be a positive integer or null"
+    return None
 
 
 def _discover_claude(ctx: Context) -> list[Account]:
@@ -669,6 +713,13 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
         return {**common, "quota_kind": "windows", "renew": "automatic", "switch_modes": ["activate"],
                 "running_account_semantics": "follow_active", "switch_spends_quota": True,
                 "at_limit": "stop", "model_families": ["openai/"]}
+    if provider == "ledger":
+        settings = account.settings if account is not None else {}
+        concurrency = settings.get("concurrency")
+        return {**common, "quota_kind": "windows", "renew": "none", "switch_modes": [],
+                "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
+                "concurrency_limit": concurrency if type(concurrency) is int else None,
+                "model_families": [f"{name}/" for name in settings.get("providers") or []]}
     families = {"kimi": "kimi-code-plan-global/", "zai": "zai-coding-plan/", "grok": "xai/",
                 "openrouter": "openrouter/"}
     quota = "both" if provider == "kimi" else "balance" if provider == "openrouter" else "windows"
@@ -1022,6 +1073,8 @@ def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Co
         return oc_usage.oc_usage_openrouter.openrouter_usage(
             credential_id=credential_id, force=options.force,
             warn_below_usd=account.settings["warn_below_usd"])
+    if provider == "ledger":
+        return oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
     raise RegistryError(f"unknown provider {provider!r}")
 
 
@@ -1057,7 +1110,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 #   id=oc-subscriptions@ADAPTERS,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The six built-in provider adapters in display order; each wraps its existing reader by account, with saved credential ids and OpenRouter's warning setting passed through.,
+#   comment=The built-in provider adapters in display order; each wraps its existing reader by account, with saved credential ids and OpenRouter's warning setting passed through. The last, ledger, is configuration-only: an estimate from the usage database for a plan with no usage endpoint.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
@@ -1073,6 +1126,10 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("openrouter", "OpenRouter", "opencode", "openrouter", {"warn_below_usd": 50}, "openrouter",
             _new_discover("openrouter"), _new_active("openrouter"), _new_reader("openrouter"), _new_normalize,
             _new_capabilities("openrouter")),
+    Adapter("ledger", "Usage-ledger estimate", "ledger", None,
+            {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
+            lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
+            _new_capabilities("ledger")),
 )}
 
 
@@ -1214,6 +1271,7 @@ UNSUPPORTED_SWITCH_REASONS = {
     "kimi": "no second Kimi subscription is enrolled to prove activation and rollback, and no concurrency or refusal probe is permitted",
     "zai": "no second subscription is enrolled to prove activation and rollback",
     "openrouter": "no second key on the prepaid account is enrolled to prove a switch, and creating a key is outside this build",
+    "ledger": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
 }
 
 

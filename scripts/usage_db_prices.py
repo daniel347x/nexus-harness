@@ -10,6 +10,14 @@ from zoneinfo import ZoneInfo
 GLM = {"glm-5.3": (6.9, 1.7, 24.0), "glm-5.3-flash": (2.3, 0.56, 8.0)}
 SINGAPORE = ZoneInfo("Asia/Singapore")
 FAST_MULTIPLIER = 2.5  # Subscription-use proxy, not a published token weighting.
+KIMI_SOURCE = "https://platform.kimi.ai/docs/pricing/chat; https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
+# Published USD per million tokens for a (provider, model) the models.dev catalog lacks or prices wrongly for the
+# plan; a row here wins over the catalog. A new subscription's rows go here (docs/subscription-providers.md, step 5).
+LIST_PRICES = {
+    ("kimi-code-plan-global", "k3.1-pro"): ({"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 10}, KIMI_SOURCE),
+    ("kimi-code-plan-global", "k3.1-pro-highspeed"): (
+        {"input": 4, "cache_read": 0.2, "cache_write": 4, "output": 20}, KIMI_SOURCE),
+}
 
 
 def is_peak(stamp):
@@ -28,7 +36,7 @@ def glm_cost(row, model="glm-5.3-flash", peak=True):
 #   id=usage-db-prices@seed_prices,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stores sourced GLM peak and off-peak credit rates plus observed-model public API list prices; subscription routes never acquire a fabricated zero-dollar price.,
+#   comment=Stores sourced GLM peak and off-peak credit rates plus observed-model public API list prices, a LIST_PRICES row winning over the catalog; subscription routes never acquire a fabricated zero-dollar price.,
 # ]
 def seed_prices(db, catalog=None):
     catalog = catalog or Path.home() / ".cache/opencode/models.json"
@@ -56,11 +64,8 @@ def seed_prices(db, catalog=None):
             cost = catalog_models.get(family, {}).get("cost") or {}
             if cost:
                 source += "; dated model uses its undated family as a proxy"
-        if provider == "kimi-code-plan-global" and model in ("k3.1-pro", "k3.1-pro-highspeed"):
-            cost = {"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 10}
-            if model.endswith("highspeed"):
-                cost.update(input=4, cache_write=4, output=20)
-            source = "https://platform.kimi.ai/docs/pricing/chat; https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
+        if (provider, model) in LIST_PRICES:
+            cost, source = dict(LIST_PRICES[(provider, model)][0]), LIST_PRICES[(provider, model)][1]
         # Native Claude transcripts sometimes use a dated model suffix.
         if provider == "anthropic" and not cost:
             for name, item in models.get("anthropic", {}).get("models", {}).items():

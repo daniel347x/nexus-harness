@@ -28,8 +28,8 @@
       "required": ["provider", "label", "credentials"],
       "properties": {
         "provider": {
-          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter"],
-          "description": "A built-in adapter key."
+          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger"],
+          "description": "A built-in adapter key; ledger is the usage-database estimate for a plan with no usage endpoint."
         },
         "label": {
           "type": "string",
@@ -53,7 +53,8 @@
           "items": {
             "oneOf": [
               {"$ref": "#/$defs/enrolled"},
-              {"$ref": "#/$defs/opencode"}
+              {"$ref": "#/$defs/opencode"},
+              {"$ref": "#/$defs/ledger"}
             ]
           }
         },
@@ -62,7 +63,11 @@
           "additionalProperties": false,
           "properties": {
             "region": {},
-            "warn_below_usd": {}
+            "warn_below_usd": {},
+            "providers": {},
+            "limits": {},
+            "windows": {},
+            "concurrency": {}
           },
           "description": "Only settings declared for this provider."
         }
@@ -142,8 +147,64 @@
               }
             }
           }
+        },
+        {
+          "if": {"properties": {"provider": {"const": "ledger"}}, "required": ["provider"]},
+          "then": {
+            "properties": {
+              "credentials": {"minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/ledger"}},
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["providers", "limits", "windows"],
+                "properties": {
+                  "providers": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+                    "description": "OpenCode provider ids whose calls this plan pays for (the usage database's calls.provider)."
+                  },
+                  "limits": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
+                    "description": "List-price dollars of each model (calls.model) one billing period allows; '*' covers every other model."
+                  },
+                  "windows": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["id", "share"],
+                      "properties": {
+                        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"},
+                        "label": {"type": "string", "maxLength": 32},
+                        "seconds": {"type": "integer", "minimum": 1, "description": "A rolling window of this length."},
+                        "anchor": {"type": "string", "description": "ISO date-time of the purchase: the billing month restarts on its day each month."},
+                        "share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "The fraction of one period's limits this window allows."}
+                      },
+                      "oneOf": [{"required": ["seconds"]}, {"required": ["anchor"]}]
+                    }
+                  },
+                  "concurrency": {"type": ["integer", "null"], "minimum": 1, "description": "Requests in flight the plan allows, when published."}
+                }
+              }
+            }
+          }
         }
       ]
+    },
+    "ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "const": "ledger",
+          "description": "No credential: the reading is estimated from the usage database's own calls."
+        }
+      }
     },
     "enrolled": {
       "type": "object",

@@ -463,6 +463,8 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
                        window_id: Any = None) -> list[dict]:
     if not isinstance(reading, dict):
         return []
+    if reading.get("provider") == "ledger":
+        return []  # an estimate computed from this database's own calls, never a meter to fit rates against
     provider = str(provider_override or reading.get("provider") or "unknown")
     account_obj = reading.get("account") if isinstance(reading.get("account"), dict) else {}
     account = account_override or str(account_obj.get("label") or reading.get("id") or "unknown")

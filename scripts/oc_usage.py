@@ -127,12 +127,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_backend  # the Claude account selector (label/config dir/epoch/identity) and the host frame fallback
 import chatgpt_accounts  # the ChatGPT label → CODEX_HOME/OpenCode-credential registry and the live active-account read
 import oc_usage_api  # the explicit API-key provider registry, credential selection and normalized last-good cache
-# A new API-key provider needs only its own module and one import here; import performs its one registration.
+# A new API-key provider needs its own module, one import here (import performs its one registration) and its
+# adapter in oc_subscriptions.py; docs/subscription-providers.md lists every step.
 import oc_usage_kimi  # noqa: F401
 import oc_usage_zai  # noqa: F401
-# Wave-2 registration slots (replace the marker with the import; separate lines keep their merges independent):
 import oc_usage_grok  # noqa: F401
 import oc_usage_openrouter  # noqa: F401
+import oc_usage_ledger  # noqa: F401  (registry-only: the estimate for plans with no usage endpoint)
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
@@ -1552,7 +1553,7 @@ def _compat_subscription_account(provider: str, label: str):
 def _preload_active_api_readings(registry, readings: dict[str, dict], raw_readings: dict[str, dict]) -> None:
     """Reuse today's active-provider reads only where the registry names the same credential."""
     for item in registry.accounts:
-        if item.provider not in oc_usage_api.PROVIDERS or item.id in raw_readings:
+        if item.provider not in oc_usage_api.active_providers() or item.id in raw_readings:
             continue
         raw = readings.get(item.provider)
         if not isinstance(raw, dict):
@@ -1637,7 +1638,8 @@ def main(argv: list[str] | None = None) -> int:
                          "with --account it selects the account kind")
     ap.add_argument("--account", metavar="P:LABEL",
                     help="read one account explicitly: a bare label means Claude; P:LABEL works for Claude, ChatGPT, "
-                         "Kimi, z.ai, Grok and OpenRouter; --provider P --account LABEL is equivalent; nothing is switched")
+                         "Kimi, z.ai, Grok, OpenRouter and ledger (a usage-database estimate for a plan with no usage "
+                         "endpoint); --provider P --account LABEL is equivalent; nothing is switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
@@ -1825,7 +1827,7 @@ def main(argv: list[str] | None = None) -> int:
     if claude is None:
         claude = claude_usage(**claude_options)
     chatgpt = chatgpt_account_usage(force_refresh=args.refresh_codex)
-    api_readings = ({name: oc_usage_api.read_provider(name, force=True) for name in oc_usage_api.PROVIDERS}
+    api_readings = ({name: oc_usage_api.read_provider(name, force=True) for name in oc_usage_api.active_providers()}
                     if args.refresh_only else oc_usage_api.read_all())
     frame = None if claude.get("ok") else claude_frame_line()
     accounts, accounts_error = census(claude, frame)

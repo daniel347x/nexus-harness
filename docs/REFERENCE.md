@@ -38,7 +38,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
   fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
 - **Every subscription in one call:** `bash scripts/oc.sh usage` prints every enabled account in adapter order:
-  Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine). `--json` preserves
+  Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine), then any ledger
+  estimates. `--json` preserves
   today's raw `claude`, `chatgpt`, `claude_accounts` and provider keys and adds `subscriptions`, the normalized
   snapshot with registry metadata, per-provider active ids and one reading per account. `bash scripts/oc.sh
   subscriptions snapshot [--provider P] [--refresh-only]` prints that same snapshot object. A focused read uses
@@ -59,6 +60,14 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
   warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
   that balance unknown rather than zero while `/key` usage still shows.
+- **A plan with no usage endpoint** (OpenCode Go, Command Code, StepFun, Copilot): a `ledger` account in the registry
+  (`--account ledger:LABEL`) estimates its windows from the usage database, our own calls at list prices against the
+  plan's per-model allowance; it says it is an estimate, names unpriced calls, and is stale when calls have not loaded
+  for 45 minutes.
+- **Adding a provider or a second account:** `docs/subscription-providers.md` (Workflowy [ap:TT2OT8]).
+  `bash scripts/oc.sh provider_check ID` checks a hookup from the files (proxy route, config entry and timeouts, agent
+  files, context profiles, reader or ledger account, list prices); `--all` every provider, `--live` the saved
+  credential and the proxy, exit 1 when a required piece is missing. It changes nothing.
 - **Missing Workflowy tab:** a Manager may run `oc.sh workflowy_tab` when the daemon has zero Workflowy endpoints.
   It reads Chrome's profile inventory and extension registrations, excludes `sample.example`, and opens one plain
   `https://workflowy.com/` tab in the unique enabled NEXUS profile, explicitly selecting its user-data root and profile.

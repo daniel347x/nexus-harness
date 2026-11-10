@@ -391,13 +391,19 @@ def read_provider(name: str, *, credential_id: str | None = None,
         return _cached(good, spec, account_meta, current, detail, status=status)
 
 
+def active_providers() -> list[str]:
+    """Providers with an active-credential reading; a registry-only one (the ledger) reads per account."""
+    return [name for name, spec in PROVIDERS.items() if not spec.get("registry_only")]
+
+
 def read_all() -> dict[str, dict]:
-    """Read every registered provider concurrently, in registration order."""
-    if not PROVIDERS:
+    """Read every active-credential provider concurrently, in registration order."""
+    names = active_providers()
+    if not names:
         return {}
     readings: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=len(PROVIDERS)) as pool:
-        futures = {name: pool.submit(read_provider, name) for name in PROVIDERS}
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        futures = {name: pool.submit(read_provider, name) for name in names}
         for name, future in futures.items():
             try:
                 readings[name] = future.result()

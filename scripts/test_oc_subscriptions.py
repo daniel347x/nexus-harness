@@ -69,9 +69,9 @@ def test_missing_file_is_legal_compatibility_set(tmp_path):
 def test_example_loads_and_shows_n_accounts_and_m_credentials():
     registry = subs.load(str(EXAMPLE))
     assert registry.error is None
-    assert len(registry.accounts) == 8
+    assert len(registry.accounts) == 9
     assert [a.provider for a in registry.accounts] == [
-        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter"]
+        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger"]
     assert [a.label for a in registry.accounts if a.provider == "claude"] == ["home", "office"]
     assert [a.label for a in registry.accounts if a.provider == "chatgpt"] == ["home", "office"]
     openrouter = next(a for a in registry.accounts if a.provider == "openrouter")
@@ -519,7 +519,7 @@ def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeyp
 
 def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):
     monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
-    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter"]
+    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ledger"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
     assert set(subs.SWITCHES) == {"claude", "chatgpt"}
     result = subs.snapshot()
@@ -533,7 +533,7 @@ def test_public_example_and_schema_have_no_private_labels_or_ids():
         for forbidden in ("daniel347x", "cred_1", "personal", "third", ".codex", ".claude"):
             assert forbidden not in text
     example = json.loads(EXAMPLE.read_text())
-    assert {a["label"] for a in example["accounts"]} <= {"home", "office", "main"}
+    assert {a["label"] for a in example["accounts"]} <= {"home", "office", "main", "go"}
     assert all(a["label"] != "default" for a in example["accounts"])
 
 
