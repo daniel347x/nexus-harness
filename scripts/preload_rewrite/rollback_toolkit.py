@@ -5,13 +5,19 @@ Restores the live Toolkit in place from the before-image exports and the pin.
 Prints, and never runs, the git command that reverts the merge commit.
 
     python3 scripts/preload_rewrite/rollback_toolkit.py --dry-run
-    python3 scripts/preload_rewrite/rollback_toolkit.py --apply
+    python3 scripts/preload_rewrite/rollback_toolkit.py --apply --i-mean-it
 
-Before the apply, current notes equal the before-image, so --dry-run lists
-nothing to restore. After the apply, point --current-toolkit / --current-outside
-at the after-export (or pass --live) and it lists exactly the ops the apply did.
+Defaults compare the post-check baseline (halt2/after_check_*.json) with the
+before-image. A dry-run writes nothing. --apply without --i-mean-it refuses
+before any Workflowy call.
 
-Idempotent: a second run against an already-restored tree lists nothing.
+Before writing, the live notes are compared with that baseline. A page that
+differs may hold Dan's own test edits: the run stops and lists them. Pass
+--overwrite-drifted to restore those pages anyway, or --skip-drifted to restore
+the rest and leave the drifted pages as they are.
+
+The printed git revert uses -m 1 because the landing commit is a merge. Run it
+only after the Workflowy restore: the revert also removes this script.
 Never touches Dan's hand copy (BACKUP root 883dff2f).
 """
 from __future__ import annotations
@@ -27,9 +33,12 @@ DEV = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion
 PRIMARY = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion")
 BEFORE_TOOLKIT = DEV / "halt2" / "before_apply_toolkit.json"
 BEFORE_OUTSIDE = DEV / "halt2" / "before_apply_outside.json"
+AFTER_CHECK_TOOLKIT = DEV / "halt2" / "after_check_toolkit.json"
+AFTER_CHECK_OUTSIDE = DEV / "halt2" / "after_check_outside.json"
 PIN = DEV / "s4" / "candidate_export.json"
 MANIFEST = DEV / "halt2" / "apply_manifest.jsonl"
 MERGE_FILE = DEV / "halt2" / "merge_commit.txt"
+MERGE_COMMIT = "b666c73542893110673cafc06732da50204d3c89"
 
 # Nodes the apply moves out of the shadow. Rollback moves each back under its pin parent.
 # Filled from the manifest at runtime. Titles the apply rewrites (live handles).
@@ -305,23 +314,166 @@ def asyncio_apply(restores: list[dict]) -> int:
     return asyncio.run(run())
 
 
-def git_revert_line() -> str:
-    commit = MERGE_FILE.read_text(encoding="utf-8").strip() if MERGE_FILE.exists() else "<MERGE_COMMIT>"
+def git_revert_line(commit: str | None = None) -> str:
+    if not commit:
+        commit = MERGE_FILE.read_text(encoding="utf-8").strip() if MERGE_FILE.exists() else MERGE_COMMIT
     return (
-        f"git -C {PRIMARY} revert --no-edit {commit}\n"
-        "    # printed only; this script never runs it. No reset of main."
+        f"git -C {PRIMARY} revert -m 1 --no-edit {commit}\n"
+        "    # printed only; this script never runs it. -m 1 keeps main's parent. No reset of main.\n"
+        "    # Run this AFTER the Workflowy restore: the revert also removes this script."
     )
 
 
-def main() -> int:
+def short_diff(baseline: str, live: str, width: int = 80) -> str:
+    """One line naming the first difference. A drifted page may hold Dan's own test edits."""
+    b_lines = (baseline or "").splitlines()
+    a_lines = (live or "").splitlines()
+    for i in range(max(len(b_lines), len(a_lines))):
+        bl = b_lines[i] if i < len(b_lines) else ""
+        al = a_lines[i] if i < len(a_lines) else ""
+        if bl != al:
+            return f"line {i + 1}: live {al[:width]!r} vs baseline {bl[:width]!r}"
+    return f"length live {len(live or '')} vs baseline {len(baseline or '')}"
+
+
+def drift_against(live: dict, baseline: dict, handles: list[str]) -> list[dict]:
+    """Pages whose live note or title differs from the post-apply baseline."""
+    live_ix = index_nodes(live)
+    base_ix = index_nodes(baseline)
+    drifted = []
+    seen = set()
+    for handle in handles:
+        node_key = handle
+        lv = live_ix.get(handle)
+        bv = base_ix.get(handle)
+        ident = (lv or bv or {}).get("id") or handle
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if lv is None or bv is None:
+            drifted.append({"handle": handle, "node_id": ident, "detail": "missing from live or baseline"})
+            continue
+        if sha(lv.get("note") or "") != sha(bv.get("note") or ""):
+            drifted.append({
+                "handle": handle,
+                "node_id": lv.get("id"),
+                "delta_chars": len(lv.get("note") or "") - len(bv.get("note") or ""),
+                "diff": short_diff(bv.get("note") or "", lv.get("note") or ""),
+            })
+        if (lv.get("name") or "") != (bv.get("name") or ""):
+            drifted.append({
+                "handle": handle,
+                "node_id": lv.get("id"),
+                "kind": "title",
+                "diff": "title differs from the post-apply baseline",
+            })
+    return drifted
+
+
+def drift_exports(live_toolkit: dict, live_outside: dict, baseline_toolkit: dict, baseline_outside: dict, handles: list[str]) -> list[dict]:
+    """Compare each target with the export that actually holds it. A miss is not a drift."""
+    base_t = index_nodes(baseline_toolkit)
+    base_o = index_nodes(baseline_outside)
+    inside, outside = [], []
+    seen = set()
+    for handle in handles:
+        if handle in seen:
+            continue
+        seen.add(handle)
+        if handle in base_o and handle not in base_t:
+            outside.append(handle)
+        elif handle in base_t:
+            inside.append(handle)
+    return drift_against(live_toolkit, baseline_toolkit, inside) + drift_against(live_outside, baseline_outside, outside)
+
+
+def target_handles(restores: list[dict]) -> list[str]:
+    handles = []
+    for row in restores:
+        if row.get("handle"):
+            handles.append(row["handle"])
+        node_id = row.get("node_id") or ""
+        if node_id:
+            handles.append(node_id.split("-")[0])
+    return handles
+
+
+def apply_decision(restores: list[dict], drifted: list[dict], *, overwrite: bool, skip: bool) -> dict:
+    """Stop, skip, or overwrite. A drifted page may hold Dan's own test edits."""
+    drifted_ids = set()
+    for row in drifted:
+        if row.get("node_id"):
+            drifted_ids.add(row["node_id"])
+            drifted_ids.add(row["node_id"].split("-")[0])
+        if row.get("handle"):
+            drifted_ids.add(row["handle"])
+    if drifted and not overwrite and not skip:
+        return {"stop": True, "write": [], "skipped": list(restores), "drifted": drifted}
+    if skip and drifted:
+        write, skipped = [], []
+        for row in restores:
+            ident = row.get("node_id") or row.get("handle")
+            short_id = (ident or "").split("-")[0]
+            if ident in drifted_ids or short_id in drifted_ids or row.get("handle") in drifted_ids:
+                skipped.append(row)
+            else:
+                write.append(row)
+        return {"stop": False, "write": write, "skipped": skipped, "drifted": drifted}
+    return {"stop": False, "write": list(restores), "skipped": [], "drifted": drifted}
+
+
+def dispatch_apply(decision: dict, writer, *, i_mean_it: bool) -> int:
+    """Refuse without --i-mean-it. Stop on drift unless the caller already chose skip or overwrite."""
+    if not i_mean_it:
+        print("Refusing: pass --apply --i-mean-it to restore the before-image live. Dry-run is the tested path.")
+        return 2
+    if decision.get("stop"):
+        print("STOPPED before any write. A drifted page may hold Dan's own test edits.")
+        for row in decision.get("drifted") or []:
+            print(f"  drifted {row.get('handle')} {row.get('diff') or row.get('detail')}")
+        print("Re-run with --skip-drifted to leave those pages, or --overwrite-drifted to restore them anyway.")
+        return 3
+    writer(decision.get("write") or [])
+    for row in decision.get("skipped") or []:
+        print(f"skipped drifted {row.get('handle')} {row.get('action')}")
+    return 0
+
+
+def main(argv: list[str] | None = None, writer=None) -> int:
     ap = argparse.ArgumentParser(description="Restore the pre-apply Toolkit in place.")
-    ap.add_argument("--dry-run", action="store_true", default=True)
-    ap.add_argument("--apply", action="store_true", help="Write the restores. Default is dry-run.")
-    ap.add_argument("--current-toolkit", type=Path, default=BEFORE_TOOLKIT)
-    ap.add_argument("--current-outside", type=Path, default=BEFORE_OUTSIDE)
+    ap.add_argument("--dry-run", action="store_true", help="Print the restores and write nothing. This is the default.")
+    ap.add_argument("--apply", action="store_true", help="Write the restores. Refuses unless --i-mean-it is also passed.")
+    ap.add_argument("--i-mean-it", action="store_true",
+                    help="Required with --apply. Without it the script exits before any Workflowy call.")
+    ap.add_argument("--current-toolkit", type=Path, default=AFTER_CHECK_TOOLKIT,
+                    help="Post-apply Toolkit export to restore from (default: halt2/after_check_toolkit.json).")
+    ap.add_argument("--current-outside", type=Path, default=AFTER_CHECK_OUTSIDE,
+                    help="Post-apply outside-page export (default: halt2/after_check_outside.json).")
+    ap.add_argument("--baseline-toolkit", type=Path, default=None,
+                    help="Post-apply baseline for the drift check. Defaults to --current-toolkit.")
+    ap.add_argument("--baseline-outside", type=Path, default=None,
+                    help="Post-apply outside baseline. Defaults to --current-outside.")
+    ap.add_argument("--live-toolkit", type=Path, default=None,
+                    help="A fresh live Toolkit export. On --apply, required unless the writer fetches it. "
+                         "A drifted page may hold Dan's own test edits.")
+    ap.add_argument("--live-outside", type=Path, default=None,
+                    help="A fresh live export of the outside pages. A drifted page may hold Dan's own test edits.")
+    ap.add_argument("--overwrite-drifted", action="store_true",
+                    help="Restore drifted pages anyway. A drifted page may hold Dan's own test edits; this overwrites them.")
+    ap.add_argument("--skip-drifted", action="store_true",
+                    help="Restore every page that still matches the baseline, and leave drifted pages as they are. "
+                         "A drifted page may hold Dan's own test edits.")
+    ap.add_argument("--write-ops", action="store_true", help="Also write halt2/rollback_ops.jsonl. A dry-run does not.")
     ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.overwrite_drifted and args.skip_drifted:
+        ap.error("pass only one of --overwrite-drifted and --skip-drifted")
     dry = not args.apply
+
+    for path in (args.current_toolkit, args.current_outside):
+        if not path.is_file():
+            print(f"missing {path}")
+            return 2
 
     ops = manifest_ops()
     pin = load_json(PIN)
@@ -329,24 +481,47 @@ def main() -> int:
     current_outside = load_json(args.current_outside)
     restores = plan(current_toolkit, current_outside, pin=pin, ops=ops)
 
+    baseline_t = load_json(args.baseline_toolkit) if args.baseline_toolkit else current_toolkit
+    baseline_o = load_json(args.baseline_outside) if args.baseline_outside else current_outside
+    if args.live_toolkit:
+        live_t = load_json(args.live_toolkit)
+        live_o = load_json(args.live_outside) if args.live_outside else current_outside
+    else:
+        live_t, live_o = current_toolkit, current_outside
+    drifted = drift_exports(live_t, live_o, baseline_t, baseline_o, target_handles(restores))
+    # A handle present in both exports must not be listed twice.
+    seen_drift = set()
+    unique_drift = []
+    for row in drifted:
+        ident = (row.get("node_id"), row.get("kind"), row.get("diff") or row.get("detail"))
+        if ident in seen_drift:
+            continue
+        seen_drift.add(ident)
+        unique_drift.append(row)
+    decision = apply_decision(restores, unique_drift, overwrite=args.overwrite_drifted, skip=args.skip_drifted)
+
     print(f"rollback {'DRY-RUN' if dry else 'APPLY'} · current toolkit {args.current_toolkit.name} · outside {args.current_outside.name}")
     print(f"ops listed: {len(restores)}")
+    print(f"drifted: {len(unique_drift)}")
     if not restores:
         print("nothing to restore (current notes and titles match the before-image; moved nodes are not in the live export)")
     for row in restores:
         delta = row.get("delta_chars")
         extra = f" delta_chars={delta}" if delta is not None else ""
         print(f"  {row.get('action')} {row.get('handle')}{extra} { {k: v for k, v in row.items() if k not in ('action', 'handle', 'before_name', 'current_name')} }")
+    if unique_drift:
+        print("drift (a drifted page may hold Dan's own test edits):")
+        for row in unique_drift:
+            print(f"  drifted {row.get('handle')} {row.get('diff') or row.get('detail')}")
     print("--- git (printed, never run) ---")
     print(git_revert_line())
-    emit_ops(restores, DEV / "halt2" / "rollback_ops.jsonl")
-    print(f"op list: {DEV / 'halt2' / 'rollback_ops.jsonl'}")
+    if args.write_ops:
+        emit_ops(restores, DEV / "halt2" / "rollback_ops.jsonl")
+        print(f"op list: {DEV / 'halt2' / 'rollback_ops.jsonl'}")
 
     if args.self_test:
-        # One fabricated note change and one fabricated move must appear, and a second plan against the before-image must be empty.
         mutated = json.loads(json.dumps(current_toolkit))
         mutated["nodes"][1]["note"] = (mutated["nodes"][1].get("note") or "") + "\nROLLBACK SELFTEST"
-        # Plant a moved-node record under the toolkit root so move-back is visible.
         pin_node = next(n for n in pin["nodes"] if n["id"].startswith("1fff0aaf"))
         planted = dict(pin_node)
         planted["parent_id"] = "f382b87e-bce3-4bb6-9cc3-455ebe272896"
@@ -354,22 +529,25 @@ def main() -> int:
         mutated["nodes"].append(planted)
         test_plan = plan(mutated, current_outside, pin=pin, ops=ops)
         actions = {(r.get("action"), r.get("handle")) for r in test_plan}
-        assert ("restore-note", mutated["nodes"][1]["id"][:8]) in actions or any(r.get("action") == "restore-note" for r in test_plan)
+        assert any(r.get("action") == "restore-note" for r in test_plan)
         assert any(r.get("action") == "move-back" and r.get("handle") == "1fff0aaf" for r in test_plan), actions
         identity = plan(load_json(BEFORE_TOOLKIT), load_json(BEFORE_OUTSIDE), pin=pin, ops=ops)
         assert identity == [], identity[:5]
         print("self-test: ok (fabricated note + move-back detected; identity plan empty)")
 
-    if not dry:
-        if not restores:
-            print("nothing to write")
-            return 0
-        print(f"APPLY would write {len(restores)} restores. This entry point writes them only with --apply --i-mean-it.")
-        if "--i-mean-it" not in sys.argv:
-            print("Refusing: pass --apply --i-mean-it to restore the before-image live. Dry-run is the tested path.")
-            return 2
-        return asyncio_apply(restores)
-    return 0
+    if dry:
+        return 0
+    if not restores:
+        print("nothing to write")
+        return 0
+    # Refuse before any writer, and before a live Workflowy fetch.
+    if not args.i_mean_it:
+        print("Refusing: pass --apply --i-mean-it to restore the before-image live. Dry-run is the tested path.")
+        return 2
+    if args.live_toolkit is None:
+        print("Refusing: --apply needs --live-toolkit (a fresh export) so a page Dan edited while testing is not overwritten unseen.")
+        return 2
+    return dispatch_apply(decision, writer or asyncio_apply, i_mean_it=True)
 
 
 if __name__ == "__main__":
