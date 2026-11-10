@@ -690,8 +690,9 @@ async def _purpose_probe(wf, run, previous, metadata):
             row = await _read_reference(wf, source.get("handle") or source["id"], 0)
             note = row.get("note") or ""
             if source.get("class") == "assignment":
+                # The same contract text select_sources fingerprints (_contract_text).
                 match = RESULT.search(note)
-                note = note[:match.start()] if match else note
+                note = (note[:match.start()] if match else note).rstrip()
             if _hash(note) != source.get("contractFingerprint"):
                 return True
         return False

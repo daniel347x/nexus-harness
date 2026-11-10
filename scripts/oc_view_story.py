@@ -161,6 +161,14 @@ def _different(before, after):
     return any(before.get(key) != after.get(key) for key in ("createdAt", "modifiedAt", "completed"))
 
 
+def _contract_text(item):
+    """The text a purpose fingerprint covers. A quick assignment is its prefix before the
+    first Result/PARTIAL heading, without trailing blank lines: appending the first Result
+    (and its blank separator) to a growing socket is not a changed contract."""
+    text = item.get("text") or ""
+    return text.rstrip() if item.get("class") == "assignment" else text
+
+
 def _windows(note, *, plan=False):
     """Actual plan/purpose sections of long specs, with exact inclusive line windows.
 
@@ -569,7 +577,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     # (which carries orientation only when it changed) fingerprints the same purpose.
     orientation = [item for item in candidates if item["section"] == "orientation" and item["eligible"]
                    and item["text"] is not None]
-    purpose_fingerprint = _hash([purpose_card, [(item["id"], item["class"], item["text"]) for item in orientation]])
+    purpose_fingerprint = _hash([purpose_card, [(item["id"], item["class"], _contract_text(item)) for item in orientation]])
     sections = {name: "\n\n".join(_render(item) for item in selected if item["section"] == name)
                 for name in section_order}
     if purpose := _card_text(card, ("purpose",)):
@@ -617,7 +625,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                 measured[field] += value
     result = _finalize(result)
     result["purposeSources"] = [{"id": item["id"], "handle": item["handle"], "class": item["class"],
-                                  "ranges": item["ranges"], "contractFingerprint": _hash(item["text"]),
+                                  "ranges": item["ranges"], "contractFingerprint": _hash(_contract_text(item)),
                                   **{key: versions[item["id"]].get(key) for key in ("createdAt", "modifiedAt", "nameFingerprint", "selfBytes")}}
                                  for item in orientation]
     full = select_sources(rows, interface, card=card, sessions=sessions) if delta and previous_cut is not None else result

@@ -919,3 +919,19 @@ def test_a_change_a_delta_skipped_is_offered_again_until_incorporated():
     cut["nodes"][changed[-1]["id"]].update(incorporated=True, pendingChange=False)
     quiet = S.select_sources(changed, interface, previous_cut=cut, delta=True)
     assert "A continuation the gatherer skipped." not in quiet["text"]
+
+
+def test_a_quick_socket_s_first_result_is_not_a_changed_assignment():
+    contract = "Build the thing.\n\n## Bring back\n`## Result` in this note."
+    rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"}),
+            node(90, "JOB001", "Actual quick job", contract, parent=1, tags=["prog-result"])]
+    before = S.select_sources(rows, {})
+    rows[1]["note"] = contract + "\n\n## Result\n\nThe first leg landed.\n"
+    after = S.select_sources(rows, {})
+    assert after["purposeFingerprint"] == before["purposeFingerprint"]
+    source = next(item for item in before["purposeSources"] if item["class"] == "assignment")
+    note = rows[1]["note"]
+    prefix = note[:S.RESULT.search(note).start()].rstrip()  # what the owner's purpose probe hashes
+    assert S._hash(prefix) == source["contractFingerprint"]
+    rows[1]["note"] = "Build a different thing.\n\n## Result\n\nThe first leg landed.\n"
+    assert S.select_sources(rows, {})["purposeFingerprint"] != before["purposeFingerprint"]
