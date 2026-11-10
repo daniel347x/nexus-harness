@@ -6,7 +6,7 @@
                                 [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
                                 [--force] [--dry-run]
 
-The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
+The four manual steps of fixed shape ([ap:V6ZL27] §6 · [ap:8Z49BK]):
   1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with no binding of either kind (no
      opencode_session_id, no execution) AND state registered is a RESERVATION (a legacy row with an unknown id is
      `stopped`, never a reservation) — if the
@@ -40,7 +40,7 @@ A session created without a model runs on the server's default (the config's `mo
 the catalog): its agent does not supply one. So --model is required, always, and the readback must show it.
 The session runs as the `conductor` agent (agents/agent/conductor.md, Manager-Session-149): its body replaces
 OpenCode's built-in coding prompt, and ~/AGENTS.md follows it as for every worker.
-An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
+An uncertain create or send is inspected and reported, never blindly retried ([ap:V6ZL27] §6).
 The session that reads and reserves is closed before the Conductor is created; the bind (bind_row) writes on a fresh
 Workflowy session and reads it back, and a dropped connection or a lost reply gets ONE more fresh session that reads
 first (a bound row is success, an edit that landed is never made twice). A bind that still fails prints the one way
@@ -1114,7 +1114,7 @@ def main() -> None:
     ap.add_argument("--self-resume", action="store_true",
                     help="the caller IS this program's running conductor seating its own successor at the context threshold: "
                          "implies --resume; the newest bound row is the caller and may be busy; authority/briefs/model default to that row's; "
-                         "the caller's row is marked stopped · handed off after the bind ([ap:QE4RXD] §7)")
+                         "the caller's row is marked stopped · handed off after the bind ([ap:Q7LJJB])")
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
                     help="the conductor's THINKING LEVEL for every turn — name it on every launch, exactly as --model is named "
                          "(--self-resume carries the predecessor row's). Omitted: no level is sent, so the provider default "
