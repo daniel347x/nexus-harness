@@ -397,10 +397,54 @@ def test_standing_fallback_takes_the_newest_unhinted_account_of_any_earlier_mode
     assert key == legacy and entry["hint"] is None and entry["mode"] == "research"
 
 
-def test_question_built_on_the_standing_account_has_no_own_delta_count():
-    entry = account(deltaCount=5, lastFullAt=NOW - 3 * vc.DAY, builtOnStanding=True)
+def test_an_earlier_boom_s_question_delta_follows_the_ordinary_rules():
+    # builtOnStanding no longer exempts a question: questions are never built on the standing account now.
+    entry = account(hint="A question", deltaCount=5, lastFullAt=NOW - 3 * vc.DAY, builtOnStanding=True)
     result = vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)
-    assert result["kind"] == "delta" and not result["regather"]
+    assert result["kind"] == "full" and result["regather"]
+
+
+def test_a_question_with_no_base_over_budget_is_always_a_full_gathered_build():
+    for kind in ("focus", "delta"):
+        plan = vc.plan_build({"kind": kind}, estimated=vc.BUDGET_TOKENS * 5, base={}, configuration=CONFIG,
+                             changes_estimated=None, now=NOW)
+        assert (plan["route"], plan["kind"]) == ("gathered", "full") and "no base account" in plan["reason"]
+
+
+def test_follow_up_key_adds_the_earlier_questions_in_order_and_zero_is_today_s_key():
+    words = "Tell me more about that."
+    today = hashlib.sha256(json.dumps([PROGRAM, words], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    assert vc.account_key(PROGRAM, words) == vc.account_key(PROGRAM, words, thread=[]) == today
+    assert vc.account_key(PROGRAM, words, thread=None) == today
+    one, two = vc.account_key(PROGRAM, words, thread=["k1"]), vc.account_key(PROGRAM, words, thread=["k2"])
+    assert len({today, one, two}) == 3  # the same words in two threads never share an answer
+    assert vc.account_key(PROGRAM, words, thread=["k1", "k2"]) != vc.account_key(PROGRAM, words, thread=["k2", "k1"])
+    assert vc.account_key(PROGRAM, None) == vc.account_key(PROGRAM, None, thread=[])
+
+
+def test_earlier_questions_are_the_newest_ten_answered_questions_oldest_first(cache):
+    save_account(cache, at=NOW - 50)  # the standing account is never a candidate
+    keys = [save_account(cache, hint=f"Question {n}", at=NOW - 1000 + n) for n in range(12)]
+    save_account(cache, hint="Same words", at=NOW - 10)
+    cache.save_entry(vc.account_key(PROGRAM, "Failed"), {"hint": "Failed", "attempt": {"state": "failed", "at": NOW}})
+    rows = vc.earlier_questions(cache.entries(), "Same words")
+    assert [row["key"] for row in rows] == keys[2:]
+    assert [row["hint"] for row in rows][:2] == ["Question 2", "Question 3"] and rows[-1]["at"] == NOW - 1000 + 11
+    assert len(vc.earlier_questions(cache.entries(), "Another")) == 10 and vc.earlier_questions({}, "Any") == []
+
+
+def test_follow_up_decisions_are_kept_per_words_and_pruned_after_a_week(cache):
+    cache.save_thread("old", {"candidates": ["a"], "related": []}, now=NOW - vc.IDLE_SECONDS - 1)
+    cache.save_thread("words", {"candidates": ["a", "b"], "related": ["b"]}, now=NOW)
+    assert cache.load_thread("words") == {"candidates": ["a", "b"], "related": ["b"], "at": NOW}
+    assert cache.load_thread("old") is None and cache.load_thread("missing") is None
+
+
+def test_idle_program_sweep_also_removes_follow_up_decisions(cache):
+    idle_program(cache)
+    cache.save_thread("words", {"candidates": ["a"], "related": ["a"]}, now=OLD)
+    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
+    assert counts["threads"] == 1 and cache.load_thread("words") is None and counts["errors"] == 0
 
 
 def base(**extra):

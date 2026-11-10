@@ -36,7 +36,9 @@ Usage:
                                                 #   standing account (one verbose boom: under ~300K tokens the writer
                                                 #   reads the whole program; over it a gatherer selects; deltas keep
                                                 #   big programs cheap; no writer prompt ever exceeds 700K)
-    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # an account answering a question (its own cache key)
+    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # an account answering a question (its own cache key,
+                                                #   always built fresh); a follow-up ("following up on that …") gets
+                                                #   the earlier questions it refers to attached with their answers
     oc.sh view "[ap:PROG]" -v --hint-file - --wait 540 <<'EOF'   # agents: the question on stdin (quoted heredoc),
     What needs my decision?                     #   one call returns the finished account; exit 2 prints one
     EOF                                         #   --wait-on line to run again (never resend the question)
@@ -88,10 +90,13 @@ Running/recent share lean headers and session rows; recent shows active sessions
 NOW summaries display the known account (program x question; the empty question is the standing account, the
 fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. It
 measures the whole program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of
-it with the question; over it a Grok gatherer selects the evidence, and a due update is a delta (the base account
-plus what the gatherer selects from the deterministic changes since it; a question builds on the standing account).
-A full rebuild follows a cold key, three deltas, 24 hours, a purpose or policy change, --refresh, or changes over the
-budget. No writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including
+it with the question; over it a Grok gatherer selects the evidence. A question is always a fresh full build. Only the
+standing account's due update over 300K is a delta (its previous account plus what the gatherer selects from the
+deterministic changes since it); a full rebuild follows a cold key, three deltas, 24 hours, a purpose or policy change,
+--refresh, or changes over the budget. A question first passes one small sealed call that picks, from the program's
+last 10 stored questions, those it follows up on; they are attached verbatim with their answers (about 60K tokens at
+most, oldest dropped first) and join its cache key. Questions unused for 7 days are swept, so a follow-up sees only
+that week's. No writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including
 cold keys; --refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
 
 Options:
@@ -1501,7 +1506,7 @@ def main(argv: list[str] | None = None) -> None:
                     help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="a question (or focus) for the account: one cached account per program x question (over the budget it builds on the standing account); also --json -v/--research; no effect without a summary")
+                       help="a question (or focus) for the account: one cached account per program x question, always a fresh build; a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v/--research; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")

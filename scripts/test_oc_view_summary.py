@@ -115,3 +115,56 @@ def test_model_choice(monkeypatch):
 def test_pane_writer_is_imported_read_only():
     writer = S._writer()
     assert callable(writer.write) and writer.MODEL.fullmatch("claude-opus-5-5")
+
+
+def stored(hint, at, text):
+    return {"hint": hint, "account": {"status": "ready", "text": text, "at": at}}
+
+
+def test_thread_block_attaches_verbatim_oldest_first_and_drops_oldest_past_the_cap():
+    big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
+    entries = {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second?", 1.8e9 + 60, big("TWO")),
+               "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
+    block = S.thread_block(entries, ["k1", "k2", "k3"], cap=60_000)
+    assert [row["key"] for row in block["attached"]] == ["k2", "k3"]
+    assert [row["key"] for row in block["dropped"]] == ["k1"] and "oldest first" in block["dropped"][0]["reason"]
+    assert block["dropped"][0]["tokens"] > 20_000 and block["related"] == ["k1", "k2", "k3"]
+    text = block["text"]
+    assert text.startswith(S.THREAD_HEAD) and "ONE " not in text and big("TWO") in text and big("THREE") in text
+    assert text.index("Earlier question 1") < text.index('"Second?"') < text.index("Earlier question 2") < text.index('"Third?"')
+    # The newest is always kept, however large; a question no longer stored is recorded, not invented.
+    alone = S.thread_block({"k3": entries["k3"]}, ["gone", "k3"], cap=1_000)
+    assert [row["key"] for row in alone["attached"]] == ["k3"] and alone["missing"] == ["gone"] and not alone["dropped"]
+    assert S.thread_block({}, ["gone"]) == {"text": "", "related": ["gone"], "tokens": 0, "missing": ["gone"],
+                                            "dropped": [], "attached": []}
+
+
+def test_prompt_places_the_thread_just_before_the_question_and_without_it_is_unchanged():
+    plain = S.build_prompt(evidence(), current="Tip", now=1, hint="And why?")
+    assert S.build_prompt(evidence(), current="Tip", now=1, hint="And why?", thread=None) == plain
+    threaded = S.build_prompt(evidence(), current="Tip", now=1, hint="And why?", thread="## Earlier questions in this thread\nQ")
+    assert threaded.index("Now: 1") < threaded.index("## Earlier questions") < threaded.index("## Dan's summary focus")
+    assert threaded.replace("## Earlier questions in this thread\nQ\n\n", "") == plain
+    assert "Earlier questions" not in S.build_prompt(evidence(), now=1, thread="## Earlier questions in this thread")
+
+
+def test_combine_questions_sends_previews_in_order_and_selects_by_number():
+    rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "A" * 2000)},
+            {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60,
+             "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
+    seen = {}
+    def write(system, prompt, model, effort, limit):
+        seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
+        return {"text": 'Selected.\n{"related": [2, 1, 9, true, "1"]}'}
+    assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
+                               write=write) == ["k2", "k1"]
+    prompt = seen["prompt"]
+    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", S.COMBINER_EFFORT, S.COMBINER_SECONDS)
+    assert "never answer, rewrite or summarize" in seen["system"] and "Mere\noverlap of topic does not count" in prompt
+    assert "A" * 1500 + " …" in prompt and "A" * 1501 not in prompt and "B" * 100 in prompt
+    assert prompt.index('"What happened in leg 2?"') < prompt.index('"Why did it fail?"') < prompt.index("### New question")
+    assert "Earlier question 2 · answered 2027-01-15" in prompt and "it followed up on 1" in prompt
+    assert prompt.rstrip().endswith(json.dumps("Following up on that, who fixed it?"))
+    assert S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": '{"related": []}'}) == []
+    with pytest.raises(ValueError):
+        S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": "Probably the second one."})

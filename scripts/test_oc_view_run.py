@@ -408,29 +408,149 @@ def test_huge_packet_routes_to_the_gatherer_and_the_writer_never_exceeds_the_cei
     assert stored["mode"] == "deterministic" and "x" * 3_500_000 in stored["text"]
 
 
-def test_new_question_over_budget_is_a_delta_on_the_standing_account(cache, monkeypatch):
+def test_a_question_over_budget_never_takes_a_base_and_is_a_full_gathered_build(cache, monkeypatch):
     monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    standing_key, standing = seed(cache, at=10500, lastFullAt=10500)
-    run = requested(cache, hint="What needs my decision?", json_mode=True)
+    standing_key, standing = seed(cache, at=10500, lastFullAt=10500,
+                                  account=account(10500, text="THE STANDING ACCOUNT, never a question's base."))
+    run = requested(cache, hint="What happened in the program's first week?", json_mode=True)
     assert run["key"] != standing_key
-    seen, prompts = [], []
+    seen, bases, prompts = [], [], []
+    async def gather(*a, changes_cut=None, **kw):
+        seen.append(changes_cut)
+        return sized_bundle(900_000)
+    async def gatherer(run, packet, *, base=None, **kw):
+        bases.append(base)
+        assert "changes" not in packet
+        return selection(3, 1_000)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["kind"], result["baseKey"]) == ("gathered", "full", None)
+    assert "no base account" in result["plan"]["reason"]
+    assert seen == [None] and bases == [None]
+    assert "THE STANDING ACCOUNT" not in prompts[0] and "Prior model-written base account" not in prompts[0]
+    entry = cache.load_entry(run["key"])
+    assert entry["build"]["kind"] == "full" and entry["build"]["base"] is None and "builtOnStanding" not in entry
+    assert entry["deltaCount"] == 0 and entry["lastFullAt"] == 11000
+    assert cache.load_entry(standing_key)["account"] == standing["account"]
+
+
+def test_the_standing_account_s_due_update_over_budget_is_still_a_delta_on_its_previous_account(cache, monkeypatch):
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    standing_key, standing = seed(cache, at=5000, lastFullAt=5000)
+    run = requested(cache, json_mode=True, probe={"changed": True})
+    assert (run["key"], run["kind"]) == (standing_key, "delta")
+    seen, bases, prompts = [], [], []
     async def gather(*a, changes_cut=None, **kw):
         seen.append(changes_cut)
         return sized_bundle(900_000, changes={"text": "Only the new report.", "items": [{"id": "one"}],
                                               "cut": {"nodes": {}}, "coverage": {"status": "complete"}})
     async def gatherer(run, packet, *, base=None, **kw):
-        assert base["account"]["text"] == standing["account"]["text"] and packet["changes"]["text"] == "Only the new report."
+        bases.append(base)
+        assert packet["changes"]["text"] == "Only the new report."
         return selection(3, 1_000)
     result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
                                  writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
                                  quota=lambda: (None, "quota"), clock=lambda: 11000))
     assert result["state"] == "ready", result.get("error")
     assert (result["route"], result["kind"], result["baseKey"]) == ("gathered", "delta", standing_key)
-    assert seen == [standing["cut"]]
-    assert standing["account"]["text"] in prompts[0] and "What needs my decision?" in prompts[0]
-    entry = cache.load_entry(run["key"])
-    assert entry["builtOnStanding"] and entry["build"]["base"] == {"key": standing_key, "at": 10500}
-    assert cache.load_entry(standing_key)["account"] == standing["account"]
+    assert seen == [standing["cut"]] and bases[0]["account"] == standing["account"]
+    assert standing["account"]["text"] in prompts[0] and "Prior model-written base account" in prompts[0]
+    entry = cache.load_entry(standing_key)
+    assert entry["deltaCount"] == 1 and entry["lastFullAt"] == 5000
+    assert entry["build"]["base"] == {"key": standing_key, "at": 5000}
+
+
+def observe_question(cache, hint, *, combiner, now=10000):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
+                     json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []},
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=combiner)
+
+
+def build_question(cache, observed):
+    prompts = []
+    run = observed["update"]
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    return result, prompts[0]
+
+
+def test_zero_related_leaves_the_prompt_and_key_byte_identical_to_no_combiner(cache, tmp_path):
+    hint = "What is the program's status?"
+    seed(cache)
+    seed(cache, hint="What happened in leg 2?", at=9100)
+    calls = []
+    observed = observe_question(cache, hint, combiner=lambda *a, **k: calls.append(a) or [])
+    assert len(calls) == 1 and observed["update"]["key"] == C.account_key(PROGRAM, hint)
+    assert "thread" not in observed["update"] and "thread" not in observed
+    result, prompt = build_question(cache, observed)
+    alone = C.Cache(PROGRAM, root=tmp_path / "alone", scratch=tmp_path / "alone-scratch")
+    seed(alone)
+    plain = observe_question(alone, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"))
+    _, plain_prompt = build_question(alone, plain)
+    assert prompt == plain_prompt and plain["update"]["key"] == observed["update"]["key"]
+    assert "thread" not in cache.load_entry(result["key"]) and "Earlier questions" not in prompt
+    # The decision is kept: asking again over the same earlier questions makes no call.
+    observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001)
+
+
+def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_order_and_changes_the_key(cache):
+    seed(cache)
+    seed(cache, hint="Unrelated: what did the proxy cost?", at=8800, account=account(8800, text="UNRELATED ANSWER."))
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000, account=account(9000, text="Leg 2 failed its audit.\n\nDetails A."))
+    two, _ = seed(cache, hint="Why did the audit fail?", at=9100, account=account(9100, text="The audit found a missing lock.\n\nDetails B."))
+    seen = []
+    def combiner(hint, candidates, model, **kw):
+        seen.append([row["key"] for row in candidates])
+        return [two, one]  # any order: attached oldest first
+    hint = "Following up on that: who fixed the lock?"
+    observed = observe_question(cache, hint, combiner=combiner)
+    key = observed["update"]["key"]
+    assert key == C.account_key(PROGRAM, hint, thread=[one, two]) != C.account_key(PROGRAM, hint)
+    assert observed["update"]["thread"]["related"] == [one, two] and len(seen[0]) == 3
+    assert any("follows up on 2 earlier question(s)" in note for note in observed["notes"])
+    result, prompt = build_question(cache, observed)
+    block = prompt.index(S.THREAD_HEAD)
+    first, second = prompt.index('"What happened in leg 2?"'), prompt.index('"Why did the audit fail?"')
+    assert block < first < second < prompt.index("## Dan's summary focus")
+    assert "Leg 2 failed its audit.\n\nDetails A." in prompt and "The audit found a missing lock.\n\nDetails B." in prompt
+    assert "UNRELATED ANSWER." not in prompt
+    entry = cache.load_entry(key)
+    assert [row["key"] for row in entry["thread"]["attached"]] == [one, two] and entry["thread"]["dropped"] == []
+    # The displayed follow-up carries its thread, additively, in the JSON projection.
+    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=11001)
+    wire = S.summary_wire(shown)
+    assert shown["cache"]["focusMatched"] and wire["thread"]["dropped"] == []
+    assert [row["question"] for row in wire["thread"]["attached"]] == ["What happened in leg 2?", "Why did the audit fail?"]
+    assert wire["thread"]["attached"][0] == {"key": one, "question": "What happened in leg 2?", "answeredAt": 9_000_000}
+    assert {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error", "build"} <= set(wire)
+    assert any("follow-up, built with 2 earlier" in line for line in S.summary_lines(shown))
+
+
+def test_the_same_follow_up_words_in_two_threads_get_two_keys(cache):
+    seed(cache)
+    first, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    words = "Tell me more about that."
+    thread_a = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]])
+    second, _ = seed(cache, hint="What is the proxy's backoff?", at=9500)
+    thread_b = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]], now=10100)
+    a, b = thread_a["update"]["key"], thread_b["update"]["key"]
+    assert a == C.account_key(PROGRAM, words, thread=[first]) and b == C.account_key(PROGRAM, words, thread=[second])
+    assert len({a, b, C.account_key(PROGRAM, words)}) == 3
+
+
+def test_an_unavailable_selector_answers_the_question_on_its_own(cache):
+    seed(cache)
+    seed(cache, hint="What happened in leg 2?", at=9000)
+    def broken(*a, **k):
+        raise RuntimeError("Max quota exhausted")
+    observed = observe_question(cache, "And why?", combiner=broken)
+    assert observed["update"]["key"] == C.account_key(PROGRAM, "And why?") and "thread" not in observed["update"]
+    assert any("selector was unavailable (Max quota exhausted)" in note for note in observed["notes"])
+    assert cache.load_thread(C.account_key(PROGRAM, "And why?")) is None  # a failure is never kept
 
 
 def test_research_cut_reoffers_a_skipped_change_until_incorporated():

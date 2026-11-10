@@ -37,6 +37,11 @@ CHARS_PER_TOKEN = 2.2
 BUDGET_TOKENS = 300_000
 CEILING_TOKENS = 700_000
 MAX_DELTAS = 3
+# A follow-up: the selector sees the newest stored questions with the start of each answer; the
+# related ones it picks are attached verbatim, oldest dropped first past the cap.
+THREAD_WINDOW = 10
+THREAD_PREVIEW = 1500
+THREAD_CAP_TOKENS = 60_000
 
 
 def opus_tokens(value):
@@ -59,11 +64,24 @@ def effective_hint(text):
     return text if text is not None and text.strip() else None
 
 
-def account_key(program_uuid, hint):
+def account_key(program_uuid, hint, thread=None):
     """One account per program x question: full SHA-256 of compact UTF-8 JSON, independent of the
-    writer and of how the account is built (direct or gathered). The empty question is the standing key."""
-    value = json.dumps([program_uuid, effective_hint(hint)], ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    writer and of how the account is built (direct or gathered). The empty question is the standing key.
+    A follow-up's key adds the keys of the earlier questions attached to it, in order, so the same words
+    in another thread never share an answer; with none attached it is the question's own key."""
+    value = [program_uuid, effective_hint(hint)] + ([list(thread)] if thread else [])
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def earlier_questions(entries, hint, limit=THREAD_WINDOW):
+    """The program's newest stored questions with a usable answer, oldest first, never this question's own
+    words (the same words asked again are the same question, not an earlier one in its thread)."""
+    hint = effective_hint(hint)
+    rows = [{"key": key, "hint": effective_hint(entry.get("hint")), "at": _generation(entry), "entry": entry}
+            for key, entry in entries.items()
+            if _usable(entry) and effective_hint(entry.get("hint")) not in (None, hint)]
+    rows.sort(key=lambda row: (row["at"], row["key"]))
+    return rows[-limit:] if limit else []
 
 
 def _number(value):
@@ -226,6 +244,24 @@ class Cache:
             mark_files.publish(self.directory / "gathering.md", data)
             _publish_json(self.directory / "gathering.json", metadata)
 
+    def load_thread(self, key):
+        """The follow-up selector's last decision for one question's words (its own key), or None."""
+        try:
+            with self._storage():
+                value = (_json(self.directory / "threads.json") or {}).get(key)
+                return value if isinstance(value, dict) else None
+        except OSError:
+            return None
+
+    def save_thread(self, key, decision, now=None):
+        """Keep one decision per question's words; decisions idle seven days are dropped on each write."""
+        now = time.time() if now is None else now
+        with self._storage():
+            threads = {name: value for name, value in (_json(self.directory / "threads.json") or {}).items()
+                       if isinstance(value, dict) and now - (_number(value.get("at")) or 0) < IDLE_SECONDS}
+            threads[key] = {**decision, "at": now}
+            _publish_json(self.directory / "threads.json", threads)
+
     def touch(self, key=None, now=None):
         """Record program/packet/display use, then offer one global idle sweep."""
         now = time.time() if now is None else now
@@ -268,7 +304,7 @@ class Cache:
 #   id=oc-view-cache@choose_action,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure cadence policy: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. Age or messages alone never spend a call.,
+#   comment=Pure cadence policy: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget, and a question (no base) is always a fresh full build. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -278,7 +314,8 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     A `probe` action asks the background owner to establish cheap freshness; it
     is not permission to invent a changed result or start a model full build.
     A `delta` here means "an update is due"; the owner measures the packet and
-    plan_build decides whether it really runs as a delta or as a full rebuild.
+    plan_build decides whether it really runs as a delta or as a full rebuild
+    (a question has no base account, so its due update is always a full build).
     """
     now = time.time() if now is None else now
     entry, probe = entry or {}, probe or {}
@@ -320,9 +357,6 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
         return action("probe", "Program freshness is unknown; establish changes in the background without a speculative model call.")
 
     # Drift recovery: the next due update after three deltas or a day is a full rebuild.
-    # A question built on the standing account is as fresh as that base; plan_build checks it.
-    if entry.get("builtOnStanding"):
-        return action("delta", "At least one hour has passed and program records changed; an update is due.")
     if (_number(entry.get("deltaCount")) or 0) >= MAX_DELTAS:
         return action("full", "Three successful deltas have accumulated; the next due update is a full rebuild.", True)
     last_full_at = _number(entry.get("lastFullAt"))
@@ -351,11 +385,12 @@ def full_owed(base, configuration, now=None):
 #   id=oc-view-cache@plan_build,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it a gathered delta on the base account (the standing account for a question) unless a full is owed, else a gathered full build.,
+#   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it the standing account's due update is a gathered delta on its previous account unless a full is owed, and a question (never given a base) is always a fresh gathered full build.,
 # ]
 def plan_build(action, *, estimated, base, configuration, forced=False, changes_estimated=None, now=None):
     """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
     `forced` is --research (dig now: the gatherer even under the budget);
+    `base` is the standing account's previous account (a question has none: always a full build);
     `changes_estimated` measures the deterministic changes file since the base's cut."""
     over = forced or (estimated is not None and estimated > BUDGET_TOKENS)
 
@@ -428,20 +463,20 @@ def _remove(path, counts, kind):
 #   id=oc-view-cache@cache_sweep,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days; checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
+#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days (accounts by their own last use, so the follow-up selector sees only questions used within a week); checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
 # ]
 def cache_sweep(root=None, scratch=None, now=None, force=False):
     """Collect only regenerable files in these two owned roots, never History/APs.
 
-    Program request clocks govern packets and terminal/abandoned runs. Other
-    account entries use their own request clocks. A held lifetime run lock or
+    Program request clocks govern packets, follow-up decisions and terminal/abandoned
+    runs. Other account entries use their own request clocks. A held lifetime run lock or
     an exact live owner/waiter witness protects active files and the packet.
     Stable lock inodes are retained and inspected one at a time so cleanup
     neither splits an owner's flock nor holds all historical descriptors.
     """
     root, scratch = Path(ROOT if root is None else root), Path(SCRATCH if scratch is None else scratch)
     now = time.time() if now is None else now
-    counts = {"gatherings": 0, "accounts": 0, "runs": 0, "scratch": 0, "errors": 0}
+    counts = {"gatherings": 0, "accounts": 0, "threads": 0, "runs": 0, "scratch": 0, "errors": 0}
     try:
         with _flock(root / ".sweep.lock", blocking=False) as fd:
             with os.fdopen(os.dup(fd), "r+b") as stamp:
@@ -509,6 +544,8 @@ def cache_sweep(root=None, scratch=None, now=None, force=False):
                             # Count packets, including a damaged single-file
                             # packet, rather than its component files.
                             counts["gatherings"] = before + int(counts["gatherings"] > before)
+                            if (directory / "threads.json").exists():
+                                _remove(directory / "threads.json", counts, "threads")
                         if not active:
                             for path in (directory / "accounts").glob("*"):
                                 entry = entries.get(path.name)

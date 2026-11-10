@@ -151,20 +151,31 @@ def test_delta_hands_off_the_base_and_the_changes_file_and_can_approve_it_whole(
     assert dependency["provenance"]["cut"] == bundle["changes"]["cut"]
 
 
-def test_question_delta_builds_on_the_standing_account_and_seeks_older_records(tmp_path):
+def test_a_question_s_full_hand_off_is_question_led_with_no_base(tmp_path):
     inventory = [{"handle": "[ap:OLDAP1]", "windows": [[1, 40]], "text": "DO NOT PUT AP BODY IN INVENTORY"},
                  {"handle": "[ap:NEWAP1]", "note": "DO NOT PUT NOTE IN INVENTORY", "class": "plan",
                   "nested": {"body": "DO NOT PUT NESTED BODY IN INVENTORY", "modifiedAt": 333}}]
-    base = {"account": {"text": "The standing account."}}
-    result = research.prepare_research(run_record(tmp_path, kind="delta", hint="Question"),
-                                       source_bundle(inventory=inventory, changes=changes_bundle()), base=base)
+    result = research.prepare_research(run_record(tmp_path, kind="full", hint="Question"),
+                                       source_bundle(inventory=inventory))
     fresh = Path(result["inventoryPath"]).read_text()
     assert "DO NOT PUT" not in fresh and "NEWAP1" in fresh and "modifiedAt" in fresh
     assert Path(result["currentPath"]).read_text() == source_bundle()["currentText"]
-    assert result["delta"] and Path(result["basePath"]).read_text() == "The standing account."
-    assert "standing account, written without this question" in result["prompt"]
-    assert "older records the base lacks for this question" in result["prompt"]
+    assert not result["delta"] and result["basePath"] is None and result["changesPath"] is None
+    assert "Dan's question leads this selection" in result["prompt"] and "wherever they sit" in result["prompt"]
+    assert "base" not in result["prompt"].split("Budget:")[1].split("Read-only")[0]
+    assert "earlier questions" not in result["prompt"]
     assert result["prompt"].rstrip().endswith(json.dumps("Question"))
+
+
+def test_a_follow_up_hands_the_gatherer_its_earlier_questions_and_counts_them(tmp_path):
+    earlier = tmp_path / "earlier-questions.md"
+    tmp_path.mkdir(exist_ok=True)
+    earlier.write_text("## Earlier questions in this thread\n" + "Earlier answer. " * 20_000, encoding="utf-8")
+    plain = research.prepare_research(run_record(tmp_path / "plain", kind="full", hint="And why?"), source_bundle())
+    result = research.prepare_research(run_record(tmp_path, kind="full", hint="And why?", threadFile=str(earlier)),
+                                       source_bundle())
+    assert f"{earlier} holds them with their answers" in result["prompt"] and ", the earlier questions" in result["prompt"]
+    assert result["aimCharacters"] < plain["aimCharacters"]  # the block is part of the writer's frame
 
 
 def test_full_build_hands_off_the_fresh_packet_with_a_budget_never_an_old_gathering(tmp_path):
@@ -174,7 +185,7 @@ def test_full_build_hands_off_the_fresh_packet_with_a_budget_never_an_old_gather
     assert not result["delta"] and result["basePath"] is None and result["changesPath"] is None
     assert not list(tmp_path.glob("previous-gathering*")) and "older gathering" not in result["prompt"]
     assert "Budget:" in result["prompt"] and f"{result['aimCharacters']:,} characters" in result["prompt"]
-    assert "answers the question" in result["prompt"]
+    assert "the records that answer it" in result["prompt"]
     # A delta without a usable base account is a full hand-off.
     assert not research.prepare_research(run_record(tmp_path / "nobase", kind="delta"), source_bundle(), base={})["delta"]
 

@@ -125,9 +125,10 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   reconnaissance before you seed a full program (its report is a local Anchor Point in the session
   Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **fork boom**
   (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the boom, titled
-  `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it chooses
-  an inline `--hint` or a `--hint-file`, one boom or several, sends each boom's output to a file and
-  appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
+  `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it passes
+  each question to `--hint-file` on stdin (`-`, a quoted heredoc) with `--wait 540`, so one call returns
+  the finished account (exit 2: run the `--wait-on` line it prints), one boom or several, sends each
+  boom's output to a file and appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
   draw on at all, a plain boom in your own turn is enough. A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it

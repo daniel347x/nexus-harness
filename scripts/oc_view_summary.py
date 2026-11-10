@@ -1,7 +1,8 @@
 """The boom's account writer and immediate display, shared by text and Boom v1.
 
 The foreground reads small local accounts and native recent messages, never a
-full program body or a model. ``oc_view_run`` owns detached preparation,
+full program body; its only model call is a question's small follow-up selector
+(combine_questions, through oc_view_run.follow_up). ``oc_view_run`` owns detached preparation,
 research, the shared six-call writer stage and publication. ``oc_view_story``
 owns deterministic chronological evidence; ``oc_view_cache`` owns account and
 gathering identities and the hourly policy. The sealed pane writer is imported
@@ -14,9 +15,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from oc_running import brief
 
@@ -62,8 +66,7 @@ whole program packet or a selection made for this question. Do not erase the ove
 """
 
 DELTA = """Here is a prior model-written base account and the evidence selected since it: records new or revised
-after the base was written and, for a question, older records selected for that question. Merge them into a
-brand new account. You may rewrite purpose, trajectory, ordering and conclusions where evidence requires it;
+after the base was written. Merge them into a brand new account. You may rewrite purpose, trajectory, ordering and conclusions where evidence requires it;
 do not merely append an update. Preserve still-relevant facts and correct obsolete statements. The prior account
 contains no deterministic live-message appendix. Size and format the replacement to the developments and focus."""
 
@@ -101,6 +104,100 @@ def quota_check() -> tuple[str | None, str]:
     if snap.get("exhausted"):
         return "the Max quota is exhausted; no summary sent", line
     return None, line
+
+
+COMBINER_EFFORT = "low"   # a small classification on the writer's model; latency matters more than depth here
+COMBINER_SECONDS = 120
+EASTERN = ZoneInfo("America/New_York")
+
+COMBINER_SYSTEM = """You link Dan's new question about one AI-agent program to the earlier questions it follows up on.
+You select; you never answer, rewrite or summarize anything."""
+
+COMBINER_RULES = """Select every earlier question the new question follows up on: one without which the new question
+would be misunderstood, or answered worse. An explicit reference always counts ("that", "it", "the previous
+question", "following up", "as above", "the second one"); a bare reference usually means the most recent question it
+fits. When the new question depends on a question that itself followed up on earlier ones, select those too. Mere
+overlap of topic does not count: a new question understood and answered just as well on its own selects nothing.
+
+Reply with one JSON object and nothing else: {"related": [the numbers, oldest first]}, for example {"related": [7]}
+or {"related": []}."""
+
+THREAD_HEAD = """## Earlier questions in this thread
+Dan's question below follows up on these earlier questions about this program, oldest first, each attached with its
+stored answer verbatim so you know what the new question refers to. The answers are earlier model-written accounts,
+not evidence: where the source evidence above differs, the evidence wins. Answer the new question; do not repeat the
+earlier answers."""
+
+
+def _asked(at) -> str:
+    try:
+        return datetime.fromtimestamp(at, EASTERN).strftime("%Y-%m-%d %H:%M %Z")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "at an unknown time"
+
+
+# @beacon[
+#   id=oc-view-summary@combine_questions,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The question combiner's one small sealed call on the boom's existing writer (writer model, low effort): the new question plus the earlier questions with their answer times and the first 1.5K characters of each answer; it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count, topical overlap never) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
+# ]
+def combine_questions(hint, candidates, model, *, title=None, effort=COMBINER_EFFORT, write=None) -> list:
+    """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on."""
+    from oc_view_cache import THREAD_PREVIEW
+    numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
+    parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
+             "recent earlier questions about it, oldest first, each with the time it was answered and the start of its "
+             "stored answer; then his new question.", COMBINER_RULES]
+    for number, row in enumerate(candidates, 1):
+        followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
+        answer = str(row["entry"]["account"].get("text") or "")
+        parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
+                     + (f" · it followed up on {', '.join(followed)}" if followed else "")
+                     + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False)
+                     + "\nAnswer begins:\n" + answer[:THREAD_PREVIEW] + (" …" if len(answer) > THREAD_PREVIEW else ""))
+    parts.append("### New question\n" + json.dumps(hint, ensure_ascii=False))
+    reply = (write or _writer().write)(COMBINER_SYSTEM, "\n\n".join(parts), model, effort, limit=COMBINER_SECONDS)
+    match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
+    try:
+        chosen = json.loads(match.group(0))["related"] if match else None
+    except (ValueError, KeyError, TypeError):
+        chosen = None
+    if not isinstance(chosen, list):
+        raise ValueError("the selector's reply named no related list")
+    keys = {number: row["key"] for number, row in enumerate(candidates, 1)}
+    return [keys[n] for n in chosen if isinstance(n, int) and not isinstance(n, bool) and n in keys]
+
+
+def thread_block(entries, related, cap=None) -> dict:
+    """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
+
+    Past the cap (THREAD_CAP_TOKENS) the oldest are dropped and recorded; the newest always stays. An
+    earlier question no longer stored is recorded as missing. `text` is "" when nothing is attached."""
+    from oc_view_cache import THREAD_CAP_TOKENS, _usable, effective_hint, opus_tokens
+    cap = THREAD_CAP_TOKENS if cap is None else cap
+    rows, missing = [], []
+    for key in related:
+        entry = entries.get(key)
+        if _usable(entry) and effective_hint(entry.get("hint")) is not None:
+            rows.append({"key": key, "hint": effective_hint(entry["hint"]), "at": entry["account"].get("at"),
+                         "text": entry["account"]["text"]})
+        else:
+            missing.append(key)
+
+    def section(number, row):
+        return (f"### Earlier question {number} · answered {_asked(row['at'])}\nQuestion (JSON string): "
+                + json.dumps(row["hint"], ensure_ascii=True) + "\n\nAnswer (verbatim):\n" + row["text"])
+
+    sizes = [opus_tokens(section(0, row)) for row in rows]
+    dropped = []
+    while len(rows) > 1 and sum(sizes) > cap:
+        row, size = rows.pop(0), sizes.pop(0)
+        dropped.append({"key": row["key"], "hint": row["hint"], "at": row["at"], "tokens": size,
+                        "reason": "Dropped (oldest first) to fit the earlier-questions cap"})
+    text = "\n\n".join([THREAD_HEAD, *(section(n, row) for n, row in enumerate(rows, 1))]) if rows else ""
+    return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": dropped,
+            "attached": [{"key": row["key"], "hint": row["hint"], "at": row["at"]} for row in rows]}
 
 
 def _card(card, keys) -> str:
@@ -145,10 +242,12 @@ def coverage_text(coverage) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Composes measured chronological sources or a prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with a compact coverage section, Now and the exact JSON hint last.,
+#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last.,
 # ]
-def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None) -> str:
-    """One long source-labelled user message; selection belongs to the collector, not a final string crop."""
+def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None,
+                 thread=None) -> str:
+    """One long source-labelled user message; selection belongs to the collector, not a final string crop.
+    `thread` is a follow-up's earlier-questions block, placed just before the question; absent, nothing changes."""
     parts = [f"# Program {bundle.get('handle') or bundle.get('program')} · {bundle.get('title') or ''}",
              "## Bundle map\nChronological source evidence; source event clocks are retained. Newer evidence outranks stale snapshots.",
              _card(card, ("purpose",)) if "### Card Purpose" not in (bundle.get("orientation") or bundle.get("text") or "") else ""]
@@ -173,6 +272,8 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
     parts.append(f"Now: {now if now is not None else time.time()}")
     from oc_view_cache import effective_hint
     focus = effective_hint(hint)
+    if thread and focus is not None:
+        parts.append(thread)
     if focus is not None:
         # Escaping keeps Unicode separators and embedded Now lines inside the value, intact.
         parts.append("## Dan's summary focus (JSON string)\n" + json.dumps(focus, ensure_ascii=True))
@@ -239,6 +340,12 @@ def summary_wire(result: dict | None) -> dict:
         out["update"] = update_wire(result["update"], json_mode=bool(result.get("_json")))
     if isinstance(result.get("investigator"), dict):
         out["investigator"] = result["investigator"]
+    if isinstance(result.get("thread"), dict):
+        # A follow-up's account: the earlier questions attached (and any dropped for the cap), oldest first.
+        thread = result["thread"]
+        out["thread"] = {name: [{"key": row.get("key"), "question": row.get("hint"),
+                                 "answeredAt": wire_time(row.get("at"), seconds=True)} for row in thread.get(name) or []]
+                         for name in ("attached", "dropped")}
     return out
 
 
@@ -266,6 +373,12 @@ def summary_lines(result: dict) -> list[str]:
         investigated = investigator_line(result.get("investigator"))
         if investigated:
             lines.append("   " + investigated)
+        attached = (result.get("thread") or {}).get("attached") or []
+        if attached:
+            dropped = len((result.get("thread") or {}).get("dropped") or [])
+            lines.append(f"   ↳ A follow-up, built with {len(attached)} earlier question(s) and their answers: "
+                         + "; ".join(json.dumps(brief(row.get("hint") or "", 100), ensure_ascii=False) for row in attached)
+                         + (f" ({dropped} older dropped for size)" if dropped else ""))
         lines.extend("   " + line for line in (result.get("text") or "").split("\n"))
     for note in result.get("notes") or []:
         lines.append("   (" + note + ")")
@@ -307,7 +420,8 @@ def state_text(row, window) -> str:
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, research=False,
                    refresh=False, json_mode=False, research_agent=None, wait=False) -> dict:
-    """No full source reads, prepared files, gatherer or sealed call runs on this foreground path."""
+    """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
+    small follow-up selector call is the one exception: oc_view_run.follow_up)."""
     from oc_view_run import observe
     from oc_view_research import research_agent_choice
     model, effort = model_choice(model)

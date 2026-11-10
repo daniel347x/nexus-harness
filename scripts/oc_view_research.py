@@ -188,15 +188,16 @@ def _source_catalog(bundle: dict) -> dict:
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on a delta the base account and the deterministic changes file) and its select-never-answer brief with the selection budget and the writer's ceiling.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
 
     `bundle` is the fresh deterministic packet (everything the collector selects,
     whole), with `bundle["changes"]` on a delta. `base` is the delta's base
-    account entry: the key's own previous account, or for a question the
-    program's standing account. There is exactly one output manifest path.
+    account entry: the standing account's own previous account (a question is
+    never a delta). `run["threadFile"]` is a follow-up's earlier-questions block,
+    which the writer also receives. There is exactly one output manifest path.
     `packet` (an older stored gathering) is accepted for compatibility and unused:
     the fresh deterministic packet supersedes it.
     """
@@ -221,7 +222,9 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         changes = bundle.get("changes") or {}
         changes_path = _write(scratch / "changes-since-base.txt", str(changes.get("text") or ""))
         _write(Path(changes_path + ".provenance.json"), _json(_source_catalog(changes)))
-    frame = opus_tokens(str(bundle.get("orientation") or "")) + opus_tokens(base_text) + \
+    earlier_path = run.get("threadFile")
+    earlier = pack.host_path(str(earlier_path)).read_text(encoding="utf-8") if earlier_path else ""
+    frame = opus_tokens(str(bundle.get("orientation") or "")) + opus_tokens(base_text) + opus_tokens(earlier) + \
         opus_tokens(current if isinstance(current, str) else _json(current))
     aim = max(60_000, BUDGET_TOKENS - frame)
     aim_chars, ceiling_chars = int(aim * CHARS_PER_TOKEN), int((CEILING_TOKENS - frame) * CHARS_PER_TOKEN)
@@ -250,16 +253,23 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
             "not select. Select what the base does not already reflect. When all of it matters and fits, approve it "
             f"whole with the one manifest line `file {changes_path}`.",
         ]
-        if question:
-            prompt.append("The base is the program's standing account, written without this question. Also select the "
-                          "older records the base lacks for this question: find them through the inventory and the packet.")
+    elif question:
+        prompt.append("Dan's question leads this selection. Select from the packet, and from anything else worth reading, "
+                      "the records that answer it, wherever they sit in the program's history (early records as readily "
+                      "as recent ones), whole where they matter, plus enough of the program's journey for perspective.")
     else:
-        prompt.append("Select from the packet, and from anything else worth reading, the evidence for a good account"
-                      + (" that answers the question." if question else ". Prefer whole reports, decisions and the Ledger."))
+        prompt.append("Select from the packet, and from anything else worth reading, the evidence for a good account. "
+                      "Prefer whole reports, decisions and the Ledger.")
+    if earlier:
+        prompt.append(f"Dan's question follows up on earlier questions in a thread: {earlier_path} holds them with their "
+                      "answers, verbatim, oldest first (the writer receives it too). Read it first: it says what the new "
+                      "question refers to. Select for the new question read in that light; a follow-up often needs more "
+                      "depth on what an earlier answer only touched.")
     prompt += [
         f"Budget: your selection should render to about {aim_chars:,} characters (about {aim:,} Opus tokens at "
         f"{CHARS_PER_TOKEN} characters per token); the writer adds orientation, current messages"
-        + (", the base account" if delta else "") + " and the question. Never more than about "
+        + (", the base account" if delta else "") + (", the earlier questions" if earlier else "")
+        + " and the question. Never more than about "
         f"{max(aim_chars, ceiling_chars):,} characters: the owner trims anything over the writer's ceiling, oldest first.",
         "Read-only sources are unrestricted: APs anywhere, archived handles and line windows, reports/sockets, saved "
         "searches/sifts/estates, Project Maps/documentation, repository files/code, native session histories and useful "

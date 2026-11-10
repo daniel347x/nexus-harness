@@ -4,7 +4,9 @@
 Foreground requests claim or join a small local receipt. Preparation and the
 sealed writer run here, with a new process session, DEVNULL stdio and no inherited
 descriptors. Under the budget the writer reads the whole packet (direct); over it a
-gatherer selects (gathered), as a delta on the base account when an update is due.
+gatherer selects (gathered): a delta on the standing account's previous account when its
+update is due, while a question is always built fresh. A follow-up question (follow_up,
+in the foreground) carries its earlier questions and their answers, attached verbatim.
 Publication is local; text callers may attach marker-only APs. An explicit --research
 publishes its exact LF answer file before its compatible cache.
 The existing ``seat wait --socket`` surface reads these same receipts.
@@ -166,8 +168,9 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   comment=Claims or joins one local detached run per requested account and writer configuration; the research investigator is stored on the run and does not split that configuration; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
-            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None):
-    """Only claims and small receipts here; expensive observation and admission belong to the owner."""
+            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None):
+    """Only claims and small receipts here; expensive observation and admission belong to the owner.
+    `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach."""
     from oc_view_cache import choose_action
     now = time.time() if now is None else now
     with cache.lock():
@@ -226,7 +229,8 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                "startedAt": now, "finishedAt": None, "result": None, "markers": [], "sessionId": None,
                "usage": {}, "error": None, "nextAutomaticAt": None, "json": json_mode,
                "researchAgent": research_agent,
-               "previousAt": ((entry or {}).get("account") or {}).get("at")}
+               "previousAt": ((entry or {}).get("account") or {}).get("at"),
+               **({"thread": thread} if thread else {})}
         from oc_doorbell import nearest_runtime
         run["callerRuntime"] = nearest_runtime(os.environ)
         run["callerSession"] = os.environ.get("CC_CONTEXT_EXECUTION_ID" if run["callerRuntime"] == "claude" else "OPENCODE_SESSION_ID")
@@ -268,14 +272,57 @@ def _packet_metadata(cache):
 
 
 # @beacon[
+#   id=oc-view-run@follow_up,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The question combiner's entry point, run in the foreground before the key: the program's last ten stored questions (never these same words) go to one small sealed selector call (combine_questions) only when they changed since these words were last matched; returns the ordered related earlier questions, whose keys join the follow-up's key, or zero (the question's own key, nothing attached); a failed call answers the question on its own.,
+# ]
+def follow_up(cache, hint, *, model, title=None, now=None, combiner=None):
+    """Which earlier questions this question follows up on: {"candidates", "related", "questions"} or None.
+
+    The decision is kept per question's words with the candidates it saw (Cache.save_thread), so a
+    re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
+    answered. A selector failure is {"related": [], "error": ...}, never kept: the question stands alone.
+    """
+    from oc_view_cache import account_key, earlier_questions, effective_hint
+    hint = effective_hint(hint)
+    if hint is None:
+        return None
+    candidates = earlier_questions(cache.entries(), hint)
+    if not candidates:
+        return None
+    words, seen = account_key(cache.directory.name, hint), [row["key"] for row in candidates]
+    saved = cache.load_thread(words)
+    if saved and saved.get("candidates") == seen and isinstance(saved.get("related"), list):
+        return saved
+    if combiner is None:
+        from oc_view_summary import combine_questions as combiner
+    try:
+        with writer_slot(cache.directory.parent):
+            chosen = set(combiner(hint, candidates, model, title=title) or [])
+    except Exception as error:
+        return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300]}
+    related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
+    decision = {"candidates": seen, "related": [row["key"] for row in related],
+                "questions": [row["hint"] for row in related]}
+    try:
+        cache.save_thread(words, decision, now=now)
+    except OSError:
+        pass  # an unsaved decision only costs the next call its selector
+    return decision
+
+
+# @beacon[
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account (program x question) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator and build record onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
+#   comment=Serves the requested account (program x question, a follow-up's key including the earlier questions follow_up matched) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-            cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None):
-    """Foreground account observation. No gathering, research agent or writer is called here.
+            cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
+            combiner=None):
+    """Foreground account observation. No gathering, research agent or account writer is called here; a
+    question may make one small follow-up selector call (follow_up) when earlier questions changed.
     `mode` is the request ("research" forces the gathered route); it is recorded, never keyed."""
     from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint
     from oc_view_story import recent_messages
@@ -283,7 +330,10 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     now = time.time() if now is None else now
     hint = effective_hint(hint)
     cache = cache or Cache(canonical_program(row.handle))
-    key = account_key(cache.directory.name, hint)
+    thread = (follow_up(cache, hint, model=model, title=getattr(row, "title", None), now=now, combiner=combiner)
+              if hint is not None else None)
+    related = list((thread or {}).get("related") or [])
+    key = account_key(cache.directory.name, hint, thread=related)
     configuration = {"model": model, "effort": effort, "policy": POLICY}
     requested = cache.load_entry(key)
     displayed_key, displayed = cache.display(key)
@@ -296,7 +346,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
              "purposeChanged": purpose_changed or (probe or {}).get("purposeChanged", False)}
     run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
                   refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
-                  check_unknown=probe.get("changed") is None, research_agent=research_agent)
+                  check_unknown=probe.get("changed") is None, research_agent=research_agent,
+                  thread=thread if related else None)
     # Start ordinary work first. Optional text notification is never its dependency.
     if not json_mode and mode == "summary" and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
         try:
@@ -326,12 +377,20 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         quota = bool(((requested or {}).get("attempt") or {}).get("quotaRefused"))
         result = summary_result("skipped" if not failed or quota else "unavailable", model=model, effort=effort,
                                 error=(run.get("error") if failed else "The first account is being prepared in the background."))
+    if (thread or {}).get("error"):
+        notes.append(f"The follow-up selector was unavailable ({thread['error']}); this question is answered on its own.")
+    elif related and not own:
+        notes.append(f"This question follows up on {len(related)} earlier question(s), attached with their answers: "
+                     + "; ".join(json.dumps(q[:120] + ("…" if len(q) > 120 else ""), ensure_ascii=False)
+                                 for q in thread.get("questions") or []) + ".")
     if run and run.get("warning"):
         notes.append(run["warning"])
     if run and run.get("error"):
         notes.append("The requested update failed; the displayed account, if any, retains its original provenance.")
     packet = _packet_metadata(cache)
     at = (account or {}).get("at")
+    if account and isinstance((displayed or {}).get("thread"), dict):
+        result["thread"] = displayed["thread"]  # the earlier questions this displayed account was built with
     result.update(mode=mode, live=live, update=run, notes=notes, _json=json_mode,
                   coverage=(displayed or {}).get("coverage"), build=(displayed or {}).get("build"),
                   cache={"action": "fallback" if account and not own else "pending" if run and run.get("state") not in TERMINAL else "hit" if account else "none",
@@ -566,11 +625,10 @@ def _actual_tokens(account):
 
 
 def _entry_after(run, previous, account, bundle, base=None):
-    """The stored account. A question's delta is built on the standing account, so its freshness is that
-    base's (checked by plan_build), never a chain of its own answers."""
+    """The stored account. Only the standing account carries deltas; a question's account is always a full
+    build, recording the earlier questions attached when it is a follow-up."""
     previous, base = previous or {}, base or {}
     delta = run["kind"] == "delta"
-    on_standing = delta and run.get("baseKey") not in (None, run["key"])
     plan = run.get("plan") or {}
     build = {"route": run.get("route") or ("gathered" if run.get("mode") == "research" else "direct"),
              "kind": run["kind"], "request": run.get("mode"), "reason": run.get("reason"),
@@ -587,14 +645,18 @@ def _entry_after(run, previous, account, bundle, base=None):
              "manifest": [{k: v for k, v in x.items() if k != "text"} for x in bundle.get("items") or []],
              "dependencies": bundle.get("dependencies") or [], "estimatedTokens": plan.get("estimatedTokens"),
              "lastFullAt": previous.get("lastFullAt") if delta and previous else None if delta else account["at"],
-             "deltaCount": int(previous.get("deltaCount") or 0) + 1 if delta else 0,
-             "builtOnStanding": on_standing, "build": build,
+             "deltaCount": int(previous.get("deltaCount") or 0) + 1 if delta else 0, "build": build,
              "cardPurpose": _purpose((run.get("row") or {}).get("card")),
              **({"investigator": run["investigator"]} if isinstance(run.get("investigator"), dict) else {}),
              "attempt": {"state": "ready", "at": account["at"], "runId": run["runId"], "nextAutomaticAt": None, "error": None},
              "lastUse": time.time(), **({"compactText": previous.get("compactText")} if run.get("hint") is None else {})}
     if not isinstance(run.get("investigator"), dict) or run.get("route") == "direct":
         entry.pop("investigator", None)
+    entry.pop("builtOnStanding", None)  # an earlier boom's question delta; questions now always build fresh
+    if run.get("threadRecord"):
+        entry["thread"] = run["threadRecord"]
+    else:
+        entry.pop("thread", None)
     return entry
 
 
@@ -837,11 +899,12 @@ async def _within_ceiling(cache, run, bundle, current, build, *, trim=None, wf=N
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One build: metadata probe, the deterministic packet with the changes since the delta base, the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta on the base account when due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering.,
+#   comment=One build: metadata probe, the deterministic packet with the changes since the delta base (the standing account only; a question never takes a base), a follow-up's earlier questions and answers attached (thread_block), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when the standing account's update is due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock):
     """Measure, route and build one account: the whole packet under the budget, a gatherer's selection over it
-    (a delta on the base account when one is due), never a writer prompt over the ceiling."""
+    (a delta on the standing account's previous account when one is due; a question is always a fresh full
+    build), a follow-up's earlier questions attached, never a writer prompt over the ceiling."""
     from oc_view_cache import account_key, choose_action, opus_tokens, plan_build, _usable
     scratch = Path(run["scratch"])
     if run.get("state") == "summarizing" and not load_json(scratch / "generation.json"):
@@ -851,7 +914,22 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
     standing_key = account_key(run["program"], None)
     while True:
         previous = cache.load_entry(run["key"]) or {}
-        base = previous if run["key"] == standing_key else (cache.load_entry(standing_key) or {})
+        # Only the standing account builds on a base (its own previous account). A question never
+        # does: it is always a fresh build from the program's records.
+        base = previous if run["key"] == standing_key else {}
+        thread, path = None, scratch / "earlier-questions.md"
+        if run.get("threadRecord") is not None:
+            # This cycle's block is already written (an owner restart): the gatherer may be reading it.
+            thread = {**run["threadRecord"], "text": path.read_text(encoding="utf-8") if run.get("threadFile") else ""}
+        elif (run.get("thread") or {}).get("related"):
+            # A follow-up: the earlier questions it was matched to, with their stored answers, verbatim.
+            from oc_view_summary import thread_block
+            thread = thread_block(cache.entries(), run["thread"]["related"])
+            if thread["text"]:
+                path.write_text(thread["text"], encoding="utf-8", newline="\n")
+            _save_run(cache, run, threadFile=str(path) if thread["text"] else None,
+                      threadRecord={k: v for k, v in thread.items() if k != "text"})
+        extra = {"thread": thread["text"]} if thread and thread["text"] else {}
         recovered = load_json(scratch / "generation.json")
         if recovered and recovered.get("account", {}).get("text"):
             account, bundle = recovered["account"], recovered["bundle"]
@@ -896,9 +974,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                         return _no_generation(cache, run, scratch, action.get("reason") or
                                               "No eligible new program records; the known account was reused.", clock)
                     _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
-                # Measure the direct route (the whole packet plus the question) and route by size.
+                # Measure the direct route (the whole packet, any earlier questions attached, the question) and route by size.
                 direct = prompt_builder(packet, card=run["row"].get("card"), prior=None, current=current,
-                                        hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+                                        hint=run.get("hint"), now=clock(), state=run["row"].get("state"), **extra)
                 changes = packet.get("changes")
                 plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
                                   estimated=opus_tokens(direct), base=base, configuration=run["configuration"],
@@ -980,7 +1058,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
 
             def build(source, material):
                 return prompt_builder(source, card=run["row"].get("card"), prior=prior, current=material,
-                                      hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
+                                      hint=run.get("hint"), now=clock(), state=run["row"].get("state"), **extra)
 
             prompt, bundle, current = await _within_ceiling(cache, run, bundle, current, build, trim=trim, wf=wf)
             if run["route"] == "gathered":
@@ -1038,7 +1116,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                       state="gathering", answerAcknowledged=False, appendStarted=False, appendInvocation=None,
                       terminalMarkerAcknowledged=False, resumeGatherer=False, sessionId=None, gathererSocket=None,
                       manifestPath=None, gathererInputs=None, route=None, plan=None, baseKey=None, ceiling=None,
-                      priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}])
+                      threadRecord=None, threadFile=None, priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}])
             continue
         _save_run(cache, run, state="ready", finishedAt=clock(), error=None, nextAutomaticAt=None)
         await complete_markers(cache, run, wf=wf)
