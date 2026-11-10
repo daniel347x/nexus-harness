@@ -708,7 +708,7 @@ The script never edits the program root/state, exports or deletes Workflowy reco
 cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, `OC_ARCHIVE_LEDGER`) as pending export. Then
 either `oc.sh archive_daily --export-only --apply` archives every pending cut in one batch, or the Manager adds the
 root's earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
-the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program at a wave boundary*.
+the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program: every day, at a wave boundary, and when it is finished*.
 
 ## Archive daily
 
@@ -723,7 +723,10 @@ the ledger expects (a short export from a stale cache removes its own file and r
 `system.archives.list`: a file is `dormant` until the daemon's next cache refresh has seen the Dock gone, then `active`.
 It adds no root-note link (one line a day would grow the root note): the Dock's machine note names the root. One 🗄️ line
 per piece, a summary line, and a report per run in `~/.local/state/opencode-companion/archive/daily/`. `--apply` holds
-the cut lock; a second run exits 2. `--export-only` runs only the archive step.
+the cut lock; a second run exits 2. `--export-only` runs only the archive step. The Manager runs it at the day's first
+check-in. It is interim: unified archiving (Workflowy [ap:ZN65YR]) replaces it with a catalog that loads only what is
+asked for, monthly files and its own daily run. Each run adds one archive file per piece; hundreds of files cost the
+daemon milliseconds to list, and what grows is the archive volume it holds in memory (Workflowy [ap:8AWIWO], *Scale*).
 
 ## Archive measure
 
