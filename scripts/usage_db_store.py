@@ -18,7 +18,7 @@ CALL_COLUMNS = {
     "input_uncached": "INTEGER", "cache_read": "INTEGER", "cache_write": "INTEGER",
     "output": "INTEGER", "reasoning": "INTEGER", "context_tokens": "INTEGER",
     "tool_count": "INTEGER", "tool_names": "TEXT", "duration_ms": "REAL",
-    "streamed_duration_ms": "REAL", "source": "TEXT", "response_id": "TEXT",
+    "streamed_duration_ms": "REAL", "first_output_ms": "REAL", "source": "TEXT", "response_id": "TEXT",
     "service_tier": "TEXT", "billing_account": "TEXT", "billing_epoch": "TEXT",
     "billing_evidence": "TEXT", "finish": "TEXT", "error_code": "TEXT",
     "source_cost_usd": "REAL", "usage_known": "INTEGER", "peak": "INTEGER",

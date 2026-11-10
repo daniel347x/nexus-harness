@@ -196,7 +196,7 @@ def classify_sessions(db, source, records):
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Uses the source time index before set-based JSON extraction; excludes exact fork-copy ids and revisits unsettled calls while upserting one logical provider response per native message.,
+#   comment=Uses the source time index before set-based JSON extraction; excludes exact fork-copy ids and revisits unsettled calls while upserting one logical provider response per native message, with its first-output (TTFT), stream-end and completion clocks.,
 # ]
 def ingest_opencode(db, source, since, until):
     key = "opencode:" + str(source.execute("PRAGMA database_list").fetchone()[2])
@@ -210,7 +210,9 @@ def ingest_opencode(db, source, since, until):
         json_extract(data,'$.model','$.tokens','$.time','$.providerState','$.finish','$.error','$.cost') AS fields,
         (SELECT json_group_array(json_object('name',json_extract(t.value,'$.name'),
                   'parallel',json_extract(t.value,'$.state.input.tool_uses')))
-         FROM json_each(data,'$.content') t WHERE json_extract(t.value,'$.type')='tool') AS tools
+         FROM json_each(data,'$.content') t WHERE json_extract(t.value,'$.type')='tool') AS tools,
+        (SELECT json_extract(t.value,'$.time.created') FROM json_each(data,'$.content') t
+         WHERE json_extract(t.value,'$.type') IN ('reasoning','tool','text') ORDER BY t.key LIMIT 1) AS first_output
         FROM session_message WHERE {where}
         AND type IN ('assistant','compaction')
         AND length(id)-length(replace(id,'_',''))=1"""
@@ -235,6 +237,12 @@ def ingest_opencode(db, source, since, until):
             def duration(field):
                 value = clock.get(field)
                 return max(0, value - start * 1000) if value is not None else None
+            # Time to first output, as telemetry measures it: the first reasoning/tool/text item's
+            # stored start. A text item usually has none, so the call keeps NULL, never a guess.
+            first = row["first_output"]
+            completed = clock.get("completed")
+            first_output_ms = (first - start * 1000 if isinstance(first, (int, float)) and first >= start * 1000
+                               and (completed is None or first <= completed) else None)
             error_code = None
             if error:
                 text = json.dumps(error)
@@ -248,7 +256,7 @@ def ingest_opencode(db, source, since, until):
                 "output": usage.get("output"), "reasoning": usage.get("reasoning"),
                 "context_tokens": sum((usage.get("input") or 0, cache.get("read") or 0, cache.get("write") or 0)) if known else None,
                 "tool_count": len(names), "tool_names": json.dumps(names), "duration_ms": duration("completed"),
-                "streamed_duration_ms": duration("streamed"), "source": "opencode",
+                "streamed_duration_ms": duration("streamed"), "first_output_ms": first_output_ms, "source": "opencode",
                 "response_id": provider_state.get("responseId"), "service_tier": tier,
                 "finish": finish, "error_code": error_code, "source_cost_usd": cost,
                 "usage_known": int(known), "source_updated_at": row["time_updated"] / 1000,

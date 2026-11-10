@@ -108,6 +108,14 @@ thinking level and billing-account filters, `--json`, and `--output PATH`.
   output and reasoning. Context size is fresh plus read plus write at that call.
   Native Claude reports output **including thinking** but no reasoning-token
   split; its reasoning column remains unknown and is never added twice.
+- **Clocks of an OpenCode call:** `timestamp` is the request start;
+  `first_output_ms` the time to its first output (the first reasoning, tool or
+  text item's stored start, as `telemetry --phases` measures it; NULL when that
+  item has no start, usually text); `streamed_duration_ms` the end of the
+  provider stream; `duration_ms` the step's completion, after its tools. Native
+  Claude rows carry none of them (NULL), and rows loaded before a column existed
+  stay NULL until a build reaches their still-retained source. Any rate built on
+  them excludes NULLs.
 - Missing usage is not a zero-token success. Failed/refused native responses
   retain their error code. Internal retry attempts without separately persisted
   usage cannot be recovered as distinct calls. Retained native sources do not
