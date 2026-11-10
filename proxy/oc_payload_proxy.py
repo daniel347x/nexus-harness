@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_payload_proxy.py — the PAYLOAD EXTENSION FOR OPENCODE: a local, transparent, rewriting proxy
 between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot, Kimi Code, Z.AI's GLM
-Coding Plan). Stdlib only (runs
+Coding Plan, OpenCode Go). Stdlib only (runs
 on WSL's python3). Docs: [ap:NN279Q] (this proxy) ·
 [ap:MCC7MG] (the package manager it serves). ⚠️ When something misbehaves, check Dan's TypingMind Payload Extension
 (docs + source) first — it has solved the same class of problems (key order, cache hygiene, headers, keep-alive).
@@ -17,7 +17,7 @@ Wire-up: each provider's V2 `settings.baseURL` in config/opencode.json (installe
 Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
 prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
 …/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1, kimi-code-plan-global →
-…/kimi/coding/v1, zai-coding-plan → …/zai/api/coding/paas/v4). Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
+…/kimi/coding/v1, zai-coding-plan → …/zai/api/coding/paas/v4, opencode-go → …/go/zen/go/v1). Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
 streams, are relayed byte-for-byte.
 
 REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): native core/src/session/runner/retry.ts allows
@@ -36,6 +36,12 @@ refused connection keeps the full one. Every other such 429 — Moonshot's risk-
 Z.AI's Fair Usage Policy restriction (1313), each Dan's stop sign; a used-up window, quota, balance or plan; anything
 unrecognized — is passed to OpenCode at once, unchanged but for an added `x-should-retry: false`, so OpenCode does not
 retry it either and the seat's fallback takes over; nobody hammers an account under review.
+OPENCODE GO (route `go`, Dan's Go Plus) reads the body of every error reply (ROUTE_ERROR_KIND: go_refusal_kind), because
+its DeepSeek cell refuses "at capacity" with an HTTP 400 that OpenCode never retries. Such a refusal, and any other
+retryable status, is retried like a 429 (its "retry shortly (after N s)" honoured) but only within
+`route_retry_budget_s` (150 s from the request's arrival); then it passes to OpenCode with `x-should-retry: false`, so
+the helper's fallback (OpenRouter) takes over instead of a 25-minute wait. A used-up Go window (GoUsageLimitError) and
+the other typed account limits pass at once the same way.
 Exact exchange/attempt retry state and relay-ending facts are served at GET /_proxy/status[?session=ses_…], with a
 legacy sessions retry projection. The sole relay hands already-forwarded bytes off to stream_observation.py for
 Responses accounting and exact native-event observation. Observation never owns or controls a model connection.
@@ -82,9 +88,10 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       thinking-level change, which the ChatGPT plan rejects with a 400 that breaks the session for good)
                       and set the top-level reasoning.effort to the last one's level (transform_responses_body).
   retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses,
-                      route_max_retries}: the 429 backoff above; route_max_retries caps the retries of an upstream
-                      status per route (default {"kimi": 5, "zai": 5}). features.json may override any key (e.g.
-                      {"retry": {"max_retries": 12}}).
+                      route_max_retries, route_retry_budget_s}: the 429 backoff above; route_max_retries caps the
+                      retries of an upstream status per route (default {"kimi": 5, "zai": 5, "go": 6}), and
+                      route_retry_budget_s caps their total time in seconds from the request's arrival (default
+                      {"go": 150}). features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
 
 Never modifies a body it cannot parse; on any transform error the ORIGINAL bytes are forwarded. If the proxy
 is down, Anthropic calls fail loudly in OpenCode (connection refused) — nothing silent.
@@ -112,7 +119,7 @@ LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529],
-                  "route_max_retries": {"kimi": 5, "zai": 5}}
+                  "route_max_retries": {"kimi": 5, "zai": 5, "go": 6}, "route_retry_budget_s": {"go": 150.0}}
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
             "conductor_cache_ttl": "1h",
             "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
@@ -154,6 +161,7 @@ ROUTES = {
     "moonshotai": "https://api.moonshot.ai",
     "kimi": "https://api.kimi.ai",           # Kimi Code (provider kimi-code-plan-global), Dan's subscription
     "zai": "https://api.z.ai",               # Z.AI's GLM Coding Plan (provider zai-coding-plan), Dan's subscription
+    "go": "https://opencode.ai",             # OpenCode Go (provider opencode-go), Dan's Go Plus
 }
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
@@ -171,6 +179,17 @@ KIMI_429_PEEK = 65536          # an error body is small; the rest, if any, is st
 ZAI_TRANSIENT_429 = {"1302", "1305"}
 ZAI_FAIR_USE_429 = "1313"
 ZAI_TRANSIENT_TEXT = ("rate limit reached for requests", "temporarily overloaded")   # when no code can be read
+
+# OpenCode Go's refusals (read 2026-11-10: OpenCode 2.2.6's own classifier, ai/src/provider-error.ts and
+# core/src/session/to-session-error.ts; issues #62306 and #57849). Its gateway keeps an upstream code it does not
+# forward as a "[code]" label: DeepSeek's cell answers "Upstream request failed: [prefill_cap_refused] the cell is at
+# capacity; retry shortly (after 5 s)" (also [ttft_admission_refused]; hints of 2-59 s seen) as an HTTP 400, which
+# OpenCode treats as a rejected request. A used-up 5-hour, weekly or monthly window is a typed GoUsageLimitError (with
+# its limitName); the free tier, a workspace budget and a used-up balance are typed alike.
+GO_CAPACITY_TEXT = ("at capacity", "prefill_cap_refused", "ttft_admission_refused")
+GO_LIMIT_TEXT = ("gousagelimiterror", "freeusagelimiterror", "budgetlimiterror", "creditlimitexceeded",
+                 "insufficient_quota", "usage limit")
+GO_RETRY_HINT = re.compile(r"retry shortly \(after (\d+(?:\.\d+)?) ?s\)")
 
 
 def route(path: str) -> tuple[str, str, str]:
@@ -249,6 +268,31 @@ def zai_429_kind(body: bytes, encoding: str | None) -> str:
     return "account_limit" if text.strip() else "unreadable"
 
 
+# @beacon[
+#   id=opc@go_refusal_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=OpenCode Go's refusal rule, read on every error status: at capacity (an HTTP 400 included) is retried like a 429 on the go route's 150-second budget; a used-up Go window or other typed account limit passes to OpenCode at once with x-should-retry false; anything else is decided by its status as on every route.,
+# ]
+def go_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
+    """Classify an OpenCode Go error reply, whatever its status: 'account_limit' (GoUsageLimitError and the other typed
+    account limits, or a 402: passed at once), 'capacity' (the cell is at capacity: retried on the route's short budget,
+    even as a 400) or 'other' (its status decides, as on every route: 408/429/5xx retried on the short budget, any
+    other 4xx passed unchanged). The account limit wins over everything else."""
+    text = _error_text(body, encoding)
+    if status == 402 or any(k in text for k in GO_LIMIT_TEXT):
+        return "account_limit"
+    if any(k in text for k in GO_CAPACITY_TEXT):
+        return "capacity"
+    return "other"
+
+
+def body_retry_after(body: bytes, encoding: str | None) -> float | None:
+    """Seconds from a refusal body's own hint ("retry shortly (after 5 s)"); None when it gives none."""
+    m = GO_RETRY_HINT.search(_error_text(body, encoding))
+    return float(m.group(1)) if m else None
+
+
 def _error_text(body: bytes, encoding: str | None) -> str:
     """An error body's first bytes as lower-case text, decoded by its content-encoding ('' when we cannot)."""
     enc = (encoding or "").strip().lower()
@@ -268,8 +312,12 @@ def _error_text(body: bytes, encoding: str | None) -> str:
 
 # Routes whose 429 body decides retry or stop; every other route retries a 429 on the general budget.
 ROUTE_429_KIND = {"kimi": kimi_429_kind, "zai": zai_429_kind}
+# Routes whose every error body is read (status, body, encoding); a retryable reply spent on the route's short budget
+# then passes with x-should-retry: false, so OpenCode does not start the same budget over.
+ROUTE_ERROR_KIND = {"go": go_refusal_kind}
 STOP_SIGN_NOTE = {"risk_control": " (concurrent request limit: RISK CONTROL, Dan’s stop sign)",
-                  "fair_use": " (Fair Usage Policy restriction 1313: RISK CONTROL, Dan’s stop sign)"}
+                  "fair_use": " (Fair Usage Policy restriction 1313: RISK CONTROL, Dan’s stop sign)",
+                  "gave_up": " (the route's short retry budget is spent: the seat's fallback takes over)"}
 
 
 class _Prefixed:
@@ -458,7 +506,7 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi and zai routes a non-transient 429 is relayed at once with x-should-retry false (ROUTE_429_KIND).,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi and zai routes a non-transient 429 is relayed at once with x-should-retry false (ROUTE_429_KIND). On the go route every error body is read (ROUTE_ERROR_KIND): at capacity, even a 400, is retried within the route's time budget, then relayed with x-should-retry false.,
 # ]
 class Relay(BaseHTTPRequestHandler):
     """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""
@@ -516,7 +564,7 @@ class Relay(BaseHTTPRequestHandler):
             try:
                 j = json.loads(body.decode("utf-8"))
                 summary["model"] = j.get("model")
-                if name in ROUTE_429_KIND:   # the thinking level and the cache key as OpenCode sent them (read, never changed)
+                if name in ROUTE_429_KIND or name in ROUTE_ERROR_KIND:   # the thinking level and the cache key as sent (read, never changed)
                     summary["reasoning_effort"] = j.get("reasoning_effort")
                     summary["prompt_cache_key"] = bool(j.get("prompt_cache_key"))
                     if name == "zai":
@@ -537,6 +585,7 @@ class Relay(BaseHTTPRequestHandler):
         retryable = set(int(s) for s in cfg.get("statuses") or [])
         max_retries = int(cfg.get("max_retries", 0)) if cfg.get("enabled") else 0
         status_retries = min(max_retries, int((cfg.get("route_max_retries") or {}).get(name, max_retries)))
+        budget_s = (cfg.get("route_retry_budget_s") or {}).get(name)   # a status retry's total time, from arrival
         conn_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
         status = None; attempt = 0; conn = None; history: list = []; head = b""; stop = None
         edge = "connect"; upstream_eof = False; terminator_written = False
@@ -546,28 +595,41 @@ class Relay(BaseHTTPRequestHandler):
                 witness.attempt(attempt)
                 conn = conn_cls(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S,
                                 **({"context": ssl.create_default_context()} if upstream.scheme == "https" else {}))
-                err = None; resp = None; head = b""; stop = None
+                err = None; resp = None; head = b""; stop = None; kind = None
                 try:
                     conn.request(self.command, up_path, body=body or None, headers=headers)
                     resp = conn.getresponse()
                 except Exception as e:  # noqa: BLE001  (connection refused / reset / DNS / TLS, before any byte)
                     err = e
                 code = resp.status if resp is not None else None
+                encoding = None
                 if resp is not None:
                     witness.response(code, resp.getheaders())
+                    encoding = dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding")
                 if name in ROUTE_429_KIND and code == 429:
                     head = resp.read(KIMI_429_PEEK)
-                    kind = ROUTE_429_KIND[name](head, dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding"))
+                    kind = ROUTE_429_KIND[name](head, encoding)
                     summary[f"{name}_429"] = kind
                     if kind != "transient":
                         stop = kind
-                failed = err is not None or (code in retryable and stop is None)
-                if failed and attempt <= (max_retries if err is not None else status_retries):
-                    retry_after = parse_retry_after(resp.getheaders()) if resp is not None else None
+                elif name in ROUTE_ERROR_KIND and code is not None and code >= 400:
+                    head = resp.read(KIMI_429_PEEK)
+                    kind = ROUTE_ERROR_KIND[name](code, head, encoding)
+                    summary[f"{name}_refusal"] = kind
+                    if kind == "account_limit":
+                        stop = kind
+                failed = err is not None or (stop is None and (code in retryable or kind == "capacity"))
+                retry_after = None
+                if failed and resp is not None:
+                    retry_after = parse_retry_after(resp.getheaders())
+                    if retry_after is None and head and name in ROUTE_ERROR_KIND:
+                        retry_after = body_retry_after(head, encoding)
+                wait = backoff_s(attempt, cfg, retry_after) if failed else 0.0
+                limit = max_retries if err is not None else status_retries
+                in_budget = err is not None or budget_s is None or time.time() - t0 + wait <= float(budget_s)
+                if failed and attempt <= limit and in_budget:
                     detail = repr(err) if err is not None else (resp.read(2000).decode("utf-8", "replace") if resp else "")
                     conn.close()
-                    wait = backoff_s(attempt, cfg, retry_after)
-                    limit = max_retries if err is not None else status_retries
                     history.append({"status": code, "error": repr(err) if err else None, "wait_s": round(wait, 1),
                                     "exchange_id": witness.base["exchange_id"], "proxy_attempt": attempt})
                     set_state(witness, phase="backoff", route=name, model=summary.get("model"), attempt=attempt,
@@ -586,10 +648,12 @@ class Relay(BaseHTTPRequestHandler):
                     continue
                 if err is not None:
                     raise err
+                if failed and name in ROUTE_ERROR_KIND:
+                    stop = "gave_up"     # the route's short budget is spent: OpenCode must not start it over
                 break
             status = resp.status
             if history:
-                set_state(witness, phase=("recovered" if status not in retryable else "gave_up"), route=name,
+                set_state(witness, phase=("gave_up" if status in retryable or stop else "recovered"), route=name,
                           model=summary.get("model"), attempt=attempt, max_retries=status_retries,
                           last_status=status, next_try_at=None)
             if name in ROUTE_429_KIND:   # keep what replies say about the plan's quota, beside oc.sh usage's own reading
@@ -597,7 +661,7 @@ class Relay(BaseHTTPRequestHandler):
                                               if any(w in k.lower() for w in ("limit", "quota", "usage", "remaining", "reset"))}
                 summary[f"{name}_header_names"] = sorted({k.lower() for k, _ in resp.getheaders()})
             if stop:
-                print(f"[proxy] {name} {summary.get('model')} session={sess} → 429 {stop}{STOP_SIGN_NOTE.get(stop, '')}; "
+                print(f"[proxy] {name} {summary.get('model')} session={sess} → {status} {stop}{STOP_SIGN_NOTE.get(stop, '')}; "
                       f"passed to OpenCode at once, not retried (x-should-retry: false)", flush=True)
             reader = _Prefixed(head, resp) if head else resp
             edge = "headers"

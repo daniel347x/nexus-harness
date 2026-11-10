@@ -522,8 +522,8 @@ silently downgraded). An isolated loopback probe confirmed the child's requests 
 `output_config.effort: max` while the parent's carry its own `low`
 (`scripts/fixtures/claude-agent-session-state-2.1.299.json`). Never use `general-purpose` or
 another agent type for real work. Native subagents cannot start subagents. Authorized helpers are
-`oc.sh seat quick --helper …` top-level sessions: the helper default is `quick-ds41-flash` on
-OpenCode for quick helpers and seat helpers in every program, quick job, fork, forklift and
+`oc.sh seat quick --helper …` top-level sessions: the helper default is `quick-ds41go-flash`
+(DeepSeek on OpenCode Go; `quick-ds41-flash` on OpenRouter its fallback) for quick helpers and seat helpers in every program, quick job, fork, forklift and
 Manager-direct job. `quick-haiku55-high` (Claude Code on Max, a `cc-…` id collected with
 `oc.sh seat wait`) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
 where no Chinese model may run; a job inspecting a restricted program from

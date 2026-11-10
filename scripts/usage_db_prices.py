@@ -1,7 +1,7 @@
 """Published token-class prices; GLM credits are exact arithmetic, dollars are proxies."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
@@ -11,18 +11,30 @@ GLM = {"glm-5.3": (6.9, 1.7, 24.0), "glm-5.3-flash": (2.3, 0.56, 8.0)}
 SINGAPORE = ZoneInfo("Asia/Singapore")
 FAST_MULTIPLIER = 2.5  # Subscription-use proxy, not a published token weighting.
 KIMI_SOURCE = "https://platform.kimi.ai/docs/pricing/chat; https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
+GO_SOURCE = ("https://opencode.ai/docs/console/go/ (off-peak; double during DeepSeek's peak, 01:00-04:00 and "
+             "06:00-10:00 UTC on weekdays, applied per call by price_calls)")
+# OpenCode Go's DeepSeek models cost double their stored (off-peak) price in DeepSeek's peak hours.
+GO_PEAK_MODELS = {"deepseek-v4.1-flash", "deepseek-v4-pro"}
 # Published USD per million tokens for a (provider, model) the models.dev catalog lacks or prices wrongly for the
 # plan; a row here wins over the catalog. A new subscription's rows go here (docs/subscription-providers.md, step 5).
 LIST_PRICES = {
     ("kimi-code-plan-global", "k3.1-pro"): ({"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 10}, KIMI_SOURCE),
     ("kimi-code-plan-global", "k3.1-pro-highspeed"): (
         {"input": 4, "cache_read": 0.2, "cache_write": 4, "output": 20}, KIMI_SOURCE),
+    ("opencode-go", "deepseek-v4.1-flash"): ({"input": 0.15, "cache_read": 0.003, "output": 0.6}, GO_SOURCE),
+    ("opencode-go", "deepseek-v4-pro"): ({"input": 0.66, "cache_read": 0.022, "output": 1.98}, GO_SOURCE),
 }
 
 
 def is_peak(stamp):
     local = datetime.fromtimestamp(stamp, SINGAPORE)
     return int(local.weekday() < 5 and 14 <= local.hour < 18)
+
+
+def is_go_peak(stamp):
+    """DeepSeek's peak on OpenCode Go: 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday."""
+    utc = datetime.fromtimestamp(stamp, timezone.utc)
+    return utc.weekday() < 5 and (1 <= utc.hour < 4 or 6 <= utc.hour < 10)
 
 
 def glm_cost(row, model="glm-5.3-flash", peak=True):
@@ -88,7 +100,7 @@ def seed_prices(db, catalog=None):
 #   id=usage-db-prices@price_calls,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Prices actual GLM call buckets at the Singapore weekday peak schedule and stores no-long-context API-weighted subscription proxies with an explicit GPT priority multiplier.,
+#   comment=Prices actual GLM call buckets at the Singapore weekday peak schedule and stores no-long-context API-weighted subscription proxies with an explicit GPT priority multiplier and OpenCode Go's DeepSeek peak doubling by call time.,
 # ]
 def price_calls(db):
     db.create_function("usage_peak", 1, is_peak, deterministic=True)
@@ -112,5 +124,7 @@ def price_calls(db):
         total = sum((values.get(k) or 0) * rate for k, rate in price.items())
         if row["provider"] == "openai" and row["service_tier"] == "priority":
             total *= FAST_MULTIPLIER
+        if row["provider"] == "opencode-go" and row["model"] in GO_PEAK_MODELS and is_go_peak(row["timestamp"]):
+            total *= 2
         updates.append((total, row["id"]))
     db.executemany("UPDATE calls SET api_proxy_usd=? WHERE id=?", updates)

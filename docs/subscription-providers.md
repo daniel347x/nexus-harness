@@ -34,8 +34,12 @@ plugin calls `/api/tags` and `/api/show` under the base URL); the cloud `ollama-
 the config's `baseURL`), and name the provider in the module docstring's wire-up paragraph. If the provider has a stop
 sign of its own (a risk-control 429, quota codes that must reach the fallback at once), add a classifier beside
 `kimi_429_kind` / `zai_429_kind`, register it in `ROUTE_429_KIND`, give it `route_max_retries` in `RETRY_DEFAULTS`, and
-test it in `scripts/test_oc_payload_proxy.py`. Every other route retries 408/429/5xx for about 25 minutes. An HTTP 400
-refusal (OpenCode Go's "cell is at capacity") is retried by neither the proxy nor OpenCode.
+test it in `scripts/test_oc_payload_proxy.py`. Every other route retries 408/429/5xx for about 25 minutes. A provider
+whose transient refusals arrive under another status registers in `ROUTE_ERROR_KIND` instead, whose classifier reads
+every error body: OpenCode Go's (`go_refusal_kind`) retries its "cell is at capacity" HTTP 400 like a 429, honouring
+its "retry shortly (after N s)", within `route_retry_budget_s` (150 s from the request's arrival), then passes the
+refusal with `x-should-retry: false` so the helper's fallback takes over; a used-up Go window (`GoUsageLimitError`)
+passes at once.
 
 The proxy runs from this repository: the new route takes effect at its next restart
 (`proxy/oc_payload_proxy.sh restart`, a warm handoff), which must come **before** the config goes live, because a
@@ -78,7 +82,7 @@ quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go
 - **CAST** [ap:DDXU5A]: its table, the count, and its ➕ recipe steps 4–7 (check, commit, restart, prove).
 - **Helper default and fallbacks:** changed only on Dan's word; then CAST's helper paragraph and
   `quick-worker/AGENTS.md` §6 (the quick-worker repository), and the strings in `scripts/oc_seat.py` that name the
-  default (`grep -n quick-ds41-flash scripts/oc_seat.py`).
+  default (`grep -n quick-ds41go-flash scripts/oc_seat.py`).
 - **Company-facing programs** (rule:no_chinese): no Chinese model on any provider.
 
 ## 4 · The `oc.sh usage` reader
@@ -106,7 +110,8 @@ The response shape is read live with the account, never written from documentati
 
 `scripts/oc_usage_ledger.py` estimates a plan's windows from the usage database: for each window it sums
 `api_proxy_usd` of this machine's calls on the named OpenCode providers and divides by the plan's allowance. Add one
-account to `~/.config/opencode-companion/subscriptions.json`:
+account to `~/.config/opencode-companion/subscriptions.json` (Dan's Go Plus, `ledger:go`, lists every model of Go's
+table; shortened here):
 
 ```json
 {
@@ -116,13 +121,12 @@ account to `~/.config/opencode-companion/subscriptions.json`:
   "credentials": [{"kind": "ledger"}],
   "settings": {
     "providers": ["opencode-go"],
-    "limits": {"deepseek-v4.1-flash": 200, "glm-5.3-flash": 180},
+    "limits": {"deepseek-v4.1-flash": 200, "glm-5.3-flash": 180, "mimo-v2.6-flash": 120},
     "windows": [
       {"id": "5h", "seconds": 18000, "share": 0.2},
       {"id": "weekly", "seconds": 604800, "share": 0.5},
-      {"id": "monthly", "anchor": "2026-11-10T09:00:00-05:00", "share": 1}
-    ],
-    "concurrency": 10
+      {"id": "monthly", "anchor": "2026-11-10T00:00:00-05:00", "share": 1}
+    ]
   }
 }
 ```
@@ -148,8 +152,10 @@ usage endpoint, a reader module (4a) replaces the ledger account.
 catalog; a subscription route the catalog prices at $0, or a model it lacks, gets no USD price, so its calls carry no
 `api_proxy_usd` and a ledger estimate counts them as zero. Add the plan's published list prices (USD per million;
 `input`, `cache_read`, `cache_write`, `output`) to `LIST_PRICES`, with the source URL. The next `oc.sh usage_db build`
-applies them. The table keeps one price per model: off-peak discounts (Ollama, Command Code, DeepSeek) count at the
-full rate, so an estimate errs high. `provider_check` warns for every agent model without a price.
+applies them. The table keeps one price per model: off-peak discounts (Ollama, Command Code) count at the full rate,
+so an estimate errs high. OpenCode Go's DeepSeek is the exception: its row is the off-peak price, and `price_calls`
+doubles each call made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on weekdays, `is_go_peak`), as GLM's peak
+is applied. `provider_check` warns for every agent model without a price.
 
 ## 6 · The Rate Card
 

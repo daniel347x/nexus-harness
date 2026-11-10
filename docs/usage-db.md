@@ -152,9 +152,11 @@ schedule. Thinking-level cohorts are observational, not controlled comparisons.
 
 Other providers' public token-class list prices are stored as **dollar proxies**,
 not subscription bills. Catalog prices come from the local OpenCode model catalog;
-a `LIST_PRICES` row in `scripts/usage_db_prices.py` (Kimi K3.1 Pro's price page today)
-wins over it, which is where a new subscription's published prices go when the
+a `LIST_PRICES` row in `scripts/usage_db_prices.py` (Kimi K3.1 Pro's and OpenCode Go's
+DeepSeek price pages today) wins over it, which is where a new subscription's published prices go when the
 catalog lacks the model or prices the plan route at $0 (docs/subscription-providers.md).
+OpenCode Go's DeepSeek calls made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on
+weekdays) are priced at double the stored off-peak row.
 They also drive the registry's `ledger` estimate for plans with no usage endpoint;
 the quota sampler never stores a ledger reading as a meter reading. The proxy omits the API
 long-context surcharge for subscription comparisons. Claude's default cache-write

@@ -36,8 +36,9 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                            → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt.
-                                                             The helper default is quick-ds41-flash
-                                                             (OpenCode) for quick helpers and seat helpers in
+                                                             The helper default is quick-ds41go-flash
+                                                             (DeepSeek on OpenCode Go; quick-ds41-flash on
+                                                             OpenRouter its fallback) for quick helpers and seat helpers in
                                                              every program, quick job, fork, forklift and
                                                              Manager-direct job; quick-haiku55-high is the
                                                              exception for company-facing programs Dan
@@ -1448,8 +1449,9 @@ def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list
             "redo committed work. "
             + cross +
             "Then do the job. You may start quick helpers for legwork, with "
-            f'`bash …/oc_seat.sh quick --agent quick-ds41-flash --socket "[ap:HELPER]" --parent-seat {sid} --no-wait`: '
-            "the helper default is `quick-ds41-flash` for quick helpers and seat helpers in every program, quick job, "
+            f'`bash …/oc_seat.sh quick --agent quick-ds41go-flash --socket "[ap:HELPER]" --parent-seat {sid} --no-wait`: '
+            "the helper default is `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go; `quick-ds41-flash` on OpenRouter "
+            "is its fallback) for quick helpers and seat helpers in every program, quick job, "
             "fork, forklift and Manager-direct job. `quick-haiku55-high` is the exception for company-facing programs "
             "Dan identifies: restricted programs carrying `rule:no_chinese`, because no Chinese model may run there; a job "
             "inspecting a restricted program from outside is not part of it. Dan may change the default or name a different "
@@ -2111,8 +2113,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "and stop), and otherwise steer, wait on, seal, resume, cancel or restart nothing the request does not name. "
             + routing + "For you, PROCEED means doing your assigned job, not launching a program. Never pass "
             f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
-            f"`oc.sh seat quick … --parent-seat {sid} --no-wait`: the helper default is `quick-ds41-flash` for quick "
-            "helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
+            f"`oc.sh seat quick … --parent-seat {sid} --no-wait`: the helper default is `quick-ds41go-flash` "
+            "(DeepSeek on Dan's OpenCode Go; `quick-ds41-flash` on OpenRouter is its fallback) for quick helpers and "
+            "seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
             "`quick-haiku55-high` is the exception for restricted/company-facing programs (e.g. rule:no_chinese, "
             "where no Chinese model may run there), and Dan may change the default or name a "
             f"different helper for a particular program. {cwd} is not your project: use absolute paths in "
@@ -2171,8 +2174,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "your final message, with your recommendation; if a launch is refused or its outcome is uncertain, report it and "
         "never run it again. You do not talk to Dan, curate, or create a session Dock or sub-session. Never pass "
         f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
-        f"`oc.sh seat quick … --parent-seat {sid} --no-wait`: the helper default is `quick-ds41-flash` for quick "
-        "helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
+        f"`oc.sh seat quick … --parent-seat {sid} --no-wait`: the helper default is `quick-ds41go-flash` "
+        "(DeepSeek on Dan's OpenCode Go; `quick-ds41-flash` on OpenRouter is its fallback) for quick helpers and "
+        "seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
         "`quick-haiku55-high` is the exception for restricted/company-facing programs (e.g. rule:no_chinese, "
         "where no Chinese model may run there), and Dan may change the default or name a "
         f"different helper for a particular program. {cwd} is not your project. At the end, whatever your "
@@ -3906,10 +3910,11 @@ def main() -> int:
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
                        "worker (a quick program's socket route [ap:XUWU84]); with "
                        "--fork-self: either runtime's Manager forking itself")
-    q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41-flash on OpenCode; "
+    q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41go-flash · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) · quick-haiku55-‹level› "
                    "(low|medium|high|xhigh|max) on Claude Code, Dan's Max subscription; a quick helper defaults to "
-                   "quick-ds41-flash in every program, quick job, fork, forklift and Manager-direct job, and to "
+                   "quick-ds41go-flash (OpenCode Go; quick-ds41-flash on OpenRouter its fallback) in every program, "
+                   "quick job, fork, forklift and Manager-direct job, and to "
                    "quick-haiku55-high only in a restricted/company-facing program (e.g. rule:no_chinese, "
                    "where no Chinese model may run there)); "
                    "required unless "
