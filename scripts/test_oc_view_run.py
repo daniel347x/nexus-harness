@@ -1049,3 +1049,47 @@ def test_writer_slots_are_six_across_processes_not_six_per_owner(tmp_path):
         active += 1 if event == "start" else -1
         peak = max(peak, active)
     assert peak <= 6 and peak > 1 and active == 0
+
+
+def test_a_no_chinese_request_never_joins_a_build_started_without_the_rule(cache):
+    starts = lambda *a: (os.getpid(), R.process_start(os.getpid()))
+    plain = requested(cache)
+    assert "noChinese" not in plain
+    guarded = R.request(cache, key=plain["key"], configuration=CONFIG, row=row_data(), now=10001, start=starts,
+                        no_chinese=True)
+    assert guarded["runId"] != plain["runId"] and guarded["noChinese"] is True
+    # A plain request may join the guarded build: it is stricter, never looser.
+    joined = R.request(cache, key=plain["key"], configuration=CONFIG, row=row_data(), now=10002,
+                       start=lambda *a: (_ for _ in ()).throw(AssertionError("No duplicate owner")))
+    assert joined["runId"] == guarded["runId"]
+    again = R.request(cache, key=plain["key"], configuration=CONFIG, row=row_data(), now=10003, no_chinese=True,
+                      start=lambda *a: (_ for _ in ()).throw(AssertionError("No duplicate owner")))
+    assert again["runId"] == guarded["runId"]
+
+
+def observe_with(cache, **kw):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=cache, now=10000, json_mode=True,
+                     live_reader=lambda *a, **k: {"text": "", "messages": []},
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), **kw)
+
+
+def test_a_company_facing_program_puts_every_build_under_the_rule_whoever_asks(cache, tmp_path, capsys):
+    from oc_view_research import DEFAULT_RESEARCH_AGENT, NO_CHINESE_PROGRAMS
+    swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    update = observe_with(swarm, research_agent="quick-glm53sub-high")["update"]  # no flag, a Chinese investigator
+    assert update["noChinese"] is True and update["researchAgent"] == DEFAULT_RESEARCH_AGENT
+    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+    ordinary = observe_with(cache, research_agent="quick-glm53sub-high")["update"]
+    assert "noChinese" not in ordinary and ordinary["researchAgent"] == "quick-glm53sub-high"
+
+
+def test_the_flag_reaches_the_run_record_through_summarize_rows(cache, monkeypatch):
+    seen = []
+    monkeypatch.setattr(R, "observe", lambda row, window, **kw: seen.append(kw) or {"status": "skipped"})
+    monkeypatch.delenv("OC_VIEW_NO_CHINESE", raising=False)
+    S.summarize_rows([row()], window(), structured=True, research_agent="quick-ds41-flash", no_chinese=True)
+    S.summarize_rows([row()], window(), structured=True)
+    monkeypatch.setenv("OC_VIEW_NO_CHINESE", "1")
+    S.summarize_rows([row()], window(), structured=True)
+    assert [kw["no_chinese"] for kw in seen] == [True, False, True]
+    assert seen[0]["research_agent"] == "quick-grok47sub-high"

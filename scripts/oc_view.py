@@ -49,6 +49,9 @@ Usage:
     oc.sh view "[ap:PROG]" --research             # dig now: the gatherer even under the budget (implies -v)
                                                  #   gatherer: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
                                                  #   else quick-grok47sub-high (Grok 4.7); an unknown name warns and uses the default
+    oc.sh view "[ap:PROG]" -v --no-chinese         # no Chinese-provider model anywhere in the build (OC_VIEW_NO_CHINESE=1):
+                                                 #   Grok gathers, a Grok refusal falls back to Haiku, never GLM; automatic
+                                                 #   for company-facing programs (e.g. programs carrying rule:no_chinese)
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -1477,7 +1480,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --standalone (an agent's question kept out of Dan's follow-up thread), --research (dig now; implies verbose; no-summary wins), --research-agent, --refresh, and --wait / --wait-on (a build receipt's program, question and standalone flag, never resent); named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --standalone (an agent's question kept out of Dan's follow-up thread), --research (dig now; implies verbose; no-summary wins), --research-agent, --no-chinese (no Chinese-provider model anywhere in the build), --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag and no-Chinese rule, never resent); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account/research options without changing classic selectors."""
@@ -1500,6 +1503,11 @@ def main(argv: list[str] | None = None) -> None:
                     help="imply verbose NOW and dig now: the build this call starts uses the gatherer even under the budget, and publishes a byte-exact answer AP; the account and its cache key are the same as without it; a hit starts no agent")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
                     help="the gatherer for builds over the budget or --research (default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-high); an unknown name warns and uses the default")
+    ap.add_argument("--no-chinese", action="store_true",
+                    help="no Chinese-provider model anywhere in the build (also OC_VIEW_NO_CHINESE=1; automatic for "
+                         "restricted/company-facing programs, e.g. rule:no_chinese): the gatherer stays Grok, a Grok start refusal "
+                         "falls back to quick-haiku55-high, a Chinese --research-agent warns and uses the default, the "
+                         "gatherer's helpers are Haiku only, and the request never joins a build started without the rule")
     ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
                     help="NOW: when the requested account is not ready (or with --refresh), wait up to SECONDS for its build in this call, then show it; past the wait, exit 2 with one --wait-on line")
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
@@ -1576,6 +1584,7 @@ def main(argv: list[str] | None = None) -> None:
         args.program = list(dict.fromkeys(run["target"] for run in runs))
         args.hint, args.verbose = runs[0].get("hint"), True
         args.standalone = bool(runs[0].get("standalone"))  # the receipt's, so the second look keeps its key
+        args.no_chinese = args.no_chinese or any(run.get("noChinese") for run in runs)  # and its rule
         args.wait = 540 if args.wait is None else args.wait
         args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
@@ -1587,7 +1596,7 @@ def main(argv: list[str] | None = None) -> None:
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
-                                          ("--research-agent", args.research_agent),
+                                          ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
                                           ("--standalone", args.standalone),
                                           ("--research", args.research), ("--refresh", args.refresh),
@@ -1611,7 +1620,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --standalone, --research, --refresh, --wait, --wait-on and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --research-agent, --no-chinese, --hint, --hint-file, --standalone, --research, --refresh, --wait, --wait-on and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

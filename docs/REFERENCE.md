@@ -274,7 +274,11 @@ reviewed, approved, sent). `--no-summary` disables account display and generatio
 research; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
 `claude-opus-5-5:high`, an unsuffixed model retains medium). `--research-agent AGENT` or
 `OC_VIEW_RESEARCH_AGENT` selects the gatherer for builds over the budget (default `quick-grok47sub-high`, Grok
-4.7 at high); an unknown name warns and uses the next default, and never refuses. A running or expanded program's Conductors are
+4.7 at high); an unknown name warns and uses the next default, and never refuses. **`--no-chinese`** (or
+`OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
+for company-facing programs (`NO_CHINESE_PROGRAMS` in `oc_view_research.py`, e.g. `rule:no_chinese`),
+whoever starts the boom. The writer and the follow-up selector are Claude-only either way (the sealed writer
+accepts only `claude-…` ids). A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
@@ -398,7 +402,12 @@ active owners and waits. Durable research/gatherer APs, marker APs and native Hi
 `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names any registered quick agent, and the model and level come
 from that agent's file. An unknown name warns and uses the next default. A Grok start that refuses before a
 session exists (quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a
-refusal after the seat exists keeps the one-hour failed-key retry. Its socket (`🔬 Boom research · …`) goes under
+refusal after the seat exists keeps the one-hour failed-key retry. **Under the no-Chinese rule** (the run's
+`noChinese`, or a company-facing program, read again by the owner, so an old receipt cannot drop it) only
+allow-listed providers start (`anthropic`, `openai`, `xai`): a Chinese `--research-agent` warns and becomes the
+env agent if non-Chinese, else Grok; a Grok refusal falls back to `quick-haiku55-high`, not GLM; the brief allows
+helpers only on `quick-haiku55-high`, and a helper seen on another provider is named on the account's
+investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
 the caller's Manager Session receipt Dock, or under the answer AP with `--research`. It receives the deterministic
 packet file, an identities-only inventory, the current messages, on the standing account's delta the base account
 and the changes file, and on a follow-up the earlier questions, with a **select, never answer** brief (led by the
@@ -422,8 +431,8 @@ cancel work.
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint`, `--hint-file`, `--standalone`,
-`--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr). An answer stays
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--no-chinese`, `--hint`, `--hint-file`,
+`--standalone`, `--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr). An answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
 actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. Named JSON

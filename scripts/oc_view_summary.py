@@ -429,24 +429,27 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner, --research only forcing the gathered route, and one resolved investigator and --standalone are passed through for the whole call; a waiting caller attaches no marker AP.,
+#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner, --research only forcing the gathered route, and one resolved investigator, --standalone and --no-chinese (or OC_VIEW_NO_CHINESE) are passed through for the whole call, observe adding a company-facing program's rule; a waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, research=False,
-                   refresh=False, json_mode=False, research_agent=None, wait=False, standalone=False) -> dict:
+                   refresh=False, json_mode=False, research_agent=None, wait=False, standalone=False,
+                   no_chinese=False) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up)."""
     from oc_view_run import observe
-    from oc_view_research import research_agent_choice
+    from oc_view_research import no_chinese_requested, research_agent_choice
     model, effort = model_choice(model)
     # Any build over the budget may need the investigator, so it is resolved once here.
-    agent = research_agent_choice(research_agent)
+    no_chinese = no_chinese_requested(no_chinese)
+    agent = research_agent_choice(research_agent, no_chinese=no_chinese)
     out = {}
     for row in rows:
         try:
             # A caller that waits in this call polls the local receipt: no marker AP.
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
                                       mode="research" if research else "summary", refresh=refresh,
-                                      json_mode=json_mode or wait, research_agent=agent, standalone=standalone)
+                                      json_mode=json_mode or wait, research_agent=agent, standalone=standalone,
+                                      no_chinese=no_chinese)
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

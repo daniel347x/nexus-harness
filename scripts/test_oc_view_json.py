@@ -67,7 +67,7 @@ def world(monkeypatch, tmp_path):
                 "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
 
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None, standalone=False):
+                research_agent=None, standalone=False, no_chinese=False):
         """Project pre-completed fake background work; lifecycle behavior is tested in test_oc_view_run."""
         data.observations.append((row.handle, hint, mode, refresh, json_mode, research_agent))
         if data.summary_status:
@@ -764,8 +764,9 @@ def test_unknown_wire_clocks_are_null(world, value):
 
 def _pending_then_ready(calls):
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None, standalone=False):
-        calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh, "standalone": standalone})
+                research_agent=None, standalone=False, no_chinese=False):
+        calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh, "standalone": standalone,
+                      **({"no_chinese": True} if no_chinese else {})})
         if len(calls) == 1:
             return {**S.summary_result("skipped", model=model, effort=effort,
                                        error="The first account is being prepared in the background."),
@@ -829,6 +830,24 @@ def test_standalone_reaches_observe_and_wait_on_restores_it_from_the_receipt(wor
     with pytest.raises(SystemExit) as raised:
         V.main(["--wait-on", "run-1"])
     assert raised.value.code == 0 and calls[1]["standalone"] is True
+    capsys.readouterr()
+
+
+def test_no_chinese_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):
+    populated(world)
+    calls = []
+    monkeypatch.delenv("OC_VIEW_NO_CHINESE", raising=False)
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--no-chinese", "--hint", "A question", "--wait", "30"])
+    assert raised.value.code == 0 and [call.get("no_chinese") for call in calls] == [True, True]
+    calls[:] = [None]
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
+                                                            "hint": "A question", "noChinese": True})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and calls[1]["no_chinese"] is True
     capsys.readouterr()
 
 

@@ -7,7 +7,9 @@ socket below the owner's research answer AP, starts one registered quick seat
 and renders its file manifest through oc_pack. It never writes an
 account, publishes an answer, owns a cache, or decides whether research is due.
 The caller still supplies orientation, the prior model account, current material
-and the effective hint to the one sealed writer.
+and the effective hint to the one sealed writer. Under the no-Chinese rule (the
+run's --no-chinese, or a company-facing program in NO_CHINESE_PROGRAMS) no
+Chinese-provider model starts: a Grok refusal falls back to Haiku, not GLM.
 
 The optional callback is called as ``progress(**receipt_updates)``; synchronous
 and async callbacks are accepted. Updates include phase, gathererSocket,
@@ -52,6 +54,13 @@ DEFAULT_RESEARCH_AGENT = "quick-grok47sub-high"
 RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
 # A Grok start refusal falls back here once. Never the CAST row's Sol fallback.
 GROK_START_FALLBACK = "quick-glm53sub-high"
+# The no-Chinese rule (--no-chinese, OC_VIEW_NO_CHINESE=1, or a program below): no Chinese-provider model runs for
+# the boom. Company-facing programs carry it automatically, whoever starts the boom (CAST [ap:DDXU5A]'s exception):
+# root AP core -> root UUID. The providers are an allow-list, so a new Chinese provider never slips through.
+NO_CHINESE_PROGRAMS = {"SWSMP1": "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"}  # Sample Swarm
+NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
+NO_CHINESE_FALLBACK = "quick-haiku55-high"  # a Grok start refusal under the rule; CAST's company-facing helper
+NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai")
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
 _START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b")
@@ -71,32 +80,75 @@ def _registered_quick(agent: str) -> bool:
     return bool(_QUICK_AGENT.fullmatch(agent or "")) and (seat.REPO / "agents" / "agent" / f"{agent}.md").is_file()
 
 
+def non_chinese_model(model) -> bool:
+    """True only for an allow-listed provider (`provider/model`, a session's {providerID}, or a bare claude-… id)."""
+    if isinstance(model, dict):
+        provider = str(model.get("providerID") or "")
+    else:
+        text = str(model or "").strip()
+        provider = text.split("/", 1)[0] if "/" in text else ("anthropic" if text.startswith("claude-") else "")
+    return provider in NON_CHINESE_PROVIDERS
+
+
+def non_chinese_agent(agent) -> bool:
+    return _registered_quick(agent) and non_chinese_model(seat.agent_model(agent))
+
+
+def company_facing(*handles) -> bool:
+    """Whether any handle (an [ap:CORE], a bare core, the root UUID or its 8-hex segment) names a NO_CHINESE_PROGRAMS root."""
+    for handle in handles:
+        value = str(handle or "").strip()
+        core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", value)
+        value = core.group(1) if core else value
+        for key, uuid in NO_CHINESE_PROGRAMS.items():
+            if value.upper() == key or (len(value) >= 8 and uuid.startswith(value.lower())):
+                return True
+    return False
+
+
+def no_chinese_requested(flag=False) -> bool:
+    """The caller's --no-chinese, or its OC_VIEW_NO_CHINESE twin (any value but empty/0/false/no/off)."""
+    return bool(flag) or (os.environ.get(NO_CHINESE_ENV) or "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def run_no_chinese(run: dict) -> bool:
+    """The owner's own reading: the run record's rule, or the program's, so no receipt can drop it."""
+    return bool(run.get("noChinese")) or company_facing(run.get("program"), run.get("target"))
+
+
 # @beacon[
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolves the research investigator from an explicit name, OC_VIEW_RESEARCH_AGENT or quick-grok47sub-high; an unknown name warns and uses the default, never refuses.,
+#   comment=Resolves the research investigator from an explicit name, OC_VIEW_RESEARCH_AGENT or quick-grok47sub-high; an unknown name warns and uses the default, never refuses; under the no-Chinese rule a Chinese-provider choice warns and becomes a non-Chinese default.,
 # ]
-def research_agent_choice(value=None) -> str:
+def research_agent_choice(value=None, *, no_chinese=False) -> str:
     """The investigator for this research call. A missing name is the env, then the built-in default.
 
     An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else
-    Grok). This never raises: a headless boom must not stop because a flag was mistyped.
+    Grok). This never raises: a headless boom must not stop because a flag was mistyped. Under the
+    no-Chinese rule a Chinese-provider (non-allow-listed) choice warns too and becomes the env agent
+    when that is non-Chinese, else Grok.
     """
     explicit = (value or "").strip() if value is not None else ""
     env = (os.environ.get(RESEARCH_AGENT_ENV) or "").strip()
-    if explicit:
-        if _registered_quick(explicit):
-            return explicit
-        fallback = env if _registered_quick(env) else DEFAULT_RESEARCH_AGENT
-        print(f"⚠️  research agent {explicit!r} is not a registered quick agent; using {fallback}", file=sys.stderr)
-        return fallback
-    if env and _registered_quick(env):
-        return env
-    if env:
-        print(f"⚠️  research agent {env!r} is not a registered quick agent; using {DEFAULT_RESEARCH_AGENT}",
-              file=sys.stderr)
-    return DEFAULT_RESEARCH_AGENT
+    if explicit and _registered_quick(explicit):
+        agent = explicit
+    elif explicit:
+        agent = env if _registered_quick(env) else DEFAULT_RESEARCH_AGENT
+        print(f"⚠️  research agent {explicit!r} is not a registered quick agent; using {agent}", file=sys.stderr)
+    elif env and _registered_quick(env):
+        agent = env
+    else:
+        if env:
+            print(f"⚠️  research agent {env!r} is not a registered quick agent; using {DEFAULT_RESEARCH_AGENT}",
+                  file=sys.stderr)
+        agent = DEFAULT_RESEARCH_AGENT
+    if no_chinese and not non_chinese_agent(agent):
+        safe = env if non_chinese_agent(env) else DEFAULT_RESEARCH_AGENT
+        print(f"⚠️  research agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
+        agent = safe
+    return agent
 
 
 def research_launch(agent: str) -> dict:
@@ -134,7 +186,9 @@ def investigator_of(launch: dict, usage=None) -> dict:
             "model": _model_text(gatherer.get("model")) or _model_text(launch.get("model")),
             "effort": gatherer.get("effort") or launch.get("variant"),
             "requested": launch.get("requested") or launch.get("agent"),
-            "fallback": bool(launch.get("fallback"))}
+            "fallback": bool(launch.get("fallback")),
+            **({"noChinese": True} if launch.get("noChinese") else {}),
+            **({"chineseHelpers": launch["chineseHelpers"]} if launch.get("chineseHelpers") else {})}
 
 
 def investigator_line(info) -> str | None:
@@ -144,9 +198,14 @@ def investigator_line(info) -> str | None:
     model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
     pinned = f"{model}:{effort}" if model and effort else (model or agent)
     who = f"{pinned} ({agent})" if agent and pinned != agent else pinned
+    line = f"Investigated by {who}"
     if info.get("fallback") and info.get("requested") and info.get("requested") != agent:
-        return f"Investigated by {who}; {info['requested']} refused at start, fell back once"
-    return f"Investigated by {who}"
+        line += f"; {info['requested']} refused at start, fell back once"
+    if info.get("noChinese"):
+        line += "; no Chinese model (the no-Chinese rule)"
+    if info.get("chineseHelpers"):
+        line += "; ⚠️ yet a helper ran on a Chinese model: " + ", ".join(map(str, info["chineseHelpers"]))
+    return line
 
 
 def _json(value) -> str:
@@ -188,7 +247,7 @@ def _source_catalog(bundle: dict) -> dict:
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling; earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling; earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
@@ -280,8 +339,12 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "resending. Include the answer/source in context, labelled as a Conductor answer rather than independently "
         "checked evidence. No steers, rulings, direction, acceptance or changes to the target's work.",
         "Write only your own scratch artifacts, own socket receipt, permitted helper artifacts and recorded Q&A. "
-        "Useful legwork helpers may follow the harness's current CAST rules. Never write target/source/code records, "
-        "move archives, refresh map/cache, restart a service or open a visible browser.",
+        + ("No Chinese model may run for this target (the no-Chinese rule). Start a helper only as "
+         f"{NO_CHINESE_FALLBACK}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
+         "usual helper default says. " if run_no_chinese(run) else
+         "Useful legwork helpers may follow the harness's current CAST rules. ")
+        + "Never write target/source/code records, move archives, refresh map/cache, restart a service or open a "
+        "visible browser.",
         "The hand-off is the one UTF-8 manifest file above, using existing oc_pack grammar in chronological source order: "
         "ap HANDLE for a whole note; file ABSOLUTE_PATH for saved actual material; render FAMILY VERB JSON for a read "
         "or exact line window; map/skyview/dock/estate/symbol/text/note also retain their existing meanings. One-based "
@@ -610,26 +673,36 @@ def _gathering_action(run, prepared, items):
     return "delta-select" if prepared.get("delta") else "select"
 
 
-def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known):
-    """Start the chosen seat. A Grok refusal before any session id falls back once to GLM, never to GPT."""
+def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known, no_chinese=False):
+    """Start the chosen seat. A Grok refusal before any session id falls back once to GLM, never to GPT;
+    under the no-Chinese rule to Haiku instead, and no launch whose model is not allow-listed ever starts."""
     requested = agent
+    fallback = NO_CHINESE_FALLBACK if no_chinese else GROK_START_FALLBACK
+
+    def start(launch):
+        if no_chinese and not non_chinese_model(launch["model"]):
+            raise SystemExit(f"{launch['agent']} ({launch['model']}) is not allowed under the no-Chinese rule; not started")
+        return _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated)
+
     launch = research_launch(agent)
     try:
-        sid = _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated)
+        sid = start(launch)
     except (SystemExit, Exception) as error:
-        if session_known() or not _grok_launch(launch) or not _start_refusal(error) or not _registered_quick(GROK_START_FALLBACK):
+        if session_known() or not _grok_launch(launch) or not _start_refusal(error) or not _registered_quick(fallback):
             raise
-        print(f"⚠️  {requested} refused at start ({error}); falling back once to {GROK_START_FALLBACK}, not to GPT",
+        print(f"⚠️  {requested} refused at start ({error}); falling back once to {fallback}, not to GPT",
               file=sys.stderr)
-        launch = research_launch(GROK_START_FALLBACK)
+        launch = research_launch(fallback)
         try:
-            sid = _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated)
+            sid = start(launch)
         except (SystemExit, Exception) as fallback_error:
-            raise SystemExit(f"{requested} refused at start ({error}); fallback {GROK_START_FALLBACK} also failed: "
+            raise SystemExit(f"{requested} refused at start ({error}); fallback {fallback} also failed: "
                              f"{fallback_error}") from fallback_error
         launch["fallback"] = True
     launch["requested"] = requested
     launch.setdefault("fallback", False)
+    if no_chinese:
+        launch["noChinese"] = True
     return sid, launch
 
 
@@ -657,7 +730,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT) for a full or delta selection, then returns its rendered manifest, native usage and investigator provenance without writing an account.,
+#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT; under the no-Chinese rule, the run's or the program's, a Chinese choice becomes Grok, the fallback is Haiku and a helper on a Chinese model is flagged on the investigator) for a full or delta selection, then returns its rendered manifest, native usage and investigator provenance without writing an account.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None) -> dict:
     """Gather selected actual bodies for oc_view_run's existing render/write tail.
@@ -670,7 +743,10 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
     The investigator is ``run['researchAgent']`` when the caller resolved one, else
     the flag/env/default choice. Its model and level come from the agent file.
     A Grok start that refuses before a session exists falls back once to GLM.
+    The no-Chinese rule (run_no_chinese: the run record's or the program's) is
+    applied here again, whoever requested the run: no Chinese model starts.
     """
+    no_chinese = run_no_chinese(run)
     resuming = run.get("resumeGatherer") is True
     prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, base=base)
     recovery = {key: prepared[key] for key in ("manifestPath", "logPath", "baselinePath", "packetPath")}
@@ -707,9 +783,9 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         launch = None
         if not resuming:
             sid, launch = await asyncio.to_thread(
-                _launch_gatherer, research_agent_choice(run.get("researchAgent")), socket=socket,
+                _launch_gatherer, research_agent_choice(run.get("researchAgent"), no_chinese=no_chinese), socket=socket,
                 title="Boom research · " + str(run.get("title") or "program"), log_path=prepared["logPath"],
-                allocated=allocated, session_known=lambda: recovery.get("sessionId"))
+                allocated=allocated, session_known=lambda: recovery.get("sessionId"), no_chinese=no_chinese)
             recovery["investigator"] = investigator_of(launch)
             await _notify(progress, investigator=recovery["investigator"])
         if recovery["sessionId"] != sid:
@@ -721,6 +797,9 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
                 break
         usage = await asyncio.to_thread(_quiet_call, prepared["logPath"], _collect_native_usage, sid)
         if launch:
+            if no_chinese:  # the brief forbids it; a breach is shown on the account, never hidden
+                launch["chineseHelpers"] = [helper.get("sessionId") for helper in usage.get("helpers") or []
+                                            if helper.get("model") and not non_chinese_model(helper["model"])]
             recovery["investigator"] = investigator_of(launch, usage)
         if code != 0:
             raise ResearchError(f"Research gatherer could not be collected (native wait exit {code}); its known seat is retained.",

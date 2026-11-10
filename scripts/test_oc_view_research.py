@@ -578,3 +578,114 @@ def test_gathering_action_names_whole_approval_or_a_selection(tmp_path):
     assert research._gathering_action({}, prepared, approved) == "approve"
     assert research._gathering_action({}, prepared, approved + [{"kind": "ap", "locator": "[ap:EXTRA1]", "status": "rendered"}]) == "select"
     assert research._gathering_action({}, {**prepared, "delta": True}, [{"kind": "ap", "locator": "[ap:X]", "status": "rendered"}]) == "delta-select"
+
+
+SAMPLE_SWARM = research.NO_CHINESE_PROGRAMS["SWSMP1"]
+CHINESE_AGENTS = ("quick-glm53sub-high", "quick-glm53sub-flash-high", "quick-glm53-openrouter-prime", "quick-ds41-flash",
+                  "quick-kimi31-high", "quick-kimi-k3-or")
+
+
+def refusing_grok(tmp_path, monkeypatch, wf, *, helpers=()):
+    """Grok refuses at start (a 429); any other seat starts and writes its manifest."""
+    launches = []
+
+    def start(**kwargs):
+        launches.append(kwargs)
+        if kwargs["agent"] == research.DEFAULT_RESEARCH_AGENT:
+            raise SystemExit("creating the quick session → 429: weekly pool exhausted")
+        print(f"⚡ QUICK WORKER cc-HAIKU-FALLBACK · {kwargs['agent']}", flush=True)
+        output_manifest(wf.prompt).write_text(f"file {tmp_path / 'selected-baseline.txt'}\n", encoding="utf-8")
+        return "cc-HAIKU-FALLBACK"
+
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    monkeypatch.setattr(research.seat, "wait_any", lambda sid, max_s: 0)
+    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {
+        "gatherer": {"sessionId": sid, "status": "unavailable", "model": None}, "helpers": list(helpers)})
+    return launches
+
+
+def test_the_allow_list_classifies_every_registered_agent_and_sample_swarm_by_any_handle(monkeypatch):
+    for agent in CHINESE_AGENTS:
+        assert not research.non_chinese_agent(agent), agent
+    for agent in (research.DEFAULT_RESEARCH_AGENT, research.NO_CHINESE_FALLBACK, "quick-sol61-high", "quick-opus55-high"):
+        assert research.non_chinese_agent(agent), agent
+    assert research.non_chinese_model("xai/grok-4.7") and research.non_chinese_model("claude-haiku-5-5")
+    assert research.non_chinese_model({"providerID": "anthropic", "id": "claude-haiku-5-5"})
+    assert not research.non_chinese_model({"providerID": "zai-coding-plan", "id": "glm-5.3"})
+    assert not research.non_chinese_model("openrouter/anthropic/claude-haiku-5-5")  # no route outside the allow-list
+    assert not research.non_chinese_model(None) and not research.non_chinese_model("glm-5.3")
+    for handle in ("[ap:SWSMP1]", "swsmp1", SAMPLE_SWARM[:8], SAMPLE_SWARM, SAMPLE_SWARM.upper()):
+        assert research.company_facing(handle), handle
+    assert not research.company_facing("[ap:TARGET]", None, "", "782f70")
+    monkeypatch.delenv(research.NO_CHINESE_ENV, raising=False)
+    assert not research.no_chinese_requested(False) and research.no_chinese_requested(True)
+    for value, wanted in (("1", True), ("yes", True), ("0", False), ("off", False), ("", False)):
+        monkeypatch.setenv(research.NO_CHINESE_ENV, value)
+        assert research.no_chinese_requested(False) is wanted, value
+
+
+def test_research_agent_choice_under_the_rule_warns_and_uses_a_non_chinese_default(monkeypatch, capsys):
+    monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
+    for agent in CHINESE_AGENTS:
+        assert research.research_agent_choice(agent, no_chinese=True) == research.DEFAULT_RESEARCH_AGENT
+        assert agent in capsys.readouterr().err
+    assert research.research_agent_choice("quick-glm53sub-high") == "quick-glm53sub-high"  # no rule: unchanged
+    assert research.research_agent_choice("quick-sol61-high", no_chinese=True) == "quick-sol61-high"
+    assert research.research_agent_choice(None, no_chinese=True) == research.DEFAULT_RESEARCH_AGENT
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, "quick-ds41-flash")
+    assert research.research_agent_choice(None, no_chinese=True) == research.DEFAULT_RESEARCH_AGENT
+    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, research.NO_CHINESE_FALLBACK)
+    assert research.research_agent_choice("quick-kimi31-high", no_chinese=True) == research.NO_CHINESE_FALLBACK
+
+
+def test_under_the_rule_a_grok_refusal_falls_back_to_haiku_never_glm(tmp_path, monkeypatch, capsys):
+    wf = FakeWF()
+    launches = refusing_grok(tmp_path, monkeypatch, wf)
+    result = asyncio.run(research.gather_research(run_record(tmp_path, noChinese=True), source_bundle(), wf=wf))
+    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.NO_CHINESE_FALLBACK]
+    assert launches[1]["model"].startswith("anthropic/claude-haiku")
+    assert not any(not research.non_chinese_model(item["model"]) for item in launches)
+    assert result["investigator"]["fallback"] is True and result["investigator"]["noChinese"] is True
+    assert "no Chinese model" in research.investigator_line(result["investigator"])
+    assert "falling back once to quick-haiku55-high" in capsys.readouterr().err
+    assert f"Start a helper only as {research.NO_CHINESE_FALLBACK}" in wf.prompt
+    assert "may follow the harness's current CAST rules" not in wf.prompt
+
+
+def test_a_company_facing_program_carries_the_rule_without_a_flag_even_on_an_old_receipt(tmp_path, monkeypatch, capsys):
+    wf = FakeWF()
+    launches = refusing_grok(tmp_path, monkeypatch, wf)
+    # A receipt from before the rule: Sample Swarm's program, an explicit GLM investigator, no noChinese key.
+    run = run_record(tmp_path, program=SAMPLE_SWARM, target="[ap:SWSMP1]", researchAgent="quick-glm53sub-high")
+    assert "noChinese" not in run and research.run_no_chinese(run)
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.NO_CHINESE_FALLBACK]
+    assert result["investigator"]["noChinese"] is True
+    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+
+
+def test_without_the_rule_the_grok_fallback_and_the_brief_are_unchanged(tmp_path, monkeypatch):
+    wf = FakeWF()
+    launches = refusing_grok(tmp_path, monkeypatch, wf)
+    result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
+    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.GROK_START_FALLBACK]
+    assert "noChinese" not in result["investigator"]
+    assert "may follow the harness's current CAST rules" in wf.prompt
+
+
+def test_the_launch_guard_never_starts_a_chinese_model_under_the_rule(tmp_path, monkeypatch):
+    monkeypatch.setattr(research.seat, "start_quick", lambda **kw: pytest.fail("a Chinese model must not start"))
+    with pytest.raises(SystemExit, match="not allowed under the no-Chinese rule"):
+        research._launch_gatherer("quick-glm53sub-high", socket="[ap:GATHER]", title="t", log_path=tmp_path / "log",
+                                  allocated=None, session_known=lambda: None, no_chinese=True)
+
+
+def test_a_helper_on_a_chinese_model_under_the_rule_is_shown_on_the_investigator(tmp_path, monkeypatch):
+    wf = FakeWF()
+    helpers = [{"sessionId": "ses_DS_HELPER", "model": "openrouter/deepseek/deepseek-v4.1-flash-1017"},
+               {"sessionId": "ses_OK_HELPER", "model": {"providerID": "anthropic", "id": "claude-haiku-5-5"}}]
+    refusing_grok(tmp_path, monkeypatch, wf, helpers=helpers)
+    result = asyncio.run(research.gather_research(run_record(tmp_path, noChinese=True), source_bundle(), wf=wf))
+    assert result["investigator"]["chineseHelpers"] == ["ses_DS_HELPER"]
+    assert "⚠️ yet a helper ran on a Chinese model: ses_DS_HELPER" in research.investigator_line(result["investigator"])
