@@ -33,7 +33,11 @@ data.
 `--weekly-glm-credits` (default 140,000, the GLM Coding Plan Max week) is the
 allotment the GLM Flash seat budgets are drawn against; `--summary` omits the
 full matrix from Markdown (JSON always keeps it); `--json` prints the structured
-report; `--output PATH` writes either form to a file instead of stdout. Native transcript cursors and the OpenAI tap's byte offset are durable.
+report; `--output PATH` writes either form to a file instead of stdout.
+`--provider` takes the provider id stored on each call (`anthropic`, `openai`,
+`xai`, `kimi-code-plan-global`, `zai-coding-plan`, `openrouter`), not
+`oc.sh usage`'s names (`kimi`, `zai`, `grok` …): an id no call carries gives
+empty tables. Native transcript cursors and the OpenAI tap's byte offset are durable.
 OpenCode uses its creation-time index, revisits unsettled calls, and extracts
 scalar usage and tool names in SQL before Python receives any row.
 
