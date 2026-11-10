@@ -263,8 +263,9 @@ recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-sum
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
 
 **One verbose boom, with a question every time (empty allowed).** `-v` shows the program's **standing account**
-(the empty question); `--hint "What changed, and what should I try?"` asks a question, and each exact question
-has its own cached account (one per program × question). The answer adapts the usual three-part account while
+(the empty question); `--hint "What changed, and what should I try?"` asks a question, and each question has its
+own cached account (one per program × question), always built fresh from the program's records, never on the
+standing account or another answer. The answer adapts the usual three-part account while
 retaining a brief earlier trajectory, material contrary evidence, current obligations and source gaps. Agents pass
 the question on stdin with a quoted heredoc and wait in the same call:
 
@@ -275,13 +276,28 @@ EOF
 ```
 
 `--hint TEXT`, `--hint-file PATH` and `--hint-file -` are mutually exclusive and normalized identically (line
-endings become LF, trailing newlines go), so the same words make one key; whitespace-only is the standing
+endings become LF, trailing newlines go), so the same words make one key (with the same earlier questions
+attached, below); whitespace-only is the standing
 account; case, internal spaces and Unicode separators are preserved. Model/effort/policy are compatibility
 properties, not key fields. `--wait SECONDS` returns at once when the requested account is ready; otherwise (or
 with `--refresh`) it waits for that build and prints the finished account. Past the wait it exits 2 with one
 `--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`), never resending the question. A
 waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
 final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
+
+**Follow-ups.** Before a question's key is computed, one small sealed call on the writer's model (low effort;
+`oc_view_run.follow_up`, `oc_view_summary.combine_questions`) receives the question and the program's last 10
+stored questions (oldest first, each with its answer time and the first 1.5K characters of its answer; never the
+same words) and returns the ones it follows up on: zero, one or more. The bar: would the question be misunderstood,
+or answered worse, without that earlier question and its answer? Explicit references ("that", "following up", "as
+above") always count; topical overlap does not. It selects, never rewrites: the chosen questions and their stored
+answers are attached verbatim, oldest first, as *Earlier questions in this thread* (about 60K tokens at most, the
+oldest dropped first and recorded), just before the question in the writer's prompt and, on the gathered route, to
+the gatherer as a file; the budget and ceiling count them. Their keys join the follow-up's key in order, so the
+same words in another thread never share an answer; with zero related, key, prompt and build are exactly a plain
+question's. The decision is kept per question's words (`threads.json`) until another question is answered, so a
+re-ask or `--wait-on` makes no new call; a failed call answers the question on its own, with a note. The entry
+records the attached and dropped questions (`thread`), projected additively as `detail.summary.thread`.
 
 **Immediate display and the common background owner.** A verbose request displays its requested account first,
 or the newest standing account (labelled; an earlier boom version's accounts stay readable as fallbacks), or the
@@ -305,15 +321,14 @@ every omission is recorded in the prompt's coverage section and on the receipt. 
 record) wait inside the key's successful-generation hour; new or incompatible keys and changed
 purpose/SkyView/Brief/assignment are exceptions. New native messages alone, outside AP/file changes and
 saved-query changes are **not** generation triggers; age alone spends nothing; unknown freshness is a free
-metadata probe behind the displayed account. When an update is due: under the budget it is a full rebuild from
-the whole packet; over it, it is a **delta**: the base account plus what the gatherer selects from a
-deterministic **changes file**, every record changed since the base's cut (plans, scopes, Ledger, ConductorState
-and the root only when they changed). The base is the key's previous account for the standing account, and the
-**standing account** for a question, never another question's answer; a question over the budget asks the
-gatherer also for the older records the base lacks for it. A change offered to a delta but not selected stays
-`pendingChange` and is offered again until an account incorporates it; it never makes an update due by itself.
-A **full rebuild** is owed after a missing or incompatible base, three deltas, 24 hours since the base's last full
-build, a purpose/SkyView/Brief or collection-policy change, `--refresh`, or a changes file itself over the
+metadata probe behind the displayed account. **A question is always a full build** (direct, or gathered with a
+question-led brief), never a delta. Deltas are the **standing account's** alone: when its update is due, under
+the budget it is a full rebuild from the whole packet; over it, a **delta**: its previous account plus what the
+gatherer selects from a deterministic **changes file**, every record changed since that account's cut (plans,
+scopes, Ledger, ConductorState and the root only when they changed). A change offered to a delta but not selected
+stays `pendingChange` and is offered again until an account incorporates it; it never makes an update due by
+itself. A **full rebuild** is owed after a missing or incompatible base, three deltas, 24 hours since the last
+full build, a purpose/SkyView/Brief or collection-policy change, `--refresh`, or a changes file itself over the
 budget. Explicit full work can upgrade unstarted work or remain owed behind a useful running build.
 
 **Failure and affordability.** A failed or quota-refused attempt, including a cold key, preserves the successful
@@ -321,7 +336,8 @@ account/cut/time/counters but starts a one-hour automatic retry wait. The termin
 visible; even a changed question's configuration/purpose exception does not bypass its own failed-attempt wait.
 Explicit `--refresh` retries immediately. Reading a cached account precedes Max quota admission; unknown quota
 retains the existing warning/attempt behavior, with no account switching or silent provider fallback. One sealed
-tool-free `note_writer.write` call produces an account; the existing six writer slots are shared across owners
+tool-free `note_writer.write` call produces an account (a question may add the small follow-up selector call
+first); the existing six writer slots are shared across owners
 and checkouts, not six per process. Preparation and gathering never consume a writer slot. Own account hits avoid
 model/agent work. Native gatherer usage and sealed usage are separate.
 
@@ -341,18 +357,21 @@ records, explicit seed/registry/actual-job records even outside discovery, and l
 outside context does not recursively import unrelated program histories.
 
 Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
-`gathering.md`/`gathering.json`, `program.json`, small `accounts/<full SHA-256 key>/entry.json` and
-`runs/<run id>/run.json` receipts. The key serializes `[canonical program UUID, effective question or null]` as
-fixed compact UTF-8 JSON. The gathering is always the latest **deterministic packet**, whichever route wrote
-the account; a gatherer's selection belongs to its account entry (`manifest`, `build`). Each entry's `build`
-records the route, kind (full or delta), the request (`summary` or `research`), the direct estimate, the changes
+`gathering.md`/`gathering.json`, `program.json`, `threads.json` (follow-up decisions), small
+`accounts/<full SHA-256 key>/entry.json` and `runs/<run id>/run.json` receipts. The key serializes
+`[canonical program UUID, effective question or null]` as fixed compact UTF-8 JSON, with a third element, the
+attached earlier questions' keys in order, only for a follow-up. The gathering is always the latest
+**deterministic packet**, whichever route wrote the account; a gatherer's selection belongs to its account entry
+(`manifest`, `build`). Each entry's `build`
+records the route, kind (full, or delta for the standing account), the request (`summary` or `research`), the direct estimate, the changes
 estimate, the final prompt estimate, the writer's actual input tokens, the base and any ceiling trimming. Atomic
 local publication/flock claims coalesce work; owner loss resumes the same run and reconciles known effects. Large
 run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
 Successful publication removes transient scratch. One six-hour-throttled global sweep covers **all** owned
-program caches and run scratch after seven days since last cache use, including abandoned programs. It protects
-the standing fallback (or newest usable other if none), active owners and waits. Durable research/gatherer APs,
-marker APs and native History are not cache garbage.
+program caches and run scratch after seven idle days, including abandoned programs: the packet, `threads.json`
+and finished runs by the program's last use, each account by its own (a question unused for a week is gone, so a
+follow-up sees only that week's questions). It protects the standing fallback (or newest usable other if none),
+active owners and waits. Durable research/gatherer APs, marker APs and native History are not cache garbage.
 
 **The gatherer.** A visible programless quick seat: default `quick-grok47sub-high` (`xai/grok-4.7#high`);
 `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names any registered quick agent, and the model and level come
@@ -360,8 +379,9 @@ from that agent's file. An unknown name warns and uses the next default. A Grok 
 session exists (quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a
 refusal after the seat exists keeps the one-hour failed-key retry. Its socket (`🔬 Boom research · …`) goes under
 the caller's Manager Session receipt Dock, or under the answer AP with `--research`. It receives the deterministic
-packet file, an identities-only inventory, the current messages and, on a delta, the base account and the changes
-file, with a **select, never answer** brief and a selection budget (about 300K tokens less the writer's frame).
+packet file, an identities-only inventory, the current messages, on the standing account's delta the base account
+and the changes file, and on a follow-up the earlier questions, with a **select, never answer** brief (led by the
+question when there is one) and a selection budget (about 300K tokens less the writer's frame).
 It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
 code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask`, never steers
 or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
