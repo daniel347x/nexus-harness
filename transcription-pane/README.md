@@ -3744,7 +3744,12 @@ The **inner history**, browser-style:
   ends a selection in it holds, so the text can be copied. The 📝 Note box still edits the exact source. The badge still shows how many entries its inner history
   holds (brighter from 5, brighter still from 10). Source (conversation/session/turn, pick kind, program position, handle),
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
-  with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
+  with its full text on hover; opening the root still gives its existing source/pop-up. **The card's colour says how the
+  root was first opened** (its recorded `kind`; `glimpse.css` `.g-hroot[data-kind]`): **green**, a handle tapped in a
+  conversation turn (the Manager's chat, Chat, the inspector; this wins even for a program's page); **purple**, opened from
+  elsewhere (the sidebar's Programs or ★ Starred) and placed inside a program by the position lookup (a session's socket or
+  result, a program root); **dark blue-gray**, the default: any other node opened from elsewhere, and View's own picks.
+  Notes, age and forklifts play no part. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
   Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
   Save sends the whole text, and the card and reopened editor keep it whole. On desktop you can keep typing while Save
