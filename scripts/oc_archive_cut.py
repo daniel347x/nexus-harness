@@ -15,6 +15,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1241,7 +1242,11 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
         if moved:
             record_cut(root, plan, dock, name, path, moved, stopped=True)
         raise
-    receipt = record_cut(root, plan, dock, name, path, moved)
+    try:  # the whole Dock as it stands, earlier resumed runs included: what its export must hold
+        dock_nodes = 1 + len((await peek(wf, dock_id, recursive=True))["rows"])
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        dock_nodes = None
+    receipt = record_cut(root, plan, dock, name, path, moved, dock_nodes=dock_nodes)
     if print_next:
         print(f"Cut complete: {len(moved)} subtrees moved. Root note was not edited; add its earlier-record link.")
         print_next_calls(root, dock_id, name, plan["number"], path)
@@ -1276,14 +1281,15 @@ def ledger_read():
     return events
 
 
-def record_cut(root, plan, dock, name, path, moved, stopped=False):
-    """The cut's receipt, appended to the ledger as pending export."""
+def record_cut(root, plan, dock, name, path, moved, stopped=False, dock_nodes=None):
+    """The cut's receipt, appended to the ledger as pending export; dock_nodes is the whole Dock's count."""
     receipt = {"event": "cut", "program": root.get("ap_id") or root["uuid"], "root": root["uuid"],
                "program_title": title(root), "dock": dock["uuid"], "dock_ap": dock.get("ap_id"), "name": name,
                "file": str(path), "number": plan["number"], "moved": len(moved),
                "nodes": sum(e.get("nodes", 0) for e in moved), "bytes": sum(e.get("bytes", 0) for e in moved),
                "working_lane": sum(1 for e in moved if e.get("level") == "Working notes"),
-               "keep_source": plan.get("keep_source"), "overrides": override_lines(plan), "stopped": stopped}
+               "keep_source": plan.get("keep_source"), "overrides": override_lines(plan), "stopped": stopped,
+               "dock_nodes": dock_nodes}
     ledger_append(receipt)
     return receipt
 
@@ -1298,6 +1304,8 @@ def archive_target(root, number, now=None):
     now = now or datetime.now(timezone.utc)
     base = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{number:03d}"
     slug = re.sub(r"[^a-z0-9]+", "-", title(root).split(" — ", 1)[0].lower()).strip("-")
+    if len(slug) > 60:  # a whole program title would push the Windows path past 260 characters
+        slug = slug[:60].rsplit("-", 1)[0]
     ap = re.search(r"\[ap:([^\]]+)\]", root.get("ap_id") or "")
     stem = f"{slug}-{ap[1] if ap else root['uuid'][:8]}-earlier-record-{number:03d}"
     local = Path(oc_history_settings.load().library_dir) / "workflowy"
@@ -1426,6 +1434,11 @@ def main(argv=None):
                              "list), so use an empty one; scopes, writers and fixtures still keep. Refused for a "
                              "malformed recorded list or unreadable state")
     args = parser.parse_args(argv)
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt(f"signal {signum}")  # asyncio cancels the cut, which records its confirmed moves
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
     try:
         if args.apply:
             # oc.sh runs in WSL. Serialize cuts, waiting rather than overlapping writes.

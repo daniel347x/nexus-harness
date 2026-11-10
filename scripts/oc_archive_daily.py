@@ -131,7 +131,14 @@ def pending_cuts(events):
         p = pending.setdefault(e["dock"], {**e, "nodes": 0, "moved": 0, "bytes": 0, "working_lane": 0})
         for key in ("nodes", "moved", "bytes", "working_lane"):
             p[key] += e.get(key, 0)
+        if e.get("dock_nodes"):
+            p["dock_nodes"] = e["dock_nodes"]  # the newest whole-Dock count wins
     return list(pending.values())
+
+
+def expected_nodes(p):
+    """What the Dock's export must hold: its last live count, else the Dock plus every recorded move."""
+    return p.get("dock_nodes") or 1 + p["nodes"] + (1 if p["working_lane"] else 0)
 
 
 # @beacon[
@@ -157,7 +164,7 @@ async def export_pending(wf, apply):
         dock, row = p["dock"], {"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
                                 "bytes": p["bytes"]}
         rows.append(row)
-        expected = 1 + p["nodes"] + (1 if p["working_lane"] else 0)
+        expected = expected_nodes(p)
         local = Path(cut.oc_history_settings.load().library_dir) / "workflowy" / Path(p["file"].replace("\\", "/")).name
         if local.exists():
             row.update(outcome="held", why=f"{local.name} already exists; never overwritten")

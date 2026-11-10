@@ -190,6 +190,18 @@ class DailyRunner(unittest.TestCase):
             self.assertRegex(name2, r"cut at -007 · \d{4}-\d{2}-\d{2}$")
             self.assertNotEqual(local, local2)
 
+    def test_archive_file_slug_is_capped_and_the_dock_count_wins(self):
+        library = Path(os.environ["OC_ARCHIVE_LEDGER"]).parent / "library"
+        root = {**ROOT, "name": "[ap:ROOT] " + "very long program title " * 8 + "— tail"}
+        with patch.object(A.oc_history_settings, "load", return_value=type("S", (), {"library_dir": str(library)})()):
+            name, path, _ = A.archive_target(root, 7)
+        self.assertTrue(name.startswith("very long program title"))
+        self.assertLessEqual(len(path.name), 60 + len("-ROOT-earlier-record-007.json"))
+        pending = D.pending_cuts([{"event": "cut", "dock": "d", "nodes": 3, "moved": 1, "bytes": 1, "working_lane": 0},
+                                  {"event": "cut", "dock": "d", "nodes": 2, "moved": 1, "bytes": 1, "working_lane": 0,
+                                   "dock_nodes": 9}])
+        self.assertEqual(D.expected_nodes(pending[0]), 9)
+
     def test_pending_cuts_merge_per_dock_and_drop_archived(self):
         events = [{"event": "cut", "dock": "d1", "nodes": 3, "moved": 1, "bytes": 30, "working_lane": 0, "file": "f1"},
                   {"event": "cut", "dock": "d1", "nodes": 2, "moved": 1, "bytes": 20, "working_lane": 1, "file": "f1"},
