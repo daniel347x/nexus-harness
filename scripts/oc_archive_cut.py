@@ -1182,7 +1182,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
     if dock is None:
         note = (f"Moved out of {root.get('ap_id') or root['uuid']} at the close of {plan['closed']} "
                 f"(Conductor -{plan['number']:03d}, {datetime.now(timezone.utc).date()}), from {title(parent)}: "
-                "this program's earlier record, part of its history ([ap:VL689Q] §6).")
+                "this program's earlier record, part of its history ([ap:IABDLR]).")
         if override_lines(plan):
             note += "\n\n" + "\n".join(override_lines(plan))
         ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,

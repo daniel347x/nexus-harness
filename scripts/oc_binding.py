@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_binding.py — the ONE reader of a program registry row's binding (decision D4, overnight build U2a [ap:0OP1FK]).
 
-A registry row ([ap:O2QNOF] §6) is bound to the session that runs it in one of two ways: the legacy
+A registry row ([ap:V6ZL27] §6) is bound to the session that runs it in one of two ways: the legacy
 `opencode_session_id: "ses_…"` (every OpenCode Conductor; old rows untouched), or the additive
 `execution: {backend: claude, id: "cc-…"}` that oc_launch writes IN PLACE of the null sid line when it binds a Claude
 Code Conductor. Every script reads a binding through row_binding / row_session_id, never through the raw keys, so a
@@ -59,6 +59,6 @@ def row_backend(row: dict) -> str | None:
 
 
 def is_reservation(row: dict) -> bool:
-    """A RESERVATION ([ap:O2QNOF] §6): no binding of either kind AND state `registered` (a legacy row whose id is
+    """A RESERVATION ([ap:V6ZL27] §6): no binding of either kind AND state `registered` (a legacy row whose id is
     simply unknown is `stopped`, never a reservation)."""
     return row_binding(row) is None and str(row.get("state") or "registered").strip().lower() == "registered"
