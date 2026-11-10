@@ -553,6 +553,52 @@ def test_an_unavailable_selector_answers_the_question_on_its_own(cache):
     assert cache.load_thread(C.account_key(PROGRAM, "And why?")) is None  # a failure is never kept
 
 
+def observe_standalone(cache, hint, *, now=10000):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
+                     json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []},
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())), standalone=True,
+                     combiner=lambda *a, **k: pytest.fail("--standalone makes no selector call"))
+
+
+def test_a_standalone_question_makes_no_selector_call_and_no_later_follow_up_attaches_it(cache):
+    seed(cache)
+    dans, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    hint = "Since the cutoff: every accepted result, each with its record."
+    observed = observe_standalone(cache, hint)
+    key = observed["update"]["key"]
+    assert key == C.account_key(PROGRAM, hint) and observed["update"]["standalone"] is True
+    assert "thread" not in observed["update"] and cache.load_thread(key) is None
+    result, prompt = build_question(cache, observed)
+    assert "Earlier questions" not in prompt and cache.load_entry(key)["standalone"] is True
+    assert observe_standalone(cache, hint, now=11001)["cache"]["focusMatched"]  # a re-ask is a hit, still standalone
+    assert cache.load_entry(key)["standalone"] is True
+    offered = []
+    def combiner(new, candidates, model, **kw):
+        offered.append([row["key"] for row in candidates])
+        return [row["key"] for row in candidates]  # attach everything it is offered
+    later = observe_question(cache, "Following up on that: why?", combiner=combiner, now=11002)
+    assert offered == [[dans]] and later["update"]["thread"]["related"] == [dans]
+
+
+def test_a_standalone_account_stays_standalone_only_while_every_ask_was():
+    run = {"runId": "r", "program": PROGRAM, "kind": "full", "hint": "Q", "mode": "summary",
+           "configuration": CONFIG, "standalone": True}
+    assert R._entry_after(run, None, account(), {})["standalone"] is True
+    assert R._entry_after(run, {"account": account(), "standalone": True}, account(), {})["standalone"] is True
+    assert "standalone" not in R._entry_after(run, {"account": account()}, account(), {})  # Dan's answer stays his
+    assert "standalone" not in R._entry_after({**run, "standalone": False}, {"account": account(), "standalone": True},
+                                              account(), {})
+
+
+def test_the_same_words_asked_without_standalone_claim_the_account_for_dans_thread(cache):
+    seed(cache)
+    hint = "What changed since Friday?"
+    key, _ = seed(cache, hint=hint, standalone=True)
+    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"))
+    assert shown["cache"]["focusMatched"] and "standalone" not in cache.load_entry(key)
+    assert [row["key"] for row in C.earlier_questions(cache.entries(), "Another question?")] == [key]
+
+
 def test_research_cut_reoffers_a_skipped_change_until_incorporated():
     packet = {"cut": {"nodes": {"kept": {"fingerprint": "a", "incorporated": True},
                                 "new": {"fingerprint": "n2", "handle": "[ap:NEWREC]"}}}}

@@ -196,8 +196,11 @@ def test_prompt_allows_useful_supplement_outside_sources_and_recorded_questions_
                    "Follow maps and slices", "observed revisions/hashes", "current Conductor", "ask '[ap:TARGET]'",
                    "recorded Q&A", "No steers, rulings", "do not draft the account", "You do not publish an account",
                    "<saved file>.provenance.json", "node.search has no output_file", "Select, never answer",
-                   "the owner trims anything over the writer's ceiling"):
+                   "the owner trims anything over the writer's ceiling",
+                   "Earlier boom accounts and answer APs, fork Results, and Navigator or other human-readable accounts "
+                   "are commentary: select the records they cite, not them, unless the question is about the account itself."):
         assert phrase in prompt
+    assert prompt.index("Select, never answer") < prompt.index("Earlier boom accounts and answer APs")
 
 
 def test_per_item_systemexit_and_exception_are_gaps_without_weakening_oc_pack(tmp_path):

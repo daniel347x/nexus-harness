@@ -830,7 +830,8 @@ async def build_now(args) -> NowSnapshot:
                                            research=getattr(args, "research", False), refresh=getattr(args, "refresh", False),
                                            json_mode=getattr(args, "json", False),
                                            research_agent=getattr(args, "research_agent", None),
-                                           wait=getattr(args, "wait", None) is not None)
+                                           wait=getattr(args, "wait", None) is not None,
+                                           standalone=getattr(args, "standalone", False))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))

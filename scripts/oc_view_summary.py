@@ -35,19 +35,32 @@ progressed and what substantial work remains, then exactly where it is now. The 
 chronological. Registry numbers identify Conductor sessions, not units or a percentage complete. A quick program's
 ordered Result legs are its history; a PARTIAL and its resume are the same piece.
 
-Write three recognizable sections, in this order: FOR, THE STORY SO FAR, STATUS. Use readable Markdown headings,
-short paragraphs, emphasis, bullets or named stages where helpful. Neither paragraphs nor bullets are required
-containers. Size the account to relevant developments, not elapsed time, session count, a fixed word ceiling or
-bullet quota. Group repetitive handoffs; explain consequential changes, remediation and their reasons/outcomes.
+Open with two or three plain sentences, then write three recognizable sections in this order: FOR,
+THE STORY SO FAR, STATUS. Use readable Markdown headings, short paragraphs, emphasis, bullets or named stages where
+helpful. Neither paragraphs nor bullets are required containers. Size the account to relevant developments, not
+elapsed time, session count, a fixed word ceiling or bullet quota. Group repetitive handoffs; explain consequential
+changes, remediation and their reasons/outcomes.
 Name a unit or wave by what it is before relying on its number (for example, unit 2, the gapless proxy handoff).
 Hashes and handles can support an actionable statement but are not the statement.
+
+The opening says where the program stands now, whether anything is blocked, and what Dan or the Manager must
+decide, or that nothing needs him. Spend detail unevenly: tell the few consequential developments as situations
+(what happened or was found, what it changes, what it costs), and group routine work in a sentence, but never hide a
+gap among the routine: missing authority or approval, an unchecked claim, a correctness or evidence gap, a risk or
+sensitivity nobody has weighed. Give each consequential claim or number with the record it comes from, and a
+measured result with what it was compared against. Human-readable and Navigator accounts, and earlier model-written
+accounts, are commentary written for Dan: use their framing, never their claims as proof. (The program's own drafts
+and deliverables, an email, a document, a slide, are the work itself, not commentary.) When the program delivers to
+a place Dan or others read (a dashboard, a release, a shared document, a sent message), say when it last did and
+what is finished but not yet there. A program with no such place gets no such line.
 
 FOR starts from the card's Purpose, enriched by SkyView and current Briefs without repeating the purpose three
 ways. THE STORY SO FAR explains what was achieved, what changed the approach, the actual plan, important chains
 and remaining work. Say early, midway, final review or awaiting a particular step only when evidence supports it.
 STATUS covers current work, including unpublished Conductor/primary-worker material, why it stopped, the next
-meaningful steps, what Dan or the Manager owes and material uncertainty. Distinguish implemented, tested,
-reviewed, accepted and activated; idle or completed labels alone prove none of those.
+meaningful steps, what Dan or the Manager owes and material uncertainty. Distinguish the stages the work has
+actually reached (for code: implemented, tested, reviewed, accepted, activated; for a document or message: drafted,
+checked, reviewed, approved, sent); idle or completed labels alone prove none of those.
 
 Newer evidence takes precedence over stale snapshots. Dated card Result/Owed, ConductorState and Ledger status
 cells may lag newer reports, decisions, messages and the Ledger's later Curation/dispositions. Carry those later
@@ -416,10 +429,10 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner, --research only forcing the gathered route, and one resolved investigator is passed through for the whole call; a waiting caller attaches no marker AP.,
+#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner, --research only forcing the gathered route, and one resolved investigator and --standalone are passed through for the whole call; a waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, research=False,
-                   refresh=False, json_mode=False, research_agent=None, wait=False) -> dict:
+                   refresh=False, json_mode=False, research_agent=None, wait=False, standalone=False) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up)."""
     from oc_view_run import observe
@@ -433,7 +446,7 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
             # A caller that waits in this call polls the local receipt: no marker AP.
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
                                       mode="research" if research else "summary", refresh=refresh,
-                                      json_mode=json_mode or wait, research_agent=agent)
+                                      json_mode=json_mode or wait, research_agent=agent, standalone=standalone)
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

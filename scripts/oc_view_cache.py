@@ -75,11 +75,12 @@ def account_key(program_uuid, hint, thread=None):
 
 def earlier_questions(entries, hint, limit=THREAD_WINDOW):
     """The program's newest stored questions with a usable answer, oldest first, never this question's own
-    words (the same words asked again are the same question, not an earlier one in its thread)."""
+    words (the same words asked again are the same question, not an earlier one in its thread) and never
+    a standalone question (an agent's `--standalone`, kept out of Dan's thread)."""
     hint = effective_hint(hint)
     rows = [{"key": key, "hint": effective_hint(entry.get("hint")), "at": _generation(entry), "entry": entry}
             for key, entry in entries.items()
-            if _usable(entry) and effective_hint(entry.get("hint")) not in (None, hint)]
+            if _usable(entry) and not entry.get("standalone") and effective_hint(entry.get("hint")) not in (None, hint)]
     rows.sort(key=lambda row: (row["at"], row["key"]))
     return rows[-limit:] if limit else []
 
@@ -262,8 +263,9 @@ class Cache:
             threads[key] = {**decision, "at": now}
             _publish_json(self.directory / "threads.json", threads)
 
-    def touch(self, key=None, now=None):
-        """Record program/packet/display use, then offer one global idle sweep."""
+    def touch(self, key=None, now=None, claim=False):
+        """Record program/packet/display use, then offer one global idle sweep. `claim` (the same words
+        asked without --standalone) makes a standalone question's account an ordinary one in Dan's thread."""
         now = time.time() if now is None else now
         with self._storage():
             program = _json(self.directory / "program.json") or {}
@@ -273,7 +275,10 @@ class Cache:
                 _publish_json(self.directory / "gathering.json", {**packet, "lastUseAt": now})
             entry = self._entry(key) if key is not None else None
             if entry is not None:
-                _publish_json(self.account_path(key), {**entry, "lastUseAt": now})
+                entry = {**entry, "lastUseAt": now}
+                if claim:
+                    entry.pop("standalone", None)
+                _publish_json(self.account_path(key), entry)
         cache_sweep(self.root, self.scratch, now=now)
 
     def run_path(self, run_id):

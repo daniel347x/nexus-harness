@@ -258,11 +258,19 @@ adds each listed program's cache-only records line. `-v` expands every running o
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages and latest tool call, the previous Conductor's last
 three ending with its handoff-turn final, the busy sessions, and a written account (`scripts/oc_view_summary.py`):
-**FOR → THE STORY SO FAR → STATUS**. The journey and substantial remaining work precede the leading edge;
+two or three plain opening sentences (where the program stands, whether anything is blocked, what Dan or the
+Manager must decide, or that nothing needs him), then **FOR → THE STORY SO FAR → STATUS**. The journey and
+substantial remaining work precede the leading edge;
 length and Markdown structure grow with relevant developments, not Conductor count or a word quota. Units and
-waves are named by what they mean. Newer reports, decisions and messages, and the whole Ledger's later
-Curation/dispositions, take precedence over stale card/state/status cells. Implemented, tested, reviewed,
-accepted and activated remain distinct. `--no-summary` disables account display and generation, including
+waves are named by what they mean. The writing habits fit any program, technical or not: the few consequential
+developments told as situations, routine grouped without hiding a gap (approval, an unchecked claim, evidence, an
+unweighed risk), each consequential claim or number with its record and a measured result with its comparison;
+human, Navigator and earlier model-written accounts are commentary (a program's own drafts and deliverables are
+the work); a program that delivers somewhere Dan or others read says when it last did and what is not there yet.
+Newer reports, decisions and messages, and the whole Ledger's later
+Curation/dispositions, take precedence over stale card/state/status cells. The stages the work actually reached
+stay distinct (code: implemented, tested, reviewed, accepted, activated; a document or message: drafted, checked,
+reviewed, approved, sent). `--no-summary` disables account display and generation, including
 research; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
 `claude-opus-5-5:high`, an unsuffixed model retains medium). `--research-agent AGENT` or
 `OC_VIEW_RESEARCH_AGENT` selects the gatherer for builds over the budget (default `quick-grok47sub-high`, Grok
@@ -307,6 +315,10 @@ same words in another thread never share an answer; with zero related, key, prom
 question's. The decision is kept per question's words (`threads.json`) until another question is answered, so a
 re-ask or `--wait-on` makes no new call; a failed call answers the question on its own, with a note. The entry
 records the attached and dropped questions (`thread`), projected additively as `detail.summary.thread`.
+**`--standalone`** (for agents' questions) skips the selector, keeps the plain question's key and stores the entry
+with `standalone: true`, which `earlier_questions` never offers, so an agent's question never joins Dan's thread;
+the same words later asked without it make the account an ordinary one, and a rebuild by a standalone ask never
+takes an ordinary one back. Without a question the flag does nothing; `--wait-on` takes it from the receipt.
 
 **Immediate display and the common background owner.** A verbose request displays its requested account first,
 or the newest standing account (labelled; an earlier boom version's accounts stay readable as fallbacks), or the
@@ -390,7 +402,9 @@ refusal after the seat exists keeps the one-hour failed-key retry. Its socket (`
 the caller's Manager Session receipt Dock, or under the answer AP with `--research`. It receives the deterministic
 packet file, an identities-only inventory, the current messages, on the standing account's delta the base account
 and the changes file, and on a follow-up the earlier questions, with a **select, never answer** brief (led by the
-question when there is one) and a selection budget (about 300K tokens less the writer's frame).
+question when there is one) and a selection budget (about 300K tokens less the writer's frame). Earlier boom
+accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
+cite, unless the question is about the account itself.
 It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
 code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask`, never steers
 or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
@@ -408,8 +422,8 @@ cancel work.
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint`, `--hint-file`, `--wait` and
-`--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr). An answer stays
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--research-agent`, `--hint`, `--hint-file`, `--standalone`,
+`--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr). An answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
 actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. Named JSON

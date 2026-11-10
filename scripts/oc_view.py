@@ -42,6 +42,8 @@ Usage:
     oc.sh view "[ap:PROG]" -v --hint-file - --wait 540 <<'EOF'   # agents: the question on stdin (quoted heredoc),
     What needs my decision?                     #   one call returns the finished account; exit 2 prints one
     EOF                                         #   --wait-on line to run again (never resend the question)
+    oc.sh view "[ap:PROG]" -v --standalone --hint-file - --wait 540   # an agent's question, kept out of Dan's
+                                                #   follow-up thread: no selector call, never an earlier question
     oc.sh view --wait-on RUN --wait 540         # keep waiting on that build, then show its account
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
     oc.sh view "[ap:PROG]" --research             # dig now: the gatherer even under the budget (implies -v)
@@ -95,8 +97,8 @@ standing account's due update over 300K is a delta (its previous account plus wh
 deterministic changes since it); a full rebuild follows a cold key, three deltas, 24 hours, a purpose or policy change,
 --refresh, or changes over the budget. A question first passes one small sealed call that picks, from the program's
 last 10 stored questions, those it follows up on; they are attached verbatim with their answers (about 60K tokens at
-most, oldest dropped first) and join its cache key. Questions unused for 7 days are swept, so a follow-up sees only
-that week's. No writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including
+most, oldest dropped first) and join its cache key; a --standalone question skips that call and is never offered to
+it. Questions unused for 7 days are swept, so a follow-up sees only that week's. No writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including
 cold keys; --refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
 
 Options:
@@ -1475,7 +1477,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --research (dig now; implies verbose; no-summary wins), --research-agent, --refresh, and --wait / --wait-on (a build receipt's program and question, never resent); named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --standalone (an agent's question kept out of Dan's follow-up thread), --research (dig now; implies verbose; no-summary wins), --research-agent, --refresh, and --wait / --wait-on (a build receipt's program, question and standalone flag, never resent); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account/research options without changing classic selectors."""
@@ -1509,6 +1511,8 @@ def main(argv: list[str] | None = None) -> None:
                        help="a question (or focus) for the account: one cached account per program x question, always a fresh build; a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v/--research; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
+    ap.add_argument("--standalone", action="store_true",
+                    help="agents: a question outside Dan's follow-up thread: no follow-up selector call, the plain question's key, and never offered to a later follow-up as an earlier question; no effect without a question")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
@@ -1567,10 +1571,11 @@ def main(argv: list[str] | None = None) -> None:
         missing = [run_id for run_id, run in zip(args.wait_on, runs) if not run]
         if missing:
             ap.error(f"--wait-on {missing[0]}: no such boom build receipt")
-        if len({run.get("hint") for run in runs}) > 1:
+        if len({(run.get("hint"), bool(run.get("standalone"))) for run in runs}) > 1:
             ap.error("--wait-on builds for different questions: wait on each separately")
         args.program = list(dict.fromkeys(run["target"] for run in runs))
         args.hint, args.verbose = runs[0].get("hint"), True
+        args.standalone = bool(runs[0].get("standalone"))  # the receipt's, so the second look keeps its key
         args.wait = 540 if args.wait is None else args.wait
         args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
@@ -1584,6 +1589,7 @@ def main(argv: list[str] | None = None) -> None:
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent),
                                           ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
+                                          ("--standalone", args.standalone),
                                           ("--research", args.research), ("--refresh", args.refresh),
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
@@ -1605,7 +1611,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --research, --refresh, --wait, --wait-on and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --research-agent, --hint, --hint-file, --standalone, --research, --refresh, --wait, --wait-on and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

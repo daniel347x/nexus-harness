@@ -433,6 +433,17 @@ def test_earlier_questions_are_the_newest_ten_answered_questions_oldest_first(ca
     assert len(vc.earlier_questions(cache.entries(), "Another")) == 10 and vc.earlier_questions({}, "Any") == []
 
 
+def test_a_standalone_question_is_never_an_earlier_question_until_claimed(cache):
+    dans = save_account(cache, hint="Dan's question", at=NOW - 20)
+    agents = save_account(cache, hint="An agent's question", at=NOW - 10, standalone=True)
+    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans]
+    cache.touch(agents, now=NOW)  # an ordinary use keeps it standalone
+    assert cache.load_entry(agents)["standalone"] is True
+    cache.touch(agents, now=NOW, claim=True)  # the same words asked without --standalone
+    assert "standalone" not in cache.load_entry(agents)
+    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
+
+
 def test_follow_up_decisions_are_kept_per_words_and_pruned_after_a_week(cache):
     cache.save_thread("old", {"candidates": ["a"], "related": []}, now=NOW - vc.IDLE_SECONDS - 1)
     cache.save_thread("words", {"candidates": ["a", "b"], "related": ["b"]}, now=NOW)

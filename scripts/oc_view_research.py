@@ -188,7 +188,7 @@ def _source_catalog(bundle: dict) -> dict:
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling; earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
@@ -295,6 +295,8 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "Select, never answer: short source-linked road signs are useful; do not draft the account or copy source prose "
         "into a new summary instead of selecting it. You do not publish an account or write any answer AP. After saving "
         "the manifest, put a brief selection receipt under ## Result in your own socket.",
+        "Earlier boom accounts and answer APs, fork Results, and Navigator or other human-readable accounts are "
+        "commentary: select the records they cite, not them, unless the question is about the account itself.",
         "Optimize elapsed time without weakening evidence.",
         "Effective question (JSON, null means none: the program's standing account): " + json.dumps(run.get("hint"), ensure_ascii=True),
     ]

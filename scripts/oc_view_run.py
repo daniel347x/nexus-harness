@@ -168,9 +168,11 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   comment=Claims or joins one local detached run per requested account and writer configuration; the research investigator is stored on the run and does not split that configuration; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
-            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None):
+            json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
+            standalone=False):
     """Only claims and small receipts here; expensive observation and admission belong to the owner.
-    `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach."""
+    `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach;
+    `standalone` (an agent's --standalone question) is carried for the stored entry and --wait-on."""
     from oc_view_cache import choose_action
     now = time.time() if now is None else now
     with cache.lock():
@@ -230,7 +232,7 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                "usage": {}, "error": None, "nextAutomaticAt": None, "json": json_mode,
                "researchAgent": research_agent,
                "previousAt": ((entry or {}).get("account") or {}).get("at"),
-               **({"thread": thread} if thread else {})}
+               **({"thread": thread} if thread else {}), **({"standalone": True} if standalone else {})}
         from oc_doorbell import nearest_runtime
         run["callerRuntime"] = nearest_runtime(os.environ)
         run["callerSession"] = os.environ.get("CC_CONTEXT_EXECUTION_ID" if run["callerRuntime"] == "claude" else "OPENCODE_SESSION_ID")
@@ -316,22 +318,25 @@ def follow_up(cache, hint, *, model, title=None, now=None, combiner=None):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account (program x question, a follow-up's key including the earlier questions follow_up matched) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
+#   comment=Serves the requested account (program x question, a follow-up's key including the earlier questions follow_up matched) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
-            combiner=None):
+            combiner=None, standalone=False):
     """Foreground account observation. No gathering, research agent or account writer is called here; a
     question may make one small follow-up selector call (follow_up) when earlier questions changed.
-    `mode` is the request ("research" forces the gathered route); it is recorded, never keyed."""
+    `mode` is the request ("research" forces the gathered route); it is recorded, never keyed.
+    `standalone` (an agent's question, --standalone) makes no selector call and is stored apart from
+    Dan's thread: earlier_questions never offers it."""
     from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
     now = time.time() if now is None else now
     hint = effective_hint(hint)
+    standalone = bool(standalone) and hint is not None  # without a question the flag does nothing
     cache = cache or Cache(canonical_program(row.handle))
     thread = (follow_up(cache, hint, model=model, title=getattr(row, "title", None), now=now, combiner=combiner)
-              if hint is not None else None)
+              if hint is not None and not standalone else None)
     related = list((thread or {}).get("related") or [])
     key = account_key(cache.directory.name, hint, thread=related)
     configuration = {"model": model, "effort": effort, "policy": POLICY}
@@ -347,7 +352,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
                   refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
                   check_unknown=probe.get("changed") is None, research_agent=research_agent,
-                  thread=thread if related else None)
+                  thread=thread if related else None, standalone=standalone)
     # Start ordinary work first. Optional text notification is never its dependency.
     if not json_mode and mode == "summary" and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
         try:
@@ -402,7 +407,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                          "freshness": "observed" if probe.get("changed") is not None else "unknown",
                          "pendingChanges": None if probe.get("changed") is None else bool(probe["changed"]),
                          "gatheringAt": packet.get("gatheredAt"), "gatheringAction": (run or {}).get("gatheringAction")})
-    cache.touch(displayed_key, now=now)
+    cache.touch(displayed_key, now=now, claim=own and hint is not None and not standalone)
     return result
 
 
@@ -657,6 +662,11 @@ def _entry_after(run, previous, account, bundle, base=None):
         entry["thread"] = run["threadRecord"]
     else:
         entry.pop("thread", None)
+    # Standalone only while every ask was standalone: an answer Dan already holds stays in his thread.
+    if run.get("standalone") and (previous.get("standalone") or not isinstance(previous.get("account"), dict)):
+        entry["standalone"] = True
+    else:
+        entry.pop("standalone", None)
     return entry
 
 

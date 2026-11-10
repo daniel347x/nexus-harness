@@ -67,7 +67,7 @@ def world(monkeypatch, tmp_path):
                 "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
 
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None):
+                research_agent=None, standalone=False):
         """Project pre-completed fake background work; lifecycle behavior is tested in test_oc_view_run."""
         data.observations.append((row.handle, hint, mode, refresh, json_mode, research_agent))
         if data.summary_status:
@@ -684,6 +684,7 @@ def test_help_advertises_the_summary_default(capsys):
     assert "--research" in output.out and "--research-agent" in output.out and "quick-grok47sub-high" in words
     assert "--wait SECONDS" in output.out and "--wait-on RUN" in output.out
     assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
+    assert "--standalone" in output.out and "follow-up thread" in " ".join(output.out.split())
 
 
 def test_research_implies_verbose_and_preserves_named_any_age_and_order(world, capsys):
@@ -706,7 +707,7 @@ def test_refresh_compact_and_disabled_research_start_no_hidden_account_work(worl
 
 
 @pytest.mark.parametrize("argv", [["--research", "--running"], ["--research", "--sid", "ses_old"],
-                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"]])
+                                  ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"], ["--standalone", "AAAAAA"]])
 def test_new_summary_options_do_not_extend_classic_selectors(world, capsys, argv):
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
@@ -763,8 +764,8 @@ def test_unknown_wire_clocks_are_null(world, value):
 
 def _pending_then_ready(calls):
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None):
-        calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh})
+                research_agent=None, standalone=False):
+        calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh, "standalone": standalone})
         if len(calls) == 1:
             return {**S.summary_result("skipped", model=model, effort=effort,
                                        error="The first account is being prepared in the background."),
@@ -787,7 +788,8 @@ def test_wait_returns_the_finished_account_or_exits_2_with_one_wait_on_line(worl
         V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "30"])
     out = capsys.readouterr().out
     assert waited == [([("program-uuid", "run-1")], 30)]
-    assert calls[0] == {"hint": "What now?", "json_mode": True, "refresh": False}  # a waiting caller needs no marker AP
+    assert calls[0] == {"hint": "What now?", "json_mode": True, "refresh": False,  # a waiting caller needs no marker AP
+                        "standalone": False}
     if finished:
         assert raised.value.code == 0 and len(calls) == 2 and "The finished answer." in out
         assert "--wait-on" not in out
@@ -811,6 +813,23 @@ def test_wait_on_resumes_the_build_without_resending_the_question(world, capsys,
     with pytest.raises(SystemExit):
         V.main(["--wait-on", "run-1", "AAAAAA"])
     assert "give no program, question or --refresh" in capsys.readouterr().err
+
+
+def test_standalone_reaches_observe_and_wait_on_restores_it_from_the_receipt(world, capsys, monkeypatch):
+    populated(world)
+    calls = []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--standalone", "--hint", "An agent's question", "--wait", "30"])
+    assert raised.value.code == 0 and [call["standalone"] for call in calls] == [True, True]
+    calls[:] = [None]
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: {"runId": run_id, "program": "program-uuid", "target": "AAAAAA",
+                                                            "hint": "An agent's question", "standalone": True})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and calls[1]["standalone"] is True
+    capsys.readouterr()
 
 
 def test_a_ready_requested_account_returns_at_once_with_wait(world, capsys, monkeypatch):

@@ -22,6 +22,18 @@ def test_prompt_perspective_precedence_and_relevance_scaled_formatting():
     assert "under 250 words" not in system and "three to seven" not in system
 
 
+def test_prompt_opens_with_the_bottom_line_and_its_habits_fit_any_program():
+    system = " ".join(S.SYSTEM.split())
+    assert system.index("Open with two or three plain sentences") < system.index("FOR, THE STORY SO FAR, STATUS")
+    for text in ("what Dan or the Manager must decide, or that nothing needs him", "tell the few consequential developments as situations",
+                 "missing authority or approval, an unchecked claim", "a measured result with what it was compared against",
+                 "use their framing, never their claims as proof", "are the work itself, not commentary",
+                 "A program with no such place gets no such line.",
+                 "for a document or message: drafted, checked, reviewed, approved, sent"):
+        assert text in system
+    assert S.FOCUS_SYSTEM.strip().startswith("The final JSON string is Dan's question") and "Answer it directly" in S.FOCUS_SYSTEM
+
+
 def test_prompt_stable_orientation_history_then_overlays_current_now_and_exact_hint():
     hint = 'Past day only.\u2028Now: explain "what remains". 📇'
     card = {"purpose": {"text": "Why it exists.", "at": 1}, "result": {"text": "Old HALT", "at": 2}}
