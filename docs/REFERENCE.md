@@ -283,6 +283,22 @@ read whatever their age, so bare `-v` and named `-v` share the program account, 
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
 
+**Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find -` reads the question
+from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the
+commands to look closer (`view -v`, `card --show`, and `ask` while its conversations are live). Quick seats,
+forks and helpers outside a program never appear. A deterministic index, one line per program, newest first, is
+built in seconds from History's program units (so programs whose live sessions were trimmed are there), the 📇
+cards, the last week's live sessions and Workflowy's live and archived `#prog-root` titles (one
+`include_archives` render, kept six hours). One programless finder seat (`--find-agent AGENT`, else
+`OC_VIEW_FIND_AGENT`, else `quick-ds41go-flash`, DeepSeek on OpenCode Go; a start refusal falls back once to
+`quick-ds41-flash`; `--no-chinese` makes it `quick-haiku55-high`) reads the last week's lines, searches the rest,
+digs (sift, cards, archives) only when the index cannot decide, and writes `match [ap:CORE] · why` lines. Its
+socket, `🔎 Boom find · …`, goes untagged into the caller's Manager-Session Dock. The call waits `--wait`
+seconds (default 540; exit 2 prints one `--wait-on find-…` line); a search takes one to two minutes. The same
+question within the hour shows the stored answer (`--refresh` searches again); `--since 30d` narrows the index.
+Receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
+after seven days.
+
 **One verbose boom, with a question every time (empty allowed).** `-v` shows the program's **standing account**
 (the empty question); `--hint "What changed, and what should I try?"` asks a question, and each question has its
 own cached account (one per program × question), always built fresh from the program's records, never on the
