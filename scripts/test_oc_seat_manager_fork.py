@@ -784,6 +784,7 @@ def test_the_call_pre_creates_the_result_ap_prints_it_first_and_names_it_in_the_
     assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · fork of {MGR} ")
     assert first.endswith(f" · X · {'receipt' if forklift else 'result'} {RCPT}")
     assert forking["dropped"] == []
+    assert kw["labels"]["result"] == RCPT   # where oc_ask files the fork's own 💬 Q&As
 
 
 @pytest.mark.parametrize("code", [1, 5, 6, 7, 8])

@@ -22,14 +22,19 @@
            the receipt's delivered_at. OpenCode: the first assistant message with text after the question's msg_ whose
            model output has finished (time.streamed, else completed: never after the agent's next command), whole;
            an answer fused with the job's end comes whole.
-  print    one header line (who answered, its state, how long it took), the answer whole, one footer line. Above
-           SPILL_BYTES the answer goes to a file under oc-scratch/ and the call prints its start and the path.
+  print    the moment the question is sent, one flushed line: `📨 sent`, its receipt (msg_ id) and the exact
+           `--wait-on` re-attach command. When the answer lands: one header line (who answered, its state, how long it
+           took), the answer whole, one footer line. Above SPILL_BYTES the answer goes to a file under oc-scratch/ and
+           the call prints its start and the path.
   exit     0 answered · 2 not yet (one re-wait line, `--wait-on ‹receipt | msg_…›`: the same question, never resent) ·
            4 refused or needs attention · 5 UNKNOWN. A stalled OpenCode session is reported, never resent or interrupted.
-  record   one `💬 Q&A · ‹first words›` node, question and answer, through oc_steer.record_steer: under the ASKER's
-           socket (a worker asking its Conductor), else the target's socket, else (a program root asked) in that
-           program's 📁 Working notes, else its root; --no-record turns it off. No gate-record line: a question
-            changes nothing.
+  record   one `💬 Q&A · ‹first words›` node through oc_steer.record_steer, written when the question is sent, marked
+           as waiting (its receipt and re-attach line), and filled in with the answer by whoever collects it: this
+           call or a later --wait-on (the ledger under ask_dir() maps the receipt to its Q&A). It goes under the
+           ASKER's socket (a worker asking its Conductor), else a fork's own 🍴 Result, else the target's socket, else
+           (a program root asked) that program's 📁 Working notes or its root, else the asking Manager's session Dock
+           (a fork without its Result: its Manager's). A Manager whose Q&A lands inside a program also gets a one-line
+           pointer in its session Dock. --no-record turns it all off. No gate-record line: a question changes nothing.
 
 Every answer names its copy. A gone-live conversation is refused before any send, never restored to ask it;
 --wait-on after trimming reads the existing question by native id and its first non-blank assistant reply from History.
@@ -41,6 +46,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -54,15 +62,17 @@ import oc_steer  # noqa: E402
 from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatError  # noqa: E402
 from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_type,  # noqa: E402
                        oc_messages, oc_recent_messages, oc_session, prompt_evidence)
-from oc_common import (confirm_prompt, current_conductor, find_yaml_key, load_config, normalize_session_id,  # noqa: E402
-                       note_json, oc_prompt, oc_sessions, oc_status, read_text_source, today)
+from oc_common import (Workflowy, confirm_prompt, current_conductor, find_yaml_key, load_config,  # noqa: E402
+                       normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status, read_text_source, today)
 
 OC_ASK = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask"
 SPILL_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/ask")
 SPILL_BYTES = 40_000   # inside both callers' limits: a Claude Code Bash call 128,000 characters, OpenCode's guard 51,200 bytes
 SPILL_HEAD = 4_000     # how much of a spilled answer is printed
 POLL = 2.0
-RECENT = 40            # OpenCode messages read per look; the whole history only when the question lies further back
+LEDGER_DAYS = 30       # how long a sent question's ledger entry is kept for a later --wait-on
+DOCK_WAIT = 20.0       # seconds the cache-only session-Dock lookup may take before the Q&A goes without it
+RECENT = 40           # OpenCode messages read per look; the whole history only when the question lies further back
 ANSWER = ("A question only: answer it here, in chat, in a few sentences. Your first reply text is read as the whole "
           "answer, so look up what you need before you write. Then carry on exactly as before; it changes nothing in "
           "your job.")
@@ -393,47 +403,205 @@ def print_answer(text: str, sid: str, out=print) -> str | None:
     return str(path)
 
 
+def manager_dock(who: dict | None) -> tuple[str | None, str]:
+    """The asking Manager's session Dock → (uuid, where), or (None, why). A Manager, or a caller with no session id:
+    the configured Manager-Session, only while it is the newest Dock; a Manager's fork: the session it was forked from
+    (its stamp). Cache-only (oc_seat.receipt_dock, the fork receipts' own lookup), bounded by DOCK_WAIT."""
+    import oc_managers
+    import oc_seat
+    if oc_managers.kind_of(who) in ("manager", "unknown"):
+        raw, deliberate = load_config().get("manager_session"), False
+    elif (who or {}).get("fork"):
+        raw, deliberate = who.get("stamp"), True
+    else:
+        return None, "no socket"
+    try:
+        session = normalize_session_id(raw)
+    except ValueError:
+        return None, "no socket, and no Manager-Session number"
+
+    async def find():
+        async with Workflowy() as wf:
+            return await oc_seat.receipt_dock(wf, session, deliberate)
+    try:
+        dock = asyncio.run(asyncio.wait_for(find(), DOCK_WAIT))
+    except Exception as e:  # noqa: BLE001 — a record home is never the reason a question fails
+        return None, f"no socket, and Manager-Session-{session}'s Dock could not be read ({str(e)[:120]})"
+    return (dock, f"Manager-Session-{session}'s Dock") if dock else (
+        None, f"no socket, and no certain Manager-Session-{session} Dock")
+
+
 def qa_home(who: dict | None, target_socket: str | None, program: str | None) -> tuple[str | None, str]:
-    """Where the 💬 Q&A goes → (parent, where): the asker's socket (a worker asking its Conductor), else the target's
-    socket, else the asked program's 📁 Working notes (else its root); (None, why) when none of them is known."""
+    """Where the 💬 Q&A goes → (parent, where): the asker's socket (a worker asking its Conductor), else a fork's own
+    🍴 Result, else the target's socket, else the asked program's 📁 Working notes (else its root), else the asking
+    Manager's session Dock (manager_dock); (None, why) when none of them is known."""
     mine = (who or {}).get("socket")
     if mine:
         return mine, f"{mine} (the asker's socket)"
+    result = (who or {}).get("result")
+    if result:
+        return result, f"{result} (the asking fork's result)"
     if target_socket:
         return target_socket, target_socket
     if program:
         return asyncio.run(oc_steer.program_record_home(program))
-    return None, "no socket"
+    return manager_dock(who)
 
 
-def record_qa(socket: str, sid: str, question: str, answer: str, state: str, took: str, *, where: str | None = None,
-              asked_by: str | None = None, copy: str = 'live') -> str:
-    """One `💬 Q&A · ‹first words›` node under `socket` (qa_home's parent), question and answer, through record_steer →
-    the footer's words. A failed record never touches the answer, which is already in hand."""
-    words = " ".join(question.split())
-    name = "💬 Q&A · " + (words if len(words) <= 60 else words[:59].rsplit(" ", 1)[0] + "…")
-    body = (f"# {name}\n\n*Asked through oc_ask.py" + (f" by {asked_by}" if asked_by else "")
-            + f" · session `{sid}` · was {state} · answered in {took} · {copy} · {today()}*\n\n"
-            f"**Question:**\n\n{question}\n\n**Answer:**\n\n{answer}\n")
+def ask_dir() -> Path:
+    """The ledger of sent questions: one JSON file per receipt (msg_ id) naming its waiting 💬 Q&A, so whoever collects
+    the answer fills that one in. OC_ASK_DIR overrides."""
+    return Path(os.environ.get("OC_ASK_DIR") or Path.home() / ".local/state/opencode-companion/asks")
+
+
+def ledger_path(mid: str) -> Path:
+    return ask_dir() / (re.sub(r"[^A-Za-z0-9_.-]", "_", mid) + ".json")
+
+
+def ledger_save(entry: dict) -> None:
+    """One sent question's entry, written whole; entries older than LEDGER_DAYS go. A failed write costs only the
+    fill-in: a later --wait-on then records a new Q&A, as it always did."""
     try:
-        reply = asyncio.run(oc_steer.record_steer(socket, "", None, sid, "", state, "", worker_socket=socket,
-                                                  is_worker=True, name=name, body=body))
-    except Exception as e:  # noqa: BLE001
-        return f"⚠️ the Q&A record failed ({str(e)[:160]}); the answer above is whole"
+        folder = ask_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - LEDGER_DAYS * 86400
+        for old in folder.glob("*.json"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+        path = ledger_path(entry["mid"])
+        part = path.with_suffix(".part")
+        part.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+        part.replace(path)
+    except OSError:
+        pass
+
+
+def ledger_read(sid: str, mid: str) -> dict | None:
+    """The entry this question's send wrote, or None (none written, another session's, unreadable)."""
+    try:
+        entry = json.loads(ledger_path(mid).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return entry if isinstance(entry, dict) and entry.get("sid") == sid and entry.get("qa") else None
+
+
+def qa_name(question: str) -> str:
+    words = " ".join(question.split())
+    return "💬 Q&A · " + (words if len(words) <= 60 else words[:59].rsplit(" ", 1)[0] + "…")
+
+
+def qa_body(name: str, sid: str, question: str, state: str, status: str, answer: str, asked_by: str | None) -> str:
+    return (f"# {name}\n\n*Asked through oc_ask.py" + (f" by {asked_by}" if asked_by else "")
+            + f" · session `{sid}` · was {state} · {status} · {today()}*\n\n"
+            f"**Question:**\n\n{question}\n\n**Answer:**\n\n{answer}\n")
+
+
+def capture(parent: str, sid: str, name: str, body: str) -> str:
+    """One node under `parent` through record_steer (its tag and capture recovery) → its handle ('' when the reply
+    names none). Raises on a failed capture."""
+    reply = asyncio.run(oc_steer.record_steer(parent, "", None, sid, "", "", "", worker_socket=parent,
+                                              is_worker=True, name=name, body=body))
     j = note_json(reply)
     if j and j.get("success") is False:
-        return f"⚠️ the Q&A record failed ({reply[:160]}); the answer above is whole"
+        raise RuntimeError(reply[:160])
     handle = (find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or "") if j else ""
     if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
         handle = f"[ap:{handle}]"
-    return f"💬 Q&A recorded under {where or socket}" + (f" → {handle}" if handle else "")
+    return handle if isinstance(handle, str) else ""
+
+
+def edit_note(handle: str, note: str) -> None:
+    """Replace one node's whole note (a waiting 💬 Q&A's, once its answer is in). Raises unless the edit says success."""
+    async def run():
+        async with Workflowy() as wf:
+            return await wf.call("node", "edit", {"node_handle": handle, "note": note, "diff": "none"})
+    reply = asyncio.run(run())
+    try:
+        head, _ = json.JSONDecoder().raw_decode((reply or "").lstrip())
+    except ValueError:
+        head = None
+    if not isinstance(head, dict) or head.get("success") is not True:
+        raise RuntimeError(str(reply)[:160])
+
+
+def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, socket: str | None,
+            program: str | None, target_program: str | None, rewait: str, asked: str) -> dict:
+    """At send: the 💬 Q&A at qa_home, marked as waiting, with its receipt and re-attach line; when a Manager asks and
+    the target belongs to a program (`target_program`), a one-line pointer in the Manager's session Dock, whose
+    uncurated tail never shows a program's inside; the ledger entry → the entry. A failure is one ⚠️ line: the
+    question is already sent, and the answer is then recorded when it lands, as before."""
+    import oc_managers
+    entry = {"sid": sid, "mid": mid, "asked": asked, "sent_at": time.time(), "state": state, "question": question,
+             "asked_by": (who or {}).get("label"), "parent": None, "where": None, "qa": "", "pointer": None}
+    parent, where = qa_home(who, socket, program)
+    if not parent:
+        return entry
+    name, waiting = qa_name(question), f"⏳ Not in yet: receipt `{mid}`. Re-attach: `{rewait}`"
+    try:
+        entry.update(parent=parent, where=where, qa=capture(parent, sid, name, qa_body(
+            name, sid, question, state, "⏳ waiting for the answer", waiting, entry["asked_by"])))
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ the 💬 Q&A could not be written at send ({str(e)[:160]}); it is recorded when the answer lands",
+              flush=True)
+        return entry
+    if entry["qa"] and target_program and oc_managers.kind_of(who) == "manager":
+        dock, dock_where = manager_dock(who)
+        if dock and dock != parent:
+            try:
+                entry["pointer"] = capture(dock, sid, "💬 Q&A pointer · " + name.split(" · ", 1)[1],
+                                           f"Asked `{sid}` in {target_program}: the question and its answer are in "
+                                           f"{entry['qa']}, under {where}.")
+                entry["pointer_where"] = dock_where
+            except Exception as e:  # noqa: BLE001
+                print(f"⚠️ the 💬 Q&A pointer could not be written in {dock_where} ({str(e)[:160]})", flush=True)
+    if entry["qa"]:
+        ledger_save(entry)
+    return entry
+
+
+def record_qa(socket: str | None, sid: str, question: str, answer: str, state: str, took: str, *,
+              where: str | None = None, asked_by: str | None = None, copy: str = 'live', qa: str | None = None) -> str:
+    """The answered `💬 Q&A · ‹first words›` → the footer's words. `qa` (written at send) has its answer filled in;
+    with none, or when that edit fails, one new node under `socket` (qa_home's parent), question and answer. A failed
+    record never touches the answer, which is already in hand."""
+    name = qa_name(question)
+    body = qa_body(name, sid, question, state, f"answered in {took} · {copy}", answer, asked_by)
+    unfilled = ""
+    if qa:
+        try:
+            edit_note(qa, body)
+            return f"💬 Q&A recorded under {where or socket} → {qa}"
+        except Exception as e:  # noqa: BLE001
+            unfilled = f" (the waiting {qa} could not be filled in: {str(e)[:120]})"
+            if not socket:
+                return f"⚠️ the Q&A record failed{unfilled}; the answer above is whole"
+    try:
+        handle = capture(socket, sid, name, body)
+    except Exception as e:  # noqa: BLE001
+        return f"⚠️ the Q&A record failed ({str(e)[:160]}){unfilled}; the answer above is whole"
+    return f"💬 Q&A recorded under {where or socket}" + (f" → {handle}" if handle else "") + unfilled
+
+
+def unanswered_qa(entry: dict, sid: str, why: str) -> bool:
+    """A waiting Q&A whose question will get no reply says so (nothing was resent) → whether the edit landed."""
+    name = qa_name(entry["question"])
+    try:
+        edit_note(entry["qa"], qa_body(name, sid, entry["question"], entry["state"], "no answer",
+                                       f"⚠️ No answer: {why}. Nothing was resent; its history: "
+                                       f"`oc.sh peek --sid {sid} --index`", entry.get("asked_by")))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # @beacon[
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender and existing waiter rule, live-copy refusal before send, and a native-id History re-wait after trimming. Every answer and Q&A names its copy; caller-owned Q&A homes and the whole-answer spill remain unchanged. Exit 0/2/4/5, never restore or resend.,
+#   comment=One question sent once with the true sender and existing waiter rule, live-copy refusal before send, and a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), then the 💬 Q&A written as waiting (open_qa, plus a Manager's pointer in its session Dock when the target is in a program); whoever collects the answer, this call or a later --wait-on through the ledger, fills that Q&A in. Every answer and Q&A names its copy; the whole-answer spill is unchanged. Exit 0/2/4/5, never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -450,6 +618,20 @@ def ask(a: argparse.Namespace) -> int:
     asking = asker()
     notes: list[str] = []
     copy = 'live'
+    entry = None
+
+    def rewait_of(mid: str) -> str:
+        return f"{OC_ASK} {sid} --wait-on {mid} --max {a.max:.0f}" + (" --no-record" if a.no_record else "")
+
+    def sent(mid: str, state: str, socket: str | None, target_program: str | None) -> None:
+        """The question is out: say so at once (a waiter stopped later can be picked up again), then its Q&A."""
+        nonlocal entry
+        print(f"📨 sent to {sid} · was {state} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · "
+              f"re-attach: {rewait_of(mid)}", flush=True)
+        if not a.no_record:
+            entry = open_qa(sid, mid, question, state, asking, socket, program, program or target_program,
+                            rewait_of(mid), asked)
+
     if sid.startswith("cc-"):
         host = oc_claude.connect(require_seats=False, wait=True)
         sid = oc_backend.resolve_claude_id(sid, host)
@@ -467,6 +649,7 @@ def ask(a: argparse.Namespace) -> int:
                 verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         else:
             mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline)
+            sent(mid, state, named_socket or record.get("socket"), record.get("program"))
             verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         title = str((record.get("labels") or {}).get("title") or "")
         who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
@@ -489,6 +672,8 @@ def ask(a: argparse.Namespace) -> int:
                 verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
         else:
             mid, state, session = send_opencode(sid, compose(question, asking))
+            md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+            sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"))
             verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
         who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
                                               (session.get("title") or "")[:60]) if bit)
@@ -497,8 +682,11 @@ def ask(a: argparse.Namespace) -> int:
         used = (tokens.get("input", 0) + tokens.get("cache", {}).get("read", 0)
                 + tokens.get("cache", {}).get("write", 0)) if tokens else 0
         context = (lambda: f"context {used:,} tokens" if used else "")
+    if a.wait_on and not a.no_record:
+        entry = ledger_read(sid, mid)   # the Q&A its send wrote, waiting for this answer
+    qa = (entry or {}).get("qa") or None
     took = f"{time.monotonic() - t0:.0f}s"
-    rewait = f"{OC_ASK} {sid} --wait-on {mid} --max {a.max:.0f}" + (" --no-record" if a.no_record else "")
+    rewait = rewait_of(mid)
     if verdict == "answered":
         for note in notes:
             if note.lstrip().startswith(("⚠️", "⛔")):
@@ -510,9 +698,18 @@ def ask(a: argparse.Namespace) -> int:
         print(f"💬 {who} answered · was {state} · {took}" + (f" · {ctx}" if ctx else "")
               + (f" · {how}" if how else "") + f' · {copy}')
         print_answer(text, sid)
-        parent, where = (None, "--no-record") if a.no_record else qa_home(asking, socket, program)
-        kept = (f"Q&A not recorded ({where})" if not parent else
-                 record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label"), copy=copy))
+        if qa:
+            kept = record_qa(entry.get("parent"), sid, question or entry["question"], text, entry.get("state") or state,
+                             f"{time.time() - entry['sent_at']:.0f}s", where=entry.get("where"),
+                             asked_by=entry.get("asked_by"), copy=copy, qa=qa)
+            if entry.get("pointer"):
+                kept += f" · pointer {entry['pointer']} in {entry.get('pointer_where')}"
+            asked = entry.get("asked") or asked
+        else:
+            parent, where = (None, "--no-record") if a.no_record else qa_home(asking, socket, program)
+            kept = (f"Q&A not recorded ({where})" if not parent else
+                    record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label"),
+                              copy=copy))
         print(f"── asked {asked} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · {kept}")
         return 0
     for note in notes:
@@ -520,17 +717,20 @@ def ask(a: argparse.Namespace) -> int:
     wake = oc_doorbell.wake_line(f"{sid} answers", oc_doorbell.WAIT_ENDED, f"`{rewait}`",
                                  codes="exit 0 answered · 2 not yet: start it again · 4 needs attention · "
                                        "5 UNKNOWN: never done")
+    waits = f" Its 💬 Q&A {qa} waits for the answer." if qa else ""
     if verdict == "not yet":
-        print(f"⏳ NOT YET after {took}: {who} · {text}. The question was sent once and is not resent.")
+        print(f"⏳ NOT YET after {took}: {who} · {text}. The question was sent once and is not resent.{waits}")
         print(f"   re-wait: {rewait}")
         print(wake)
         return 2
     if verdict == "unknown":
-        print(f"❓ UNKNOWN after {took}: {who} · {text}. Nothing was resent; re-wait: {rewait}")
+        print(f"❓ UNKNOWN after {took}: {who} · {text}. Nothing was resent"
+              + (f" (its 💬 Q&A {qa} waits for the answer)" if qa else "") + f"; re-wait: {rewait}")
         print(wake)
         return EXIT_UNKNOWN
+    said = f" Its 💬 Q&A {qa} says so." if qa and unanswered_qa(entry, sid, text) else ""
     print(f"⚠️ NEEDS ATTENTION after {took}: {who} · {text}. Nothing was resent; its history: "
-          f"`oc.sh peek --sid {sid} --index`")
+          f"`oc.sh peek --sid {sid} --index`{said}")
     return EXIT_ATTENTION
 
 
@@ -542,7 +742,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max", type=float, default=540.0,
                     help="seconds to wait for the answer (default 540; a busy agent: 3000, in a background call)")
     ap.add_argument("--no-record", action="store_true", help="write no 💬 Q&A node (under the asker's socket, else "
-                                                             "the target's, else the asked program's Working notes)")
+                                                             "a fork's own Result, else the target's socket, else the "
+                                                             "asked program's Working notes, else the asking Manager's "
+                                                             "session Dock) and no pointer")
     ap.add_argument("--wait-on", metavar="ID", help="what a not-yet line prints: wait again for the answer to the "
                                                     "question already sent (its receipt or msg_ id); sends nothing")
     a = ap.parse_args(argv)

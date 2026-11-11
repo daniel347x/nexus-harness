@@ -2386,7 +2386,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start (--model refused there: its fork keeps the Manager's model); Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof (check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line) and in-lock cap/claim from every default-window summary page before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; a Claude fork takes --model anthropic/M[#level] (Opus → Fable 5.2, say) with one cold-cache line, its level the Manager's unless given; the shared opening doctrine and existing doorbells serve both.,
+#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start (--model refused there: its fork keeps the Manager's model); Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof (check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line) and in-lock cap/claim from every default-window summary page before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line, kept in its launch labels as `result` (where oc_ask files the fork's own Q&As) and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; a Claude fork takes --model anthropic/M[#level] (Opus → Fable 5.2, say) with one cold-cache line, its level the Manager's unless given; the shared opening doctrine and existing doorbells serve both.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
@@ -2497,6 +2497,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     eid = oc_claude.new_execution_id()
     started = []
     receipt = fork_receipt(title=title, sid=eid, forklift=forklift, session=session)   # the prompt must name it
+    if receipt:
+        labels["result"] = receipt   # oc_ask files the fork's own 💬 Q&As here (oc_managers.identity_of)
 
     def announce(execution_id: str, _record: dict) -> None:
         started.append(execution_id)
