@@ -23,7 +23,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
-          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths',
+          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths', 'view-table-widths',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
           'teams-break', 'diff-view', 'glimpse-view', 'boom-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
