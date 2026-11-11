@@ -29,8 +29,8 @@
   exit     0 answered · 2 not yet (one re-wait line, `--wait-on ‹receipt | msg_…›`: the same question, never resent) ·
            4 refused or needs attention · 5 UNKNOWN. A stalled OpenCode session is reported, never resent or interrupted.
   record   one `💬 Q&A · ‹first words›` node through oc_steer.record_steer, written when the question is sent, marked
-           as waiting (its receipt and re-attach line), and filled in with the answer by whoever collects it: this
-           call or a later --wait-on (the ledger under ask_dir() maps the receipt to its Q&A). It goes under the
+           as waiting (its receipt and re-attach line), and filled in with the answer by whoever collects it first:
+           this call or a later --wait-on (the ledger under ask_dir() maps the receipt to its Q&A). It goes under the
            ASKER's socket (a worker asking its Conductor), else a fork's own 🍴 Result, else the target's socket, else
            (a program root asked) that program's 📁 Working notes or its root, else the asking Manager's session Dock
            (a fork without its Result: its Manager's). A Manager whose Q&A lands inside a program also gets a one-line
@@ -698,10 +698,15 @@ def ask(a: argparse.Namespace) -> int:
         print(f"💬 {who} answered · was {state} · {took}" + (f" · {ctx}" if ctx else "")
               + (f" · {how}" if how else "") + f' · {copy}')
         print_answer(text, sid)
-        if qa:
+        if qa and entry.get("answered"):   # an earlier collector filled it in: report it, never rewrite it
+            kept = f"💬 Q&A recorded under {entry.get('where')} → {qa}"
+        elif qa:
             kept = record_qa(entry.get("parent"), sid, question or entry["question"], text, entry.get("state") or state,
                              f"{time.time() - entry['sent_at']:.0f}s", where=entry.get("where"),
                              asked_by=entry.get("asked_by"), copy=copy, qa=qa)
+            if kept.endswith(f"→ {qa}"):
+                ledger_save({**entry, "answered": True})
+        if qa:
             if entry.get("pointer"):
                 kept += f" · pointer {entry['pointer']} in {entry.get('pointer_where')}"
             asked = entry.get("asked") or asked

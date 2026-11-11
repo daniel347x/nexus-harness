@@ -298,6 +298,8 @@ def test_a_waiter_stopped_after_the_send_leaves_its_waiting_qa_and_the_rewait_fi
     code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)
     assert code == 0 and len(claude.recorded) == 1 and claude.edits[-1][0] == "[ap:QA0001]"
     assert "Q&A recorded under [ap:SOCK1] → [ap:QA0001]" in out and "by worker" not in claude.edits[-1][1]
+    code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)   # collected again: reported, never rewritten
+    assert code == 0 and len(claude.edits) == 1 and "Q&A recorded under [ap:SOCK1] → [ap:QA0001]" in out
 
 
 def test_a_manager_asking_a_socketless_session_files_it_in_its_session_dock(claude, capsys, docks):
