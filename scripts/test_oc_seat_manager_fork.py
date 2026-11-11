@@ -861,6 +861,57 @@ def test_fork_self_variant_sets_only_the_forks_launch_effort(forking, monkeypatc
     assert forking["host"].record == before  # same native fork path; no setting change on the Manager
 
 
+@pytest.mark.parametrize("forklift", [False, True])
+@pytest.mark.parametrize("extra, effort", [((), "max"), (("--variant", "xhigh"), "xhigh"), (("#high",), "high")])
+def test_fork_self_model_runs_the_fork_on_another_claude_model_with_one_cold_cache_line(
+        forking, monkeypatch, capsys, forklift, extra, effort):
+    set_call(forking, forklift=forklift)
+    forking["host"].ctx = {"ok": True, "fraction_used": 0.30, "occupancy_tokens": 301_234}
+    before = dict(forking["host"].record)
+    model = "anthropic/claude-fable-5-2" + (extra[0] if extra[:1] == ("#high",) else "")
+    flags = extra if extra[:1] == ("--variant",) else ()
+    monkeypatch.setattr(sys, "argv", quick_argv(*(["--forklift"] if forklift else []), "--model", model, *flags,
+                                              "--doorbell", "none"))
+    assert oc_seat.main() == 0
+    kw = forking["started"][-1]
+    assert (kw["model"], kw["effort"]) == ("claude-fable-5-2", effort)    # level the Manager's (max) unless given
+    assert kw["labels"]["model_ref"] == f"anthropic/claude-fable-5-2#{effort}" and kw["labels"]["variant"] == effort
+    assert f"claude-fable-5-2 at {effort}" in kw["prompt"]
+    assert kw["fork_from"] == MGR and kw["fork_self_binding"] == "the-binding" and kw["system_prompt"] is None
+    assert forking["host"].record == before                              # the same native fork; the Manager untouched
+    out = capsys.readouterr().out
+    cold = [line for line in out.splitlines() if "cold cache" in line]
+    assert cold == ["⚠️  --model claude-fable-5-2 (the Manager runs claude-opus-5-5): a cold cache, since the prompt "
+                    "cache is per model, so the fork's first call writes the Manager's whole conversation again "
+                    "(~301K tokens)"]
+    assert f"anthropic/claude-fable-5-2#{effort} · Claude Code on Max" in out   # the announce line names the model
+
+
+def test_fork_self_model_on_the_managers_own_model_is_no_cold_fork(forking, monkeypatch, capsys):
+    set_call(forking)
+    monkeypatch.setattr(sys, "argv", quick_argv("--model", "anthropic/claude-opus-5-5", "--doorbell", "none"))
+    assert oc_seat.main() == 0
+    assert (forking["started"][-1]["model"], forking["started"][-1]["effort"]) == ("claude-opus-5-5", "max")
+    assert "cold cache" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("model, match, early", [
+    ("openai/gpt-6", r"takes only anthropic/\* models.*Nothing started", True),
+    ("opencode-go/deepseek-v4.1-flash", r"takes only anthropic/\* models.*Nothing started", True),
+    ("claude-fable-5-2", r"model must be provider/model.*Nothing started", True),
+    ("anthropic/gpt-6", r"the Claude host admits.*\n   Nothing started", False),
+    ("anthropic/claude-fable-5-2#high --variant xhigh", r"conflicts with --variant.*\n   Nothing started", False),
+])
+def test_fork_self_model_refusals_start_nothing_and_make_no_receipt(forking, monkeypatch, model, match, early):
+    set_call(forking)
+    spec, _, variant = model.partition(" --variant ")
+    if early:                                                    # refused before the host is even reached
+        monkeypatch.setattr(oc_claude, "connect", lambda path=None: pytest.fail("a refused --model reached the host"))
+    with pytest.raises((SystemExit, oc_backend.SeatError), match=match):
+        oc_seat.start_manager_fork(title=TITLE, environ=forking["env"], model=spec, variant=variant or None)
+    assert forking["started"] == [] and forking["receipts"] == [] and forking["dropped"] == []
+
+
 @pytest.mark.parametrize("code", [1, 5, 6, 7, 8])
 def test_a_pre_announcement_unknown_start_names_its_id_without_claiming_nothing_started(
         forking, monkeypatch, capsys, code):
@@ -1079,8 +1130,7 @@ def quick_argv(*extra, title=TITLE):
 def test_fork_self_takes_no_id_and_no_seat_flags(monkeypatch):
     for extra in (["--agent", "quick-opus55-high"], ["--fork-from", MGR], ["--before", "msg_x"],
                   ["--map", "[ap:MAP001]"], ["--no-map"], ["--program", "[ap:PROG01]"],
-                  ["--parent-seat", "ses_helper"], ["--parent", "[ap:DOCK01]"], ["--helper"],
-                  ["--model", "anthropic/claude-opus-5-5"], ["--target", "0.4"],
+                  ["--parent-seat", "ses_helper"], ["--parent", "[ap:DOCK01]"], ["--helper"], ["--target", "0.4"],
                   ["--no-wait"], ["--timeout", "9"], ["--force"]):
         monkeypatch.setattr(sys, "argv", quick_argv(*extra))
         with pytest.raises(SystemExit, match="--fork-self takes only.*Nothing started"):

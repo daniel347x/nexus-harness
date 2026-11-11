@@ -555,7 +555,9 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh sea
 Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
 `timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
 including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
-`--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
+`--variant V` changes only the fork's level. A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
+Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
+refuses it. A quick fork worker writes a result AP in the session Dock;
 a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
 conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` with a quoted heredoc, one boom or
 several, redirects each to a file (exit 2: run its `--wait-on` line again), then appends the final output once

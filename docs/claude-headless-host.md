@@ -1431,7 +1431,7 @@ prompt and configuration, with the base's model and level unless `--variant` (on
 kept) or `--model` (warned: the cache is per model, so the first call writes the base again). Its one message
 names its own id, its job socket and that the base's socket is not its to write; the base's own socket refuses,
 and so does a Conductor or Manager base (a Manager's only fork is its own `oc_seat quick --fork-self`,
-below). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
+below, which takes the same `--model`). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
 labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume` refuses a pre-pass unless
 `--extend`. Author jobs fork the completed pre-pass; resume --extend deliberately extends its reading.
 `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
@@ -1441,11 +1441,14 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (exit 8) until Dan's guarded host restart.
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
-[--doorbell none|launch|program] [--variant V] --title T`, one background call by a Claude Manager, forks that
+[--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title T`, one background call by a Claude Manager, forks that
 Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit — into a
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
 unless `--variant` changes the fork's launch effort, cache kept,
-its stored system prompt and agent definitions) with no socket, whose job is the conversation. A quick
+its stored system prompt and agent definitions) with no socket, whose job is the conversation.
+`--model anthropic/M[#V]` (Claude only; an OpenCode Manager's fork refuses it) runs the fork on another Claude
+model through the same native fork, Opus → Fable 5.2 say, at the Manager's level unless `#V` or `--variant`;
+the launch prints one cold-cache line, since its first call writes the whole conversation again (MISS). A quick
 fork worker writes its result to a local session-Dock AP (`🍴 Result · ‹title›`) and names that AP-ID first
 in its final message; the doorbell prints it for the Manager to read and report. The call pre-creates that AP
 (`oc_seat.fork_receipt`: one stub line naming the fork, in the session Dock the cache shows for certain) and

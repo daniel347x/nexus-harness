@@ -542,7 +542,7 @@ conversation so far — its reading this turn included — the Manager forks its
 (Bash `run_in_background: true`, `timeout: 3600000`):
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title "‹what›"
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
@@ -554,6 +554,8 @@ a `manager-quick` or native subagent, whose calls live in its own sidechain file
 is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache hit),
 role worker in the Manager's cwd at its model and level (`--variant` changes only the fork's level,
 cache kept), with its stored system prompt and agent definitions; it works by `quick-worker/AGENTS.md`.
+`--model anthropic/M[#V]` runs it on another Claude model instead (e.g. `--model anthropic/claude-fable-5-2
+--variant xhigh`), at your level unless given: a cold cache, so its first call writes the whole conversation again.
 A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`),
 names that AP-ID first in its final message, and the Manager reads it and reports it. The launch prints
 the AP-ID; the fork fills it in: before the first message, `fork_receipt` captures that Anchor Point (a
