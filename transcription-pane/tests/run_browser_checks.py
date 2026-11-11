@@ -56,8 +56,11 @@ CDP_OBSERVER_MS['captured-read-operations'] = 90000
 # unobserved phone Following-to-end leg; collect that leg, not a faster API-return sample.
 CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
-# with real frames, which a ResizeObserver needs and virtual time does not give).
-CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs'}
+# with real frames, which a ResizeObserver needs and virtual time does not give; View's table grips, which only a real
+# mouse drags: a scripted event never moves Chrome's resizer).
+CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs'}
+# Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
+CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices; item-stars holds a finger down on ★ entries, half a
 # second a press; rounds-list holds on rows and their ⋯ menus on both devices; rounds-map reads a 660-row conversation

@@ -1,15 +1,20 @@
-<!doctype html><meta charset="utf-8"><title>View page tables — columns follow their content, none collapses</title>
+<!doctype html><meta charset="utf-8"><title>View page tables — columns follow their content, none collapses, the grips drag</title>
 <style>body{margin:0}iframe{display:block;width:960px;height:900px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="page" title="Actual View page"></iframe><pre id="results">running…</pre>
 <script>
-// The actual static/glimpse.html and its stylesheets after the extension's shared glimpse-md-render.css (served at /nexus-md/
-// from the configured NEXUS checkout), its controller left out: the shared renderer draws Markdown tables into #g-doc and
-// the checks measure the real columns at desktop View widths.
+// The actual static/glimpse.html and its stylesheets with the extension's shared glimpse-md-render.css/.js (served at
+// /nexus-md/ from the configured NEXUS checkout), its controller left out: the shared renderer draws Markdown tables into
+// #g-doc and the checks measure the real columns at desktop View widths. The header grips are dragged with REAL mouse
+// input (run_sidebar_click_browser.cjs answers window.mouseRequest), as Dan drags them.
 (async()=>{
   const checks=[],measurements=[],check=(name,ok)=>checks.push({name,passed:!!ok});
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  let token=0;
+  const mouse=async(action,x,y)=>{const t=++token;window.mouseRequest={action,x,y,token:t};
+    for(let i=0;i<500&&window.mouseApplied!==t;i++)await sleep(10);if(window.mouseApplied!==t)throw new Error('no mouse driver');await sleep(30);};
   try{
     const html=await (await fetch(new URL('../static/glimpse.html',location.href))).text();
+    const viewCss=await (await fetch(new URL('../static/glimpse.css',location.href))).text();
     const scripts=['/nexus-md/marked.min.js','/nexus-md/katex/katex.min.js','/nexus-md/marked-katex-init.js','/nexus-md/glimpse-md-render.js'];
     const frame=document.getElementById('page'),loaded=new Promise(r=>frame.onload=r);
     frame.srcdoc=html.replace(/<script[\s\S]*?<\/script>/g,'').replace(/(href|src)="\/(?!nexus-md\/)/g,'$1="/transcription-pane/static/')
@@ -32,8 +37,9 @@
       Array(13).fill('Reconciliation of synchronization responsibilities').join(' | ')+' |';
 
     let t=render(uneven);
-    check('the real page: the shared render CSS is applied (its draggable header corners) and View overrides only the layout',
-      w.getComputedStyle(t.querySelector('th')).resize==='horizontal'&&w.getComputedStyle(t).tableLayout==='auto'&&floor(t)>0);
+    check('one rule: the shared render CSS lays the table out (automatic, 10ch floor, live grips); View\'s own sheet adds no table rule',
+      w.getComputedStyle(t.querySelector('th')).resize==='horizontal'&&w.getComputedStyle(t).tableLayout==='auto'&&floor(t)>0&&
+      !/table-layout|:is\(th, td\)/.test(viewCss));
     d.getElementById('g-anc-doc').innerHTML=w.GlimpseMd.toHtml(uneven,{view:'rendered',contentFormat:'markdown',findRegex:null});
     check('the ancestors reader shares the rule',w.getComputedStyle(d.querySelector('#g-anc-doc table')).tableLayout==='auto');
 
@@ -62,13 +68,28 @@
       check(width+'px: every one of its columns keeps its whole longest word',c.every(n=>n>=textWidth(t.querySelector('td'),'synchronization')));
     }
 
-    // One column made wider by hand (a header corner dragged, as the shared CSS allows): it takes that width, the others
-    // keep at least their floor and whole words instead of collapsing to a letter a line.
+    // The grip, dragged with real mouse input at 960 px: press its corner, move, release (Dan: "nothing happens").
     frame.style.width='960px';await sleep(30);
-    t=render(uneven);heads(t)[2].style.width='420px';await sleep(30);
-    const dragged=cols(t),owner=t.querySelector('tbody tr').cells[2];measurements.push({width:960,table:'uneven, Owner dragged to 420px',columns:dragged});
-    check('a column dragged wider takes that width',Math.abs(dragged[2]-420)<=2);
-    check('the other columns keep their floor and whole words',dragged.every(n=>n>=floor(t)-0.5)&&inner(t.querySelector('tbody tr').cells[3])>=textWidth(owner,'neighbours.')-0.5);
+    const drag=async(table,index,dx)=>{
+      const th=heads(table)[index];th.scrollIntoView({block:'center',inline:'center'});await sleep(60);
+      const f=frame.getBoundingClientRect(),r=th.getBoundingClientRect(),x=f.left+r.right-3,y=f.top+r.bottom-3;
+      await mouse('move',x,y);await mouse('press',x,y);
+      for(let i=1;i<=4;i++)await mouse('drag',x+dx*i/4,y);
+      await mouse('release',x+dx,y);await sleep(30);
+      return cols(table);
+    };
+    const same=(a,b,skip)=>a.every((n,i)=>i===skip||Math.abs(n-b[i])<=1);
+    for(const [name,md,index] of [['the wide table (every column at its minimum: the Rate Card case)',wide,5],['the four-column table (spare room)',uneven,2]]){
+      t=render(md);const start=cols(t),fl=floor(t);
+      const wider=await drag(t,index,120),narrower=await drag(t,index,-80),floored=await drag(t,index,-400);
+      measurements.push({width:960,table:name+', column '+index+' dragged +120, -80, -400',start,wider,narrower,floored,floor:px(fl)});
+      check(name+': a drag widens that column',Math.abs(wider[index]-(start[index]+120))<=3);
+      check(name+': and leaves every other column as it was',same(wider,start,index)&&same(narrower,start,index)&&same(floored,start,index));
+      check(name+': a drag back narrows it',Math.abs(narrower[index]-(wider[index]-80))<=3);
+      // The floor is the cells' min-width; a column measures it plus up to ~2 px of collapsed borders.
+      check(name+': and never below the floor',floored[index]>=fl-0.5&&floored[index]<=fl+3);
+    }
+    t=render(wide);check('a new render starts from automatic layout again',w.getComputedStyle(t).tableLayout==='auto'&&!t.dataset.glimpseColumns);
   }catch(e){checks.push({name:e.stack||e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,measurements},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));

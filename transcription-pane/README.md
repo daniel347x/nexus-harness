@@ -3414,11 +3414,12 @@ extension's Markdown dock does, by the same code: `static/glimpse.html` loads th
 around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
 rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
 or model call.
-One difference from the dock: **table columns follow their content** (`glimpse.css`, 2026-11-11). The shared CSS's
-fixed, equal columns are replaced by automatic layout, so a long prose column gets the room short ones don't need;
-words stay whole while code and links may break anywhere, every cell keeps a 10ch floor (never a letter a line), and a
-table too wide even at its minimum scrolls sideways inside the document box. A header's corner still drags a column
-wider. Page reload only.
+**Tables** follow the shared renderer, as in the dock (NEXUS `glimpse-md-render.css` and `installColumnGrips` in
+`glimpse-md-render.js`, 2026-11-11; `glimpse.css` adds no table rule): columns size by content (automatic layout), words
+stay whole while code and links may break anywhere, every cell keeps a 10ch floor (never a letter a line), and a table
+too wide even at its minimum scrolls sideways inside the document box (the page is capped at 1,100 px, maximized too).
+A header's bottom-right corner drags its column wider or narrower (a press freezes the table's current widths; the
+other columns stay put). A NEXUS change here needs only a View reload: `/nexus-md/` serves the checkout live.
 On the desktop it opens in place, never in a new tab: in Claude mode as the **📄 View** pane at the right (the
 header's sixth pane toggle), in OpenCode mode as a sheet over the pane with **Close** (the same header button; both
 below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
@@ -4977,9 +4978,10 @@ one request, cancellation, failure and the existing per-key note queue), retaine
 `test_item_stars.py` checks the combined request's single locked publication, retained entry/body preservation and failure.
 `phone-table-widths` measures real rendered three- and four-column Markdown tables with long identifiers beside prose
 at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool, Starred/whole-message and note styles.
-`view-table-widths` measures the actual View page's tables (its stylesheets after the shared render CSS) at 560/760/960 px:
-uneven sharing by content, the floor, whole words, a long code path wrapping, a too-wide table's contained scroll and a
-dragged header.
+`view-table-widths` measures the actual View page's tables (its stylesheets and the shared render CSS/JS) at 560/760/960 px:
+uneven sharing by content, the floor, whole words, a long code path wrapping, a too-wide table's contained scroll and, with
+real mouse drags (`run_sidebar_click_browser.cjs`), a header grip widening and narrowing one column to its floor, the others
+unmoved, in a table with spare room and in one already at its minimum; it fails on a NEXUS checkout without that change.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.
