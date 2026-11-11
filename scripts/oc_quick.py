@@ -6,7 +6,7 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
                 [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
-                [--continuations 2] \
+                [--continuations 10] \
                 [--session NNN] [--dry-run]
 
 GPT speed has no default. At each launch and steer, choose Fast (priority tier, about 2.5 times
@@ -394,7 +394,7 @@ def main() -> int:
                     help=f"the Conductor's thinking level (default {DEFAULT_VARIANT} for Claude, "
                          f"{SOL_CONDUCTOR_VARIANT} for a Sol Conductor)")
     thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
-    ap.add_argument("--continuations", type=int, default=2, help="workers allowed after the first (default 2)")
+    ap.add_argument("--continuations", type=int, default=10, help="workers allowed after the first (default 10); a backstop against a runaway program, not a work limit")
     ap.add_argument("--board", help="accepted for older callers; quick programs no longer have Board rows")
     ap.add_argument("--session", help="the Manager session number for the workers' labels "
                                       "(default scripts/.oc_config.json)")
