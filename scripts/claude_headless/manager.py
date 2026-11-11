@@ -113,11 +113,13 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
 - **A fork of this conversation** is the quick worker that needs no job written: it holds what Dan said
   and everything you read, this turn included, so its job is simply what was just asked. Two kinds, both
   started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
-  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"`;
+  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title "‹what›"`;
   a sub-session Manager (say `084-b`) passes its own number first, `oc.sh seat --session 084-b quick
   --fork-self …`, so the fork, its title and a forklift's program carry that session. Nothing else goes
   in: no job text, no socket, no Dock; `--variant` changes only the fork's thinking level, cache kept
-  (otherwise it inherits yours). The title (a few plain words, its own for each fork) names it in
+  (otherwise it inherits yours); `--model anthropic/‹model›` runs the fork on another Claude model
+  (Fable 5.2 with `--variant xhigh`), at the price of a cold cache: its first call writes the whole
+  conversation again (about $3–5 at 300K). The title (a few plain words, its own for each fork) names it in
   Dan's sidebar and lets the script find the call; before several calls in one message, say in one
   line which title does which part (a title that
   names its part is best): what you write after the call is yours, never the fork's job. A **quick fork
