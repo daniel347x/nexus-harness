@@ -36,3 +36,21 @@ def test_go_deepseek_is_priced_at_list_and_doubled_at_peak(tmp_path):
     usd = dict(db.execute("SELECT id, api_proxy_usd FROM calls").fetchall())
     assert usd["c1"] == pytest.approx(0.15 + 0.3 + 0.6)                  # off-peak list price
     assert usd["c0"] == pytest.approx(2 * usd["c1"])
+
+
+def test_fable_52_is_priced_at_its_own_list_price_never_as_fable_5(tmp_path):
+    catalog = tmp_path / "models.json"                                     # the catalog knows 5 and 5.1, not 5.2
+    catalog.write_text('{"anthropic": {"models": {'
+                       '"claude-fable-5": {"cost": {"input": 10, "output": 50, "cache_read": 1, "cache_write": 12.5}},'
+                       '"claude-fable-5-1": {"cost": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5}}}}}',
+                       encoding="utf-8")
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    for index, model in enumerate(("claude-fable-5-2", "claude-fable-5-1")):
+        db.execute("INSERT INTO calls (id, session_id, timestamp, provider, model, usage_known, input_uncached, "
+                   "cache_read, output) VALUES (?, 's', ?, 'anthropic', ?, 1, ?, ?, ?)",
+                   (f"c{index}", MON_OFF, model, 1_000_000, 10_000_000, 1_000_000))
+    prices.seed_prices(db, catalog=catalog)
+    prices.price_calls(db)
+    usd = dict(db.execute("SELECT id, api_proxy_usd FROM calls").fetchall())
+    assert usd["c0"] == pytest.approx(8 + 10 * 0.2 + 40)                  # Fable 5.2: $8 / $0.20 / $40 per M
+    assert usd["c1"] == pytest.approx(10 + 10 * 0.25 + 50)                # Fable 5.1 unchanged, from the catalog

@@ -485,6 +485,7 @@ class Common(unittest.TestCase):
     def test_parse_model_first_slash(self):
         self.assertEqual(oc_common.parse_model("openrouter/deepseek/deepseek-v4.1-flash"), ("openrouter", "deepseek/deepseek-v4.1-flash"))
         self.assertEqual(oc_common.parse_model("anthropic/claude-fable-5-1"), ("anthropic", "claude-fable-5-1"))
+        self.assertEqual(oc_common.parse_model("anthropic/claude-fable-5-2"), ("anthropic", "claude-fable-5-2"))
         with self.assertRaises(SystemExit):
             oc_common.parse_model("nomodel")
 

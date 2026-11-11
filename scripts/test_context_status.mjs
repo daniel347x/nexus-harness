@@ -79,7 +79,7 @@ test("the target follows the true window", async () => {
 })
 
 test("other model defaults retain their targets and ordinary advice", async () => {
-  for (const model of ["claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "k3.1-pro", "qwen3.8", "unknown-model", "grok-4.7"]) {
+  for (const model of ["claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "claude-fable-5-2", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "k3.1-pro", "qwen3.8", "unknown-model", "grok-4.7"]) {
     for (const parentID of [undefined, "ses_parent"]) {
       const grok = model.startsWith("grok")
       const window = grok ? 500000 : 1000000

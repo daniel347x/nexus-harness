@@ -1476,7 +1476,8 @@
     const t_checked=group=>[...el(group).children].find(b=>b.getAttribute('aria-checked')==='true')?.dataset.value;
     const t_current=group=>[...el(group).children].find(b=>b.dataset.current==='true')?.dataset.value;
     const t_parsed=new DOMParser().parseFromString(desktop,'text/html'),t_values=(doc,sel)=>[...doc.querySelectorAll(sel)].map(n=>n.value||n.dataset.value).join('|');
-    check('the tuneSheet offers exactly the desktop’s model and thinking lists (index.html)',t_values(t_parsed,'#claude-model option')===t_values(d,'#m-tune-models button')&&
+    check('the tuneSheet offers exactly the desktop’s model and thinking lists (index.html), Fable 5.2 among them',t_values(t_parsed,'#claude-model option')===t_values(d,'#m-tune-models button')&&
+      t_values(d,'#m-tune-models button').split('|').includes('claude-fable-5-2')&&
       t_values(t_parsed,'#claude-effort option')===t_values(d,'#m-tune-efforts button')&&tuneSheet.hidden);
     const t_chipA=t_chipOf(A.executionId),t_chipB=t_chipOf(B.executionId),t_revision=api.state.selectionRevision,t_postsBeforeTune=phoneFixture.posts.length;
     check('the chips allow no text selection or iOS callout, and say they can be held',w.getComputedStyle(t_chipA).userSelect==='none'&&t_chipA.title.includes('press and hold'));

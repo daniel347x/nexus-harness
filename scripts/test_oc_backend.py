@@ -90,6 +90,11 @@ def test_launch_choice_precedence_conflicts_and_host_admission():
     assert B.claude_launch_choice(agent="fable51-max")["effort"] == "max"
     assert B.claude_launch_choice(agent="quick-fable51-medium")["model_ref"] == "anthropic/claude-fable-5-1#medium"
     assert B.claude_launch_choice(model="anthropic/claude-fable-5-1", variant="xhigh")["effort"] == "xhigh"
+    assert B.claude_launch_choice(agent="fable52") == {                       # Fable 5.2 on Max, beside 5.1
+        "model": "claude-fable-5-2", "effort": "high", "model_ref": "anthropic/claude-fable-5-2#high"}
+    assert B.claude_launch_choice(agent="fable52-xhigh")["effort"] == "xhigh"
+    assert B.claude_launch_choice(agent="quick-fable52-xhigh")["model_ref"] == "anthropic/claude-fable-5-2#xhigh"
+    assert B.claude_launch_choice(model="anthropic/claude-fable-5-2", variant="xhigh")["model"] == "claude-fable-5-2"
     with pytest.raises(SeatError, match="admits haiku/sonnet/opus/fable"):
         B.claude_launch_choice(model="anthropic/claude-mythos-1#high")
     with pytest.raises(SeatError, match="not an anthropic"):

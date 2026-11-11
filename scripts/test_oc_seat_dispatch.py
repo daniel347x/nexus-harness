@@ -21,7 +21,8 @@ from oc_backend import SeatError
 from oc_sessions import socket_of
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
-CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max")
+CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max",
+               "fable52", "fable52-xhigh", "fable52-max")
 
 
 @pytest.fixture(autouse=True)
@@ -219,6 +220,14 @@ def test_a_claude_fresh_lead_seat_at_its_level(host):
     assert f"🚀 LEAD SEAT {sid}" in out
     run(oc_seat.start_dispatch, agent="opus5", socket="[ap:L2]", program="[ap:PROG]", variant="max")
     assert (host.launched["model"], host.launched["effort"]) == ("claude-opus-5", "max")
+
+
+def test_fable_52_runs_on_max_at_each_cast_level(host, opencode):
+    for agent, level in (("fable52", "high"), ("fable52-xhigh", "xhigh"), ("fable52-max", "max")):
+        sid, out = run(oc_seat.start_dispatch, agent=agent, socket=f"[ap:G{level}]", program="[ap:P]")
+        assert sid.startswith("cc-") and (host.launched["model"], host.launched["effort"]) == ("claude-fable-5-2", level)
+        assert host.launched["system_prompt"] == seat_prompt.compose_cast_worker_prompt(agent)["text"]
+    assert [m for m in host.methods() if m == "launch"] == ["launch"] * 3
 
 
 def test_fable_runs_on_max_and_the_switch_refuses_claude_only_files(host, opencode, monkeypatch):

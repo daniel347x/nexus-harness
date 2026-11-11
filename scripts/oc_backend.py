@@ -248,7 +248,7 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
 #   id=oc-backend@claude_launch_choice,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule (haiku/sonnet/opus/fable; Fable 5.1 runs on Max like Opus).,
+#   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule (haiku/sonnet/opus/fable; Fable 5.1 and 5.2 run on Max like Opus).,
 # ]
 def claude_launch_choice(agent: str | None = None, model: str | None = None, variant: str | None = None) -> dict:
     """{"model": host model name, "effort": level, "model_ref": "anthropic/…#level"} for a Claude launch.

@@ -2770,7 +2770,7 @@ never a saved view's or a Recent-roots card's, which have none) asks Claude to w
 (first, in the writer's purple) collapses each block to the topic and the one fact that places it, about a quarter of what it
 summarizes, a loose guide (nearly verbatim for a few sentences, a tenth for pages), since the item is one click away; **✍️ Full**
 (outlined) writes the blocks as they always were, every useful detail kept. Beside them, its chip names the model and thinking; ⚙ opens the two settings (Opus 5.5, Fable 5.1,
-Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
+Fable 5.2, Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
 `refine_note_writer_thinking`). The three fit one line on a 390 px phone. A tap reads the same context as the window's Refine (`note-context`: the conversation before
 the item, the item whole up to 32 KiB else head and tail, a little of what followed; a session's whole conversation; nothing
 is sent when the item or the session's conversation cannot be read) and posts it, with the note's current text as Dan's hint,

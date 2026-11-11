@@ -56,7 +56,8 @@ DEFAULT_BPT = (("opus", 2.8), ("fable", 2.8), ("ds41", 4.6), ("deepseek", 4.6), 
 # models list their own. Estimates for orientation.
 _W = 2.0 if PROXY_TTL == "1h" else 1.25
 RATES = {"opus55": (0.20, 4.0 * _W), "opus55-or": (0.20, 4.0 * _W), "fable51": (0.25, 10.0 * _W),
-         "fable51-or": (0.25, 10.0 * _W), "qwen3-max": (0.25, 2.50), "ds41-flash": (0.006, 0.30)}
+         "fable51-or": (0.25, 10.0 * _W), "fable52": (0.20, 8.0 * _W), "qwen3-max": (0.25, 2.50),
+         "ds41-flash": (0.006, 0.30)}
 # Render cache: byte counts of rendered items, keyed by the exact manifest line, kept CACHE_TTL_S. The daemon resolves
 # symbol names at ~0.9 s each (a 70-symbol render takes about a minute), so re-measuring an unchanged line (RECON's
 # render line when the conductor measures the full manifest) should cost nothing. --no-cache bypasses it.

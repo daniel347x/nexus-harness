@@ -50,6 +50,7 @@ const CONTEXT_PROFILE_DATA = [
   { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.60, "land_by": 0.65 },
   { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.60, "land_by": 0.65 },
   { "name": "Claude Fable 5.1", "match": "claude-fable-5[-.]1", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Fable 5.2", "match": "claude-fable-5[-.]2", "window": 1000000, "handoff": 0.60, "land_by": 0.65 },
   { "name": "Claude Haiku 5.5", "match": "claude-haiku-5[-.]5", "handoff": 0.60, "land_by": 0.65 },
   { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "handoff": 0.60, "land_by": 0.65 },
   { "name": "Gemini 3.8", "match": "gemini-3\\.8", "handoff": 0.60, "land_by": 0.65 },

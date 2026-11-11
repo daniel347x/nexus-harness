@@ -130,6 +130,21 @@ ignored folders such as a repository's ``tmp/`` for minutes). It lives in code, 
 so it arrives together with its envelope review: a running host keeps an older review list in memory and
 marks a launch carrying an unreviewed name uncollectable."""
 
+UNRECOGNIZED_MODEL_ENV = {
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000",
+    "DISABLE_COMPACT": "1",
+}
+"""A stopgap: the real 1M window for a model the installed Claude Code does not recognize.
+
+Claude Code 2.1.300 does not know ``claude-fable-5-2``: it runs it by its full id and applies and reads back
+every effort level, but assumes a 200K window and refuses a turn past it ("Prompt is too long") before any
+API call. It honours ``CLAUDE_CODE_MAX_CONTEXT_TOKENS`` only for a model it does not recognize, and for a
+``claude-*`` id only with ``DISABLE_COMPACT=1``; recognized models keep their own windows, compaction is
+already off (``autoCompactEnabled``/``DISABLE_AUTO_COMPACT``) and nothing sends ``/compact``, and neither
+variable changes a request byte. Applied as :data:`FORCED_LAUNCH_ENV` is (a fresh launch's profile; a
+resume's or fork's child environment, where the stored profile is silent). It can go once the installed
+Claude Code recognizes every model the host launches."""
+
 FORCED_PROFILE_SETTINGS = {
     "cleanupPeriodDays": 3650,
 }
@@ -384,6 +399,8 @@ ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
     # The Manager's pinned-off native fork subagent: '0' removes a feature, it starts no hidden work.
     *MANAGER_REQUEST_ENV,
     *FORCED_LAUNCH_ENV,
+    # The window of a model Claude Code does not recognize, and compaction off (already off): no hidden work.
+    *UNRECOGNIZED_MODEL_ENV,
     *ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV,
 })
 """Environment names the envelope has reviewed: deadlines, gates and display, not features."""
@@ -859,7 +876,8 @@ _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+\-\[\]]{0,127}")
 
 MAX_MODEL_FAMILIES = ('haiku', 'sonnet', 'opus', 'fable')
 """Claude Code's family aliases on Dan's Max subscription (2.1.299 offers `fable` → claude-fable-5-1, effort
-low..max); an explicit name must be `claude-‹family›-N…`."""
+low..max); an explicit name must be `claude-‹family›-N…`. A newer release the CLI does not know yet (2.1.300 and
+claude-fable-5-2) runs by its full id, never by the alias: see :data:`UNRECOGNIZED_MODEL_ENV`."""
 
 
 def _validated_model(model: str) -> str:
@@ -908,7 +926,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration. A Manager gets MANAGER_REQUEST_ENV; a fork of a Manager (and its resumes) carries the base's stored agents.json and recorded request env byte-identically.,
+#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration. Every launch carries UNRECOGNIZED_MODEL_ENV (the 1M window of a model Claude Code does not know yet) where the profile is silent. A Manager gets MANAGER_REQUEST_ENV; a fork of a Manager (and its resumes) carries the base's stored agents.json and recorded request env byte-identically.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -963,8 +981,8 @@ def build_launch(
       maintained profile plus the forced collector gates and retention on a fresh launch; the
       stored profile byte-identical on a resume.
 
-    A fresh launch materializes :data:`FORCED_LAUNCH_ENV` and :data:`FORCED_PROFILE_SETTINGS` in
-    the generated profile where the maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
+    A fresh launch materializes :data:`FORCED_LAUNCH_ENV`, :data:`UNRECOGNIZED_MODEL_ENV` and
+    :data:`FORCED_PROFILE_SETTINGS` in the generated profile where the maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
     exactly and writes ``mcp.json`` as the stored bytes with only the
     ``mcpServers.workflowy.url`` span migrated to the endpoint resolved now
     (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
@@ -1015,7 +1033,7 @@ def build_launch(
                             warnings=profile_warnings)
     for name, value in profile["env"].items():
         child_env[name] = value
-    for name, value in FORCED_LAUNCH_ENV.items():
+    for name, value in {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV}.items():
         if name not in profile["env"]:
             # The settings env block outranks the child environment: inject the gate only while
             # the profile is silent about it. A deliberate profile value (e.g. DISABLE_CRON=0)
@@ -1038,7 +1056,7 @@ def build_launch(
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
         profile = {**FORCED_PROFILE_SETTINGS, **profile,
-                   "env": {**FORCED_LAUNCH_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
+                   "env": {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
         resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
         previous_url = None
         mcp_bytes = None  # built from the resolved endpoint below

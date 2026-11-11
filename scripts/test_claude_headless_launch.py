@@ -553,7 +553,8 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
 
     result = build(tmp_path)
     applied = {**launch.FORCED_PROFILE_SETTINGS, **json.loads(json.dumps(profile))}
-    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **launch.FORCED_PROFILE_ENV}
+    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **launch.UNRECOGNIZED_MODEL_ENV,
+                      **launch.FORCED_PROFILE_ENV}
     assert applied["cleanupPeriodDays"] >= 3650   # Claude Code's 30-day transcript sweep never applies
     assert result["profile"] == applied
     assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8")) == applied
@@ -564,6 +565,20 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
     for name, value in launch.FORCED_LAUNCH_ENV.items():
         assert result["profile"]["env"][name] == value
         assert result["env"][name] == value
+
+
+def test_every_launch_gives_an_unrecognized_model_its_real_window_and_stays_collectable(tmp_path):
+    # Claude Code 2.1.300 assumes 200K for claude-fable-5-2 and refuses a longer turn; these two
+    # variables give it its 1M (recognized models keep their own windows). A reviewed stopgap.
+    assert launch.UNRECOGNIZED_MODEL_ENV == {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000", "DISABLE_COMPACT": "1"}
+    assert set(launch.UNRECOGNIZED_MODEL_ENV) <= launch.ENVELOPE_REVIEWED_PROFILE_ENV
+    result = build(tmp_path, model="claude-fable-5-2", effort="xhigh")
+    written = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    for name, value in launch.UNRECOGNIZED_MODEL_ENV.items():
+        assert result["env"][name] == value and written["env"][name] == value
+    assert pair(result["argv"], "--model") == "claude-fable-5-2" and pair(result["argv"], "--effort") == "xhigh"
+    envelope = result["safe"]["collector_envelope"]
+    assert envelope["eligible"] is True and envelope["reasons"] == []
 
 
 DRIFT_CASES = {
@@ -736,7 +751,7 @@ def test_valid_models_and_efforts_are_accepted(tmp_path):
     for effort in launch.EFFORT_LEVELS:
         assert pair(build(tmp_path, effort=effort)["argv"], "--effort") == effort
     for model in ("haiku", "sonnet", "opus", "fable", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1",
-                  "claude-fable-5"):
+                  "claude-fable-5-2", "claude-fable-5"):
         assert pair(build(tmp_path, model=model)["argv"], "--model") == model
     for model in ('gpt-6', 'fables', 'claude-fable', 'claude-opus-5-5[1m]', 'default'):
         with pytest.raises(ValueError, match='unqualified'):
@@ -1218,8 +1233,12 @@ def test_resume_injects_the_collector_gates_without_rewriting_stored_settings(
         stored["env"].pop(name, None)
     (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
                                        encoding="utf-8")
+    for name in launch.UNRECOGNIZED_MODEL_ENV:
+        stored["env"].pop(name, None)
+    (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
+                                       encoding="utf-8")
     resumed = build(new, role="Manager", resume=True, snapshot_source=str(old))
-    for name, value in launch.FORCED_LAUNCH_ENV.items():
+    for name, value in {**launch.FORCED_LAUNCH_ENV, **launch.UNRECOGNIZED_MODEL_ENV}.items():
         assert resumed["env"][name] == value
         assert name not in json.loads(
             (new / "settings.json").read_text(encoding="utf-8"))["env"]

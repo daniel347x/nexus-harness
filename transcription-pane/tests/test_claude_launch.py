@@ -642,6 +642,7 @@ class LaunchRoutes(unittest.TestCase):
         status, defaults = self.request('/api/claude/launch-defaults')
         self.assertEqual(status, 200, defaults)
         self.assertEqual((defaults['model'], defaults['effort']), ('claude-opus-5-5', 'xhigh'))
+        self.assertLess(defaults['models'].index('claude-fable-5-1'), defaults['models'].index('claude-fable-5-2'))
         self.assertTrue(defaults['name'].startswith('Manager-Session-'))
         status, body = self.request('/api/claude/launch-manager', 'POST', self.body())
         self.assertEqual(status, 200, body)

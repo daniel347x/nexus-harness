@@ -96,6 +96,7 @@ class Costs(unittest.TestCase):
         self.assertIn(f"${100_000 * w / 1e6:.2f}", line)   # warm-up at the proxy TTL's write rate ($5/M at 5m, $8/M at 1h)
         self.assertIn(w, (5.0, 8.0))
         self.assertIn("no rate table", M.cost_line(1, "mystery"))
+        self.assertEqual(M.RATES["fable52"], (0.20, 8.0 * M._W))            # Fable 5.2: $0.20 read, $8 base input
 
 
 class Framing(unittest.TestCase):

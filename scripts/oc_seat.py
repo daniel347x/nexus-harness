@@ -45,7 +45,8 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              identifies (restricted programs carrying rule:no_chinese at
                                                              present, because no Chinese model may run there).
                                                              A Claude agent (quick-opus55-‹level›,
-                                                             quick-fable51-‹level›, quick-haiku55-‹level›)
+                                                             quick-fable51-‹level›, quick-fable52-‹level›,
+                                                             quick-haiku55-‹level›)
                                                              starts a Claude Code session on Dan's Max subscription
                                                               instead: CLAUDE SEATS below. Its first message names every
                                                               --map (repeatable; several values or comma lists), else the
@@ -3911,7 +3912,8 @@ def main() -> int:
                        "worker (a quick program's socket route [ap:XUWU84]); with "
                        "--fork-self: either runtime's Manager forking itself")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41go-flash · quick-ds41-flash on OpenCode; "
-                   "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) · quick-haiku55-‹level› "
+                   "quick-opus55-‹level› · quick-fable51-‹level› · quick-fable52-‹level› (medium|high|xhigh|max; Fable 5.2: xhigh, "
+                   "not max, per Anthropic) · quick-haiku55-‹level› "
                    "(low|medium|high|xhigh|max) on Claude Code, Dan's Max subscription; a quick helper defaults to "
                    "quick-ds41go-flash (OpenCode Go; quick-ds41-flash on OpenRouter its fallback) in every program, "
                    "quick job, fork, forklift and Manager-direct job, and to "
@@ -3964,7 +3966,7 @@ def main() -> int:
                        "on Max (cc-…), every other on OpenCode (ses_…). How a Conductor starts every program worker: "
                        "never the subagent tool")
     d.add_argument("--agent", required=True, help="the cast agent (CAST [ap:DDXU5A]), at its row's thinking level "
-                   "(opus55*, opus5 and fable51* run on Claude Code on Max; every other on OpenCode)")
+                   "(opus55*, opus5, fable51* and fable52* run on Claude Code on Max; every other on OpenCode)")
     d.add_argument("--socket", required=True, help="the socket whose dispatch this worker reads")
     d.add_argument("--program", required=True, help="the program root (stamped on the session; names its Conductor)")
     d.add_argument("--lead", action="store_true", help="a LEAD SEAT started fresh: its dispatch names its seat clause "

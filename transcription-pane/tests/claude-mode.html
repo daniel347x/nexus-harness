@@ -85,9 +85,9 @@
     check('New Manager is visible at the top of the session list in Claude mode, its form closed',!he('claude-new-manager-row').hidden&&he('claude-new-manager').getBoundingClientRect().width>0&&
       he('claude-new-manager').getBoundingClientRect().top<he('sessions-list').getBoundingClientRect().top&&he('claude-new-manager-form').hidden&&!el('claude-new-manager'));
     he('claude-new-manager').click();await sleep(60);
-    check('New Manager opens its inline form with the suggested name and free model entry, suggestions included (Fable 5.1 among them)',!he('claude-new-manager-form').hidden&&he('claude-new-name').value==='Manager-Session-185'&&
+    check('New Manager opens its inline form with the suggested name and free model entry, suggestions included (Fable 5.1 and Fable 5.2 among them)',!he('claude-new-manager-form').hidden&&he('claude-new-name').value==='Manager-Session-185'&&
       he('claude-new-model').tagName==='INPUT'&&he('claude-new-model').value==='claude-opus-5-5'&&
-      !!he('claude-new-models').querySelector('option[value="claude-fable-5-1"]')&&he('claude-new-effort').value==='xhigh'&&he('claude-new-status').textContent.includes('its first message goes out when it is ready')&&
+      !!he('claude-new-models').querySelector('option[value="claude-fable-5-1"]')&&!!he('claude-new-models').querySelector('option[value="claude-fable-5-2"]')&&he('claude-new-effort').value==='xhigh'&&he('claude-new-status').textContent.includes('its first message goes out when it is ready')&&
       he('claude-first-manager').value==='Hello, Manager-Session-{N}.');
     he('claude-new-effort').value='high';he('claude-new-effort').dispatchEvent(new hw.Event('change'));
     he('claude-new-cancel').click();he('claude-new-manager').click();await sleep(60);

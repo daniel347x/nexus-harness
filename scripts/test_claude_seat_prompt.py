@@ -9,7 +9,8 @@ from claude_headless import seat_prompt as sp
 from claude_headless.context import RUNTIME
 
 CLAUDE_QUICK = ("quick-opus55-medium", "quick-opus55-high", "quick-opus55-xhigh", "quick-opus55-max",
-                "quick-fable51-medium", "quick-fable51-high", "quick-fable51-xhigh", "quick-fable51-max")
+                "quick-fable51-medium", "quick-fable51-high", "quick-fable51-xhigh", "quick-fable51-max",
+                "quick-fable52-medium", "quick-fable52-high", "quick-fable52-xhigh", "quick-fable52-max")
 
 
 def undo(text: str, overrides) -> str:

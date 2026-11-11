@@ -489,7 +489,7 @@
         sidebarOnly?'A Claude Code session: Read › opens its conversation in Chat (read-only)':'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
-    // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-1 → Fable 5.1,
+    // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-2 → Fable 5.2,
     // claude-3-5-sonnet-20241022 → Sonnet 3.5. Any other id is shown exactly as recorded.
     function modelName(id) {
       if(typeof id!=='string' || !id)return null;

@@ -1618,7 +1618,7 @@ const modelLabel=(f,n)=>f.api.state.rows.get('r'+n).model;
 test('Dan: each Claude block names the model and thinking level recorded on it, a mid-conversation switch included; You blocks and unrecorded facts show nothing',async()=>{
   const you={recordRef:'r1',uuid:'uuid1',kind:'user',status:'stored',text:'hello',calls:[],time:1792000001};
   const f=fixture(()=>page([you,{...tool(2,'stored'),model:'claude-opus-5-5',effort:'high'},said(3,'claude-opus-5-5','high'),
-    said(4,'claude-fable-5-1','medium'),said(5,'claude-opus-5-5',null),said(6,null,null),said(7,'claude-3-5-sonnet-20241022','low'),said(8,'limits-local-fixture','low')]));
+    said(4,'claude-fable-5-1','medium'),said(5,'claude-opus-5-5',null),said(6,null,null),said(7,'claude-3-5-sonnet-20241022','low'),said(8,'limits-local-fixture','low'),said(9,'claude-fable-5-2','xhigh')]));
   await f.api.browse(host);
   assert.equal(modelLabel(f,1).textContent,'');                                   // You: nothing
   assert.equal(modelLabel(f,2).textContent,'(Opus 5.5 · high)');                   // Claude · tools
@@ -1627,6 +1627,7 @@ test('Dan: each Claude block names the model and thinking level recorded on it, 
   assert.equal(modelLabel(f,6).textContent,'');                                    // no model recorded: nothing at all
   assert.equal(modelLabel(f,7).textContent,'(Sonnet 3.5 · low)');
   assert.equal(modelLabel(f,8).textContent,'(limits-local-fixture · low)');        // an unknown id is shown exactly as recorded
+  assert.equal(modelLabel(f,9).textContent,'(Fable 5.2 · xhigh)');
   const row=f.api.state.rows.get('r3'),label=row.label.children;
   assert.match(row.role.textContent,/^Claude/);assert.equal(label[0],row.role);assert.equal(label[1],row.model);assert.equal(row.model.className,'event-model'); // right after the role
   assert.match(row.model.title,/Recorded on this message: claude-opus-5-5 · thinking high/);

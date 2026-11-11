@@ -166,16 +166,17 @@ def test_model_and_variant_overrides_and_conflicts(host):
     assert [m for m, _ in host.calls].count("launch") == 2
 
 
+@pytest.mark.parametrize("version", ["51", "52"])
 @pytest.mark.parametrize("level", ["medium", "high", "xhigh", "max"])
-def test_a_fable_quick_worker_runs_on_claude_code_at_its_level(host, monkeypatch, level):
+def test_a_fable_quick_worker_runs_on_claude_code_at_its_level(host, monkeypatch, level, version):
     no_opencode_resolver(monkeypatch)
-    agent = f"quick-fable51-{level}"
+    agent, model = f"quick-fable{version}-{level}", f"claude-fable-5-{version[1]}"
     sid, out = run(oc_seat.start_quick, agent=agent, socket="[ap:JOB]", program="[ap:ROOT]")
     p = host.launched
     assert sid.startswith("cc-") and (p["role"], p["cwd"], p["model"], p["effort"], p["agent"]) == (
-        "worker", oc_seat.QUICK_DIR, "claude-fable-5-1", level, agent)
+        "worker", oc_seat.QUICK_DIR, model, level, agent)
     assert p["system_prompt"] == seat_prompt.compose_quick_worker_prompt(agent)["text"]
-    assert f"⚡ QUICK WORKER {sid} · {agent} (anthropic/claude-fable-5-1#{level} · Claude Code on Max)" in out
+    assert f"⚡ QUICK WORKER {sid} · {agent} (anthropic/{model}#{level} · Claude Code on Max)" in out
 
 
 def test_claude_helper_under_a_claude_worker_inherits_its_program(host, monkeypatch):
@@ -406,6 +407,8 @@ def test_claude_only_agent_files_are_marked_and_never_installed():
     claude_only = {p.stem for p in opencode_server.claude_only_agent_files()}
     assert {"quick-opus55-medium", "quick-opus55-high", "quick-opus55-xhigh", "quick-opus55-max"} <= claude_only
     assert {"quick-fable51-medium", "quick-fable51-high", "quick-fable51-xhigh", "quick-fable51-max"} <= claude_only
+    assert {"quick-fable52-medium", "quick-fable52-high", "quick-fable52-xhigh", "quick-fable52-max",
+            "fable52", "fable52-xhigh", "fable52-max"} <= claude_only
     assert not claude_only & set(opencode_server.repo_agents())
     for name in claude_only:
         assert oc_backend.backend_for(name) == "claude"
