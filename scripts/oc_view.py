@@ -52,6 +52,10 @@ Usage:
     oc.sh view "[ap:PROG]" -v --no-chinese         # no Chinese-provider model anywhere in the build (OC_VIEW_NO_CHINESE=1):
                                                  #   Grok gathers, a Grok refusal falls back to Haiku, never GLM; automatic
                                                  #   for company-facing programs (e.g. programs carrying rule:no_chinese)
+    oc.sh view --find "the program about …"      # find a program, live, trimmed or archived: zero, one or a few
+                                                 #   matches with the commands to look closer (oc_view_find; '-' reads
+                                                 #   the question from stdin; --find-agent AGENT, default quick-ds41go-flash;
+                                                 #   --since narrows; waits --wait, default 540 s)
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -1476,11 +1480,44 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     return 0 if status_ok else 2
 
 
+FIND_FLAGS = {"--find", "--find-agent", "--since", "--wait", "--wait-on", "--refresh", "--no-chinese"}
+
+
+def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str], finds: list[str]) -> None:
+    """--find QUESTION, or --wait-on find-…: the program search (oc_view_find.run_find), beside its own flags only."""
+    if finds and len(finds) != len(args.wait_on or []):
+        ap.error("--wait-on mixes program searches (find-…) and boom builds: wait on each separately")
+    if finds and args.find is not None:
+        ap.error("--wait-on resumes an earlier search's wait: give no new --find question")
+    stray = [arg.split("=", 1)[0] for arg in argv if arg.startswith("-") and arg != "-" and arg != args.find
+             and arg.split("=", 1)[0] not in FIND_FLAGS]
+    if stray:
+        ap.error(f"{stray[0]} does not combine with --find; it takes only " + ", ".join(sorted(FIND_FLAGS - {'--find'})))
+    if args.program:
+        ap.error("--find takes one question: quote it, or pass - and give it on stdin (a quoted heredoc)")
+    if args.wait is not None and args.wait < 0:
+        ap.error("--wait expects a nonnegative number of seconds")
+    if args.since:
+        from oc_view_now import window_seconds
+        try:
+            window_seconds(args.since)
+        except ValueError as error:
+            ap.error(str(error))
+    if args.find is not None:
+        from oc_view_cache import normalize_hint
+        question = sys.stdin.read() if args.find == "-" else args.find
+        args.find = normalize_hint(question)
+        if not (args.find or "").strip():
+            ap.error("--find needs a question: what Dan remembers about the program")
+    from oc_view_find import run_find
+    sys.exit(run_find(args))
+
+
 # @beacon[
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --standalone (an agent's question kept out of Dan's follow-up thread), --research (dig now; implies verbose; no-summary wins), --research-agent, --no-chinese (no Chinese-provider model anywhere in the build), --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag and no-Chinese rule, never resent); named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --standalone (an agent's question kept out of Dan's follow-up thread), --research (dig now; implies verbose; no-summary wins), --research-agent, --no-chinese (no Chinese-provider model anywhere in the build), --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag and no-Chinese rule, never resent); --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account/research options without changing classic selectors."""
@@ -1514,6 +1551,16 @@ def main(argv: list[str] | None = None) -> None:
                     help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL})")
+    ap.add_argument("--find", metavar="QUESTION", default=None,
+                    help="find a program (full or quick; live, trimmed or archived) from Dan's description: zero, one or "
+                         "a few matches, each a NOW-like row with the commands to look closer; '-' reads the question "
+                         "from stdin; a finder seat reads an index of every program and digs only when it must; waits "
+                         "--wait seconds (default 540), else exit 2 with one --wait-on line; the same question within the "
+                         "hour shows its answer again (--refresh searches anew); --since narrows the index")
+    ap.add_argument("--find-agent", metavar="AGENT", default=None,
+                    help="--find: the finder, any registered quick agent (default: OC_VIEW_FIND_AGENT, else "
+                         "quick-ds41go-flash, DeepSeek on OpenCode Go; a frontier one, e.g. quick-opus55-high); an "
+                         "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
                        help="a question (or focus) for the account: one cached account per program x question, always a fresh build; a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v/--research; no effect without a summary")
@@ -1555,6 +1602,11 @@ def main(argv: list[str] | None = None) -> None:
                  "may leave a marker AP for seat wait --socket. --research also publishes a byte-exact answer AP. Failed/quota-refused keys wait one hour "
                  "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account.")
     args = ap.parse_args(argv)
+    finds = [run_id for run_id in args.wait_on or [] if str(run_id).startswith("find-")]
+    if args.find is not None or finds:
+        route_find(ap, args, argv, finds)
+    if args.find_agent is not None:
+        ap.error("--find-agent belongs to --find")
     if args.research:
         args.verbose = True
     if args.hint_file is not None:
