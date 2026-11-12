@@ -1,7 +1,7 @@
 """Published token-class prices; GLM credits are exact arithmetic, dollars are proxies."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import time
@@ -30,15 +30,73 @@ LIST_PRICES = {
 }
 
 
+# The peak clocks, one table beside the prices: the hours each pool bills double.
+# `windows` are (start_hour, end_hour) pairs in the clock's own zone, weekdays only,
+# the same schedule `price_calls` applies per call. `peak_clock` turns a pool's row
+# into the reading-level `peak` object (usage_db_quota.peak_for_reading maps pools to rows).
+PEAK_CLOCKS = {
+    "zai": {"tz": SINGAPORE, "windows": ((14, 18),), "multiplier": 2,
+            "label": "weekdays 14:00-18:00 Asia/Singapore"},
+    "opencode-go": {"tz": timezone.utc, "windows": ((1, 4), (6, 10)), "multiplier": 2,
+                    "label": "weekdays 01:00-04:00 and 06:00-10:00 UTC"},
+}
+
+
+def _clock_local(clock, stamp):
+    return datetime.fromtimestamp(stamp, clock["tz"])
+
+
+def _hour_in(local, windows):
+    return any(start <= local.hour < end for start, end in windows)
+
+
 def is_peak(stamp):
-    local = datetime.fromtimestamp(stamp, SINGAPORE)
-    return int(local.weekday() < 5 and 14 <= local.hour < 18)
+    local = _clock_local(PEAK_CLOCKS["zai"], stamp)
+    return int(local.weekday() < 5 and _hour_in(local, PEAK_CLOCKS["zai"]["windows"]))
 
 
 def is_go_peak(stamp):
     """DeepSeek's peak on OpenCode Go: 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday."""
-    utc = datetime.fromtimestamp(stamp, timezone.utc)
-    return utc.weekday() < 5 and (1 <= utc.hour < 4 or 6 <= utc.hour < 10)
+    utc = _clock_local(PEAK_CLOCKS["opencode-go"], stamp)
+    return utc.weekday() < 5 and _hour_in(utc, PEAK_CLOCKS["opencode-go"]["windows"])
+
+
+# @beacon[
+#   id=usage-db-prices@peak_clock,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads the one peak-clock table (z.ai Singapore weekday afternoons, OpenCode Go's DeepSeek UTC early mornings and mornings, both x2) into a reading-level {now, next_start, next_end, multiplier}: the window containing now when in peak, else the next one to open, searched two weeks ahead.,
+# ]
+def peak_clock(provider, now=None):
+    """The pool's peak schedule around `now`: in-peak flag plus the current-or-next window's bounds, or None."""
+    clock = PEAK_CLOCKS.get(provider)
+    if clock is None:
+        return None
+    stamp = time.time() if now is None else now
+    local = _clock_local(clock, stamp)
+    windows = clock["windows"]
+
+    def weekday(day):
+        return (local + timedelta(days=day)).weekday() < 5
+
+    def at(day, hour):
+        return (local + timedelta(days=day)).replace(hour=hour, minute=0, second=0, microsecond=0)
+
+    current = next(((start, end) for start, end in windows
+                    if weekday(0) and start <= local.hour < end), None)
+    if current is not None:
+        following = next((at(day, start) for day in range(0, 15) for start, _ in windows
+                          if weekday(day) and at(day, start) >= at(0, current[1])), None)
+        if following is None:
+            return None
+        return {"now": True, "next_start": following.timestamp(), "next_end": at(0, current[1]).timestamp(),
+                "multiplier": clock["multiplier"]}
+    upcoming = next(((at(day, start), at(day, end)) for day in range(0, 15) for start, end in windows
+                     if weekday(day) and at(day, start).timestamp() > stamp), None)
+    if upcoming is None:
+        return None
+    return {"now": False, "next_start": upcoming[0].timestamp(), "next_end": upcoming[1].timestamp(),
+            "multiplier": clock["multiplier"]}
 
 
 def glm_cost(row, model="glm-5.3-flash", peak=True):

@@ -23,12 +23,13 @@ SCHEMA = ROOT / "config/subscriptions.schema.json"
 
 
 @pytest.fixture(autouse=True)
-def no_native_or_network(monkeypatch):
+def no_native_or_network(monkeypatch, tmp_path):
     """Every test supplies its own public integration/enrolment data; nothing live is read."""
     monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
     monkeypatch.setattr(claude_native, "account_labels", lambda: [])
     monkeypatch.setattr(claude_native, "selected_account", lambda: {"label": "home", "epoch": 1, "identity": "native"})
     monkeypatch.setattr(chatgpt_accounts, "load_registry", lambda: {})
+    monkeypatch.setenv("OC_USAGE_DB", str(tmp_path / "absent-usage.sqlite"))  # pace reads no real database
 
 
 def make_account(provider="kimi", label="main", **changes):

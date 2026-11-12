@@ -19,6 +19,7 @@ def empty_subscription_registry(monkeypatch, tmp_path):
     registry = subs.Registry([], "compat", str(tmp_path / "absent-subscriptions.json"), None, [])
     monkeypatch.setattr(subs, "_current_registry", lambda path=None, ctx=None: registry)
     monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+    monkeypatch.setenv("OC_USAGE_DB", str(tmp_path / "absent-usage.sqlite"))  # pace reads no real database
 
 
 CLAUDE_PAYLOAD = {

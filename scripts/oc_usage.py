@@ -1566,6 +1566,20 @@ def _preload_active_api_readings(registry, readings: dict[str, dict], raw_readin
             raw_readings[item.id] = raw
 
 
+def _pace_lines(reading: dict) -> list[str]:
+    """One pace line per window of a normalized reading, for the raw Claude/ChatGPT blocks that render
+    their own lines; the pace itself is computed on the normalized reading, never in a legacy renderer."""
+    lines = []
+    for window in reading.get("windows") or []:
+        pace = window.get("pace") if isinstance(window, dict) else None
+        if not isinstance(pace, dict):
+            continue
+        text = oc_usage_api.pace_line(window)
+        if text:
+            lines.append(f"   pace {window.get('label') or window.get('id')}: {text}")
+    return lines
+
+
 def _render_subscription_blocks(readings: list[dict], raw_readings: dict[str, dict],
                                 claude_frames: dict[str, str | None] | None = None,
                                 fallback_api: dict[str, dict] | None = None,
@@ -1593,11 +1607,13 @@ def _render_subscription_blocks(readings: list[dict], raw_readings: dict[str, di
                 block = render(raw, None, frames.get(reading["id"]))
                 if block and reading["account"].get("active") is True:
                     block[0] += " · selected for new work"
-                lines.extend(block)
             elif provider == "chatgpt":
-                lines.extend(render_chatgpt(raw))
+                block = render_chatgpt(raw)
             else:
-                lines.extend(oc_usage_api.PROVIDERS[provider]["render"](reading))
+                block = oc_usage_api.PROVIDERS[provider]["render"](reading)
+            lines.extend(block)
+            if provider in ("claude", "chatgpt"):
+                lines.extend(_pace_lines(reading))
     return lines
 
 

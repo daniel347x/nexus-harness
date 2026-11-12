@@ -1192,6 +1192,14 @@ def _read_usage_account(item: Account, options: ReadOptions, ctx: Context, raw: 
                           item)
     reading["account"]["active"] = active
     reading["capabilities"] = adapter.capabilities(item, raw)
+    try:
+        from usage_db_quota import attach_pace
+        attach_pace(reading)  # pace per window/balance and the peak clock; additive, None without the database
+    except Exception:  # noqa: BLE001 - a reading never fails for lack of pace
+        for window in reading.get("windows") or []:
+            if isinstance(window, dict):
+                window.setdefault("pace", None)
+        reading.setdefault("peak", None)
     return reading
 
 

@@ -453,3 +453,74 @@ def fmt_money(value: Any, currency: str | None = None) -> str:
     prefix = "$" if not currency or currency == "$" else currency + " "
     sign = "-" if value < 0 else ""
     return sign + prefix + f"{abs(value):,.2f}"
+
+
+def _best_of(rates: Any, keys: tuple[str, ...]) -> tuple[str, Any] | None:
+    if not isinstance(rates, dict):
+        return None
+    for key in keys:
+        value = rates.get(key)
+        if isinstance(value, dict) and isinstance(value.get("rate"), (int, float)):
+            return key, value
+    return None
+
+
+def pace_line(window: dict) -> str | None:
+    """A window's pace as one human fragment: 'line 0.78/h · burn 0.79/h (24 h) · lands near 86%';
+    None when the window carries no pace. The projection prefers the 24-hour trend, the burn names
+    the span it was measured over."""
+    pace = window.get("pace") if isinstance(window, dict) else None
+    if not isinstance(pace, dict):
+        return None
+    unit = str(window.get("unit") or "percent")
+    unit_text = {"percent": "", "credits": " credits", "usd": "$", "tokens": " tok",
+                 "requests": " req"}.get(unit, " " + unit)
+    parts = []
+    line = pace.get("line_per_hour")
+    if isinstance(line, (int, float)) and math.isfinite(line):
+        parts.append(f"line {fmt_count(line)}{unit_text}/h")
+    burn = _best_of(pace.get("burn_per_hour"), ("h24", "h6", "h1"))
+    if burn is not None:
+        parts.append(f"burn {fmt_count(burn[1]['rate'])}{unit_text}/h ({fmt_count(burn[1]['measured_over_hours'])} h)")
+    projections = pace.get("projected_percent_at_reset")
+    projection = next((projections[key] for key in ("h24", "h6", "h1")
+                       if isinstance(projections, dict) and isinstance(projections.get(key), (int, float))), None)
+    if projection is not None:
+        parts.append(f"lands near {projection:.0f}%")
+    if not parts:
+        return None
+    text = " · ".join(parts)
+    if pace.get("estimated"):
+        text += " · estimated"
+    return text
+
+
+def balance_pace_line(balance: dict) -> str | None:
+    """A balance's pace as one human fragment: 'burn $1.55/day (1 d) · $10.84/day (7 d)'; None when absent."""
+    pace = balance.get("pace") if isinstance(balance, dict) else None
+    if not isinstance(pace, dict):
+        return None
+    parts = []
+    for key, label in (("d1", "1 d"), ("d7", "7 d")):
+        burn = (pace.get("burn_per_day") or {}).get(key) if isinstance(pace.get("burn_per_day"), dict) else None
+        if isinstance(burn, dict) and isinstance(burn.get("rate"), (int, float)):
+            parts.append(f"{fmt_money(burn['rate'])}/day ({label})")
+    if not parts:
+        return None
+    text = "burn " + " · ".join(parts)
+    if pace.get("estimated"):
+        text += " · estimated"
+    return text
+
+
+def peak_note(reading: dict) -> str:
+    """A title-line note for the reading's peak clock: in peak until its end, or when the next opens."""
+    peak = reading.get("peak")
+    if not isinstance(peak, dict) or not isinstance(peak.get("multiplier"), (int, float)):
+        return ""
+    from oc_usage import when
+    if peak.get("now") is True:
+        return f"  · ⏰ ×{peak['multiplier']:g} peak until {when(peak.get('next_end'))}"
+    if isinstance(peak.get("next_start"), (int, float)):
+        return f"  · ⏰ ×{peak['multiplier']:g} peak from {when(peak['next_start'])}"
+    return ""

@@ -4,6 +4,7 @@
     oc.sh usage_db build --since 48h
     oc.sh usage_db report --since 48h --program '[ap:ZN65YR]'
     oc.sh usage_db report --role implementer --model glm --hours-per-week 40
+    oc.sh usage_db pace [--aim 85]              # line, burn, projection and peak clock per window
     oc.sh usage_db speed --since 14d                   # tokens a second by model and context band
     oc.sh usage_db speed --running                     # last-hour seats, flagged against their model's median
     oc.sh usage_db rates --since 14d --json
@@ -136,6 +137,67 @@ def backup(db, source, dest_dir, keep_days=14):
 
 
 UNIT_DIR = Path.home() / ".config/systemd/user"
+
+
+def _rate_text(value):
+    text = f"{value:,.2f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _clock_text(stamp):
+    if not isinstance(stamp, (int, float)) or stamp <= 0:
+        return "?"
+    local = datetime.fromtimestamp(stamp).astimezone()
+    return local.strftime("%a %H:%M") if stamp - time.time() < 3 * 86400 else local.strftime("%a %d %b %H:%M")
+
+
+def render_pace(rows):
+    """One line per window and balance: identity, now, line, burn, projection, state, peak clock."""
+    lines = []
+    for row in rows:
+        pace = row.get("pace") if isinstance(row.get("pace"), dict) else {}
+        unit = str(row.get("unit") or "percent")
+        unit_text = {"percent": "", "credits": " credits", "usd": "$", "tokens": " tok",
+                     "requests": " req"}.get(unit, " " + unit)
+        parts = []
+        line = pace.get("line_per_hour")
+        if isinstance(line, (int, float)):
+            parts.append(f"line {_rate_text(line)}{unit_text}/h")
+        if row.get("kind") == "balance":
+            burns = pace.get("burn_per_day") or {}
+            for key, label in (("d1", "1 d"), ("d7", "7 d")):
+                burn = burns.get(key)
+                if isinstance(burn, dict) and isinstance(burn.get("rate"), (int, float)):
+                    parts.append(f"burn ${abs(burn['rate']):,.2f}/day ({label})" +
+                                 ("" if burn["rate"] >= 0 else " (net top-up)"))
+        else:
+            burns = pace.get("burn_per_hour") or {}
+            burn = burns.get("h24") or burns.get("h6") or burns.get("h1")
+            if isinstance(burn, dict) and isinstance(burn.get("rate"), (int, float)):
+                parts.append(f"burn {_rate_text(burn['rate'])}{unit_text}/h ({_rate_text(burn['measured_over_hours'])} h)")
+        projections = pace.get("projected_percent_at_reset") or {}
+        projection = next((projections[key] for key in ("h24", "h6", "h1")
+                           if isinstance(projections.get(key), (int, float))), None)
+        if projection is not None:
+            parts.append(f"lands near {projection:.0f}%")
+        now_value = row.get("used_percent")
+        now_text = "?" if now_value is None else f"{now_value:.4g}%"
+        if row.get("kind") == "balance":
+            remaining = row.get("remaining")
+            now_text = "?" if remaining is None else f"${remaining:,.2f} left"
+        peak = row.get("peak")
+        peak_text = ""
+        if isinstance(peak, dict) and isinstance(peak.get("multiplier"), (int, float)):
+            if peak.get("now") is True:
+                peak_text = f"  · ⏰ x{peak['multiplier']:g} peak until {_clock_text(peak.get('next_end'))}"
+            elif isinstance(peak.get("next_start"), (int, float)):
+                peak_text = f"  · ⏰ x{peak['multiplier']:g} peak from {_clock_text(peak['next_start'])}"
+        estimated = "  · estimated" if pace.get("estimated") else ""
+        detail = " · ".join(parts) if parts else "no pace yet"
+        lines.append(f"{row['provider']:<11}{row['account']:>10}  {row['window']:<18}{now_text:>10}  {detail}{peak_text}{estimated}")
+    return "\n".join(lines)
+
+
 TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, start timeout seconds)
     "usage-db-sample": ("one quota reading of every subscription", "usage_db sample",
                         "OnBootSec=3min\nOnUnitActiveSec=5min\nAccuracySec=30s", 240),
@@ -189,7 +251,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, sample, report, speed report and agent/seat/context-band rates surface plus phase stamp, SQL query, backup and timers; keeps the ledger outside git and exposes filters, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, sample, report, pace, speed report, agent/seat/context-band rates, phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -199,7 +261,7 @@ def main(argv=None):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
-    for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "speed"):
+    for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -209,6 +271,9 @@ def main(argv=None):
             command.add_argument("--until", help="exclusive ISO timestamp with timezone; default now")
         if name in ("build", "report"):
             command.add_argument("--program", help="program AP handle; build keeps the shared source ledger complete and report filters it")
+        if name == "pace":
+            command.add_argument("--aim", type=float, default=85.0,
+                                 help="the percent of each allotment the window should land on (default 85)")
         if name == "phases":
             command.add_argument("--since", help="duration or inclusive ISO timestamp; omit to stamp every loaded call")
             command.add_argument("--until", help="exclusive ISO timestamp with timezone; default no upper bound")
@@ -267,6 +332,16 @@ def main(argv=None):
                 result = stamp_phases(db, since, until)
                 if args.json:
                     print(json.dumps(result, indent=2))
+                return 0
+            if args.command == "pace":
+                from usage_db_quota import pace_report
+                if not 0 < args.aim <= 100:
+                    parser.error("--aim is a percent between 0 and 100")
+                rows = pace_report(db, aim=args.aim)
+                if args.json:
+                    print(json.dumps(rows, indent=2, ensure_ascii=False))
+                else:
+                    print(render_pace(rows))
                 return 0
             if args.command == "build":
                 until = stamp(args.until, now) if args.until else now

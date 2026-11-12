@@ -30,6 +30,7 @@ def isolated(monkeypatch, tmp_path):
     registry = subs.Registry(rows, "file", "registry.json", None, [])
     bindings = {label: chatgpt_accounts.Account(label, tmp_path / label, f"cred_{label}")
                 for label in ("work", "personal")}
+    monkeypatch.setenv("OC_USAGE_DB", str(tmp_path / "absent-usage.sqlite"))  # pace reads no real database
 
     def forbidden(*args, **kwargs):
         raise AssertionError("uninjected native IO")

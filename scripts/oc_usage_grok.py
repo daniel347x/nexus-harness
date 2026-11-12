@@ -259,6 +259,9 @@ def render_grok(reading: dict) -> list[str]:
             reset_text = ("recorded reset " if reading.get("stale") else "resets ") + when(reset) if reset is not None else "reset unknown"
             lines.append(f"   weekly pool     {api.fmt_percent(window.get('percent_used'))} used · "
                          f"{api.fmt_percent(window.get('remaining'))} left · {reset_text}")
+            pace = api.pace_line(window)
+            if pace:
+                lines.append(f"      {pace}")
     lines.append("   at 100% Grok refuses (overage off)")
     return lines
 

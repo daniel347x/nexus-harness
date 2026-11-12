@@ -163,12 +163,15 @@ def render_ledger(reading: dict) -> list[str]:
         return [f"{title}: unavailable: {reading.get('error')}"]
     if reading.get("stale"):
         title += "  ⚠️ STALE — calls not loaded recently"
-    lines = [title, *api.source_lines(reading)]
+    lines = [title + api.peak_note(reading), *api.source_lines(reading)]
     for window in reading.get("windows") or []:
         reset = window.get("resets_at")
         reset_text = f"resets {when(reset)}" if reset else "rolling"
         lines.append(f"   {window.get('label') or 'window':<16}{api.fmt_percent(window.get('percent_used'))} used · "
                      f"{api.fmt_percent(window.get('remaining'))} left · {reset_text} (estimated)")
+        pace = api.pace_line(window)
+        if pace:
+            lines.append(f"      {pace}")
     return lines
 
 

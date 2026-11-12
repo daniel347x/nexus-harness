@@ -29,6 +29,24 @@ Public entry points
     ``claude``), a ``subscription`` wrapper, or a list of readings. Returns the
     number of new ``quota_readings`` rows.
 
+``attach_pace(reading, db=None, aim=85.0, now=None) -> dict``
+    Attach pacing to one normalized reading in place: ``pace`` on every window
+    (burn over the last 1, 6 and 24 hours, reset-aware; ``hours_left``;
+    ``line_per_hour``, the pace that lands the window on the aim;
+    ``projected_percent_at_reset``; a ``cold`` / ``on_line`` / ``hot`` / ``dry``
+    state; ``estimated`` with our-own-calls estimate for a stale Grok meter) and
+    ``pace`` on every balance (OpenRouter's dollars a day over the last 1 and 7
+    days), plus the reading's ``peak`` clock. Everything is additive: None when
+    the database is missing, and a reading never fails for lack of pace.
+
+``pace_report(db, aim=85.0, now=None) -> list[dict]``
+    The same pace straight from the database for every window and balance that
+    has readings — the ``oc.sh usage_db pace`` surface, no live reading.
+
+``peak_for_reading(reading, now=None) -> dict | None``
+    The reading's pool peak clock ``{now, next_start, next_end, multiplier}``
+    from the one table in ``usage_db_prices``, or None.
+
 ``db`` is either a filesystem path or an open ``sqlite3.Connection``. The
 public helpers create their tables when missing and commit their own writes.
 
@@ -82,6 +100,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from usage_db_prices import PEAK_CLOCKS, peak_clock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OC_SH = SCRIPT_DIR / "oc.sh"
@@ -1090,3 +1110,355 @@ def import_reading(db: Any, payload: Any, source: str, sampled_at: Any = None) -
         if owns:
             conn.close()
     return int(stats["inserted"])
+
+
+# =============================================================================
+# PACE · each window's line, burn, projection and state, and each reading's
+# peak clock, computed from the quota_readings series (one reading of every
+# meter every 5 minutes). The seat allocator's pacing arithmetic (design
+# [ap:A0F8WX] §3, §6): burn over the last 1, 6 and 24 hours, reset-aware;
+# the pace that lands the window on the aim; where each burn lands at the
+# reset; cold / on_line / hot / dry. Additive only: every field becomes None
+# when the database is missing, and a reading never fails for lack of pace.
+# =============================================================================
+
+PACE_AIM_DEFAULT = 85.0                 # the aim every pool is steered toward, percent of the allotment
+PACE_ENV = "OC_USAGE_PACE"              # set to 0 to keep readings free of pace and peak fields
+PACE_SERIES_DAYS = 40                   # how far back a window's series is read
+BURN_LOOKBACKS = (("h1", 3600), ("h6", 21600), ("h24", 86400))
+BALANCE_LOOKBACKS = (("d1", 86400), ("d7", 604800))
+# Meters that go stale while their pool sits idle (Grok's token expires): the
+# estimate from our own calls since the last good reading, at the meter's
+# tokens per percent point.
+STALE_METERS = {"grok": {"calls_provider": "xai", "tokens_per_point": 15_600_000}}
+STATE_COLD_BELOW = 70.0                 # projection under this: cold
+STATE_DRY_AT = 95.0                     # percent at or over this: dry
+STATE_HOT_OVER = 95.0                   # projection over this: hot
+
+
+def default_db() -> Path:
+    """The usage database behind pace: OC_USAGE_DB, else the state dir's usage.sqlite."""
+    return Path(os.environ.get("OC_USAGE_DB") or (STATE_DIR / "usage.sqlite")).expanduser()
+
+
+def _series_points(conn: sqlite3.Connection, provider: str, account: str, window: str,
+                   since: float) -> list[tuple[float, float, float | None]]:
+    """One window's (observed_at, percent, resets_at) series, oldest first."""
+    rows = conn.execute(
+        "SELECT observed_at, used_percent, resets_at FROM quota_readings "
+        "WHERE provider=? AND account=? AND window=? AND used_percent IS NOT NULL "
+        "AND observed_at IS NOT NULL AND observed_at>=? ORDER BY observed_at",
+        (provider, account, window, since)).fetchall()
+    return [(float(row[0]), float(row[1]), _num(row[2])) for row in rows]
+
+
+def _balance_points(conn: sqlite3.Connection, provider: str, account: str, balance_id: str,
+                    since: float) -> list[tuple[float, float]]:
+    rows = conn.execute(
+        "SELECT observed_at, remaining FROM quota_readings "
+        "WHERE provider=? AND account=? AND window=? AND remaining IS NOT NULL "
+        "AND observed_at IS NOT NULL AND observed_at>=? ORDER BY observed_at",
+        (provider, account, "balance:" + balance_id, since)).fetchall()
+    return [(float(row[0]), float(row[1])) for row in rows]
+
+
+def _reset_moved(later: float | None, earlier: float | None) -> bool:
+    return (later is not None and earlier is not None and abs(later - earlier) > 21600)
+
+
+def _segments(points: list[tuple[float, float, float | None]]) -> list[list[tuple[float, float, float | None]]]:
+    """Split a meter series into periods: a falling reading, a backward reset anchor, a jump of over
+    six hours, or a reset that passed before the reading starts a new period. A rolling window's
+    anchor drifts forward by minutes inside one period, which is not a new period."""
+    segments: list[list[tuple[float, float, float | None]]] = []
+    for point in points:
+        if segments:
+            last = segments[-1][-1]
+            expired = last[2] is not None and point[0] > last[2]
+            jumped = _reset_moved(point[2], last[2]) or (point[2] is not None and last[2] is not None
+                                                         and point[2] < last[2])
+            if point[1] < last[1] or expired or jumped:
+                segments.append([])
+        else:
+            segments.append([])
+        segments[-1].append(point)
+    return segments
+
+
+def _burns(segment: list[tuple[float, float, float | None]], now: float | None = None,
+           lookbacks=BURN_LOOKBACKS) -> dict[str, dict[str, float] | None]:
+    """Movement per hour over each lookback, from the newest point backwards. The baseline is the
+    last reading at or before ``now - lookback``; a period younger than the lookback measures over
+    the whole period, which is how whole-point meters report the interval they were measured over."""
+    t_now, pct_now = segment[-1][0], segment[-1][1]
+    wall_now = t_now if now is None else now
+    result: dict[str, dict[str, float] | None] = {}
+    for key, seconds in lookbacks:
+        boundary = wall_now - seconds
+        baseline = None
+        for point in segment:
+            if point[0] <= boundary:
+                baseline = point
+            else:
+                break
+        if baseline is None:
+            baseline = segment[0]
+        hours = (t_now - baseline[0]) / 3600.0
+        result[key] = (None if hours <= 0 else
+                       {"rate": round((pct_now - baseline[1]) / hours, 3),
+                        "measured_over_hours": round(hours, 2)})
+    return result
+
+
+def _pace_from_segment(segment, *, now: float, resets_at: float | None, percent_now: float,
+                       limit_value: float | None, aim: float, estimated: bool = False) -> dict:
+    """The pace object for one current period: burns, hours left, the line to the aim, projections and state."""
+    burns = _burns(segment, now=now)
+    hours_left = round((resets_at - now) / 3600.0, 2) if resets_at is not None and resets_at > now else None
+    line = None
+    if hours_left and limit_value and limit_value > 0:
+        left = aim / 100.0 * limit_value - percent_now / 100.0 * limit_value
+        line = round(left / hours_left, 3)
+    projections: dict[str, float | None] = {}
+    for key, burn in burns.items():
+        projections[key] = (None if not burn or not hours_left or not limit_value else
+                            round(percent_now + burn["rate"] / limit_value * 100.0 * hours_left, 1))
+    state = None
+    if percent_now is not None:
+        if percent_now >= STATE_DRY_AT:
+            state = "dry"
+        else:
+            trend = projections["h24"]
+            first = burns.get("h1")
+            if ((trend is not None and trend > STATE_HOT_OVER) or
+                    (line is not None and line > 0 and first is not None and first["rate"] > 2 * line)):
+                state = "hot"
+            elif trend is not None:
+                state = "on_line" if trend >= STATE_COLD_BELOW else "cold"
+    return {"burn_per_hour": burns, "hours_left": hours_left, "line_per_hour": line,
+            "projected_percent_at_reset": projections, "state": state, "estimated": bool(estimated)}
+
+
+def _balance_pace(points: list[tuple[float, float]], now: float) -> dict | None:
+    """Dollars a day over the last 1 and 7 days from a balance's remaining series; positive is
+    spending, negative a net top-up, and a rise (a top-up) starts a new period."""
+    if not points:
+        return None
+    segments: list[list[tuple[float, float]]] = []
+    for point in points:
+        if segments and point[1] > segments[-1][-1][1]:
+            segments.append([])
+        elif not segments:
+            segments.append([])
+        segments[-1].append(point)
+    segment = segments[-1]
+    t_now, remaining_now = segment[-1]
+    rates: dict[str, dict[str, float] | None] = {}
+    for key, seconds in BALANCE_LOOKBACKS:
+        boundary = now - seconds
+        baseline = None
+        for point in segment:
+            if point[0] <= boundary:
+                baseline = point
+            else:
+                break
+        if baseline is None:
+            baseline = segment[0]
+        days = (t_now - baseline[0]) / 86400.0
+        rates[key] = (None if days <= 0 else
+                      {"rate": round((baseline[1] - remaining_now) / days, 2),
+                       "measured_over_hours": round(days * 24.0, 2)})
+    return {"burn_per_day": rates, "estimated": False}
+
+
+def _estimated_series(conn: sqlite3.Connection, provider: str, account: str, window: str,
+                      spec: dict, now: float) -> dict | None:
+    """The last good reading plus our own calls since it: two synthetic points and the estimate."""
+    row = conn.execute(
+        "SELECT observed_at, used_percent, resets_at FROM quota_readings "
+        "WHERE provider=? AND account=? AND window=? AND status='ok' AND used_percent IS NOT NULL "
+        "AND observed_at IS NOT NULL ORDER BY observed_at DESC LIMIT 1",
+        (provider, account, window)).fetchone()
+    if row is None or row[1] is None:
+        return None
+    started = float(row[0])
+    tokens = conn.execute(
+        "SELECT SUM(COALESCE(input_uncached,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)"
+        "+COALESCE(output,0)+COALESCE(reasoning,0)) FROM calls WHERE provider=? AND timestamp>=?",
+        (spec["calls_provider"], started)).fetchone()[0]
+    tokens = float(tokens or 0.0)
+    estimated_percent = float(row[1]) + tokens / spec["tokens_per_point"]
+    return {"percent": float(row[1]), "estimated_percent": estimated_percent,
+            "resets_at": _num(row[2]),
+            "points": [(started, float(row[1]), _num(row[2])), (now, estimated_percent, _num(row[2]))]}
+
+
+def _window_pace(conn: sqlite3.Connection, provider: str, account: str, window: dict, *,
+                 now: float, aim: float, status: str, observed_at: float | None, since: float) -> dict | None:
+    """One window's pace: the live series, or, for a stale meter with an estimate spec, the estimate."""
+    window_id = str(window.get("id") or "window")
+    percent_now = _num(window.get("percent_used"))
+    resets_at = _epoch(window.get("resets_at"))
+    limit_value = _num(window.get("limit"))
+    if limit_value is None and str(window.get("unit") or "percent") == "percent":
+        limit_value = 100.0
+    points = _series_points(conn, provider, account, window_id, since)
+    if percent_now is not None and observed_at is not None and (not points or observed_at > points[-1][0]):
+        points.append((observed_at, percent_now, resets_at))
+    stale_spec = STALE_METERS.get(provider) if status != "ok" else None
+    if stale_spec is not None:
+        estimate = _estimated_series(conn, provider, account, window_id, stale_spec, now)
+        if estimate is not None:
+            pace = _pace_from_segment(_segments(estimate["points"])[-1], now=now,
+                                      resets_at=resets_at if resets_at is not None else estimate["resets_at"],
+                                      percent_now=estimate["estimated_percent"], limit_value=limit_value,
+                                      aim=aim, estimated=True)
+            pace["estimated_percent_used"] = round(estimate["estimated_percent"], 2)
+            return pace
+    if not points:
+        return None
+    segment = _segments(points)[-1]
+    return _pace_from_segment(segment, now=now,
+                              resets_at=resets_at if resets_at is not None else segment[-1][2],
+                              percent_now=segment[-1][1], limit_value=limit_value, aim=aim)
+
+
+# @beacon[
+#   id=usage-db@peak_for_reading,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Maps one reading to its pool's peak clock (zai's Singapore weekday table, a ledger account through its provider_data's opencode providers) and returns {now, next_start, next_end, multiplier}, or None when the pool has no clock.,
+# ]
+def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
+    """The reading's peak clock from the one table in usage_db_prices, or None when it has none."""
+    provider = str(reading.get("provider") or "")
+    key = provider if provider in PEAK_CLOCKS else None
+    if key is None and provider == "ledger":
+        data = reading.get("provider_data") if isinstance(reading.get("provider_data"), dict) else {}
+        for name in data.get("opencode_providers") or []:
+            if str(name) in PEAK_CLOCKS:
+                key = str(name)
+                break
+    return None if key is None else peak_clock(key, now)
+
+
+# @beacon[
+#   id=usage-db@attach_pace,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Attaches pace to every window and balance of one normalized reading (burn, line to the aim, projections, state; an estimate from own calls for a stale Grok meter) and the reading's peak clock, all additive and None when the usage database is missing or unreadable; never fails a reading.,
+# ]
+def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
+                now: float | None = None) -> dict:
+    """Fill `pace` on every window and balance and `peak` on the reading, in place, and return it.
+
+    ``pace`` is None per window when the database has no series for it, and the whole
+    attachment is skipped quietly when the database is missing or ``OC_USAGE_PACE=0``.
+    ``db`` accepts a path or an open connection (tests pass their own).
+    """
+    now = time.time() if now is None else now
+    reading["peak"] = peak_for_reading(reading, now)
+    for window in reading.get("windows") or []:
+        if isinstance(window, dict):
+            window["pace"] = None
+    for balance in reading.get("balances") or []:
+        if isinstance(balance, dict):
+            balance["pace"] = None
+    if os.environ.get(PACE_ENV, "").strip().lower() in {"0", "off", "false"}:
+        return reading
+    provider = str(reading.get("provider") or "unknown")
+    account_obj = reading.get("account") if isinstance(reading.get("account"), dict) else {}
+    account = str(account_obj.get("label") or reading.get("id") or "unknown")
+    status = _status_of(reading)
+    observed_at = _epoch(reading.get("observed_at"))
+    target = default_db() if db is None else db
+    if not isinstance(target, sqlite3.Connection) and not Path(target).expanduser().exists():
+        return reading  # the database is missing: pace stays None, the reading is untouched
+    conn = None
+    owns = False
+    try:
+        conn, owns = _connect(target)
+        _ensure_schema(conn)
+        since = now - PACE_SERIES_DAYS * 86400
+        for window in reading.get("windows") or []:
+            if isinstance(window, dict):
+                window["pace"] = _window_pace(conn, provider, account, window, now=now, aim=aim,
+                                              status=status, observed_at=observed_at, since=since)
+        for balance in reading.get("balances") or []:
+            if not isinstance(balance, dict) or not balance.get("id"):
+                continue
+            points = _balance_points(conn, provider, account, str(balance["id"]), since)
+            balance["pace"] = _balance_pace(points, now)
+    except Exception:  # noqa: BLE001 - pace is additive; any database problem leaves the Nones in place
+        pass
+    finally:
+        if conn is not None and owns:
+            conn.close()
+    return reading
+
+
+# @beacon[
+#   id=usage-db@pace_report,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One row per window and balance with readings in the usage database: identity, newest meter value and status, the current-period pace object (estimate included for a stale Grok meter) and the pool's peak clock; the oc.sh usage_db pace surface.,
+# ]
+def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None) -> list[dict]:
+    """Every window's pace straight from the database, one row per window or balance, no live reading."""
+    now = time.time() if now is None else now
+    conn, owns = _connect(db)
+    try:
+        _ensure_schema(conn)
+        since = now - PACE_SERIES_DAYS * 86400
+        groups = conn.execute(
+            "SELECT provider, account, window FROM quota_readings WHERE observed_at>=? "
+            "GROUP BY provider, account, window ORDER BY provider, account, window",
+            (since,)).fetchall()
+        rows = []
+        for provider, account, window in groups:
+            provider, account, window = str(provider), str(account), str(window)
+            peak = peak_clock(provider, now) if provider in PEAK_CLOCKS else None
+            if window.startswith("balance:"):
+                points = _balance_points(conn, provider, account, window[len("balance:"):], since)
+                if not points:
+                    continue
+                rows.append({"provider": provider, "account": account, "window": window,
+                             "unit": "usd", "kind": "balance",
+                             "remaining": points[-1][1], "pace": _balance_pace(points, now),
+                             "peak": peak})
+                continue
+            newest = conn.execute(
+                "SELECT unit, used_percent, limit_value, resets_at, status, observed_at FROM quota_readings "
+                "WHERE provider=? AND account=? AND window=? AND observed_at>=? "
+                "ORDER BY observed_at DESC LIMIT 1", (provider, account, window, since)).fetchone()
+            if newest is None:
+                continue
+            unit, used_percent, limit_value, resets_at, status, observed_at = newest
+            points = _series_points(conn, provider, account, window, since)
+            if not points:
+                continue
+            limit = _num(limit_value)
+            if limit is None and str(unit or "percent") == "percent":
+                limit = 100.0
+            stale_spec = STALE_METERS.get(provider) if str(status or "") != "ok" else None
+            estimate = (_estimated_series(conn, provider, account, window, stale_spec, now)
+                        if stale_spec is not None else None)
+            if estimate is not None:
+                pace = _pace_from_segment(_segments(estimate["points"])[-1], now=now,
+                                          resets_at=_num(resets_at) if resets_at is not None else estimate["resets_at"],
+                                          percent_now=estimate["estimated_percent"], limit_value=limit,
+                                          aim=aim, estimated=True)
+                pace["estimated_percent_used"] = round(estimate["estimated_percent"], 2)
+            else:
+                pace = _pace_from_segment(_segments(points)[-1], now=now,
+                                          resets_at=_num(resets_at), percent_now=points[-1][1],
+                                          limit_value=limit, aim=aim)
+            rows.append({"provider": provider, "account": account, "window": window,
+                         "unit": str(unit or ""), "kind": "window",
+                         "used_percent": _num(used_percent), "resets_at": _num(resets_at),
+                         "observed_at": _num(observed_at), "status": str(status or ""),
+                         "pace": pace, "peak": peak})
+        return rows
+    finally:
+        if owns:
+            conn.close()
