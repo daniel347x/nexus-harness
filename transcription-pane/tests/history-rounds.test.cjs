@@ -199,3 +199,16 @@ test('Message rounds: repeated native message keys count once in both the ledger
   const s=f.read(items,{history:null,end:true,reads});
   assert.equal(s.rounds.length,1);assert.equal(s.total,1);assert.equal(f.lib.unread(items,{reads}),s.total);
 });
+
+test('Conversation controls: one shared read-reply index includes text beside tools without defining new rounds',()=>{
+  const f=fixture(),withTools={key:'item:conversation@tools-message'},ordinary={key:'item:conversation@ordinary-message'},items=rows([
+    {kind:'user',text:'Question'},{text:'An answer beside a call',calls:1,star:withTools},
+    {text:'',calls:1},{text:'An ordinary answer',star:ordinary},{kind:'result',shown:false,receipt:{subtype:'success'}}
+  ]),reads={available:true,isRead:key=>key===ordinary.key};
+  const s=f.read(items,{history:null,end:true,reads}),index=f.lib.readReplies(s);
+  assert.deepEqual([...index.keys()],[withTools.key,ordinary.key]);
+  assert.equal(index.get(withTools.key),s.rounds[0]);assert.equal(index.get(withTools.key).read,false);
+  assert.equal(index.get(ordinary.key),s.rounds[1]);assert.equal(index.get(ordinary.key).read,true);
+  assert.equal(f.lib.readReplies(f.read(items,{history:null,end:true})).size,0,'a conversation without read state gains no read controls');
+  assert.equal(f.lib.readReplies(null).size,0);assert.equal(s.rounds.length,2);
+});

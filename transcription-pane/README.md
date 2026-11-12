@@ -233,7 +233,8 @@ badge and a same-conversation reset leave it open. Its toggle and width divider 
 no new polling, store or frame message. It is only in the editor's desktop sessions frame, never `/m`, phone Programs or a
 standalone sessions page. 📦 History uses the same host and its ordinary archived pages, read-only as before.
 The Paused label carries the same
-counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
+counts (*Paused · ↑1 ↓2*). In a Manager conversation every finished text reply, including one beside tool calls,
+also carries its round's **●** just before its
 📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
 far right never moves; the same ● sits again at the reply's bottom right, in the free space at the end of its last line
 (`placeReadEnd`, as on the phone, below), toggling the same round.
@@ -4259,7 +4260,9 @@ Receipts and stored `turnEnd` markers retain run wake and settlement facts, neve
 **Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
 kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
 you tap its dot (in the sheet, the ● after its reply's ☆ in the conversation, or that ●'s twin at the reply's bottom
-right), **Mark all read**, or Undo; another tap makes it unread again. **The twin at the reply's end** (2026-11-02) is
+right), **Mark all read**, or Undo; another tap makes it unread again. Both conversation circles follow the shared
+round read key, not the message's tool/final styling, beside the existing reply buttons. The phone shows that message's
+existing header without reclassifying its tool block. **The twin at the reply's end** (2026-11-02) is
 where a long reply is finished reading: the same round, state and toggle (both repaint together), in the free space at
 the end of the reply's last line (`m.js` / `sessions.js` `placeReadEnd`: an empty room as wide as its target ends the
 last line of text, in a paragraph, heading, list item or quote, and the dot sits out of the flow over it at the right
@@ -5259,7 +5262,9 @@ place. In 📦 History, a star saved at live row 443 lands on History row 230 (o
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
 `rounds-messages` checks both actual pages with both live backends: a long answer beside a tool, above the resident
 window, and its one-word closing message each have independent ☆, note saves, read dots, menus, whole-text reads and
-exact jumps; textless tools and thinking add none. `history-rounds.test.cjs` checks the same message rule in both
+exact jumps; textless tools and thinking add none. Its conversation checks cover the header circle and bottom reply/read
+pair on the tool-call message: each circle and the Rounds circle repaint the same state and unread count; the bottom
+reply opens the same message as the header. Tool styling stays unchanged. `history-rounds.test.cjs` checks the same message rule in both
 History formats, outline joins, settlement and stable keys. The new message cases fail on the old one-reply model.
 `rounds-pill` loads the actual `/m` page and the actual desktop viewer, with the actual `marks.js`, against inert readers
 whose rounds each end in their receipt and an in-memory `/api/marks/round-reads` (rounds before its `since` read, later

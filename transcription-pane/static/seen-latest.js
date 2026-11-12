@@ -490,6 +490,16 @@
       'Marked ' + confirmed + ' read; ' + (uncertain ? 'completion uncertain' : 'remaining changes not saved'), () => reads.undo(receipt));
     return confirmed;
   }
+  // @beacon[
+  //   id=opc-pane@readReplies,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The shared conversation-widget index: finished replies with explicit read state, keyed by the ledger's existing message read key. Desktop and phone use this same answer for header and bottom circles, independent of tool/final display classes. It projects the current ledger only; no round definition, mark, request or extra state owner.,
+  // ]
+  function readReplies(rounds) {
+    return new Map((rounds?.rounds || []).filter(entry => typeof entry.read === 'boolean' && typeof entry.info?.readKey === 'string')
+      .map(entry => [entry.info.readKey, entry]));
+  }
   // The finished round (an entry of rounds().rounds) a message belongs to: by its uuid, the round's reply, its judged row
   // or one of Dan's messages in it; else by its row on the page (node), one of the round's rows. Null for the round under
   // way and for a message the ledger does not hold.
@@ -758,5 +768,5 @@
     return placeRounds(list, list.querySelector('[data-state="first"]') ? 'first' : at);
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, undoToast, firstLine,
-    roundOf, nextUnread, PULSE_MS, UNDO_MS});
+    readReplies, roundOf, nextUnread, PULSE_MS, UNDO_MS});
 })();

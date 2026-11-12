@@ -1717,13 +1717,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,noteHint,'m-note') || null;
     chat.rows.set(key,row); return row;
   }
-  // The ● after a reply's ☆ and its twin at the reply's bottom right: shown only on an m-final row whose item key is a
-  // finished round's read key (state.readKeys, from the last recount; a Manager conversation only): ● red while unread,
+  // The ● after a reply's ☆ and its twin at the reply's bottom right: shown when its item key is in the shared
+  // readReplies index (state.readKeys, from the last recount; a Manager conversation only): ● red while unread,
   // ○ dim while read; a tap on either toggles the round, and both repaint here together.
+  // @beacon[
+  //   id=opc-pane@phonePaintRead,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Reveals the existing message header when it carries a read control, including text beside calls, without reclassifying the row or its tools. Both circles use the existing toggle and last-line reply/read pair.,
+  // ]
   function paintRead(row) {
     const dot=row?.read; if (!dot) return;
-    const key=row.event?.star?.key, entry=row.kind === 'm-final' && typeof key === 'string' ? state.readKeys?.get(key) : null;
+    const key=row.event?.star?.key, entry=typeof key === 'string' ? state.readKeys?.get(key) : null;
     const on=!!entry, before=row.readOn;
+    if (on && row.head.hidden) row.head.hidden=false;
     const title=entry?.read ? 'Read: tap to mark this round unread' : 'Unread: tap to mark this round read';
     for (const each of [dot,row.readEnd]) {
       if (each.hidden === on) each.hidden=!on; if (!on) continue;
@@ -2421,12 +2428,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@offerLatest,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The Rounds pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): always on screen while the conversation has rows, wherever Dan is in it (the way into the rounds list), grey "Rounds" with nothing to count; in a Manager conversation (managerChat, D1) its label counts unread completed rounds ↑N above, ●N on screen and ↓N below (Dan's explicit marks: roundReads) and ⋯ while a round streams in; red while any completed round is unread, the accent amber while only the streaming round's rows below are new; pulsing about 5 s as new material arrives (trackRows) or it turns red. Beside it, the yellow notes badge (#m-notes; any conversation with an item-stars store, hidden at none): the entries carrying a note ↑ above, ● on screen and ↓ below (seen-latest.js noted over the same window and outline, paintNotes); its tap opens ★ Starred at This conversation (phoneStarred). The maximized text box's own pill (#m-rounds-pill, shown only there, also always) carries the same rounds counted without layout ("2 unread", ⋯ while one is under way, amber while only that round has new rows, else grey Rounds). Each recount also repaints the ● beside each finished reply's ☆ (paintReads). Either pill's tap opens the rounds sheet (setRounds), repainted here while open,
+  //   comment=The always-visible Rounds pill and maximized draft pill use the shared ledger's unread counts and arrival cues. readReplies supplies one message-key index for header and bottom read dots, including text beside calls; paintReads reveals their existing message header without changing tool classification. The notes badge counts noted items. Both pills open the one rounds sheet, repainted here while open; Manager eligibility, marks, arrival pulse and viewport counts stay with their existing owners.,
   // ]
   function offerLatest(chat) {
     const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also quiets the round under way's rows whose end is on screen now
     // Each finished round's read state by its reply's item key, for the ● after that reply's ☆ (paintReads).
-    state.readKeys=new Map(rounds.rounds.filter(entry=>typeof entry.read === 'boolean').map(entry=>[entry.info.readKey,entry]));
+    state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
     paintReads(chat);
     badge.hidden=!chat?.rows.size;
     if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden ? null : rounds,'Rounds');

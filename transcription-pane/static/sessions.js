@@ -5188,13 +5188,13 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts the conversation's unread completed rounds and under-way arrivals through the shared ledger; notes badge counts its noted items and paintReads updates reply dots. Repaints the one showing rounds list and reconciles its host by roundsHost. The pill opens the pop-up when undocked; docked it places the first unread else readingPlace in the existing pane.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. Repaints the one rounds list and reconciles roundsHost; the pill opens the pop-up or places the first unread else readingPlace in the docked pane.,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
       state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
       // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
-      state.readKeys=new Map(rounds.rounds.filter(entry=>typeof entry.read==='boolean').map(entry=>[entry.info.readKey,entry]));
+      state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
       paintReads();
       // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
       // Only once its outline has settled: until then the pill counts the loaded window alone.
@@ -5286,13 +5286,19 @@
       }
       const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
     }
-    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown only on a turn-final row
-    // whose item key is a finished round's read key (state.readKeys, from the last recount; a Manager conversation only):
+    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown when its item key is
+    // in the shared readReplies index (state.readKeys, from the last recount; a Manager conversation only):
     // ● while unread (always shown), ○ while read (on hover, as the ☆); a click on either toggles the round, and both
     // repaint here together. The top one never changes the row's height; repainted at every recount and store notice.
+    // @beacon[
+    //   id=opc-pane@desktopPaintRead,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Both show the same read state and use the existing toggle; placeReadEnd retains the existing reply/read pair and last-line geometry.,
+    // ]
     function paintRead(row) {
       const dot=row?.read;if(!dot)return;
-      const entry=row.node.classList.contains('turn-final') && typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
+      const entry=typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
       const on=!!entry,before=row.readOn;
       const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
       for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {
