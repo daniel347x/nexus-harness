@@ -46,6 +46,7 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `--account P:LABEL`, or `--provider P --account LABEL`, and adds `subscription`; a bare `--account LABEL` still
   means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
   credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.
+- **Seat allocation fit:** `bash scripts/oc.sh allocator solve --file problem.json [--scenarios 3] [--node-limit N] [--time-limit 20] [--out FILE]` fits one `seat-allocation-problem/1` file deterministically and answers `solved` (balanced, fastest, thrifty), `no_solution` (what is short, the relaxations that close it) or `too_complex` (the best fit so far, what to fix); exit 0 / 3 / 4, 2 for a malformed file. Format and algorithm: design page 2 [ap:F2VZM6].
 - **Kimi Code and z.ai:** the plain output includes Kimi's five-hour/monthly windows and z.ai's five-hour/weekly
   credit windows, read with the account's saved OpenCode credential in memory. Focus one with `--provider kimi`
   or `--provider zai`; the raw `kimi` and `zai` JSON keys remain beside the normalized snapshot.
@@ -486,9 +487,9 @@ structured detail for that program, whatever its age. Several named programs ret
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
 actual tokens of the account shown) describe origin, coverage and pending/terminal replacement. Named JSON
-requires `-v` (or research's implied verbose); classic/running/recent selectors and detail/modal flags are
-incompatible and keep argparse's stderr/exit 2 errors. Without `--json`, existing text commands and defaults
-remain available.
+requires `-v` (or research's implied verbose); classic/recent selectors and detail/modal flags are
+incompatible and keep argparse's stderr/exit 2 errors (`--running --json` is its own running envelope). Without
+`--json`, existing text commands and defaults remain available.
 
 The Boom v1 envelope has `schemaVersion: 1`, `mode` (`list` or explicitly selected `program`), `asOf`, normalized
 `since`, `all`, `status`, `sourceStatus`, `notes`, `counts`, `omitted`, `starredBeyond`, `entries` and `error`.
@@ -515,10 +516,21 @@ coverage qualifies counts/groups as observed only, never known zero-running, idl
 
 `oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
-and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
+program/Manager ownership with task, agent and model/thinking. Each running row carries the session's pool
+beside its model: `claude:‹login›` (the login the host record for that process carries), `chatgpt:‹active›`
+(a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
+`zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
+or reports and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
 small-root registry/name verification (not with `--no-workflowy`).
 Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
+`oc.sh view --running --json` projects the same observation as one JSON envelope for the seat allocator: every
+active session with its `pool` (and `follows_active` on ChatGPT rows), `seat_role`/`agent`/`started_at`/
+`last_call_at`/`context_tokens` where the usage database has them, and a top-level `accounts` block holding the
+sessions in flight by pool and seat role; Manager conversations are included in the JSON (the text view keeps
+omitting them with its one count line) and counted in `managers_active`, beside `claude_default_for_new_work`
+and `chatgpt_active`. Unknown stays null with the reason in `notes`; `status` is `partial` when a source was
+down (an absent usage-ledger row is normal enrichment, not degradation); an unreadable active list is the
+explicit error envelope with exit 2. No model call.
 `oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
 not creation**: all observed conductors and owned workers/helpers of one program count once; each
 independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
@@ -862,6 +874,10 @@ and `--account` select the report; `--hours-per-week` selects the workload targe
 `--summary` drops the full matrix from Markdown and `--output PATH` writes to a file.
 `usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
+`usage_db speed` reports effective tokens a second (output plus reasoning over
+stream time after first output) by provider, model, thinking level and context
+band, with waits to first output, `--by-hour` Eastern-time blocks and `--running`
+last-hour seats flagged against their model's own window median.
 `usage_db timers --install` (once per machine) keeps it filled and backed up: a
 meter reading every 5 minutes, a call load every 15, and `usage_db backup` daily
 into the Manager Library's `usage-db/` folder (14 days plus one per month).

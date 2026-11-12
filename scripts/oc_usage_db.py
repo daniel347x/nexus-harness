@@ -4,6 +4,8 @@
     oc.sh usage_db build --since 48h
     oc.sh usage_db report --since 48h --program '[ap:ZN65YR]'
     oc.sh usage_db report --role implementer --model glm --hours-per-week 40
+    oc.sh usage_db speed --since 14d                   # tokens a second by model and context band
+    oc.sh usage_db speed --running                     # last-hour seats, flagged against their model's median
     oc.sh usage_db sample
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
@@ -11,7 +13,7 @@
     oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
 
 Build, sample, backup and phases are quiet on success; --json prints the compact receipt.
-Report and query print requested data. Source databases and native transcripts
+Report, speed and query print requested data. Source databases and native transcripts
 are read-only.
 """
 from __future__ import annotations
@@ -31,7 +33,7 @@ from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_
                               ingest_opencode, ingest_tap, ingest_billing)
 from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
 from usage_db_prices import seed_prices, price_calls
-from usage_db_report import make_report, render
+from usage_db_report import make_report, make_speed_report, render, render_speed
 
 
 def stamp(value, now):
@@ -186,7 +188,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, sample, report, phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, sample, report, speed report, phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -196,7 +198,7 @@ def main(argv=None):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
-    for name in ("build", "report", "sample", "query", "backup", "phases"):
+    for name in ("build", "report", "sample", "query", "backup", "phases", "speed"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -225,6 +227,11 @@ def main(argv=None):
             command.add_argument("--weekly-glm-credits", type=float, default=140000)
             command.add_argument("--summary", action="store_true", help="omit the full matrix in Markdown; JSON always retains it")
             command.add_argument("--output", type=Path)
+        if name == "speed":
+            command.add_argument("--since", default="14d", help="duration or inclusive ISO timestamp with timezone; the model medians' window")
+            command.add_argument("--until", help="exclusive ISO timestamp with timezone; default now")
+            command.add_argument("--running", action="store_true", help="every session with a call in the last hour, flagged against its model's window median")
+            command.add_argument("--by-hour", action="store_true", help="also split by Eastern-time three-hour block, weekday against weekend")
         if name == "query":
             command.add_argument("sql", nargs="?")
             command.add_argument("--file", type=Path)
@@ -283,6 +290,14 @@ def main(argv=None):
                 rows = [dict(r) for r in cursor] if cursor.description else [{"affected_rows": cursor.rowcount}]
                 db.commit()
                 print(json.dumps(rows, indent=2, ensure_ascii=False))
+                return 0
+            if args.command == "speed":
+                until = stamp(args.until, now) if args.until else now
+                since = stamp(args.since, until)
+                if since >= until:
+                    parser.error("--since must precede --until")
+                report = make_speed_report(db, since, until, by_hour=args.by_hour, running=args.running)
+                print(json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.json else render_speed(report), end="")
                 return 0
             until = stamp(args.until, now) if args.until else now
             since = stamp(args.since, until)

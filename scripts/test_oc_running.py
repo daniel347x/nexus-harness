@@ -275,6 +275,7 @@ class Reads(unittest.TestCase):
              patch.object(R, "oc_list", return_value=sessions, side_effect=inventory_error) as listing, \
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
              patch.object(R, "proxy_states", return_value={}), \
+             patch.object(R, "running_pool_labels", return_value={}), \
              patch.object(oc_view_now, "db_sessions", return_value=db), \
              patch.object(V, "oc_messages", side_effect=AssertionError("history forbidden")), \
              patch.object(V, "push_modal", side_effect=AssertionError("modal forbidden")), \

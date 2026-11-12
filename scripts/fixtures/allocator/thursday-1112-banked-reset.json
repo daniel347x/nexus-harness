@@ -1,0 +1,511 @@
+{
+  "schema": "seat-allocation-problem/1",
+  "now": "2026-11-12T08:15:00Z",
+  "horizon_hours": 24,
+  "aim": {
+    "low": 0.8,
+    "target": 0.85,
+    "high": 0.9,
+    "hard": 0.95
+  },
+  "pools": [
+    {
+      "id": "claude:personal",
+      "group": "claude",
+      "unit": "points",
+      "limit": 100,
+      "used": 19,
+      "resets_at": "2026-11-15T21:00:00Z",
+      "tail_per_hour": 0.4
+    },
+    {
+      "id": "claude:work",
+      "group": "claude",
+      "unit": "points",
+      "limit": 100,
+      "used": 0,
+      "resets_at": "2026-11-16T16:00:00Z"
+    },
+    {
+      "id": "claude:third",
+      "group": "claude",
+      "unit": "points",
+      "limit": 100,
+      "used": 94,
+      "resets_at": "2026-11-15T07:00:00Z"
+    },
+    {
+      "id": "chatgpt:personal",
+      "group": "chatgpt",
+      "unit": "points",
+      "limit": 100,
+      "used": 91,
+      "resets_at": "2026-11-14T05:44:00Z"
+    },
+    {
+      "id": "chatgpt:work",
+      "group": "chatgpt",
+      "unit": "points",
+      "limit": 100,
+      "used": 0,
+      "resets_at": "2026-11-19T08:15:00Z"
+    },
+    {
+      "id": "grok:main",
+      "group": "grok",
+      "unit": "points",
+      "limit": 100,
+      "used": 13,
+      "resets_at": "2026-11-15T13:53:00Z"
+    },
+    {
+      "id": "zai:main",
+      "group": "zai",
+      "unit": "credits",
+      "limit": 140000,
+      "used": 34938,
+      "resets_at": "2026-11-15T23:25:00Z",
+      "five_hour": {
+        "limit": 28000,
+        "used": 0
+      },
+      "peak": {
+        "clock": "weekdays 06:00-10:00 UTC",
+        "multiplier": 2
+      }
+    },
+    {
+      "id": "kimi:main",
+      "group": "kimi",
+      "unit": "points",
+      "limit": 100,
+      "used": 12,
+      "resets_at": "2026-12-09T00:00:00Z",
+      "max_seats": 4
+    },
+    {
+      "id": "ledger:go",
+      "group": "ledger",
+      "unit": "usd",
+      "limit": 200,
+      "used": 1.6,
+      "resets_at": "2026-12-10T05:00:00Z",
+      "model_families": [
+        "opencode-go/"
+      ],
+      "five_hour": {
+        "limit": 40,
+        "used": 0
+      },
+      "peak": {
+        "clock": "weekdays 01:00-04:00, 06:00-10:00 UTC",
+        "multiplier": 2
+      }
+    },
+    {
+      "id": "openrouter:main",
+      "group": "openrouter",
+      "unit": "usd",
+      "budget": 20
+    }
+  ],
+  "rates": [
+    {
+      "agent": "opus55-xhigh",
+      "seat": "conductor",
+      "per_hour": {
+        "low": 0.2,
+        "mid": 0.27,
+        "high": 0.35
+      }
+    },
+    {
+      "agent": "sol61-xhigh",
+      "seat": "conductor",
+      "per_hour": {
+        "low": 0.15,
+        "mid": 0.25,
+        "high": 0.4
+      }
+    },
+    {
+      "agent": "quick-opus55-max",
+      "seat": "deciding",
+      "per_hour": {
+        "low": 0.35,
+        "mid": 0.45,
+        "high": 0.6
+      }
+    },
+    {
+      "agent": "quick-sol61-xhigh",
+      "seat": "implementer",
+      "per_hour": {
+        "low": 0.3,
+        "mid": 0.4,
+        "high": 0.9
+      }
+    },
+    {
+      "agent": "quick-grok47sub-high",
+      "seat": "implementer",
+      "per_hour": {
+        "low": 1.2,
+        "mid": 1.4,
+        "high": 1.8
+      }
+    },
+    {
+      "agent": "quick-opus55-xhigh",
+      "seat": "implementer",
+      "per_hour": {
+        "low": 0.3,
+        "mid": 0.4,
+        "high": 0.55
+      }
+    },
+    {
+      "agent": "quick-kimi31-max",
+      "seat": "implementer",
+      "per_hour": {
+        "low": 0.39,
+        "mid": 0.47,
+        "high": 0.55
+      },
+      "speed": 0.7
+    },
+    {
+      "agent": "quick-glm53sub-flash-max",
+      "seat": "implementer",
+      "per_hour": {
+        "low": 700,
+        "mid": 950,
+        "high": 1300
+      }
+    },
+    {
+      "agent": "quick-haiku55-high",
+      "seat": "helper",
+      "per_hour": {
+        "low": 0.03,
+        "mid": 0.05,
+        "high": 0.08
+      }
+    },
+    {
+      "agent": "quick-ds41go-flash",
+      "seat": "helper",
+      "per_hour": {
+        "low": 0.1,
+        "mid": 0.15,
+        "high": 0.2
+      }
+    },
+    {
+      "agent": "quick-ds41-flash",
+      "seat": "helper",
+      "per_hour": {
+        "low": 0.08,
+        "mid": 0.12,
+        "high": 0.16
+      },
+      "speed": 1.2
+    }
+  ],
+  "programs": [
+    {
+      "id": "[ap:SWSMP1]",
+      "name": "Sample Swarm",
+      "priority": 100,
+      "must_run": true,
+      "rules": [
+        "no_chinese"
+      ],
+      "levels": [
+        {
+          "name": "serial",
+          "value": 1.0,
+          "seats": {
+            "conductor": 1,
+            "deciding": 0.3,
+            "implementer": 1,
+            "helper": 1
+          }
+        },
+        {
+          "name": "medium",
+          "value": 1.7,
+          "seats": {
+            "conductor": 1,
+            "deciding": 0.5,
+            "implementer": 2,
+            "helper": 2
+          }
+        },
+        {
+          "name": "full",
+          "value": 2.3,
+          "seats": {
+            "conductor": 1,
+            "deciding": 1,
+            "implementer": 4,
+            "helper": 4
+          }
+        }
+      ],
+      "seats": {
+        "conductor": {
+          "options": [
+            {
+              "agent": "opus55-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "sol61-xhigh",
+              "prefer": 0.5
+            }
+          ]
+        },
+        "deciding": {
+          "options": [
+            {
+              "agent": "quick-opus55-max",
+              "prefer": 1.0
+            }
+          ]
+        },
+        "implementer": {
+          "options": [
+            {
+              "agent": "quick-sol61-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "quick-grok47sub-high",
+              "prefer": 0.8
+            },
+            {
+              "agent": "quick-opus55-xhigh",
+              "prefer": 0.6
+            }
+          ],
+          "mix": "split_at_capacity"
+        },
+        "helper": {
+          "options": [
+            {
+              "agent": "quick-haiku55-high",
+              "prefer": 1.0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "daemon-fixes",
+      "name": "Daemon fixes",
+      "priority": 80,
+      "may_postpone": true,
+      "levels": [
+        {
+          "name": "serial",
+          "value": 1.0,
+          "seats": {
+            "conductor": 1,
+            "implementer": 1,
+            "helper": 1
+          }
+        },
+        {
+          "name": "medium",
+          "value": 1.6,
+          "seats": {
+            "conductor": 1,
+            "implementer": 2,
+            "helper": 2
+          }
+        }
+      ],
+      "seats": {
+        "conductor": {
+          "options": [
+            {
+              "agent": "opus55-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "sol61-xhigh",
+              "prefer": 0.5
+            }
+          ]
+        },
+        "implementer": {
+          "options": [
+            {
+              "agent": "quick-sol61-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "quick-glm53sub-flash-max",
+              "prefer": 0.7
+            },
+            {
+              "agent": "quick-kimi31-max",
+              "prefer": 0.7
+            },
+            {
+              "agent": "quick-grok47sub-high",
+              "prefer": 0.6
+            }
+          ],
+          "mix": "split_at_capacity"
+        },
+        "helper": {
+          "options": [
+            {
+              "agent": "quick-ds41go-flash",
+              "prefer": 1.0
+            },
+            {
+              "agent": "quick-ds41-flash",
+              "prefer": 0.8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "[ap:ZN65YR]",
+      "name": "Unified archiving",
+      "priority": 60,
+      "may_postpone": true,
+      "levels": [
+        {
+          "name": "serial",
+          "value": 1.0,
+          "seats": {
+            "conductor": 1,
+            "implementer": 1,
+            "helper": 1
+          }
+        },
+        {
+          "name": "medium",
+          "value": 1.5,
+          "seats": {
+            "conductor": 1,
+            "implementer": 2,
+            "helper": 1
+          }
+        }
+      ],
+      "seats": {
+        "conductor": {
+          "options": [
+            {
+              "agent": "opus55-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "sol61-xhigh",
+              "prefer": 0.5
+            }
+          ]
+        },
+        "implementer": {
+          "options": [
+            {
+              "agent": "quick-sol61-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "quick-glm53sub-flash-max",
+              "prefer": 0.8
+            },
+            {
+              "agent": "quick-opus55-xhigh",
+              "prefer": 0.7
+            }
+          ]
+        },
+        "helper": {
+          "options": [
+            {
+              "agent": "quick-ds41go-flash",
+              "prefer": 1.0
+            },
+            {
+              "agent": "quick-ds41-flash",
+              "prefer": 0.8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "[ap:6MU3WV]",
+      "name": "Conversation view",
+      "priority": 40,
+      "may_postpone": true,
+      "levels": [
+        {
+          "name": "serial",
+          "value": 1.0,
+          "seats": {
+            "conductor": 1,
+            "implementer": 1,
+            "helper": 1
+          }
+        }
+      ],
+      "seats": {
+        "conductor": {
+          "options": [
+            {
+              "agent": "opus55-xhigh",
+              "prefer": 1.0
+            }
+          ]
+        },
+        "implementer": {
+          "options": [
+            {
+              "agent": "quick-sol61-xhigh",
+              "prefer": 1.0
+            },
+            {
+              "agent": "quick-kimi31-max",
+              "prefer": 0.7
+            }
+          ]
+        },
+        "helper": {
+          "options": [
+            {
+              "agent": "quick-ds41go-flash",
+              "prefer": 1.0
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "couplings": [
+    {
+      "kind": "max_seats",
+      "group": "kimi",
+      "max": 1
+    },
+    {
+      "kind": "max_programs_running",
+      "max": 3
+    }
+  ],
+  "weights": {
+    "progress": 0.5,
+    "pacing": 0.3,
+    "preference": 0.15,
+    "stability": 0.05
+  },
+  "note": "Thursday 11-12 03:15 EST as page 1 \u00a73 reads it, with chatgpt:work's first banked reset spent at 08:15 UTC (decision 3)."
+}

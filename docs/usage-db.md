@@ -15,6 +15,8 @@ bash scripts/oc.sh usage_db report --since 48h
 bash scripts/oc.sh usage_db report --program '[ap:ZN65YR]' --json
 bash scripts/oc.sh usage_db report --role implementer --model glm --hours-per-week 40
 bash scripts/oc.sh usage_db report --provider openai --level xhigh --summary
+bash scripts/oc.sh usage_db speed --since 14d
+bash scripts/oc.sh usage_db speed --since 14d --running --json
 bash scripts/oc.sh usage_db sample
 bash scripts/oc.sh usage_db sample --import-file /absolute/usage-receipt.json
 ```
@@ -187,6 +189,33 @@ refusals section by pool, kind and UTC hour (the last 24 hours in Markdown, all 
   busy-only hours nor CPU time. A single call without a duration has no rate.
   Reports also give trips per whole observation-window hour. Context-growth
   bins and the last 50 minutes' callers are included in JSON.
+
+## Speed: tokens a second
+
+`oc.sh usage_db speed` reports **effective tokens a second**: output plus reasoning
+tokens over stream time after the first output, `(output + reasoning) * 1000 /
+(streamed_duration_ms - first_output_ms)` summed over the window's calls (a NULL
+`first_output_ms` streams from the request start). Calls whose rows carry no
+stream timing (native Claude today) are excluded from every rate and counted.
+
+```bash
+bash scripts/oc.sh usage_db speed --since 14d
+bash scripts/oc.sh usage_db speed --since 14d --running --json
+```
+
+The default view is provider × model × thinking level × context band (under 100K,
+100–250K, over 250K context tokens; unknown when not recorded): calls, tokens a
+second, the median and 90th-percentile wait to first output, and calls per seat
+hour. `--by-hour` also splits by three-hour blocks in America/New_York local
+time, weekday against weekend, so a fast variant can be compared with its
+ordinary twin by time of day. Sol and Sol Fast are told apart by model id
+(`gpt-6.1-sol`, `gpt-6.1-sol-fast`); `service_tier` does not distinguish them.
+`--running` lists every session with a call in the window's last hour — program,
+seat role, agent, context band, that hour's tokens a second and wait, minutes
+since its last call, and its speed against the median **per-call** tokens a
+second of its model and context band over the window, flagged `slow_today` under
+half of it. Sessions without timing (native Claude today) show calls and idle
+minutes only.
 
 ## Prices and targeting
 

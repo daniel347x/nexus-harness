@@ -50,7 +50,7 @@ if [ "$_OC_NAME" = "peek" ] && (
 fi
 
 # These readers use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_FAST_PEEK" -eq 1 ]; then
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_FAST_PEEK" -eq 1 ]; then
   exec "${OC_PY:-python3}" -X utf8 "$_OC_SCRIPT" "$@"
 fi
 
