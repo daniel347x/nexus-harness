@@ -629,7 +629,9 @@
       // on through Send when every block has a draft of his words and he said nothing meanwhile; otherwise it stops at the pills, saying why.
       context=()=>json(200,{...ctx,key:HK});target={session:'opencode:'+SID,name:'Manager-Session-244'};
       const chip=()=>document.querySelector('.opc-reply-chip'),lastToast=()=>[...document.querySelectorAll('.opc-note-toast')].at(-1),clearToasts=()=>document.querySelectorAll('.opc-note-toast').forEach(t=>t.remove());
-      const startSend=async(text,passage='whole',mode='short')=>{R.open(turnK);type(text);const n=models.length;tap($('.opc-note-ras'));tap($('.opc-reply-rab-'+passage+'-'+mode+'-send'));await reach(models,n+1);return n;};
+      // → Send closes the view at once once its Refine starts; these scenarios watch the chain from the view as they always did, so it is
+      // reopened the way a closed view is (later scenarios close it again deliberately, at the Refine or the writer).
+      const startSend=async(text,passage='whole',mode='short',reopen=true)=>{R.open(turnK);type(text);const n=models.length;tap($('.opc-note-ras'));tap($('.opc-reply-rab-'+passage+'-'+mode+'-send'));if(reopen&&!R.isOpen())R.open(turnK);await reach(models,n+1);return n;};
       let s1=sent.length;clearToasts();n=await startRab('the pricing bit');type('my words');R.close();
       check('RA&B closed while refining: nothing stops; the reply stays with its holding words, its ↩ chip pulsing ⟳',!layer()&&storedH()?.holding?.text==='my words'&&chip()?.dataset.mark==='refining'&&chip().querySelector('.dr-mark').textContent==='⟳');
       w=await toWriter(n,'The pricing bit.');
@@ -673,6 +675,30 @@
       const sendItems=$$('.opc-reply-rab-send').filter(b=>!b.hidden);
       check('RA&B’s menu: four rows, each its choice then its → Send; the hover and the tip say what → Send does',$$('.opc-reply-rab-row').filter(x=>!x.hidden).length===4&&sendItems.length===4&&
         sendItems.every(b=>b.textContent==='→ Send'&&b.previousElementSibling?.classList.contains('opc-note-ras-choice'))&&/^Refine → Short blocks → Send: the same, then Send with no further tap/.test(sendItems[0].title)&&/→ Send beside a choice goes on to Send/.test(tip('.opc-note-ras')));
+      R.close();wipe();
+      // → Send closes the view at once once its Refine has started — each of the four rows, on both layouts — while a refusal before that
+      // (nothing to refine) leaves it open saying why, and a plain RA&B row keeps it open as it always did.
+      let rabCloseSerial=0;
+      for(const sheet of [false,true]){
+        R.configure({sheet});if(sheet)up(innerHeight-300);
+        for(const [passage,mode] of [['whole','short'],['whole','full'],['break','short'],['break','full']]){
+          const K='item:opencode:'+SID+'@sendclose'+rabCloseSerial++,name='→ Send '+(sheet?'phone':'desktop')+' / '+passage+' / '+mode;
+          context=()=>json(200,{...ctx,key:K});
+          R.open({star:{key:K,ref:'r.close'},who:'assistant',speaker:'Manager',text:'Closing turn.'});type('closing words');
+          tap($('.opc-note-ras'));tap($('.opc-reply-rab-'+passage+'-'+mode+'-send'));
+          check(name+': the view closes at once, its Refine already running in the background',!R.isOpen()&&R.reply(K)?.holding?.send===true);
+          R.open({star:{key:K}});tap($('.opc-reply-hold-stop'));await sleep(5);R.close();wipe();
+        }
+        if(sheet)delete visualViewport.height;
+      }
+      R.configure({sheet:false});context=()=>json(200,{...ctx,key:HK});
+      R.open({star:{key:HK+'plain',ref:'r.plain'},who:'assistant',speaker:'Manager',text:'Plain turn.'});type('plain words');
+      tap($('.opc-note-ras'));tap($('.opc-reply-rab-break-full'));
+      check('a plain RA&B row keeps the view open, its holding box taking what he says',R.isOpen()&&R.reply(HK+'plain')?.holding?.text===''&&box().dataset.holding==='true'&&$('.opc-reply-hold').dataset.state==='refining');
+      tap($('.opc-reply-hold-stop'));await sleep(5);R.close();wipe();
+      R.open({star:{key:HK+'empty',ref:'r.empty'},who:'assistant',speaker:'Manager',text:'Empty turn.'});
+      tap($('.opc-note-ras'));tap($('.opc-reply-rab-whole-short-send'));
+      check('→ Send with nothing to refine leaves the view open, saying why',R.isOpen()&&R.reply(HK+'empty')?.holding===undefined&&/^Nothing to Refine yet/.test(status()));
       R.close();wipe();
       // → Send, every block drafted, nothing said meanwhile: one message, no tap, view open or closed (while its Refine or its writer runs).
       s1=sent.length;n=await startSend('pricing: hold it; deadline: Monday?');

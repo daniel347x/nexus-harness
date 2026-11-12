@@ -138,7 +138,10 @@
     // page's ordinary Send, with no view; the hidden main draft stays.
     e=await editor();e.draft('HIDDEN MAIN DRAFT');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst drafted words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond drafted words.`;
     e.w.openTurn();e.w.typeReply('Both topics, with my answers.');e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();await sleep(20);
-    check('desktop RA&B → Send: one Refine, the stub saying it will send',e.probe.models.length===1&&e.$('.opc-reply-hold-state').textContent==='Refining… → Send'&&e.probe.writes.length===0);
+    const closedAtOnce=!e.w.opcReply.isOpen();
+    e.w.openTurn();await sleep(5);
+    check('desktop RA&B → Send closes the view at once, one Refine still running',closedAtOnce&&e.probe.models.length===1&&e.probe.writes.length===0);
+    check('desktop RA&B → Send: reopened, the stub says it will send',e.$('.opc-reply-hold-state').textContent==='Refining… → Send');
     e.$('.opc-reply-close').click();await sleep(5);
     e.probe.models[0].resolve('Both topics, with my answers.');await sleep(40);await e.settle();
     post=e.probe.posts[0];

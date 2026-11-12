@@ -83,8 +83,13 @@
         w.opcReply.open({star:{key:KEY,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First and second topics.'});
         const rb=e.$('textarea');rb.value='Both topics: my answer is yes to the first and no to the second.';rb.dispatchEvent(new w.Event('input',{bubbles:true}));
         e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();
+        // → Send closes the view at once; these scenarios watch the chain from the view, so it is reopened (and closed again at the point
+        // each one names) exactly as a closed view can be.
+        const closedAtOnce=!w.opcReply.isOpen();
+        w.opcReply.open({star:{key:KEY}});
         await until(()=>fx.providers.length===1,'instruction Refine');
-        check(name+' · empty holding box, no provider or writer duplication',w.opcReply.reply(KEY)?.holding?.text===''&&fx.writers.length===0);
+        check(name+' · → Send closed the view at once',closedAtOnce);
+        check(name+' · reopened, the empty holding box awaits, no provider or writer duplication',w.opcReply.reply(KEY)?.holding?.text===''&&fx.writers.length===0);
         if(closedAt==='refine')e.$('.opc-reply-close').click();
         fx.providers[0].resolve('Both topics: my answer is yes to the first and no to the second.');
         await until(()=>fx.writers.length===1,'block writer');

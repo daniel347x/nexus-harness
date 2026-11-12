@@ -109,7 +109,7 @@
       try{
         e=await page(device,backend);const {w,fx,store,box}=e;fx.ack=activity==='in-flight';fx.postHold=activity==='in-flight';fx.busy=fx.queued=activity==='unresolved-steer';
         const ordinary=async()=>{e.edit(box,'OTHER MAIN MESSAGE');e.send();await until(()=>fx.posts.length===1,'ordinary Send');if(activity!=='in-flight')await until(()=>!w.page.state.sending,'accepted earlier Send');};
-        if(!closed)await ordinary();await e.start();if(closed){e.$('.opc-reply-close').click();await ordinary();}
+        if(!closed)await ordinary();await e.start();if(!closed)w.opcReply.open({star:{key:KEY}});if(closed){check(name+' · → Send closed the view at once',!w.opcReply.isOpen());await ordinary();}
         await e.writer(0);await e.land();const before=e.snapshot();
         scenarios.push({name,before});check(name+' · no automatic reply before the earlier Send settles',before.sent.length===0,before);
         if(activity==='in-flight'){fx.postHold=false;fx.posts[0].release();}else {fx.ack=true;for(const r of fx.receipts.values())Object.assign(r,{acknowledged:true,status:'acknowledged'});for(const r of fx.ops.values())Object.assign(r,{acknowledged:true,state:'delivered'});await w.page.pollReceipts();}
@@ -122,11 +122,19 @@
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
     }
-    const activities=['other-manager-flight','reconnect','readiness','retarget','view-only','main-type','main-paste','second-chain','hidden','hidden-post','holding','missing-draft','queued-edit','queued-delete','queued-manual'];
-    for(const device of ['phone','desktop'])for(const activity of activities)for(const closed of (['other-manager-flight','reconnect','readiness','hidden','holding','missing-draft'].includes(activity)?[true,false]:[true])){
-      const name=device+' · '+(closed?'closed':'open')+' · '+activity;let e;
+    const activities=['other-manager-flight','reconnect','readiness','retarget','view-only','main-type','main-paste','plus-new-draft','second-chain','hidden','hidden-post','holding','missing-draft','queued-edit','queued-delete','queued-manual'];
+    for(const device of ['phone','desktop'])for(const activity of activities)for(const backend of (activity==='plus-new-draft'?['claude','opencode']:['claude']))for(const closed of (['other-manager-flight','reconnect','readiness','hidden','holding','missing-draft'].includes(activity)?[true,false]:[true])){
+      const name=device+' · '+(activity==='plus-new-draft'?backend+' · ':'')+(closed?'closed':'open')+' · '+activity;let e;
       try{
-        e=await page(device);const {w,d,fx,store,box}=e;
+        e=await page(device,backend);const {w,d,fx,store,box}=e;
+        // The page's own status/toast node, watched as it is written: the staging line appears when the reply's blocks land and its
+        // automatic Send stages its own chip, before the earlier Send it waits for has settled.
+        let plusStatus=null;
+        if(activity==='plus-new-draft'){
+          const el=d.getElementById(e.isPhone?'m-status':'status'),seen=[],proto=Object.getOwnPropertyDescriptor(w.Node.prototype,'textContent');
+          Object.defineProperty(el,'textContent',{configurable:true,get(){return proto.get.call(this);},set(v){seen.push(String(v));proto.set.call(this,v);}});
+          plusStatus=seen;
+        }
         const earlier=async()=>{
           if(activity==='other-manager-flight'){await e.select(1);fx.postHold=true;e.edit(box,'OTHER MANAGER MESSAGE');e.send();await until(()=>fx.posts.length===1,'other Manager Send');await e.select(0);}
           if(activity==='reconnect'||activity==='readiness'){
@@ -135,19 +143,25 @@
           e.edit(box,'SLEEPING MANAGER MESSAGE');e.send();await until(()=>fx.reconnects.length===1,'reconnect');
           if(activity==='readiness'){fx.pendingReady=true;fx.reconnects[0]();await until(()=>fx.readiness.length>0,'readiness wait');}
           }
+          if(activity==='plus-new-draft'){
+            // An ordinary Send in flight, then a draft of its own with words in the box: that draft is the one ＋ must leave alone.
+            fx.postHold=true;e.edit(box,'EARLIER SEND');e.send();await until(()=>fx.posts.length===1,'earlier Send');
+            d.querySelector(e.isPhone?'#m-drafts .dr-add':'#drafts .dr-add').click();await sleep(5);
+            e.edit(box,'DRAFT BEFORE PLUS');
+          }
         };
-        if(!closed)await earlier();await e.start();if(closed)e.$('.opc-reply-close').click();const focus=d.activeElement?.id||d.activeElement?.tagName;if(closed)await earlier();
+        if(!closed)await earlier();await e.start();if(!closed)w.opcReply.open({star:{key:KEY}});if(closed)check(name+' · → Send closed the view at once',!w.opcReply.isOpen());const focus=d.activeElement?.id||d.activeElement?.tagName;if(closed)await earlier();
         if(activity==='retarget')await e.select(1);
         if(activity==='view-only')check(name+' · the real viewer opens B read-only',await e.viewOnly()===fx.managers[1].executionId,e.snapshot());
         if(activity==='main-type'||activity==='main-paste'){box.focus();e.edit(box,'Other thread: dictating while Reply runs.',activity==='main-paste'?'insertFromPaste':'insertText');}
         if(activity==='holding'){if(closed)w.opcReply.open({star:{key:KEY}});e.edit(e.$('textarea'),'MORE WORDS WHILE IT RAN');if(closed)e.$('.opc-reply-close').click();}
-        if(activity==='second-chain'){await e.writer(0);await e.start(KEY2);e.$('.opc-reply-close').click();await e.writer(1);fx.postHold=true;await e.land(1);await until(()=>fx.posts.length===1,'second chain Send');}
+        if(activity==='second-chain'){await e.writer(0);await e.start(KEY2);if(w.opcReply.isOpen())e.$('.opc-reply-close').click();await e.writer(1);fx.postHold=true;await e.land(1);await until(()=>fx.posts.length===1,'second chain Send');}
         if(activity==='hidden'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));}
         if(activity.startsWith('queued-')){fx.postHold=true;e.edit(box,'EARLIER SEND');e.send();await until(()=>fx.posts.length===1,'earlier Send');}
         if(activity==='hidden-post')fx.postHold=true;
         await e.writer(0);await e.land(0,{gap:activity==='missing-draft',during:activity.startsWith('main-')?()=>{e.edit(box,box.value+' Still dictating as the blocks land.');fx.holdingAtLand=w.opcReply.reply(KEY)?.holding?.text;}:null});
         const before=e.snapshot();scenarios.push({name,focus,before});
-        const waiting=['other-manager-flight','reconnect','readiness','second-chain'].includes(activity)||activity.startsWith('queued-'),stopped=['holding','missing-draft'].includes(activity);
+        const waiting=['other-manager-flight','reconnect','readiness','second-chain','plus-new-draft'].includes(activity)||activity.startsWith('queued-'),stopped=['holding','missing-draft'].includes(activity);
         check(name+' · expected immediate Send or deliberate stop',waiting?before.sent.length===(activity==='second-chain'?1:0):stopped?before.sent.length===0:before.sent.length===1,before);
         if(waiting){
           if(activity.startsWith('queued-')){
@@ -156,12 +170,32 @@
             if(activity==='queued-delete')store.remove(id);
             if(activity==='queued-manual')await w.page.send(); // same waiting draft through the actual ordinary Send entry
           }
-          fx.postHold=false;if(activity==='other-manager-flight'||activity==='second-chain')fx.posts[0].release();
+          let plus=null;
+          if(activity==='plus-new-draft'){
+            // The page's own ＋ in its draft row (switchDraft(null) → drafts.openEmpty()) while the reply's chain waits, then words in
+            // the new empty draft.
+            const beforeId=store.activeId(),beforeDraft=store.get(beforeId);
+            plus={seen:plusStatus,beforeId,beforeText:beforeDraft?.text,beforeRev:beforeDraft?.rev};
+            d.querySelector(e.isPhone?'#m-drafts .dr-add':'#drafts .dr-add').click();await sleep(5);
+            plus.id=store.activeId();plus.openedWith=store.get(plus.id)?.text;
+            e.edit(box,'NEW DRAFT WORDS');await sleep(5);
+            plus.typed=box.value;plus.beforeUnchanged=store.get(plus.beforeId)?.text===plus.beforeText&&store.get(plus.beforeId)?.rev===plus.beforeRev;
+          }
+          fx.postHold=false;if(activity==='other-manager-flight'||activity==='second-chain'||activity==='plus-new-draft')fx.posts[0].release();
           else if(activity.startsWith('queued-'))fx.posts[0].release();
           else {fx.pendingReady=false;if(activity==='reconnect')fx.reconnects[0]();else fx.readiness.splice(0).forEach(fn=>fn());}
           await until(()=>!w.page.state.sending,'earlier work settled');await sleep(150);const after=e.snapshot();scenarios.at(-1).after=after;
           check(name+' · automatic reply follows the earlier Send exactly once (edited/deleted words are not sent)',activity==='queued-edit'||activity==='queued-delete'?fx.posts.length===1:fx.posts.length===2&&after.sent.length===(activity==='second-chain'?2:1),after);
           if(activity==='queued-edit')check(name+' · edited words kept on their own chip',box.value==='EDITED WAITING REPLY'&&store.get(fx.stages[0].id)?.text===box.value,after);
+          if(activity==='plus-new-draft'){
+            const replyPost=fx.posts[1];
+            check(name+' · the reply sends once, from its own staged chip and with its whole text',after.sent.length===1&&fx.posts.length===2&&fx.stages.length===1&&
+              replyPost?.body.original===fx.stages[0].text&&replyPost.body.submitted.includes('**User says:**\n\nYes, reply 1.'),after);
+            check(name+' · the new draft keeps exactly the typed words and is not sent',store.activeId()===plus.id&&box.value==='NEW DRAFT WORDS'&&store.get(plus.id)?.text==='NEW DRAFT WORDS'&&plus.openedWith===''&&
+              !String(fx.posts[1]?.body.submitted||'').includes('NEW DRAFT WORDS')&&!String(fx.posts[0]?.body.submitted||'').includes('NEW DRAFT WORDS'),after);
+            check(name+' · the draft that was in the box before ＋ is untouched',plus.beforeUnchanged&&store.get(plus.beforeId)?.text===plus.beforeText,after);
+            check(name+' · staging says the reply sends by itself from its own chip',plus.seen.some(t=>t.includes('↩ Reply sending by itself from its')),{seen:plus.seen,after});
+          }
           if(!activity.startsWith('queued-')&&after.sent.length===(activity==='second-chain'?1:0)){
             const staged=fx.stages.find(s=>s.text.includes('Yes, reply 1.')),n=fx.posts.length;
             d.querySelector('.dr-chip[data-id="'+staged.id+'"]')?.click();const loaded=box.value===staged.text,note=store.get(staged.id)?.note;
