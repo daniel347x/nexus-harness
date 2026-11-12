@@ -84,6 +84,14 @@ def test_empty_answer_is_not_ready(monkeypatch, reply):
     assert result["status"] == "unavailable" and result["at"] is None and result["text"] is None
 
 
+def test_the_writer_s_time_limit_grows_with_a_large_prompt_so_size_never_stops_it(monkeypatch):
+    limits = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, limit: limits.append(limit) or {"text": "FOR: ok"}))
+    for size in (1_000, 440_000, 1_154_000, 1_540_000):  # about 455, 200K, 525K and 700K estimated tokens
+        assert S.summarize_one("x" * size, "claude-opus-5-5", "high")["status"] == "ready"
+    assert limits == [180, 180, 473, 630]
+
+
 def test_writer_failure_is_explicit_not_a_core_failure(monkeypatch):
     def fail(*a, **k):
         raise RuntimeError("Fixture transport unavailable")

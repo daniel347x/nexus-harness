@@ -369,7 +369,9 @@ route, and every build is a full one. **Over 300K** a gatherer selects the evide
 `--research` forces the gathered route for the build it starts ("dig now"); it never changes the key. **No writer
 prompt exceeds 700K**: over it, the gatherer gets one "trim to N" turn with its per-item sizes, then selected
 evidence is dropped oldest-first (never the maps or SkyView), then the current messages are cropped in the middle;
-every omission is recorded in the prompt's coverage section and on the receipt. Size is never a failure.
+every omission is recorded in the prompt's coverage section and on the receipt. Size is never a failure: the
+sealed writer's time limit is 180 s up to 200K estimated prompt tokens and grows in proportion above (about 630 s
+at 700K).
 
 **Updates and deltas.** Ordinary source changes (reports, continuations, quick legs and any note-bearing program
 record) wait inside the key's successful-generation hour; new or incompatible keys and changed

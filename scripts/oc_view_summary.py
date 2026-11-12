@@ -14,6 +14,7 @@ composed for each response, not stored or fed back as a model conclusion.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -25,9 +26,17 @@ from zoneinfo import ZoneInfo
 from oc_running import brief
 
 DEFAULT_MODEL = "claude-opus-5-5:high"
-CALL_SECONDS = 180  # The existing sealed writer's per-call behavior, not a research deadline.
+CALL_SECONDS = 180  # The sealed writer's per-call limit up to CALL_SCALE_TOKENS of prompt, not a research deadline.
+CALL_SCALE_TOKENS = 200_000  # past it the limit grows with the prompt: size is never a failure
 PARALLEL = 6
 PANE = Path(__file__).resolve().parents[1] / "transcription-pane"
+
+
+def call_limit(prompt: str) -> int:
+    """Seconds the sealed writer may take: CALL_SECONDS up to CALL_SCALE_TOKENS estimated prompt tokens, proportionally
+    more above (about 630 s at the 700K ceiling), so a large gathered selection is never stopped for its size."""
+    from oc_view_cache import opus_tokens
+    return max(CALL_SECONDS, math.ceil(CALL_SECONDS * opus_tokens(prompt) / CALL_SCALE_TOKENS))
 
 SYSTEM = """You write one account of an AI-agent program for Dan, who follows dozens of programs over hours or days.
 Give him perspective before the leading edge: what it is for, the meaningful journey, how far the actual plan has
@@ -302,13 +311,13 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One sealed account generation with real model effort account time and usage; account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
+#   comment=One sealed account generation with real model effort account time and usage, its time limit growing with the prompt past 200K estimated tokens (call_limit); account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
 # ]
 def summarize_one(prompt: str, model: str, effort: str, *, hint=None) -> dict:
     """Only useful nonempty output can replace a base account; no old prompt-hash entry is promoted."""
     system = SYSTEM + FOCUS_SYSTEM if hint and hint.strip() else SYSTEM
     try:
-        answer = _writer().write(system, prompt, model, effort, limit=CALL_SECONDS)
+        answer = _writer().write(system, prompt, model, effort, limit=call_limit(prompt))
     except Exception as error:
         return summary_result("unavailable", model=model, effort=effort, error=brief(error, 300))
     text = str(answer.get("text") or "").strip()
