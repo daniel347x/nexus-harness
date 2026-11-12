@@ -42,7 +42,8 @@ def world(monkeypatch, tmp_path):
 
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
                            cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
-                           completed_accounts={}, summary_notes=[], summary_status=None, observations=[])
+                           completed_accounts={}, summary_notes=[], summary_status=None, observations=[],
+                           history={}, roots={}, history_note=None)
 
     def db(where, params):
         data.reads.append((where, params))
@@ -99,6 +100,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: Cards(data.cards))
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: data.pins)
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: data.seals)
+    monkeypatch.setattr(N, "history_sources", lambda: (copy.deepcopy(data.history), data.roots, data.history_note))
     monkeypatch.setattr(N, "newest_messages", newest)
     monkeypatch.setattr(N, "mark_relays", lambda rows: None)
     monkeypatch.setattr(oc_relay_marker, "relay_footer", lambda *a: [])
@@ -857,3 +859,70 @@ def test_a_ready_requested_account_returns_at_once_with_wait(world, capsys, monk
     with pytest.raises(SystemExit) as raised:
         V.main(["--json", "-v", "AAAAAA", "--wait", "540"])
     assert raised.value.code == 0
+
+
+DAY = 24 * HOUR
+
+
+def trimmed_history(world):
+    """History's units: Claude-visible GGGGGG and OpenCode-only DDDDDD trimmed inside 30 days, EEEEEE trimmed
+    before it, HHHHHH active with live conversations; root titles from --find's cache for DDDDDD only."""
+    def unit(last, conversations, trimmed, title):
+        return {"first": last - DAY, "last": last, "conversations": conversations, "trimmed": trimmed,
+                "sealedAt": last + HOUR, "seal": "[ap:SEAL01]", "title": title, "ms": "250"}
+    world.history = {"GGGGGG": unit(NOW - 20 * DAY, 2, 2, "Gamma, the Conductor's title"),
+                     "DDDDDD": unit(NOW - 10 * DAY, 3, 3, "PROGRAM · Delta, cropped Conductor ti"),
+                     "EEEEEE": unit(NOW - 40 * DAY, 4, 4, "Epsilon"),
+                     "HHHHHH": unit(NOW - 5 * DAY, 2, 0, "Eta, live but quiet")}
+    world.roots = {"DDDDDD": {"title": "Delta: the whole root title", "kind": "quick", "archived": True, "ms": "250"}}
+    world.claude = [session("cc-gamma-seat", "worker seat", NOW - 20 * DAY + 5 * HOUR, program="[ap:GGGGGG]", kind="seat")]
+    world.claude[0]["time"]["created"] = NOW - 20 * DAY - HOUR
+    return world
+
+
+def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
+    trimmed_history(populated(world))
+    assert "[ap:DDDDDD]" not in [e["handle"] for e in N.snapshot_wire(build(all=True))["entries"]]
+    snapshot = build(since="30d", all=True)
+    wire = N.snapshot_wire(snapshot)
+    entries = {e["handle"]: e for e in wire["entries"]}
+    assert "[ap:EEEEEE]" not in entries and "[ap:HHHHHH]" not in entries   # outside the window · not trimmed
+    delta, gamma = entries["[ap:DDDDDD]"], entries["[ap:GGGGGG]"]
+    assert (delta["title"], delta["group"], delta["reason"], delta["sealed"]) == (
+        "Delta: the whole root title", "finished", "sealed completed", "completed")
+    assert delta["updatedAt"] == NOW - 10 * DAY and delta["lead"] is None and delta["markers"] == [N.TRIMMED]
+    assert (gamma["title"], gamma["markers"]) == ("Gamma, the Conductor's title", [N.TRIMMED])
+    assert entries["[ap:AAAAAA]"]["markers"] == [] and wire["status"] == "ok"
+    assert set(delta) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers",
+                          "busyCount", "lead", "card", "detail"}
+    assert wire["counts"]["finished"] == 14 and not world.writer_calls
+    handles = [e["handle"] for e in wire["entries"]]
+    assert handles.index("[ap:DDDDDD]") < handles.index("[ap:GGGGGG]")   # newest activity first among the finished
+    line = next(l for l in N.render_now(snapshot) if "[ap:DDDDDD]" in l)
+    assert line.startswith("✓ [ap:DDDDDD] Delta: the whole root title · sealed completed · last active 10d · " + N.TRIMMED)
+
+
+def test_a_busy_or_resumed_program_is_never_marked_trimmed(world):
+    trimmed_history(populated(world))
+    world.claude.append(session("cc-gamma-new", "worker seat", NOW - HOUR, program="[ap:GGGGGG]", kind="seat"))
+    gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
+    assert gamma["markers"] == [] and gamma["title"] == "Gamma, the Conductor's title"
+    world.claude.pop()
+    world.claude_status = {"cc-gamma-seat": "busy"}
+    gamma = next(e for e in N.snapshot_wire(build(since="30d", all=True))["entries"] if e["handle"] == "[ap:GGGGGG]")
+    assert gamma["group"] == "running" and gamma["markers"] == []
+
+
+def test_a_named_trimmed_program_gets_its_name_mark_and_last_activity(world):
+    trimmed_history(populated(world))
+    snapshot = build(program=["DDDDDD"], verbose=True, summary=False)
+    entry = N.snapshot_wire(snapshot)["entries"][0]
+    assert (entry["title"], entry["markers"], entry["updatedAt"]) == ("Delta: the whole root title", [N.TRIMMED], NOW - 10 * DAY)
+    assert N.TRIMMED in "\n".join(N.render_now(snapshot))
+
+
+def test_unreadable_history_is_one_note_never_a_failure(world):
+    populated(world)
+    world.history_note = "History unavailable (fixture): trimmed programs left out"
+    wire = N.snapshot_wire(build(since="30d"))
+    assert world.history_note in wire["notes"] and wire["status"] == "ok" and wire["counts"]["finished"] == 12

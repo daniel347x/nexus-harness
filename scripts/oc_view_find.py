@@ -135,13 +135,13 @@ def read_history() -> tuple[dict, str | None]:
     try:
         con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
         if con is None:
-            return {}, "History archive not found: trimmed programs are not indexed"
+            return {}, "History archive not found: trimmed programs left out"
         try:
             return history_programs(con), None
         finally:
             con.close()
     except Exception as error:  # noqa: BLE001 — a missing source is said in the index, never fatal
-        return {}, f"History unavailable ({crop(error, 160)}): trimmed programs are not indexed"
+        return {}, f"History unavailable ({crop(error, 160)}): trimmed programs left out"
 
 
 def parse_roots(text: str) -> dict:
@@ -190,6 +190,11 @@ async def read_roots(wf, *, refresh=False, now=None) -> tuple[dict, str | None]:
         if cached.get("roots"):
             return cached["roots"], f"Workflowy root titles from {day(cached['at'] * 1000)} (render failed: {crop(error, 120)})"
         return {}, f"Workflowy root titles unavailable ({crop(error, 160)})"
+
+
+def cached_roots() -> dict:
+    """The root titles read_roots last kept, whatever their age, for a reader that makes no Workflowy call."""
+    return (_load(STATE / "roots.json") or {}).get("roots") or {}
 
 
 def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
@@ -253,7 +258,7 @@ def _where(history, live, root, roots_known) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The find index: one entry per program (never a quick seat outside a program) merged from History's units (trimmed programs included), the 📇 cards, the NOW classification of the last week's live sessions and Workflowy's live and archived #prog-root titles; seals and program stars give program_cards.group's verdict; newest activity first, undated roots last; --since keeps the window.,
+#   comment=The find index: one entry per program (never a quick seat outside a program) merged from History's units (trimmed programs included), the 📇 cards, the NOW classification of the last week's live sessions and Workflowy's live and archived #prog-root titles; seals and program stars give program_cards.group's verdict and reason; newest activity first, undated roots last; --since keeps the window. The compact NOW list names and adds its trimmed programs from it (oc_view_now.history_rows).,
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
     """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
@@ -287,6 +292,7 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
             "kind": card.get("kind") or (w or {}).get("kind"),
             "ms": (h or {}).get("ms") or (w or {}).get("ms"),
             "first": first, "last": last, "group": display, "sealed": sealed, "sealedAt": sealed_at,
+            "reason": (l.get("reason") or "") if l else verdict[1],
             "state": _state(c, sealed, sealed_at, l, verdict),
             "where": _where(h, l, w, roots_known),
             "trimmed": bool(h and h.get("conversations") and h.get("trimmed", 0) >= h["conversations"] and not l),

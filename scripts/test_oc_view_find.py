@@ -104,6 +104,7 @@ def test_program_index_merges_sources_newest_first_undated_last():
     assert "done" in live["state"] and live["where"].startswith("conversations live")
     assert old["title"] == "OpenCode proxy: back off 429s for 25 minutes"   # the Workflowy root title wins
     assert old["trimmed"] and old["sealed"] == "completed"
+    assert (new["reason"], old["reason"]) == ("no result yet", "sealed completed")   # the live row's, else group's
     assert old["where"] == "conversations trimmed · root 📦 archived"
     assert (early["last"], early["ms"], early["where"]) == (None, "19", "root 📦 archived")
     assert "no root under Manager Sessions" in live["where"]

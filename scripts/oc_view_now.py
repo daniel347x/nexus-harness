@@ -9,9 +9,10 @@ the same block for one program, whatever its age.
 
 Sources, all read-only: OpenCode's own database for the session window and the messages (the API when the
 database cannot be read), the Claude host's inventory and transcripts, the local 📇 card store (ProgramCards),
-the seal ledger and the star store. A program whose Conductors are shown (running, or expanded by `-v`) also
-gets its sessions of any age, as a named program does, so an idle Conductor older than the window and its
-predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
+the seal ledger, the star store, and History's program units through `--find`'s index (history_rows): a program
+whose conversations were all trimmed keeps its row, marked 📦 trimmed, under its real name. A program whose
+Conductors are shown (running, or expanded by `-v`) also gets its sessions of any age, as a named program does,
+so an idle Conductor older than the window and its predecessors still appear. The compact view makes no Workflowy call; verbose and `--records` read each program
 root note once, cache-only (oc_view.read_program_records_bounded). Text and --json project the same built
 snapshot, including selections, omissions and verbose material; JSON never renders or pushes a modal.
 """
@@ -44,6 +45,7 @@ SCAN = 400                   # newest assistant messages scanned for text and th
 API_SECONDS = 20.0           # the API listing's deadline when the database cannot be read
 EASTERN = ZoneInfo("America/New_York")
 GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
+TRIMMED = "📦 trimmed (in History)"   # a program whose conversations History says were all trimmed
 WINDOW_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mhd]?)\Z", re.I)
 
 
@@ -254,6 +256,7 @@ class Row:
     owed: list = field(default_factory=list)
     sealed: str | None = None
     markers: list = field(default_factory=list)
+    trimmed: bool = False     # History holds its conversations only (history_rows)
 
 
 def _busy(state) -> bool:
@@ -369,12 +372,14 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
             if row.markers:
                 parts.append(row.markers[0] + (f" (+{len(row.markers) - 1} more sessions)" if len(row.markers) > 1 else ""))
         elif row.group == "needs_you":
-            parts += [row.reason.split(" · ")[0], lead_text(row, status, now_ms)]
+            parts += [row.reason.split(" · ")[0], TRIMMED if row.trimmed and not row.lead else lead_text(row, status, now_ms)]
+            if row.trimmed and row.lead:
+                parts.append(TRIMMED)
             if row.owed:
                 parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
-            parts += [state, f"last active {age(row.updated, now_ms)}"]
+            parts += [state, f"last active {age(row.updated, now_ms)}"] + ([TRIMMED] if row.trimmed else [])
             if row.owed:
                 parts.append("owed: " + brief(row.owed[0], 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
@@ -782,6 +787,68 @@ def _named_row(handle: str, cards) -> Row:
                list(((card or {}).get("owed") or {}).get("items") or []))
 
 
+def history_sources() -> tuple[dict, dict, str | None]:
+    """History's program units and --find's cached root titles (oc_view_find), both local: no Workflowy call."""
+    from oc_view_find import cached_roots, read_history
+    history, problem = read_history()
+    return history, cached_roots(), problem
+
+
+# @beacon[
+#   id=oc-view-now@history_rows,
+#   slice_labels=opc-basic,opc-boom,
+#   kind=ast,
+#   comment=History's programs in the NOW list through --find's index (oc_view_find.program_index over History's units, the cards and the cached root titles; no Workflowy call): a listed program its sessions leave unnamed gets its real name; one whose conversations History says were all trimmed is marked 📦 trimmed unless it is busy or has a session started after History's last activity (a resumed program); with a window, each program active in it whose conversations were all trimmed and that no live source lists gets its own row; an unreadable History is one note.,
+# ]
+def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards=None) -> list[Row]:
+    """The rows with History's names, marks and (cut_ms given) trimmed programs added, re-sorted in NOW order."""
+    from oc_pins import SessionPins
+    from oc_view_find import program_index
+    from program_cards import ProgramCards, core_of
+    import oc_seal_ledger
+    history, roots, problem = history_sources()
+    if problem:
+        window.notes.append(problem)
+    if not history:
+        return rows
+    listed = {core_of(r.handle): r for r in rows if r.kind == "program"}
+    added = [core for core, h in history.items() if cut_ms is not None and core not in listed
+             and (h.get("last") or 0) >= cut_ms and h.get("conversations") and h.get("trimmed", 0) >= h["conversations"]]
+    wanted = set(added) | (set(listed) & set(history))
+    if not wanted:
+        return rows
+    cards = cards or ProgramCards()
+    try:
+        seals = oc_seal_ledger.read()
+    except Exception:  # noqa: BLE001 — seals and stars refine the group only
+        seals = {}
+    try:
+        pins = SessionPins().all()
+    except Exception:  # noqa: BLE001
+        pins = {}
+    loaded = {core: listed[core].card if core in listed else cards.load(core) for core in wanted}
+    entries = {e["core"]: e for e in program_index(
+        {core: history[core] for core in wanted}, {core: card for core, card in loaded.items() if card}, {},
+        {core: roots[core] for core in wanted if core in roots}, seals=seals, pins=pins, roots_known=False)}
+    for core, row in listed.items():
+        entry, last = entries.get(core), (history.get(core) or {}).get("last") or 0
+        if not entry:
+            continue
+        if row.title == "name unavailable" and entry["title"] != "(untitled)":
+            row.title = entry["title"]
+        started = [(s.get("time") or {}).get("created") or 0 for s in getattr(row.entry, "members", None) or []]
+        row.trimmed = entry["trimmed"] and not row.busy and all(at <= last + 60_000 for at in started)
+        row.updated = row.updated or last
+    if not added:
+        return rows
+    rows = rows + [Row(("program", entry["handle"]), "program", entry["handle"], entry["title"], entry["group"],
+                       entry["reason"], history[core]["last"], [], None, None, None, loaded.get(core),
+                       list(entry["owed"]), entry["sealed"], trimmed=True)
+                   for core, entry in ((core, entries[core]) for core in added)]
+    order = {"running": 0, "needs_you": 1, "finished": 2}
+    return sorted(rows, key=lambda r: (order[r.group], -r.updated))
+
+
 @dataclass
 class NowSnapshot:
     as_of: float
@@ -802,7 +869,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or research replacements.,
+#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or research replacements.,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -819,9 +886,10 @@ async def build_now(args) -> NowSnapshot:
     proxy = mark_relays(rows)
     if programs:
         found = {r.handle: r for r in rows if r.kind == "program"}
-        rows = [found.get(h) or _named_row(h, cards) for h in programs]
+        rows = history_rows([found.get(h) or _named_row(h, cards) for h in programs], None, window, cards=cards)
         targets = rows
     else:
+        rows = history_rows(rows, now_ms - seconds * 1000, window, cards=cards)
         targets = [r for r in rows if r.kind == "program" and (r.group != "finished" or args.all)] if args.verbose else []
     records = {}
     if (args.records or targets) and not args.no_workflowy:
@@ -885,7 +953,7 @@ def entry_wire(row: Row, snapshot: NowSnapshot) -> dict:
     lead = row.lead
     return {"kind": row.kind, "handle": row.handle, "title": row.title, "group": row.group, "reason": row.reason,
             "updatedAt": wire_time(row.updated), "sealed": row.sealed, "owed": list(row.owed),
-            "markers": list(row.markers), "busyCount": len(row.busy),
+            "markers": list(row.markers) + ([TRIMMED] if row.trimmed else []), "busyCount": len(row.busy),
             "lead": {"sid": lead["id"], "number": row.number, "status": session_status(snapshot.window, lead["id"]),
                      "updatedAt": wire_time((lead.get("time") or {}).get("updated"))} if lead else None,
             "card": card_wire(row.card),
