@@ -39,19 +39,22 @@ from oc_common import registry_from_note
 from oc_view import _record_briefs, _record_handle, _record_number, extract_yaml_block
 
 
-POLICY = "boom-story-v3-1"
+POLICY = "boom-story-v3-2"
 SMALL_TOKENS = 32_000
 STORY_TOKENS = 100_000
 LARGE_TOKENS = 300_000
 RECENT_BYTES = 65_536
+LEAD_ROWS = 400  # the most native rows read back before the hour to show a round that began earlier
 AP = re.compile(r"\[ap:[a-z0-9]+\]", re.I)
 REFERENCE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\w-])", re.I)
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*#*\s*$", re.M)
 RESULT = re.compile(r"^#{1,3}\s+(?:Result|PARTIAL)\b", re.I | re.M)
 PLAN_HEADING = re.compile(r"\b(?:purpose|contract|scope|waves?|units?|chains?|plan|dependencies|ordering|remaining|disposition|outcome)\b", re.I)
 OLD_HEADING = re.compile(r"\b(?:original prompt|revision history|changelog|superseded|old prompt|previous revisions)\b", re.I)
+UNIT_TITLE = re.compile(r"^\W*(?:Unit|Wave|Chain|Phase|Stage|Scope)\b", re.I)
+LEG_TITLE = re.compile(r"\bLeg\s*(\d+)\b", re.I)
 CLASSES = ("purpose", "skyview", "brief", "assignment", "report", "decision", "plan", "scope",
-           "ledger", "state", "human", "working", "quick_leg", "program", "messages", "card")
+           "ledger", "state", "human", "working", "quick_leg", "leg", "program", "messages", "card")
 
 
 def _get(value, key, default=None):
@@ -268,6 +271,10 @@ def _decision_owner(row, registry, index, sessions, report_references):
     by_report += report_references.get(row["id"], [])
     if len(set(by_report)) == 1:
         return by_report[0], "report evidence reference"
+    return _interval_owner(row, registry, sessions)
+
+
+def _interval_owner(row, registry, sessions):
     by_id = {session.get("id"): session for session in _sessions(sessions)}
     intervals = [(entry["number"], _seconds((by_id.get(entry.get("sessionId"), {}).get("time") or {}).get("created"), native=True))
                  for entry in registry]
@@ -278,6 +285,33 @@ def _decision_owner(row, registry, index, sessions, report_references):
         if created is not None and started <= created < end:
             return number, "observed session interval; authorship uncertain"
     return None, "unassigned chronological record; authorship uncertain"
+
+
+def _leg_owner(row, registry, sessions, report_references):
+    """The Conductor a leg belongs to: its title's conductor number, else the one registry report citing it, else
+    the session interval its socket was written in; never a number its prompt merely mentions."""
+    title = re.search(r"\bconductor\s*-?\s*(\d{1,4})\b", row.get("title") or row.get("name") or "", re.I)
+    if title:
+        return int(title[1]), "the leg title's Conductor"
+    by_report = set(report_references.get(row["id"], []))
+    if len(by_report) == 1:
+        return by_report.pop(), "report evidence reference"
+    return _interval_owner(row, registry, sessions)
+
+
+def _leg_place(row, index, classes, root):
+    """(unit row or None, leg label) for one leg socket: the nearest Unit/Wave/Chain/Phase/Stage/scope container
+    above it, else its topmost container below the root; the leg's own "Leg N" when its title names one."""
+    unit, top = None, None
+    parent = index.rows.get(row.get("parent_id"))
+    while parent and not (root and parent["id"] == root["id"]):
+        if classes.get(parent["id"]) == "scope" or UNIT_TITLE.search(parent.get("title") or ""):
+            unit = parent
+            break
+        top = parent
+        parent = index.rows.get(parent.get("parent_id"))
+    match = LEG_TITLE.search(row.get("title") or "")
+    return unit or top, f"Leg {match[1]}" if match else None
 
 
 def _class(row):
@@ -313,11 +347,44 @@ def _card_text(card, keys):
     return "\n\n".join(out)
 
 
+def _leg_list(sockets, candidates, selected, index, classes, root, *, ordered=False):
+    """Every leg of the program, in history order, for the gatherer's brief: handle, title, unit, leg, status
+    ("result", "no Result yet" or "unread"), Conductor, rendered size and whether the packet carries it. A leg
+    whose title names no "Leg N" is numbered by its place among its unit's legs. `ordered` keeps the given order
+    (a quick program's legs, already in the packet's order)."""
+    items = {item["id"]: item for item in candidates if item["class"] in ("leg", "quick_leg")}
+    chosen = {id(item) for item in selected}
+    out = []
+    for row, status in sockets:
+        item = items.get(row["id"])
+        unit, label = _leg_place(row, index, classes, root)
+        out.append({"id": row["id"], "handle": row.get("ap_id") or row["id"], "title": row.get("title") or row.get("name") or "",
+                    "class": (item or {}).get("class"),
+                    "unit": {"handle": unit.get("ap_id") or unit["id"], "title": unit.get("title") or ""} if unit else None,
+                    "leg": label, "status": status, "conductor": (item or {}).get("conductor"),
+                    "createdAt": _seconds(row.get("created_at")), "order": row.get("order", 0),
+                    "lines": [item["ranges"][0][0], item["ranges"][-1][1]] if item and item["ranges"] else None,
+                    "lineCount": (item or {}).get("lineCount"),
+                    "characters": len(_render(item)) if item and item["text"] is not None else 0,
+                    "inPacket": bool(item) and id(item) in chosen})
+    by_unit = defaultdict(list)
+    for entry in out:
+        by_unit[(entry["unit"] or {}).get("handle")].append(entry)
+    for group in by_unit.values():
+        group.sort(key=lambda entry: (entry["createdAt"] if entry["createdAt"] is not None else math.inf, entry["order"]))
+        for number, entry in enumerate(group, 1):
+            entry["leg"] = entry["leg"] or f"leg {number} of {len(group)}"
+    if not ordered:
+        out.sort(key=lambda entry: (entry["conductor"] if entry["conductor"] is not None else math.inf,
+                                    entry["createdAt"] if entry["createdAt"] is not None else math.inf, entry["order"]))
+    return out
+
+
 # @beacon[
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions and actual quick legs with measured coverage; a delta carries only records changed since the base cut (orientation and overlays only when they changed) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+#   comment=Selects whole reports Ledger decisions actual quick legs and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the legs list the gatherer's brief names; a delta carries only records changed since the base cut (orientation and overlays only when they changed) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
@@ -328,6 +395,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     records only; the independent purpose fingerprint covers outside contracts.
     ``inProgram`` records discovery; ``programRecord`` also recognizes this
     program's registered reports and actual policy.job, even on direct recovery.
+    A full program's leg Results are priority 0 like its reports: never dropped by
+    the soft target, and counted in the measured packet. ``legs`` lists every leg.
     """
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
     interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
@@ -344,10 +413,12 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         quick = parsed.get("quick_state") if isinstance(parsed.get("quick_state"), dict) else {}
     index, candidates, represented, missing = HandleIndex(rows), [], set(), []
     classes = {row["id"]: _class(row) for row in rows}
-    if not (policy.get("job") or quick or policy.get("profile") == "quick"):
-        # Full-program worker sockets can carry prog-result too. They are
-        # supporting results, not an invented quick-leg history before -001.
-        classes = {identifier: "working" if kind == "quick_leg" else kind for identifier, kind in classes.items()}
+    full_program = not (policy.get("job") or quick or policy.get("profile") == "quick")
+    if full_program:
+        # A full program's worker sockets carry prog-result: each in-program one is a leg whose Result section is
+        # guaranteed history, never an invented quick-leg history before -001. One outside the program is context.
+        classes = {identifier: ("leg" if index.rows[identifier].get("in_program", True) else "working")
+                   if kind == "quick_leg" else kind for identifier, kind in classes.items()}
     newest = registry[-1] if registry else {}
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     current_briefs = set(newest.get("briefs") or [])
@@ -432,8 +503,24 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         legs.insert(0, job)
     for row in sorted(legs, key=lambda row: (0 if job and row["id"] == job["id"] else 1, row.get("order", 0), row["id"])):
         add(row, "quick_leg", "history", attribution="actual ordered Result leg; PARTIAL resumes in place")
+    # A full program's leg Results: each worker socket's Result section (from its first Result or PARTIAL heading
+    # to the end), whole, at the guaranteed priority, in history order beside its Conductor's reports and decisions.
+    # Only the Result is guaranteed: the prompt above it, and a socket with no Result yet, stay soft working notes.
+    sockets = []
+    for row in rows:
+        if classes[row["id"]] != "leg":
+            continue
+        note = row.get("note")
+        split = RESULT.search(note) if isinstance(note, str) else None
+        sockets.append((row, "result" if split else "no Result yet" if isinstance(note, str) else "unread"))
+        if isinstance(note, str) and not split:
+            continue
+        number, attribution = _leg_owner(row, registry, sessions, report_references)
+        line = note.count("\n", 0, split.start()) + 1 if split else 1
+        add(row, "leg", "history", ranges=[(line, len(note.splitlines()))] if split else None, number=number,
+            attribution="leg Result, its socket's Result section · " + attribution)
 
-    primary_rows = [row for row in rows if classes[row["id"]] in {"report", "decision", "state", "plan", "scope", "quick_leg"}
+    primary_rows =[row for row in rows if classes[row["id"]] in {"report", "decision", "state", "plan", "scope", "quick_leg"}
                     or root and row["id"] == root["id"]]
     referenced = {hit["id"] for row in primary_rows for handle in _references(row.get("note")) if (hit := index.resolve(handle))}
     # Explicit human accounts, including cited Navigator accounts, have meaning
@@ -448,9 +535,15 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                 overviews[key] = row
     for row in rows:
         identifier, kind = row["id"], classes[row["id"]]
-        if identifier in represented:
+        if identifier in represented and kind != "leg":
             continue
-        if root and identifier == root["id"]:
+        if kind == "leg":
+            # A leg's prompt above its Result (add() keeps only the lines its Result left) or a socket with no
+            # Result yet: the ordinary soft working-note fallback, as before.
+            add(row, "working", "history", priority=2 if identifier in referenced else 3,
+                reason="A leg socket's prompt above its Result" if identifier in represented else
+                "A leg socket with no Result section yet")
+        elif root and identifier == root["id"]:
             add(row, "program", "overlays")
         elif kind in {"plan", "scope", "ledger", "state"}:
             add(row, kind, "overlays", ranges=_windows(row.get("note") or "", plan=kind in {"plan", "scope"}),
@@ -545,7 +638,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             total += size
 
     section_order = {"orientation": 0, "history": 1, "overlays": 2}
-    type_order = {"brief": 0, "report": 1, "decision": 2, "human": 3, "working": 4}
+    type_order = {"brief": 0, "report": 1, "decision": 2, "leg": 2, "human": 3, "working": 4}
     selected.sort(key=lambda item: (section_order[item["section"]],
                                    -2 if item["class"] == "quick_leg" else item["conductor"] if item["conductor"] is not None else (math.inf if registry and item["section"] == "history" else -1),
                                    type_order.get(item["class"], 0), item["createdAt"] if item["createdAt"] is not None else math.inf,
@@ -570,6 +663,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             version["omissions"] = _missing_ranges(version["ranges"], count)
         elif any(item["id"] == identifier for item in omitted):
             version["deliberatelyOmitted"] = [item["reason"] for item in omitted if item["id"] == identifier]
+    legs = _leg_list(sockets if full_program else
+                     [(index.rows[item["id"]], "result") for item in candidates if item["class"] == "quick_leg"],
+                     candidates, selected, index, classes, root, ordered=not full_program)
 
     purpose_card = (card or {}).get("purpose") or {}
     purpose_card = purpose_card.get("text") if isinstance(purpose_card, dict) else purpose_card
@@ -614,7 +710,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             "watermark": watermark, "reportVersions": report_versions, "measurements": measurements,
             "coverage": {"status": "partial" if missing else "complete", "trimmed": bool(omitted or any(not item["full"] for item in selected)),
                          "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if policy.get("profile") == "quick" else None,
-            "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications, **sections}
+            "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications,
+            "legs": legs, **sections}
     result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(_card_text(card, ("purpose",)))}
                                              for key in ("candidate", "selected")}
     if card:
@@ -811,8 +908,8 @@ def _finalize(result, current=None):
     for error in current.get("errors") or []:
         result["coverage"]["missing"].append({"class": "messages", "reason": str(error), "pending": True})
     heading = f"# Program evidence · {result.get('handle') or 'unknown'} · {result.get('title') or 'unknown title'}\n"
-    mapping = ("Source order: purpose/SkyView/current Briefs; oldest-first registry reports and decisions; "
-               "current plan/state/whole Ledger; current Conductor/primary-worker material. "
+    mapping = ("Source order: purpose/SkyView/current Briefs; oldest-first registry reports, decisions and leg Results; "
+               "current plan/state/whole Ledger; current Conductor/primary-worker material, in whole rounds. "
                "Source order is not authority: newer evidence and later Ledger dispositions can supersede stale snapshots.")
     registry_lines = [f"Conductor -{entry['number']:03d} · {entry.get('sessionId') or 'unbound reservation'} · "
                       f"report: {entry.get('report') or 'none'} · Briefs: {', '.join(entry['briefs']) or 'none'}"
@@ -1119,17 +1216,38 @@ def _native_messages(sid, *, since=None):
                 where += " and time_created >= ?"
                 params.append(since * 1000)
             rows = connection.execute("select type, time_created, data from session_message where " + where + " order by seq asc", params).fetchall()
-        out = []
-        for kind, created, data in rows:
-            value = json.loads(data) if isinstance(data, str) else data
-            if not isinstance(value, dict):
-                raise ValueError(f"Unreadable native message in {sid}")
-            value = {**value, "type": kind, "time": {**(value.get('time') or {}), "created": created}}
-            out.append(value)
-        return out
+        return [_native_row(sid, kind, created, data) for kind, created, data in rows]
     except (OSError, sqlite3.Error):
         from oc_client import oc_messages
         return oc_messages(sid)
+
+
+def _native_row(sid, kind, created, data):
+    value = json.loads(data) if isinstance(data, str) else data
+    if not isinstance(value, dict):
+        raise ValueError(f"Unreadable native message in {sid}")
+    return {**value, "type": kind, "time": {**(value.get('time') or {}), "created": created}}
+
+
+def _starts_mid_round(native, since):
+    """An hour-limited read (nothing before `since`) whose first message is no prompt or steer may begin inside a round."""
+    if not native or any((_seconds((message.get("time") or {}).get("created"), native=True) or math.inf) < since
+                         for message in native):
+        return False
+    return str(native[0].get("type") or native[0].get("role") or "") != "user"
+
+
+def _round_lead_in(sid, since):
+    """OpenCode's native rows before `since` back to the last prompt or steer before it, oldest first, at most
+    LEAD_ROWS: the start of a round the hour begins inside. (messages, complete)."""
+    from oc_view_now import _connect
+    with _connect() as connection:
+        start = connection.execute("select max(seq) from session_message where session_id = ? and type = 'user' "
+                                   "and time_created < ?", (sid, since * 1000)).fetchone()[0]
+        rows = connection.execute("select type, time_created, data from session_message where session_id = ? "
+                                  "and time_created < ? and seq >= ? order by seq desc limit ?",
+                                  (sid, since * 1000, start if start is not None else 0, LEAD_ROWS + 1)).fetchall()
+    return [_native_row(sid, *row) for row in reversed(rows[:LEAD_ROWS])], len(rows) <= LEAD_ROWS
 
 
 def _read_messages(reader, sid, since=None):
@@ -1203,7 +1321,31 @@ def _session_targets(row, registry=None, *, current=False):
 
 def _message_block(message):
     label = f"Conductor -{message['conductor']:03d}" if isinstance(message.get("conductor"), int) else "primary worker"
-    return f"[{_clock(message['at'])} · {label} · {message['sessionId']} · message {message['id']}]\n{message['text']}"
+    turn = {"final": " · its round's final reply", "along": " · written along the way"}.get(message.get("turn"), "")
+    return f"[{_clock(message['at'])} · {label} · {message['sessionId']} · message {message['id']}{turn}]\n{message['text']}"
+
+
+def _session_rounds(native, sid, number, birth):
+    """One session's rounds (oc_view_reports.rounds) with their own assistant texts as boom messages, oldest first;
+    copied fork history before the session's birth is not its own."""
+    from oc_view_reports import rounds
+    out = []
+    for group in rounds(native):
+        texts = []
+        for position in group["positions"]:
+            message = _message(native[position], sid, number)
+            if message and not (birth is not None and message["at"] is not None and message["at"] < birth):
+                texts.append((position, message))
+        out.append({**group, "texts": texts})
+    return out
+
+
+def _turns(group, texts=None):
+    """A round's texts (all of them, or the given subset), each marked: the last text of a closed round is its final
+    reply; every other text was written along the way."""
+    last = group["texts"][-1][1]["id"] if group["closed"] and group["texts"] else None
+    return [{**message, "turn": "final" if message["id"] == last else "along"}
+            for _, message in (group["texts"] if texts is None else texts)]
 
 
 def _session_birth(row, sid, window=None):
@@ -1219,14 +1361,15 @@ def _session_birth(row, sid, window=None):
 #   id=oc-view-story@current_material,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Collects the current registry Conductor and quick primary worker newest turn plus native-hour assistant material without a generation byte cap; excludes known copied fork history and retains source clocks identities and failures independently of the fast display.,
+#   comment=Collects the current registry Conductor and quick primary worker in whole rounds (oc_view_reports.rounds), without a generation byte cap: every assistant text of its newest round with text and of each round with a text in the native hour, oldest first, each marked written along the way or its round's final reply, so an answer written beside a tool call is never lost to a one-line final; excludes known copied fork history and retains source clocks identities and failures independently of the fast display.,
 # ]
 def current_material(row, window=None):
     """Uncropped generation context, not the response-time 64 KiB appendix.
 
     A fixture can supply ``row.read_messages``/``window.read_messages`` and an
-    epoch-second ``now``. The newest assistant turn is retained even when its
-    last text predates the live hour.
+    epoch-second ``now``. Each session contributes whole rounds: its newest round
+    with text, even when that predates the live hour, and every round with a text
+    in the hour. A background notification mid-round does not split a round.
     """
     reader = _get(window, "read_messages") or _get(row, "read_messages")
     now = _get(window, "now", None) or _get(row, "now", None) or time.time()
@@ -1234,22 +1377,15 @@ def current_material(row, window=None):
     for sid, number in _session_targets(row, current=True):
         try:
             native = list(_read_messages(reader, sid))
-            birth = _session_birth(row, sid, window)
-            last_incoming = max((position for position, message in enumerate(native)
-                                 if (message.get("type") or message.get("role")) in {"user", "synthetic"}), default=-1)
-            assistant = []
-            for position, source in enumerate(native):
-                message = _message(source, sid, number)
-                if message and birth is not None and message["at"] is not None and message["at"] < birth:
-                    continue  # copied fork history is not this worker's current work
-                if message:
-                    assistant.append(message)
-                    if position > last_incoming or message["at"] is not None and message["at"] >= now - 3600:
-                        if message["id"] not in seen:
-                            messages.append(message)
-                            seen.add(message["id"])
-            if assistant and not any(message["sessionId"] == sid for message in messages):
-                messages.append(assistant[-1])
+            groups = [group for group in _session_rounds(native, sid, number, _session_birth(row, sid, window))
+                      if group["texts"]]
+            keep = [group for position, group in enumerate(groups) if position == len(groups) - 1 or any(
+                message["at"] is not None and message["at"] >= now - 3600 for _, message in group["texts"])]
+            for group in keep:
+                for message in _turns(group):
+                    if message["id"] not in seen:
+                        messages.append(message)
+                        seen.add(message["id"])
         except Exception as error:
             errors.append(f"Current native messages unavailable for {sid}: {error}")
     messages.sort(key=lambda message: (message["at"] if message["at"] is not None else math.inf, message["sessionId"], message["id"]))
@@ -1286,28 +1422,47 @@ def _crop_message(text, budget):
 #   id=oc-view-story@recent_messages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads registry Conductor and quick primary worker native hour sets without AP reads or copied fork history; deduplicates chronological messages and fits total UTF-8 framing with newest suffix head-tail crops exact omissions and named source gaps.,
+#   comment=Reads registry Conductor and quick primary worker native hour sets without AP reads or copied fork history, completing each round the hour touches (a round that began before the hour from its opening, at most LEAD_ROWS native rows back), each message marked written along the way or its round's final reply; deduplicates chronological messages and fits total UTF-8 framing with newest suffix head-tail crops exact omissions and named source gaps.,
 # ]
 def recent_messages(row, *, registry=None, now=None, since_account=None, read_messages=None, budget=RECENT_BYTES):
-    """Fresh deterministic appendix only; never store it as a model conclusion."""
+    """Fresh deterministic appendix only; never store it as a model conclusion. A round with a text in the hour is
+    shown whole: its texts before the hour (positionally before its first one in the hour) come with it."""
     now = time.time() if now is None else float(now)
-    since, all_messages, errors, seen = now - 3600, [], [], set()
+    since, all_messages, errors, seen, earlier = now - 3600, [], [], set(), 0
     for sid, number in _session_targets(row, registry):
         try:
-            birth = _session_birth(row, sid)
-            for source in _read_messages(read_messages, sid, since):
-                message = _message(source, sid, number)
-                if message and birth is not None and message["at"] is not None and message["at"] < birth:
+            native = list(_read_messages(read_messages, sid, since))
+            if read_messages is None and not sid.startswith("cc-") and _starts_mid_round(native, since):
+                try:
+                    lead, complete = _round_lead_in(sid, since)
+                    native = lead + native
+                    if not complete:
+                        errors.append(f"A round of {sid} began more than {LEAD_ROWS} native messages before the hour; "
+                                      "its opening messages are not shown")
+                except (OSError, sqlite3.Error, ValueError) as error:
+                    errors.append(f"Native messages before the hour unavailable for {sid}: {error}")
+            for group in _session_rounds(native, sid, number, _session_birth(row, sid)):
+                for _, message in group["texts"]:
+                    if message["at"] is None:
+                        errors.append(f"Native message {message['id']} in {sid} has no creation clock; it is not labelled within the hour")
+                hour = [(position, message) for position, message in group["texts"]
+                        if message["at"] is not None and since <= message["at"] <= now]
+                if not hour:
                     continue
-                if message and message["at"] is None:
-                    errors.append(f"Native message {message['id']} in {sid} has no creation clock; it is not labelled within the hour")
-                if message and message["at"] is not None and since <= message["at"] <= now and message["id"] not in seen:
-                    all_messages.append(message)
-                    seen.add(message["id"])
+                lead_in = [(position, message) for position, message in group["texts"]
+                           if position < hour[0][0] and message["at"] is not None and message["at"] < since]
+                for message in _turns(group, lead_in + hour):
+                    if message["id"] not in seen:
+                        all_messages.append(message)
+                        seen.add(message["id"])
+                        earlier += message["at"] < since
         except Exception as error:
             errors.append(f"Native messages unavailable for {sid}: {error}")
     all_messages.sort(key=lambda message: (message["at"], message["sessionId"], message["id"]))
     heading = "Within the last hour, here are the most recent messages from the Conductor."
+    if earlier:
+        heading += (f"\n{earlier} of them came before the hour: a round that began earlier is shown from its start, "
+                    "every message of it.")
     if not all_messages:
         heading += "\nNo recent assistant messages were observed." if not errors else "\nRecent native message coverage is unavailable or incomplete."
     if since_account is not None:

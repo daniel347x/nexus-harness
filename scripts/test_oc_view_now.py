@@ -120,6 +120,30 @@ def test_block_shows_current_texts_tool_and_previous_three(stores, monkeypatch):
     assert "📇 Purpose" in text
 
 
+def test_verbose_lines_carry_the_newest_round_and_the_closing_turn_whole(monkeypatch):
+    """A round's replies written beside tool calls come with its final reply, past the newest five or last three."""
+    def round_of(start, label, steps):
+        return ([{"type": "user", "time": {"created": start}, "text": "go"}]
+                + [assistant(start + 1000 * (i + 1), f"{label} step {i}", tool="bash") for i in range(steps)]
+                + [assistant(start + 1000 * (steps + 1), f"{label} final")])
+    successor = NOW - HOUR
+    histories = {"ses_new": round_of(successor - 200_000, "older", 2) + round_of(successor + 5000, "current", 7),
+                 "ses_old": round_of(successor - 100_000, "earlier", 1) + round_of(successor - 50_000, "closing", 5)}
+
+    def newest(sid, *, types=("assistant",), limit=N.SCAN):
+        return [m for m in reversed(histories[sid]) if not types or m["type"] in types][:limit]
+    monkeypatch.setattr(N, "newest_messages", newest)
+    texts, tool = N.balloon("ses_new")
+    assert [N.msg_text(m) for m in texts] == [f"current step {i}" for i in range(7)] + ["current final"]
+    assert tool[0]["name"] == "bash"
+    texts, final, wakes = N.handoff_texts("ses_old", successor)
+    assert [N.msg_text(m) for m in texts] == [f"closing step {i}" for i in range(5)] + ["closing final"]
+    assert (final, wakes) == ("closing final", 0)
+    histories["ses_old"] = round_of(successor - 100_000, "earlier", 2) + round_of(successor - 50_000, "closing", 0)
+    texts, _, _ = N.handoff_texts("ses_old", successor)  # a short closing turn still shows the last three
+    assert [N.msg_text(m) for m in texts] == ["earlier step 1", "earlier final", "closing final"]
+
+
 def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypatch):
     """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
     Conductor is older than it, are rebuilt over their sessions of any age; a finished row is left alone."""

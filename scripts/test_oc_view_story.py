@@ -57,6 +57,14 @@ def native(mid, at, text, kind="assistant"):
             "content": [{"type": "text", "text": text}] if kind == "assistant" else [], "text": text}
 
 
+def step(mid, at, text=""):
+    """An assistant message beside a tool call: a step inside its round, never its end."""
+    message = native(mid, at, text)
+    message["content"].append({"type": "tool", "name": "bash", "state": {"status": "completed", "input": {"command": "ls"}}})
+    message["finish"] = "tool-calls"
+    return message
+
+
 def scry(rows):
     children = {}
     for source in rows:
@@ -224,15 +232,50 @@ def test_quick_assignment_and_actual_result_order_keep_partial_as_one_piece():
     assert ranges[0][1] < ranges[1][0]
 
 
-def test_full_program_worker_results_are_supporting_notes_not_invented_quick_legs_or_ledgers():
+def test_full_program_worker_results_are_guaranteed_leg_results_not_invented_quick_legs_or_ledgers():
     rows, interface = program(2)
-    rows += [node(20, "WORK01", "IMPLEMENTER · Ledger repair worker", "A large unreferenced worker prompt. " * 15000, tags=["prog-result"]),
-             node(21, "WORK02", "Audit of MasterSpec", "This is an audit socket, not the current plan.")]
+    note = "A large unreferenced worker prompt. " * 15000 + "\n\n## Result\nTHE LEG'S OWN RESULT.\n\n## Proposals: none\n"
+    rows += [node(20, "WORK01", "IMPLEMENTER · Ledger repair worker", note, tags=["prog-result"]),
+             node(21, "WORK02", "Audit of MasterSpec", "This is an audit socket, not the current plan."),
+             node(22, "WORK03", "IMPLEMENTER · still running", "Only the prompt so far.", tags=["prog-result"])]
     result = S.select_sources(rows, interface)
-    assert not any(item["class"] == "quick_leg" for item in result["items"])
-    assert not any(item["id"] == uid(20) for item in result["items"])
-    assert next(item for item in result["inventory"] if item["id"] == uid(20))["class"] == "working"
-    assert next(item for item in result["inventory"] if item["id"] == uid(21))["class"] == "working"
+    assert not any(item["class"] in {"quick_leg", "ledger"} for item in result["items"])
+    leg = next(item for item in result["items"] if item["id"] == uid(20))
+    assert leg["class"] == "leg" and leg["priority"] == 0 and leg["section"] == "history"
+    assert leg["text"].startswith("## Result\nTHE LEG'S OWN RESULT.") and leg["text"].endswith("## Proposals: none\n")
+    assert "A large unreferenced worker prompt." not in result["text"]  # only the Result is guaranteed
+    classes = {(item["id"], item["class"], item["selected"]) for item in result["inventory"] if item["id"] in (uid(20), uid(21), uid(22))}
+    assert classes == {(uid(20), "leg", True), (uid(20), "working", False), (uid(21), "working", True), (uid(22), "working", True)}
+    assert [(leg["handle"], leg["status"], leg["inPacket"]) for leg in result["legs"]] == [
+        ("[ap:WORK01]", "result", True), ("[ap:WORK03]", "no Result yet", False)]
+
+
+def test_full_program_leg_results_past_the_old_soft_target_are_all_whole_in_history_order():
+    rows, interface = program(3)
+    for number in range(9):
+        conductor = number // 3 + 1
+        rows.append(node(300 + number, f"LEG{number:03d}", f"RESULT · U{number:02d} · Leg {number % 3 + 1} · done · conductor -{conductor:03d}",
+                         f"WORKER PROMPT {number}\n" + "p" * 5000 + f"\n\n## Result\nLEG RESULT {number} " + "r" * 60_000 + f" END {number}\n",
+                         parent=40 + conductor, tags=["prog-result"], created=NOW - 4000 + number))
+    rows += [node(40 + conductor, f"UNIT{conductor:02d}", f"📁 Unit U{conductor} · the unit's work", parent=1) for conductor in (1, 2, 3)]
+    rows.append(node(50, "SCRTCH", "Unreferenced scratch", "Scratch prose " * 10_000))
+    result = S.select_sources(rows, interface)
+    # 540K characters of leg Results: the old soft target dropped legs past about 400K (priority 2/3 working notes).
+    assert result["selectionTargetTokens"] * 4 < sum(len(row["note"]) for row in rows if "#prog-result" in row["name"])
+    text = result["text"]
+    for number in range(9):
+        assert text.count(f"LEG RESULT {number} " + "r" * 60_000 + f" END {number}\n") == 1
+        assert f"WORKER PROMPT {number}" not in text  # the prompt above stays a soft working note
+    positions = [text.index(marker) for marker in ("REPORT BODY 1", "LEG RESULT 0", "LEG RESULT 2", "REPORT BODY 2",
+                                                    "LEG RESULT 3", "LEG RESULT 5", "REPORT BODY 3", "LEG RESULT 6", "LEG RESULT 8")]
+    assert positions == sorted(positions)  # history order: each leg beside its Conductor's report
+    assert "Scratch prose" not in text  # the soft target still drops what it always dropped
+    assert {item["class"] for item in result["coverage"]["omissions"] if "soft input target" in item["reason"]} == {"working"}
+    legs = result["legs"]
+    assert [leg["handle"] for leg in legs] == [f"[ap:LEG{number:03d}]" for number in range(9)]
+    assert all(leg["status"] == "result" and leg["inPacket"] for leg in legs)
+    assert legs[4]["unit"] == {"handle": "[ap:UNIT02]", "title": "📁 Unit U2 · the unit's work"}
+    assert (legs[4]["leg"], legs[4]["conductor"], legs[4]["lines"][0]) == ("Leg 2", 2, 4)
 
 
 def test_legacy_fallback_is_qualified_and_self_bodies_are_not_duplicated_by_ancestors():
@@ -831,7 +874,7 @@ def test_current_generation_material_is_uncropped_and_keeps_current_turn_even_wh
     text = "CURRENT HEAD " + "🧭" * 30000 + " CURRENT TAIL"
     source = [native("older_history", NOW - 10000, "Unneeded old transcript."),
               native("incoming", NOW - 9000, "Current turn starts", "user"),
-              native("old_current", NOW - 8000, "The current turn began before the live hour."),
+              step("old_current", NOW - 8000, "The current turn began before the live hour."),
               native("new_current", NOW - 100, text)]
     row = {"registry": [{"number": 1, "opencode_session_id": "ses_one"}], "now": NOW,
            "read_messages": lambda sid: source}
@@ -854,6 +897,63 @@ def test_current_and_recent_exclude_known_copied_fork_history_before_native_birt
     assert [message["id"] for message in current["messages"]] == ["own"]
     assert [message["id"] for message in recent["messages"]] == ["own"]
     assert "Copied Manager discussion" not in current["text"] + recent["text"]
+
+
+def test_a_round_s_substance_written_beside_a_tool_call_reaches_current_material_whole():
+    substance = "THE SUBSTANCE: U57 is blocked on the CV-38 browser check."
+    # The substance beside a tool call, a background shell completing mid-round, then a one-line final reply.
+    midround = [native("ask", NOW - 9000, "Assess U57.", "user"), step("substance", NOW - 8000, substance),
+                native("shell", NOW - 7500, "<shell state=completed>", "synthetic"), step("tool_only", NOW - 7400),
+                native("final", NOW - 7000, "Done; see above.")]
+    # An unanswered steer after it: the newest round with text is still carried whole.
+    waiting = midround + [native("steer", NOW - 6000, "Next, U53.", "user")]
+    # The hour begins inside an older round, and a newer round follows it.
+    hour = [native("ask", NOW - 9000, "Assess U57.", "user"), step("substance", NOW - 4000, substance),
+            native("final", NOW - 3000, "Done; see above."),
+            native("steer", NOW - 200, "Thanks.", "user"), native("ack", NOW - 100, "Noted.")]
+    for source, expected in ((midround, ["substance", "final"]), (waiting, ["substance", "final"]),
+                             (hour, ["substance", "final", "ack"])):
+        row = {"registry": [{"number": 4, "opencode_session_id": "ses_one"}], "now": NOW,
+               "read_messages": lambda sid, source=source: source}
+        result = S.current_material(row)
+        assert [message["id"] for message in result["messages"]] == expected
+        assert [message["turn"] for message in result["messages"]][:2] == ["along", "final"]
+        assert substance in result["text"] and "message substance · written along the way]" in result["text"]
+        assert "message final · its round's final reply]\nDone; see above." in result["text"]
+        assert "Assess U57." not in result["text"]  # assistant text only: no prompts, thinking or tool output
+
+
+def test_the_hour_appendix_shows_a_round_that_began_before_the_hour_whole():
+    source = [native("older", NOW - 20000, "An earlier round's reply."),
+              native("ask", NOW - 9000, "Assess U57.", "user"),
+              step("substance", NOW - 5000, "THE SUBSTANCE, written beside a tool call."),
+              native("shell", NOW - 4000, "<shell state=completed>", "synthetic"),
+              native("final", NOW - 100, "Done; see above.")]
+    result = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW,
+                               read_messages=lambda sid: source)
+    assert [(message["id"], message["turn"]) for message in result["messages"]] == [("substance", "along"), ("final", "final")]
+    assert "1 of them came before the hour" in result["text"] and "An earlier round's reply." not in result["text"]
+
+
+def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_hour(monkeypatch):
+    database = sqlite3.connect(":memory:")
+    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer)")
+    history = [native("older", NOW - 20000, "An earlier round's reply."), native("ask", NOW - 9000, "Assess U57.", "user"),
+               step("substance", NOW - 5000, "THE SUBSTANCE, written beside a tool call."),
+               native("shell", NOW - 4000, "<shell state=completed>", "synthetic"), native("final", NOW - 100, "Done; see above.")]
+    for seq, message in enumerate(history):
+        database.execute("insert into session_message values (?, ?, ?, ?, ?)",
+                         ("ses_one", message["type"], message["time"]["created"], json.dumps(message), seq))
+    import oc_view_now
+    monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
+    result = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
+    assert [message["id"] for message in result["messages"]] == ["substance", "final"] and not result["errors"]
+    assert "An earlier round's reply." not in result["text"]
+    monkeypatch.setattr(S, "LEAD_ROWS", 1)  # a round longer than the read-back bound says so
+    short = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
+    assert [message["id"] for message in short["messages"]] == ["final"]
+    assert "began more than 1 native messages before the hour" in short["text"]
+    database.close()
 
 
 def test_native_hour_reader_uses_database_time_filter_without_a_limit(monkeypatch):

@@ -33,7 +33,10 @@ SYSTEM = """You write one account of an AI-agent program for Dan, who follows do
 Give him perspective before the leading edge: what it is for, the meaningful journey, how far the actual plan has
 progressed and what substantial work remains, then exactly where it is now. The evidence is source-labelled and
 chronological. Registry numbers identify Conductor sessions, not units or a percentage complete. A quick program's
-ordered Result legs are its history; a PARTIAL and its resume are the same piece.
+ordered Result legs are its history; a PARTIAL and its resume are the same piece. A full program's leg items are each
+worker leg's Result section: the worker's own record of what it did and found, which later audits, decisions and
+reports may accept, correct or overrule. Current messages come in whole rounds: a reply written along the way, beside
+a tool call, can hold the substance that the round's short final reply only points to.
 
 Open with two or three plain sentences, then write three recognizable sections in this order: FOR,
 THE STORY SO FAR, STATUS. Use readable Markdown headings, short paragraphs, emphasis, bullets or named stages where

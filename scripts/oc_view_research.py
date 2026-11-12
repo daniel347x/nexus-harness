@@ -239,21 +239,57 @@ def _packet_hint(packet: dict) -> tuple[bool, object]:
 
 def _source_catalog(bundle: dict) -> dict:
     return {key: _identities_only(bundle[key]) for key in
-            ("items", "inventory", "coverage", "measurements", "cut", "registry", "purposeFingerprint", "watermark", "dependencies")
+            ("items", "inventory", "coverage", "measurements", "cut", "registry", "purposeFingerprint", "watermark",
+             "dependencies", "legs")
             if key in bundle}
+
+
+def _crop(text, width) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= width else text[:width - 1].rstrip() + "…"
+
+
+# @beacon[
+#   id=oc-view-research@leg_lines,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The gatherer brief's described list of every leg Result (the packet's legs, oc_view_story.select_sources): one line each with its handle, leg, unit, Conductor, the note lines its Result section spans and its size in the packet, marked as that leg's Result built deterministically; a socket with no Result yet or unread is named so, and on a delta a leg that changed since the base is marked.,
+# ]
+def leg_lines(bundle: dict) -> list[str]:
+    """One line per leg of the program, in history order, for the gatherer's brief."""
+    changed = {item.get("id") for item in (bundle.get("changes") or {}).get("items") or []
+               if item.get("class") in ("leg", "quick_leg")}
+    lines = []
+    for leg in bundle.get("legs") or []:
+        unit = leg.get("unit") or {}
+        where = f'unit "{_crop(unit.get("title"), 90)}" {unit.get("handle")}' if unit else "directly under the program"
+        who = f" · Conductor -{leg['conductor']:03d}" if isinstance(leg.get("conductor"), int) else ""
+        if leg.get("status") == "result":
+            first, last = (leg.get("lines") or [None, None])[:2]
+            what = (f"this leg's Result, built deterministically from its socket (note lines {first}–{last} of "
+                    f"{leg.get('lineCount')}), whole in the packet ({leg.get('characters') or 0:,} characters)")
+            if leg.get("id") in changed:
+                what += "; changed since the base, so in the changes file too"
+        elif leg.get("status") == "no Result yet":
+            what = "no Result section yet: its socket holds only the prompt"
+        else:
+            what = "its socket could not be read"
+        lines.append(f'- {leg.get("handle")} · {leg.get("leg")} · {where}{who} · {what} · "{_crop(leg.get("title"), 140)}"')
+    return lines
 
 
 # @beacon[
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling; earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling, the rule to read every assistant message of each round it looks at (an answer beside a tool call), and every leg Result listed as available material (leg_lines); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
 
     `bundle` is the fresh deterministic packet (everything the collector selects,
-    whole), with `bundle["changes"]` on a delta. `base` is the delta's base
+    whole), with `bundle["changes"]` on a delta; its `legs` (every leg Result,
+    select_sources) become the brief's described list. `base` is the delta's base
     account entry: the standing account's own previous account (a question is
     never a delta). `run["threadFile"]` is a follow-up's earlier-questions block,
     which the writer also receives. There is exactly one output manifest path.
@@ -302,7 +338,8 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         f"The deterministic packet: every program record the collector selects, whole, in source order: {packet_path} "
         "(its sources, windows and cut are in the .provenance.json beside it).",
         f"Fresh identities-only inventory of every candidate record: {inventory_path}",
-        f"Newest current Conductor/primary-worker context (the writer receives it anyway): {current_path}",
+        f"Newest current Conductor/primary-worker context, in whole rounds, each message marked written along the way "
+        f"or its round's final reply (the writer receives it anyway): {current_path}",
     ]
     if delta:
         prompt += [
@@ -324,6 +361,19 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
                       "answers, verbatim, oldest first (the writer receives it too). Read it first: it says what the new "
                       "question refers to. Select for the new question read in that light; a follow-up often needs more "
                       "depth on what an earlier answer only touched.")
+    prompt.append("Read every assistant message of each round you look at, not only the round's final one: an agent "
+                  "often writes its answer beside a tool call and then ends the round with a one-line final message. "
+                  "That holds for the current context file, a native session history and `oc.sh peek` alike; helpers "
+                  "may do that reading.")
+    legs = leg_lines(bundle)
+    if legs:
+        results = sum(leg.get("status") == "result" for leg in bundle.get("legs") or [])
+        prompt.append(f"Leg Results: {results} of the program's {len(legs)} legs have a Result, and each of those is "
+                      "in the deterministic packet, whole, in history order, under its `### leg` (a quick program's: "
+                      "`### quick_leg`) heading with its handle. They are available material for your selection: "
+                      "`render node read {\"node_handle\": \"HANDLE\", \"start_line\": FIRST, \"end_line\": LAST}` "
+                      "hands over one Result alone, `ap HANDLE` its whole socket, prompt included. Every leg:\n"
+                      + "\n".join(legs))
     prompt += [
         f"Budget: your selection should render to about {aim_chars:,} characters (about {aim:,} Opus tokens at "
         f"{CHARS_PER_TOKEN} characters per token); the writer adds orientation, current messages"

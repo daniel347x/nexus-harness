@@ -530,34 +530,44 @@ def tool_brief(tool: dict) -> str:
     return f"{name} · {tool.get('status') or '?'} · {brief(what, 200)}"
 
 
+def _round_of(msgs: list[dict], position: int) -> set[int]:
+    """The positions of the round (oc_view_reports.rounds) that holds one message of an oldest-first list."""
+    from oc_view_reports import rounds
+    return next((set(group["positions"]) for group in rounds(msgs) if position in group["positions"]), {position})
+
+
 def balloon(sid: str, n=CURRENT_TEXTS):
-    """(newest n assistant messages with text, oldest first; the newest tool call with its message clock or None)."""
-    texts, tool = [], None
-    for m in newest_messages(sid):
-        if tool is None:
-            calls = msg_tools(m)
-            if calls:
-                tool = (calls[-1], msg_created(m))
-        if msg_text(m).strip():
-            texts.append(m)
-            if len(texts) >= n:
-                break
-    return list(reversed(texts)), tool
+    """(newest n assistant messages with text, and every text of its newest round with text, so a reply written
+    beside a tool call is never lost to a short final, oldest first; the newest tool call with its message clock
+    or None). Rounds are read in the newest SCAN messages."""
+    msgs = list(reversed(newest_messages(sid, types=None)))
+    tool = None
+    for m in reversed(msgs):
+        calls = msg_tools(m)
+        if calls:
+            tool = (calls[-1], msg_created(m))
+            break
+    texts = [position for position, m in enumerate(msgs) if msg_type(m) == "assistant" and msg_text(m).strip()]
+    whole = _round_of(msgs, texts[-1]) if texts else set()
+    return [msgs[position] for position in texts if position in whole or position in texts[-n:]], tool
 
 
 def handoff_texts(sid: str, successor_created, n=3) -> tuple[list[dict], str, int]:
-    """The previous Conductor's last n assistant texts ending with its final message (the last text of the turn
-    spanning its successor's creation, oc_view_reports.final_of_handoff_turn): (messages oldest first, the final's
-    text or its UNKNOWN reason, later wake-up texts). A handoff final alone is often just "state saved"."""
+    """The previous Conductor's closing turn ending with its final message (the last text of the turn spanning its
+    successor's creation, oc_view_reports.final_of_handoff_turn): every assistant text of that round, and at least
+    its last n texts, oldest first; (messages, the final's text or its UNKNOWN reason, later wake-up texts). A
+    handoff final alone is often just "state saved"."""
     from oc_view_reports import final_of_handoff_turn
     msgs = list(reversed(newest_messages(sid, types=None)))
     final, wakes = final_of_handoff_turn(msgs, successor_created)
-    texts = [m for m in msgs if msg_type(m) == "assistant" and msg_text(m).strip()]
-    end = next((i for i in range(len(texts) - 1, -1, -1) if msg_text(texts[i]) == final), None)
+    texts = [position for position, m in enumerate(msgs) if msg_type(m) == "assistant" and msg_text(m).strip()]
+    end = next((i for i in range(len(texts) - 1, -1, -1) if msg_text(msgs[texts[i]]) == final), None)
     if end is None:
-        before = [m for m in texts if msg_created(m) <= (successor_created or 0)]
+        before = [msgs[position] for position in texts if msg_created(msgs[position]) <= (successor_created or 0)]
         return before[-n:], final, wakes
-    return texts[max(0, end - n + 1):end + 1], final, wakes
+    whole = _round_of(msgs, texts[end])
+    start = min([i for i in range(end + 1) if texts[i] in whole] + [max(0, end - n + 1)])
+    return [msgs[position] for position in texts[start:end + 1]], final, wakes
 
 
 def first_line(text: str, width=140) -> str:
@@ -648,7 +658,7 @@ class ProgramDetail:
 #   id=oc-view-now@program_detail,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared verbose-material builder extends program_block's existing selection: current and previous Conductors with the original message crops handoff final and latest tool plus the original busy-session order and WORKER_LINES rule; errors remain data and neither projection fetches histories independently.,
+#   comment=The shared verbose-material builder extends program_block's existing selection: the current Conductor's newest five texts plus its newest round whole (balloon) and latest tool, the previous Conductor's closing turn whole, at least its last three texts, ending with its handoff final (handoff_texts), with the original message crops, plus the original busy-session order and WORKER_LINES rule; errors remain data and neither projection fetches histories independently.,
 # ]
 def program_detail(row: Row, window: Window, *, records=None, summary=None) -> ProgramDetail:
     """Collect the existing verbose block's material once, without rendering text or classifying another status."""

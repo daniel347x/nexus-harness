@@ -462,6 +462,40 @@ def test_the_standing_account_s_due_update_over_budget_is_still_a_delta_on_its_p
     assert entry["build"]["base"] == {"key": standing_key, "at": 5000}
 
 
+@pytest.mark.parametrize("size, route", [(40_000, "direct"), (60_000, "gathered")])
+def test_every_leg_result_is_in_the_one_measured_total_and_a_direct_writer_reads_them_all(cache, monkeypatch, size, route):
+    """Twelve leg Results pass the old soft target (about 400K characters here): each is in the packet whole and
+    counted in the measured direct prompt, which routes past the 300K budget only because of them."""
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    rows, _ = program(3)
+    for number in range(12):
+        rows.append(node(300 + number, f"LEG{number:03d}", f"RESULT · Leg {number + 1} · conductor -{number // 4 + 1:03d}",
+                         f"Prompt {number}.\n\n## Result\nLEG RESULT {number} " + "r" * size + f" END {number}\n",
+                         tags=["prog-result"], created=NOW - 4000 + number))
+
+    async def gather(target, *, wf, **kw):
+        return await T.gather_program(target, wf=FakeWF(rows), **kw)
+    packets, prompts = [], []
+
+    async def gatherer(run, packet, *, base=None, **kw):
+        packets.append(packet)
+        return selection(3, 1_000)
+    run = requested(cache, json_mode=True)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
+                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
+                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == route and result["plan"]["estimatedTokens"] > C.opus_tokens(12 * size)
+    stored = cache.load_gathering()
+    assert [leg["status"] for leg in stored["legs"]] == ["result"] * 12
+    assert all(f"LEG RESULT {number} " + "r" * size + f" END {number}\n" in stored["text"] for number in range(12))
+    if route == "direct":
+        assert all(f"LEG RESULT {number} " + "r" * size + f" END {number}\n" in prompts[0] for number in range(12))
+        assert not packets
+    else:
+        assert result["plan"]["estimatedTokens"] > C.BUDGET_TOKENS and len(packets[0]["legs"]) == 12
+
+
 def observe_question(cache, hint, *, combiner, now=10000):
     return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
                      json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []},

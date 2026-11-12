@@ -257,8 +257,9 @@ halted beyond the window get one line. Sessions and messages come from OpenCode'
 API when it cannot be read); cards, seals and stars from their local stores; no Workflowy call. `--records`
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
-the current Conductor's newest five assistant messages and latest tool call, the previous Conductor's last
-three ending with its handoff-turn final, the busy sessions, and a written account (`scripts/oc_view_summary.py`):
+the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
+the previous Conductor's whole closing turn (at least its last three messages) ending with its handoff-turn final,
+the busy sessions, and a written account (`scripts/oc_view_summary.py`):
 two or three plain opening sentences (where the program stands, whether anything is blocked, what Dan or the
 Manager must decide, or that nothing needs him), then **FOR → THE STORY SO FAR → STATUS**. The journey and
 substantial remaining work precede the leading edge;
@@ -346,7 +347,9 @@ or the newest standing account (labelled; an earlier boom version's accounts sta
 newest answer to another question. Its generation time, writer and coverage remain those of the account actually
 shown. With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
 descriptor, not a made-up summary or a wait for the model. Recent messages are collected from the native hour
-set, including relevant handoff Conductors and a quick job's primary worker, deduplicated and chronological. The
+set, including relevant handoff Conductors and a quick job's primary worker, deduplicated and chronological, in
+whole rounds: a round the hour touches comes from its opening, even before the hour (at most 400 native rows back
+on OpenCode, said when cut), each message marked *written along the way* or *its round's final reply*. The
 total display starts at 64 KiB UTF-8 including framing; retain the newest suffix and head/tail excerpts with
 explicit omitted counts. It is not an AP-change dump, a model-input cap or a stored model conclusion.
 
@@ -387,7 +390,14 @@ model/agent work. Native gatherer usage and sealed usage are separate.
 continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and
 selected explanatory human/Navigator accounts. It preserves completed/child-Dock/archive provenance, directly
 follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
-invented reports/waves. Unicode characters, UTF-8 bytes and estimated tokens are separate measurements.
+invented reports/waves. **Every leg Result is guaranteed:** on a full program each `prog-result` worker socket's
+Result section (from its first `Result`/`PARTIAL` heading) is a whole `leg` record in history order beside its
+Conductor's reports, never dropped by the soft target and counted in the one measured total that routes the build;
+the prompt above it stays a soft working note. **Current material comes in whole rounds** (`oc_view_reports.rounds`:
+a prompt or steer opens a round; a tool result or a background notification arriving mid-round is a step in it):
+every assistant text of the current Conductor's or primary worker's newest round with text and of each round with a
+text in the hour, uncropped, so an answer written beside a tool call is never lost to a short final reply. Unicode
+characters, UTF-8 bytes and estimated tokens are separate measurements.
 Selection drops redundant secondary material before the primary chronological spine; cuts and unread sources are
 distinct, with no final assembled-prompt head crop or display-flag history cutoff. Observed source versions, not
 writer completion time, define the successful cut; changes arriving during work remain new. Archive relocation
@@ -428,7 +438,9 @@ investigator line; a request under the rule never joins a build started without 
 the caller's Manager Session receipt Dock, or under the answer AP with `--research`. It receives the deterministic
 packet file, an identities-only inventory, the current messages, on the standing account's delta the base account
 and the changes file, and on a follow-up the earlier questions, with a **select, never answer** brief (led by the
-question when there is one) and a selection budget (about 300K tokens less the writer's frame). Earlier boom
+question when there is one) and a selection budget (about 300K tokens less the writer's frame). The brief tells it
+to read every assistant message of each round it looks at, and lists every leg Result as available material (its
+handle, leg, unit, Conductor and note lines, built deterministically). Earlier boom
 accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
 cite, unless the question is about the account itself.
 It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,

@@ -203,6 +203,37 @@ def test_prompt_allows_useful_supplement_outside_sources_and_recorded_questions_
     assert prompt.index("Select, never answer") < prompt.index("Earlier boom accounts and answer APs")
 
 
+def test_the_brief_lists_every_leg_result_and_says_to_read_every_message_of_a_round(tmp_path):
+    legs = [{"id": "l1", "handle": "[ap:LEG001]", "title": "⚖️ RESULT · U57 stage 0 · Leg 1 · done", "class": "leg",
+             "unit": {"handle": "[ap:UNIT57]", "title": "📁 Unit U57 · First navigation"}, "leg": "Leg 1",
+             "status": "result", "conductor": 50, "lines": [22, 131], "lineCount": 131, "characters": 24_000,
+             "inPacket": True},
+            {"id": "l2", "handle": "[ap:LEG002]", "title": "⚡ QUICK · IMPLEMENTER · U12 · Leg 1", "class": None,
+             "unit": None, "leg": "Leg 1", "status": "no Result yet", "conductor": None, "lines": None,
+             "lineCount": None, "characters": 0, "inPacket": False}]
+    result = research.prepare_research(run_record(tmp_path, kind="full"), source_bundle(legs=legs))
+    prompt = result["prompt"]
+    assert "Read every assistant message of each round you look at, not only the round's final one" in prompt
+    assert "beside a tool call" in prompt and "helpers may do that reading" in prompt
+    assert "in whole rounds, each message marked written along the way or its round's final reply" in prompt
+    assert "Leg Results: 1 of the program's 2 legs have a Result" in prompt
+    lines = prompt.splitlines()
+    first = next(line for line in lines if line.startswith("- [ap:LEG001]"))
+    assert 'Leg 1 · unit "📁 Unit U57 · First navigation" [ap:UNIT57] · Conductor -050' in first
+    assert "this leg's Result, built deterministically from its socket (note lines 22–131 of 131)" in first
+    assert "whole in the packet (24,000 characters)" in first and "changes file" not in first
+    second = next(line for line in lines if line.startswith("- [ap:LEG002]"))
+    assert "directly under the program" in second and "no Result section yet" in second
+    assert prompt.index("Leg Results:") < prompt.index("Budget:")
+    provenance = json.loads(Path(result["packetPath"] + ".provenance.json").read_text())
+    assert [leg["handle"] for leg in provenance["legs"]] == ["[ap:LEG001]", "[ap:LEG002]"]
+    delta = research.prepare_research(run_record(tmp_path / "delta", kind="delta"),
+                                      source_bundle(legs=legs, changes=changes_bundle(items=[{"id": "l1", "class": "leg"}])),
+                                      base={"account": {"text": "Previous model-written base."}})
+    assert "changed since the base, so in the changes file too" in delta["prompt"]
+    assert "Leg Results:" not in research.prepare_research(run_record(tmp_path / "none"), source_bundle())["prompt"]
+
+
 def test_per_item_systemexit_and_exception_are_gaps_without_weakening_oc_pack(tmp_path):
     file = tmp_path / "actual.txt"
     file.write_text("Real saved body with a beginning and end.", encoding="utf-8")
