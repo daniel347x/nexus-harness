@@ -145,7 +145,7 @@
   <div id="older-manager" class="older-manager" role="status" hidden><div class="older-words"><span class="older-line"></span><span class="older-note" hidden></span></div><button id="older-manager-move" class="older-move" type="button" hidden></button></div>
   <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; app.js switches the box). -->
   <div id="drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
-  <textarea id="transcript" spellcheck="true" data-teams-break placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)&#10;Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send&#10;Ctrl+M = Teams message break"></textarea>
+  <textarea id="transcript" spellcheck="true" data-teams-break placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)&#10;Alt+Shift+R = ✨📤 Refine, then Send&#10;Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send&#10;Ctrl+M = Teams message break&#10;⋯ under the box = 📄 Paste MD (a Teams copy as Markdown)"></textarea>
 
   <section class="row buttons">
     <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
@@ -154,13 +154,19 @@
     <button id="opencode-send-release" type="button" class="btn btn-quiet" aria-haspopup="dialog" title="Explain this held OpenCode Send and its local release; no cancellation or resend" hidden>Release held Send…</button>
     <span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send: refines, and once Refine has applied its result sends the whole box; nothing is sent if Refine fails, is canceled, or the target or text changes">✨📤 RA&amp;S</button>
       <span id="ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
-        <button id="ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else everything</small></button>
+        <button id="ras-refine" type="button" role="menuitem" title="Refine, then Send · Alt+Shift+R">Refine, then Send<small>The selection, else everything · Alt+Shift+R</small></button>
         <button id="ras-break" type="button" role="menuitem">After ---, then Send<small>The text after the last ---, else everything</small></button>
       </span></span>
-    <button id="claude-interrupt-now" class="btn btn-interrupt" hidden title="Stop the Manager’s current turn. Your draft stays.">■ Interrupt</button>
-    <button id="restore-btn" class="btn btn-quiet" title="Put the last sent message back in the box">↩ last sent</button>
-    <button id="recovery-btn" class="btn btn-quiet" title="View/restore recent full originals saved before Refine and Send">↩ originals</button>
-    <button id="teams-break-btn" class="btn btn-quiet" data-teams-break-for="transcript" title="Insert a Teams message break (speaker, date, optional comment) at the cursor · Ctrl+M in the box">🗨 Teams break</button>
+    <!-- ⋯ under the box (app.js setMoreMenu; RA&S's kind of pop-up): the rarer controls, each with its own id and handler as before.
+         Interrupt keeps its rule (shown for a Manager target, lit while its turn runs), last so it is never the first thing hit. -->
+    <span id="more-slot"><button id="more-btn" class="btn btn-quiet" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu" aria-label="More: Paste MD, Teams break, last sent, originals, Interrupt" title="More: 📄 Paste MD · 🗨 Teams break (Ctrl+M) · ↩ last sent · ↩ originals · ■ Interrupt">⋯</button>
+      <span id="more-menu" role="menu" aria-label="More actions" hidden>
+        <button id="paste-md-btn" type="button" role="menuitem" title="Paste the clipboard at the cursor as Markdown: bullets, numbering, bold, italic, links and headings kept (a Teams copy too). Ctrl+V still pastes plain text.">📄 Paste MD<small>The clipboard as Markdown: bullets, bold, links</small></button>
+        <button id="teams-break-btn" type="button" role="menuitem" data-teams-break-for="transcript" title="Insert a Teams message break (speaker, date, optional comment) at the cursor · Ctrl+M anywhere on this pane">🗨 Teams break<small>Speaker and date at the cursor · Ctrl+M</small></button>
+        <button id="restore-btn" type="button" role="menuitem" title="Put the last sent message back in the box">↩ Last sent<small>The last sent message, as a draft of its own</small></button>
+        <button id="recovery-btn" type="button" role="menuitem" title="View/restore recent full originals saved before Refine and Send">↩ Originals<small>Full originals saved before Refine and Send</small></button>
+        <button id="claude-interrupt-now" type="button" role="menuitem" class="btn-interrupt" hidden title="Stop the Manager’s current turn. Your draft stays.">■ Interrupt<small>Stop the Manager’s current turn; your draft stays</small></button>
+      </span></span>
     <span id="cost-info" class="dim small"></span>
   </section>
 
@@ -297,6 +303,7 @@
   <script src="older-manager.js"></script>
   <script src="note-editor.js"></script>
   <script src="reply.js"></script>
+  <script src="paste-markdown.js"></script>
   <script src="app.js"></script>
   <script src="account-switch.js"></script>
   <script src="chatgpt-accounts.js"></script>

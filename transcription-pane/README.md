@@ -52,9 +52,9 @@ status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behi
 **▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
 conversation view's session list in its normal header (round 6), and as a small ＋ at the right of
 the conversation's top row. The only Interrupt is the
-one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
-closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
-originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
+one in ⋯ under the box. The context **view** dialog opens scrolled to the newest context; Escape
+closes it (native dialog). The buttons under the editor (Refine, Send, RA&S, ⋯) are compact
+single-line buttons; the cost totals wrap to their own line when narrow.
 A status set while a Send or control is uncertain names its
 subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
 retained draft was sent) unless a newer line already did.
@@ -1618,8 +1618,8 @@ first is delivered, draft kept. A native retry inside the turn is no blocker (th
 through it). Neither is a scheduled automatic recovery (after a capacity/quota error or a crash; a
 capacity wait can be an hour): the panel says so, and your Send replaces its `continue` (the host
 cancels it). Only while a recovery is sending its `continue` right now does the host refuse, in its
-own words, with the draft kept. **■ Interrupt** is shown beside Send for a live Manager (lit while
-its own turn runs; also under the Manager controls); interrupt never rolls back tool effects. A host
+own words, with the draft kept. **■ Interrupt** is in ⋯ under the box for a live Manager (lit while
+its own turn runs, ⋯ then amber too; also under the Manager controls); interrupt never rolls back tool effects. A host
 started before the steer refuses it in plain words until its guarded restart. `priority: "now"`
 (which ends the turn and cancels a pending permission request) is not used.
 
@@ -1885,7 +1885,29 @@ Send's own existing prompts), is available whenever Send is (a click on it while
 and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
 the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
 Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
-The phone's RA&S is the same (see *Phone Manager page*).
+The phone's RA&S is the same (see *Phone Manager page*). **Alt+Shift+R** is RA&S's *Refine, then Send* from the
+keyboard: the menu item's own action (`rasChoice`), so it runs only while RA&S is available; Alt+R stays ✨ Refine.
+
+**⋯ under the box** holds the rarer controls, each its own button with its own handler and visibility rule as before:
+**📄 Paste MD**, **🗨 Teams break** (Ctrl+M), **↩ Last sent**, **↩ Originals** and, last, **■ Interrupt** (shown for a
+Manager target, lit while its turn runs; ⋯ itself wears its amber meanwhile). It is RA&S's kind of pop-up
+(`setMoreMenu`): above the button, closed by a choice, a click outside, Escape or ⋯ again, one of the two at a time.
+
+**📄 Paste MD** (`static/paste-markdown.js`, ported from the TypingMind widget's button) pastes the clipboard at the
+cursor, replacing a selection, as Markdown: the clipboard's `text/html` (`navigator.clipboard.read`; Chrome asks once
+to allow clipboard access for the page) becomes `- ` / `1. ` lists nested four spaces a level (a list inside an item, or
+straight inside the parent list as Teams' editor writes it), `**bold**` and `*italic*` from the tags and from the inline
+`font-weight`/`font-style` a browser copy carries (600 and up is bold; Google Docs' `<b style="font-weight:normal">` stays
+plain), `~~strike~~`, `` `code` ``, `[text](url)` links (Outlook Safe Links opened to their address; a link that is its
+own address pastes as the address), `#` headings, `>` quotes, fenced `<pre>`, simple tables, `---` and an emoji image's
+alt text; head, style and script never paste, and a Windows CF_HTML header is stripped. Line spacing follows the copy:
+where blank lines are empty paragraphs (`<p>&nbsp;</p>`, `<div><br></div>`, as Teams writes them) each paragraph is one
+line and those are the blank lines; otherwise paragraphs get a blank line between. No HTML on the clipboard pastes the
+plain text; so does a conversion that lost half the plain text's letters (a safety net; the status line says which).
+The insertion is the box's ordinary input (`execCommand('insertText')`, undoable), so draft saving, Refine/Send state
+and size checks run as for typing. Ctrl+V still pastes plain text. A copy that pastes oddly: in DevTools on the pane,
+`copy(opcPasteMarkdown.last().html)` copies the raw clipboard HTML of the last Paste MD, ready to become a
+`paste-markdown.html` fixture case. Activation: a page reload.
 
 ### Several drafts, each refining in the background (desktop and phone)
 
@@ -2072,8 +2094,9 @@ guarded Claude-host restart to load the new host Python; these repository change
 ## Teams message breaks (Ctrl+M)
 
 Ported from the TypingMind widget, for marking pasted or dictated Teams messages before Refine and Send.
-**Ctrl+M** in the box (or **🗨 Teams break** under it; on the phone page, ⋯ → **Teams message break**) opens a
-small popover over the box with the speaker already chosen; **Enter** inserts, at the cursor:
+**Ctrl+M** anywhere on the desktop pane, not only in the box (or ⋯ → **🗨 Teams break** under it; on the phone page,
+⋯ → **Teams message break**) opens a small popover over the box with the speaker already chosen; **Enter** inserts, at
+the box's cursor (never for a box a Reply or Edit Note window covers):
 
     ===MESSAGE_BREAK===
     Speaker: ‹name›
@@ -4916,8 +4939,8 @@ later press of Send is a genuinely new message. Unreadable journal records are s
   gives the interruption time or the host's failure; an uncertain reply is checked by its saved
   control request ID, never repeated (also after reload). Its journal slot is separate from settings
   controls, so an uncertain setter does not hold the emergency action. No session is closed or
-  restarted, and background tasks are not stopped. Desktop already has **■ Interrupt** beside Send
-  (no equivalent ⋯ menu); its existing confirmation is unchanged. Non-Manager OpenCode sessions
+  restarted, and background tasks are not stopped. Desktop has **■ Interrupt** in its own ⋯ under the
+  box; its existing confirmation is unchanged. Non-Manager OpenCode sessions
   remain read-only; the finite Manager control route is not an abort proxy for arbitrary sessions.
 
 A phone Send appears in the PC's existing polled conversation about a second later while that
@@ -5212,7 +5235,15 @@ final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
 the other twenty-six retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
-inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
+inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule.
+`paste-markdown.html` runs the real converter on Chrome's own parser over representative clipboard HTML (a Teams-style
+copy with computed styles and `&nbsp;` blank lines, a CF_HTML header with fragment markers, list-in-list nesting,
+numbering, `<div>` lines, headings/quotes/code/rule/table, stored-message white space, style-based bold and Google Docs'
+plain `<b>`, links and Safe Links, skipped head/script), then drives the actual pane with an inert clipboard: ⋯ and its
+items, one menu at a time, Escape and outside presses, Paste MD replacing a selection as undoable input that saves the
+draft, plain-text, refused and empty clipboards, Ctrl+M from outside the box (once in it), Alt+Shift+R as RA&S's item, and
+Interrupt, last sent and originals from the menu. `dictation-menu.test.cjs` holds the same wiring in the offline VM
+(`node --test`): Alt+Shift+R refining then sending once, its Send hold, Alt+R unchanged, a Reply owning the keys. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
 colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown

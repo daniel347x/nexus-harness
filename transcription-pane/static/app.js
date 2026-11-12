@@ -3205,9 +3205,23 @@ async function refineAndSend(passage) {
 }
 // RA&S's pop-up, the phone's kind: a click on RA&S opens its two choices (while a Refine runs that click cancels it, as
 // before); a choice runs refineAndSend at once if RA&S is available, as the button itself would. A click outside, Escape
-// or RA&S again closes it.
+// or RA&S again closes it. One of the two menus under the box at a time.
 function setRasMenu(open) {
   $('ras-menu').hidden = !open; $('refine-send-btn').setAttribute?.('aria-expanded', String(open));
+  if (open && $('more-menu')) setMoreMenu(false);
+}
+// One RA&S choice, from its menu item or (Refine, then Send) Alt+Shift+R: the menu closes, and it runs only while RA&S is
+// available (Send's own hold), exactly as the item's click.
+function rasChoice(passage) {
+  setRasMenu(false);
+  if (!$('refine-send-btn').disabled) return refineAndSend(passage);
+}
+// ⋯ under the box, the same kind of pop-up (the phone's ⋯): 📄 Paste MD, 🗨 Teams break, ↩ last sent, ↩ originals and
+// ■ Interrupt, each its own button with its own handler and visibility rule. A choice, a click outside, Escape or ⋯ again
+// closes it.
+function setMoreMenu(open) {
+  $('more-menu').hidden = !open; $('more-btn').setAttribute?.('aria-expanded', String(open));
+  if (open && $('ras-menu')) setRasMenu(false);
 }
 
 // ---------------------------------------------------------------- settings UI
@@ -3388,7 +3402,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation/drafts and Reply host (including automatic-Send waits), backend-qualified Manager controls/recovery and global shortcuts; beside-Send held controls call each runtime's existing release owner through the shared explanation. Reply owns shortcuts while open. Dividers and storage revisions retain their existing behavior; tool reading/copy/resize never sends or refines.,
+//   comment=The existing editor's dictation/drafts and Reply host (including automatic-Send waits), backend-qualified Manager controls/recovery and global shortcuts (Send keys, Alt+R Refine, Alt+Shift+R RA&S's Refine then Send, Ctrl+M Teams break anywhere on the page); RA&S's menu and the ⋯ menu under the box (📄 Paste MD, Teams break, last sent, originals, Interrupt), one open at a time, closed by a choice, a click outside or Escape; beside-Send held controls call each runtime's existing release owner through the shared explanation. Reply owns shortcuts while open. Dividers and storage revisions retain their existing behavior; tool reading/copy/resize never sends or refines.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3430,10 +3444,19 @@ function wire() {
   if ($('older-manager-move')) $('older-manager-move').onclick = () => void moveToCurrentManager();
   if ($('refine-send-btn')) {
     $('refine-send-btn').onclick = () => state.refineAbort ? refineAndSend() : setRasMenu($('ras-menu').hidden);
-    for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']])
-      $(id).onclick = () => { setRasMenu(false); if (!$('refine-send-btn').disabled) return refineAndSend(passage); };
-    document.addEventListener('pointerdown', (e) => { if ($('ras-menu').hidden === false && !e.target?.closest?.('#ras-menu, #refine-send-btn')) setRasMenu(false); }, true);
+    for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']]) $(id).onclick = () => rasChoice(passage);
   }
+  if ($('more-btn')) {
+    $('more-btn').onclick = () => setMoreMenu($('more-menu').hidden);
+    $('more-menu').addEventListener('click', () => setMoreMenu(false), true);  // a choice closes it, then runs as its button always did
+    $('paste-md-btn').onclick = () => typeof opcPasteMarkdown === 'object' ? opcPasteMarkdown.paste(box, { status })
+      : status('📄 Paste MD is unavailable: reload the page', 'err');
+  }
+  document.addEventListener('pointerdown', (e) => {
+    const outside = (menu) => !e.target?.closest?.(menu);
+    if ($('ras-menu')?.hidden === false && outside('#ras-menu, #refine-send-btn')) setRasMenu(false);
+    if ($('more-menu')?.hidden === false && outside('#more-menu, #more-btn')) setMoreMenu(false);
+  }, true);
   $('restore-btn').onclick = () => {
     const last = ls.get(K.lastSent);
     if (drafts) {  // a draft of its own, so no draft (and no running Refine or Send) is touched
@@ -3493,6 +3516,8 @@ function wire() {
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4
     const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);
+    const rasKey = refineKey && e.shiftKey;  // Alt+Shift+R: RA&S's Refine, then Send (Caps Lock's Alt+R stays ✨ Refine)
+    const teamsKey = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && /^(m|M)$/.test(e.key);
     // The reply view owns the screen: this page's shortcuts are its, and nothing below this line, now or later, reaches the box it covers.
     if (globalThis.opcReply?.isOpen?.()) {
       if (sendKey || refineKey) { e.preventDefault(); globalThis.opcReply.shortcut(refineKey ? 'refine' : 'go'); }
@@ -3500,11 +3525,18 @@ function wire() {
     }
     if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
     if (e.key === 'Escape' && $('ras-menu')?.hidden === false) { e.preventDefault(); setRasMenu(false); return; }
+    if (e.key === 'Escape' && $('more-menu')?.hidden === false) { e.preventDefault(); setMoreMenu(false); return; }
+    // Ctrl+M anywhere on this page opens the Teams break for the box (in the box itself teams-break.js has already opened it),
+    // never for a box a Reply or Edit Note window covers.
+    if (teamsKey && !e.defaultPrevented && typeof opcTeamsBreak === 'object' && !windowOverBox()) {
+      e.preventDefault(); if ($('more-menu')) setMoreMenu(false); opcTeamsBreak.open($('transcript')); return;
+    }
     // Reading/copying/resizing a tool must never submit or refine dictation.
     if ((sendKey || refineKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
       e.preventDefault(); return;
     }
     if (sendKey) { e.preventDefault(); send(); return; }
+    if (rasKey) { e.preventDefault(); rasChoice('refine'); return; }
     if (refineKey) { e.preventDefault(); refine(); }
   });
   wireSettings();
