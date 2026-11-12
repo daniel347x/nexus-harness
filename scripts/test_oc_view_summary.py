@@ -77,6 +77,17 @@ def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeyp
     assert answer["account"] == "fixture" and not answer["cached"]
 
 
+@pytest.mark.parametrize("effort,seconds", [("medium", 180), ("high", 180), ("xhigh", 540), ("max", 900), (None, 180)])
+def test_writer_time_limit_grows_with_level(monkeypatch, effort, seconds):
+    calls = []
+    def write(system, prompt, model, effort, limit):
+        calls.append(limit)
+        return {"text": "FOR: P.\n\nTHE STORY SO FAR: B.\n\nSTATUS: R.", "model": "w", "effort": effort}
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+    S.summarize_one("Small evidence", "claude-opus-5-5", effort)
+    assert calls == [seconds] and S.call_limit("Small evidence", effort) == seconds
+
+
 @pytest.mark.parametrize("reply", ["", "   ", None])
 def test_empty_answer_is_not_ready(monkeypatch, reply):
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, **k: {"text": reply}))

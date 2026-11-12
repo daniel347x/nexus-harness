@@ -28,15 +28,18 @@ from oc_running import brief
 DEFAULT_MODEL = "claude-opus-5-5:high"
 CALL_SECONDS = 180  # The sealed writer's per-call limit up to CALL_SCALE_TOKENS of prompt, not a research deadline.
 CALL_SCALE_TOKENS = 200_000  # past it the limit grows with the prompt: size is never a failure
+EFFORT_FACTOR = {"xhigh": 3, "max": 5}  # deeper thinking takes longer: a --summary-model at xhigh or max is never stopped for its level
 PARALLEL = 6
 PANE = Path(__file__).resolve().parents[1] / "transcription-pane"
 
 
-def call_limit(prompt: str) -> int:
+def call_limit(prompt: str, effort: str | None = None) -> int:
     """Seconds the sealed writer may take: CALL_SECONDS up to CALL_SCALE_TOKENS estimated prompt tokens, proportionally
-    more above (about 630 s at the 700K ceiling), so a large gathered selection is never stopped for its size."""
+    more above (about 630 s at the 700K ceiling), so a large gathered selection is never stopped for its size; times
+    EFFORT_FACTOR at xhigh (3x) and max (5x), so a deeper level is never stopped for its thinking."""
     from oc_view_cache import opus_tokens
-    return max(CALL_SECONDS, math.ceil(CALL_SECONDS * opus_tokens(prompt) / CALL_SCALE_TOKENS))
+    base = max(CALL_SECONDS, math.ceil(CALL_SECONDS * opus_tokens(prompt) / CALL_SCALE_TOKENS))
+    return base * EFFORT_FACTOR.get(str(effort or "").strip().lower(), 1)
 
 SYSTEM = """You write one account of an AI-agent program for Dan, who follows dozens of programs over hours or days.
 Give him perspective before the leading edge: what it is for, the meaningful journey, how far the actual plan has
@@ -311,13 +314,13 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One sealed account generation with real model effort account time and usage, its time limit growing with the prompt past 200K estimated tokens (call_limit); account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
+#   comment=One sealed account generation with real model effort account time and usage, its time limit growing with the prompt past 200K estimated tokens and with the level at xhigh and max (call_limit); account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
 # ]
 def summarize_one(prompt: str, model: str, effort: str, *, hint=None) -> dict:
     """Only useful nonempty output can replace a base account; no old prompt-hash entry is promoted."""
     system = SYSTEM + FOCUS_SYSTEM if hint and hint.strip() else SYSTEM
     try:
-        answer = _writer().write(system, prompt, model, effort, limit=call_limit(prompt))
+        answer = _writer().write(system, prompt, model, effort, limit=call_limit(prompt, effort))
     except Exception as error:
         return summary_result("unavailable", model=model, effort=effort, error=brief(error, 300))
     text = str(answer.get("text") or "").strip()
