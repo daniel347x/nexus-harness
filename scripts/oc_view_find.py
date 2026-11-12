@@ -22,7 +22,8 @@ finder: default quick-ds41go-flash (DeepSeek on OpenCode Go), --find-agent AGENT
 refusal falls back once to quick-ds41-flash (the same model on OpenRouter); under the no-Chinese rule the finder is
 quick-haiku55-high, falling back to quick-sol61-medium. The finder answers from the index when it can and digs
 (sift, search, cards; archives included) only when it cannot, writing `match [ap:CORE] · why` lines to its answer
-file. run_find waits for it (--wait, default 540 s; past it, exit 2 with one --wait-on line), renders each match
+file. run_find waits for it (--wait, default 540 s, a Manager's own foreground wait 30 s; past it, exit 2 with one
+--wait-on line, a Manager's to be run in the background), renders each match
 from the index, and keeps the answer: the same question within the hour shows it again, --refresh searches anew.
 Receipts live in STATE, run files (the index, the answer, the finder's log) in SCRATCH; both are swept after a week.
 """
@@ -730,20 +731,26 @@ def render_find(run, *, reused=False, now=None) -> list[str]:
     return lines
 
 
-def wait_on_line(run, seconds) -> str:
+def wait_on_line(run, seconds, manager: dict | None = None) -> str:
+    from oc_view_now import rewait_line
     launcher = str(Path(__file__).resolve().with_name("oc.sh"))
-    return (f"⏳ Still searching after {seconds} s. Wait again, never resending the question: "
-            f"`bash {launcher} view --wait-on {run['runId']} --wait {seconds or WAIT_DEFAULT}` (exit 2 again: rerun the same line).")
+    return rewait_line("Still searching", f"bash {launcher} view --wait-on {run['runId']}", seconds, manager,
+                       default=WAIT_DEFAULT)
 
 
 def finish(run, wait, *, reused=False) -> int:
-    """Wait for a searching run, collect and print it; exit 0 answered, 2 still searching, 1 failed."""
+    """Wait for a searching run, collect and print it; exit 0 answered, 2 still searching, 1 failed. A Manager's own
+    foreground wait stops at oc_view_now.MANAGER_FOREGROUND_S, and its line says to wait again in the background."""
     if run.get("state") not in TERMINAL and not run.get("sessionId"):
         run = save_run(run, state="failed", finishedAt=time.time(), error="The search stopped before its finder started.")
     if run.get("state") not in TERMINAL:
+        from oc_view_now import MANAGER_FOREGROUND_S, manager_call
+        manager = manager_call(wait)
+        if manager and manager["foreground"]:
+            wait = MANAGER_FOREGROUND_S
         code = wait_seat(run, wait)
         if code == 2:
-            print(wait_on_line(run, wait))
+            print(wait_on_line(run, wait, manager))
             return 2
         run = collect(run) if code == 0 else save_run(
             run, state="failed", finishedAt=time.time(),
@@ -760,7 +767,7 @@ def finish(run, wait, *, reused=False) -> int:
 #   id=oc-view-find@run_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The --find entry point: one normalized question, the finder choice (--find-agent, OC_VIEW_FIND_AGENT, quick-ds41go-flash; the no-Chinese rule) and --since make one key; the same key answered within the hour is shown again and one still searching is joined, else start_find runs; waits --wait seconds (default 540) and prints zero, one or a few NOW-like matches with the commands to look closer; --wait-on find-… resumes a wait; exit 2 prints one --wait-on line.,
+#   comment=The --find entry point: one normalized question, the finder choice (--find-agent, OC_VIEW_FIND_AGENT, quick-ds41go-flash; the no-Chinese rule) and --since make one key; the same key answered within the hour is shown again and one still searching is joined, else start_find runs; waits --wait seconds (default 540; a Manager's own foreground wait stops at 30 s) and prints zero, one or a few NOW-like matches with the commands to look closer; --wait-on find-… resumes a wait; exit 2 prints one --wait-on line (a Manager's: wait again in the background).,
 # ]
 def run_find(args) -> int:
     """`oc.sh view --find QUESTION` (or `--wait-on find-…`): reuse, join or start one search, then wait and print."""

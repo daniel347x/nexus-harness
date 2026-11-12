@@ -283,6 +283,16 @@ def test_run_find_still_searching_prints_one_wait_on_line_and_resumes(fake_seat,
     assert "1 match" in capsys.readouterr().out
 
 
+def test_a_managers_foreground_find_wait_stops_early_and_says_background(fake_seat, capsys, monkeypatch):
+    import oc_view_now
+    waited = []
+    monkeypatch.setattr(oc_view_now, "manager_call", lambda wait, **kw: {"runtime": "claude", "foreground": True})
+    monkeypatch.setattr(find, "wait_seat", lambda run, seconds: waited.append(seconds) or 2)
+    assert find.run_find(find_args(wait=540)) == 2
+    line = capsys.readouterr().out
+    assert waited == [30] and "--wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+
+
 def test_run_find_reports_none_and_a_missing_answer(fake_seat, capsys):
     fake_seat["answer"] = "none · nothing about phones or Tailscale\n"
     assert find.run_find(find_args(find="the phone thing")) == 0

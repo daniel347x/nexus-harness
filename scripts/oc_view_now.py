@@ -22,7 +22,9 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import re
+import shlex
 import sqlite3
 import sys
 import time
@@ -994,12 +996,6 @@ def snapshot_wire(snapshot: NowSnapshot) -> dict:
             "entries": [entry_wire(r, snapshot) for r in snapshot.selection.rows], "error": error}
 
 
-# @beacon[
-#   id=oc-view-now@run_now,
-#   slice_labels=opc-basic,opc-boom,
-#   kind=ast,
-#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; --wait/--wait-on poll the local build receipts and observe once more when the requested account is ready, else exit 2 with one --wait-on line; machine diagnostics go to stderr and JSON has no wake footer or modal; incomplete observation exits 2 with its usable envelope.,
-# ]
 def pending_builds(snapshot, *, refresh=False) -> list:
     """(program, runId) of each requested account still being built: a fallback or nothing is shown, or --refresh."""
     pending = []
@@ -1013,18 +1009,170 @@ def pending_builds(snapshot, *, refresh=False) -> list:
     return pending
 
 
-def wait_on_line(pending, seconds) -> str:
+MANAGER_FOREGROUND_S = 30      # a Manager's own foreground wait stops here, so Dan is never kept waiting on a boom
+BACKGROUND_WAIT_S = 3000       # a background re-wait's --wait: one ring inside Claude Code's one-hour Bash ceiling
+CALL_SEEN_S = 5.0              # how long to look for the Manager's own call in its transcript (it lands within a second)
+TRANSCRIPT_TAIL = 1 << 20      # bytes of the transcript's end read for that call
+
+
+def _holds_call(command, run: list[str]) -> bool:
+    """True when one line of a shell command holds `view` (or oc_view.py) followed by exactly these arguments."""
+    for line in str(command or "").splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue                                   # a heredoc's own lines need not parse
+        for i, word in enumerate(words):
+            if (word == "view" or word.endswith("oc_view.py")) and words[i + 1:i + 1 + len(run)] == run:
+                return True
+    return False
+
+
+def own_call_background(transcript: Path, argv: list[str]) -> bool | None:
+    """This boom's own Bash call in its Claude Manager's transcript tail (the newest main-chain call holding `view` and
+    exactly these arguments): True when it runs in the background, False in the foreground while it is unanswered,
+    None when it is not there yet (an answered foreground call is an earlier one)."""
+    size = transcript.stat().st_size
+    with transcript.open("rb") as f:
+        f.seek(max(0, size - TRANSCRIPT_TAIL))
+        lines = f.read().split(b"\n")
+    newest, answered = None, set()
+    for raw in lines[1:] if size > TRANSCRIPT_TAIL else lines:   # a cut first line never parses
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("isSidechain") is True:
+            continue
+        content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_result":
+                answered.add(block.get("tool_use_id"))
+            elif (entry.get("type") == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Bash"
+                  and isinstance(block.get("input"), dict) and _holds_call(block["input"].get("command"), argv)):
+                newest = block
+    if newest is None:
+        return None
+    if newest["input"].get("run_in_background") is True:
+        return True
+    return None if newest.get("id") in answered else False
+
+
+def own_shell_background(session: dict) -> bool | None:
+    """This boom's own shell in its OpenCode Manager's newest messages (the session's shell whose pid is our ancestor,
+    oc_manager_fork.own_shell; the same reading as its call_proof): True when it runs in the background (its stored
+    part carries the shellID), False while it runs in the foreground, None when neither is seen yet."""
+    from oc_client import oc_recent_messages
+    from oc_manager_fork import own_shell
+    shell = own_shell(session)
+    if not shell:
+        return None
+    for message in oc_recent_messages(session["id"], 20):
+        for part in message.get("content") or []:
+            state = part.get("state") or {}
+            if part.get("type") != "tool" or part.get("name") != "shell":
+                continue
+            if (state.get("metadata") or {}).get("shellID") == shell.get("id"):
+                return True
+            inputs = state.get("input") or {}
+            if (state.get("status") == "running" and inputs.get("background") is not True
+                    and inputs.get("command") == shell.get("command")
+                    and abs((part.get("time") or {}).get("ran", 0) - (shell.get("time") or {}).get("started", 0)) < 2000):
+                return False
+    return None
+
+
+# @beacon[
+#   id=oc-view-now@manager_call,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Keeps a boom from blocking its Manager: identifies a Manager caller (oc_doorbell.identify_caller; forks, Conductors, workers and the App are None) and, for a wait over 30 s, finds the Manager's own call (its Claude transcript's Bash run_in_background, or its OpenCode shell's background) so run_now and --find cap a foreground wait at 30 s and print the background re-wait line (rewait_line); unseen or unreadable waits as asked.,
+# ]
+def manager_call(wait, *, argv=None, env=None, runtime=None, claude_state=None, opencode_session=None,
+                 opencode_shell=own_shell_background, seen_s=CALL_SEEN_S, sleep=time.sleep,
+                 clock=time.monotonic) -> dict | None:
+    """Is this boom run by a Manager conversation (oc_doorbell.identify_caller), and is its own call in the foreground?
+    None for every other caller: a fork boom, a Conductor, a worker, the App, Dan's terminal. Else {'runtime',
+    'foreground'}: foreground only when the wait is longer than MANAGER_FOREGROUND_S and the Manager's own call is
+    seen running in the foreground (a Claude Manager's Bash call in its transcript without run_in_background, an
+    OpenCode Manager's shell without background); unseen or unreadable stays False (the wait as asked)."""
+    import oc_doorbell
+    env = os.environ if env is None else env
+    record, session = {}, {}
+
+    def state(eid):
+        if claude_state is not None:
+            record.update(claude_state(eid) or {})
+        else:
+            import oc_backend   # never waits out a host restart: an unreadable record is an ordinary caller
+            record.update(oc_backend.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False,
+                                             wait=False).call("state", execution_id=eid) or {})
+        return record
+
+    def opencode(sid):
+        session.update((opencode_session or oc_doorbell._opencode_session)(sid) or {})
+        return session
+
+    caller, _note = oc_doorbell.identify_caller("boom", env, runtime=runtime, claude_state=state,
+                                                opencode_session=opencode)
+    if caller is None:
+        return None
+    look, transcript = None, record.get("native_transcript_path_expected")
+    if caller.backend == "claude" and transcript:
+        run = list(sys.argv[1:] if argv is None else argv)
+        look = lambda: own_call_background(Path(transcript), run)  # noqa: E731
+    elif caller.backend == "opencode" and session.get("id"):
+        look = lambda: opencode_shell(session)  # noqa: E731
+    foreground = False
+    if look is not None and (wait or 0) > MANAGER_FOREGROUND_S:
+        deadline = clock() + seen_s
+        try:
+            while (seen := look()) is None and clock() < deadline:
+                sleep(0.25)
+            foreground = seen is False
+        except Exception:  # noqa: BLE001 — the check never costs the boom: an unreadable call waits as asked
+            pass
+    return {"runtime": caller.backend, "foreground": foreground}
+
+
+def rewait_line(state: str, command: str, seconds, manager: dict | None = None, *, default: int = 540) -> str:
+    """The ⏳ line past a boom's wait. A Manager (manager_call's reading) is told to wait again in the background with
+    --wait BACKGROUND_WAIT_S; anyone else (a fork boom waits in its own foreground) gets the same wait again, with the
+    Manager's rule beside it."""
+    from oc_doorbell import background_how, nearest_runtime
+    if manager is None:
+        return (f"⏳ {state} after {seconds} s. Wait again, never resending the question: "
+                f"`{command} --wait {seconds or default}` (exit 2 again: rerun the same line). A Manager never waits "
+                f"in its foreground: it runs that line with --wait {BACKGROUND_WAIT_S}, "
+                f"{background_how(nearest_runtime(os.environ))}.")
+    capped = (f" (a Manager's foreground wait stops at {MANAGER_FOREGROUND_S} s, so Dan is never kept waiting)"
+              if manager.get("foreground") else "")
+    return (f"⏳ {state} after {seconds} s{capped}. Wait again in the background, never resending the question: "
+            f"start `{command} --wait {BACKGROUND_WAIT_S}` {background_how(manager.get('runtime'))}, answer Dan "
+            f"meanwhile and read its output when it rings (exit 2 again: the same line, again in the background).")
+
+
+def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
     runs = " ".join(f"--wait-on {run_id}" for _, run_id in pending)
     launcher = str(Path(__file__).resolve().with_name("oc.sh"))
-    return (f"⏳ Still building after {seconds} s. Wait again, never resending the question: "
-            f"`bash {launcher} view {runs} --wait {seconds or 540}` (exit 2 again: rerun the same line).")
+    return rewait_line("Still building", f"bash {launcher} view {runs}", seconds, manager)
 
 
+# @beacon[
+#   id=oc-view-now@run_now,
+#   slice_labels=opc-basic,opc-boom,
+#   kind=ast,
+#   comment=The NOW composition entry point delegates all collection to build_now then projects established text or one clean JSON object; --wait/--wait-on poll the local build receipts and observe once more when the requested account is ready, else exit 2 with one --wait-on line; a Manager's own foreground text wait stops at 30 s (manager_call) and its line says to wait again in the background; machine diagnostics go to stderr and JSON has no wake footer, modal or Manager check; incomplete observation exits 2 with its usable envelope.,
+# ]
 async def run_now(args) -> int:
     """Collect once, then choose the text or machine projection, never a separately owned observation path."""
     machine = getattr(args, "json", False)
     wait = getattr(args, "wait", None)
-    unfinished = []
+    unfinished, manager = [], None
     try:
         with contextlib.redirect_stdout(sys.stderr) if machine else contextlib.nullcontext():
             snapshot = None
@@ -1035,6 +1183,10 @@ async def run_now(args) -> int:
                     pending = pending_builds(snapshot, refresh=getattr(args, "refresh", False))
             if pending:
                 from oc_view_run import wait_runs
+                if not machine:   # a Manager waits in the background; its own foreground wait stops early
+                    manager = await asyncio.to_thread(manager_call, wait)
+                    if manager and manager["foreground"]:
+                        wait = MANAGER_FOREGROUND_S
                 unfinished = await asyncio.to_thread(wait_runs, pending, wait or 0)
                 if snapshot is None or len(unfinished) < len(pending):
                     # Observe once more: the finished account is now the requested one. Never re-trigger a refresh.
@@ -1058,7 +1210,7 @@ async def run_now(args) -> int:
         return 0 if envelope["status"] == "ok" else 2
     print("\n".join(render_now(snapshot)))
     if unfinished:
-        print(wait_on_line(unfinished, wait))
+        print(wait_on_line(unfinished, wait, manager))
         return 2
     if any(r.group == "running" for r in snapshot.rows) and wait is None:
         from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line

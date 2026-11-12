@@ -298,7 +298,8 @@ cards, the last week's live sessions and Workflowy's live and archived `#prog-ro
 `quick-ds41-flash`; `--no-chinese` makes it `quick-haiku55-high`) reads the last week's lines, searches the rest,
 digs (sift, cards, archives) only when the index cannot decide, and writes `match [ap:CORE] · why` lines. Its
 socket, `🔎 Boom find · …`, goes untagged into the caller's Manager-Session Dock. The call waits `--wait`
-seconds (default 540; exit 2 prints one `--wait-on find-…` line); a search takes one to two minutes. The same
+seconds (default 540; exit 2 prints one `--wait-on find-…` line); a search takes one to two minutes, so a Manager
+runs it in the background like a verbose boom (below). The same
 question within the hour shows the stored answer (`--refresh` searches again); `--since 30d` narrows the index.
 Receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
 after seven days.
@@ -308,10 +309,14 @@ after seven days.
 own cached account (one per program × question), always built fresh from the program's records, never on the
 standing account or another answer. The answer adapts the usual three-part account while
 retaining a brief earlier trajectory, material contrary evidence, current obligations and source gaps. Agents pass
-the question on stdin with a quoted heredoc and wait in the same call:
+the question on stdin with a quoted heredoc. **A Manager runs every verbose, question or research boom, `--find`
+and any `--wait`/`--wait-on` in the background** (Claude Code: Bash `run_in_background: true`, `timeout: 3600000`;
+OpenCode: the shell tool's `background: true`) and answers Dan meanwhile: the command's end is its doorbell. Only a
+compact `oc.sh view` (no `-v`) stays in the foreground; it returns in seconds. A fork boom may wait in its own
+foreground (`--wait 540`): it blocks nobody.
 
 ```bash
-oc.sh view "[ap:PROG]" -v --hint-file - --wait 540 <<'EOF'
+oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'
 What needs my decision?
 EOF
 ```
@@ -322,8 +327,10 @@ attached, below); whitespace-only is the standing
 account; case, internal spaces and Unicode separators are preserved. Model/effort/policy are compatibility
 properties, not key fields. `--wait SECONDS` returns at once when the requested account is ready; otherwise (or
 with `--refresh`) it waits for that build and prints the finished account. Past the wait it exits 2 with one
-`--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`), never resending the question. A
-waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
+`--wait-on RUN` line: run it again (`oc.sh view --wait-on RUN --wait 540`; a Manager, `--wait 3000` in the
+background), never resending the question. A Manager's own foreground wait stops at 30 s (`oc_view_now.manager_call`
+finds its call in its Claude transcript or OpenCode history; any other caller waits as asked), and its line says to
+wait again in the background. A waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
 final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
 
 **Follow-ups.** Before a question's key is computed, one small sealed call on the writer's model (low effort;
@@ -590,7 +597,8 @@ including this turn's reading. It retains the native agent, model, thinking leve
 Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
 refuses it. A quick fork worker writes a result AP in the session Dock;
 a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
-conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` with a quoted heredoc, one boom or
+conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` with a quoted heredoc in its own
+foreground (it blocks nobody; the Manager never waits so), one boom or
 several, redirects each to a file (exit 2: run its `--wait-on` line again), then appends the final output once
 byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
 and on every route leaves a receipt AP there (`🚜 Forklift · ‹title›`). The call makes either AP before the fork's

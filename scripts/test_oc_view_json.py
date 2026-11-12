@@ -861,6 +861,107 @@ def test_a_ready_requested_account_returns_at_once_with_wait(world, capsys, monk
     assert raised.value.code == 0
 
 
+def _transcript(directory, *entries):
+    path = directory / "manager.jsonl"
+    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+    return path
+
+
+def _bash(call_id, command, background=None, *, sidechain=False):
+    inputs = {"command": command, **({"run_in_background": background} if background is not None else {})}
+    return {"type": "assistant", "isSidechain": sidechain,
+            "message": {"content": [{"type": "tool_use", "id": call_id, "name": "Bash", "input": inputs}]}}
+
+
+def _answered(call_id):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": "…"}]}}
+
+
+BOOM = "bash /x/oc.sh view \"[ap:PROG]\" -v --hint-file - --wait 540 <<'EOF'\nWhat's left for me?\nEOF"
+BOOM_ARGV = ["[ap:PROG]", "-v", "--hint-file", "-", "--wait", "540"]
+
+
+def test_own_call_background_reads_the_managers_own_unanswered_call(tmp_path):
+    def seen(*entries, argv=BOOM_ARGV):
+        return N.own_call_background(_transcript(tmp_path, *entries), argv)
+    assert seen(_bash("a", BOOM, True)) is True
+    assert seen(_bash("a", BOOM)) is False               # the heredoc's apostrophe line is skipped, not fatal
+    assert seen(_bash("a", BOOM), _answered("a")) is None   # an earlier foreground call: this one is not written yet
+    assert seen(_bash("a", BOOM, True), _answered("a"), _bash("b", BOOM)) is False   # the newest is this call
+    assert seen(_bash("a", BOOM, sidechain=True)) is None   # a native subagent's call is not the Manager's
+    assert seen(_bash("a", BOOM), argv=["[ap:OTHER]", "-v"]) is None
+
+
+MANAGER_ENV = {"CC_CONTEXT_EXECUTION_ID": "cc-00000000-0000-0000-0000-000000000000"}
+
+
+def test_manager_call_flags_only_a_managers_own_foreground_wait(tmp_path):
+    def call(wait, transcript, role="Manager", **kw):
+        state = lambda eid: {"role": role, "first_launched_at": 1.0,  # noqa: E731
+                             "native_transcript_path_expected": str(transcript)}
+        return N.manager_call(wait, argv=BOOM_ARGV, env=MANAGER_ENV, runtime="claude", claude_state=state,
+                              sleep=lambda s: None, **kw)
+    foreground = _transcript(tmp_path, _bash("a", BOOM))
+    assert call(540, foreground) == {"runtime": "claude", "foreground": True}
+    assert call(30, foreground) == {"runtime": "claude", "foreground": False}   # already short: nothing to look up
+    assert call(540, foreground, role="worker") is None                         # a fork boom, a Conductor, a worker
+    (tmp_path / "bg").mkdir()
+    assert call(540, _transcript(tmp_path / "bg", _bash("a", BOOM, True)))["foreground"] is False
+    (tmp_path / "unseen").mkdir()
+    assert call(540, _transcript(tmp_path / "unseen"), seen_s=0)["foreground"] is False
+    assert call(540, tmp_path / "missing.jsonl")["foreground"] is False         # unreadable: the wait as asked
+    assert N.manager_call(540, env={}, runtime="claude", claude_state=lambda e: pytest.fail("not a host launch")) is None
+
+
+def test_manager_call_reads_an_opencode_managers_shell():
+    session = lambda sid: {"id": sid, "agent": "manager", "time": {"created": 1000}}  # noqa: E731
+    env = {"OPENCODE_SESSION_ID": "ses_manager"}
+    for seen, foreground in ((False, True), (True, False), (None, False)):
+        assert N.manager_call(540, env=env, runtime="opencode", opencode_session=session, seen_s=0,
+                              opencode_shell=lambda s: seen, sleep=lambda s: None) == {"runtime": "opencode",
+                                                                                       "foreground": foreground}
+
+    def down(session):
+        raise RuntimeError("OpenCode is restarting")
+    assert N.manager_call(540, env=env, runtime="opencode", opencode_session=session,
+                          opencode_shell=down)["foreground"] is False
+
+
+def test_rewait_line_tells_a_manager_to_wait_again_in_the_background():
+    plain = N.rewait_line("Still building", "bash oc.sh view --wait-on run-1", 540)
+    assert "`bash oc.sh view --wait-on run-1 --wait 540` (exit 2 again: rerun the same line)" in plain
+    assert "never resending the question" in plain and "A Manager never waits in its foreground" in plain
+    assert "--wait 3000" in plain
+    capped = N.rewait_line("Still building", "bash oc.sh view --wait-on run-1", 30, {"runtime": "claude", "foreground": True})
+    assert "start `bash oc.sh view --wait-on run-1 --wait 3000` with Bash run_in_background: true and timeout: 3600000" in capped
+    assert "stops at 30 s" in capped and "answer Dan meanwhile" in capped and "again in the background" in capped
+    shell = N.rewait_line("Still searching", "bash oc.sh view --wait-on find-1", 3000, {"runtime": "opencode", "foreground": False})
+    assert "with the shell tool's background: true" in shell and "stops at" not in shell
+
+
+def test_a_managers_foreground_wait_stops_early_and_says_background(world, capsys, monkeypatch):
+    populated(world)
+    calls, waited, asked = [], [], []
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: waited.append(seconds) or pending)
+    monkeypatch.setattr(N, "manager_call", lambda wait, **kw: asked.append(wait) or {"runtime": "claude", "foreground": True})
+    with pytest.raises(SystemExit) as raised:
+        V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "540"])
+    line = next(line for line in capsys.readouterr().out.splitlines() if "--wait-on run-1" in line)
+    assert raised.value.code == 2 and asked == [540] and waited == [30]
+    assert "--wait-on run-1 --wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+
+
+def test_json_callers_are_never_checked_for_a_manager(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(R, "observe", _pending_then_ready([]))
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: pending)
+    monkeypatch.setattr(N, "manager_call", lambda *a, **kw: pytest.fail("the App's JSON contract is unchanged"))
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", "-v", "AAAAAA", "--hint", "What now?", "--wait", "540"])
+    assert raised.value.code == 2 and "--wait-on run-1 --wait 540" in capsys.readouterr().err
+
+
 DAY = 24 * HOUR
 
 

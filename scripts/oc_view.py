@@ -39,9 +39,12 @@ Usage:
     oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # an account answering a question (its own cache key,
                                                 #   always built fresh); a follow-up ("following up on that …") gets
                                                 #   the earlier questions it refers to attached with their answers
-    oc.sh view "[ap:PROG]" -v --hint-file - --wait 540 <<'EOF'   # agents: the question on stdin (quoted heredoc),
+    oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'  # agents: the question on stdin (quoted heredoc),
     What needs my decision?                     #   one call returns the finished account; exit 2 prints one
-    EOF                                         #   --wait-on line to run again (never resend the question)
+    EOF                                         #   --wait-on line to run again (never resend the question); a
+                                                #   Manager runs every -v, --research, --find or --wait boom in the
+                                                #   background (its own foreground wait stops at 30 s); a fork boom
+                                                #   may wait in its own foreground (--wait 540)
     oc.sh view "[ap:PROG]" -v --standalone --hint-file - --wait 540   # an agent's question, kept out of Dan's
                                                 #   follow-up thread: no selector call, never an earlier question
     oc.sh view --wait-on RUN --wait 540         # keep waiting on that build, then show its account
@@ -1601,7 +1604,7 @@ def main(argv: list[str] | None = None) -> None:
                          "falls back to quick-haiku55-high, a Chinese --research-agent warns and uses the default, the "
                          "gatherer's helpers are Haiku only, and the request never joins a build started without the rule")
     ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
-                    help="NOW: when the requested account is not ready (or with --refresh), wait up to SECONDS for its build in this call, then show it; past the wait, exit 2 with one --wait-on line")
+                    help="NOW: when the requested account is not ready (or with --refresh), wait up to SECONDS for its build in this call, then show it; past the wait, exit 2 with one --wait-on line. A Manager runs it in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell tool's background: true); a Manager's own foreground wait stops at 30 s")
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
                     help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,

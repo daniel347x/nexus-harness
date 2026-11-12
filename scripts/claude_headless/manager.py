@@ -129,10 +129,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **fork boom**
   (Dan says "fork boom", with or without a hint) is a quick fork worker whose job is the boom, titled
   `Boom · ‹what›`: Dan's hint if he gave one, otherwise this conversation, is its material; it passes
-  each question to `--hint-file` on stdin (`-`, a quoted heredoc) with `--wait 540`, so one call returns
+  each question to `--hint-file` on stdin (`-`, a quoted heredoc) with `--wait 540` in its own foreground
+  (it blocks nobody), so one call returns
   the finished account (exit 2: run the `--wait-on` line it prints), one boom or several, sends each
   boom's output to a file and appends it byte-exact to its own `🍴 Result` (`node.append_note` with `text_file`). With no hint to
-  draw on at all, a plain boom in your own turn is enough. A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  draw on at all, a plain boom in your own turn is enough, in the background like every verbose boom of
+  yours (Bash `run_in_background: true`, `timeout: 3600000`, `--wait 3000`; never your foreground). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,
