@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import statistics
@@ -551,4 +551,220 @@ def render(report, detail=True):
             lines.append(f"- {r['provider']} / {r['account']} / {r['window']} · {r['seat_role']} · {r['model']} · {r['thinking_level']}: {number(r['points_per_seat_hour'], 3)} points per seat hour; {number(r['parallel_seats_for_budget'], 3)} seats at {r['hours_per_seat']:g} hours each per week for {number(r['weekly_budget_points'], 2)} points per week.")
     lines += ["", "## Coverage and method", "", json.dumps(report["coverage"], ensure_ascii=False), ""]
     lines.extend("- " + item for item in report["method"])
+    return "\n".join(lines) + "\n"
+
+
+def context_band(tokens):
+    """A call's context band from its own context_tokens; unknown when not recorded."""
+    if tokens is None:
+        return "unknown"
+    if tokens < 100_000:
+        return "under 100K"
+    if tokens <= 250_000:
+        return "100–250K"
+    return "over 250K"
+
+
+try:
+    from zoneinfo import ZoneInfo
+    EASTERN = ZoneInfo("America/New_York")
+except Exception:  # no system time-zone database: fixed Eastern Standard Time
+    EASTERN = timezone(timedelta(hours=-5), "EST")
+
+EASTERN_BLOCKS = tuple((hour, f"{hour:02d}–{hour + 3:02d} ET") for hour in range(0, 24, 3))
+
+
+def eastern_block(stamp):
+    """(three-hour block label, 'weekday' or 'weekend') in America/New_York local time."""
+    local = datetime.fromtimestamp(stamp, timezone.utc).astimezone(EASTERN)
+    label = next(name for start, name in EASTERN_BLOCKS if start == (local.hour // 3) * 3)
+    return label, "weekend" if local.weekday() >= 5 else "weekday"
+
+
+def _filled(value):
+    return value if value not in (None, "") else "unknown"
+
+
+_SPEED_COLUMNS = ("session_id", "timestamp", "provider", "model", "thinking_level", "context_tokens",
+                  "output", "reasoning", "streamed_duration_ms", "first_output_ms", "duration_ms",
+                  "program_root", "seat_role", "agent")
+
+
+def _speed_calls(db, since, until):
+    rows = []
+    for row in db.execute("SELECT " + ", ".join(_SPEED_COLUMNS) +
+                          " FROM call_details WHERE timestamp>=? AND timestamp<?", (since, until)):
+        call = dict(zip(_SPEED_COLUMNS, row))
+        stream = call["streamed_duration_ms"]
+        call["timed"] = stream is not None
+        call["stream_ms"] = stream - (call["first_output_ms"] or 0) if call["timed"] else None
+        if call["timed"]:
+            tokens = (call["output"] or 0) + (call["reasoning"] or 0)
+            call["tokens"] = tokens
+            call["tokens_per_second"] = tokens * 1000.0 / call["stream_ms"] if call["stream_ms"] > 0 else None
+        else:
+            call["tokens"] = None
+            call["tokens_per_second"] = None
+        call["context_band"] = context_band(call["context_tokens"])
+        call["eastern_block"], call["day_kind"] = eastern_block(call["timestamp"])
+        rows.append(call)
+    return rows
+
+
+def _speed_groups(calls, axes):
+    grouped = defaultdict(list)
+    for call in calls:
+        grouped[tuple(_filled(call[axis]) for axis in axes)].append(call)
+    return grouped
+
+
+def _speed_row(key, calls, axes):
+    timed = [call for call in calls if call["timed"]]
+    waits = [call["first_output_ms"] for call in timed if call["first_output_ms"] is not None]
+    per_call = [call["tokens_per_second"] for call in timed if call["tokens_per_second"] is not None]
+    stream_total = sum(call["stream_ms"] for call in timed)
+    hours = exposure(calls)
+    row = dict(zip(axes, key))
+    row.update({"sessions": len({call["session_id"] for call in calls}),
+                "calls": len(calls), "timed_calls": len(timed), "no_timing_calls": len(calls) - len(timed),
+                "tokens_per_second": sum(call["tokens"] for call in timed) * 1000.0 / stream_total if stream_total else None,
+                "median_call_tokens_per_second": statistics.median(per_call) if per_call else None,
+                "first_output": stats(waits),
+                "calls_per_seat_hour": len(calls) / hours if hours else None})
+    return row
+
+
+def _speed_references(calls):
+    """Median per-call tokens a second by provider × model × context band: the slow-today baseline."""
+    grouped = defaultdict(list)
+    for call in calls:
+        if call["tokens_per_second"] is not None:
+            grouped[(_filled(call["provider"]), _filled(call["model"]), call["context_band"])].append(call["tokens_per_second"])
+    return {key: statistics.median(values) for key, values in grouped.items()}
+
+
+def _speed_running(calls, until, references):
+    grouped = defaultdict(list)
+    cutoff = until - 3600
+    for call in calls:
+        if call["timestamp"] >= cutoff:
+            grouped[call["session_id"]].append(call)
+    rows = []
+    for session_id, group in grouped.items():
+        last = max(group, key=lambda call: call["timestamp"])
+        timed = [call for call in group if call["timed"]]
+        waits = [call["first_output_ms"] for call in timed if call["first_output_ms"] is not None]
+        stream_total = sum(call["stream_ms"] for call in timed)
+        contexts = [call["context_tokens"] for call in group if call["context_tokens"] is not None]
+        band = context_band(max(contexts) if contexts else None)
+        tokens_per_second = sum(call["tokens"] for call in timed) * 1000.0 / stream_total if stream_total else None
+        reference = references.get((_filled(last["provider"]), _filled(last["model"]), band))
+        rows.append({"session_id": session_id,
+                     "program": _filled(last["program_root"]), "seat_role": _filled(last["seat_role"]),
+                     "agent": _filled(last["agent"]), "provider": _filled(last["provider"]),
+                     "model": _filled(last["model"]), "thinking_level": _filled(last["thinking_level"]),
+                     "context_band": band, "context_tokens": max(contexts) if contexts else None,
+                     "calls_last_hour": len(group), "timed_calls": len(timed),
+                     "tokens_per_second": tokens_per_second,
+                     "first_output_s": statistics.mean(waits) / 1000.0 if waits else None,
+                     "minutes_since_last_call": (until - last["timestamp"]) / 60.0,
+                     "reference_tokens_per_second": reference,
+                     "flag": ("slow_today" if tokens_per_second < 0.5 * reference else "ok")
+                             if tokens_per_second is not None and reference is not None else None})
+    rows.sort(key=lambda row: (row["flag"] != "slow_today", row["minutes_since_last_call"]))
+    return rows
+
+
+# @beacon[
+#   id=usage-db-report@make_speed_report,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median.,
+# ]
+def make_speed_report(db, since, until, *, by_hour=False, running=False):
+    calls = _speed_calls(db, since, until)
+    axes = ("provider", "model", "thinking_level", "context_band")
+    rows = [_speed_row(key, group, axes) for key, group in _speed_groups(calls, axes).items()]
+    rows.sort(key=lambda row: (row["tokens_per_second"] is None, -(row["tokens_per_second"] or 0.0)))
+    timed = [call for call in calls if call["timed"]]
+    stream_total = sum(call["stream_ms"] for call in timed)
+    report = {"schema": "usage-db-speed/1", "since": iso(since), "until": iso(until),
+              "definition": ("Effective tokens a second = (output + reasoning) * 1000 / "
+                             "(streamed_duration_ms - coalesce(first_output_ms, 0)), summed over the window's calls. "
+                             "A call with no stream timing is excluded from every rate and counted."),
+              "totals": {"calls": len(calls), "timed_calls": len(timed),
+                         "no_timing_calls": len(calls) - len(timed),
+                         "sessions": len({call["session_id"] for call in calls}),
+                         "tokens_per_second": sum(call["tokens"] for call in timed) * 1000.0 / stream_total
+                         if stream_total else None},
+              "rows": rows, "by_hour": None, "running": None,
+              "method": [
+                  "Stream time after the first output is streamed_duration_ms - first_output_ms; a call whose first output was not recorded streams from its request start.",
+                  "Calls whose native rows carry no stream timing (native Claude today) are excluded from every rate and counted in no_timing_calls.",
+                  "Context bands come from each call's own context_tokens: under 100K, 100–250K, over 250K, unknown when not recorded.",
+                  "Calls per seat hour divides a group's calls by summed per-session observed first-to-last spans (the report's seat hours), including waits and idle gaps.",
+                  "Eastern-time blocks are America/New_York local three-hour blocks; weekday is Monday–Friday there, weekend Saturday–Sunday. Without a system time-zone database the zone falls back to fixed EST.",
+                  "The running view compares a session's last-hour tokens a second with the median per-call tokens a second of its model and context band over this window; under half is slow_today. No timing in the hour, or no baseline: no flag."]}
+    if by_hour:
+        hour_axes = axes + ("day_kind", "eastern_block")
+        hour_rows = [_speed_row(key, group, hour_axes)
+                     for key, group in _speed_groups(calls, hour_axes).items()]
+        hour_rows.sort(key=lambda row: (row["day_kind"], row["eastern_block"],
+                                        row["tokens_per_second"] is None, -(row["tokens_per_second"] or 0.0)))
+        report["by_hour"] = hour_rows
+    if running:
+        report["running"] = _speed_running(calls, until, _speed_references(calls))
+    return report
+
+
+def render_speed(report):
+    totals = report["totals"]
+    lines = ["# Speed: tokens a second", "",
+             f"Window: [{report['since']}, {report['until']}). {totals['calls']:,} calls, "
+             f"{totals['timed_calls']:,} timed, {totals['no_timing_calls']:,} with no timing; "
+             f"{totals['sessions']:,} sessions; {number(totals['tokens_per_second'])} tokens a second overall.",
+             report["definition"], "",
+             "## Tokens a second by model and context band", "",
+             "Tokens a second sums output plus reasoning over stream time after each call's first output. "
+             "The wait columns are the median and 90th-percentile time to first output over timed calls that recorded one, in seconds. "
+             "Calls per seat hour uses the report's seat hours (observed spans, waits included).",
+             "", "| Provider / model | Level | Context | Calls | No timing | Tokens/s | Call median | First out s | First out p90 s | Calls / seat hour | Sessions |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in report["rows"]:
+        wait, wait_p90 = row["first_output"]["median"], row["first_output"]["p90"]
+        lines.append("| " + " | ".join([
+            f"{row['provider']}/{row['model']}", row["thinking_level"], row["context_band"],
+            f"{row['calls']:,}", str(row["no_timing_calls"]),
+            number(row["tokens_per_second"]), number(row["median_call_tokens_per_second"]),
+            number(wait / 1000.0 if wait is not None else None, 1),
+            number(wait_p90 / 1000.0 if wait_p90 is not None else None, 1),
+            number(row["calls_per_seat_hour"], 2), f"{row['sessions']:,}"]) + " |")
+    if report["by_hour"] is not None:
+        lines += ["", "## Tokens a second by Eastern-time block", "",
+                  "Three-hour blocks in America/New_York local time; weekday is Monday–Friday there, weekend Saturday–Sunday. "
+                  "This is where a fast variant can be compared against its ordinary twin by time of day.",
+                  "", "| Provider / model | Level | Context | Day | Block | Calls | Tokens/s | First out s | Calls / seat hour |",
+                  "|---|---|---|---|---|---:|---:|---:|---:|"]
+        for row in report["by_hour"]:
+            wait = row["first_output"]["median"]
+            lines.append("| " + " | ".join([
+                f"{row['provider']}/{row['model']}", row["thinking_level"], row["context_band"],
+                row["day_kind"], row["eastern_block"], f"{row['calls']:,}",
+                number(row["tokens_per_second"]),
+                number(wait / 1000.0 if wait is not None else None, 1),
+                number(row["calls_per_seat_hour"], 2)]) + " |")
+    if report["running"] is not None:
+        lines += ["", "## Running seats, last hour", "",
+                  "Every session with a call in the window's last hour. Tokens a second is that hour's effective rate; "
+                  "the model median is the per-call median of its model and context band over the whole window; "
+                  "under half of it is slow_today. Sessions whose calls carry no timing (native Claude today) show calls and idle time only.",
+                  "", "| Program | Role | Agent | Provider / model | Level | Band | Calls 1h | Tokens/s | First out s | Model median | Idle min | Flag |",
+                  "|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|"]
+        for row in report["running"]:
+            lines.append("| " + " | ".join([
+                row["program"], row["seat_role"], row["agent"],
+                f"{row['provider']}/{row['model']}", row["thinking_level"], row["context_band"],
+                str(row["calls_last_hour"]), number(row["tokens_per_second"]),
+                number(row["first_output_s"], 1), number(row["reference_tokens_per_second"]),
+                number(row["minutes_since_last_call"], 0), row["flag"] or "—"]) + " |")
     return "\n".join(lines) + "\n"
