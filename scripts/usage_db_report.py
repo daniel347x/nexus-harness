@@ -391,6 +391,351 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                       ]}
 
 
+RATE_BANDS = ("under 150K", "150–300K", "over 300K")
+RATE_METERS = {
+    "anthropic": ("claude", "weekly"),
+    "openai": ("chatgpt", "weekly"),
+    "kimi-code-plan-global": ("kimi", "monthly"),
+    "xai": ("grok", "weekly"),
+}
+RATE_MODEL_AGENTS = {
+    ("anthropic", "claude-opus-5-5"): "opus55",
+    ("openai", "gpt-6.1-sol"): "sol61",
+    ("openai", "gpt-6.1-sol-fast"): "sol61-fast",
+    ("xai", "grok-4.7"): "grok47sub",
+    ("zai-coding-plan", "glm-5.3"): "glm53sub",
+    ("zai-coding-plan", "glm-5.3-flash"): "glm53sub-flash",
+    ("kimi-code-plan-global", "k3.1-pro"): "kimi31",
+}
+PRELOAD_REWRITE_AT = datetime(2026, 11, 10, tzinfo=timezone.utc).timestamp()
+
+
+def rate_quartiles(values):
+    """Session p25 / median / p75, with linear (inclusive) quartiles."""
+    values = sorted(value for value in values if value is not None)
+    if not values:
+        return {"low": None, "mid": None, "high": None, "n": 0}
+    cuts = [values[0]] * 3 if len(values) == 1 else statistics.quantiles(values, n=4, method="inclusive")
+    return {"low": cuts[0], "mid": cuts[1], "high": cuts[2], "n": len(values)}
+
+
+def busy_exposure(rows):
+    """Hours with a call in flight: the union of call intervals, not their sum."""
+    intervals = []
+    complete = True
+    for row in rows:
+        duration = row.get("duration_ms")
+        if duration is None or duration < 0:
+            complete = False
+            continue
+        intervals.append((row["timestamp"], row["timestamp"] + duration / 1000))
+    if not intervals:
+        return None, complete
+    union = 0.0
+    start = end = None
+    for left, right in sorted(intervals):
+        if end is None:
+            start, end = left, right
+        elif left <= end:
+            end = max(end, right)
+        else:
+            union += end - start
+            start, end = left, right
+    union += end - start
+    return union / 3600, complete
+
+
+def _rate_agent(session, calls):
+    agent = session.get("agent") or (calls[0].get("agent") if calls else None)
+    if agent != "conductor":
+        return agent or "unknown"
+    # Both backends call their Conductor agent simply "conductor". Recover the
+    # cast-style model identity so Claude and GPT Conductors never share a unit.
+    first = calls[0]
+    provider = session.get("provider") or first.get("provider")
+    model = session.get("model") or first.get("model")
+    level = session.get("thinking_level") or first.get("thinking_level") or "unknown"
+    base = RATE_MODEL_AGENTS.get((provider, model))
+    if not base:
+        return "unknown"
+    if provider == "xai" and model == "grok-4.7" and level == "xhigh":
+        return "grok47"
+    if level == "high" and base in ("opus55", "sol61"):
+        return base
+    return base + "-" + level
+
+
+def _pool_fits(fits):
+    """The general weekly/monthly fit for each native provider/account pool."""
+    selected = {}
+    for native, (meter, window) in RATE_METERS.items():
+        for fit in fits:
+            if fit["provider"] == meter and fit["window"] == window:
+                selected[(native, fit["account"])] = fit
+    return selected
+
+
+def _session_prices(calls, fits):
+    """Read the ledger's existing GLM, API-proxy and source-cost fields; add only the fit conversion."""
+    providers = {row.get("provider") for row in calls}
+    api_values = [row["api_proxy_usd"] for row in calls if row.get("api_proxy_usd") is not None]
+    api = sum(api_values) if api_values else None
+    result = {"api": api, "cost": api, "unit": "api_proxy_usd", "fit_accounts": set()}
+    if providers == {"zai-coding-plan"}:
+        values = [row["glm_credits"] for row in calls if row.get("glm_credits") is not None]
+        result.update(cost=sum(values) if values else None, unit="credits")
+        return result
+    if providers == {"opencode-go"}:
+        result.update(cost=api, unit="USD")
+        return result
+    if providers == {"openrouter"}:
+        values = [row["source_cost_usd"] for row in calls if row.get("source_cost_usd") is not None]
+        result.update(cost=sum(values) if values else None, unit="USD")
+        return result
+    if len(providers) != 1 or next(iter(providers)) not in RATE_METERS:
+        return result
+    provider = next(iter(providers))
+    points = 0.0
+    priced = 0
+    convertible = True
+    for row in calls:
+        proxy = row.get("api_proxy_usd")
+        if proxy is None:
+            continue
+        priced += 1
+        account = row.get("billing_account")
+        fit = fits.get((provider, account))
+        slope = fit.get("points_per_api_proxy_usd") if fit else None
+        if slope is None or slope <= 0:
+            convertible = False
+            continue
+        points += proxy * slope
+        result["fit_accounts"].add(account)
+    if priced and convertible:
+        result.update(cost=points, unit="points")
+    return result
+
+
+def _rate_sessions(rows, sessions, fits):
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["session_id"]].append(row)
+    infos = []
+    coverage = {"unknown_agent_sessions": 0, "unknown_seat_sessions": 0, "unknown_context_sessions": 0}
+    for sid, calls in grouped.items():
+        session = sessions.get(sid, {})
+        agent = _rate_agent(session, calls)
+        seat = session.get("seat_role") or calls[0].get("seat_role") or "unknown"
+        contexts = [row["context_tokens"] for row in calls if row.get("context_tokens") is not None]
+        if agent == "unknown":
+            coverage["unknown_agent_sessions"] += 1
+        if seat == "unknown":
+            coverage["unknown_seat_sessions"] += 1
+        if not contexts:
+            coverage["unknown_context_sessions"] += 1
+        if agent == "unknown" or seat == "unknown" or not contexts:
+            continue
+        median_context = statistics.median(contexts)
+        band = RATE_BANDS[0] if median_context < 150000 else RATE_BANDS[1] if median_context <= 300000 else RATE_BANDS[2]
+        busy_hours, busy_complete = busy_exposure(calls)
+        prices = _session_prices(calls, fits)
+        infos.append({"session_id": sid, "agent": agent, "seat": seat, "band": band, "calls": calls,
+                      "seat_hours": exposure(calls), "busy_hours": busy_hours, "busy_complete": busy_complete,
+                      "tokens": sum((row["context_tokens"] or 0) + (row["output"] or 0) + (row["reasoning"] or 0)
+                                    for row in calls if row.get("usage_known")),
+                      **prices})
+    return infos, coverage
+
+
+def _speeds(infos):
+    samples = defaultdict(list)
+    for info in infos:
+        for row in info["calls"]:
+            streamed = row.get("streamed_duration_ms")
+            first = row.get("first_output_ms")
+            tokens = (row.get("output") or 0) + (row.get("reasoning") or 0)
+            stream_ms = streamed - (first or 0) if streamed is not None else None
+            if stream_ms is None or stream_ms <= 0 or tokens <= 0:
+                continue
+            samples[(info["agent"], info["seat"])].append(tokens / (stream_ms / 1000))
+    medians = {key: statistics.median(values) for key, values in samples.items()}
+    by_seat = defaultdict(list)
+    for (agent, seat), median in medians.items():
+        by_seat[seat].append(median)
+    baselines = {seat: statistics.median(values) for seat, values in by_seat.items()}
+    return {key: (median / baselines[key[1]] if baselines[key[1]] > 0 else 1.0)
+            for key, median in medians.items()}
+
+
+def _distribution(infos, hours_key, *, require_complete_busy=False):
+    values = []
+    for info in infos:
+        hours = info[hours_key]
+        if info["cost"] is None or not hours:
+            continue
+        if require_complete_busy and not info["busy_complete"]:
+            continue
+        values.append(info["cost"] / hours)
+    return rate_quartiles(values)
+
+
+def _fit_rows(providers, fits):
+    rows = []
+    for (native, account), fit in fits.items():
+        if native not in providers:
+            continue
+        rows.append({"provider": fit["provider"], "account": account, "window": fit["window"],
+                     "intervals": len(fit["intervals"]), "rmse_points": fit["rmse_points"],
+                     "points_per_api_proxy_usd": fit["points_per_api_proxy_usd"]})
+    return sorted(rows, key=lambda row: (row["provider"], row["account"], row["window"]))
+
+
+def _build_rate_rows(infos, fits):
+    speeds = _speeds(infos)
+    grouped = defaultdict(list)
+    for info in infos:
+        grouped[(info["agent"], info["seat"], info["band"])].append(info)
+    rows, solver = [], []
+    for (agent, seat, band), members in grouped.items():
+        calls = [call for info in members for call in info["calls"]]
+        providers = {call.get("provider") for call in calls}
+        seat_hours = sum(info["seat_hours"] for info in members)
+        busy_values = [info["busy_hours"] for info in members if info["busy_hours"] is not None]
+        non_api = {info["unit"] for info in members if info["cost"] is not None and info["unit"] != "api_proxy_usd"}
+        unit = next(iter(non_api)) if len(non_api) == 1 else "api_proxy_usd"
+        priced = [info for info in members if info["unit"] == unit and info["cost"] is not None]
+        per_seat = _distribution(priced, "seat_hours")
+        per_busy = _distribution(priced, "busy_hours", require_complete_busy=True)
+        speed = speeds.get((agent, seat), 1.0)
+        fit_rows = _fit_rows(providers, fits)
+        row = {"agent": agent, "seat": seat, "band": band, "providers": sorted(str(p) for p in providers),
+               "sessions": len(members), "seat_hours": seat_hours,
+               "busy_hours": sum(busy_values) if busy_values else None,
+               "busy_complete_sessions": sum(info["busy_complete"] and info["busy_hours"] is not None for info in members),
+               "unit": unit, "cost_per_seat_hour": per_seat, "cost_per_busy_hour": per_busy,
+               "tokens_per_seat_hour": sum(info["tokens"] for info in members) / seat_hours if seat_hours else None,
+               "calls_per_seat_hour": len(calls) / seat_hours if seat_hours else None,
+               "fit_sessions": sum(info["unit"] == "points" and info["cost"] is not None for info in members),
+               "fits": fit_rows, "speed": speed}
+        rows.append(row)
+        if unit != "api_proxy_usd" and per_seat["n"]:
+            solver.append({"agent": agent, "seat": seat, "band": band,
+                           "per_hour": {key: per_seat[key] for key in ("low", "mid", "high")}, "speed": speed})
+    order = {band: index for index, band in enumerate(RATE_BANDS)}
+    rows.sort(key=lambda row: (row["agent"], row["seat"], order[row["band"]]))
+    solver.sort(key=lambda row: (row["agent"], row["seat"], order[row["band"]]))
+    return rows, solver
+
+
+# @beacon[
+#   id=usage-db-report@make_rates,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Builds agent by seat by median-context-band session rate quartiles in pool units, reusing report seat spans and meter fits plus ledger GLM/API/source prices; unions call intervals for busy hours, computes relative stream speed, and separates post-preload Conductors.,
+# ]
+def make_rates(db, since, until):
+    rows = [dict(row) for row in db.execute(
+        "SELECT * FROM call_details WHERE timestamp>=? AND timestamp<? ORDER BY timestamp,id", (since, until))]
+    sessions = {row["id"]: dict(row) for row in db.execute(
+        "SELECT * FROM sessions WHERE id IN (SELECT DISTINCT session_id FROM calls WHERE timestamp>=? AND timestamp<?)",
+        (since, until))}
+    fits = _pool_fits(quota_fits(db, since, until))
+    infos, coverage = _rate_sessions(rows, sessions, fits)
+    detail, solver = _build_rate_rows(infos, fits)
+    post = []
+    post_since = max(since, PRELOAD_REWRITE_AT)
+    if since < PRELOAD_REWRITE_AT < until:
+        post_infos, _coverage = _rate_sessions([row for row in rows if row["timestamp"] >= PRELOAD_REWRITE_AT], sessions, fits)
+        post, _post_solver = _build_rate_rows(post_infos, fits)
+        post = [row for row in post if row["seat"] == "Conductor" and row["sessions"] >= 3]
+    return {"schema": "usage-db-rates/1", "since": iso(since), "until": iso(until),
+            "rows": detail, "rates": solver, "coverage": coverage,
+            "conductor_since_preload": {"since": iso(post_since), "minimum_sessions": 3, "rows": post}}
+
+
+def _rate_number(value):
+    if value is None:
+        return "—"
+    if abs(value) >= 1000:
+        return f"{value:,.0f}"
+    if abs(value) >= 100:
+        return f"{value:.1f}"
+    if abs(value) >= 1:
+        return f"{value:.2f}"
+    return f"{value:.3f}"
+
+
+def _rate_cost(distribution):
+    if not distribution["n"]:
+        return "—"
+    return " / ".join(_rate_number(distribution[key]) for key in ("low", "mid", "high")) + f" · n={distribution['n']}"
+
+
+def _rate_unit(row):
+    if row["unit"] == "api_proxy_usd":
+        return "API-proxy USD (no fit)"
+    if row["unit"] == "credits":
+        return "GLM credits"
+    if row["unit"] == "USD":
+        if row["providers"] == ["openrouter"]:
+            return "OpenRouter USD"
+        if row["providers"] == ["opencode-go"]:
+            return "Go list USD"
+        return "USD"
+    names = {"anthropic": "Claude", "openai": "ChatGPT", "kimi-code-plan-global": "Kimi", "xai": "Grok"}
+    return names.get(row["providers"][0], "Meter") + " points"
+
+
+def _rate_fit(row):
+    if not row["fits"]:
+        return "—"
+    fits = "; ".join(f"{fit['account']}: {fit['intervals']} intervals, RMSE {_rate_number(fit['rmse_points'])}"
+                     for fit in row["fits"])
+    prefix = f"{row['fit_sessions']}/{row['sessions']} fitted sessions" if row["unit"] == "points" else "no usable fit; API dollars only"
+    return prefix + "; " + fits
+
+
+def _rate_table(rows):
+    lines = ["| Agent | Seat | Context band | Unit | Sessions | Seat h | Busy h | Cost / seat h p25 / p50 / p75 | Cost / busy h p25 / p50 / p75 | Tokens M / seat h | Calls / seat h | Fit |",
+             "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+    for row in rows:
+        tokens = row["tokens_per_seat_hour"] / 1e6 if row["tokens_per_seat_hour"] is not None else None
+        busy = _rate_number(row["busy_hours"])
+        if row["busy_hours"] is not None and row["busy_complete_sessions"] < row["sessions"]:
+            busy = "≥" + busy
+        lines.append("| " + " | ".join([
+            row["agent"], row["seat"], row["band"], _rate_unit(row), str(row["sessions"]),
+            _rate_number(row["seat_hours"]), busy,
+            _rate_cost(row["cost_per_seat_hour"]), _rate_cost(row["cost_per_busy_hour"]),
+            _rate_number(tokens), _rate_number(row["calls_per_seat_hour"]), _rate_fit(row)]) + " |")
+    return lines
+
+
+def render_rates(report):
+    lines = ["# Seat rates", "", f"Window: [{report['since']}, {report['until']}).", "",
+             "Each session is assigned to its median call's context band. Costs are session p25 / median / p75. "
+             "Seat hours reuse the report's first-to-last span, idle included; busy hours are the union of call-in-flight intervals "
+             "(≥ when some calls have no duration). Cost distributions show their session n; busy-hour costs use complete-duration sessions. "
+             "Token and call rates are totals per seat hour; tokens are context + output + reasoning.", "",
+             "Meter points use the report's general weekly/monthly points-per-API-dollar fit. "
+             "A row without a usable fit shows API-proxy dollars only and is omitted from the solver JSON, which never mixes units. "
+             "Calls without recorded duration or stream clocks (including older native Claude rows) have no busy-hour rate; "
+             "without any stream timing an agent's relative speed is 1.0.", ""]
+    lines += _rate_table(report["rows"])
+    post = report["conductor_since_preload"]
+    lines += ["", "## Conductors since the preload rewrite", "",
+              f"From {post['since']}; rows with at least {post['minimum_sessions']} sessions. The pool fits remain those of the full requested window.", ""]
+    if post["rows"]:
+        lines += _rate_table(post["rows"])
+    else:
+        lines.append("No post-rewrite Conductor row has enough sessions.")
+    coverage = report["coverage"]
+    lines += ["", "Unknown agent, seat or median-context sessions are not guessed into solver rows: "
+              f"{coverage['unknown_agent_sessions']} unknown agent, {coverage['unknown_seat_sessions']} unknown seat, "
+              f"{coverage['unknown_context_sessions']} without context. Thinking-level comparisons are observational cohort effects, not causes.", ""]
+    return "\n".join(lines)
+
+
 def _segment_span(calls):
     wall = growth = 0
     growth_known = False

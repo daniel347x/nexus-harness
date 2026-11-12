@@ -872,6 +872,11 @@ GLM Flash seat budgets. Each build also stamps `phase` and `activity`. `usage_db
 and `--account` select the report; `--hours-per-week` selects the workload target,
 `--weekly-glm-credits` the GLM week the Flash budgets use (default 140,000),
 `--summary` drops the full matrix from Markdown and `--output PATH` writes to a file.
+`usage_db rates [--since 14d]` gives agent × seat × context-band session cost
+quartiles per seat-hour and busy hour in each pool's own unit, with token/call
+rates, relative speed and a separate post-2026-11-10 Conductor cut. `--json` is
+exactly the solver's pool-unit `rates` list; rows without a meter fit remain
+API-dollar-only in Markdown rather than mixing units in the solver input.
 `usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db speed` reports effective tokens a second (output plus reasoning over

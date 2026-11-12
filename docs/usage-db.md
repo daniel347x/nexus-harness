@@ -17,6 +17,8 @@ bash scripts/oc.sh usage_db report --role implementer --model glm --hours-per-we
 bash scripts/oc.sh usage_db report --provider openai --level xhigh --summary
 bash scripts/oc.sh usage_db speed --since 14d
 bash scripts/oc.sh usage_db speed --since 14d --running --json
+bash scripts/oc.sh usage_db rates --since 14d
+bash scripts/oc.sh usage_db rates --since 14d --json
 bash scripts/oc.sh usage_db sample
 bash scripts/oc.sh usage_db sample --import-file /absolute/usage-receipt.json
 ```
@@ -216,6 +218,34 @@ since its last call, and its speed against the median **per-call** tokens a
 second of its model and context band over the window, flagged `slow_today` under
 half of it. Sessions without timing (native Claude today) show calls and idle
 minutes only.
+### The seat rate table
+
+`usage_db rates` defaults to 14 days and groups sessions by agent, seat role and
+context band: under 150K, 150–300K, or over 300K, assigned by the session's
+median call context. It shows session p25 / median / p75 costs per seat-hour and
+per busy hour. Busy hours are the union of call-in-flight intervals, marked as
+a lower bound when some durations are missing; busy-hour cost distributions use
+complete-duration sessions and both cost columns show their session n. Calls
+without recorded clocks (including older native Claude rows) have unknown busy
+rates and relative speed rather than zero. Token and call rates are totals per
+seat-hour. Relative speed is the
+agent's median `(output + reasoning) / (stream end - first output)` divided by
+the median of the known agent medians in that seat role, or 1.0 when unknown;
+a missing first-output clock times the stream from its request start.
+
+GLM uses the exact per-call plan credits; OpenCode Go uses its list-price dollar
+proxy and OpenRouter its recorded source charge. Claude, ChatGPT, Kimi and Grok
+use the report's general weekly/monthly meter fit for each call's known account,
+with interval counts and RMSE beside the row. A session with any priced call
+that cannot be converted stays out of the point-cost distribution. With no
+fitted sessions a row shows API-proxy dollars only; those rows are omitted from
+`--json`, which is exactly the solver's pool-unit `rates` list and never mixes
+API dollars into a point rate. Unknown agents, seats and median contexts are
+reported as coverage, not guessed.
+
+The Markdown adds a separate Conductor table for calls since the 2026-11-10
+preload rewrite, for rows with at least three sessions. Thinking-level and
+context-band comparisons remain observational cohort effects, not causes.
 
 ## Prices and targeting
 
