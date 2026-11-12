@@ -1898,6 +1898,12 @@ the box. Press and hold (or right-click) a chip for its menu: its preview, **↶
 last one deleted). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
 
+**＋ during background work (2026-11-12).** ＋ and dictation never touch a running job: each Refine, RA&S and reply Send
+keeps its own draft by id (`drafts.stage` makes a reply's message a draft of its own and leaves the box as it is; `sent`
+clears only that id), and a note's RA&S or ✍️ → Save writes only its note. When a reply's automatic Send stages its chip,
+one line says so (*↩ Reply sending by itself from its ‹colour› chip · the box is untouched: keep dictating, ＋ is safe*),
+and ＋'s tooltip says the same.
+
 Each draft refines on its own (`jobs` in both pages): switch drafts while one refines and write, refine or send in
 another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with its own deadline) and holds Send. A
 Refine freezes its draft, passage and Manager and applies its complete result to **that draft** only if it is
@@ -2738,6 +2744,14 @@ runs RA&S in the window instead: RA&S reads **Cancel** while it refines (a tap c
 closes it as Save does. On the phone the screen is held awake meanwhile, as for the main box's RA&S (`holdScreenAwake`,
 through `configure({awake})`). No confirmation.
 
+**✍️ Full, then Save** and **✍️ Short, then Save** (2026-11-12, in RA&S's menu after its two Refine choices, wherever the
+note has a subject: an item, a session, a View note; `writeAndSave`) are ✍️ in one tap, as RA&B → Send is the reply's: the
+window closes at once and RA&S's own background run (`inBackground`, its row outline, screen hold, failure note with Open)
+carries Claude's text instead of Refine's (`job.produce` → `writtenNote`: the same context read, request and sealed call
+as ✍️, every block kept, `---` lines between them; a tool call's one block). The box's text is read as ✍️ reads it (a hint,
+an instruction or his own words); blank means the whole subject. A note without a key, or a device that would not keep its
+text, runs the ordinary ✍️ in the window. ✍️ Short / ✍️ Full themselves are unchanged: wait, see the blocks, pick, Save.
+
 **Refine** in the window cleans the selection, or the whole note; **After ---** only the part after the last `---` line
 (the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). For a starred (or
 retained) item's note it first reads **the item and its own conversation**, never the current Manager's
@@ -2954,6 +2968,10 @@ Blank instructions work too: the stub reads **Whole turn · one block per topic*
 returned words simply fill the instruction, with no empty prefix. **＋** starts no call: it returns to the instruction, whose next writer
 uses the holding box again, keeping earlier pills. Phase 3 has no per-block writer: Send and RA&S keep their existing behavior.
 The stored `holding.writeOnly` flag changes only direct-writer help and reload wording; RA&B's lifecycle and help stay as before.
+
+Each **→ Send** closes the view itself (2026-11-12), the moment its Refine has started: the chain, the blocks and the Send
+carry on exactly as after ✕, and the ↩ chip and a note over the page say how it ended. A refusal before the Refine (nothing
+to refine, no key) leaves the view open with its reason; the plain RA&B choices keep the view open as before.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
@@ -3817,6 +3835,15 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
   `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
   shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
+- **✍️ on a View note (2026-11-12):** a saved view's note (and a Recent root's on the phone, which opens the same window)
+  has ✍️ Short / ✍️ Full and RA&S's ✍️ → Save. The subject is that root's outer history: `noteSubject` (`view-history.js`)
+  lists one render request per trail entry as View asks for it (the root's pick, else its handle as Node, Subtree or Dock;
+  full rather than headings only; an estate each parcel's own read; a repeated entry once), and `viewRenders`
+  (`note-editor.js`) reads them through `POST /api/glimpse/render`, three at a time, fitted to 400,000 characters
+  (`fitRenders`: small renders whole, the rest cut head and tail around a marked line), under one `===== RENDER n of N`
+  line each, the cursor's marked *where Dan stopped*; `NOTE_WRITER_VIEW_ADDITION` / `_PREAMBLE` frame it. No gatherer:
+  one sealed writer call, a minute or two. Its Refine still reads nothing. The desktop's inline Recent-root note box is
+  unchanged (no ✍️).
 
 **The header row** (2026-11-01; it replaced the three-row strip and the Controls bar) sits at the very top of View whenever
 there is a root, and never folds: ‹ · the name of the entry on screen (a root's real name, however it was opened; under it,
