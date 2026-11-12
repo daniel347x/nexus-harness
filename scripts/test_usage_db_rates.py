@@ -89,6 +89,7 @@ def test_busy_hours_are_the_union_and_seat_hours_keep_idle(tmp_path, monkeypatch
 def test_meter_fit_and_no_fit_api_fallback(tmp_path, monkeypatch):
     db = connect(tmp_path / "usage.sqlite")
     fits = [fit("claude", "personal", "weekly", 0.05),
+            fit("claude", "work", "weekly", None, intervals=0, rmse=None),
             fit("chatgpt", "personal", "weekly", None, intervals=0, rmse=None)]
     monkeypatch.setattr(report, "quota_fits", lambda db, since, until: fits)
     session(db, "claude", "conductor", "Conductor", "anthropic", "claude-opus-5-5", "xhigh")
@@ -96,6 +97,11 @@ def test_meter_fit_and_no_fit_api_fallback(tmp_path, monkeypatch):
          duration=None, streamed=None, first=None, api=10, account="personal", index=0)
     call(db, "claude", 3600, "anthropic", "claude-opus-5-5", level="xhigh", context=400_000,
          duration=None, streamed=None, first=None, api=20, account="personal", index=1)
+    session(db, "claude-unfitted", "conductor", "Conductor", "anthropic", "claude-opus-5-5", "xhigh")
+    call(db, "claude-unfitted", 0, "anthropic", "claude-opus-5-5", level="xhigh", context=400_000,
+         duration=None, streamed=None, first=None, api=30, account="work", index=0)
+    call(db, "claude-unfitted", 3600, "anthropic", "claude-opus-5-5", level="xhigh", context=400_000,
+         duration=None, streamed=None, first=None, api=30, account="work", index=1)
     session(db, "sol", "quick-sol61-xhigh", "quick worker", "openai", "gpt-6.1-sol", "xhigh")
     call(db, "sol", 0, "openai", "gpt-6.1-sol", level="xhigh", api=100)
 
@@ -105,6 +111,8 @@ def test_meter_fit_and_no_fit_api_fallback(tmp_path, monkeypatch):
     assert claude["band"] == "over 300K"
     assert claude["unit"] == "points"
     assert claude["cost_per_seat_hour"]["mid"] == pytest.approx(1.5)
+    assert claude["sessions"] == 2
+    assert claude["fit_sessions"] == 1
     assert claude["busy_hours"] is None
     assert claude["cost_per_busy_hour"]["n"] == 0
     assert claude["fits"][0]["intervals"] == 12
