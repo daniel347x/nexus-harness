@@ -86,6 +86,9 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              Session's waiter on the same target, which exits 9 HANDED OVER
                                                              (--keep-others: leave it); an earlier Manager is refused, 9
                                                              (--force: arm anyway). Every other caller: unchanged.
+                                                             A Manager's --tail defaults to 20000 (the whole final
+                                                             message, as a fork bell's); a stopped quick-program
+                                                             Conductor's ring adds `📌 result [ap:…]` from quick_state.
                                                              An idle OpenCode session whose own background shell still
                                                              runs is still running (it is resumed when the shell ends).
                                                              A return at 2 or 5, a --no-wait start and a look at a live
@@ -255,7 +258,7 @@ from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
-                       parse_session_id)
+                       parse_session_id, quick_policy, run_bounded, WorkflowyHTTP)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
@@ -1985,13 +1988,13 @@ async def receipt_dock(wf, session: str, deliberate: bool) -> str | None:
 #   id=oc-seat@fork_receipt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pre-create a Manager fork's result AP (🍴 Result or 🚜 Forklift · title, ap_id auto, one stub line naming the fork) in the session Dock the cache shows for certain; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
+#   comment=Pre-create a Manager fork's result AP (🍴 Result or 🚜 Forklift · title, ap_id auto, one stub line naming the fork) in the session Dock the cache shows for certain, through the light stdlib client under a hard FORK_RECEIPT_WAIT_S bound; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
 # ]
 def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str | None:
     """The fork's result Anchor Point, made before its first message names it → its AP-ID, or None after one ⚠️ line
     (no certain session Dock, a Workflowy error, or FORK_RECEIPT_WAIT_S passed): the fork then creates its own."""
     async def create() -> str:
-        async with Workflowy() as wf:
+        async with WorkflowyHTTP() as wf:
             dock = await receipt_dock(wf, session, deliberate=bool(_SESSION_OVERRIDE))
             if not dock:
                 raise LookupError(f"no certain Manager-Session-{session} Dock in the cache")
@@ -2004,10 +2007,10 @@ def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str |
             return ap
 
     try:
-        return asyncio.run(asyncio.wait_for(create(), FORK_RECEIPT_WAIT_S))
+        return run_bounded(create, FORK_RECEIPT_WAIT_S)
     except Exception as e:  # noqa: BLE001 — a receipt is never the reason a fork does not start
         why = (f"no reply within {FORK_RECEIPT_WAIT_S:.0f}s; if an empty one appears, it is this call's"
-               if isinstance(e, asyncio.TimeoutError) else str(e).splitlines()[0][:160] if str(e) else type(e).__name__)
+               if isinstance(e, TimeoutError) else str(e).splitlines()[0][:160] if str(e) else type(e).__name__)
         print(f"⚠️ {fork_receipt_name(title, forklift)} not pre-created ({why}): the fork creates its own", flush=True)
         return None
 
@@ -2015,13 +2018,13 @@ def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str |
 def drop_fork_receipt(receipt: str) -> None:
     """A launch refused before the fork exists deletes the receipt this call made; a failed delete is one ⚠️ line."""
     async def drop() -> None:
-        async with Workflowy() as wf:
+        async with WorkflowyHTTP() as wf:
             reply = note_json(await wf.call("node", "delete", {"node_handle": receipt})) or {}
             if reply.get("success") is False:
                 raise RuntimeError(json.dumps(reply.get("error"))[:160])
 
     try:
-        asyncio.run(asyncio.wait_for(drop(), FORK_RECEIPT_WAIT_S))
+        run_bounded(drop, FORK_RECEIPT_WAIT_S)
     except Exception as e:  # noqa: BLE001
         print(f"   ⚠️ its pre-created receipt {receipt} could not be deleted ({str(e)[:160] or type(e).__name__}): "
               "it stays empty", flush=True)
@@ -3328,6 +3331,45 @@ def rang(target: str, code: int, *, wait: str | None = None) -> int:
     return code
 
 
+QUICK_RESULT_WAIT_S = 20
+
+
+# @beacon[
+#   id=oc-seat@quick_result,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A stopped quick Conductor's ring line: its program root from its own record (Claude host labels or OpenCode metadata, unless given), then one live read of the root's quick_state through the light client → `📌 result [ap:…] · quick_state ‹state› · program [ap:ROOT]`. Not a quick Conductor, or anything unreadable: prints nothing.,
+# ]
+def quick_result(sid: str, root: str | None = None) -> None:
+    """Print the program's result handle from its root's quick_state once its quick Conductor `sid` has stopped, so the
+    Manager's next read is exact (a later leg's Result, not the job its Conductor's last line may name)."""
+    try:
+        if root is None:
+            if oc_backend.is_claude_handle(sid):
+                r = oc_claude.connect(require_seats=False, wait=False).call("state", execution_id=sid, wait=False) or {}
+                labels = r.get("labels") if isinstance(r.get("labels"), dict) else {}
+                role = r.get("role")
+                core = labels.get("program_core")
+                root = r.get("program") or (f"[ap:{core}]" if core else None)
+            else:
+                labels = (oc_get(f"/api/session/{sid}", timeout=20) or {}).get("metadata") or {}
+                role, root = labels.get("kind"), labels.get("program")
+            if "conductor" not in (role, labels.get("kind")) or not labels.get("quick_program") or not root:
+                return
+
+        async def read() -> str:
+            async with WorkflowyHTTP() as wf:
+                return (await wf.read_note(root))[1]
+        quick = quick_policy(run_bounded(read, QUICK_RESULT_WAIT_S))
+    except Exception:  # noqa: BLE001 — a courtesy line: the Conductor's own last line still names its job
+        return
+    state = (quick or (None, {}))[1]
+    if state.get("state"):
+        result = state.get("result")
+        print(f"📌 {'result ' + str(result) if result else 'no result yet'} · quick_state {state['state']} · "
+              f"program {root}", flush=True)
+
+
 def no_doorbell(sid: str) -> int:
     """A `--no-wait` start returns while its session runs, and a top-level session never notifies its starter: the
     one wake line, then 0."""
@@ -3407,7 +3449,7 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Either runtime's forklift doorbell: wait under its Bell with 20000-character final output (its receipt's AP-ID first, as a fork's result); 2/5 print the one wake line with the exact rearm, recheck handover after every launch lookup. No or multiple ignited Conductors → 4; one → launched, 0. Missing backend evidence names the correct backend; an OpenCode forklift still works without Claude. Program mode moves to the quick Conductor's own Bell with remaining budget, full programs ring only at launch; no registry or successor.,
+#   comment=Either runtime's forklift doorbell: wait under its Bell with 20000-character final output (its receipt's AP-ID first, as a fork's result); 2/5 print the one wake line with the exact rearm, recheck handover after every launch lookup. No or multiple ignited Conductors → 4; one → launched, 0. Missing backend evidence names the correct backend; an OpenCode forklift still works without Claude. Program mode moves to the quick Conductor's own Bell with remaining budget (its re-arms carry --tail 20000; a stop adds quick_result's result line), full programs ring only at launch; no registry or successor.,
 # ]
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
@@ -3441,8 +3483,8 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             print(oc_doorbell.seat_wake_line(fork, forklift_form, wait=rearm), flush=True)
             for c in running:
                 print(f"   its program is already running: {c['id']} · {c['root']} · "
-                      f"{'quick' if c['quick'] else 'full'}; its own re-arm: `oc.sh seat wait {c['id']} --max {max_s}`",
-                      flush=True)
+                      f"{'quick' if c['quick'] else 'full'}; its own re-arm: `oc.sh seat wait {c['id']} --max {max_s} "
+                      f"--tail {FORK_RESULT_TAIL}`", flush=True)
             return code
         try:
             found, opencode_unknown = launched_conductors(fork)
@@ -3504,7 +3546,9 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         print(f"🔔 this doorbell now waits on its quick program's Conductor {cid}: it rings when it stops", flush=True)
         code = wait_any(cid, max(0, int(max_s - (clock() - t0))), bell.handed_over if bell else None,
                         tail=FORK_RESULT_TAIL)
-        return rang(cid, code, wait=f"{cid} --max {max_s}")
+        if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
+            quick_result(cid, conductor["root"] if conductor["root"] != "?" else None)
+        return rang(cid, code, wait=f"{cid} --max {max_s} --tail {FORK_RESULT_TAIL}")
     finally:
         if bell:
             bell.disarm()
@@ -3514,11 +3558,11 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait SID | --socket | --forklift SID`: same doorbells for both runtimes, launch or quick-Conductor stop; never forks. Tail on either backend defaults 1500, fork bells 20000. Manager waiters retain handover/claim semantics and exact rearm targets; ordinary callers wait unregistered. A return still running (2) or UNKNOWN (5) prints the one wake line with its exact background re-arm.,
+#   comment=`oc_seat wait SID | --socket | --forklift SID`: same doorbells for both runtimes, launch or quick-Conductor stop; never forks. Tail on either backend defaults 1500, a Manager's wait and fork bells 20000. Manager waiters retain handover/claim semantics and exact rearm targets; ordinary callers wait unregistered. A stopped quick Conductor adds quick_result's result line; a return still running (2) or UNKNOWN (5) prints the one wake line with its exact background re-arm.,
 # ]
 def cmd_wait(a) -> int:
-    """Re-arm either runtime's session/socket/forklift bell. --tail applies to either backend;
-    forklift_wait owns its two Bells and uses the full fork-result tail."""
+    """Re-arm either runtime's session/socket/forklift bell. --tail applies to either backend (default 1500, a
+    Manager's 20000); forklift_wait owns its two Bells and uses the full fork-result tail."""
     if bool(a.sid) == bool(a.socket):
         raise SystemExit("❌ wait takes one target: a session id (ses_… or cc-…) or --socket \"[ap:JOB]\""
                          + (", not both" if a.sid else ""))
@@ -3545,7 +3589,9 @@ def cmd_wait(a) -> int:
             print(line, flush=True)
         if bell.refused:
             return oc_backend.EXIT_HANDED_OVER
-    tail = getattr(a, "tail", 1500)
+    tail = getattr(a, "tail", None)
+    if tail is None:   # a Manager's bell prints the whole final message, as a fork bell does
+        tail = FORK_RESULT_TAIL if caller else 1500
     flags = (" --keep-others" if getattr(a, "keep_others", False) else "") + (" --force" if getattr(a, "force", False) else "")
     try:
         if a.socket:
@@ -3555,9 +3601,12 @@ def cmd_wait(a) -> int:
         rearm = f"{sid} --max {oc_doorbell.WAKE_MAX}" + (f" --tail {tail}" if tail != 1500 else "") + flags
         if claude:
             with claude_hints():
-                return rang(sid, oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None,
-                                                tail=tail), wait=rearm)
-        return rang(sid, do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail), wait=rearm)
+                code = oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
+        else:
+            code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail)
+        if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
+            quick_result(sid)
+        return rang(sid, code, wait=rearm)
     finally:
         if bell:
             bell.disarm()
@@ -4042,8 +4091,8 @@ def main() -> int:
                    "forks: the re-arm of a forklift's doorbell")
     w.add_argument("--doorbell", choices=("launch", "program"), help="with --forklift: launch (default), or program "
                    "for a quick program's one Conductor's first stop (a full program still rings at launch)")
-    w.add_argument("--tail", type=int, default=1500, help="Final-message characters (default 1500; a quick fork "
-                    "worker's re-arm uses 20000); applies to either backend, --forklift always uses 20000")
+    w.add_argument("--tail", type=int, default=None, help="Final-message characters (default 1500; a Manager's "
+                    "wait 20000, as a fork bell's); applies to either backend, --forklift always uses 20000")
     w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, relay "
                        "marker, last words); use instead of raw curl on /api/session/…")

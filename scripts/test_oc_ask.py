@@ -271,6 +271,7 @@ def docks(monkeypatch):
         return {"250": "dock-250", "248": "dock-248"}.get(session) if deliberate or session == "250" else None
     monkeypatch.setattr(oc_seat, "receipt_dock", receipt_dock)
     monkeypatch.setattr(oc_ask, "Workflowy", FakeWorkflowy)
+    monkeypatch.setattr(oc_ask, "WorkflowyHTTP", FakeWorkflowy)
     return calls
 
 

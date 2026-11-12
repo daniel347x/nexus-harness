@@ -606,8 +606,9 @@ guarded restart, a crash) stops it unheard, as it stops every waiter today; the 
 printing its final message whole (up to 20,000 characters). A forklift's (a fork that prepares and
 launches one program) rings once, when it is done: with its program's launch line, or at once (exit 4)
 if it launched nothing; with `--doorbell program` it then waits on its quick program's Conductor, the
-one whose `launched_by` label names the forklift, and rings when it stops. `--doorbell none` rings
-nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
+one whose `launched_by` label names the forklift, and rings when it stops, ending with
+`📌 result [ap:…]` from the root's `quick_state` (as does a Manager's `seat wait` on a quick Conductor,
+whose final message it also prints whole). `--doorbell none` rings nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
 hold, a Manager past 65% of its window (in an emergency, `--allow-high-context` on the same call forks
 anyway, printing one `⚠️ forking at N% …` line; the refusal names the flag), 12 live forks of the same Manager (counted under the seat start

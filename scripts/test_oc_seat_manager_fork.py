@@ -700,7 +700,8 @@ def wf(monkeypatch):
         state["log"].append(("children", handle))
         return "root", state["kids"].get(handle, [])
     monkeypatch.setattr(oc_seat, "cached_children", children)
-    monkeypatch.setattr(oc_seat, "Workflowy", lambda: FakeWorkflowy(state["replies"], state["log"]))
+    monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: FakeWorkflowy(state["replies"], state["log"]))
+    monkeypatch.setattr(oc_seat, "Workflowy", lambda: pytest.fail("the receipt uses the light client"))
     monkeypatch.setattr(oc_seat, "_SESSION_OVERRIDE", None)
     return state
 

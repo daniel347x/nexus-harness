@@ -68,8 +68,9 @@ import oc_steer  # noqa: E402
 from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatError  # noqa: E402
 from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_type,  # noqa: E402
                        oc_messages, oc_recent_messages, oc_session, prompt_evidence)
-from oc_common import (Workflowy, confirm_prompt, current_conductor, find_yaml_key, load_config,  # noqa: E402
-                       normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status, read_text_source, today)
+from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, current_conductor, find_yaml_key,  # noqa: E402
+                       load_config, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
+                       read_text_source, run_bounded, today)
 
 OC_ASK = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask"
 SPILL_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/ask")
@@ -463,7 +464,8 @@ def print_answer(text: str, sid: str, out=print) -> str | None:
 def manager_dock(who: dict | None) -> tuple[str | None, str]:
     """The asking Manager's session Dock → (uuid, where), or (None, why). A Manager, or a caller with no session id:
     the configured Manager-Session, only while it is the newest Dock; a Manager's fork: the session it was forked from
-    (its stamp). Cache-only (oc_seat.receipt_dock, the fork receipts' own lookup), bounded by DOCK_WAIT."""
+    (its stamp). Cache-only (oc_seat.receipt_dock, the fork receipts' own lookup), through the light stdlib client,
+    hard-bounded by DOCK_WAIT."""
     import oc_managers
     import oc_seat
     if oc_managers.kind_of(who) in ("manager", "unknown"):
@@ -478,10 +480,10 @@ def manager_dock(who: dict | None) -> tuple[str | None, str]:
         return None, "no socket, and no Manager-Session number"
 
     async def find():
-        async with Workflowy() as wf:
+        async with WorkflowyHTTP() as wf:
             return await oc_seat.receipt_dock(wf, session, deliberate)
     try:
-        dock = asyncio.run(asyncio.wait_for(find(), DOCK_WAIT))
+        dock = run_bounded(find, DOCK_WAIT)
     except Exception as e:  # noqa: BLE001 — a record home is never the reason a question fails
         return None, f"no socket, and Manager-Session-{session}'s Dock could not be read ({str(e)[:120]})"
     return (dock, f"Manager-Session-{session}'s Dock") if dock else (
