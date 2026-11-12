@@ -190,3 +190,12 @@ test('Message rounds live: native block replacements keep one item identity and 
   items[1]={...items[1],uuid:'settled-message',partial:false,star};s=read();
   assert.equal(s.rounds.length,1);assert.equal(s.rounds[0].id,star.key);assert.equal(s.total,1);
 });
+
+test('Message rounds: repeated native message keys count once in both the ledger and the Programs unread count',()=>{
+  const f=fixture(),star={key:'item:conversation@same-message'},items=rows([
+    {text:'An earlier representation',time:100,star},{text:'The latest representation',time:200,star},
+    {kind:'result',shown:false,receipt:{subtype:'success'}}
+  ]),reads={available:true,isRead:(key,time)=>time<150};
+  const s=f.read(items,{history:null,end:true,reads});
+  assert.equal(s.rounds.length,1);assert.equal(s.total,1);assert.equal(f.lib.unread(items,{reads}),s.total);
+});

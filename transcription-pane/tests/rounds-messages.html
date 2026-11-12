@@ -56,11 +56,11 @@
         if(url.startsWith('/api/claude/state'))return {schemaVersion:1,backend:'claude',source:'host',role:'Manager',uuid,executionId:claude.executionId,generation:1,
           capabilities:claude.capabilities,lifecycle:'live',liveState:{primary_turn_open:false,native_session_state:'idle'}};
         if(url.startsWith('/api/'+backend+'/events')){
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fx.E.length-100),end=Math.min(fx.E.length,at+100),more=end<fx.E.length;
+          const at=q.cursor?Number(q.cursor.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fx.E.length-100),end=Math.min(fx.E.length,at+100),more=end<fx.E.length;
           const lean=e=>({...e,text:e.text.slice(0,2000),...(e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),calls:e.calls.map(c=>({id:c.id,block:c.block,name:c.name})),thinking:e.thinking.length?[{blockIndex:0,availability:'omitted',streaming:false}]:[]});
           return envelope({source:backend==='claude'?'host':'opencode',...(backend==='claude'?{uuid,executionId:claude.executionId,generation:1,targetRef:claude.targetRef,role:'Manager'}:{}),
             sessionRef:fx.open.sessionRef,scopeRef:fx.open.scopes[0].scopeRef,fileEpoch:'epoch-'+id,
-            events:fx.E.slice(at,end).map(e=>q.lean?lean(e):e),eventUpdates:[],hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end,
+            events:fx.E.slice(at,end).map(e=>q.lean?lean(e):e),eventUpdates:[],hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end,
             status:'complete',change:'append',busy:false,sessionInfo:{id:sid,title,agent:'manager'},branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})});
         }
         if(url==='/api/pins')return {schemaVersion:1,pins:{}};
@@ -110,9 +110,14 @@
       const whole=d.querySelector('.opc-stars-expanded');whole.querySelector('[data-mode="source"]').click();
       check(id+': whole-message reading fetches the exact long answer, not its closing reply or lean crop',whole.querySelector('.opc-stars-reader').textContent===long.text&&whole.textContent.includes('Note on the detailed answer'));
       whole.querySelector('.opc-stars-expanded-close').click();await sleep(550);  // let the hold's swallowed release click expire
+      fx.jump={round:row(long).dataset.round,seq:row(long).whole.seq,uuid:row(long).whole.uuid,heldUntil:list.roundsHold?.until,now:w.performance.now()};
       row(long).querySelector('.round-jump').click();
-      const mounted=()=>device==='phone'?[...d.querySelectorAll('#m-messages > .m-row')].find(n=>n.querySelector('.m-prose')?.textContent.includes('Important answer beside a tool')):
-        [...api.state.rows.values()].find(r=>r.seq===long.seq)?.node;
+      fx.jump.after={panelHidden:panel.hidden,opened:api.state.roundsOpened,requests:fx.requests.slice(-4)};
+      const mounted=()=>{
+        if(api.state.readError?.message){fx.jump.readErrors ||= [];if(!fx.jump.readErrors.includes(api.state.readError.message))fx.jump.readErrors.push(api.state.readError.message);}
+        return device==='phone'?[...d.querySelectorAll('#m-messages > .m-row')].find(n=>n.querySelector('.m-prose')?.textContent.includes('Important answer beside a tool')):
+          [...api.state.rows.values()].find(r=>r.seq===long.seq)?.node;
+      };
       await until(()=>mounted()?.classList.contains(device==='phone'?'m-flash':'reveal-flash'),id+' exact jump');
       check(id+': jump targets the long message itself and changes no read or item mark',!!mounted()&&fx.readPosts.length===1&&fx.starPosts.length===4);
       check(id+': actual presenters have no uncaught errors ['+fx.errors.join(' | ')+']',fx.errors.length===0);
@@ -120,7 +125,7 @@
     }
   }catch(e){checks.push({name:e.stack||String(e),passed:false,diagnostics:Object.entries(fixtures).map(([id,f])=>({id,errors:f.errors,requests:f.requests.slice(-12),
     viewing:!!f.api?.state.viewing,loaded:f.api?.state.viewing?.chat?.loaded,loading:f.api?.state.loading,rows:f.api?.state.order?.length,
-    readError:f.api?.state.readError?.message,rounds:f.api?.state.rounds?.rounds.length}))});}
+    readError:f.api?.state.readError?.message,rounds:f.api?.state.rounds?.rounds.length,jump:f.jump}))});}
   const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks};
   document.body.dataset.testPassed=String(!result.failed);document.getElementById('results').textContent=JSON.stringify(result,null,2);
 })();

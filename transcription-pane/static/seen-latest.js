@@ -125,16 +125,18 @@
   //   id=opc-pane@unreadRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Counts unread assistant messages through the pill's own split and judge over a whole node-less outline: text beside tool calls counts too, metadata and textless rows do not. Each settled message uses its own existing item key and time with reads.isRead; a partial tail or a message without a key never counts. Equals the Rounds pill for the same rows and marks. No ledger or request of its own.,
+  //   comment=Counts unread assistant messages through the pill's own split and judge over a whole node-less outline: text beside tool calls counts too, metadata and textless rows do not. Each distinct existing message item key uses its latest represented time with reads.isRead, exactly as the shared ledger; partial tails and messages without keys never count. Equals the Rounds pill for the same rows and marks. No ledger or request of its own.,
   // ]
   function unread(items, {history = null, reads = null} = {}) {
     if (typeof reads?.isRead !== 'function' || !Array.isArray(items)) return 0;
     const exact = history === 'opencode' && items.some(item => typeof item.turnEnd === 'string');
-    let total = 0;
+    const replies = new Map();
     for (const group of split(items, history, exact).groups) {
       const {readKey, readTime} = judge(group.rows, group.end);
-      if (readKey && reads.isRead(readKey, readTime) === false) total++;
+      if (readKey) replies.set(readKey, readTime);
     }
+    let total = 0;
+    for (const [key, time] of replies) if (reads.isRead(key, time) === false) total++;
     return total;
   }
   // One conversation's rounds, kept by its existing message item key, else its row uuid (never result_index),
