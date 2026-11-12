@@ -254,7 +254,9 @@ the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs c
 that need Dan (their 📇 card says halted, stuck or kept), then the ten newest finished, each with its card's
 first Owed item; idle Manager jobs collapse into one count line (`--all` lists everything), and starred programs
 halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
-API when it cannot be read); cards, seals and stars from their local stores; no Workflowy call. `--records`
+API when it cannot be read); cards, seals and stars from their local stores; History's program units, through
+`--find`'s index, keep a program whose conversations were all trimmed in the list under its real name, marked
+`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call. `--records`
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
