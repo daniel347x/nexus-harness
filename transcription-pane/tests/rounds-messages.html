@@ -138,16 +138,16 @@
       check(id+': widget presence does not reclassify the tool row or change its call block',
         mounted().classList.contains(phone?'m-tools':'turn-tools')&&mounted().querySelectorAll(phone?'.m-tool':'.tool-bar').length===1&&footerReply().getBoundingClientRect().left<footerRead().getBoundingClientRect().left);
       const readPosts=fx.readPosts.length;
-      headerRead().click();await until(()=>rounds().total===2,id+' header mark');
+      headerRead().click();await until(()=>rounds().total===2&&fx.readPosts.length===readPosts+1,id+' header mark');
       pill.click();await until(()=>!panel.hidden&&row(long).querySelector('button.round-read').textContent==='●',id+' header mark in Rounds');
       check(id+': the header circle writes the message key once and repaints the footer, Rounds circle and unread count',
         fx.readPosts.length===readPosts+1&&JSON.stringify(fx.readPosts.at(-1).set)===JSON.stringify({[long.star.key]:false})&&headerRead().textContent==='●'&&footerRead().textContent==='●'&&row(short).querySelector('button.round-read').textContent==='●');
       el(phone?'rounds-close':'history-rounds-close').click();
-      footerRead().click();await until(()=>rounds().total===1,id+' footer mark');
+      footerRead().click();await until(()=>rounds().total===1&&fx.readPosts.length===readPosts+2,id+' footer mark');
       pill.click();await until(()=>!panel.hidden&&row(long).querySelector('button.round-read').textContent==='○',id+' footer mark in Rounds');
       check(id+': the footer circle writes the same key once and repaints the header, Rounds circle and unread count',
         fx.readPosts.length===readPosts+2&&JSON.stringify(fx.readPosts.at(-1).set)===JSON.stringify({[long.star.key]:true})&&headerRead().textContent==='○'&&footerRead().textContent==='○');
-      row(long).querySelector('button.round-read').click();await until(()=>rounds().total===2&&headerRead().textContent==='●'&&footerRead().textContent==='●',id+' Rounds mark in conversation');
+      row(long).querySelector('button.round-read').click();await until(()=>rounds().total===2&&fx.readPosts.length===readPosts+3&&headerRead().textContent==='●'&&footerRead().textContent==='●',id+' Rounds mark in conversation');
       check(id+': the Rounds circle also repaints both conversation circles without touching the other reply or stars',
         fx.readPosts.length===readPosts+3&&JSON.stringify(fx.readPosts.at(-1).set)===JSON.stringify({[long.star.key]:false})&&fx.starPosts.length===4&&fx.reads[short.star.key]===undefined);
       el(phone?'rounds-close':'history-rounds-close').click();
