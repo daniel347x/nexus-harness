@@ -6,8 +6,8 @@
 // lists every round of the conversation (not only the unread and the last few); in a Manager conversation (actual marks.js
 // round-reads over the in-memory store below) each finished reply row has its read dot (● unread, ○ read) and an unread
 // round is ringed as one unit; each of Dan's messages is its own row in his green right above its round's reply row, with
-// its own ☆, and every row previews its message's start and end (a short one whole). 📦 History lists inferred Claude
-// rounds and exact OpenCode turnEnd rounds, none under way: a Manager's History copy with the same read state as live for
+// its own ☆, and every row previews its message's start and end (a short one whole). 📦 History lists every assistant
+// text message on both backends, none under way: a Manager's History copy with the same read state as live for
 // the same keys, any other with nothing unread and no dot.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
@@ -66,14 +66,14 @@
     const question=word=>E.find(e=>e.kind==='user'&&e.text.startsWith('# '+word+'\n'));
     const final=answer(finalWord).star,message=question(messageWord).star,prior=question(priorWord).star;
     S.external(prior.key,true);S.external('another-conversation-native-mark',true);w.opcItemStars=S;
-    pill.click();await until(()=>list.querySelector('.round-star')&&rounds().rounds.length===(oc?4:75),prefix+' list');await sleep(40);
+    pill.click();await until(()=>list.querySelector('.round-star')&&rounds().rounds.length===(oc?5:75),prefix+' list');await sleep(40);
     const replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you'),mine=word=>[...list.children].find(n=>n.dataset.wake==='you'&&n.querySelector('.round-line').textContent.startsWith(word+'\n'));
     const reply=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word+' answer'));
     const star=word=>reply(word)?.querySelector('.round-star'),own=word=>mine(word)?.querySelector('.round-star');
     const words=()=>replies().map(n=>n.querySelector('.round-line').textContent.split(' ')[0]).join();
     const still=scroll.scrollTop;
     check(prefix+': opening and outlining only read; an existing native message star is already lit, unrelated marks retained',
-      S.calls.length===0&&own(priorWord).textContent==='★'&&S.isStarred('another-conversation-native-mark')&&!filter.hidden&&list.querySelectorAll('.round-star').length===(oc?6:148));
+      S.calls.length===0&&own(priorWord).textContent==='★'&&S.isStarred('another-conversation-native-mark')&&!filter.hidden&&list.querySelectorAll('.round-star').length===(oc?8:149));
     star(finalWord).click();await sleep(40);
     check(prefix+': a reply row saves only its final reply, same key and ref, no jump or confirmation',
       JSON.stringify(S.calls.at(-1))===JSON.stringify([final.key,true,final.ref])&&star(finalWord).textContent==='★'&&!panel.hidden&&scroll.scrollTop===still);
@@ -358,14 +358,13 @@
     check('phone ☀: Mark all read leaves the pill on screen in grey with bright print '+say()+' '+rgb(w,pill,'color'),
       !pill.hidden&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY&&rgb(w,pill,'color')==='rgb(255, 255, 255)'&&rounds().total===0);
     delete d.documentElement.dataset.glare;
-    // A message of Dan's that opens a round still under way: its own row, then the round's row (⋯ Under way, working…).
+    // Before an assistant has text, Dan's message has its own row but there is no invented assistant reply.
     await arrive(()=>P.add('user',{text:'# Ninth\nDan asks while nothing answers yet.'}),'Ninth');
     pill.click();await sleep(60);
-    const lastTwo=[...list.children].slice(-2);
-    check('phone A: his message opening a round under way is its own row, the round\'s row after it ['+lastTwo.map(n=>(n.dataset.state||n.dataset.wake)+':'+n.querySelector('.round-wake').textContent).join()+']',
-      lastTwo[0].dataset.wake==='you'&&lastTwo[0].querySelector('.round-line').textContent==='Ninth\nDan asks while nothing answers yet.'&&
-      lastTwo[1].dataset.state==='live'&&lastTwo[1].querySelector('.round-wake').textContent==='⋯ Under way'&&lastTwo[1].querySelector('.round-line').textContent==='working…'&&
-      lastTwo[0].dataset.round==='live'&&lastTwo[1].dataset.round==='live'&&gutter(lastTwo[1])?.tagName==='SPAN');
+    const pending=list.lastElementChild;
+    check('phone A: his unanswered message is its own row, with no tool-only assistant round',
+      pending.dataset.wake==='you'&&pending.querySelector('.round-line').textContent==='Ninth\nDan asks while nothing answers yet.'&&
+      pending.dataset.round==='live'&&gutter(pending)?.tagName==='SPAN'&&!list.querySelector('[data-state="live"]'));
     // Second marked unread again by its dot (before since it was read by default): the state the 📦 copy below must show.
     gutter(li('Second')).click();await sleep(40);
     const liveStates=statesOf(rounds());
@@ -381,8 +380,8 @@
     const hplace=JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow});
     pill.click();await until(()=>replies().length===75,'phone History outline');await sleep(60);
     const hreads=()=>phoneFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
-    check('phone 📦 Claude: every inferred round listed, including the interrupted run closed by the next user; nothing unread, no dot, none under way',
-      !sheet.hidden&&el('rounds-empty').hidden&&replies().length===75&&yours().length===74&&rounds().rounds.filter(e=>!e.info.final).length===1&&
+    check('phone 📦 Claude: every text message listed, including text beside calls before an interrupt; nothing unread, no dot, none under way',
+      !sheet.hidden&&el('rounds-empty').hidden&&replies().length===75&&yours().length===74&&rounds().rounds.every(e=>e.info.final)&&
       replies().every(n=>n.dataset.state==='read')&&!list.querySelector('[data-state="first"],[data-state="unread"],[data-state="live"],.round-read')&&el('rounds-summary').textContent==='Nothing unread');
     check('phone 📦 wake: a raw Claude task summary labels its reply without a receipt',li('Historytask').querySelector('.round-wake').textContent==='⚙ archive check');
     check('phone 📦 outline: five ordinary History pages by position, no lean, no scroll or read state changed '+hreads().join(' | '),
@@ -396,11 +395,11 @@
     pill.click();await until(()=>replies().length===75,'phone History map retained');await sleep(30);el('rounds-close').click();await sleep(30);
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:ockey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived OpenCode'}});
     await until(()=>chat()?.key===ockey&&chat().loaded&&settled()&&has('OClast answer'),'phone OpenCode History');await sleep(40);
-    pill.click();await until(()=>replies().length===4,'phone OpenCode History rounds');await sleep(40);
-    check('phone 📦 OpenCode: exactly four turnEnd rounds, not the intermediate text or steer; the invisible cancelled end survives',
-      rounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&yours().length===3&&rounds().rounds[0].info.you.length===2&&rounds().rounds[2].info.outcome==='cancelled'&&
+    pill.click();await until(()=>replies().length===5,'phone OpenCode History rounds');await sleep(40);
+    check('phone 📦 OpenCode: all five text messages, including intermediate prose and text beside a cancelled call; no invisible reply',
+      rounds().rounds.map(e=>e.info.receipt).join()==='1,4,7,9,12'&&yours().length===3&&rounds().rounds[0].info.you.length===1&&rounds().rounds[1].info.you.length===1&&
       replies().every(n=>n.dataset.state==='read')&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&rgb(w,pill,'backgroundColor')===GREY&&
-      li('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&replies()[2].querySelector('.round-wake').textContent==='🤖 Review');
+      li('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&replies()[3].querySelector('.round-wake').textContent==='🤖 Review');
     el('rounds-close').click();await sleep(40);
     // 📦 the Manager's own conversation as History (opened as a Manager's copy): the same read state as live, by the same keys.
     archives[pkey]=archived(P.E);
@@ -768,7 +767,7 @@
     const dask=[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about Beta.'));
     check('desktop A: clicking Dan\'s message row closes the panel and shows that message, flashed',dpanel.hidden&&!!dask&&dask.classList.contains('reveal-flash'));
     check('desktop A: the landed message flashes a brighter green of its own '+JSON.stringify(tint(dw,dask)),brighterGreen(tint(dw,dask)));
-    // 📦 History on the desktop: the same inferred/stored boundaries and ordinary full-conversation outline.
+    // 📦 History on the desktop: the same message rounds and ordinary full-conversation outline.
     await dapi.browse({storeRef:'history',backend:'history',key:hkey,archivedBackend:'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived conversation',source:'host',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
     await until(()=>dapi.state.session?.storeRef==='history'&&!dapi.state.loading&&drow('Recovery answer'),'desktop History open');await sleep(80);
@@ -777,8 +776,8 @@
     const dhplace=JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow});
     badge.click();await until(()=>dreplies().length===75,'desktop History outline');await sleep(60);
     const dhreads=()=>deskFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
-    check('desktop 📦 Claude: every inferred round listed including an interrupt, nothing unread (not a Manager\'s copy: no dot), none under way',!dpanel.hidden&&de('history-rounds-empty').hidden&&dreplies().length===75&&dyours().length===74&&
-      drounds().rounds.filter(e=>!e.info.final).length===1&&dreplies().every(n=>n.dataset.state==='read')&&!dlist.querySelector('.round-read')&&
+    check('desktop 📦 Claude: every text message listed including prose beside calls before an interrupt, nothing unread (not a Manager\'s copy: no dot), none under way',!dpanel.hidden&&de('history-rounds-empty').hidden&&dreplies().length===75&&dyours().length===74&&
+      drounds().rounds.every(e=>e.info.final)&&dreplies().every(n=>n.dataset.state==='read')&&!dlist.querySelector('.round-read')&&
       de('history-rounds-summary').textContent==='Nothing unread'&&!drounds().streaming);
     check('desktop 📦 wake: a raw Claude task summary labels its reply without a receipt',dli('Historytask').querySelector('.round-wake').textContent==='⚙ archive check');
     check('desktop 📦 outline: accepts History envelopes and reads five ordinary pages, no lean, scroll or read state changed',
@@ -792,11 +791,11 @@
     await dapi.browse({storeRef:'history',backend:'history',key:ockey,archivedBackend:'opencode',id:'ses_archived00001',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived OpenCode',source:'opencode',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
     await until(()=>dapi.state.session?.key===ockey&&!dapi.state.loading&&drow('OClast answer'),'desktop OpenCode History');await sleep(40);
-    badge.click();await until(()=>dreplies().length===4,'desktop OpenCode History rounds');await sleep(40);
-    check('desktop 📦 OpenCode: exactly four turnEnd rounds, no intermediate or user cuts, the cancelled end retained',drounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&
-      dyours().length===3&&drounds().rounds[0].info.you.length===2&&drounds().rounds[2].info.outcome==='cancelled'&&dreplies().every(n=>n.dataset.state==='read')&&
+    badge.click();await until(()=>dreplies().length===5,'desktop OpenCode History rounds');await sleep(40);
+    check('desktop 📦 OpenCode: all five text messages, including intermediate prose and text beside a cancelled call',drounds().rounds.map(e=>e.info.receipt).join()==='1,4,7,9,12'&&
+      dyours().length===3&&drounds().rounds[0].info.you.length===1&&drounds().rounds[1].info.you.length===1&&dreplies().every(n=>n.dataset.state==='read')&&
       !drounds().streaming&&!drounds().live&&!badge.dataset.unseen&&badge.textContent==='Rounds'&&rgb(dw,badge,'backgroundColor')===GREY&&
-      dli('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&dreplies()[2].querySelector('.round-wake').textContent==='🤖 Review');
+      dli('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&dreplies()[3].querySelector('.round-wake').textContent==='🤖 Review');
     de('history-rounds-close').click();await sleep(40);
     // 📦 the desktop Manager's own conversation as History (its archived host role Manager): the same read state as live.
     deskFixture.archives[dkey]=archived(D.E);

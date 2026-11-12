@@ -1,7 +1,7 @@
 'use strict';
 
-// The ROUNDS of a conversation view (the run of rows that ends in one end-of-turn receipt, or History's stored/inferred
-// end) and which of them Dan has not dealt with: UNREAD by his own explicit marks (marks.js round-reads, passed in as
+// The ROUNDS of a conversation view (each assistant message with visible text, with or without tool calls) and which
+// of them Dan has not dealt with: UNREAD by his own explicit marks (marks.js round-reads, passed in as
 // `reads` only in a Manager conversation), counted above or below the reading position for the Rounds pill of the
 // phone (m.js) and the desktop viewer (sessions.js) and listed in the rounds pop-up it opens. Scrolling, jumping and
 // Following never change a round's state; the row-level tracker only tells which rows of the round under way are new
@@ -12,6 +12,7 @@
   const inert = Object.freeze({enabled: false, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none, noted: () => null});
   const said = text => typeof text === 'string' && !!text.trim();
+  const assistantText = row => row.kind === 'assistant' && said(row.text) && row.isMeta !== true;
   const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out. It reads
   // only the text's start (a long reply is recounted at every repaint).
@@ -66,24 +67,11 @@
     const text = typeof row?.text === 'string' ? row.text : '';
     return {head: text.slice(0, CLIP), tail: row?.end === undefined ? text.slice(-CLIP) : typeof row.end === 'string' ? row.end.slice(-CLIP) : null};
   }
-  // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node, or, read from
-  // the conversation's outline and not on the page, says shown) and its closing row (null while it streams): its final reply
-  // (the last settled assistant prose with no tool call, and no message of Dan's, after it), the row it is judged and
-  // jumped by (the final; without one, its last displayed row; a streaming round's first reply row, else its first row),
-  // Dan's messages in it (each its own row in the list, with its star and its start and end), the reply's start and end
-  // (the final, else the last assistant prose) with its place and star (where its whole text is read from), what woke
-  // it, its tool calls and its times. The same judgement by position whether or not a row is on the page.
-  // A round's reply, the one judgement the pill, the list and the Programs rows' counts share: its content rows, its final
-  // reply and the reply its read state is keyed by (the final, else the last assistant prose) with that key and time.
+  // One message's reply and read key, shared by the pill, the list and the Programs rows' counts. Tool calls do not
+  // disqualify its text. A partial message stays under way until it settles or its run ends. Metadata is not prose.
   function judge(rows, end) {
     const content = rows.filter(row => row.node || row.shown);
-    let final = null;
-    for (let i = content.length - 1; i >= 0; i--) {
-      const row = content[i];
-      if (row.calls || row.kind === 'user') break;
-      if (row.kind === 'assistant' && said(row.text) && !(row.partial && !end)) { final = row; break; }
-    }
-    const spoke = final || [...content].reverse().find(row => row.kind === 'assistant' && said(row.text));
+    const spoke = [...content].reverse().find(assistantText), final = spoke && !(spoke.partial && !end) ? spoke : null;
     const readKey = typeof spoke?.star?.key === 'string' ? spoke.star.key : null;
     return {content, final, spoke, readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null};
   }
@@ -98,27 +86,46 @@
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
       outcome: !end ? 'streaming' : final ? 'done' : end.turnEnd || end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
   }
-  // The round boundaries, one implementation for every caller (rounds, unread): live rows close a round only at a result
-  // receipt; History at OpenCode's stored turnEnd when the body has one (exact), otherwise at a settled reply without
-  // calls, and Claude History also at the next user or task turn. Answers the closed groups ({rows, end, whole}) and the
-  // rows after the last close (the round under way, live only) with whether they start the conversation.
+  // @beacon[
+  //   id=opc-pane@splitRounds,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The one round definition for both devices and unread counts: each visible-text assistant message is its own round, even beside calls, with no length filter. Receipts and stored History markers delimit runs only for wake and settlement facts. Completed messages are keyed by their own row, never replaced by a later reply; only a partial tail remains under way. Tool-only, thinking-only and metadata rows supply no reply. User messages stay in order without repetition.,
+  // ]
   function split(all, history, exact) {
     const groups = [];
     let rows = [], whole = all[0]?.seq === 0;
-    const close = endRow => { groups.push({rows, end: endRow, whole}); rows = []; whole = true; };
+    const close = endRow => {
+      const first = groups.length;
+      let start = 0;
+      for (let i = 0; i < rows.length; i++) if (assistantText(rows[i]) && (!rows[i].partial || endRow)) {
+        const reply = rows[i];
+        groups.push({rows: rows.slice(start, i + 1), end: {...reply, receipt: endRow?.receipt}, whole});
+        start = i + 1; whole = true;
+      }
+      const tail = rows.slice(start);
+      if (endRow) {
+        // A prompt with no reply still has its own message row, never a fake assistant reply. Trailing tool/thinking
+        // rows belong to the last message of this run, not an extra round of their own.
+        if (tail.some(row => row.kind === 'user' && said(row.text))) groups.push({rows: tail, end: endRow, whole});
+        else if (groups.length > first) groups.at(-1).rows.push(...tail);
+        rows = []; whole = true;
+      } else rows = tail;
+    };
     for (const item of all) {
       if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || item.kind === 'user' && said(item.text))) close(rows.at(-1));
       if (item.kind === 'result') { close(item); continue; }
       rows.push(item);
       if (history && (exact ? typeof item.turnEnd === 'string' : item.kind === 'assistant' && said(item.text) && !item.calls && !item.partial)) close(item);
     }
+    close(null);  // settled messages are entries already, even while later tools or prose in the same turn continue
     return {groups, rows, whole};
   }
   // @beacon[
   //   id=opc-pane@unreadRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=How many finished rounds of one whole conversation are unread, with no page or viewport (the Programs rows' counts, sessions.js unreadCount): the pill's own engine over node-less outline items from the conversation's first row (split for the boundaries, judge for each round's reply key and time), each judged by reads.isRead(key, time) (a marks.js round-reads peek: Dan's explicit marks, else unread from since on); the round under way never counts and a round without a reply key never does. Equals the Rounds pill's total for the same rows and marks. No ledger, no request of its own.,
+  //   comment=Counts unread assistant messages through the pill's own split and judge over a whole node-less outline: text beside tool calls counts too, metadata and textless rows do not. Each settled message uses its own existing item key and time with reads.isRead; a partial tail or a message without a key never counts. Equals the Rounds pill for the same rows and marks. No ledger or request of its own.,
   // ]
   function unread(items, {history = null, reads = null} = {}) {
     if (typeof reads?.isRead !== 'function' || !Array.isArray(items)) return 0;
@@ -130,7 +137,7 @@
     }
     return total;
   }
-  // One conversation's rounds, kept by the closing row's uuid (never result_index, which restarts with each generation),
+  // One conversation's rounds, kept by its existing message item key, else its row uuid (never result_index),
   // in this page's memory only: a handful of conversations, the least recent forgotten first.
   function ledgerOf(key) {
     let ledger = ledgers.get(key);
@@ -143,7 +150,7 @@
   //   id=opc-pane@createSeenTracker,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds and their read state for the Rounds pill. Per ROUND, live receipts (History: stored/inferred ends) delimit runs, and a completed round is unread or read only by Dan's explicit marks (rounds' reads: marks.js round-reads, a Manager conversation only): an explicit entry wins, else unread from the store's since on; no scroll, jump, Follow, reload or resync changes it, and without a store nothing is unread. Per ROW (the round under way only): new once a live arrival's END (a zero-height .seen-end sentinel kept as the row's last child) has not been inside a DISPLAYED conversation, watched by one IntersectionObserver plus each recount, for the amber pill and the arrival pulse; quiet() clears that row-level cue (Mark all read). The shared rounds ledger and node-less outline feed both devices' same list and pills. Without IntersectionObserver it is inert.,
+  //   comment=The shared rounds and read state for both devices' pills: each assistant message with text is a round, even with calls. Explicit marks alone decide each completed message's read state by its existing item key; scrolling, jumping, Following and reloads never mark it. The row-level observer tracks only new arrivals in the unfinished tail for the amber cue and pulse; quiet clears that cue. Node-less outlines feed the same ledger. Without IntersectionObserver it is inert.,
   // ]
   function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
@@ -234,15 +241,15 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The shared round ledger for both devices: live rows split only at result receipts; History splits at OpenCode turnEnd markers when present, otherwise settled replies without calls (Claude also closes an unfinished run at the next user/task), never under way. Every completed round's read state is reads.isRead(readKey, readTime) on each recount (readKey: its reply's item key, the final else the last assistant prose; null with no store, no key or outside a Manager conversation: then it is never unread), live and History alike by the same keys; first, above, below and total count unread rounds by position. The node-less outline joins the resident window through the same summarize; History keeps using its whole outline so an earlier stored marker rules out provisional heuristic cuts. Each round carries its final reply's existing item star and every user message's own star plus their positions and start/end previews. History Claude task summaries and OpenCode notices label wakes. The boundaries are split's and each round's reply judge's, the same two the Programs rows' counts use (unread), so a row's number and this pill's total cannot drift. No separate History painter or favorite store.,
+    //   comment=The one message-round ledger for desktop and phone, live and History: split supplies every assistant text message, even beside calls; judge supplies its own star, read key, time and jump target. Existing item keys keep identities stable through native row replacements; a represented row replaced by a partial or textless row leaves no stale completed entry. Node-less outlines join resident rows through the same summary, retaining entries outside the window. Receipts retain run wake facts, never a one-reply filter. Explicit read marks alone determine unread positions, exactly as unread counts Programs rows. No separate History painter or favorite store.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
     // conversation's rows from its first up to end (exclusive) as node-less items (the page's own item shape, shown on a
     // displayed row), read from lean pages (History: ordinary pages); once per live outline object, on every History
     // recount, and only when it reaches the window (no gap). Its rows outside the window join the window's in order.
-    // history: null for live readers, otherwise the archived backend (claude/opencode). A body with OpenCode end
-    // markers uses those alone; marker-less older bodies use the reply heuristic, never OpenCode user-turn cuts.
+    // history: null for live readers, otherwise the archived backend (claude/opencode). Stored OpenCode end markers
+    // delimit run metadata; marker-less bodies use the old run heuristic. Each message is a round in either case.
     // reads: the round-reads client (marks.js) for a Manager conversation, else null (nothing is unread).
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null, reads = null} = {}) {
       tally();  // the round under way: whatever of it is on screen now is no longer new
@@ -262,13 +269,14 @@
       for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
         ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
       const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
-      // A stored marker first found in the earlier outline replaces provisional cuts, not any item favorite. Retain
-      // that fact for a resident window with no marker of its own; an archive epoch change starts its map afresh.
+      // A stored marker first found in the earlier outline replaces provisional run metadata, not any item favorite.
+      // Retain it for a window with no marker of its own; an archive epoch change starts its map afresh.
       if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
       const {groups, rows, whole} = split(all, history, exact);
-      const loaded = new Set();
+      const loaded = new Set(), present = new Set(all.map(item => item.seq));
       for (const group of groups) {
-        const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
+        const facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
+        const id = facts.readKey || group.end.uuid || 'seq:' + epoch + ':' + group.end.seq;
         let entry = ledger.entries.get(id);
         if (!entry) ledger.entries.set(id, entry = {id, read: null, info: null});
         if (!entry.info || group.whole || !entry.info.whole)
@@ -278,7 +286,12 @@
         // A finished round's rows are no longer the round under way's: their row-level cue ends with it.
         for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
       }
-      for (const entry of ledger.entries.values()) if (!loaded.has(entry)) { entry.node = null; entry.nodes = []; }
+      for (const [id, entry] of ledger.entries) if (!loaded.has(entry)) {
+        // A native message can gain another block: its uuid or partial flag changes while its item key and position
+        // stay the same. Replace that represented message, but keep rounds merely outside the resident window.
+        if (entry.info.epoch === epoch && present.has(entry.info.seq)) ledger.entries.delete(id);
+        else { entry.node = null; entry.nodes = []; }
+      }
       const order = entry => [ledger.epochs.indexOf(entry.info.epoch), entry.info.receipt];
       const list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
         const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
@@ -529,7 +542,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; a tap jumps to the round: jump(id)). With a round-reads store (reads: marks.js, a Manager conversation only) each finished round's reply row has its read dot in a left gutter (a sibling before the jump, never inside it: ● red while unread, ○ while read, one tap toggling it through reads.set; every other row an empty gutter); an unread round reads as one unit: its reply row data-state unread (the first one first), each of its message rows data-unread (true or first), ringed red over a deeper red ground by the pages' CSS. The round Dan last jumped to (opened) carries data-opened and ↩ before its time. Every row previews its message's start and end (fill: a short one whole, up to six lines, else three lines, a small ⋯ row and the last three) and keeps its position in the conversation (li.at: {seq, epoch}), by which placeRounds finds Dan's place in the list. While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar), and stars.only admits each row by its own item star, never its question's or reply's, except that an unread round's rows are always listed (open threads), so the ★ view never hides a round the pill counts (an unstarred row stays only until the list is re-read); with none, neither. With the real store (noteLine/noteButton) each such row also shows that item's note under it as the conversation does (yellow, whole, Markdown, ✎ to the Edit Note window) and, while the item is starred with no note yet, its 📝 under the ☆; siblings of the jump, so their taps never jump; and (item-stars.js itemMenu) its ⋯ over the jump's top right, a sibling too, the ★ list's own entry menu for that item (Edit/Add note, Remove star or ☆ Star as its ☆ does, ↩ Reply, Copy, ⤢ Large view = the row's own hold reader, Delete note). With the page's hold (its whole-message reader), a press-and-hold or right-click on a row (wireHold) opens that row's message whole (li.whole: {seq, uuid, time, star, role}: Dan's message, or the reply's final, else last, prose) and its click jumps nowhere. The pages mark the list data-opc-no-handles, so a tap on a handle in a preview is a tap on the row. Display only: no request of its own, no scroll of the conversation.,
+    //   comment=The one rounds list for desktop and phone: each assistant text message has its own reply row, preview, jump and whole-message reader, even with calls; each user message appears once in order. Textless tools, thinking and metadata add no reply row. Every settled starrable message has its own existing ☆, note controls and menu; Manager messages also have their own explicit read dot. The star filter admits individual items and all unread entries. Rows update in place under stable message keys, retaining the list's reading position and last-opened marker. Notes, stars, menus and holds are siblings of the jump, never accidental jumps. Display only, with no request or conversation scroll of its own.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -545,7 +558,7 @@
     const rows = listed.flatMap(round => [
       ...(round.info.you || []).map(message => ({round, message, item: message.star, whole: wholeAt(message, 'user'),
         key: 'you:' + (message.uuid || round.info.epoch + ':' + message.seq)})),
-      {round, key: round.id, item: round.state !== 'live' ? round.info.star : null, whole: wholeAt(round.info.reply, 'assistant')}
+      ...(round.info.reply ? [{round, key: round.id, item: round.state !== 'live' ? round.info.star : null, whole: wholeAt(round.info.reply, 'assistant')}] : [])
     ]);
     // Admission and open-list retention are per ROW: a starred reply must not keep an unstarred question listed. An
     // unread round is always listed whole: the ★ view must never hide what the Rounds pill counts (open threads).

@@ -241,7 +241,8 @@
     check('phone: an interrupted round with no reply finished below has no read key: not unread '+say(),rounds().total===0&&rounds().rounds.at(-1).read===null&&
       rounds().rounds.at(-1).info.outcome==='interrupted');
     pill.click();await sleep(20);
-    check('phone: its reply row ("⚠ interrupted") has an empty gutter, no dot',replies().at(-1).dataset.state==='read'&&gutter(replies().at(-1))?.tagName==='SPAN');
+    check('phone: an unanswered prompt keeps its own row, with no invented assistant reply or dot',
+      list.lastElementChild.dataset.wake==='you'&&list.lastElementChild.textContent.includes('Eighth')&&gutter(list.lastElementChild)?.tagName==='SPAN'&&!list.textContent.includes('⚠ interrupted'));
     el('rounds-close').click();await sleep(20);
 
     // The maximized text box (the conversation not displayed), Following included: the rounds arriving are unread, and
@@ -333,7 +334,7 @@
     // sheet keeps its height, so nothing in it moves.
     pill.click();await sleep(40);
     check('phone: at the bottom the pill\'s tap opens the sheet too: the unread round above ringed among all the others ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items().endsWith(',read:Coda,read:Eleventh,first:Twelfth,read:Thirteenth')&&replies().length===16&&rounds().rounds.length===16&&
+      !sheet.hidden&&items().endsWith(',read:Coda,read:Eleventh,first:Twelfth,read:Thirteenth')&&replies().length===15&&rounds().rounds.length===16&&
       el('rounds-summary').textContent==='●1');
     check('phone: the list agrees with the pill "↑1": exactly one red ● (its reply row), its message row marked with it, the one the store counts',
       pill.textContent==='↑1'&&rounds().total===1&&list.querySelectorAll('button.round-read[aria-pressed="false"]').length===1&&gutter(li('Twelfth')).textContent==='●'&&
@@ -380,7 +381,7 @@
     el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&!has('Sixteenth answer'),'First without the newest round');
     pill.click();await sleep(40);
     check('phone: after ⤒ First the sheet still lists every round, the newest included, read or not ['+items()+']',
-      items().endsWith(',read:Fourteenth,read:Fifteenth,read:Sixteenth')&&replies().length===rounds().rounds.length&&rounds().rounds.length===19);
+      items().endsWith(',read:Fourteenth,read:Fifteenth,read:Sixteenth')&&replies().length===rounds().rounds.length-1&&rounds().rounds.length===19);
     li('Sixteenth').querySelector('.round-jump').click();await until(()=>has('Sixteenth answer')&&settled(),'jump to a round not loaded');await sleep(60);
     check('phone: tapping a round not loaded reads the window from 20 rows before it and shows it flashed '+JSON.stringify({from:chat().from,seq:sixteenth.seq}),
       sheet.hidden&&chat().start&&chat().from===sixteenth.seq-20&&rowOf('Sixteenth answer').classList.contains('m-flash')&&!api.state.follow);

@@ -411,7 +411,7 @@ test('unread counts exactly what the pill counts: the same rounds, reply keys an
     push('assistant',{text:'reply '+i,time,star:{key:key('r'+i)}});push('result',{time,receipt:{}});
   }
   push('user',{text:'interrupted',time:1005});push('assistant',{calls:1,time:1005});push('result',{time:1005,receipt:{is_error:true}});
-  push('user',{text:'still going',time:1006});push('assistant',{text:'thinking aloud',time:1006,star:{key:key('live')}});
+  push('user',{text:'still going',time:1006});push('assistant',{text:'thinking aloud',partial:true,time:1006,star:{key:key('live')}});
   reads.watch(key('r0'));await settle();
   await reads.setMany({[key('r1')]:false,[key('r3')]:true});  // an old round marked unread, a new one marked read
   const peek=await reads.peek(SESSION);
@@ -420,7 +420,7 @@ test('unread counts exactly what the pill counts: the same rounds, reply keys an
   assert.equal(unread(items,{reads:peek}),pill,'the row count from a peek is the pill total');
   assert.equal(unread(items,{reads}),pill,'and from the watched client too');
   assert.equal(unread(items,{reads:null}),0,'no store: nothing unread');
-  // History Claude (rounds close at a settled reply without calls): the same equality on the same rows, receipts left out.
+  // History Claude uses the same message rounds: the same equality on the same rows, receipts left out.
   const archived=items.filter(item=>item.kind!=='result').map((item,n)=>({...item,seq:n}));
   const history=tracker.rounds('history',archived,{epoch:'h',end:false,history:'claude',reads}).total;
   assert.equal(unread(archived,{history:'claude',reads:peek}),history);

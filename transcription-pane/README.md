@@ -200,6 +200,8 @@ selection on the newest turn (it traverses later pages like Jump to latest) and 
 every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
 scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
+A round is **each assistant message with visible text**, even when it also makes tool calls. There is no length
+filter; tool-only and thinking-only messages add no reply row. Each message has its own ☆, notes, read mark and jump.
 A floating **Rounds** pill sits at the bottom right of the conversation at all times (grey "Rounds" while
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
 the phone (the same rounds, read/unread rule and states, and the same yellow **📝 notes badge** left of it, below). With **🔔 Rounds** hidden, clicking it opens the rounds panel
@@ -1415,7 +1417,7 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
   them; one archived before ids has none. Archive version 3's turns: a Claude message delivered mid-turn is a `user`
   row whose `originKind` is `queued`, `steer` or `relay` (a queued task notification a `task` row), an OpenCode notice
   the live notice row (`kind: "synthetic"`, `OpenCode · synthetic` text, meta, no ☆), and an OpenCode turn's stored
-  end-of-turn marker the row's `turnEnd` (its outcome; the shared rounds list cuts there without inventing a receipt row).
+  end-of-turn marker the row's `turnEnd` (its outcome; retained run metadata, not a filter on message rounds).
 
 Member rows keep the live shapes, so the sidebar's renderers draw them unchanged: a host session through
 `host_row_fields` (`/api/claude/sessions`' row), an unmanaged transcript as a native row, a subagent as a
@@ -4247,12 +4249,13 @@ at every ★ store change; no request of its own). A tap shows the ★ Starred p
 where every one of them is listed with its note whole. Session notes (Programs) have no place in the conversation and are not counted.
 Starred-and-noted entries are not counted apart. Both are a little larger than before (desktop 15.5 px, phone 15 px,
 16 px in ☀ glare). Activation: a page reload.
-A live round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
-doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
-each conversation's rounds in this page's memory by the closing row's uuid. In 📦 History,
-OpenCode's stored `turnEnd` makes the boundaries exact; a body without that marker uses the reply-without-tools
-heuristic. Claude History uses that heuristic too, closing an unfinished run at the next user or task turn;
-an occasional merged or split Claude round is fine for this map (a split can show one extra unread round: one tap).
+A round is **each assistant message with visible text**, whether or not it also makes tool calls, with no length
+filter. A long answer beside a tool and a short closing answer are separate entries, each with its own ☆, notes,
+read mark, whole-message reader and jump target. Tool-only, thinking-only and metadata rows add no reply entry;
+your own messages still appear once in order. `static/seen-latest.js` keeps rounds by the existing message item key
+(the row uuid when no key is stored), using that same key for stars, notes and reads. A settled message appears without waiting for the turn's
+closing receipt; a partial message stays under way. The same rule applies to both backends, live and 📦 History.
+Receipts and stored `turnEnd` markers retain run wake and settlement facts, never hide earlier text messages.
 **Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
 kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
 you tap its dot (in the sheet, the ● after its reply's ☆ in the conversation, or that ●'s twin at the reply's bottom
@@ -5254,6 +5257,10 @@ never Inspecting or sending; the tool column's head-row ☆ for the held call, o
 gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
 place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
+`rounds-messages` checks both actual pages with both live backends: a long answer beside a tool, above the resident
+window, and its one-word closing message each have independent ☆, note saves, read dots, menus, whole-text reads and
+exact jumps; textless tools and thinking add none. `history-rounds.test.cjs` checks the same message rule in both
+History formats, outline joins, settlement and stable keys. The new message cases fail on the old one-reply model.
 `rounds-pill` loads the actual `/m` page and the actual desktop viewer, with the actual `marks.js`, against inert readers
 whose rounds each end in their receipt and an in-memory `/api/marks/round-reads` (rounds before its `since` read, later
 ones unread): finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no layout shift); a wake-up
@@ -5378,8 +5385,8 @@ marks, live and History; the notes badge's counts (`noted`: rows above, across, 
 over rows counted once, a noted tool call, a row not laid out, the outline's rows, entries the ★ store alone knows placed by
 time, another conversation's notes never counted, no store no badge) and its label (`paintNotes`); and `placeOpening` (the
 earliest unread round's first row, else Dan's place).
-`history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
-an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
+`history-rounds.test.cjs` also checks marker-less older bodies, an earlier outline marker retaining every message,
+re-archiving, receipt wake labels and exact item-star payloads.
 `test_lean_rows.py` checks the projection
 (fields kept, text cut with its end as textEnd, bodies gone, star copied as is, host extras dropped) and both routes
 (`lean=1` projected after the read and never passed to the reader; any other value 400).
