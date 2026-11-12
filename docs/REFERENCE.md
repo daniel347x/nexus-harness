@@ -883,6 +883,10 @@ SQL against the independent ledger. It makes no model calls or runtime changes.
 stream time after first output) by provider, model, thinking level and context
 band, with waits to first output, `--by-hour` Eastern-time blocks and `--running`
 last-hour seats flagged against their model's own window median.
+`usage_db pace [--aim 85]` prints each window's line, burn (1/6/24 h, reset-aware),
+projection at the reset, state (cold/on_line/hot/dry) and peak clock — the same
+pace every window of `oc.sh usage` carries, with an own-calls estimate for a
+stale meter and OpenRouter's dollars a day.
 `usage_db timers --install` (once per machine) keeps it filled and backed up: a
 meter reading every 5 minutes, a call load every 15, and `usage_db backup` daily
 into the Manager Library's `usage-db/` folder (14 days plus one per month).

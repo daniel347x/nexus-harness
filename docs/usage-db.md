@@ -19,6 +19,8 @@ bash scripts/oc.sh usage_db speed --since 14d
 bash scripts/oc.sh usage_db speed --since 14d --running --json
 bash scripts/oc.sh usage_db rates --since 14d
 bash scripts/oc.sh usage_db rates --since 14d --json
+bash scripts/oc.sh usage_db pace
+bash scripts/oc.sh usage_db pace --json --aim 85
 bash scripts/oc.sh usage_db sample
 bash scripts/oc.sh usage_db sample --import-file /absolute/usage-receipt.json
 ```
@@ -246,6 +248,30 @@ reported as coverage, not guessed.
 The Markdown adds a separate Conductor table for calls since the 2026-11-10
 preload rewrite, for rows with at least three sessions. Thinking-level and
 context-band comparisons remain observational cohort effects, not causes.
+
+## Pace: line, burn and projection per window
+
+`oc.sh usage_db pace [--aim 85] [--json]` prints one row per window and balance
+with readings: the meter's current percent, the pace that lands the window on the
+aim (85% of the allotment by default), the burn over the last 1, 6 and 24 hours,
+where each burn lands at the reset, and a state — `cold` (projection under 70),
+`on_line`, `hot` (projection over 95, or the one-hour burn above twice the line)
+or `dry` (at 95 or above). The burn is reset-aware: a reading that falls, a reset
+anchor that moves or expires, or a banked reset consumed starts a new period, and
+a period younger than a lookback reports the interval its rate was measured over
+(whole-point meters included). Every row also carries the pool's peak clock.
+
+The same pace travels in `oc.sh usage`: every window of every account in the
+normalized readings (`subscriptions.accounts[].windows[].pace`, and `balance.pace`
+for OpenRouter's dollars a day over the last 1 and 7 days) gains `burn_per_hour`,
+`hours_left`, `line_per_hour`, `projected_percent_at_reset`, `state` and
+`estimated`; each reading gains `peak` (`{now, next_start, next_end, multiplier}`
+for z.ai's and OpenCode Go's DeepSeek clocks, from the one table beside the prices
+in `scripts/usage_db_prices.py`, `null` otherwise). A meter that cannot be read
+(Grok's goes stale while Grok sits idle) gets `pace.estimated: true` and an
+estimate from our own calls since its last good reading, at about 15.6M tokens a
+point. Pace fields are additive: `null` when the database is missing, and a
+reading never fails for lack of pace. `OC_USAGE_PACE=0` omits them.
 
 ## Prices and targeting
 

@@ -1167,17 +1167,16 @@ def _reset_moved(later: float | None, earlier: float | None) -> bool:
 
 
 def _segments(points: list[tuple[float, float, float | None]]) -> list[list[tuple[float, float, float | None]]]:
-    """Split a meter series into periods: a falling reading, a backward reset anchor, a jump of over
-    six hours, or a reset that passed before the reading starts a new period. A rolling window's
-    anchor drifts forward by minutes inside one period, which is not a new period."""
+    """Split a meter series into periods: a falling reading, a reset anchor that moves by more than
+    six hours (a banked reset, or a provider correcting its anchor — sub-second jitter is drift,
+    not a new period), or a reset that passed before the reading starts a new period. A rolling
+    window's anchor drifts by minutes inside one period, which is not a new period."""
     segments: list[list[tuple[float, float, float | None]]] = []
     for point in points:
         if segments:
             last = segments[-1][-1]
             expired = last[2] is not None and point[0] > last[2]
-            jumped = _reset_moved(point[2], last[2]) or (point[2] is not None and last[2] is not None
-                                                         and point[2] < last[2])
-            if point[1] < last[1] or expired or jumped:
+            if point[1] < last[1] or expired or _reset_moved(point[2], last[2]):
                 segments.append([])
         else:
             segments.append([])

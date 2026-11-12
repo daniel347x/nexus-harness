@@ -111,6 +111,12 @@ def test_an_expired_reset_before_a_later_reading_starts_a_new_period():
     assert len(quota._segments(points)) == 2
 
 
+def test_sub_second_reset_jitter_is_drift_not_a_new_period():
+    points = [(NOW - 30 * HOUR, 50.0, NOW + 84 * HOUR + 0.6), (NOW - 6 * HOUR, 52.0, NOW + 84 * HOUR + 0.1),
+              (NOW, 53.0, NOW + 84 * HOUR + 0.7)]
+    assert len(quota._segments(points)) == 1
+
+
 # ---------------------------------------------------------------------- burns
 
 def test_burn_over_a_full_series_measures_the_lookback():
