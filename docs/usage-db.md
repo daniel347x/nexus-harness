@@ -37,7 +37,9 @@ report; `--output PATH` writes either form to a file instead of stdout.
 `--provider` takes the provider id stored on each call (`anthropic`, `openai`,
 `xai`, `kimi-code-plan-global`, `zai-coding-plan`, `openrouter`), not
 `oc.sh usage`'s names (`kimi`, `zai`, `grok` …): an id no call carries gives
-empty tables. Native transcript cursors and the OpenAI tap's byte offset are durable.
+empty tables. `--account` takes the stored label (`personal`, `main`, a credential ID)
+or the registry form (`chatgpt:personal`, `grok:main`, `ledger:go`), which also
+selects that subscription's provider. Native transcript cursors and the OpenAI tap's byte offset are durable.
 OpenCode uses its creation-time index, revisits unsettled calls, and extracts
 scalar usage and tool names in SQL before Python receives any row.
 
@@ -195,12 +197,22 @@ that correlated fresh/cache/output traffic independently identifies every token
 weight. Declining/reset intervals and Kimi's rolling five-hour expiry are explicit
 non-calibration cases. Monthly Kimi readings can support a non-rolling fit.
 
-Historical GPT account and xAI credential identity are not present on ordinary
-OpenCode message rows or the usage tap. They remain unknown; today's selected
-account is never assigned backwards. Native Claude retains recorded account and
-epoch evidence where available. Unknown account traffic prevents an account fit
-rather than silently mixing pools. GLM and Kimi's single Coding Plan routes
-  identify their own `main` pool.
+OpenCode keeps no credential on its message rows. For `openai`, `xai`,
+`opencode-go` and `openrouter` the `billing-identity.ts` plugin records, on each
+request, the credential ID active for that integration (never a value, label or
+email) in `~/.local/state/opencode-companion/billing-identity/‹UTC day›.jsonl`
+(30 days kept). Each build gives a call the record of its own step: same
+session, the latest request at or before the step's start and after the
+session's previous step (OpenCode stamps the start after the hook, again on a
+retry). `billing_account` is the credential's registry label without its
+provider (`personal`, `work`, `main`, `go`, as quota readings store it), the
+credential ID when no registry account names it (the metered xAI key), or
+`env:‹NAME›`; `billing_evidence` names the credential and registry account. A
+written account is never rewritten. Calls before the plugin was active, or
+without a record, stay unknown; today's selected account is never assigned
+backwards. Native Claude retains recorded account and epoch evidence where
+available. Unknown account traffic prevents an account fit rather than silently
+mixing pools. GLM and Kimi's single Coding Plan routes identify their own `main` pool.
 
 Monthly meter budgets are prorated to a week using a 30.4375-day average month;
 a report never spends the whole monthly pool every week. Continuous GLM calendar

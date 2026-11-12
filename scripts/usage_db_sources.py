@@ -1,8 +1,9 @@
-"""Read-only OpenCode extraction, shared ownership classification and usage-tap enrichment."""
+"""Read-only OpenCode extraction, shared ownership classification, usage-tap and billing-identity enrichment."""
 from __future__ import annotations
 
-from collections import Counter
-from datetime import datetime, timezone
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +21,10 @@ from usage_db_store import state_get, state_put, upsert_call, upsert_session
 OC_DB = Path.home() / ".local/share/opencode/opencode.db"
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 TAP = Path.home() / ".local/state/opencode-companion/openai-usage.jsonl"
+BILLING = Path.home() / ".local/state/opencode-companion/billing-identity"
+# Credential-dependent routes: the billing-identity plugin records the active credential on each request.
+BILLED_PROVIDERS = ("openai", "xai", "opencode-go", "openrouter")
+NOT_PERSISTED = "Provider credential is not persisted on this source call"
 
 
 def open_source(path):
@@ -259,8 +264,8 @@ def ingest_opencode(db, source, since, until):
                 "streamed_duration_ms": duration("streamed"), "first_output_ms": first_output_ms, "source": "opencode",
                 "response_id": provider_state.get("responseId"), "service_tier": tier,
                 "finish": finish, "error_code": error_code, "source_cost_usd": cost,
-                "usage_known": int(known), "source_updated_at": row["time_updated"] / 1000,
-                "billing_evidence": "Provider credential is not persisted on this source call"}
+                "usage_known": int(known), "source_updated_at": row["time_updated"] / 1000}
+            # Billing account and evidence are the build's (ingest_billing), never reset by a revisit.
             # Do not erase service-tier/response enrichment on a later native update.
             if call["response_id"] is None:
                 call.pop("response_id")
@@ -378,4 +383,108 @@ def ingest_tap(db, path, since, until):
             db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
             diagnostics["supplemental_direct_calls"] += 1
     diagnostics["unmatched"] = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    return dict(diagnostics)
+
+
+def _billing_records(root, since, until, sessions):
+    """These sessions' step requests (primary, compaction) from every day file that can hold them, oldest first."""
+    found, incomplete = defaultdict(list), 0
+    day = datetime.fromtimestamp(since, timezone.utc).date() - timedelta(days=1)
+    last = datetime.fromtimestamp(until, timezone.utc).date()
+    while day <= last:
+        path = root / f"{day.isoformat()}.jsonl"
+        day += timedelta(days=1)
+        try:
+            lines = path.read_bytes().splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                incomplete += 1  # a line still being appended, or a damaged one
+                continue
+            if (isinstance(row, dict) and row.get("session_id") in sessions and row.get("kind") in ("primary", "compaction")
+                    and type(row.get("observed_at_ms")) is int):
+                found[row["session_id"]].append(row)
+    for rows in found.values():
+        rows.sort(key=lambda r: r["observed_at_ms"])
+    return found, incomplete
+
+
+# @beacon[
+#   id=usage-db-sources@ingest_billing,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Binds each still-unattributed openai/xai/opencode-go/openrouter call to the billing-identity hook's record of its own step (same session; the latest request at or before the step start and after the session's previous step) and writes the credential's registry label, or the credential ID when no account names it, with evidence. Only NULL accounts are written: no record, no account; never today's account backwards.,
+# ]
+def ingest_billing(db, root, since, until):
+    diagnostics = Counter()
+    marks = ",".join("?" for _ in BILLED_PROVIDERS)
+    calls = db.execute(f"""SELECT id, session_id, timestamp, provider FROM calls WHERE source='opencode'
+        AND billing_account IS NULL AND provider IN ({marks}) AND timestamp>=? AND timestamp<?""",
+                       (*BILLED_PROVIDERS, since, until)).fetchall()
+    if not calls:
+        return dict(diagnostics)
+    sessions = sorted({c["session_id"] for c in calls})
+    records, diagnostics["incomplete_lines"] = (_billing_records(root, since, until, set(sessions))
+                                                if root.is_dir() else ({}, 0))
+    times = {sid: [r["observed_at_ms"] for r in rows] for sid, rows in records.items()}
+    # Every native step of a session, whatever its provider, closes the window of the step after it.
+    # OpenCode stamps a step's start after its model.request hook, and again on each retry.
+    starts = defaultdict(list)
+    for offset in range(0, len(sessions), 400):
+        chunk = sessions[offset:offset + 400]
+        for sid, at in db.execute("SELECT session_id, timestamp FROM calls WHERE source='opencode' AND session_id IN ("
+                                  + ",".join("?" for _ in chunk) + ")", chunk):
+            starts[sid].append(round(at * 1000))
+    for values in starts.values():
+        values.sort()
+    accounts = {}
+    for call in calls:
+        sid, provider, at = call["session_id"], call["provider"], round(call["timestamp"] * 1000)
+        earlier = bisect_left(starts[sid], at)
+        low = bisect_right(times.get(sid, []), starts[sid][earlier - 1]) if earlier else 0
+        window = records.get(sid, [])[low:bisect_right(times.get(sid, []), at)]
+        account = None
+        if not window:
+            evidence = "No billing-identity record for this step (the hook was not active, or its line was not written)"
+            diagnostics["unrecorded"] += 1
+            db.execute("UPDATE calls SET billing_evidence=? WHERE id=? AND billing_account IS NULL", (evidence, call["id"]))
+            continue
+        row = window[-1]  # the step's last attempt: its start is the call's timestamp
+        connections = {(r.get("connection"), r.get("credential_id")) for r in window}
+        tail = (f"; billing-identity hook, {len(window)} request(s) in the step"
+                + ("" if len(connections) == 1 else ", an earlier attempt on another connection"))
+        cid = row.get("credential_id")
+        if row.get("provider") != provider:
+            evidence = f"The step's billing-identity record names {row.get('provider')}, not {provider}"
+            diagnostics["conflicts"] += 1
+        elif row.get("connection") == "credential" and isinstance(cid, str) and cid:
+            if (provider, cid) not in accounts:
+                try:
+                    from oc_subscriptions import billing_account
+                    accounts[provider, cid] = (billing_account(provider, cid), None)
+                except Exception as exc:  # noqa: BLE001 - an unreadable registry leaves the call for a later build
+                    accounts[provider, cid] = (None, type(exc).__name__)
+            registry, error = accounts[provider, cid]
+            method = f" ({row['method']})" if row.get("method") else ""
+            if error:
+                evidence = f"Credential {cid}{method} was active for {provider} at the request; the subscription registry is unreadable ({error})"
+                diagnostics["registry_unreadable"] += 1
+            else:
+                # The bare label, as quota readings and Claude's calls store it; the evidence keeps the full account.
+                account = registry.split(":", 1)[1] if registry else cid
+                evidence = (f"Credential {cid}{method} was active for {provider} at the request; "
+                            + (f"registry account {registry}" if registry else "no subscription-registry account names it") + tail)
+                diagnostics["attributed"] += 1
+        elif row.get("connection") == "env":
+            account = "env:" + row["env_name"] if isinstance(row.get("env_name"), str) else "env"
+            evidence = f"An environment key was {provider}'s active connection at the request" + tail
+            diagnostics["attributed"] += 1
+        else:
+            evidence = f"No usable {provider} connection at the request ({row.get('connection')})" + tail
+            diagnostics["unattributed"] += 1
+        db.execute("UPDATE calls SET billing_account=?, billing_evidence=? WHERE id=? AND billing_account IS NULL",
+                   (account, evidence, call["id"]))
     return dict(diagnostics)

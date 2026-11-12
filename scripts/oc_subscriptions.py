@@ -583,6 +583,38 @@ def unreferenced_credentials() -> list[dict]:
     return _unreferenced_credentials(_current_registry(), Context())
 
 
+# @beacon[
+#   id=oc-subscriptions@billing_account,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Maps one saved OpenCode credential ID to the registry account it bills: chatgpt:LABEL bound in chatgpt-accounts.json; else the opencode reference with that ID or the integration's single follow-the-active (null) reference; else the one ledger account counting that provider. Registry files only, no OpenCode call; None when no account names it; a malformed file raises.,
+# ]
+def billing_account(integration: str, credential_id: str, path: str | None = None) -> str | None:
+    """The registry account ID (``chatgpt:personal``, ``grok:main``, ``ledger:go`` …) that a credential bills.
+
+    Used by the usage database to label the credential the billing-identity hook saw active at a request.
+    Reads the private registries only, never OpenCode or a credential value; a malformed registry raises
+    (RegistryError, or chatgpt_accounts.RegistryError) so the caller leaves the call unattributed, not guessed.
+    """
+    if integration == "openai":
+        import chatgpt_accounts
+        label = next((a.label for a in (chatgpt_accounts.load_registry() or {}).values()
+                      if a.credential_id == credential_id), None)
+        return f"chatgpt:{label}" if label else None
+    file_accounts, _ = _validate_file(registry_path(path))
+    routed = [a for a in file_accounts if ADAPTERS[a.provider].credential_kind == "opencode"
+              and ADAPTERS[a.provider].integration == integration]
+    exact = next((a for a in routed if any(ref.get("id") == credential_id for ref in a.credentials)), None)
+    if exact is not None:
+        return exact.id
+    following = [a for a in routed if any(ref.get("id") is None for ref in a.credentials)]
+    if len(following) == 1:
+        return following[0].id
+    # A plan with no usage endpoint (OpenCode Go) is one ledger account counting its provider.
+    ledgers = [a for a in file_accounts if a.provider == "ledger" and integration in (a.settings.get("providers") or [])]
+    return ledgers[0].id if not routed and len(ledgers) == 1 else None
+
+
 def _number(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 

@@ -58,9 +58,26 @@ def aggregate(rows, axes=AXES, window_hours=None):
     return sorted(out, key=lambda r: -(r["tokens"]["cache_read"]["total"] or 0))
 
 
+# `oc.sh usage` meter names → the provider id stored on calls, for a registry-form --account.
+ACCOUNT_PROVIDERS = {"claude": "anthropic", "chatgpt": "openai", "grok": "xai", "kimi": "kimi-code-plan-global",
+                     "zai": "zai-coding-plan", "openrouter": "openrouter"}
+
+
+def account_terms(account):
+    """--account: a stored billing label (``personal``, ``main``, a credential ID) or a registry account
+    (``chatgpt:personal``, ``grok:main``, ``ledger:go``), which also selects its subscription's provider."""
+    meter, sep, label = (account or "").partition(":")
+    if sep and label and meter in ACCOUNT_PROVIDERS:
+        return [("provider", ACCOUNT_PROVIDERS[meter]), ("billing_account", label)]
+    if sep and label and meter == "ledger":
+        return [("billing_account", label)]
+    return [("billing_account", account)] if account else []
+
+
 def where_clause(since, until, program=None, role=None, model=None, level=None, account=None, provider=None):
     where, params = ["timestamp>=?", "timestamp<?"], [since, until]
-    for key, value in (("program_root", program), ("seat_role", role), ("thinking_level", level), ("billing_account", account), ("provider", provider)):
+    for key, value in (("program_root", program), ("seat_role", role), ("thinking_level", level), ("provider", provider),
+                       *account_terms(account)):
         if value:
             where.append(f"{key}=?")
             params.append(value)
@@ -187,11 +204,12 @@ _RANKED_CONDUCTOR = """
 
 def _loading_where(since, until, filters):
     clauses, params = ["timestamp>=?", "timestamp<?"], [since, until]
-    for key, column in (("program", "program_root"), ("role", "seat_role"), ("level", "thinking_level"),
-                        ("account", "billing_account"), ("provider", "provider")):
-        if filters.get(key):
+    for column, value in (("program_root", filters.get("program")), ("seat_role", filters.get("role")),
+                          ("thinking_level", filters.get("level")), ("provider", filters.get("provider")),
+                          *account_terms(filters.get("account"))):
+        if value:
             clauses.append(column + "=?")
-            params.append(filters[key])
+            params.append(value)
     if filters.get("model"):
         clauses.append("model LIKE ?")
         params.append("%" + filters["model"] + "%")
@@ -366,7 +384,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                         "An absent boundary is not guessed. Helpers, Managers and roles without a phase reading have activity only; phase stays NULL. Unreadable sessions stay NULL. A Conductor's loading ends at its first ACT; loaded_context and act_kind are stored on the session.",
                         "Phase wall time is the span of that phase's calls inside each segment, including gaps between them, plus a recorded final duration. It is not CPU time. Context growth is last context minus first inside that segment-phase.",
                         "Conductor loading is input tokens for sessions with a loaded_context. The base is the first call. Loading calls and the later carry add; only the part above the base is caused by loading. Shares use this report's filters. Subscription-only input excludes provider openrouter.",
-                       "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours and persisted call-account identity would improve them.",
+                       "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours improve them. ChatGPT and Grok calls carry an account only from the billing-identity hook's record of their own request; earlier calls stay unknown and block the intervals they fall in.",
                        "Monthly meter budgets are prorated to a week using a 30.4375-day average month, rather than spending a whole month every week. A continuous Singapore calendar week has 20 peak and 148 off-peak hours."]}
 
 
