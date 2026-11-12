@@ -1322,22 +1322,28 @@ def _window_pace(conn: sqlite3.Connection, provider: str, account: str, window: 
                               percent_now=segment[-1][1], limit_value=limit_value, aim=aim)
 
 
+def peak_key(reading: dict) -> str | None:
+    """The reading's key in the one peak-clock table: its provider, or a ledger account's OpenCode provider."""
+    provider = str(reading.get("provider") or "")
+    if provider in PEAK_CLOCKS:
+        return provider
+    if provider == "ledger":
+        data = reading.get("provider_data") if isinstance(reading.get("provider_data"), dict) else {}
+        for name in data.get("opencode_providers") or []:
+            if str(name) in PEAK_CLOCKS:
+                return str(name)
+    return None
+
+
 # @beacon[
 #   id=usage-db@peak_for_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Maps one reading to its pool's peak clock (zai's Singapore weekday table, a ledger account through its provider_data's opencode providers) and returns {now, next_start, next_end, multiplier}, or None when the pool has no clock.,
+#   comment=Maps one reading to its pool's peak clock (zai's Singapore weekday table, a ledger account through its provider_data's opencode providers, both by peak_key) and returns {now, next_start, next_end, multiplier}, or None when the pool has no clock.,
 # ]
 def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
     """The reading's peak clock from the one table in usage_db_prices, or None when it has none."""
-    provider = str(reading.get("provider") or "")
-    key = provider if provider in PEAK_CLOCKS else None
-    if key is None and provider == "ledger":
-        data = reading.get("provider_data") if isinstance(reading.get("provider_data"), dict) else {}
-        for name in data.get("opencode_providers") or []:
-            if str(name) in PEAK_CLOCKS:
-                key = str(name)
-                break
+    key = peak_key(reading)
     return None if key is None else peak_clock(key, now)
 
 

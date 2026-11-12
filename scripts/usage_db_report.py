@@ -410,6 +410,11 @@ RATE_MODEL_AGENTS = {
 PRELOAD_REWRITE_AT = datetime(2026, 11, 10, tzinfo=timezone.utc).timestamp()
 
 
+def rate_band(tokens):
+    """The rate table's context band for one context size in tokens: under 150K, 150–300K or over 300K."""
+    return RATE_BANDS[0] if tokens < 150000 else RATE_BANDS[1] if tokens <= 300000 else RATE_BANDS[2]
+
+
 def rate_quartiles(values):
     """Session p25 / median / p75, with linear (inclusive) quartiles."""
     values = sorted(value for value in values if value is not None)
@@ -535,8 +540,7 @@ def _rate_sessions(rows, sessions, fits):
             coverage["unknown_context_sessions"] += 1
         if agent == "unknown" or seat == "unknown" or not contexts:
             continue
-        median_context = statistics.median(contexts)
-        band = RATE_BANDS[0] if median_context < 150000 else RATE_BANDS[1] if median_context <= 300000 else RATE_BANDS[2]
+        band = rate_band(statistics.median(contexts))
         busy_hours, busy_complete = busy_exposure(calls)
         prices = _session_prices(calls, fits)
         infos.append({"session_id": sid, "agent": agent, "seat": seat, "band": band, "calls": calls,

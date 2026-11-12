@@ -47,6 +47,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
   credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.
 - **Seat allocation fit:** `bash scripts/oc.sh allocator solve --file problem.json [--scenarios 3] [--node-limit N] [--time-limit 20] [--out FILE]` fits one `seat-allocation-problem/1` file deterministically and answers `solved` (balanced, fastest, thrifty), `no_solution` (what is short, the relaxations that close it) or `too_complex` (the best fit so far, what to fix); exit 0 / 3 / 4, 2 for a malformed file. Format and algorithm: design page 2 [ap:F2VZM6].
+- **Seat allocation pools:** `bash scripts/oc.sh allocator pools [--horizon 24] [--merge STANDING.json] [--out FILE]` writes the pools-and-rates half of a problem from `oc.sh usage --json`, `usage_db rates --json --detail` (bands blended by seat hours, Conductors since the preload rewrite) and `view --running --json` (each pool's `tail_per_hour`); `--merge` keeps the agent's programs, couplings, weights, `current`, pool policy (`budget`, `max_seats`, `monthly_price`) and hand rates where nothing was measured. It sends and switches nothing; exit 0, or 2 when the meters or rates are unreadable.
+- **Seat allocation check:** `bash scripts/oc.sh allocator check --allocation FILE [--json] [--window 1]` re-projects the allocation in force (FILE's `current`, applying from `current.applies_from`) against fresh meters, rates and running sessions with no model call: one line per pool (cold, on line, hot, dry), per program (as allocated, or the off-allocation session) and per clock event in the next hour (peak, reset, banked reset expiring); exit 0 nothing to do, 10 look (the reasons on stdout), 2 inputs unreadable.
 - **Kimi Code and z.ai:** the plain output includes Kimi's five-hour/monthly windows and z.ai's five-hour/weekly
   credit windows, read with the account's saved OpenCode credential in memory. Focus one with `--provider kimi`
   or `--provider zai`; the raw `kimi` and `zai` JSON keys remain beside the normalized snapshot.
@@ -875,7 +877,8 @@ and `--account` select the report; `--hours-per-week` selects the workload targe
 `usage_db rates [--since 14d]` gives agent × seat × context-band session cost
 quartiles per seat-hour and busy hour in each pool's own unit, with token/call
 rates, relative speed and a separate post-2026-11-10 Conductor cut. `--json` is
-exactly the solver's pool-unit `rates` list; rows without a meter fit remain
+exactly the solver's pool-unit `rates` list (`--json --detail`: the whole report with seat hours, which
+`allocator pools` reads); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units in the solver input.
 `usage_db sample` records one meter snapshot; `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.

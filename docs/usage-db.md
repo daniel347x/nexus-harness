@@ -242,7 +242,8 @@ with interval counts and RMSE beside the row. A session with any priced call
 that cannot be converted stays out of the point-cost distribution. With no
 fitted sessions a row shows API-proxy dollars only; those rows are omitted from
 `--json`, which is exactly the solver's pool-unit `rates` list and never mixes
-API dollars into a point rate. Unknown agents, seats and median contexts are
+API dollars into a point rate (`--json --detail` prints the whole report, rows
+with their seat hours, for `oc.sh allocator pools`). Unknown agents, seats and median contexts are
 reported as coverage, not guessed.
 
 The Markdown adds a separate Conductor table for calls since the 2026-11-10

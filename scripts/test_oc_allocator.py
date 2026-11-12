@@ -596,3 +596,330 @@ def test_the_launcher_runs_it():
                           str(FIXTURES / "one-pool-two-programs.json")], capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout)["status"] == "solved"
+
+
+# ----------------------------------------------------------------------------------------------- pools and check (T8)
+
+FAMILIES = {"claude": ("anthropic/",), "chatgpt": ("openai/",), "kimi": ("kimi-code-plan-global/",),
+            "zai": ("zai-coding-plan/",), "grok": ("xai/",), "openrouter": ("openrouter/",)}
+LEDGER = {"ledger:go": {"limits": {"deepseek-v4.1-flash": 200, "glm-5.3": 120},
+                        "windows": [{"id": "5h", "share": 0.2}, {"id": "weekly", "share": 0.5},
+                                    {"id": "monthly", "share": 1}]}}
+NOW = _utc("2026-11-12T12:00:00Z").timestamp()     # a Thursday, outside both peak clocks
+H = 3600.0
+
+
+def _window(wid, kind, unit, used, limit, resets, pace=None, scope="account"):
+    return {"id": wid, "kind": kind, "unit": unit, "used": used, "limit": limit, "resets_at": resets,
+            "scope": scope, "pace": pace}
+
+
+def _pace(h1, line, estimated=False, **extra):
+    return {"burn_per_hour": {"h1": {"rate": h1, "measured_over_hours": 1.0}}, "line_per_hour": line,
+            "estimated": estimated, **extra}
+
+
+def _account(aid, provider, windows=(), *, balances=(), families=(), quota="windows", ok=True, peak=None,
+             banked=(), provider_data=None, error=None):
+    return {"id": aid, "provider": provider, "account": {"label": aid.split(":", 1)[1]}, "ok": ok,
+            "status": "ok" if ok else "stale", "error": error, "windows": list(windows), "balances": list(balances),
+            "capabilities": {"quota_kind": quota, "model_families": list(families)}, "peak": peak,
+            "banked_resets": list(banked), "provider_data": provider_data or {}}
+
+
+def meters(**changes) -> dict:
+    """One synthetic oc.sh usage --json at NOW: two Claude logins, z.ai, Kimi, Go (ledger), Grok (stale), OpenRouter."""
+    accounts = [
+        _account("claude:personal", "claude", [
+            _window("weekly", "weekly", "percent", 20, 100, NOW + 80 * H, _pace(0.5, 0.8)),
+            _window("weekly:fable", "weekly", "percent", 5, 100, NOW + 80 * H, scope="model")],
+            families=["anthropic/"], banked=changes.pop("banked", ())),
+        _account("claude:work", "claude", [_window("weekly", "weekly", "percent", 0, 100, NOW + 100 * H, _pace(0, 0.85))],
+                 families=["anthropic/"]),
+        _account("zai:main", "zai", [
+            _window("5h", "rolling_5h", "credits", 2000, 28000, NOW + 3 * H),
+            _window("weekly", "weekly", "credits", 40000, 140000, NOW + 80 * H, _pace(10, 900))],
+            families=["zai-coding-plan/"], peak=changes.pop("zai_peak", {"now": False, "next_start": NOW + 18 * H,
+                                                                          "next_end": NOW + 22 * H, "multiplier": 2})),
+        _account("kimi:main", "kimi", [
+            _window("5h", "rolling_5h", "percent", 5, 100, NOW + 2 * H),
+            _window("monthly", "monthly", "percent", 12, 100, NOW + 640 * H, _pace(0.05, 0.11))],
+            families=["kimi-code-plan-global/"]),
+        _account("ledger:go", "ledger", [
+            _window("5h", "rolling_5h", "percent", 2.5, 100, None),
+            _window("weekly", "weekly", "percent", 1.0, 100, None),
+            _window("monthly", "monthly", "percent", 1.0, 100, NOW + 660 * H)],
+            families=["opencode-go/"], provider_data={"opencode_providers": ["opencode-go"],
+                                                      "spend_usd": {"monthly": {"deepseek-v4.1-flash": 2.0}}}),
+        _account("grok:main", "grok", [_window("weekly", "weekly", "percent", 13, 100, NOW + 75 * H,
+                                               _pace(0, 0.9, True, estimated_percent_used=15.5))],
+                 families=["xai/"], ok=False, error="token expired"),
+        _account("openrouter:main", "openrouter", balances=[{"id": "credits", "currency": "USD", "remaining": 404.86}],
+                 families=["openrouter/"], quota="balance"),
+    ]
+    for account in accounts:
+        account.update(changes.pop(account["id"], {}))
+    return {"subscriptions": {"generated_at": NOW, "accounts": accounts}}
+
+
+def _rate_row(agent, seat, band, low, mid, high, hours, sessions=4, unit="points", speed=1.0):
+    return {"agent": agent, "seat": seat, "band": band, "unit": unit, "seat_hours": hours, "sessions": sessions,
+            "speed": speed, "cost_per_seat_hour": {"low": low, "mid": mid, "high": high, "n": sessions}}
+
+
+def rate_report() -> dict:
+    """One synthetic usage_db rates --json --detail: banded rows with seat hours and the post-preload Conductor cut."""
+    rows = [
+        _rate_row("opus55-xhigh", "Conductor", "under 150K", 0.05, 0.08, 0.10, 100),
+        _rate_row("opus55-xhigh", "Conductor", "over 300K", 0.30, 0.50, 0.80, 300),
+        _rate_row("quick-opus55-xhigh", "implementer", "150–300K", 0.8, 1.0, 1.2, 1.0),
+        _rate_row("quick-opus55-xhigh", "implementer", "over 300K", 0.4, 0.6, 0.8, 3.0),
+        _rate_row("quick-opus55-xhigh", "quick worker", "150–300K", 0.8, 1.0, 1.2, 20),
+        _rate_row("quick-opus55-max", "adjudicator", "over 300K", 1.0, 1.1, 1.2, 4),
+        _rate_row("quick-opus55-max", "prompt author", "over 300K", 1.2, 1.5, 1.8, 4),
+        _rate_row("quick-opus55-medium", "helper", "under 150K", 4.0, 5.0, 6.0, 0.01),       # seconds long: thin
+        _rate_row("quick-haiku55-high", "helper", "under 150K", 2.0, 3.0, 4.0, 9, unit="api_proxy_usd"),
+        _rate_row("manager", "Manager", "over 300K", 0.1, 0.16, 0.25, 300),
+        _rate_row("manager-quick-xhigh", "quick worker", "under 150K", 0.7, 0.8, 0.9, 1),  # no agent file
+        _rate_row("quick-ds41go-flash", "helper", "under 150K", 0.3, 0.4, 0.5, 2, unit="USD", speed=2.5),
+        _rate_row("quick-glm53sub-flash-max", "implementer", "under 150K", 900, 1000, 1100, 2, unit="credits"),
+        _rate_row("quick-kimi31-max", "implementer", "over 300K", 0.35, 0.39, 0.49, 20),
+    ]
+    post = [_rate_row("opus55-xhigh", "Conductor", "under 150K", 0.04, 0.06, 0.09, 36, sessions=38),
+            _rate_row("opus55-xhigh", "Conductor", "over 300K", 0.14, 0.21, 0.23, 39, sessions=9)]
+    return {"schema": "usage-db-rates/1", "since": "2026-10-29T12:00:00+00:00", "until": "2026-11-12T12:00:00+00:00",
+            "rows": rows, "rates": [], "conductor_since_preload": {"rows": post}}
+
+
+def _session(sid, agent, pool, *, role=None, manager=False, program=None, context=None, started=None, model=None):
+    s = {"sid": sid, "agent": agent, "pool": pool, "manager": manager, "seat_role": role,
+         "owner_kind": "program" if program else ("manager" if manager else "manager-label"),
+         "model": model or {"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "xhigh"}}
+    if program:
+        s["program"] = program
+    if context is not None:
+        s["context_tokens"] = context
+    if started is not None:
+        s["started_at"] = int(started * 1000)
+    return s
+
+
+def running(*extra) -> dict:
+    return {"status": "ok", "sessions": [
+        _session("cc-manager", "manager", "claude:personal", role="Manager", manager=True, context=400_000),
+        _session("cc-quick", "quick-opus55-xhigh", "claude:personal", role="quick worker", context=200_000),
+        _session("cc-conductor", "conductor", "claude:personal", role="Conductor", program="[ap:PROG01]",
+                 context=120_000, started=NOW - 5 * H),
+        *extra]}
+
+
+def inputs(**changes) -> dict:
+    return {"usage": changes.pop("usage", None) or meters(), "rates": changes.pop("rates", None) or rate_report(),
+            "running": changes.pop("running", None) or running(), "notes": []}
+
+
+def make(**kw):
+    return al.make_pools(kw.pop("data", None) or inputs(), families=FAMILIES, ledger=LEDGER, **kw)
+
+
+def test_pools_reads_each_meter_into_the_solver_form():
+    problem, ctx = make()
+    pools = {p["id"]: p for p in problem["pools"]}
+    assert problem["now"] == "2026-11-12T12:00:00Z" and problem["horizon_hours"] == 24
+    assert pools["claude:personal"]["used"] == 20 and pools["claude:personal"]["unit"] == "points"
+    assert "five_hour" not in pools["kimi:main"]                          # its five-hour window is in its own percent
+    assert pools["kimi:main"]["max_seats"] == 4                           # the standing Kimi cap
+    assert pools["zai:main"]["five_hour"] == {"limit": 28000, "used": 2000}
+    assert pools["zai:main"]["peak"] == {"clock": "weekdays 06:00-10:00 UTC", "multiplier": 2}
+    go = pools["ledger:go"]
+    assert (go["group"], go["unit"], go["limit"], go["used"]) == ("go", "usd", 200.0, 2.0)
+    assert go["five_hour"] == {"limit": 40.0, "used": 1.0} and go["model_families"] == ["opencode-go/"]
+    assert go["peak"]["clock"] == "weekdays 01:00-04:00, 06:00-10:00 UTC"
+    assert pools["grok:main"]["used"] == 15.5 and "carried forward" in pools["grok:main"]["note"]
+    assert pools["openrouter:main"] == {"id": "openrouter:main", "group": "openrouter", "unit": "usd", "budget": 404.86}
+    # the half validates as the solver reads it
+    al._pool_side(problem, FAMILIES)
+    al._validate_rates(problem, al.Agents())
+
+
+def test_rates_blend_bands_by_seat_hours_and_price_conductors_since_the_rewrite():
+    problem, ctx = make()
+    rates = {(r["agent"], r.get("seat")): r for r in problem["rates"]}
+    impl = rates[("quick-opus55-xhigh", "implementer")]["per_hour"]
+    assert impl == {"low": 0.5, "mid": 0.7, "high": 0.9}                 # (1 × 1.0 + 3 × 0.6) ÷ 4 = 0.7
+    conductor = rates[("opus55-xhigh", "conductor")]
+    assert conductor["per_hour"]["mid"] == round((36 * 0.06 + 39 * 0.21) / 75, 4)
+    assert "since the preload rewrite" in conductor["note"]
+    deciding = rates[("quick-opus55-max", "deciding")]["per_hour"]       # adjudicator and prompt author both map here
+    assert deciding["mid"] == 1.3
+    assert ("quick-opus55-xhigh", None) in rates                           # every agent has a seatless row
+    assert rates[("quick-ds41go-flash", "helper")]["speed"] == 2.5
+    assert not any(a in ("quick-opus55-medium", "quick-haiku55-high", "manager", "manager-quick-xhigh")
+                   for a, _s in rates)                                    # thin, unpriced, Manager-only, no agent file
+    assert any("quick-opus55-medium" in n for n in ctx["rate_notes"])
+    assert any("manager-quick-xhigh" in n for n in ctx["rate_notes"])
+    no_speed, _ = make(speed=False)
+    assert all("speed" not in r for r in no_speed["rates"])
+
+
+def test_tail_runs_managers_to_the_reset_and_quick_jobs_for_their_remaining_hours():
+    problem, ctx = make()
+    personal = next(p for p in problem["pools"] if p["id"] == "claude:personal")
+    hours = 80.0
+    # Manager over 300K at 0.16/h until the reset; the quick worker (150–300K at 1.0/h) for 2 more hours; the
+    # program's Conductor is a planned seat of whatever problem it joins, so it is left out.
+    assert personal["tail_per_hour"] == round(0.16 + 1.0 * 2 / hours, 4)
+    assert ctx["tails"]["claude:personal"]["now"] == pytest.approx(1.16)
+    longer, _ = make(remaining_hours=4)
+    assert next(p for p in longer["pools"] if p["id"] == "claude:personal")["tail_per_hour"] == round(0.16 + 4 / hours, 4)
+    # a program the merged problem does not name keeps running: its Conductor counts until the reset
+    merged, _ = make(merge={"programs": [{"id": "[ap:OTHER1]"}]})
+    conductor = 0.06                                     # at 120K of context: the post-rewrite under-150K row
+    assert next(p for p in merged["pools"] if p["id"] == "claude:personal")["tail_per_hour"] == round(
+        0.16 + conductor + 2 / hours, 4)
+
+
+def _standing() -> dict:
+    """The agent's half: two programs, a coupling, the OpenRouter line, and hand rates for what is not measured."""
+    return {
+        "horizon_hours": 24, "weights": {"progress": 0.5, "pacing": 0.3, "preference": 0.15, "stability": 0.05},
+        "pools": [{"id": "openrouter:main", "budget": 20}, {"id": "kimi:main", "max_seats": 1}],
+        "rates": [{"agent": "quick-sol61-xhigh", "seat": "implementer", "per_hour": {"low": 0.3, "mid": 0.4, "high": 0.9}},
+                  {"agent": "quick-haiku55-high", "per_hour": {"low": 0.03, "mid": 0.05, "high": 0.08}},
+                  {"agent": "quick-opus55-xhigh", "seat": "implementer", "per_hour": {"low": 9, "mid": 9, "high": 9}}],
+        "programs": [
+            {"id": "[ap:PROG01]", "name": "Alpha", "priority": 100, "must_run": True,
+             "levels": [{"name": "serial", "value": 1.0, "seats": {"conductor": 1, "implementer": 1, "helper": 1}}],
+             "seats": {"conductor": {"options": [{"agent": "opus55-xhigh"}]},
+                       "implementer": {"options": [{"agent": "quick-glm53sub-flash-max"},
+                                                   {"agent": "quick-opus55-xhigh", "prefer": 0.5}]},
+                       "helper": {"options": [{"agent": "quick-haiku55-high"}]}}},
+            {"id": "[ap:PROG02]", "name": "Beta", "priority": 50, "may_postpone": True,
+             "levels": [{"name": "serial", "value": 1.0, "seats": {"conductor": 1, "doing_a": 1}}],
+             "seats": {"conductor": {"options": [{"agent": "opus55-xhigh"}]},
+                       "doing_a": {"options": [{"agent": "quick-kimi31-max"}]}}}],
+        "couplings": [{"kind": "max_programs_running", "max": 2}]}
+
+
+def test_merge_keeps_the_agents_half_its_pool_policy_and_hand_rates_where_nothing_was_measured():
+    problem, ctx = make(merge=_standing())
+    assert [p["id"] for p in problem["programs"]] == ["[ap:PROG01]", "[ap:PROG02]"]
+    assert problem["couplings"] and problem["weights"]["progress"] == 0.5
+    pools = {p["id"]: p for p in problem["pools"]}
+    assert pools["openrouter:main"]["budget"] == 20 and pools["kimi:main"]["max_seats"] == 1
+    rates = {(r["agent"], r.get("seat")): r for r in problem["rates"]}
+    assert rates[("quick-sol61-xhigh", "implementer")]["per_hour"]["mid"] == 0.4      # nothing measured: kept
+    assert rates[("quick-opus55-xhigh", "implementer")]["per_hour"]["mid"] == 0.7     # measured wins over the hand row
+    assert ctx["kept"] == 2
+    solution = al.solve(problem, families=FAMILIES)
+    assert solution["status"] == "solved"
+    # Beta's "doing_a" has no row of its own: Kimi's seatless rate prices it
+    beta = next(p for p in solution["scenarios"][0]["programs"] if p["id"] == "[ap:PROG02]")
+    assert beta["level"] in ("serial", "postponed")
+
+
+def test_a_seatless_rate_serves_any_seat_kind_and_its_absence_is_named():
+    problem = load("one-pool-two-programs")
+    seats = problem["programs"][0]["seats"]
+    kind = next(iter(seats))
+    rate = next(r for r in problem["rates"] if r["seat"] == kind)
+    problem["rates"].append({"agent": rate["agent"], "per_hour": dict(rate["per_hour"])})
+    problem["rates"].remove(rate)
+    al.build_model(problem)
+    problem["rates"] = [r for r in problem["rates"] if r["agent"] != rate["agent"] or "seat" in r]
+    with pytest.raises(al.ProblemError, match="a row with this seat, or one with no seat"):
+        al.build_model(problem)
+    problem["rates"] += [{"agent": rate["agent"], "per_hour": rate["per_hour"]}] * 2
+    with pytest.raises(al.ProblemError, match="a second seatless rate"):
+        al.build_model(problem)
+
+
+def _allocation(data=None, **current_changes) -> dict:
+    """The standing file with its balanced scenario in force, applying from an hour before NOW."""
+    problem, _ = make(merge=_standing(), data=data)
+    solution = al.solve(problem, families=FAMILIES)
+    current = dict(solution["scenarios"][0])
+    current["applies_from"] = al._iso(NOW - H)
+    current.update(current_changes)
+    problem["current"] = current
+    return problem
+
+
+def run_check(allocation, data=None, **kw):
+    return al.check_allocation(allocation, data or inputs(), families=FAMILIES, ledger=LEDGER, **kw)
+
+
+def test_check_is_quiet_when_nothing_moved():
+    allocation = _allocation()
+    report = run_check(allocation)
+    assert report["status"] == "quiet" and report["exit"] == 0 and report["reasons"] == []
+    alpha = next(p for p in report["programs"] if p["id"] == "[ap:PROG01]")
+    assert alpha["status"] == "allocated; nothing launched since" and alpha["from_before"] == 1
+    states = {p["id"]: p["state"] for p in report["pools"]}
+    assert states == {p["id"]: p["state"] for p in allocation["current"]["pools"]}
+    text = al.render_check(report)
+    assert text.endswith("quiet: nothing to do\n") and "claude:personal" in text
+
+
+def test_check_looks_on_a_dry_pool_an_off_allocation_launch_and_clock_events():
+    allocation = _allocation()
+    late = _session("ses_late", "quick-opus55-max", "claude:work", role="implementer", program="[ap:PROG01]",
+                    started=NOW - 600)
+    stray = _session("ses_stray", "quick-ds41go-flash", "go", role="helper", program="[ap:PROG09]", started=NOW - 60,
+                     model={"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "max"})
+    usage = meters(**{"claude:work": {"windows": [_window("weekly", "weekly", "percent", 96, 100, NOW + 100 * H,
+                                                          _pace(0, -0.1))]},
+                      "zai_peak": {"now": False, "next_start": NOW + 1800, "next_end": NOW + 5 * H, "multiplier": 2},
+                      "banked": [{"expires_at": NOW + 1200, "title": "One full reset", "usable_now": True}]})
+    report = run_check(allocation, inputs(usage=usage, running=running(late, stray)))
+    keys = {r["key"] for r in report["reasons"]}
+    assert report["exit"] == 10 and report["status"] == "look"
+    assert "pool:claude:work:dry" in keys
+    assert "program:[ap:PROG01]:off-allocation:ses_late" in keys
+    assert "program:[ap:PROG09]:off-allocation:ses_stray" in keys
+    assert "event:banked_expiry:claude:personal:" + al._iso(NOW + 1200) in keys
+    zai_seats = any("quick-glm53sub-flash-max" in json.dumps(p.get("rows")) for p in allocation["current"]["programs"])
+    assert (("event:peak_start:zai:main:" + al._iso(NOW + 1800)) in keys) == zai_seats
+    text = al.render_check(report)
+    assert "look: " in text and "ses_late" in text
+
+
+def test_check_looks_when_the_last_hour_burned_past_its_line_and_its_plan():
+    allocation = _allocation()
+    usage = meters(**{"kimi:main": {"windows": [_window("monthly", "monthly", "percent", 12, 100, NOW + 640 * H,
+                                                        _pace(3.0, 0.11))]}})
+    report = run_check(allocation, inputs(usage=usage))
+    kimi = next(p for p in report["pools"] if p["id"] == "kimi:main")
+    assert kimi["state"] == "hot" and "burned 3.0/h" in kimi["why"]
+    assert "pool:kimi:main:hot" in {r["key"] for r in report["reasons"]}
+
+
+def test_check_and_pools_from_the_command_line(tmp_path, capsys):
+    files = {}
+    for name, doc in (("usage", meters()), ("rates", rate_report()), ("running", running())):
+        files[name] = tmp_path / f"{name}.json"
+        files[name].write_text(json.dumps(doc), encoding="utf-8")
+    reads = [f"--{n}={p}" for n, p in files.items()]
+    standing = tmp_path / "standing.json"
+    standing.write_text(json.dumps(_standing()), encoding="utf-8")
+    out = tmp_path / "problem.json"
+    assert al.main(["pools", "--merge", str(standing), "--out", str(out), *reads]) == 0
+    assert capsys.readouterr().out.startswith("7 pools, ")
+    problem = json.loads(out.read_text(encoding="utf-8"))
+    assert problem["programs"] and problem["schema"] == al.SCHEMA_IN
+    allocation = tmp_path / "allocation.json"
+    allocation.write_text(json.dumps(_allocation()), encoding="utf-8")
+    assert al.main(["check", "--allocation", str(allocation), "--json", *reads]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "quiet"
+    assert al.main(["check", "--allocation", str(standing), *reads]) == 2      # no current
+    assert "has no current" in capsys.readouterr().err
+    assert al.main(["check", "--allocation", str(tmp_path / "missing.json"), *reads]) == 2
+    capsys.readouterr()
+    assert al.main(["pools", "--usage", str(tmp_path / "missing.json"), f"--rates={files['rates']}"]) == 2
+    assert "no such file" in capsys.readouterr().err
+
+
+def test_peak_text_comes_from_the_one_clock_table():
+    moment = datetime.fromtimestamp(NOW, al.timezone.utc)
+    assert al._peak_text("zai", moment) == "weekdays 06:00-10:00 UTC"
+    assert al._peak_text("opencode-go", moment) == "weekdays 01:00-04:00, 06:00-10:00 UTC"

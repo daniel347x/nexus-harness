@@ -11,7 +11,11 @@ Pure and standard library only: no clock, meter, program or network is read for 
 and the same input gives byte-identical output. The node budget is the limit; the wall clock is only a backstop,
 and the answer says ``"deterministic": false`` when it was the one that fired. An agent name resolves to its pool
 through its agent file's ``model:`` line and the providers' model families in ``oc_subscriptions.py``.
-The ``pools`` and ``check`` verbs are later jobs.
+
+Two verbs read the world and change nothing: ``pools`` writes the pools-and-rates half of a problem from
+``oc.sh usage --json``, ``oc.sh usage_db rates --json --detail`` and ``oc.sh view --running --json`` (``--merge`` adds
+the agent's half from a standing file), and ``check --allocation FILE`` re-projects the allocation in force (the
+file's ``current``) against them: exit 0 nothing to do, 10 look (the reasons on stdout), 2 unreadable inputs.
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ import hashlib
 import json
 import math
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -531,6 +536,8 @@ def _build_groups(pools: list, now: datetime, horizon: float, aim: dict) -> list
 
 
 def _validate_rates(problem: dict, agents: Agents) -> dict:
+    """{(agent, seat kind): (low, mid, high, speed)}; a row with no ``seat`` is keyed (agent, None): the agent's rate
+    in any seat kind that has no row of its own."""
     raw = problem.get("rates")
     if not isinstance(raw, list):
         raise _fail("rates", "must be a list")
@@ -540,7 +547,7 @@ def _validate_rates(problem: dict, agents: Agents) -> dict:
         _keys(row, {"agent", "seat", "per_hour", "speed"}, where)
         agent = _text(row, "agent", where)
         agents.model(agent, f"{where}.agent")
-        seat = _text(row, "seat", where)
+        seat = _text(row, "seat", where) if "seat" in row else None
         if "per_hour" not in row:
             raise _fail(f"{where}.per_hour", "missing")
         per = _keys(row["per_hour"], {"low", "mid", "high"}, f"{where}.per_hour")
@@ -549,28 +556,27 @@ def _validate_rates(problem: dict, agents: Agents) -> dict:
             raise _fail(f"{where}.per_hour", "needs low ≤ mid ≤ high")
         speed = _number(row, "speed", where, 1.0, above=0)
         if (agent, seat) in rates:
-            raise _fail(where, f"a second rate for {agent} as {seat}")
+            raise _fail(where, f"a second rate for {agent} as {seat}" if seat else f"a second seatless rate for {agent}")
         rates[(agent, seat)] = (low, mid, high, speed)
     return rates
 
 
-def _seat_sort(kinds) -> list:
-    rank = {kind: i for i, kind in enumerate(SEAT_ORDER)}
-    return sorted(kinds, key=lambda k: (rank.get(k, len(SEAT_ORDER)), k))
+def _rate(rates: dict, agent: str, kind: str):
+    """The agent's rate in this seat kind: its own row, else the agent's seatless row, else None."""
+    return rates.get((agent, kind)) or rates.get((agent, None))
 
 
-# @beacon[
-#   id=oc-allocator@build_model,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Validate a seat-allocation-problem/1 file loudly (each error names its field) and normalise it: agents to pools through their model line, rates to integer horizon spends with peak and sit-out-peak options, canonical orders and the bound tables.,
-# ]
-def build_model(problem: dict, agents: Agents | None = None, families: dict | None = None) -> Model:
-    """Validate the problem and normalise it into the canonical, integer form the search runs on (§7.1–7.2)."""
-    agents = agents or Agents()
-    families = provider_families() if families is None else families
-    _keys(problem, {"schema", "now", "horizon_hours", "aim", "pools", "rates", "programs", "couplings", "weights",
-                    "current"}, "problem")
+def _prefix_table(groups: list) -> list:
+    return sorted(((prefix, g) for g in groups for prefix in g.families), key=lambda x: -len(x[0]))
+
+
+def _group_of(table: list, model: str):
+    """The pool group an agent's model draws on: the longest model-id prefix among the problem's groups."""
+    return next((g for prefix, g in table if model.startswith(prefix)), None)
+
+
+def _pool_side(problem: dict, families: dict) -> tuple:
+    """The problem's clock, horizon, aim, pools and pool groups: everything the fit needs that is not a program."""
     if problem.get("schema") != SCHEMA_IN:
         raise _fail("schema", f"must be {SCHEMA_IN!r}, not {_show(problem.get('schema'))}")
     if "now" not in problem:
@@ -583,7 +589,28 @@ def build_model(problem: dict, agents: Agents | None = None, families: dict | No
     worth = sum(p.worth for p in paced)
     for p in paced:
         p.weight = p.worth / worth if worth > 0 else 1.0 / len(paced)
-    by_prefix = sorted(((prefix, g) for g in groups for prefix in g.families), key=lambda x: -len(x[0]))
+    return now, horizon, aim, pools, paced, groups
+
+
+def _seat_sort(kinds) -> list:
+    rank = {kind: i for i, kind in enumerate(SEAT_ORDER)}
+    return sorted(kinds, key=lambda k: (rank.get(k, len(SEAT_ORDER)), k))
+
+
+# @beacon[
+#   id=oc-allocator@build_model,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Validate a seat-allocation-problem/1 file loudly (each error names its field) and normalise it: agents to pools through their model line, rates (a seat's own row, else the agent's seatless row) to integer horizon spends with peak and sit-out-peak options, canonical orders and the bound tables.,
+# ]
+def build_model(problem: dict, agents: Agents | None = None, families: dict | None = None) -> Model:
+    """Validate the problem and normalise it into the canonical, integer form the search runs on (§7.1–7.2)."""
+    agents = agents or Agents()
+    families = provider_families() if families is None else families
+    _keys(problem, {"schema", "now", "horizon_hours", "aim", "pools", "rates", "programs", "couplings", "weights",
+                    "current"}, "problem")
+    now, horizon, aim, pools, paced, groups = _pool_side(problem, families)
+    by_prefix = _prefix_table(groups)
     rates = _validate_rates(problem, agents)
 
     agent_names: list[str] = []
@@ -591,7 +618,7 @@ def build_model(problem: dict, agents: Agents | None = None, families: dict | No
 
     def resolve(name: str, where: str) -> tuple[int, Group, str]:
         model = agents.model(name, where)
-        group = next((g for prefix, g in by_prefix if model.startswith(prefix)), None)
+        group = _group_of(by_prefix, model)
         if group is None:
             raise _fail(where, f"agent {name!r} ({model}) draws on no pool in this problem: add a pool for its "
                         f"provider, or remove the option")
@@ -650,8 +677,9 @@ def build_model(problem: dict, agents: Agents | None = None, families: dict | No
                 if family in forbidden:
                     warnings.append(f"{name} {kind}: {agent} refused by rules {', '.join(rules)}")
                     continue
-                if (agent, kind) not in rates:
-                    raise _fail(f"{owhere}.agent", f"no rate for {agent} as {kind}: add it to rates")
+                if _rate(rates, agent, kind) is None:
+                    raise _fail(f"{owhere}.agent", f"no rate for {agent} as {kind}: add it to rates (a row with this "
+                                "seat, or one with no seat)")
                 index, group, family = resolve(agent, f"{owhere}.agent")
                 kept.append((agent, prefer, index, group, family))
             kept.sort(key=lambda o: (-o[1], o[0]))
@@ -688,7 +716,9 @@ def build_model(problem: dict, agents: Agents | None = None, families: dict | No
     current: dict[str, dict] = {}
     if current_raw is not None:
         _keys(current_raw, {"programs", "name", "score", "accounts", "pools", "changes_from_current", "needs_dan",
-                            "weights", "same_as"}, "current")
+                            "weights", "same_as", "applies_from"}, "current")
+        if "applies_from" in current_raw:
+            _when(current_raw["applies_from"], "current.applies_from")
         rows = current_raw.get("programs", [])
         if not isinstance(rows, list):
             raise _fail("current.programs", "must be a list")
@@ -814,7 +844,7 @@ def _build_option(kind: str, parts: tuple, sitout: bool, info: dict, rates: dict
     speed = pref = 0.0
     for agent, count in parts:
         prefer, index, group, _family = info[agent]
-        low, mid, high, agent_speed = rates[(agent, kind)]
+        low, mid, high, agent_speed = _rate(rates, agent, kind)
         quiet = sitout and group.peak_minutes > 0
         hours = (group.off_minutes + (0.0 if quiet else group.multiplier * group.peak_minutes)) / 60.0
         active = group.off_minutes / total_minutes if quiet else 1.0
@@ -1764,6 +1794,900 @@ def solve(problem: dict, *, scenarios: int = 3, node_limit: int = DEFAULT_NODE_L
     return out
 
 
+# ----------------------------------------------------------------------------------------------- the meters (T8)
+#
+# `pools` writes the pools-and-rates half of a problem from three reads (oc.sh usage --json, usage_db rates
+# --json --detail, view --running --json); `check` re-projects the allocation in force against them. Both read
+# and print only: they send nothing and switch nothing.
+
+class InputError(RuntimeError):
+    """An input ``pools`` or ``check`` needs could not be read; the message says which (exit 2)."""
+
+
+LAUNCHER = Path(__file__).resolve().parent / "oc.sh"
+CHECK_SCHEMA = "seat-allocation-check/1"
+EXIT_QUIET, EXIT_LOOK, EXIT_UNREADABLE = 0, 10, 2
+DEFAULT_RATES_SINCE = "14d"
+DEFAULT_REMAINING_HOURS = 2.0         # a running quick job or helper's remaining life: Dan's "a couple hours"
+DEFAULT_EVENT_WINDOW = 1.0            # check names the clock events of the next hour
+READ_TIMEOUT = 300.0
+MIN_SEAT_HOURS = 0.5                  # a measured rate stands on at least this many seat hours (a seconds-long
+                                      # session divides its cost by almost nothing)
+STANDING_SEAT_CAPS = {"kimi": 4}      # page 1 §11: Kimi at most 4 requests in flight across all programs
+POOL_WINDOWS = ("monthly", "weekly")  # the window a pool paces against: the longest with a dated reset
+UNITS = {"percent": "points", "points": "points", "credits": "credits", "USD": "usd", "usd": "usd"}
+POLICY_KEYS = ("budget", "max_seats", "monthly_price", "model_families")   # what --merge keeps from the agent's file
+# The usage database's seat roles (usage_db rates) → the solver's seat kinds (page 1 §4). Unmapped roles (Manager,
+# fork / forklift) count only in an agent's seatless rate (Manager not even there) and in the tail.
+SEAT_KINDS = {
+    "Conductor": "conductor",
+    "adjudicator": "deciding", "strictness pass": "deciding", "prompt author": "deciding", "planner": "deciding",
+    "focused auditor": "deciding", "consolidation auditor": "deciding",
+    "spec author": "exhaustive", "findings auditor": "exhaustive",
+    "implementer": "implementer", "prose worker": "implementer",
+    "RECON": "recon", "pre-pass / base": "recon", "pre-pass fork": "recon",
+    "consolidator": "consolidator", "navigator": "navigator", "test analyst": "test_analyst", "helper": "helper",
+    "quick worker": "quick_worker",
+}
+
+
+def _iso(stamp: float) -> str:
+    return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _hm(stamp: float) -> str:
+    return datetime.fromtimestamp(stamp, timezone.utc).strftime("%a %H:%MZ")
+
+
+def _sig(value: float, digits: int = 4) -> float:
+    """A few significant digits, so the file stays readable in points and credits alike."""
+    if not value:
+        return 0.0
+    return round(value, max(0, digits - 1 - int(math.floor(math.log10(abs(value))))))
+
+
+def _launch(args: list, timeout: float):
+    """Run one oc.sh command and parse its JSON; any failure is an InputError naming the command."""
+    command = "oc.sh " + " ".join(args)
+    try:
+        done = subprocess.run(["bash", str(LAUNCHER), *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise InputError(f"{command}: no answer in {timeout:g} s") from None
+    except OSError as exc:
+        raise InputError(f"{command}: {exc}") from None
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or "").strip().splitlines()[-1:]
+        raise InputError(f"{command}: exit {done.returncode}" + (f": {tail[0][:200]}" if tail else ""))
+    try:
+        return json.loads(done.stdout)
+    except json.JSONDecodeError as exc:
+        raise InputError(f"{command}: not JSON ({exc.msg} at line {exc.lineno})") from None
+
+
+def _load_json(path, what: str):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise InputError(f"{what} {path}: no such file") from None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InputError(f"{what} {path}: {exc}") from None
+
+
+def read_inputs(*, usage=None, rates=None, running=None, since: str = DEFAULT_RATES_SINCE,
+                timeout: float = READ_TIMEOUT) -> dict:
+    """The three reads behind pools and check, side by side: each from its file when given, else its oc.sh command.
+    The meters and the rate table are required (InputError); the running sessions are optional (a note)."""
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = {"usage": (usage, ["usage", "--json"]),
+            "rates": (rates, ["usage_db", "rates", "--json", "--detail", "--since", since]),
+            "running": (running, ["view", "--running", "--json"])}
+    out, notes = {}, []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {name: pool.submit(_load_json, path, f"--{name}") if path else pool.submit(_launch, args, timeout)
+                   for name, (path, args) in jobs.items()}
+        for name, future in futures.items():
+            try:
+                out[name] = future.result()
+            except InputError as exc:
+                if name != "running":
+                    raise
+                out[name] = None
+                notes.append(f"running sessions unread ({exc}): no tail is counted and no compliance checked")
+    running_doc = out.get("running")
+    if isinstance(running_doc, dict) and running_doc.get("status") not in (None, "ok"):
+        notes.append(f"view --running is {running_doc.get('status')}: " + "; ".join(map(str, running_doc.get("notes") or [])))
+    out["notes"] = notes
+    return out
+
+
+def _ledger_settings() -> dict:
+    """{account id: settings} for the registry's ledger accounts (allowances and windows); {} when unreadable."""
+    try:
+        import oc_subscriptions as subs
+        registry = subs.load()
+    except Exception:  # noqa: BLE001 — an unreadable registry leaves the ledger pools out, with a note
+        return {}
+    return {f"{a.provider}:{a.label}": dict(a.settings or {}) for a in registry.accounts if a.provider == "ledger"}
+
+
+def _peak_text(key: str, moment: datetime) -> str | None:
+    """One clock of usage_db_prices.PEAK_CLOCKS (weekday hours in its own zone) in the solver's UTC form, or None
+    when a window would cross midnight in UTC (the weekdays would shift, which the form cannot say)."""
+    from usage_db_prices import PEAK_CLOCKS
+    clock = PEAK_CLOCKS[key]
+    offset = int(moment.astimezone(clock["tz"]).utcoffset().total_seconds() // 60)
+    spans = []
+    for start, end in clock["windows"]:
+        a, b = start * 60 - offset, end * 60 - offset
+        if a < 0 or b > 1440:
+            return None
+        spans.append(f"{a // 60:02d}:{a % 60:02d}-{b // 60:02d}:{b % 60:02d}")
+    return f"weekdays {', '.join(spans)} UTC"
+
+
+def _ledger_dollars(acc: dict, window: dict, five: dict | None, settings: dict | None,
+                    agent_models: list) -> tuple:
+    """A ledger account's windows in list-price dollars: the limit is the registry's allowance (of the model it spends
+    on most, else the smallest among the models its agents use) × the window's share; used is its own percent of that.
+    Returns (limit, used, five_hour or None, note or None); limit None when it cannot be priced."""
+    if not settings or not isinstance(settings.get("limits"), dict):
+        return None, None, None, "no allowance for it in the subscriptions registry"
+    limits = {str(k): float(v) for k, v in settings["limits"].items() if _is_num(v)}
+    shares = {str(row.get("id")): float(row["share"]) for row in settings.get("windows") or []
+              if isinstance(row, dict) and _is_num(row.get("share"))}
+    spend = ((acc.get("provider_data") or {}).get("spend_usd") or {}).get(window.get("id")) or {}
+    spent = sorted((m for m in spend if _is_num(spend[m]) and limits.get(m, limits.get("*"))),
+                   key=lambda m: (-spend[m], m))
+    if spent:
+        allowance, note = limits.get(spent[0], limits.get("*")), None
+    else:
+        own = sorted({limits.get(m, limits.get("*")) for m in agent_models} - {None})
+        if not own:
+            return None, None, None, "no spend yet and no agent whose model has an allowance"
+        allowance = own[0]
+        note = None if len(own) == 1 else "no spend yet: priced at the smallest allowance its agents' models have"
+    share = shares.get(str(window.get("id")))
+    if not share or not _is_num(window.get("used")):
+        return None, None, None, f"no share for its {window.get('id')} window in the registry"
+    limit = allowance * share
+    used = float(window["used"]) / 100.0 * limit
+    five_hour = None
+    if five and _is_num(five.get("used")) and shares.get(str(five.get("id"))):
+        five_limit = allowance * shares[str(five["id"])]
+        five_hour = {"limit": _sig(five_limit), "used": _sig(float(five["used"]) / 100.0 * five_limit)}
+    return _sig(limit), _sig(used), five_hour, note
+
+
+def _agent_models(agents: Agents) -> dict:
+    """{agent name: model id} for every agent file, read once (the ledger's allowance needs the models it serves)."""
+    out = {}
+    for path in sorted(agents.directory.glob("*.md")):
+        try:
+            out[path.stem] = agents.model(path.stem, "agents")
+        except ProblemError:
+            continue
+    return out
+
+
+def meter_pools(usage: dict, now: float, families: dict, ledger: dict | None = None,
+                agents: Agents | None = None) -> tuple[list, dict, list]:
+    """The pools half from one ``oc.sh usage --json``: one pool per account in the solver's form (its pacing window,
+    five-hour window, peak clock, standing seat cap), beside what check needs of each reading; a reading it cannot
+    use is a note, and a stale one is carried forward, never zeroed."""
+    try:
+        accounts = usage["subscriptions"]["accounts"]
+    except (KeyError, TypeError):
+        raise InputError("oc.sh usage --json: no subscriptions.accounts") from None
+    from usage_db_prices import PEAK_CLOCKS
+    from usage_db_quota import peak_key
+    moment = datetime.fromtimestamp(now, timezone.utc)
+    ledger = _ledger_settings() if ledger is None else ledger
+    models = None
+    pools, meters, notes = [], {}, []
+    for acc in sorted((a for a in accounts if isinstance(a, dict)), key=lambda a: str(a.get("id"))):
+        pid, provider = str(acc.get("id")), str(acc.get("provider") or "")
+        label = (acc.get("account") or {}).get("label") or pid.split(":", 1)[-1]
+        group = label if provider == "ledger" else provider
+        caps = acc.get("capabilities") or {}
+        stale = None if acc.get("ok") else (f"reading {acc.get('status') or 'not ok'}"
+                                            + (f" ({str(acc.get('error'))[:100]})" if acc.get("error") else "")
+                                            + ": last values carried forward")
+        meter = {"reading": acc, "group": group, "window": None, "stale": stale}
+        if caps.get("quota_kind") == "balance":
+            balance = next((b for b in acc.get("balances") or [] if isinstance(b, dict) and _is_num(b.get("remaining"))),
+                           None)
+            if balance is None:
+                notes.append(f"{pid}: no balance to read; left out")
+                continue
+            pool = {"id": pid, "group": group, "unit": UNITS.get(str(balance.get("currency")), "usd"),
+                    "budget": round(float(balance["remaining"]), 2)}
+            meter["balance"] = balance
+        else:
+            windows = [w for w in acc.get("windows") or [] if isinstance(w, dict) and w.get("scope", "account") == "account"]
+            dated = [w for w in windows if w.get("kind") in POOL_WINDOWS and _is_num(w.get("resets_at"))]
+            if not dated:
+                notes.append(f"{pid}: no window with a dated reset{f' ({stale})' if stale else ''}; left out")
+                continue
+            window = min(dated, key=lambda w: POOL_WINDOWS.index(w["kind"]))
+            five = next((w for w in windows if w.get("kind") == "rolling_5h"), None)
+            if window["resets_at"] <= now:
+                notes.append(f"{pid}: its {window.get('id')} reset ({_iso(window['resets_at'])}) passed after the "
+                             "reading; left out until the meters are read again")
+                continue
+            if provider == "ledger":
+                if models is None:
+                    models = _agent_models(agents or Agents())
+                prefixes = tuple(caps.get("model_families") or ())
+                served = [m.split("/", 1)[1] for m in models.values() if prefixes and m.startswith(prefixes)]
+                limit, used, five_hour, note = _ledger_dollars(acc, window, five, ledger.get(pid), served)
+                if limit is None:
+                    notes.append(f"{pid}: {note}; left out")
+                    continue
+                if note:
+                    notes.append(f"{pid}: {note}")
+                unit = "usd"
+            else:
+                unit = UNITS.get(str(window.get("unit")))
+                if unit is None or not _is_num(window.get("limit")) or not _is_num(window.get("used")):
+                    notes.append(f"{pid}: its {window.get('id')} window has no usable unit, limit or used; left out")
+                    continue
+                limit, used = window["limit"], window["used"]
+                pace = window.get("pace") or {}
+                if pace.get("estimated") and _is_num(pace.get("estimated_percent_used")):
+                    used = max(used, pace["estimated_percent_used"])
+                five_hour = None
+                if (five and unit != "points" and five.get("unit") == window.get("unit")
+                        and _is_num(five.get("limit")) and _is_num(five.get("used"))):
+                    five_hour = {"limit": five["limit"], "used": five["used"]}
+            pool = {"id": pid, "group": group, "unit": unit, "limit": limit, "used": used,
+                    "resets_at": _iso(window["resets_at"])}
+            if five_hour:
+                pool["five_hour"] = five_hour
+            key = peak_key(acc)
+            if key:
+                text = _peak_text(key, moment)
+                if text:
+                    pool["peak"] = {"clock": text, "multiplier": PEAK_CLOCKS[key]["multiplier"]}
+                else:
+                    notes.append(f"{pid}: its peak clock crosses midnight in UTC; no peak given")
+            meter["window"] = window
+        if group in STANDING_SEAT_CAPS:
+            pool["max_seats"] = STANDING_SEAT_CAPS[group]
+        if group not in families:
+            prefixes = [str(f) for f in caps.get("model_families") or []]
+            if not prefixes:
+                notes.append(f"{pid}: no model families to tie agents to it; left out")
+                continue
+            pool["model_families"] = prefixes
+        if stale:
+            pool["note"] = stale
+        pools.append(pool)
+        meters[pid] = meter
+    return pools, meters, notes
+
+
+# @beacon[
+#   id=oc-allocator@RateTable,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=usage_db rates (agent × seat role × context band, with seat hours from --detail) turned into the solver's rates: one row per agent and seat kind (roles mapped by SEAT_KINDS) and one seatless row per agent, each band-blended by seat hours because a planned seat lives through its bands; a running session is priced at its own band for the tail. Rows without an agent file, a pool or a matching unit are left out and counted.,
+# ]
+class RateTable:
+    """``usage_db rates`` turned into solver rates and running-session rates, in each pool's own unit.
+
+    A planned seat lives through its context bands, so its rate is the seat-hour-weighted blend of its band rows (equal
+    weights when the plain list, without seat hours, is given). A running session is priced at the band its current
+    context is in, falling back to the blend."""
+
+    def __init__(self, report, agents: Agents, table: list, units: dict, *, speed: bool = True):
+        self.weighted = isinstance(report, dict) and isinstance(report.get("rows"), list)
+        self.since, self.until = (report.get("since"), report.get("until")) if isinstance(report, dict) else (None, None)
+        self.preload: list = []
+        if self.weighted:
+            # The detail rows are the solver list's own source (priced in a pool unit, at least one priced session).
+            # A Conductor is priced from the rows since the preload rewrite (11-10) where usage_db has them.
+            entries = [self._detail(r) for r in report["rows"]]
+            post = [e for e in (self._detail(r) for r in (report.get("conductor_since_preload") or {}).get("rows") or [])
+                    if e]
+            self.preload = sorted({e[0] for e in post})
+            entries = [e for e in entries if e and not (e[1] == "Conductor" and e[0] in self.preload)] + post
+        else:
+            rows = report.get("rates") if isinstance(report, dict) else report
+            if not isinstance(rows, list):
+                raise InputError("usage_db rates: no list of rates")
+            entries = [self._plain(index, row) for index, row in enumerate(rows)]
+        self.cells: dict = {}
+        self.left_out: dict = {}
+        for entry in entries:
+            if entry is None:
+                continue
+            agent, role, band, low, mid, high, rate_speed, hours, sessions, unit = entry
+            # A solver row needs the agent's file, a pool for its model and that pool's unit. A running session is
+            # priced on its own pool instead (the Claude Manager's rows are not its agent file's GPT pool), so a cell
+            # stays for the tail whatever its agent file says.
+            reason = None
+            try:
+                group = _group_of(table, agents.model(agent, "rates"))
+            except ProblemError:
+                group, reason = None, "no agent file"
+            if reason is None and group is None:
+                reason = "no pool read for its provider"
+            elif reason is None and unit is not None and UNITS.get(str(unit)) != units.get(group):
+                reason = f"unit {unit} is not its pool's"
+            if reason and role != "Manager":
+                self.left_out.setdefault(reason, set()).add(agent)
+            self.cells[(agent, role, band)] = {
+                "low": low, "mid": max(low, mid), "high": max(low, mid, high),
+                "speed": rate_speed if speed and rate_speed > 0 else 1.0, "hours": hours, "sessions": sessions,
+                "band": band, "unit": UNITS.get(str(unit)) if unit is not None else None, "solver": reason is None}
+
+    @staticmethod
+    def _detail(row) -> tuple | None:
+        cost = row.get("cost_per_seat_hour") if isinstance(row, dict) else None
+        if not isinstance(cost, dict) or row.get("unit") in (None, "api_proxy_usd") or not cost.get("n") \
+                or not all(_is_num(cost.get(k)) for k in ("low", "mid", "high")):
+            return None
+        return (str(row.get("agent")), str(row.get("seat")), str(row.get("band")), float(cost["low"]),
+                float(cost["mid"]), float(cost["high"]), float(row["speed"]) if _is_num(row.get("speed")) else 1.0,
+                float(row["seat_hours"]) if _is_num(row.get("seat_hours")) else 0.0,
+                int(row["sessions"]) if _is_num(row.get("sessions")) else 0, row.get("unit"))
+
+    @staticmethod
+    def _plain(index: int, row) -> tuple:
+        try:
+            per = row["per_hour"]
+            return (str(row["agent"]), str(row["seat"]), str(row["band"]), float(per["low"]), float(per["mid"]),
+                    float(per["high"]), float(row.get("speed", 1.0)), 0.0, 0, None)
+        except (KeyError, TypeError, ValueError):
+            raise InputError(f"usage_db rates: row {index} is not {{agent, seat, band, per_hour, speed}}") from None
+
+    def _enough(self, blend: dict | None) -> bool:
+        """A blend stands as a rate only on enough seat hours (unweighted lists cannot tell, so they always do)."""
+        return blend is not None and (not self.weighted or blend["hours"] >= MIN_SEAT_HOURS)
+
+    def _blend(self, cells: list) -> dict | None:
+        if not cells:
+            return None
+        weights = [c["hours"] for c in cells]
+        if not sum(weights) > 0:
+            weights = [1.0] * len(cells)
+        total = sum(weights)
+        out = {k: sum(w * c[k] for w, c in zip(weights, cells)) / total for k in ("low", "mid", "high", "speed")}
+        out["hours"] = sum(c["hours"] for c in cells)
+        out["sessions"] = sum(c["sessions"] for c in cells)
+        out["bands"] = {}
+        for w, c in zip(weights, cells):
+            out["bands"][c["band"]] = out["bands"].get(c["band"], 0.0) + w / total
+        return out
+
+    def _select(self, agent: str, role=None, kind=None, unit=None) -> list:
+        """An agent's cells (Manager rows only by role): solver cells, or with ``unit`` the cells priced in it."""
+        return [c for (a, r, _b), c in sorted(self.cells.items())
+                if a == agent and (r == role if role is not None else r != "Manager")
+                and (kind is None or SEAT_KINDS.get(r) == kind)
+                and (c["solver"] if unit is None else c["unit"] in (None, unit))]
+
+    def _row(self, agent: str, kind, cells: list) -> dict:
+        b = self._blend(cells)
+        low, mid, high = _sig(b["low"]), _sig(b["mid"]), _sig(b["high"])
+        row = {"agent": agent}
+        if kind:
+            row["seat"] = kind
+        row["per_hour"] = {"low": min(low, mid), "mid": mid, "high": max(mid, high)}
+        speed = _sig(b["speed"], 3)
+        if speed != 1.0:
+            row["speed"] = speed
+        note = f"measured: {b['sessions']} sessions" if self.weighted else f"measured: {len(cells)} band rows"
+        if self.weighted:
+            from usage_db_report import RATE_BANDS
+            shares = "/".join(f"{100 * b['bands'].get(band, 0.0):.0f}" for band in RATE_BANDS)
+            note += f" · {b['hours']:.1f} seat-h · bands {shares}%"
+            if kind == "conductor" and agent in self.preload:
+                note += " · since the preload rewrite"
+        row["note"] = note
+        return row
+
+    def problem_rows(self) -> tuple[list, list]:
+        """The solver's rates: per agent, a row for each seat kind its roles map to, then its seatless row. Returns
+        (rows, the agent/seat pairs left out for too few seat hours)."""
+        rows, thin = [], []
+        for agent in sorted({a for (a, _r, _b), c in self.cells.items() if c["solver"]}):
+            kinds = sorted({SEAT_KINDS[r] for (a, r, _b), c in self.cells.items()
+                            if a == agent and r in SEAT_KINDS and c["solver"]})
+            for kind in [*_seat_sort(kinds), None]:
+                cells = self._select(agent, kind=kind)
+                if not cells:
+                    continue
+                if self._enough(self._blend(cells)):
+                    rows.append(self._row(agent, kind, cells))
+                else:
+                    thin.append(f"{agent} as {kind}" if kind else f"{agent} (any seat)")
+        return rows, thin
+
+    def running(self, agent: str, role, band, unit: str) -> float | None:
+        """A running session's spend per hour (middle) in its pool's ``unit``: its own band row, else its role blended
+        over bands, else its seat kind's blend, else the agent's seatless blend (a Manager only ever its own rows),
+        each only on enough seat hours; None when unmeasured."""
+        cell = self.cells.get((agent, role, band))
+        if cell and cell["unit"] in (None, unit) and (not self.weighted or cell["hours"] >= MIN_SEAT_HOURS):
+            return cell["mid"]
+        candidates = [self._select(agent, role=role, unit=unit)] if role else []
+        if role != "Manager":
+            if SEAT_KINDS.get(role):
+                candidates.append(self._select(agent, kind=SEAT_KINDS[role], unit=unit))
+            candidates.append(self._select(agent, unit=unit))
+        for cells in candidates:
+            blend = self._blend(cells)
+            if self._enough(blend):
+                return blend["mid"]
+        return None
+
+
+def _session_agent(session: dict) -> str | None:
+    """A running session's agent in the rate table's names (an OpenCode or Claude Conductor by its model)."""
+    agent = session.get("agent")
+    if agent == "conductor":
+        model = session.get("model") if isinstance(session.get("model"), dict) else {}
+        from usage_db_report import _rate_agent
+        found = _rate_agent({"agent": "conductor", "provider": model.get("providerID"), "model": model.get("id"),
+                             "thinking_level": model.get("variant")}, [{}])
+        return None if found == "unknown" else found
+    return str(agent) if agent else None
+
+
+def _session_role(session: dict) -> str | None:
+    return session.get("seat_role") or ("Manager" if session.get("manager") else None)
+
+
+def _pool_named(name, pools: list) -> str | None:
+    """The problem pool a running session's pool name means: the same id, or a group with one pool (``go``)."""
+    if not name:
+        return None
+    ids = {p["id"] for p in pools}
+    if name in ids:
+        return name
+    members = [p["id"] for p in pools if p.get("group") == name]
+    return members[0] if len(members) == 1 else None
+
+
+def running_tail(running, pools: list, rates: RateTable, hand: dict, planned, known, now: float, horizon: float,
+                 remaining: float) -> tuple[dict, list]:
+    """Each pool's spend from sessions already running on it outside the allocation (page 1 §3's tail).
+
+    An always-on session (a Manager, or a program the allocation does not name) spends at its rate until the reset; any
+    other (a quick job, a helper, a seat of a postponed program) for ``remaining`` more hours. Both are spread over
+    the hours to the reset as ``tail_per_hour``, the solver's reading of a tail. Sessions of ``planned`` programs are
+    the allocation's own seats and are left out (``planned`` None: every program's). Returns ({pool id: {per_hour,
+    steady, lump, now, sessions}}, notes); ``now`` is each pool's spend per hour this moment, for check's burn test."""
+    out, notes = {}, []
+    if not isinstance(running, dict):
+        return out, notes
+    hours = {}
+    for p in pools:
+        if "resets_at" in p:
+            hours[p["id"]] = max((_when(p["resets_at"], "resets_at").timestamp() - now) / 3600.0, 1e-9)
+        else:
+            hours[p["id"]] = horizon
+    unpriced, unpooled = [], 0
+    for s in sorted((s for s in running.get("sessions") or [] if isinstance(s, dict)), key=lambda s: str(s.get("sid"))):
+        program = s.get("program") if s.get("owner_kind") == "program" else None
+        if program and (planned is None or program in planned):
+            continue
+        pid = _pool_named(s.get("pool"), pools)
+        if pid is None:
+            unpooled += 1
+            continue
+        agent, role = _session_agent(s), _session_role(s)
+        band = None
+        if _is_num(s.get("context_tokens")):
+            from usage_db_report import rate_band
+            band = rate_band(s["context_tokens"])
+        unit = next(p.get("unit") for p in pools if p["id"] == pid)
+        rate = rates.running(agent, role, band, unit) if agent else None
+        if rate is None and agent:
+            kind = SEAT_KINDS.get(role)
+            rate = hand.get((agent, kind)) if kind else None
+            rate = rate if rate is not None else hand.get((agent, None))
+        if rate is None:
+            unpriced.append(f"{agent or '?'} ({role or 'role unknown'}) on {pid}")
+            continue
+        steady = bool(s.get("manager")) or bool(program and known is not None and program not in known)
+        cell = out.setdefault(pid, {"per_hour": 0.0, "steady": 0.0, "lump": 0.0, "now": 0.0, "sessions": 0})
+        cell["now"] += rate
+        cell["sessions"] += 1
+        if steady:
+            cell["steady"] += rate
+        else:
+            cell["lump"] += rate * min(remaining, hours[pid])
+    for pid, cell in out.items():
+        cell["per_hour"] = cell["steady"] + cell["lump"] / hours[pid]
+    if unpriced:
+        notes.append(f"{len(unpriced)} running session(s) have no rate, so their tail is not counted: "
+                     + ", ".join(sorted(set(unpriced))[:6]))
+    if unpooled:
+        notes.append(f"{unpooled} running session(s) sit on no pool of this problem")
+    return out, notes
+
+
+# @beacon[
+#   id=oc-allocator@make_pools,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=allocator pools: the pools and rates half of a seat-allocation-problem/1 from oc.sh usage --json (pacing window, five-hour window, peak clock, Kimi's standing 4 seats), usage_db rates --detail (band-blended rates per agent and seat kind, plus seatless rows) and view --running (each pool's tail_per_hour); --merge keeps the agent's programs, couplings, weights, current, its policy fields on pools and its hand rates where nothing was measured.,
+# ]
+def make_pools(inputs: dict, *, horizon=None, merge: dict | None = None, planned=None, known=None,
+               remaining_hours: float = DEFAULT_REMAINING_HOURS, speed: bool = True, agents: Agents | None = None,
+               families: dict | None = None, ledger: dict | None = None) -> tuple[dict, dict]:
+    """The pools-and-rates half of a problem (a whole problem with ``merge``), and the context check reads."""
+    agents = agents or Agents()
+    families = provider_families() if families is None else families
+    usage = inputs.get("usage")
+    try:
+        now = float(usage["subscriptions"]["generated_at"])
+    except (KeyError, TypeError, ValueError):
+        raise InputError("oc.sh usage --json: no subscriptions.generated_at") from None
+    merge = merge or {}
+    horizon = float(horizon or merge.get("horizon_hours") or DEFAULT_HORIZON)
+    pools, meters, notes = meter_pools(usage, now, families, ledger, agents)
+    read = {p["id"] for p in pools}
+    standing = {p.get("id"): p for p in merge.get("pools") or [] if isinstance(p, dict)}
+    for pool in pools:
+        old = standing.get(pool["id"]) or {}
+        for key in POLICY_KEYS:
+            if key in old and (key != "budget" or "budget" in pool):
+                pool[key] = old[key]
+    for pid in sorted(set(standing) - read, key=str):
+        old = standing[pid]
+        try:
+            alive = "budget" in old or _when(old.get("resets_at"), "resets_at").timestamp() > now
+        except ProblemError:
+            alive = False
+        if alive:
+            pools.append(dict(old))
+            notes.append(f"{pid}: not in the meters; kept from the merged file as it stands")
+        else:
+            notes.append(f"{pid}: not in the meters and its reset has passed; dropped")
+    units = {p["group"]: p.get("unit") for p in pools}
+    table = sorted(((prefix, p["group"]) for p in pools
+                    for prefix in (p.get("model_families") or families.get(p["group"], ()))), key=lambda x: -len(x[0]))
+    rates = RateTable(inputs.get("rates"), agents, table, units, speed=speed)
+    rows, thin = rates.problem_rows()
+    rate_notes = []
+    if thin:
+        rate_notes.append(f"measured rates on under {MIN_SEAT_HOURS:g} seat-h left out: {', '.join(thin)}")
+    if rates.preload:
+        rate_notes.append(f"Conductor rates since the preload rewrite (usage_db's own cut) for {', '.join(rates.preload)}")
+    measured = {(r["agent"], r.get("seat")) for r in rows}
+    kept = [dict(r) for r in merge.get("rates") or [] if isinstance(r, dict) and (r.get("agent"), r.get("seat")) not in measured]
+    hand = {}
+    for r in kept:
+        per = r.get("per_hour") if isinstance(r.get("per_hour"), dict) else {}
+        if _is_num(per.get("mid")):
+            hand[(r.get("agent"), r.get("seat"))] = float(per["mid"])
+    for reason, names in sorted(rates.left_out.items()):
+        rate_notes.append(f"rates left out ({reason}): {', '.join(sorted(names))}")
+    if planned is None and merge.get("programs"):
+        planned = {p.get("id") for p in merge["programs"] if isinstance(p, dict)}
+    if known is None and planned is not None:
+        known = set(planned)
+    tails, tail_notes = running_tail(inputs.get("running"), pools, rates, hand, planned, known, now, horizon,
+                                     remaining_hours)
+    for pool in pools:
+        cell = tails.get(pool["id"])
+        if cell and cell["per_hour"] > 0:
+            pool["tail_per_hour"] = _sig(cell["per_hour"])
+            parts = []
+            if cell["steady"]:
+                parts.append(f"{_sig(cell['steady'], 3)}/h always on")
+            if cell["lump"]:
+                parts.append(f"{_sig(cell['lump'], 3)} more over ≤{remaining_hours:g} h")
+            text = f"tail from {cell['sessions']} running session(s): " + ", ".join(parts)
+            pool["note"] = f"{pool['note']}; {text}" if pool.get("note") else text
+    problem = {"schema": SCHEMA_IN, "now": _iso(now), "horizon_hours": _count(horizon)}
+    if "aim" in merge:
+        problem["aim"] = merge["aim"]
+    problem["pools"] = pools
+    problem["rates"] = rows + kept
+    for key in ("programs", "couplings", "weights", "current"):
+        if key in merge:
+            problem[key] = merge[key]
+    window = f"{rates.since} to {rates.until}" if rates.since else "as given"
+    all_notes = list(inputs.get("notes") or []) + notes + tail_notes
+    problem["note"] = (f"pools and rates by oc.sh allocator pools: meters from oc.sh usage --json at {_iso(now)}, "
+                       f"rates from usage_db rates ({window}; {len(rows)} measured, {len(kept)} kept by hand), tails "
+                       "from view --running" + (": " + "; ".join(all_notes + rate_notes) if all_notes + rate_notes else ""))
+    context = {"now": now, "meters": meters, "tails": tails, "rates": rates, "notes": all_notes,
+               "rate_notes": rate_notes, "kept": len(kept)}
+    return problem, context
+
+
+def _in_force(current: dict) -> list:
+    """The allocation in force, validated: [(id, name, level, {kind: {agent: count}}, off_peak kinds)]."""
+    out = []
+    for index, row in enumerate(current.get("programs") or []):
+        where = f"current.programs[{index}]"
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise InputError(f"{where}: needs an id")
+        rows = row.get("rows") or {}
+        if not isinstance(rows, dict) or not all(isinstance(m, dict) and all(_is_num(v) for v in m.values())
+                                                 for m in rows.values()):
+            raise InputError(f"{where}.rows: must map seat kinds to {{agent: seats}}")
+        out.append((row["id"], str(row.get("name") or row["id"]), str(row.get("level") or "postponed"),
+                    {k: {a: float(v) for a, v in m.items() if v} for k, m in rows.items()},
+                    set(row.get("off_peak") or [])))
+    return out
+
+
+def _project(model: Model, agents: Agents, programs: list) -> tuple[dict, list]:
+    """The allocation's planned spend per pool group, exactly as the solver prices a scenario (peak and sit-out
+    included). Returns (loads, rows it could not price as (agent, kind, program name))."""
+    table = _prefix_table(model.groups)
+    loads = {name: [0] * len(model.groups) for name in _LOADS}
+    info, missing = {}, []
+    for _pid, name, level, rows, off in programs:
+        if level == "postponed":
+            continue
+        for kind in _seat_sort(rows):
+            parts = []
+            for agent, count in sorted(rows[kind].items()):
+                if agent not in info:
+                    try:
+                        model_id = agents.model(agent, "current")
+                    except ProblemError:
+                        missing.append((agent, kind, name))
+                        continue
+                    group = _group_of(table, model_id)
+                    if group is None:
+                        missing.append((agent, kind, name))
+                        continue
+                    info[agent] = (0.0, len(info), group, model_family(model_id))
+                if _rate(model.rates, agent, kind) is None:
+                    missing.append((agent, kind, name))
+                    continue
+                parts.append((agent, count))
+            if parts:
+                option = _build_option(kind, tuple(parts), kind in off, info, model.rates, model.horizon)
+                for effect in option.effects:
+                    for load, value in zip(_LOADS, effect[1:]):
+                        loads[load][effect[0]] += value
+    return loads, missing
+
+
+def _compliance(programs: list, running, applies_from: float | None) -> tuple[list, list]:
+    """Each program of the allocation against its running sessions (page 1 §9): a session launched since the
+    allocation applied must run an allocated agent (its own seat kind's row when the program has one); a postponed
+    program launches nothing. Sessions from before the allocation are finishing their legs. Returns (rows, notes)."""
+    sessions = [s for s in (running or {}).get("sessions") or [] if isinstance(s, dict) and s.get("owner_kind") == "program"]
+    rows, notes = [], []
+    named = {pid for pid, *_ in programs}
+
+    def since_allocation(s) -> bool:
+        started = s.get("started_at")
+        return applies_from is None or not _is_num(started) or started / 1000.0 >= applies_from
+
+    for pid, name, level, alloc, _off in programs:
+        mine = [s for s in sessions if s.get("program") == pid]
+        judged = [s for s in mine if since_allocation(s)]
+        every = {a for agents_map in alloc.values() for a in agents_map}
+        off = []
+        for s in judged:
+            agent, role = _session_agent(s), _session_role(s)
+            if level == "postponed":
+                off.append({"sid": s.get("sid"), "agent": agent, "seat_role": role, "why": "the program is postponed"})
+                continue
+            if agent is None:
+                notes.append(f"{name}: session {s.get('sid')} has no agent to compare")
+                continue
+            kind = SEAT_KINDS.get(role)
+            allowed = set(alloc[kind]) if kind in alloc else every
+            if agent not in allowed:
+                off.append({"sid": s.get("sid"), "agent": agent, "seat_role": role,
+                            "why": f"allocated {', '.join(sorted(allowed)) or 'nothing'}"
+                                   + (f" as {kind}" if kind in alloc else "")})
+        status = ("off-allocation" if off else "postponed" if level == "postponed"
+                  else "launching as allocated" if judged else "allocated; nothing launched since")
+        rows.append({"id": pid, "name": name, "level": level, "status": status, "running": len(mine),
+                     "from_before": len(mine) - len(judged), "off_allocation": off})
+    strays = {}
+    for s in sessions:
+        if s.get("program") not in named and since_allocation(s):
+            strays.setdefault(s.get("program"), []).append(s)
+    for pid in sorted(strays, key=str):
+        rows.append({"id": pid, "name": pid, "level": None, "status": "not in the allocation",
+                     "running": len(strays[pid]), "from_before": 0,
+                     "off_allocation": [{"sid": s.get("sid"), "agent": _session_agent(s), "seat_role": _session_role(s),
+                                         "why": "its program is not in the allocation"} for s in strays[pid]]})
+    return rows, notes
+
+
+def _burn(window: dict | None) -> tuple:
+    """(one-hour burn, line) from a reading's pace, or Nones when unmeasured, estimated or measured too briefly."""
+    pace = (window or {}).get("pace") or {}
+    h1 = (pace.get("burn_per_hour") or {}).get("h1") or {}
+    line = pace.get("line_per_hour")
+    if pace.get("estimated") or not _is_num(h1.get("rate")) or not _is_num(line) or (h1.get("measured_over_hours") or 0) < 0.75:
+        return None, line if _is_num(line) else None
+    return float(h1["rate"]), float(line)
+
+
+# @beacon[
+#   id=oc-allocator@check_allocation,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=allocator check: re-projects the allocation in force (a problem file whose current is the chosen scenario) against fresh meters, rates and running sessions with no model call; one row per pool (cold, on line, hot, dry; hot also when the last hour burned over twice both its line and what the plan and running sessions explain), per program (as allocated, or which session is off-allocation) and per clock event in the next hour (peak, reset, banked reset expiring); any reason makes the status look (exit 10).,
+# ]
+def check_allocation(allocation: dict, inputs: dict, *, window: float = DEFAULT_EVENT_WINDOW,
+                     remaining_hours: float = DEFAULT_REMAINING_HOURS, agents: Agents | None = None,
+                     families: dict | None = None, ledger: dict | None = None) -> dict:
+    """Re-project ``allocation['current']`` on fresh inputs and say whether the allocator needs to look."""
+    agents = agents or Agents()
+    families = provider_families() if families is None else families
+    current = allocation.get("current") if isinstance(allocation, dict) else None
+    if not isinstance(current, dict) or not isinstance(current.get("programs"), list):
+        raise InputError("the allocation file has no current: the scenario in force, with its programs")
+    programs = _in_force(current)
+    applies_from = None
+    if current.get("applies_from") is not None:
+        try:
+            applies_from = _when(current["applies_from"], "current.applies_from").timestamp()
+        except ProblemError as exc:
+            raise InputError(str(exc)) from None
+    planned = {pid for pid, _n, level, _r, _o in programs if level != "postponed"}
+    known = {pid for pid, *_ in programs} | {p.get("id") for p in allocation.get("programs") or [] if isinstance(p, dict)}
+    problem, ctx = make_pools(inputs, merge=allocation, planned=planned, known=known,
+                              remaining_hours=remaining_hours, agents=agents, families=families, ledger=ledger)
+    try:
+        now_dt, horizon, aim, pools, _paced, groups = _pool_side(problem, families)
+        rates = _validate_rates(problem, agents)
+    except ProblemError as exc:
+        raise InputError(f"the re-projected problem: {exc}") from None
+    model = Model(problem, now_dt, horizon, aim, pools, groups, [], [], {}, (), False, [], None, [], [], [], rates)
+    loads, missing = _project(model, agents, programs)
+    now = ctx["now"]
+    reasons, notes = [], list(ctx["notes"])
+    allocated = {p.get("id"): p.get("state") for p in current.get("pools") or [] if isinstance(p, dict)}
+    pool_rows = []
+    by_id = {p.id: p for p in pools}
+    for row in _pools_out(model, loads, set()):
+        p, meter = by_id[row["id"]], ctx["meters"].get(row["id"]) or {}
+        tail = ctx["tails"].get(row["id"]) or {}
+        state, why = row["state"], None
+        out = {"id": p.id, "group": p.group, "unit": p.unit, "state": state}
+        if p.limit is not None:
+            proj = row["projected_at_reset"]
+            planned_hour = row["spend_in_horizon"]["mid"] / horizon
+            burn, line = _burn(meter.get("window"))
+            explained = planned_hour + tail.get("now", 0.0)
+            out.update({"used": p.used, "limit": p.limit, "resets_at": _iso(p.reset.timestamp()),
+                        "projected_at_reset": proj, "planned_per_hour": _sig(planned_hour),
+                        "running_per_hour": _sig(tail.get("now", 0.0)), "tail_per_hour": _sig(p.tail),
+                        "line_per_hour": line, "burn_per_hour": burn})
+            if p.used >= aim["hard"] * p.limit:
+                state, why = "dry", f"{_sig(100.0 * p.used / p.limit)}% used, at its {100 * aim['hard']:.0f}% hard cap"
+            elif proj["mid"] > 100.0 * aim["hard"]:
+                state, why = "hot", f"lands {proj['mid']}% at its reset ({_hm(p.reset.timestamp())})"
+            elif burn is not None and line is not None and burn > 2.0 * max(line, explained):
+                state, why = "hot", (f"burned {_sig(burn, 3)}/h in the last hour: over twice its line "
+                                     f"({_sig(line, 3)}/h) and what the plan and running sessions explain "
+                                     f"({_sig(explained, 3)}/h)")
+            elif state == "cold":
+                why = f"lands {proj['mid']}% at its reset"
+            elif state == "on line":
+                why = f"lands {proj['mid']}% at its reset"
+        else:
+            out.update({"budget": p.budget, "budget_used": row.get("budget_used"),
+                        "running_per_hour": _sig(tail.get("now", 0.0))})
+        if meter.get("stale"):
+            out["stale"] = meter["stale"]
+        out["state"], out["allocated_state"] = state, allocated.get(p.id)
+        if why:
+            out["why"] = why
+        pool_rows.append(out)
+        if state in ("hot", "dry") or (out["allocated_state"] and state != out["allocated_state"]
+                                       and state != "pay as you go"):
+            was = f" (allocated: {out['allocated_state']})" if out["allocated_state"] else ""
+            reasons.append({"key": f"pool:{p.id}:{state}", "text": f"pool {p.id} is {state}{was}: {why or state}"})
+    for agent, kind, name in missing:
+        reasons.append({"key": f"rate-missing:{agent}:{kind}",
+                        "text": f"{name} {kind}: no rate for {agent}, so its spend is not projected (add a hand rate "
+                                "to the allocation file's rates)"})
+    program_rows, compliance_notes = _compliance(programs, inputs.get("running"), applies_from)
+    notes.extend(compliance_notes)
+    for row in program_rows:
+        for s in row["off_allocation"]:
+            reasons.append({"key": f"program:{row['id']}:off-allocation:{s['sid']}",
+                            "text": f"{row['name']}: {s['sid']} runs {s['agent']} ({s['seat_role'] or 'role unknown'})"
+                                    f", off-allocation: {s['why']}"})
+    events = []
+    end = now + window * 3600.0
+    seats = {g.name: loads["seats"][g.index] for g in groups}
+    for pid in sorted(ctx["meters"]):
+        meter = ctx["meters"][pid]
+        acc, group = meter["reading"], meter["group"]
+        peak = acc.get("peak") if isinstance(acc.get("peak"), dict) else None
+        found = []
+        if peak:
+            if peak.get("now") and _is_num(peak.get("next_end")) and now < peak["next_end"] <= end:
+                found.append(("peak_end", peak["next_end"], f"{pid} peak ends {_hm(peak['next_end'])}",
+                              seats.get(group, 0) > 0))
+            if not peak.get("now") and _is_num(peak.get("next_start")) and now < peak["next_start"] <= end:
+                found.append(("peak_start", peak["next_start"],
+                              f"{pid} peak starts {_hm(peak['next_start'])} (×{peak.get('multiplier')})",
+                              seats.get(group, 0) > 0))
+        if pid in by_id and by_id[pid].reset is not None and now < by_id[pid].reset.timestamp() <= end:
+            at = by_id[pid].reset.timestamp()
+            found.append(("reset", at, f"{pid} resets {_hm(at)}", True))
+        for banked in acc.get("banked_resets") or []:
+            if isinstance(banked, dict) and _is_num(banked.get("expires_at")) and now < banked["expires_at"] <= end \
+                    and banked.get("usable_now") is not False:
+                found.append(("banked_expiry", banked["expires_at"],
+                              f"{pid}: a banked reset expires {_hm(banked['expires_at'])} ({banked.get('title') or 'reset'})",
+                              True))
+        for kind, at, text, trips in found:
+            minutes = max(0, int(round((at - now) / 60.0)))
+            event = {"kind": kind, "pool": pid, "at": _iso(at), "in_minutes": minutes, "text": f"{text}, in {minutes} min",
+                     "trips": trips}
+            events.append(event)
+            if trips:
+                reasons.append({"key": f"event:{kind}:{pid}:{_iso(at)}", "text": event["text"]})
+    events.sort(key=lambda e: (e["at"], e["pool"], e["kind"]))
+    status = "look" if reasons else "quiet"
+    return {"schema": CHECK_SCHEMA, "now": _iso(now), "status": status,
+            "exit": EXIT_LOOK if reasons else EXIT_QUIET,
+            "allocation": {"name": current.get("name"), "applies_from": current.get("applies_from")},
+            "reasons": reasons, "pools": pool_rows, "programs": program_rows, "events": events,
+            "event_window_hours": window, "notes": notes, "rate_notes": ctx["rate_notes"]}
+
+
+def render_check(report: dict) -> str:
+    """The check as text: a line per pool, per program and per clock event, then the reasons (or nothing to do)."""
+    alloc = report.get("allocation") or {}
+    head = f"oc.sh allocator check · {report['now']} · allocation {alloc.get('name') or '(unnamed)'}"
+    if alloc.get("applies_from"):
+        head += f", applies from {alloc['applies_from']}"
+    lines = [head, "pools"]
+    width = max((len(p["id"]) for p in report["pools"]), default=8)
+    for p in report["pools"]:
+        if "projected_at_reset" in p:
+            proj = p["projected_at_reset"]
+            text = (f"lands {proj['mid']}% ({proj['low']}–{proj['high']}) at its reset {p['resets_at'][5:16]}Z · "
+                    f"planned {p['planned_per_hour']}/h · running {p['running_per_hour']}/h")
+            if p.get("burn_per_hour") is not None:
+                text += f" · burn {_sig(p['burn_per_hour'], 3)}/h"
+            if p.get("line_per_hour") is not None:
+                text += f" · line {_sig(p['line_per_hour'], 3)}/h"
+        else:
+            text = f"budget ${p.get('budget')} · running {p['running_per_hour']}/h"
+        if p.get("allocated_state") and p["allocated_state"] != p["state"]:
+            text += f" · allocated: {p['allocated_state']}"
+        if p.get("stale"):
+            text += f" · {p['stale']}"
+        lines.append(f"  {p['id']:<{width}}  {p['state']:<12} {text}")
+    lines.append("programs")
+    width = max((len(str(p["name"])) for p in report["programs"]), default=8)
+    for p in report["programs"]:
+        text = p["status"]
+        if p["running"]:
+            text += f" · {p['running']} running" + (f" ({p['from_before']} from before the allocation)"
+                                                    if p["from_before"] else "")
+        for s in p["off_allocation"]:
+            text += f" · {s['sid']} {s['agent']} ({s['seat_role'] or '?'}): {s['why']}"
+        lines.append(f"  {str(p['name']):<{width}}  {str(p['level'] or '—'):<10} {text}")
+    hours = report.get("event_window_hours", DEFAULT_EVENT_WINDOW)
+    lines.append(f"clock events, next {hours:g} h" + ("" if report["events"] else ": none"))
+    for e in report["events"]:
+        lines.append(f"  {e['text']}" + ("" if e["trips"] else " (no seats planned there)"))
+    for note in report.get("notes") or []:
+        lines.append(f"note: {note}")
+    if report["reasons"]:
+        lines.append(f"look: {len(report['reasons'])} reason(s)")
+        lines.extend(f"  - {r['text']}" for r in report["reasons"])
+    else:
+        lines.append("quiet: nothing to do")
+    return "\n".join(lines) + "\n"
+
+
 # ----------------------------------------------------------------------------------------------- command line
 
 def _solve_command(args: argparse.Namespace) -> int:
@@ -1796,12 +2720,92 @@ def _solve_command(args: argparse.Namespace) -> int:
     return EXIT[solution["status"]]
 
 
+def _inputs(args: argparse.Namespace) -> dict:
+    return read_inputs(usage=args.usage, rates=args.rates, running=args.running, since=args.since)
+
+
+def _pools_command(args: argparse.Namespace) -> int:
+    try:
+        merge = _load_json(args.merge, "--merge") if args.merge else None
+        if merge is not None and not isinstance(merge, dict):
+            raise InputError(f"--merge {args.merge}: not a problem object")
+        problem, ctx = make_pools(_inputs(args), horizon=args.horizon, merge=merge,
+                                  remaining_hours=args.remaining_hours, speed=not args.no_speed,
+                                  agents=Agents(args.agents_dir))
+    except InputError as exc:
+        print(f"oc.sh allocator pools: {exc}", file=sys.stderr)
+        return EXIT_UNREADABLE
+    text = json.dumps(problem, indent=2, ensure_ascii=False) + "\n"
+    summary = (f"{len(problem['pools'])} pools, {len(problem['rates'])} rates ({ctx['kept']} kept by hand), "
+               f"{sum(1 for p in problem['pools'] if p.get('tail_per_hour'))} with a tail")
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"{summary} → {args.out}")
+        for note in ctx["notes"] + ctx["rate_notes"]:
+            print(f"note: {note}")
+    else:
+        sys.stdout.write(text)
+        for note in ctx["notes"] + ctx["rate_notes"]:
+            print(f"note: {note}", file=sys.stderr)
+    return 0
+
+
+def _check_command(args: argparse.Namespace) -> int:
+    try:
+        allocation = _load_json(args.allocation, "--allocation")
+        report = check_allocation(allocation, _inputs(args), window=args.window,
+                                  remaining_hours=args.remaining_hours, agents=Agents(args.agents_dir))
+    except InputError as exc:
+        if args.json:
+            print(json.dumps({"schema": CHECK_SCHEMA, "status": "unreadable", "exit": EXIT_UNREADABLE,
+                              "error": str(exc)}, ensure_ascii=False))
+        print(f"oc.sh allocator check: {exc}", file=sys.stderr)
+        return EXIT_UNREADABLE
+    sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.json else render_check(report))
+    return report["exit"]
+
+
+def _read_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--since", default=DEFAULT_RATES_SINCE,
+                        help=f"the rate table's window, passed to usage_db rates (default {DEFAULT_RATES_SINCE})")
+    parser.add_argument("--remaining-hours", type=float, default=DEFAULT_REMAINING_HOURS,
+                        help="how much longer a running quick job or helper is expected to spend, for the tail "
+                             f"(default {DEFAULT_REMAINING_HOURS:g})")
+    parser.add_argument("--usage", help="read the meters from this oc.sh usage --json file instead of the command")
+    parser.add_argument("--rates", help="read the rates from this usage_db rates --json [--detail] file instead")
+    parser.add_argument("--running", help="read the running sessions from this view --running --json file instead")
+    parser.add_argument("--agents-dir", default=str(AGENTS_DIR),
+                        help="where the agent files are (default: this repository's agents/agent)")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="oc.sh allocator",
-        description="The seat allocator's deterministic fit (design page 2, [ap:F2VZM6]).",
-        epilog="Exit codes: 0 solved, 3 no_solution, 4 too_complex, 2 a malformed problem (the message names the field).")
+        description="The seat allocator's deterministic fit and its meters (design page 2, [ap:F2VZM6]).",
+        epilog="Exit codes: solve 0 solved, 3 no_solution, 4 too_complex, 2 a malformed problem (the message names the "
+               "field); pools 0 written, 2 inputs unreadable; check 0 nothing to do, 10 look (reasons on stdout), "
+               "2 inputs unreadable.")
     verbs = parser.add_subparsers(dest="verb", required=True)
+    pools_parser = verbs.add_parser(
+        "pools", help="write the pools and rates half of a problem from the meters, the rate table and the running "
+                      "sessions")
+    pools_parser.add_argument("--horizon", type=float, help="horizon_hours (default: the merged file's, else 24)")
+    pools_parser.add_argument("--merge", help="a problem file whose programs, couplings, weights, current, pool policy "
+                                              "(budget, max_seats, monthly_price) and hand rates to keep: the output is "
+                                              "then a whole problem")
+    pools_parser.add_argument("--out", help="write the JSON here instead of printing it")
+    pools_parser.add_argument("--no-speed", action="store_true",
+                              help="write no speed (every agent 1.0) instead of usage_db's relative tokens a second")
+    _read_options(pools_parser)
+    check_parser = verbs.add_parser(
+        "check", help="re-project the allocation in force against fresh meters and running sessions (no model call)")
+    check_parser.add_argument("--allocation", required=True,
+                              help="a problem file whose current is the scenario in force (current.applies_from: "
+                                   "when it was sent)")
+    check_parser.add_argument("--json", action="store_true", help="print the seat-allocation-check/1 JSON")
+    check_parser.add_argument("--window", type=float, default=DEFAULT_EVENT_WINDOW,
+                              help=f"hours ahead for clock events (default {DEFAULT_EVENT_WINDOW:g})")
+    _read_options(check_parser)
     solve_parser = verbs.add_parser("solve", help="fit one seat-allocation-problem/1 file and print its solution")
     solve_parser.add_argument("--file", required=True, help="the seat-allocation-problem/1 JSON file")
     solve_parser.add_argument("--scenarios", type=int, default=3,
@@ -1816,6 +2820,14 @@ def main(argv: list[str] | None = None) -> int:
     solve_parser.add_argument("--agents-dir", default=str(AGENTS_DIR),
                               help="where the agent files are (default: this repository's agents/agent)")
     args = parser.parse_args(argv)
+    if args.verb == "pools":
+        if (args.horizon is not None and args.horizon <= 0) or args.remaining_hours < 0:
+            parser.error("--horizon must be above 0 and --remaining-hours at least 0")
+        return _pools_command(args)
+    if args.verb == "check":
+        if args.window <= 0 or args.remaining_hours < 0:
+            parser.error("--window must be above 0 and --remaining-hours at least 0")
+        return _check_command(args)
     if args.scenarios < 1 or args.node_limit < 1 or args.time_limit <= 0:
         parser.error("--scenarios and --node-limit must be at least 1, --time-limit above 0")
     return _solve_command(args)

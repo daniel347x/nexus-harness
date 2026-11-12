@@ -251,7 +251,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, sample, report, pace, speed report, agent/seat/context-band rates, phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, sample, report, pace, speed report, agent/seat/context-band rates (--json the solver list; --json --detail the whole report with seat hours, for allocator pools), phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -271,6 +271,10 @@ def main(argv=None):
             command.add_argument("--until", help="exclusive ISO timestamp with timezone; default now")
         if name in ("build", "report"):
             command.add_argument("--program", help="program AP handle; build keeps the shared source ledger complete and report filters it")
+        if name == "rates":
+            command.add_argument("--detail", action="store_true",
+                                 help="with --json: the whole usage-db-rates/1 report (rows with sessions and seat "
+                                      "hours, the solver list, coverage), which oc.sh allocator pools reads")
         if name == "pace":
             command.add_argument("--aim", type=float, default=85.0,
                                  help="the percent of each allotment the window should land on (default 85)")
@@ -379,8 +383,8 @@ def main(argv=None):
                     print(json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.json else render_speed(report), end="")
                 else:
                     rate_report = make_rates(db, since, until)
-                    text = (json.dumps(rate_report["rates"], indent=2, ensure_ascii=False) + "\n" if args.json
-                            else render_rates(rate_report))
+                    text = (json.dumps(rate_report if args.detail else rate_report["rates"], indent=2,
+                                       ensure_ascii=False) + "\n" if args.json else render_rates(rate_report))
                     print(text, end="")
                 return 0
             until = stamp(args.until, now) if args.until else now
