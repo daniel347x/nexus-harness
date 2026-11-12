@@ -11,17 +11,23 @@
            Conductor asks the Manager with `oc.sh steer --manager --asks`). The question opens with who asks, from
            the asker's own session (oc_managers.caller_identity): a Manager, or no session id, `Dan's question
            (relayed by Manager-Session-NNN).`; anyone else `Question from ‹sender› (not Dan).` (a worker asking its
-           Conductor: `Question from worker on [ap:S] (not Dan).`). Both ask for the answer in the first reply text.
+           Conductor: `Question from worker on [ap:S] (not Dan).`). Both ask for the whole answer in the first reply text.
   send     ONCE, never resent, never an interrupt. Claude goes through the steer path's host gate (oc_steer.claude_gate):
            idle, or its process ended → oc_claude.follow_up (resume, quota, stale inputs; a context target is reported,
            never a refusal); its own turn closed while background tasks run (a Conductor in its wait) →
            oc_steer.claude_send; mid-turn → oc_claude.steer, read at its next tool step. OpenCode: oc_prompt (steer
            delivery: taken at its next step boundary) and confirm_prompt.
-  answer   the waiter rule: own turn → the result on the question's receipt (Claude) or the reply after it (OpenCode);
-           mid-turn → the first reply after delivery. Claude mid-turn: the first assistant text in its transcript after
-           the receipt's delivered_at. OpenCode: the first assistant message with text after the question's msg_ whose
-           model output has finished (time.streamed, else completed: never after the agent's next command), whole;
-           an answer fused with the job's end comes whole.
+  answer   the waiter rule: own turn (the agent was idle, or waiting on background tasks with its turn closed, so the
+           question starts a turn of its own) → EVERY reply text it wrote in that turn, oldest first, the last one
+           marked as the final reply (an answer written beside a tool call, then a short closing line, comes whole).
+           Claude: the transcript's assistant texts after the question's own message (its id is the receipt's
+           message_uuid) up to the receipt's result, else the result alone; OpenCode: once the turn has closed, or the
+           next prompt has arrived. Mid-turn (a steer into its running job) → the first reply after delivery, since
+           what follows it is the job: Claude, the first assistant text in its transcript after the receipt's
+           delivered_at; OpenCode, the first assistant message with text after the question's msg_ whose model output
+           has finished (time.streamed, else completed: never after the agent's next command), whole; an answer fused
+           with the job's end comes whole. A re-wait on OpenCode takes the turn from the ledger's state at send (no
+           ledger: the first reply); a re-wait from History reads the first reply.
   print    the moment the question is sent, one flushed line: `📨 sent`, its receipt (msg_ id) and the exact
            `--wait-on` re-attach command. When the answer lands: one header line (who answered, its state, how long it
            took), the answer whole, one footer line. Above SPILL_BYTES the answer goes to a file under oc-scratch/ and
@@ -73,8 +79,8 @@ POLL = 2.0
 LEDGER_DAYS = 30       # how long a sent question's ledger entry is kept for a later --wait-on
 DOCK_WAIT = 20.0       # seconds the cache-only session-Dock lookup may take before the Q&A goes without it
 RECENT = 40           # OpenCode messages read per look; the whole history only when the question lies further back
-ANSWER = ("A question only: answer it here, in chat, in a few sentences. Your first reply text is read as the whole "
-          "answer, so look up what you need before you write. Then carry on exactly as before; it changes nothing in "
+ANSWER = ("A question only: answer it here, in chat, in a few sentences. Put your whole answer in your first reply "
+          "text, so look up what you need before you write. Then carry on exactly as before; it changes nothing in "
           "your job.")
 WORDING = "Dan's question (relayed by {by}). " + ANSWER
 WORDING_FROM = "Question from {sender} (not Dan). " + ANSWER
@@ -191,9 +197,9 @@ def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.mon
 #   id=oc_ask@claude_answer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The waiter rule on Claude, one look at the question's receipt: own turn → its result; mid-turn (a steer) → the first assistant text in the transcript after the receipt's delivered_at, since that turn's own result is the job's end. Ended without a reply → attention; never resends.,
+#   comment=The waiter rule on Claude, one look at the question's receipt: own turn → every reply text of that turn (turn_answer: the transcript's texts after the question's own message, up to the receipt's result, the result last; the result alone when the transcript holds nothing more); mid-turn (a steer) → the first assistant text in the transcript after the receipt's delivered_at, since that turn's own result is the job's end. Ended without a reply → attention; never resends.,
 # ]
-def claude_answer(receipt: dict, read_messages) -> tuple[str, str] | None:
+def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple[str, str] | None:
     """One look → ("answered", text) · ("ended" | "attention", why) · None (not yet)."""
     status = receipt.get("status")
     if receipt.get("kind") == "steer" and receipt.get("delivered"):
@@ -213,7 +219,47 @@ def claude_answer(receipt: dict, read_messages) -> tuple[str, str] | None:
     if result.get("is_error") or result.get("terminal_error"):
         return "attention", (f"its turn ended on an error ({result.get('terminal_reason') or result.get('subtype')})"
                              + (f": {text[:300]}" if text else ""))
-    return ("answered", text) if text else ("attention", "its turn ended with no text in chat")
+    answer = turn_answer(read_messages, mid or receipt.get("message_uuid"), text)
+    return ("answered", answer) if answer else ("attention", "its turn ended with no text in chat")
+
+
+def turn_texts(messages: list[dict], mid: str | None) -> list[str]:
+    """Every assistant reply text after the question's own message (by id), oldest first, up to the next prompt or
+    steer (`user`): the agent's whole turn on it. Thinking and tool output are not text. [] if the question is not
+    there (yet)."""
+    start = next((n for n, m in enumerate(messages) if mid and m.get("id") == mid), None)
+    if start is None:
+        return []
+    texts = []
+    for m in messages[start + 1:]:
+        if msg_type(m) == "user":
+            break
+        if msg_type(m) == "assistant" and msg_text(m).strip():
+            texts.append(msg_text(m).strip())
+    return texts
+
+
+def combined(texts: list[str]) -> str:
+    """An own-turn answer as one text: a single reply as it is; several oldest first, the earlier ones marked as
+    written along the way and the last as the final reply."""
+    texts = [t.strip() for t in texts if t and t.strip()]
+    if len(texts) <= 1:
+        return texts[0] if texts else ""
+    return ("*Written along the way:*\n\n" + "\n\n".join(texts[:-1]) + "\n\n---\n\n*Final reply:*\n\n" + texts[-1])
+
+
+def turn_answer(read_messages, mid: str | None, final: str) -> str:
+    """A Claude own-turn answer: the transcript's reply texts of the question's turn, cut at the receipt's result
+    (`final`, the turn's last text), with the result last. The transcript may trail the receipt (the result is
+    appended) or be unreadable (the result alone): it adds to the result, never replaces it."""
+    try:
+        texts = turn_texts(read_messages(), mid) if mid else []
+    except Exception:  # noqa: BLE001 - the transcript only completes the answer; the result stands without it
+        texts = []
+    keys = [t.strip() for t in texts]
+    if final and final in keys:
+        texts = texts[:len(keys) - 1 - keys[::-1].index(final)]   # the texts before the result
+    return combined(texts + ([final] if final else []))
 
 
 def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic, sleep=time.sleep,
@@ -226,7 +272,7 @@ def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monoton
         gap, got = None, None
         try:
             receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=False) or {}
-            got = claude_answer(receipt, read_messages)
+            got = claude_answer(receipt, read_messages, mid)
         except (SeatError, RuntimeError, OSError) as e:
             gap = str(e).splitlines()[0][:200]
         if got and got[0] == "ended":   # the transcript may trail the receipt by a moment: look once more
@@ -350,9 +396,11 @@ def opencode_after(sid: str, mid: str) -> tuple[list[dict] | None, list[dict]]:
 
 
 def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
-                  sleep=time.sleep) -> tuple[str, str, dict | None]:
+                  sleep=time.sleep, whole_turn: bool = False) -> tuple[str, str, dict | None]:
     """Read the history after the question until it holds the answer, or the deadline → (verdict, text or why, the
-    answer message). Pending at the deadline is reported as a possible stall: never resent, never interrupted."""
+    answer message). Mid-turn (default): the first finished reply (opencode_answer). whole_turn (the agent was idle,
+    so the question started its own turn): every reply text of that turn, combined, once the turn has closed or the
+    next prompt has arrived. Pending at the deadline is reported as a possible stall: never resent, never interrupted."""
     ended, recent, after = 0, [], None
     while True:
         gap = None
@@ -362,18 +410,25 @@ def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
             raise
         except Exception as e:  # noqa: BLE001 - the server is restarting or unreachable: look again
             gap = str(e)[:200]
+        reply = []
         if after is not None and not gap:
-            answer = opencode_answer(after)
-            if answer:
-                return "answered", msg_text(answer).strip(), answer
+            cut = next((n for n, m in enumerate(after) if msg_type(m) == "user"), None) if whole_turn else None
+            reply = after if cut is None else after[:cut]
+            if not whole_turn:
+                answer = opencode_answer(after)
+                if answer:
+                    return "answered", msg_text(answer).strip(), answer
             last = after[-1] if after else None
-            closed = bool(last and (msg_type(last) == "idle"    # OpenCode's end-of-turn marker
-                                    or msg_type(last) == "assistant"
-                                    and ((last.get("time") or {}).get("completed") or msg_error(last))))
+            closed = cut is None and bool(last and (msg_type(last) == "idle"    # OpenCode's end-of-turn marker
+                                                    or msg_type(last) == "assistant"
+                                                    and ((last.get("time") or {}).get("completed") or msg_error(last))))
             ok, status = oc_status() if closed else (False, {})
             ended = ended + 1 if closed and ok and sid not in status else 0
-            if ended >= 2:
-                error = next((msg_error(m) for m in reversed(after) if msg_error(m)), "")
+            if cut is not None or ended >= 2:   # the question's turn is over
+                said = [m for m in reply if msg_type(m) == "assistant" and msg_text(m).strip()]
+                if whole_turn and said:
+                    return "answered", combined([msg_text(m) for m in said]), said[-1]
+                error = next((msg_error(m) for m in reversed(reply) if msg_error(m)), "")
                 return "attention", ("its turn ended with no reply in chat" + (f" ({error[:200]})" if error else "")), None
         if clock() >= deadline:
             if gap:
@@ -383,6 +438,8 @@ def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
                 at = newest.get("completed") or newest.get("created")
                 since = time.strftime("%H:%M:%S", time.localtime(at / 1000)) if at else "?"
                 return "not yet", f"pending in its inbox, no step boundary since {since}", None
+            if whole_turn and any(msg_type(m) == "assistant" and msg_text(m).strip() for m in reply):
+                return "not yet", "replying; its turn on the question is still running", None
             return "not yet", "delivered; no reply in chat yet", None
         sleep(POLL)
 
@@ -601,7 +658,7 @@ def unanswered_qa(entry: dict, sid: str, why: str) -> bool:
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender and existing waiter rule, live-copy refusal before send, and a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), then the 💬 Q&A written as waiting (open_qa, plus a Manager's pointer in its session Dock when the target is in a program); whoever collects the answer, this call or a later --wait-on through the ledger, fills that Q&A in. Every answer and Q&A names its copy; the whole-answer spill is unchanged. Exit 0/2/4/5, never restore or resend.,
+#   comment=One question sent once with the true sender and the waiter rule (own turn: every reply text of that turn, the final one last; mid-turn: the first reply), live-copy refusal before send, and a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), then the 💬 Q&A written as waiting (open_qa, plus a Manager's pointer in its session Dock when the target is in a program); whoever collects the answer, this call or a later --wait-on through the ledger, fills that Q&A in. Every answer and Q&A names its copy; the whole-answer spill is unchanged. Exit 0/2/4/5, never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -669,12 +726,13 @@ def ask(a: argparse.Namespace) -> int:
                 answer_msg = None
             else:
                 question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
-                verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
+                own = (ledger_read(sid, mid) or {}).get("state") == "idle"   # its own turn, by the state at send
+                verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, whole_turn=own)
         else:
             mid, state, session = send_opencode(sid, compose(question, asking))
             md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
             sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"))
-            verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
+            verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, whole_turn=state == "idle")
         who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
                                               (session.get("title") or "")[:60]) if bit)
         socket = named_socket or oc_steer.seat_socket(session)

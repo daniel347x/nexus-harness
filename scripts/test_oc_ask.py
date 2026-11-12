@@ -1,6 +1,7 @@
 """oc_ask (`oc.sh ask`), offline: a scripted Claude host record and receipts, OpenCode's calls patched. Covers the waiter
-rule (own turn → the receipt's result; mid-turn → the first reply after delivered_at, not the turn's job-end result;
-OpenCode → the first completed assistant message with text after the question's msg_, fused with the job's end), a
+rule (own turn → every reply text of that turn, the receipt's result last, on both backends; mid-turn → the first reply
+after delivered_at, not the turn's job-end result; OpenCode mid-turn → the first completed assistant message with text
+after the question's msg_, fused with the job's end), a
 not-yet that re-waits on the same receipt without resending, a Manager refused on both backends, the large-answer
 spill, resolving a socket and a program root, and the 💬 Q&A: the `📨 sent` line, written as waiting at send and filled
 in by whoever collects the answer, its homes (asker's socket, a fork's Result, the target's socket, Working notes, the
@@ -178,7 +179,7 @@ def test_both_heads_ask_for_the_answer_first_and_read_back_whole():
     assert dan.startswith("Dan's question (relayed by Manager-Session-") or dan.startswith("Dan's question (relayed by the")
     assert mine.startswith("Question from worker on [ap:ASKER1] (not Dan). A question only: answer it here")
     for message in (dan, mine):
-        assert "Your first reply text is read as the whole answer" in message.split("\n\n")[0]
+        assert "Put your whole answer in your first reply text" in message.split("\n\n")[0]
         assert oc_ask.question_of(message) == "what is 17 times 23?"
     assert oc_ask.question_of("Question from nobody, really") == "Question from nobody, really"
 
@@ -367,3 +368,93 @@ def test_no_reply_marks_the_waiting_qa(claude, capsys):
     assert code == 4 and "Its 💬 Q&A [ap:QA0001] says so." in out
     handle, body = claude.edits[-1]
     assert handle == "[ap:QA0001]" and "⚠️ No answer: the question's receipt is cancelled" in body
+
+
+# ------------------------------------------------------------------ an own-turn answer: every reply text of that turn
+
+def say_with_tool(ms, text, mid="r"):
+    return {"id": mid, "type": "assistant", "time": {"created": ms},
+            "content": [{"type": "text", "text": text}, {"type": "tool", "name": "Bash", "state": {"status": "completed"}}]}
+
+
+def test_own_turn_answer_keeps_a_long_reply_written_beside_a_tool_call_then_the_short_final(claude, capsys):
+    """Dan's case: the meaningful reply sits beside a last check's tool call; the turn's result is one closing line."""
+    claude.receipts["m1"] = done("Checked: all good.")
+    claude.transcript = [{"id": "m0", "type": "user", "text": "an earlier job"},
+                         say_with_tool(10, "Earlier job text, before the question.", "r0"),
+                         {"id": "m1", "type": "user", "text": oc_ask.compose("what is 17 times 23?")},
+                         {"id": "r1", "type": "assistant", "time": {"created": 20},
+                          "content": [{"type": "reasoning", "text": "thinking, never part of the answer"}]},
+                         say_with_tool(21, "## The answer\n\n17 × 23 = 391, because 17 × 20 + 17 × 3.", "r2"),
+                         {"id": "r3", "type": "assistant", "time": {"created": 22},
+                          "content": [{"type": "text", "text": "Checked: all good."}]}]
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and "17 × 23 = 391, because" in out and "Checked: all good." in out
+    assert out.index("*Written along the way:*") < out.index("17 × 23 = 391") < out.index("*Final reply:*") \
+        < out.index("Checked: all good.")
+    assert "Earlier job text" not in out and "thinking, never" not in out
+    handle, body = claude.edits[-1]   # the Q&A carries the whole turn too
+    assert handle == "[ap:QA0001]" and "17 × 23 = 391, because" in body and "*Final reply:*" in body
+
+
+def test_own_turn_answer_is_the_result_alone_when_it_is_the_only_text_or_the_transcript_trails(claude, capsys):
+    claude.receipts["m1"] = done("17 × 23 = 391.")
+    claude.transcript = [{"id": "m1", "type": "user", "text": "q"},
+                         {"id": "r1", "type": "assistant", "time": {"created": 2},
+                          "content": [{"type": "text", "text": "17 × 23 = 391."}]}]
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 0 and "17 × 23 = 391." in out and "Final reply" not in out
+    claude.transcript = [{"id": "m1", "type": "user", "text": "q"}, say_with_tool(2, "Looking it up first.")]
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")   # the result not written there yet
+    assert code == 0 and out.index("Looking it up first.") < out.index("*Final reply:*") < out.index("17 × 23 = 391.")
+
+
+def test_own_turn_text_after_the_next_prompt_is_never_part_of_the_answer():
+    messages = [{"id": "q", "type": "user", "text": "q"}, say_with_tool(1, "A."),
+                {"id": "q2", "type": "user", "text": "the next prompt"}, say_with_tool(3, "Not the answer.")]
+    assert oc_ask.turn_texts(messages, "q") == ["A."] and oc_ask.turn_texts(messages, "absent") == []
+    assert oc_ask.turn_answer(lambda: messages, "q", "A.") == "A."
+    assert oc_ask.turn_answer(lambda: (_ for _ in ()).throw(OSError("gone")), "q", "Final.") == "Final."
+    assert oc_ask.combined(["  one ", "", "two"]).startswith("*Written along the way:*\n\none\n\n---")
+
+
+def opencode_idle(monkeypatch, claude, history, status=None):
+    monkeypatch.setattr(oc_ask, "oc_session", lambda sid: {"id": sid, "agent": "quick-ds41-flash", "title": "probe",
+                                                           "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
+    monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, dict(status or {})))
+    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery: claude.sent.append(("prompt", delivery))
+                        or (200, {"id": "msg_Q"}))
+    monkeypatch.setattr(oc_ask, "confirm_prompt", lambda sid, mid: ("pending", "pending"))
+    monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, n: list(reversed(history)))
+
+
+def oc_say(mid, text, **t):
+    return {"id": mid, "type": "assistant", "content": [{"type": "text", "text": text}],
+            "time": {"created": 1, **t}, "tokens": {"input": 10, "cache": {"read": 31_000, "write": 0}}}
+
+
+def test_opencode_own_turn_answer_is_every_reply_once_the_turn_closes(claude, capsys, monkeypatch):
+    history = [oc_say("msg_a", "Earlier work.", completed=2), {"id": "msg_Q", "type": "user", "text": "q"},
+               oc_say("msg_b", "17 × 23 = 391, worked out in full.", streamed=2, completed=3),
+               oc_say("msg_c", "Done.", streamed=4, completed=5), {"id": "msg_i", "type": "idle"}]
+    opencode_idle(monkeypatch, claude, history)   # idle at send: the question starts its own turn
+    code, out = run(capsys, "ses_w", "--file", claude.question)
+    assert code == 0 and "was idle" in out and "Earlier work." not in out
+    assert out.index("17 × 23 = 391, worked out in full.") < out.index("*Final reply:*") < out.index("Done.")
+
+
+def test_opencode_own_turn_still_replying_at_the_deadline_is_not_yet(claude, capsys, monkeypatch):
+    history = [{"id": "msg_Q", "type": "user", "text": "q"}, oc_say("msg_b", "Part of it.", streamed=2)]
+    opencode_idle(monkeypatch, claude, history)
+    looks = iter([(True, {})])   # idle at send; from then on its turn on the question is still running
+    monkeypatch.setattr(oc_ask, "oc_status", lambda: next(looks, (True, {"ses_w": "busy"})))
+    code, out = run(capsys, "ses_w", "--file", claude.question, "--max", 0, "--no-record")
+    assert code == 2 and "replying; its turn on the question is still running" in out
+
+
+def test_opencode_own_turn_stops_at_the_next_prompt(claude, capsys, monkeypatch):
+    history = [{"id": "msg_Q", "type": "user", "text": "q"}, oc_say("msg_b", "The answer.", streamed=2),
+               {"id": "msg_N", "type": "user", "text": "the next prompt"}, oc_say("msg_c", "Next job.", streamed=4)]
+    opencode_idle(monkeypatch, claude, history)
+    code, out = run(capsys, "ses_w", "--file", claude.question, "--no-record")
+    assert code == 0 and "The answer." in out and "Next job." not in out
