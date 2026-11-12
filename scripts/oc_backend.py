@@ -74,6 +74,29 @@ DEFAULTS = {"claude_quota_seven_day": 0.97, "claude_max_seats": 5}
 THRESHOLD_ENV = {"claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
                  "claude_max_seats": "OC_CLAUDE_MAX_SEATS"}
 
+# The Claude quota guard's refusals (exit 6 quota, exit 7 seat cap), one JSON line each, for the
+# usage database's refusals table (usage_db_refusals.ingest_guard_journal). A refusal happened;
+# if the journal write fails the refusal still raises — the journal is evidence, never a gate.
+GUARD_JOURNAL = (Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
+                 / "opencode-companion" / "seat-refusals.jsonl")
+
+
+def journal_guard_refusal(reason: str, detail: str, *, role: str = None, account: dict | None = None,
+                          follow_up: bool = False, busy_seats: int = None) -> None:
+    """Append one Claude quota-guard refusal (exit 6 `quota`, exit 7 `seat_cap`) to the journal."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return  # the suite's refusal tests must not write the real journal; tests patch this function instead
+    try:
+        GUARD_JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"ts": time.time(), "kind": "claude_guard", "reason": reason, "detail": detail, "role": role,
+                 "account": (account or {}).get("label"), "follow_up": bool(follow_up)}
+        if busy_seats is not None:
+            entry["busy_seats"] = busy_seats
+        with GUARD_JOURNAL.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001 - evidence, never a gate: a failed write must not mask the refusal
+        pass
+
 # The Claude login a reading belongs to: the selector's label, its config directory (None = the default ~/.claude with
 # CLAUDE_CONFIG_DIR unset), the switch epoch and a stable identity hash of the account behind the login (never a token).
 # A published reading carries label/epoch/identity only; the config directory stays internal (the browser sends and
@@ -844,7 +867,7 @@ def start_lock(host: HostConnection, budget: float = 120.0):
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 admission on the captured account: shared OAuth extra-usage entitlement admits past weekly limits and during paid overage; current credit/spend exhaustion or disabled extra usage stops paid work. Native weekly-only follow-ups retain warning semantics and the global seat cap remains.,
+#   comment=D5 admission on the captured account: shared OAuth extra-usage entitlement admits past weekly limits and during paid overage; current credit/spend exhaustion or disabled extra usage stops paid work. Native weekly-only follow-ups retain warning semantics and the global seat cap remains. Each refusal (exit 6 quota, exit 7 seat cap) is journaled to seat-refusals.jsonl for the usage database's refusals table before it raises.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
@@ -874,17 +897,22 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     if snap.get("extra_usage_covers_limit"):
         problems = []
     elif (snap.get("using_overage") or problems) and snap.get("extra_usage_state") in ("disabled", "exhausted"):
+        journal_guard_refusal("quota", f"Max quota guard: extra usage unavailable ({snap.get('extra_usage_reason')})",
+                              role=role, account=account, follow_up=follow_up)
         raise SeatError("❌ Max quota guard: extra usage unavailable (" + str(snap.get("extra_usage_reason"))
                         + f"); no {'follow-up' if follow_up else 'new Claude seat'}. " + fallback, EXIT_QUOTA)
     if problems and follow_up:
         out(f"⚠️  {'; '.join(problems)}: a follow-up to a running seat is never refused for quota "
             "(a capacity error is continued automatically after the reset)")
     elif problems:
+        journal_guard_refusal("quota", problems[0], role=role, account=account, follow_up=follow_up)
         raise SeatError(f"❌ {problems[0]}; no new Claude seat: " + fallback, EXIT_QUOTA)
     busy = [r for r in rows if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
     cap = settings["claude_max_seats"]
     if role in SEAT_ROLES and len(busy) >= cap:
         listing = "\n".join(f"   {r.get('execution_id')} · {r.get('role')} · {r.get('socket') or '—'}" for r in busy[:8])
+        journal_guard_refusal("seat_cap", f"Claude seat cap: {len(busy)} seat(s) already busy (cap {cap})",
+                              role=role, account=account, busy_seats=len(busy))
         raise SeatError(f"❌ Claude seat cap: {len(busy)} seat(s) already busy (cap {cap}); wait for one to finish, "
                         f"or use the cast row's fallback:\n{listing}", EXIT_CAP)
     return {"quota": snap, "busy_seats": len(busy), "cap": cap}

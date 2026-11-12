@@ -29,6 +29,7 @@ import time
 from usage_db_store import DEFAULT_DB, connect, update_session_bounds
 from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_source, classify_sessions,
                               ingest_opencode, ingest_tap, ingest_billing)
+from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
 from usage_db_prices import seed_prices, price_calls
 from usage_db_report import make_report, render
 
@@ -47,7 +48,7 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Incrementally loads native OpenCode and deduplicated Claude responses (with the Claude host's call clocks) into the independent ledger, enriches GPT tiers, binds each credential-dependent call to the account its recorded credential bills, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
+#   comment=Incrementally loads native OpenCode and deduplicated Claude responses (with the Claude host's call clocks) into the independent ledger, enriches GPT tiers, binds each credential-dependent call to the account its recorded credential bills, loads every provider refusal as an event row from the proxy log, the quota guard's journal and OpenCode's error parts, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
 # ]
 def build(db, args, since, until):
     from claude_headless.call_timing import TIMING_DIR
@@ -68,6 +69,7 @@ def build(db, args, since, until):
     # OpenAI/xAI/Go/OpenRouter bill whichever credential was active at the request: only the
     # billing-identity hook's own record of that step names it. Never infer an account from now.
     receipt["billing"] = ingest_billing(db, args.billing, since, until)
+    receipt["refusals"] = ingest_refusals(db, args.proxy_log, args.guard_journal, args.opencode_db, since, until)
     receipt["phases"] = stamp_phases(db, since, until, args.opencode_db, args.host_db)
     # Single subscription routes identify their pool.
     db.execute("UPDATE calls SET billing_account='main',billing_evidence='Single Coding Plan provider route' WHERE provider IN ('zai-coding-plan','kimi-code-plan-global') AND billing_account IS NULL")
@@ -212,6 +214,10 @@ def main(argv=None):
             command.add_argument("--tap", type=Path, default=TAP)
             command.add_argument("--billing", type=Path, default=BILLING,
                                  help="billing-identity day files (the plugin's per-request credential records)")
+            command.add_argument("--proxy-log", type=Path, default=PROXY_LOG,
+                                 help="the payload proxy's request log (requests.jsonl and its rotation)")
+            command.add_argument("--guard-journal", type=Path, default=GUARD_JOURNAL,
+                                 help="oc_seat's Claude quota-guard refusal journal (seat-refusals.jsonl)")
         if name == "report":
             for option in ("role", "model", "level", "account", "provider"):
                 command.add_argument("--" + option)

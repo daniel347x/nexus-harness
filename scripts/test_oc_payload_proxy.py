@@ -319,11 +319,22 @@ def test_zai_429_kinds():
     assert k(b'{"error":{"message":"something new"}}', None) == "account_limit"
     assert k(b"", None) == "unreadable" and k(b"\x00garbage", "br") == "unreadable"
     assert k(gzip.compress(ZAI_FAIR_USE)[:30], "gzip") != "transient"                        # cut: never transient
+    # the code the request log carries beside the kind (the usage database's refusals table stores it)
+    assert proxy.zai_code_of(ZAI_WINDOW, None) == "1308" and proxy.zai_code_of(ZAI_FAIR_USE, None) == "1313"
+    assert proxy.zai_code_of(b"", None) is None and proxy.zai_code_of(b'{"error":{"message":"x"}}', None) is None
 
 
-@pytest.mark.parametrize("body,kind", [(ZAI_FAIR_USE, "fair_use"), (ZAI_WINDOW, "account_limit"),
-                                       (ZAI_WEEKLY, "account_limit"), (b"", "unreadable")])
-def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false(run_proxy, monkeypatch, body, kind):
+def test_go_code_of_names_the_typed_marker():
+    assert proxy.go_code_of(400, GO_LIMIT, None) == "GoUsageLimitError"
+    assert proxy.go_code_of(402, b"{}", None) == "GoUsageLimitError"        # a 402 is a used-up window here too
+    assert proxy.go_code_of(400, GO_CAPACITY, None) == "prefill_cap_refused"   # the gateway's own [label]
+    assert proxy.go_code_of(400, b"the cell is at capacity; retry shortly (after 5 s)", None) == "cell_at_capacity"
+    assert proxy.go_code_of(500, b"internal", None) is None
+
+
+@pytest.mark.parametrize("body,kind,code", [(ZAI_FAIR_USE, "fair_use", "1313"), (ZAI_WINDOW, "account_limit", "1308"),
+                                            (ZAI_WEEKLY, "account_limit", "1310"), (b"", "unreadable", None)])
+def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false(run_proxy, monkeypatch, body, kind, code):
     """The Fair Usage restriction (Dan's stop sign) and every used-up window, balance or plan: one upstream call, the
     body unchanged, and x-should-retry: false so OpenCode's own retry does not send it again either."""
     up = Upstream([429], retry_after="0", error_body=body, error_headers={"x-should-retry": "true"})
@@ -333,14 +344,15 @@ def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false
         monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
         monkeypatch.setattr(proxy, "log_line", records.append)
-        code, headers, got = post_zai(base)
-        assert code == 429 and len(up.calls) == 1 and got == body
+        code_status, headers, got = post_zai(base)
+        assert code_status == 429 and len(up.calls) == 1 and got == body
         assert headers.get_all("x-should-retry") == ["false"]
         assert "ses_zai" not in proxy.status_payload("ses_zai")["sessions"]
         deadline = time.time() + 5
         while not records and time.time() < deadline:
             time.sleep(0.02)
         assert records[0]["zai_429"] == kind
+        assert records[0].get("refusal_code") == code   # the body's own code, for the usage database's refusals table
     finally:
         up.close()
 
@@ -460,6 +472,7 @@ def test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false
         while not records and time.time() < deadline:
             time.sleep(0.02)
         assert records[0]["go_refusal"] == ("capacity" if status == 400 else "other")
+        assert records[0].get("refusal_code") == ("prefill_cap_refused" if status == 400 else None)
         assert records[0]["reasoning_effort"] == "max"
     finally:
         up.close()
@@ -467,13 +480,20 @@ def test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false
 
 def test_go_usage_limit_reaches_opencode_at_once_with_should_retry_false(run_proxy, monkeypatch):
     up = Upstream([429], retry_after="0", error_body=GO_LIMIT)
+    records = []
     try:
         base = run_proxy(up.origin)
         monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
+        monkeypatch.setattr(proxy, "log_line", records.append)
         code, headers, got = post_go(base, session="ses_go_limit")
         assert code == 429 and len(up.calls) == 1 and got == GO_LIMIT
         assert headers.get_all("x-should-retry") == ["false"]
         assert "ses_go_limit" not in proxy.status_payload("ses_go_limit")["sessions"]
+        deadline = time.time() + 5
+        while not records and time.time() < deadline:
+            time.sleep(0.02)
+        assert records[0]["refusal_code"] == "GoUsageLimitError"   # the typed marker, for the refusals table
     finally:
         up.close()
 

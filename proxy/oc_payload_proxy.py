@@ -79,8 +79,9 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       constantly, keep cache_ttl. A Manager request takes manager_cache_ttl first.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
-                      per-block char sizes of the LAST user message, status, latency, the forwarded User-Agent.
-                      Rotates at 20 MB.
+                      per-block char sizes of the LAST user message, status, latency, the forwarded User-Agent,
+                      and on the body-read routes (kimi, zai, go) the refusal's own code or typed marker
+                      (`refusal_code`, e.g. a Z.AI numeric code or GoUsageLimitError). Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
   raw_arguments       (off) opt-in session-selected raw function-argument event ring, off-path only;
                       docs/raw-argument-capture.md documents configuration, exact bytes and the disk bound.
@@ -315,6 +316,38 @@ ROUTE_429_KIND = {"kimi": kimi_429_kind, "zai": zai_429_kind}
 # Routes whose every error body is read (status, body, encoding); a retryable reply spent on the route's short budget
 # then passes with x-should-retry: false, so OpenCode does not start the same budget over.
 ROUTE_ERROR_KIND = {"go": go_refusal_kind}
+
+
+def zai_code_of(body: bytes, encoding: str | None) -> str | None:
+    """A Z.AI refusal body's own numeric code ('1308' …), read only to log it; None when the body gives none."""
+    codes = sorted({c for c in re.findall(r'"code"\s*:\s*"?(\d+)', _error_text(body, encoding))
+                    if len(c) == 4 and c.startswith("1")})
+    return codes[0] if codes else None
+
+
+def go_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
+    """The typed marker in an OpenCode Go refusal (its gateway keeps the upstream code as a [label]): the used-up
+    window's typed error ('GoUsageLimitError' and its typed kin) or the capacity cell's own label; None otherwise."""
+    text = _error_text(body, encoding)
+    if status == 402 or any(k in text for k in GO_LIMIT_TEXT):
+        return "GoUsageLimitError"
+    m = re.search(r"\[(prefill_cap_refused|ttft_admission_refused)\]", text)
+    if m:
+        return m.group(1)
+    if any(k in text for k in GO_CAPACITY_TEXT):
+        return "cell_at_capacity"
+    return None
+
+
+def classify_code(name: str, kind: str | None, status: int | None, body: bytes, encoding: str | None) -> str | None:
+    """The provider's own refusal code or typed marker, on the routes whose body is read, for the request log's
+    `refusal_code` field (the usage database's refusals table stores it per event)."""
+    if name == "zai":
+        return zai_code_of(body, encoding)
+    if name == "go":
+        return go_code_of(status, body, encoding)
+    return None
+
 STOP_SIGN_NOTE = {"risk_control": " (concurrent request limit: RISK CONTROL, Dan’s stop sign)",
                   "fair_use": " (Fair Usage Policy restriction 1313: RISK CONTROL, Dan’s stop sign)",
                   "gave_up": " (the route's short retry budget is spent: the seat's fallback takes over)"}
@@ -506,7 +539,7 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi and zai routes a non-transient 429 is relayed at once with x-should-retry false (ROUTE_429_KIND). On the go route every error body is read (ROUTE_ERROR_KIND): at capacity, even a 400, is retried within the route's time budget, then relayed with x-should-retry false.,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress. On the kimi and zai routes a non-transient 429 is relayed at once with x-should-retry false (ROUTE_429_KIND). On the go route every error body is read (ROUTE_ERROR_KIND): at capacity, even a 400, is retried within the route's time budget, then relayed with x-should-retry false. A read body's own code or typed marker lands in the request log's refusal_code field for the usage database's refusals table.,
 # ]
 class Relay(BaseHTTPRequestHandler):
     """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""
@@ -610,12 +643,18 @@ class Relay(BaseHTTPRequestHandler):
                     head = resp.read(KIMI_429_PEEK)
                     kind = ROUTE_429_KIND[name](head, encoding)
                     summary[f"{name}_429"] = kind
+                    refusal_code = classify_code(name, kind, code, head, encoding)
+                    if refusal_code:
+                        summary["refusal_code"] = refusal_code
                     if kind != "transient":
                         stop = kind
                 elif name in ROUTE_ERROR_KIND and code is not None and code >= 400:
                     head = resp.read(KIMI_429_PEEK)
                     kind = ROUTE_ERROR_KIND[name](code, head, encoding)
                     summary[f"{name}_refusal"] = kind
+                    refusal_code = classify_code(name, kind, code, head, encoding)
+                    if refusal_code:
+                        summary["refusal_code"] = refusal_code
                     if kind == "account_limit":
                         stop = kind
                 failed = err is not None or (stop is None and (code in retryable or kind == "capacity"))

@@ -1,7 +1,7 @@
 """Deterministic statistics and explicit, conditional seat-budget arithmetic."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
 import math
@@ -310,7 +310,7 @@ def conductor_loading(db, since, until, **filters):
 #   id=usage-db-report@make_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     where, params = where_clause(since, until, **filters)
@@ -359,6 +359,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
     phased = phase_cut(rows)
     return {"schema": "usage-db-report/2", "since": iso(since), "until": iso(until), "filters": filters,
             "by_phase": phased, "by_activity": activity_cut(rows),
+            "refusals": refusals_cut(db, since, until, **filters),
             "conductor_loading": conductor_loading(db, since, until, **filters),
             "total": aggregate(rows, (), window_hours)[0] if rows else {}, "programs": programs, "roles": role_rows,
             "pools": by_pool, "matrix": matrix, "glm_targets": targets(rows, hours, weekly_credits),
@@ -385,7 +386,9 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                         "Phase wall time is the span of that phase's calls inside each segment, including gaps between them, plus a recorded final duration. It is not CPU time. Context growth is last context minus first inside that segment-phase.",
                         "Conductor loading is input tokens for sessions with a loaded_context. The base is the first call. Loading calls and the later carry add; only the part above the base is caused by loading. Shares use this report's filters. Subscription-only input excludes provider openrouter.",
                        "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours improve them. ChatGPT and Grok calls carry an account only from the billing-identity hook's record of their own request; earlier calls stay unknown and block the intervals they fall in.",
-                       "Monthly meter budgets are prorated to a week using a 30.4375-day average month, rather than spending a whole month every week. A continuous Singapore calendar week has 20 peak and 148 off-peak hours."]}
+                       "Monthly meter budgets are prorated to a week using a 30.4375-day average month, rather than spending a whole month every week. A continuous Singapore calendar week has 20 peak and 148 off-peak hours.",
+                       "A refusal is one event, loaded from the proxy's request log, OpenCode's stored error parts and the Claude quota guard's journal; a refusal two sources saw is one row. A session that makes no further call afterwards counts as a seat failed. Plain 5xx provider failures are not refusals.",
+                      ]}
 
 
 def _segment_span(calls):
@@ -435,6 +438,44 @@ def activity_cut(rows):
         out.append({"seat_role": role, "activity": activity, "round_trips": len(calls),
                     "cache_read": sum(call["cache_read"] or 0 for call in calls)})
     return sorted(out, key=lambda row: (row["seat_role"], -row["cache_read"]))
+
+
+# @beacon[
+#   id=usage-db-report@refusals_cut,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account, program, role and model filters through the refusal_details view.,
+# ]
+def refusals_cut(db, since, until, **filters):
+    """Which pool said no, when, and to whom: one row per refusal event, by pool, kind and hour."""
+    where, params = ["timestamp>=?", "timestamp<?"], [since, until]
+    for column, value in (("provider", filters.get("provider")), ("program_root", filters.get("program")),
+                          ("seat_role", filters.get("role")),
+                          *[("account" if key == "billing_account" else key, value)
+                            for key, value in account_terms(filters.get("account"))]):
+        if value:
+            where.append(f"{column}=?")
+            params.append(value)
+    if filters.get("model"):
+        where.append("model LIKE ?")
+        params.append("%" + filters["model"] + "%")
+    rows = [dict(r) for r in db.execute("SELECT * FROM refusal_details WHERE " + " AND ".join(where), params)]
+    pools, kinds, hours = defaultdict(Counter), Counter(), Counter()
+    for row in rows:
+        pool = (row.get("provider") or "unknown", row.get("account") or "unknown")
+        pools[pool][row.get("kind") or "other"] += 1
+        pools[pool]["_total"] += 1
+        pools[pool]["_retried"] += bool(row.get("retried"))
+        pools[pool]["_seat_failed"] += row.get("seat_failed") == 1
+        kinds[row.get("kind") or "other"] += 1
+        hour = datetime.fromtimestamp((row["timestamp"] // 3600) * 3600, timezone.utc)
+        hours[hour.strftime("%Y-%m-%d %H:00")] += 1
+    by_pool = [{"provider": pool[0], "account": pool[1], "refusals": counts["_total"],
+                "by_kind": {kind: n for kind, n in sorted(counts.items()) if not kind.startswith("_")},
+                "retried": counts["_retried"], "seat_failed": counts["_seat_failed"]}
+               for pool, counts in sorted(pools.items())]
+    return {"total": len(rows), "by_pool": by_pool, "by_kind": dict(sorted(kinds.items())),
+            "by_hour": [{"hour": hour, "refusals": n} for hour, n in sorted(hours.items())]}
 
 
 def number(value, digits=1):
@@ -549,6 +590,26 @@ def render(report, detail=True):
         lines += ["", "Conditional meter targets:"]
         for r in report["fitted_targets"]:
             lines.append(f"- {r['provider']} / {r['account']} / {r['window']} · {r['seat_role']} · {r['model']} · {r['thinking_level']}: {number(r['points_per_seat_hour'], 3)} points per seat hour; {number(r['parallel_seats_for_budget'], 3)} seats at {r['hours_per_seat']:g} hours each per week for {number(r['weekly_budget_points'], 2)} points per week.")
+    refusals = report.get("refusals") or {}
+    lines += ["", "## Refusals", "",
+              "One row per refusal event: the pool said no — a used-up window, a concurrency cap, a risk "
+              "control, a full cell — whether the proxy recovered by retrying or the seat fell back. "
+              "`seat failed` counts events whose session made no further call afterwards.",
+              "", "| Pool | Refusals | Retried | Seat failed | By kind |", "|---|---:|---:|---:|---|"]
+    pools = refusals.get("by_pool") or []
+    for r in pools:
+        kinds = ", ".join(f"{kind} {n}" for kind, n in r["by_kind"].items()) or "—"
+        lines.append("| " + " | ".join([f"{r['provider']} / {r['account']}", str(r["refusals"]),
+                                        str(r["retried"]), str(r["seat_failed"]), kinds]) + " |")
+    if not pools:
+        lines.append("No refusal event in this window.")
+    if refusals.get("by_hour"):
+        window_hours = refusals["by_hour"]
+        shown = window_hours[-24:]
+        lines += ["", "Refusals per UTC hour" + (f" (last {len(shown)} hours of the window; all hours in JSON):" if len(window_hours) > len(shown) else ":"),
+                  "", "| Hour (UTC) | Refusals |", "|---|---:|"]
+        for r in shown:
+            lines.append(f"| {r['hour']} | {r['refusals']} |")
     lines += ["", "## Coverage and method", "", json.dumps(report["coverage"], ensure_ascii=False), ""]
     lines.extend("- " + item for item in report["method"])
     return "\n".join(lines) + "\n"

@@ -854,7 +854,8 @@ Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The l
 native Claude responses into `~/.local/state/opencode-companion/usage.sqlite`
 and records the subscription meters. Normal success is quiet; `--json` prints
 the build receipt. `usage_db report` gives program × seat type × model × thinking
-level statistics, a by-phase cut, cache-read distributions, drain per seat hour and conditional
+level statistics, a by-phase cut, the refusal events by pool, kind and hour, cache-read
+distributions, drain per seat hour and conditional
 GLM Flash seat budgets. Each build also stamps `phase` and `activity`. `usage_db phases` restamps every loaded call. `--program`, `--role`, `--model`, `--level`, `--provider`
 and `--account` select the report; `--hours-per-week` selects the workload target,
 `--weekly-glm-credits` the GLM week the Flash budgets use (default 140,000),

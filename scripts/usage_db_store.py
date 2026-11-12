@@ -35,13 +35,20 @@ SESSION_COLUMNS = {
     "title": "TEXT", "metadata": "TEXT", "registry_row": "TEXT", "role_evidence": "TEXT",
     "loaded_context": "INTEGER", "act_kind": "TEXT", "phase_flag": "TEXT",
 }
+REFUSAL_COLUMNS = {
+    "id": "TEXT PRIMARY KEY", "timestamp": "REAL NOT NULL", "provider": "TEXT", "account": "TEXT",
+    "route": "TEXT", "http_status": "INTEGER", "provider_code": "TEXT", "kind": "TEXT",
+    "session_id": "TEXT", "model": "TEXT", "retried": "INTEGER", "retry_attempts": "INTEGER",
+    "retry_wait_s": "REAL", "seat_failed": "INTEGER", "source": "TEXT", "reason": "TEXT",
+    "detail": "TEXT",
+}
 
 
 # @beacon[
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opens only the independent usage ledger, adds any missing call columns including phase and activity, and rebuilds the query view without touching source databases.,
+#   comment=Opens only the independent usage ledger, adds any missing call, session and refusal columns including phase and activity, and rebuilds the query views without touching source databases.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -51,7 +58,7 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA busy_timeout=60000")
-    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS)):
+    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS), ("refusals", REFUSAL_COLUMNS)):
         db.execute(f"CREATE TABLE IF NOT EXISTS {table} (" + ",".join(f"{k} {v}" for k, v in columns.items()) + ")")
     db.executescript("""
         CREATE TABLE IF NOT EXISTS programs (
@@ -78,6 +85,9 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS calls_response ON calls(response_id);
         CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_root, seat_role);
         CREATE INDEX IF NOT EXISTS quota_window_time ON quota_readings(provider,account,window,observed_at);
+        CREATE INDEX IF NOT EXISTS refusals_timestamp ON refusals(timestamp);
+        CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp);
+        CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp);
     """)
     _ensure_columns(db)
     db.execute("DROP VIEW IF EXISTS call_details")
@@ -91,12 +101,20 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
           FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
           LEFT JOIN programs p ON p.id=s.program_root
     """)
+    db.execute("DROP VIEW IF EXISTS refusal_details")
+    db.execute("""
+        CREATE VIEW refusal_details AS
+          SELECT r.*, s.program_root, p.name AS program_name, s.seat_role, s.agent, s.socket,
+                 s.title AS session_title
+          FROM refusals r LEFT JOIN sessions s ON s.id=r.session_id
+          LEFT JOIN programs p ON p.id=s.program_root
+    """)
     return db
 
 
 def _ensure_columns(db):
     """Add ledger columns a database created before them does not have. Never drops or rewrites a row."""
-    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS)):
+    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS), ("refusals", REFUSAL_COLUMNS)):
         have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         for name, decl in columns.items():
             if name not in have:
@@ -131,6 +149,10 @@ def upsert_call(db, row):
 
 def upsert_session(db, row):
     return _upsert(db, "sessions", row, SESSION_COLUMNS)
+
+
+def upsert_refusal(db, row):
+    return _upsert(db, "refusals", row, REFUSAL_COLUMNS)
 
 
 def update_session_bounds(db):

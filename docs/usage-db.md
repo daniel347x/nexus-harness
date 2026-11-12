@@ -84,10 +84,11 @@ calls whose sessions still exist.
 
 ## Query it later
 
-`programs`, `sessions`, `calls`, `quota_readings` and `prices` are ordinary tables.
-`call_details` joins calls to their program, seat role, socket and session metadata.
-Clocks are UTC epoch seconds; durations are milliseconds. The `builds` table keeps
-compact extraction receipts. Unknown fields remain SQL `NULL`.
+`programs`, `sessions`, `calls`, `quota_readings`, `prices` and `refusals` are ordinary tables.
+`call_details` joins calls to their program, seat role, socket and session metadata;
+`refusal_details` joins refusals to the same. Clocks are UTC epoch seconds; durations are
+milliseconds. The `builds` table keeps compact extraction receipts. Unknown fields remain SQL
+`NULL`.
 
 ```bash
 bash scripts/oc.sh usage_db query --file /absolute/question.sql
@@ -98,6 +99,39 @@ bash scripts/oc.sh usage_db query 'SELECT session_id, max(timestamp) AS latest, 
 The query command runs SQL against this independent ledger, not a source store.
 Direct SQLite access is also available for new questions and analysis. Reports support program, role, provider, model substring,
 thinking level and billing-account filters, `--json`, and `--output PATH`.
+
+## Refusals
+
+`refusals` is one row per refusal event: a pool saying no — a used-up window, a concurrency cap
+nobody published, a risk control, a full cell — with the time, provider, pool account, route,
+HTTP status, the provider's own code (`provider_code`), a `kind` (`window_used_up`,
+`concurrency`, `risk_control`, `capacity`, `auth`, `claude_guard`, `other`), the session, the
+proxy's retry evidence (`retried`, `retry_attempts`, `retry_wait_s`) and `seat_failed`. The
+build loads it from three sources, each with its own cursor:
+
+- the payload proxy's request log (`--proxy-log`, `requests.jsonl` and its one rotated copy):
+  every 429/402/401/403 on any route and every body-read refusal on the kimi, zai and go routes,
+  whether the proxy recovered by retrying or passed the refusal through (its final attempt's
+  first refusal status is the row's). Its lines carry the body's own code or typed marker in
+  `refusal_code` from the proxy build that logs it; earlier lines keep the coarse kind only.
+- OpenCode's stored error parts (the errors behind `calls.error_code`): the refusals that
+  reached OpenCode, with the provider's code read from the stored response body. Transport
+  failures, aborts, invalid requests and plain 5xx are not refusals.
+- `oc_backend.quota_guard`'s journal (`--guard-journal`,
+  `~/.local/state/opencode-companion/seat-refusals.jsonl`): a Claude launch refused for Max
+  quota (exit 6) or the seat cap (exit 7), one `claude_guard` row with the captured account.
+  Launches the guard refused before the journal existed are gone: the guard printed and left no
+  trace.
+
+A refusal two sources saw is one row (matched by session, provider and ten seconds): the
+second source folds in, keeping the proxy's retry evidence and the error part's code.
+`seat_failed` is re-derived on every build: 1 when the session made no further call (a call
+within five seconds of the refusal is the refused call itself), 0 when it did, NULL when the
+session is unknown to the retained sources — it is derived from retained calls, not logged.
+Kinds follow the provider's own code where one is known (the CAST's stop signs included);
+a refusal the sources cannot classify further is `other`, never a guess. `report` prints a
+refusals section by pool, kind and UTC hour (the last 24 hours in Markdown, all in JSON);
+`query` reads the table like any other.
 
 ## Counting and rates
 
