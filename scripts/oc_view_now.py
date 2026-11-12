@@ -1010,7 +1010,7 @@ def pending_builds(snapshot, *, refresh=False) -> list:
 
 
 MANAGER_FOREGROUND_S = 30      # a Manager's own foreground wait stops here, so Dan is never kept waiting on a boom
-BACKGROUND_WAIT_S = 3000       # a background re-wait's --wait: one ring inside Claude Code's one-hour Bash ceiling
+BACKGROUND_WAIT_S = 3000       # a background re-wait's --wait: one ring inside the one-hour Bash timeout it is run with (timeout: 3600000)
 CALL_SEEN_S = 5.0              # how long to look for the Manager's own call in its transcript (it lands within a second)
 TRANSCRIPT_TAIL = 1 << 20      # bytes of the transcript's end read for that call
 
