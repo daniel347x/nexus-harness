@@ -109,7 +109,7 @@
       await until(()=>d.querySelector('.opc-stars-expanded .opc-stars-reader')?.textContent.includes('MIDDLE OF THE FULL ANSWER'),id+' whole message');
       const whole=d.querySelector('.opc-stars-expanded');whole.querySelector('[data-mode="source"]').click();
       check(id+': whole-message reading fetches the exact long answer, not its closing reply or lean crop',whole.querySelector('.opc-stars-reader').textContent===long.text&&whole.textContent.includes('Note on the detailed answer'));
-      whole.querySelector('.opc-stars-expanded-close').click();
+      whole.querySelector('.opc-stars-expanded-close').click();await sleep(550);  // let the hold's swallowed release click expire
       row(long).querySelector('.round-jump').click();
       const mounted=()=>device==='phone'?[...d.querySelectorAll('#m-messages > .m-row')].find(n=>n.querySelector('.m-prose')?.textContent.includes('Important answer beside a tool')):
         [...api.state.rows.values()].find(r=>r.seq===long.seq)?.node;
