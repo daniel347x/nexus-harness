@@ -394,7 +394,7 @@ def test_json_core_exception_has_one_error_envelope(world, monkeypatch, capsys):
     assert wire["status"] == "error" and wire["entries"] == [] and "Fixture core unavailable" in wire["error"]
 
 
-@pytest.mark.parametrize("argv", [["--json", "AAAAAA"], ["--json", "--running"], ["--json", "--recent", "0"],
+@pytest.mark.parametrize("argv", [["--json", "AAAAAA"], ["--json", "--running", "--records"], ["--json", "--recent", "0"],
                                   ["--json", "--r", "2"], ["--json", "--sid", "ses_fixture"], ["--json", "--title", "Fixture"],
                                   ["--json", "--verify-programs"], ["--json", "--detail"], ["--json", "--modal", "all"],
                                   ["--json", "--since", "soon"], ["--json", "--records", "--no-workflowy"]])

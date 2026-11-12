@@ -64,6 +64,12 @@ Usage:
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
     oc.sh view --running                        # server-wide running sessions, one line each; no histories or modal
                                                 #   (--verify-programs optionally verifies small program roots)
+    oc.sh view --running --json                 # the allocator's envelope: every active session with its pool
+                                                #   (claude:‹login›, chatgpt:‹active› marked follows_active, kimi/zai/
+                                                #   grok/go/openrouter), seat_role/agent/started_at/last_call_at/
+                                                #   context_tokens where the usage database has them, a top-level
+                                                #   accounts block by seat role, Manager conversations included and
+                                                #   counted; no model call
     oc.sh view --running --records              # + one cache-only records line under each program header
     oc.sh view --recent 30 --records            # same, under each recent program header
     oc.sh view "[ap:PROG]"                      # state + last three conductors/reports + newest finished/live workers + modal
@@ -1182,6 +1188,9 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 async def run(args: argparse.Namespace) -> int:
     if getattr(args, "running", False):
         from oc_running import run_running
+        if getattr(args, "json", False):
+            from oc_running import run_running_json
+            return await run_running_json(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
         if not getattr(args, "records", False):
             return await run_running(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
         return await run_running_records(args)
@@ -1585,7 +1594,8 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
                                              "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
     ap.add_argument("--since", metavar="SPAN", help="NOW view: the activity window, e.g. 6h, 2d, 90m (default 48h)")
-    ap.add_argument("--json", action="store_true", help="NOW only: one structured Boom v1 JSON object; named programs require -v; no modal")
+    ap.add_argument("--json", action="store_true", help="NOW or --running: one structured JSON object "
+                    "(Boom v1 NOW envelope; the running pool/accounts envelope for --running); named programs require -v; no modal")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
                          "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
@@ -1717,9 +1727,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.json:
         if args.program and not args.verbose:
             ap.error("--json with a named program requires -v")
-        selectors = {"--running", "--recent", "--r", "--title", "--sid", "--verify-programs"}
-        if not now or any(arg.split("=", 1)[0] in selectors for arg in argv):
-            ap.error("--json is NOW-only; it cannot be combined with running/recent/title/sid/verify-programs selectors")
+        if not args.running:
+            selectors = {"--running", "--recent", "--r", "--title", "--sid", "--verify-programs"}
+            if not now or any(arg.split("=", 1)[0] in selectors for arg in argv):
+                ap.error("--json is NOW-only unless --running; it cannot be combined with "
+                         "recent/title/sid/verify-programs selectors")
         from oc_view_now import WINDOW, window_seconds
         try:
             window_seconds(args.since or WINDOW)
@@ -1749,8 +1761,10 @@ def main(argv: list[str] | None = None) -> None:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         if not (args.running or args.recent):
             ap.error("--records applies to --running or --recent N")
+        if args.json and args.running:
+            ap.error("--records is a text-view decoration; the running JSON has no records block")
     if args.running:
-        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal", "--records"}
+        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal", "--records", "--json"}
         if any(arg not in allowed_flags for arg in argv):
             ap.error("running mode has no detail/modal options; give an explicit program/title/sid/recent selector for those")
     sys.exit(asyncio.run(run(args)))

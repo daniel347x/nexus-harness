@@ -134,6 +134,12 @@ def inventory(host=None) -> dict:
     return {"ok": True, "sessions": sessions, "status": status, "note": ""}
 
 
+def host_record(sid: str) -> dict | None:
+    """The newest inventory's host record for a Claude session id (account, labels, phase inputs);
+    None when the last inventory did not carry it. Read-only: the record is the host's own word."""
+    return _records.get(sid)
+
+
 def phase_note(session: dict) -> str:
     """'' for an OpenCode session or a done Claude one; else the host's plain reasons, e.g.
     'claude: 2 background task(s)' or '⚠ needs attention: 1 pending escalation(s) …'."""
