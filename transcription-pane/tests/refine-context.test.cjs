@@ -267,8 +267,8 @@ test('default prompt separates chat history from the draft, requests document fo
   assert.match(system, /continue it rather than\n       restarting it/);
   assert.match(system, /NEVER edit the surrounding draft, not even to add the heading it seems to lack/);
   assert.match(system, /OUTPUT MARKDOWN, formatted like a well-edited document/);
-  // Kept: the narrow emoji sign-off and the final fence.
-  assert.match(system, /THE ONE NARROW EXCEPTION, AN EMOJI SIGN-OFF/);
+  // Kept: the narrow emoji sign-off and the final fence (beside the formatting directive, refine-core.test.cjs).
+  assert.match(system, /NARROW EXCEPTION 1 OF 2, AN EMOJI SIGN-OFF/);
   assert.match(system, /a handful at most/);
   const fence = read('REFINE_DEFAULT_FINAL_FENCE');
   assert.match(fence, /a final line of a few emojis, only when the speaker directly asked\nyou for it/);

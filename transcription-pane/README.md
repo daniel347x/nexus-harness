@@ -2325,13 +2325,19 @@ brainstorm, list or discussion separates into topics, and light bold/italic at k
 words it adds; apart from disfluency and the named filler cleanup below, the wording is unchanged. For a selection
 it formats the selected region fully in the light of the whole draft, gives a lead heading only when the selection
 starts the draft, continues the heading hierarchy
-or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **one bounded
-exception** to the anti-injection rule: when the speaker directly asks the cleanup for an emoji sign-off, a final
+or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **two bounded
+exceptions** to the anti-injection rule. **An emoji sign-off:** when the speaker directly asks the cleanup for one, a final
 line of a few emojis (a handful at most) after the unchanged cleaned text. A standing emoji game in the chat (chess)
 counts as asking, and so does a **question put to the cleanup by name** ("refinement agent", "transcription agent",
 or a plain variant such as "Refine agent"), with no emoji mentioned: by default it answers in that emoji line, emojis
 only, and may still leave the line out; the question stays in the cleaned text and is never answered in prose.
-The final fence names that same exception.
+**A formatting directive:** when the speaker gives the cleanup an explicit directive about how to format the
+transcription or a passage in it, addressed to it by name or in words that can only mean it ("refinement agent, restore
+the formatting the earlier copy above shows"), it follows it, even where that departs from section 5, may take the chat
+history or draft as its model (its formatting, never its words) and may make only the minor wording edits the directive
+genuinely requires: strongly erring toward pure formatting, never a change of substance. A request that the receiving
+agent format something is not one; every other request stays text to clean, and the directive stays in the cleaned text.
+The final fence, the transcription and chat-history preambles, NOTE MODE and REPLY MODE name the same two exceptions.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
 **Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
 then counts as an override of the pane's default.
@@ -2771,7 +2777,8 @@ the selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in
 a session's note: `<chat-history>` (its whole conversation) · **NOTE MODE** · the note before · `<transcription>` · the note
 after · the fence, its one cache breakpoint at the end of the conversation exactly as the main Refine's.
 NOTE MODE, sent with every note, says the text is a note Dan writes for himself, not a message to another agent; the
-emoji line stays (his side channel), and its heading guidance for notes (a topic heading when a note is long or its topic
+emoji line stays (his side channel), so does a formatting directive (one about formatting the note itself can only be
+meant for the cleanup, and it outranks the note heading guidance), and its heading guidance for notes (a topic heading when a note is long or its topic
 not clear at a glance, section headings rarely, none when formatting already does the job; best effort) takes the place
 of the lead-heading rule. The one-hour cache breakpoint sits at the end of the noted item, so a second Refine of the same
 note reads the history and the item from the cache. Then `callWithRetry` with the saved provider, model, key and thinking (the
