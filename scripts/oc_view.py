@@ -182,7 +182,15 @@ from oc_binding import row_session_id  # noqa: E402  — a registry row's bindin
 from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
 from oc_ledger import counts as ledger_counts  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
-from workflowy_invocation import TransportFailure, call_with_recovery, capable, connect_with_retry, result_text  # noqa: E402
+from workflowy_invocation import (  # noqa: E402
+    REPLY_TOO_LARGE,
+    TransportFailure,
+    call_with_recovery,
+    capable,
+    connect_with_retry,
+    reply_too_large_message,
+    result_text,
+)
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -331,12 +339,58 @@ def _is_forbidden_parameter(txt: str) -> bool:
     return isinstance(err, dict) and err.get("code") == "forbidden_parameter"
 
 
+# Per-event limit for the SDK clients' SSE replies; httpx2's own default is 1 MiB.
+SSE_EVENT_LIMIT = 16 * 1024 * 1024
+
+
+# @beacon[
+#   id=oc-view@_lift_sse_limit,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Rebinds the SDK transport's EventSource (no venv edit): replies up to SSE_EVENT_LIMIT read, and one past it becomes a reply_too_large JSON-RPC error that call_with_recovery raises at once, instead of the SDK's lost reply that retried forever.,
+# ]
+def _lift_sse_limit() -> None:
+    """Give the SDK's Streamable-HTTP reply parser SSE_EVENT_LIMIT and a definite over-limit error.
+
+    mcp.client.streamable_http parses each POST reply with httpx2.EventSource(response) at the 1 MiB default and
+    reports an event past it as "SSE stream ended without a response", a lost reply to call_with_recovery. Both SDK
+    adapters (FastMCP's and the lightweight one) use that module, so rebinding its EventSource covers both. An SDK
+    without this seam keeps its parser; call_with_recovery's stream-ended cap still stops the retries.
+    """
+    try:
+        import importlib
+        import httpx2
+        transport = importlib.import_module("mcp.client.streamable_http")
+    except ImportError:
+        return
+    if getattr(transport, "EventSource", None) is not httpx2.EventSource:
+        return  # already lifted, or an SDK without this seam
+
+    class EventSource(httpx2.EventSource):
+        def __init__(self, response, max_event_size=None):
+            super().__init__(response, max_event_size=max_event_size or SSE_EVENT_LIMIT)
+
+        async def __aiter__(self):
+            try:
+                async for event in super().__aiter__():
+                    yield event
+            except httpx2.SSEError as error:
+                if "byte limit" not in str(error):
+                    raise
+                # The SDK gives a reply its request's id, so this ends the call as an MCP error, not a lost reply.
+                message = reply_too_large_message(self._max_event_size)
+                failure = {"code": -32603, "message": message, "data": {"code": REPLY_TOO_LARGE, "message": message}}
+                yield httpx2.ServerSentEvent(data=json.dumps({"jsonrpc": "2.0", "id": 0, "error": failure}))
+
+    transport.EventSource = EventSource
+
+
 # @beacon[
 #   id=auto-beacon@Workflowy-f9wv,
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling.,
+#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling. Replies read up to SSE_EVENT_LIMIT (16 MiB); a larger one raises ReplyTooLarge at once.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False) -> None:
@@ -360,6 +414,7 @@ class Workflowy:
     async def _open_once(self) -> None:
         # The SDK's read-only client avoids importing FastMCP's server/tool machinery on every boom.
         # Keep dependencies lazy: running and --no-workflowy still need only the standard library.
+        _lift_sse_limit()
         if not self._lightweight:
             import inspect
             from fastmcp import Client

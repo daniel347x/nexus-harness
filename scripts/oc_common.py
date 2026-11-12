@@ -873,14 +873,14 @@ def run_bounded(work: Any, seconds: float) -> Any:
 #   id=oc-common@cached_children,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Root name and uncompleted direct-child identities from a depth-capped, headings-only raw cache render. No API, tab or Dock vocabulary; no notes, so the reply stays small (a notes render of the Manager Sessions Dock passed the SDK clients' 1 MiB SSE event limit and never returned).,
+#   comment=Root name and uncompleted direct-child identities from a depth-capped, headings-only raw cache render. No API, tab or Dock vocabulary; no notes, so the reply stays small (a notes render of the Manager Sessions Dock is over 1 MB).,
 # ]
 async def cached_children(wf: Workflowy, handle: str) -> tuple[str, list[dict]]:
     """Cache-only (root name, direct children), in document order; completed children are excluded.
 
     include_rows preserves exact names/UUIDs without parsing a rendered outline. headings_only=True leaves the notes
-    out: a notes render of a large Dock can pass the SDK clients' 1 MiB SSE event limit, which they report as a lost
-    reply and retry forever. allow_anchor_dock=True and descend_policy=all bypass both live Dock-vocabulary reads.
+    out, which keeps a large Dock's reply small and fast (the notes are never used). allow_anchor_dock=True and
+    descend_policy=all bypass both live Dock-vocabulary reads.
     """
     txt = await wf.call("glimpse", "run", {"root_handle": handle, "recursive": False, "descend_policy": "all",
                                           "allow_anchor_dock": True, "headings_only": True, "include_rows": True})

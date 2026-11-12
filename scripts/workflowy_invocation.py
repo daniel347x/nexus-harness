@@ -11,6 +11,10 @@ import json
 import uuid
 
 META_KEY = "workflowy-nexus/invocation"
+REPLY_TOO_LARGE = "reply_too_large"  # data.code of the SDK adapter's over-limit reply error
+# The SDK clients report a reply past their SSE event limit as "SSE stream ended without a response", a lost
+# reply to them. A call that loses its reply this way this many times in a row stops instead of retrying forever.
+STREAM_ENDED_LIMIT = 3
 
 # Used ONLY when an old daemon cannot retain answers. These individual operations
 # are read-safe; unknown verbs are not assumed safe from their family name.
@@ -106,11 +110,23 @@ class OutcomeUnknown(RuntimeError):
         super().__init__(json.dumps({"success": False, "error": self.error}))
 
 
+class ReplyTooLarge(RuntimeError):
+    """A reply the SDK clients cannot read: final, never a lost reply to retry."""
+    def __init__(self, message):
+        self.error = {"code": REPLY_TOO_LARGE, "message": message, "retryable": False}
+        super().__init__(message)
+
+
+def reply_too_large_message(limit):
+    return (f"Workflowy reply exceeded the {limit / 1048576:g} MiB SSE event limit; "
+            "use the stdlib client (oc_common.WorkflowyHTTP) or a smaller read")
+
+
 def _leaves(exc):
     nested = getattr(exc, "exceptions", None)
     if nested:
         return [leaf for item in nested for leaf in _leaves(item)]
-    if isinstance(exc, (TransportFailure, RPCFailure)):
+    if isinstance(exc, (TransportFailure, RPCFailure, ReplyTooLarge)):
         return [exc]  # an adapter's classification outranks the parser/socket cause
     if exc.__cause__ is not None:
         return _leaves(exc.__cause__)
@@ -138,8 +154,8 @@ def _not_sent_one(exc):
 def transport_loss(exc):
     for item in _leaves(exc):
         status = getattr(getattr(item, "response", None), "status_code", None)
-        if status is not None and 400 <= status < 500:
-            continue  # authentication/endpoint errors are replies, not reconnect loops
+        if (status is not None and 400 <= status < 500) or isinstance(item, ReplyTooLarge):
+            continue  # authentication/endpoint errors and unreadable replies are final, not reconnect loops
         if isinstance(item, (TransportFailure, OSError, EOFError, TimeoutError)):
             return True
         if type(item).__module__.split(".")[0] in {"httpx", "httpx2", "httpcore", "httpcore2", "anyio"}:
@@ -150,6 +166,10 @@ def transport_loss(exc):
                                    "server returned an error response", "timed out", "session is not running", "client is not connected")):
             return True
     return False
+
+
+def _stream_ended(exc):
+    return any("sse stream ended" in str(item).lower() for item in _leaves(exc))
 
 
 async def connect_with_retry(open_once):
@@ -170,15 +190,18 @@ async def connect_with_retry(open_once):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Both script clients share one per-call key and recovery loop: initialize capability controls injection; refused sends retry and ambiguous keyed sends recover only; unknown outcomes never become fresh writes.,
+#   comment=Both script clients share one per-call key and recovery loop: initialize capability controls injection; refused sends retry and ambiguous keyed sends recover only; unknown outcomes never become fresh writes. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
-    """One logical call across fresh sessions; original tool errors stay results."""
+    """One logical call across fresh sessions; original tool errors stay results.
+
+    A reply too large to read raises ReplyTooLarge instead of reconnecting forever.
+    """
     key = invocation_id or mint_invocation_id()
     params = deepcopy(params)  # bind the invocation before any await or caller mutation
     client.last_invocation_id = key
     client.last_result = None
-    intent, delay = "invoke", 1
+    intent, delay, ended = "invoke", 1, 0
     read_safe = verb in READ_SAFE.get(family, set())
     while True:
         await client._wait_connected()
@@ -192,9 +215,17 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
             # Resource/prompt-style errors can also arrive from an MCP peer.
             rpc_error = as_dict(getattr(exc, "error", None))
             data = rpc_error.get("data")
+            if isinstance(data, dict) and data.get("code") == REPLY_TOO_LARGE:
+                raise ReplyTooLarge(rpc_error.get("message") or str(exc)) from exc
             if isinstance(data, dict) and data.get("code") in {"restarting", "upstream_outcome_unknown", "invocation_key_conflict"}:
                 result = error_result(data)
             elif not_sent(exc) or transport_loss(exc):
+                ended = ended + 1 if _stream_ended(exc) else 0
+                if ended >= STREAM_ENDED_LIMIT:
+                    raise ReplyTooLarge(
+                        f"Workflowy reply lost {ended} times in a row ({exc}): most likely it exceeded the SDK "
+                        "clients' SSE event limit; use the stdlib client (oc_common.WorkflowyHTTP) or a smaller read"
+                        + ("" if read_safe else ". The call's outcome is unknown: read back before retry")) from exc
                 if not not_sent(exc):
                     if keyed:
                         intent = "recover"

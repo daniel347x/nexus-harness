@@ -78,7 +78,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   Refused requests retry automatically; a lost keyed reply is recovered under the same key, not executed again.
   Safe reads and job polls reopen their sessions. Older daemons remain usable without keys, including a fallback
   if they reject `_nexus`; an ambiguous unkeyed write instead reports `upstream_outcome_unknown` for read-back.
-  Socket timeouts are unchanged. `map_refresh` prints its invocation key before launch and its job id afterwards,
+  A reply past the SDK clients' 16 MiB SSE event limit is not a lost reply: it fails at once with `ReplyTooLarge`
+  (the stdlib `WorkflowyHTTP` client has no such limit). Socket timeouts are unchanged. `map_refresh` prints its invocation key before launch and its job id afterwards,
   then follows that same job through reconnects; never re-fire it after an unknown launch. `steer --record` recovers
   only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
   `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
@@ -391,7 +392,7 @@ Selection drops redundant secondary material before the primary chronological sp
 distinct, with no final assembled-prompt head crop or display-flag history cutoff. Observed source versions, not
 writer completion time, define the successful cut; changes arriving during work remain new. Archive relocation
 of unchanged content is not progress. The background owner and standalone collector reuse the seal path's
-fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK's 1 MiB SSE event limit and stale
+fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK clients' SSE event limit and stale
 sockets after gatherer/writer waits. References absent from the program inventory use whole shallow cached notes
 first, retaining archive provenance and the supported whole-note fallback. Reference expansion follows program
 records, explicit seed/registry/actual-job records even outside discovery, and linked human explanations; other
