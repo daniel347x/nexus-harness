@@ -492,6 +492,120 @@
       !O.d.querySelector('.g-rcard-star')&&O.g('roots-show').hidden&&O.g('menu-save').hidden&&O.g('roots-title').textContent.startsWith('Recent roots')&&!O.saved.available&&
       ['saved-open','menu-saved','empty-saved'].every(id=>O.g(id).hidden));
     O.g('menu-open').click();fx.saved.status=200;
+    // --- a saved view's note window: ✍️ from the view's frozen trail (every render, root first, the cursor marked) and
+    // RA&S's ✍️ Full, then Save. The Edit Note window is this page's (note-editor.js), so its own two calls are stubbed here;
+    // the frames' fake server never sees them.
+    {
+      const NE=globalThis.opcNoteEditor,VKEY='view:'+R1,M=typeof NOTE_WRITER_BLOCK_MARK==='string'?NOTE_WRITER_BLOCK_MARK:'<<<NOTE-BLOCK>>>';
+      const answer=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+      const calls={renders:[],writes:[]},realFetch=globalThis.fetch,beforeNote=fx.saved.entries[VKEY]?.note||'';
+      globalThis.fetch=(url,options={})=>{
+        const u=new URL(String(url),location.href),body=options.body?JSON.parse(options.body):null;
+        if(u.pathname==='/api/glimpse/render'){calls.renders.push(body);const markdown=fx.md(body);
+          return Promise.resolve(answer(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-11-02T00:00:00Z',request:body}));}
+        if(u.pathname==='/api/note-writer')return new Promise((resolve,reject)=>{calls.writes.push({body,resolve,reject});
+          options.signal?.addEventListener('abort',()=>reject(new DOMException('The operation was aborted.','AbortError')),{once:true});});
+        return realFetch(url,options);
+      };
+      // This view's trail is ROOT01, then LINKA1 opened from it, at its second entry: each read as a whole parcel, full.
+      // The fixture's rendered heading is each entry's own name (view-history.js nameFrom), so the labels carry it.
+      const requests=[{kind:'parcel',value:{node:'[ap:ROOT01]'},options:{headings_only:false}},
+        {kind:'parcel',value:{node:'[ap:LINKA1]'},options:{headings_only:false}}];
+      const rootName='[ap:ROOT01] 📋 The node called [ap:ROOT01]',linkName='[ap:LINKA1] 📋 The node called [ap:LINKA1]';
+      const item=()=>'===== RENDER 1 of 2 · the root · '+rootName+' =====\n'+fx.md(requests[0])+
+        '\n\n===== RENDER 2 of 2 · opened from it · '+linkName+' · where Dan stopped =====\n'+fx.md(requests[1]);
+      const expected=(mode,existing)=>NE.engine.writerRequest({context:{view:{title:rootName}}},{item:item()},existing,{mode});
+      const reach=async n=>{for(let i=0;i<600&&calls.writes.length<n;i++)await sleep(5);return calls.writes.at(-1);};
+      const answered=(call,text,code=200)=>call.resolve(answer(code,code===200?{schemaVersion:1,text,model:'claude-opus-5-5',effort:'medium',account:'work',seconds:2}:text));
+      const win=()=>document.querySelector('.opc-note-editor'),box=()=>win()?.querySelector('textarea');
+      const openSavedNote=async(v,what)=>{v.hist.saved.show('saved');v.hist.openRoots();
+        await until(()=>!v.g('roots-panel').hidden&&cardOf(v,R1),what+' saved card');
+        act(cardOf(v,R1),'note').click();
+        await until(()=>document.querySelector('.opc-note-editor'),what+' View note window');};
+      const closeWindow=()=>document.querySelector('.opc-note-cancel')?.click();
+      let P2=null;
+      try{
+        // The desktop frame's View page: the window has ✍️ Short / ✍️ Full and RA&S's two new items, and ✍️ Short reads the trail.
+        const D2=await load('desktop');await openSavedNote(D2,'desktop');
+        check('desktop saved view: its note window offers ✍️ Short and ✍️ Full, and RA&S lists them after the two Refine choices',
+          win()?.querySelector('.opc-note-title')?.textContent.startsWith('📝 Note · [ap:ROOT01]')&&win().querySelector('.opc-note-where').textContent.startsWith('Saved view · ')&&
+          win().querySelector('.opc-note-write')?.textContent==='✍️ Short'&&win().querySelector('.opc-note-write-full')?.textContent==='✍️ Full'&&
+          (()=>{const ras=win().querySelector('.opc-note-ras');ras.click();const its=[...win().querySelectorAll('.opc-note-ras-menu [role="menuitem"]')].map(b=>b.firstChild.textContent);ras.click();
+            return JSON.stringify(its)==='["Refine, then Save","After ---, then Save","✍️ Full, then Save","✍️ Short, then Save"]';})()&&
+          calls.renders.length===0);
+        const d0=calls.writes.length,r0=calls.renders.length;
+        win().querySelector('.opc-note-write').click();
+        const shortCall=await reach(d0+1),shortBody=shortCall?.body||{};
+        check('desktop saved view: ✍️ Short posts the two renders of the frozen trail, root first, in trail order, as whole parcels',
+          JSON.stringify(calls.renders.slice(r0))===JSON.stringify(requests));
+        const shortWant=expected('short',''),shortDiff=(a,b)=>{const n=Math.max(a.length,b.length);let at=0;while(at<n&&a[at]===b[at])at++;return at>=n?'same':at+': '+JSON.stringify([a.slice(Math.max(0,at-20),at+60),b.slice(Math.max(0,at-20),at+60)]);};
+        check('…and one POST /api/note-writer with the short View request, the View addition in its system prompt '+JSON.stringify({system:shortDiff(shortBody.system,shortWant.system),user:shortDiff(shortBody.user,shortWant.user)}),
+          JSON.stringify({system:shortBody.system,user:shortBody.user})===JSON.stringify(shortWant)&&
+          shortBody.system.includes(NOTE_WRITER_VIEW_ADDITION)&&shortBody.system.endsWith(NOTE_WRITER_SHORT_ADDITION));
+        check('…its user part carries the View preamble and the two RENDER lines in trail order, the one Dan stopped at marked',
+          shortBody.user.startsWith('===== THE SUBJECT: a View history “'+rootName+'” =====')&&shortBody.user.includes('<subject>\n===== RENDER 1 of 2')&&
+          (()=>{const a=shortBody.user.indexOf('===== RENDER 1 of 2 · the root · '+rootName+' ====='),
+            b=shortBody.user.indexOf('===== RENDER 2 of 2 · opened from it · '+linkName+' · where Dan stopped =====');
+            return a>0&&b>a&&!shortBody.user.includes('<conversation>')&&!shortBody.user.includes('<after>');})());
+        answered(shortCall,M+'\nDesktop block one.\n'+M+'\nDesktop block two.');await sleep(30);
+        const desktopBlocks=[...win().querySelectorAll('.opc-note-block')];
+        check('…its picker shows both blocks, drawn as notes',desktopBlocks.length===2&&desktopBlocks[0].textContent.includes('Desktop block one.')&&desktopBlocks[1].textContent.includes('Desktop block two.'));
+        win().querySelector('.opc-note-picker-cancel').click();closeWindow();await until(()=>!document.querySelector('.opc-note-editor'),'desktop View note closed');
+        // The phone frame's View page: ✍️ Full with the note's own text, then RA&S's ✍️ Full, then Save.
+        const P2x=await load('phone');await openSavedNote(P2x,'phone');P2=P2x;
+        check('phone saved view: its note window offers ✍️ Short and ✍️ Full too',win()?.querySelector('.opc-note-write')?.textContent==='✍️ Short'&&
+          win().querySelector('.opc-note-write-full')?.textContent==='✍️ Full');
+        const p0=calls.writes.length,r1=calls.renders.length;
+        box().value='my own words';box().dispatchEvent(new Event('input',{bubbles:true}));
+        win().querySelector('.opc-note-write-full').click();
+        const fullCall=await reach(p0+1),fullBody=fullCall?.body||{};
+        check('phone saved view: ✍️ Full posts the full View request, the note’s text as Dan’s existing text, and the same trail renders',
+          JSON.stringify({system:fullBody.system,user:fullBody.user})===JSON.stringify(expected('full','my own words'))&&
+          fullBody.user.includes('<existing-note>\nmy own words\n</existing-note>')&&!fullBody.system.includes('THIS TIME: SHORT SUMMARIES')&&
+          JSON.stringify(calls.renders.slice(r1))===JSON.stringify(requests));
+        answered(fullCall,M+'\nPhone block one.\n'+M+'\nPhone block two.');await sleep(30);
+        check('…its picker shows the blocks',[...win().querySelectorAll('.opc-note-block')].length===2);
+        win().querySelector('.opc-note-picker-cancel').click();
+        // RA&S's ✍️ Full, then Save: the window closes at once and the joined blocks become the saved view's note.
+        const seen=[],off=NE.subscribe((key,status)=>{if(key===VKEY)seen.push(status);});
+        const w0=calls.writes.length;
+        win().querySelector('.opc-note-ras').click();
+        const writeItem=win().querySelector('.opc-note-ras-write-full');
+        check('the saved view’s RA&S menu lists ✍️ Full, then Save',!!writeItem);
+        writeItem.click();
+        check('✍️ Full, then Save closes the saved view’s window at once and marks its card pending '+JSON.stringify({status:NE.status(VKEY),pending:NE.pending()}),
+          !document.querySelector('.opc-note-editor')&&NE.status(VKEY)==='pending'&&JSON.stringify(NE.pending())===JSON.stringify([VKEY])&&
+          JSON.parse(localStorage.getItem('opc_note_draft_v1:'+VKEY)||'null')?.text==='my own words');
+        const rasCall=await reach(w0+1);answered(rasCall,M+'\nSaved block one.\n'+M+'\nSaved block two.');
+        await until(()=>fx.saved.entries[VKEY]?.note==='Saved block one.\n\n---\n\nSaved block two.','the saved view’s note written');
+        off();
+        const posted=fx.saved.log.filter(r=>r.method==='POST').at(-1)?.body?.set?.[VKEY];
+        check('…and every block is saved as the saved view’s own note, joined by --- lines, through the view-saved kind '+(seen.join('|')||'no status'),
+          seen.join('|')==='pending|done'&&JSON.stringify(posted)==='{"text":"Saved block one.\\n\\n---\\n\\nSaved block two."}'&&!localStorage.getItem('opc_note_draft_v1:'+VKEY));
+        // Refine on a View note reads nothing: no render request, today's no-context NOTE MODE request.
+        const realCore=globalThis.opcRefineCore,held=[];
+        localStorage.setItem('refine_anthropic_api_key','sk-test');
+        globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
+        try{
+          P2.hist.closeRoots();await openSavedNote(P2,'phone refine');
+          const r2=calls.renders.length,w2=calls.writes.length;
+          box().value='refine this note';box().dispatchEvent(new Event('input',{bubbles:true}));
+          win().querySelector('.opc-note-refine').click();
+          await until(()=>held.length,'the View note’s Refine');
+          const want=realCore.buildRequest({transcription:'refine this note',history:'',dictionaryTerms:[],draftBefore:'',draftAfter:'',
+            parts:{system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE},
+            ...realCore.noteContext({kind:'session'})}).user;
+          check('Refine on a saved view’s note sends no render request: its renders are ✍️’s subject, and its request is today’s no-context NOTE MODE one',
+            calls.renders.length===r2&&calls.writes.length===w2&&held[0].options.user===want&&held[0].options.user.includes('===== NOTE MODE')&&
+            /no conversation context/.test(win().querySelector('.opc-note-status').textContent));
+          held[0].resolve({text:'Refined saved note.'});await sleep(20);
+          check('…and its result replaces the note as any Refine does',box().value==='Refined saved note.');
+        }finally{globalThis.opcRefineCore=realCore;localStorage.removeItem('refine_anthropic_api_key');}
+        closeWindow();await until(()=>!document.querySelector('.opc-note-editor'),'refine window closed');
+      }finally{globalThis.fetch=realFetch;}
+      await P2?.saved?.set?.(VKEY,{text:beforeNote});
+      await until(()=>fx.saved.entries[VKEY]?.note===beforeNote,'the saved view’s note put back');
+    }
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
