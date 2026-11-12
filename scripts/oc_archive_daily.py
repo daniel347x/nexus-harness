@@ -14,7 +14,9 @@ workflowy/ folder, `node.delete` only on `verified: true` with the node count th
 then one `system.archives.list` naming each file's state (dormant until the daemon's next cache
 refresh has seen the Dock gone, then active). It never overrides a keep list: `oc.sh archive_cut
 --narrow-keep/--empty-keep` are for an attended run. A plan is clean when ConductorState reads, its
-own live keep list is used and every keep handle resolves, and at least --min-mib would move.
+own live keep list is used and every keep handle resolves, and at least --min-mib would move. A keep
+handle naming a live node outside the program root (an external write target) is a printed warning,
+not a hold: it can never be in the cut.
 
 Receipts: the cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, OC_ARCHIVE_LEDGER)
 and one report per run (`…/archive/daily/daily-‹UTC›.json`, with every program's captured output).
@@ -45,22 +47,72 @@ def report_dir():
     return cut.ledger_path().parent / "daily"
 
 
+UNFOUND_KEEP = re.compile(r"keep_writable: (\S+) not found \(outside the inventory or a typo\)$")
+PLACED_TEXT = {"inside": "{} is under the program root but missing from the inventory",
+               "archived": "{} is only in an export archive, not live"}
+
+
+def daemon_handle(token):
+    """The daemon's spelling of an inventory keep token: UUID-shaped stays, anything else is an AP core."""
+    value = token.strip()
+    if re.fullmatch(r"[a-f0-9]{8,}(?:-[a-f0-9]+)*", value, re.I):
+        return value
+    return "[ap:" + re.sub(r"^(?:\[ap:|ap:|\[)|\]$", "", value, flags=re.I).upper() + "]"
+
+
+async def place_unfound_keeps(wf, root, warnings):
+    """Where each keep handle the inventory could not find sits, by handle: one node.ancestors call each.
+
+    outside: a live node beyond the program root, which can never be in the cut · inside: under the
+    root yet missing from the inventory · archived: only in an export archive · nowhere: no node
+    carries it · unknown: the call failed otherwise (an ambiguous handle, a daemon error).
+    """
+    root_id, placed = root.get("id") or root["uuid"], {}
+    for warning in warnings:
+        match = UNFOUND_KEEP.match(warning)
+        if not match or match[1] in placed:
+            continue
+        try:
+            reply = await cut.jcall(wf, "node", "ancestors", {"node_handle": daemon_handle(match[1]), "detail": "full",
+                                                             "metrics": False, "markers": False})
+        except (RuntimeError, ValueError) as error:
+            placed[match[1]] = {"where": "nowhere" if "did not resolve" in str(error) else "unknown",
+                                "error": str(error)[:200]}
+            continue
+        chain = reply.get("rows") or []
+        where = ("archived" if reply.get("archived") or reply.get("archive_warning") else "unknown" if not chain
+                 else "inside" if root_id in [r.get("id") for r in chain] else "outside")
+        placed[match[1]] = {"where": where, "title": cut.title(chain[-1]) if chain else ""}
+    return placed
+
+
 # @beacon[
 #   id=oc-archive-daily@plan_holds,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Why an unattended run must not apply a plan: unreadable ConductorState, no live keep list (absent, null or read from history), an unresolved or ambiguous keep handle, a parent cycle, or any keep override.,
+#   comment=Why an unattended run must not apply a plan: unreadable ConductorState, no live keep list (absent, null or read from history), an ambiguous keep handle or one the inventory cannot find that is not a live node outside the program root (such a node is only a warning: it can never be in the cut), a parent cycle, or any keep override.,
 # ]
-def plan_holds(plan):
-    """Reasons an unattended run leaves this plan for a person; empty means clean."""
-    warnings, holds = plan.get("warnings") or [], []
+def plan_holds(plan, placed=None):
+    """Reasons an unattended run leaves this plan for a person; empty means clean.
+
+    placed (place_unfound_keeps) settles keep handles the inventory could not find: a live node
+    outside the program root never holds; one under the root, only archived, or nowhere still does.
+    """
+    warnings, holds, placed = plan.get("warnings") or [], [], placed or {}
     if any(w.startswith("conductor_state_missing_or_malformed") for w in warnings):
         holds.append("ConductorState does not parse")
     if plan.get("keep_source") is None:
         holds.append("no keep list recorded (keep_writable absent or null)")
     elif plan.get("keep_source") != "live":
         holds.append(f"keep list read from history ({plan['keep_source'].split(':')[-1]}), not the live ConductorState")
-    unresolved = [w.split(": ", 1)[1] for w in warnings if w.startswith("keep_writable: ")]
+    unresolved = []
+    for w in warnings:
+        if w.startswith("keep_writable: "):
+            text = w.split(": ", 1)[1]
+            handle = text.split(" ", 1)[0]
+            where = (placed.get(handle) or {}).get("where")
+            if where != "outside":
+                unresolved.append(PLACED_TEXT[where].format(handle) if where in PLACED_TEXT else text)
     if unresolved:
         holds.append("keep handles that do not resolve: " + "; ".join(unresolved))
     if any(w.startswith("parent_pointer_cycle") for w in warnings):
@@ -84,6 +136,10 @@ def folder_notes(plan):
     return notes
 
 
+def outside_notes(placed):
+    return [f"{handle} {short(p['title'], 40)}".strip() for handle, p in placed.items() if p["where"] == "outside"]
+
+
 async def discover(wf):
     """Unsealed full programs whose root is live, from the seal-status scan."""
     import oc_seal_status
@@ -101,9 +157,10 @@ async def one_program(wf, program, args):
             plan = cut.plan_cut(root, rows, interface, state)
             plan["warnings"] = root.get("_read_warnings", []) + plan["warnings"]
             cut.print_plan(plan)
+        placed = await place_unfound_keeps(wf, root, plan["warnings"])
         row.update(title=cut.title(root), eligible=plan["summary"]["eligible"]["bytes"],
-                   kept=plan["summary"]["kept"]["bytes"], holds=plan_holds(plan), folders=folder_notes(plan),
-                   moves=len(plan["program"]) + len(plan["working"]))
+                   kept=plan["summary"]["kept"]["bytes"], holds=plan_holds(plan, placed), folders=folder_notes(plan),
+                   outside=outside_notes(placed), keep_placed=placed, moves=len(plan["program"]) + len(plan["working"]))
         if row["holds"]:
             row["outcome"] = "held"
         elif not row["moves"] or row["eligible"] < args.min_mib * MIB:
@@ -234,6 +291,8 @@ def line_for(row):
         text = f"held ({mib(row['eligible'])} eligible): " + "; ".join(row["holds"])
     else:
         text = "error: " + row.get("error", "")
+    if row.get("outside"):
+        text += " · ⚠️ keep list names a node outside the program (never in the cut): " + "; ".join(row["outside"])
     if row.get("folders"):
         text += " · ⚠️ keep list names a whole folder: " + "; ".join(row["folders"])
     return f"📦 {name} · {text}"

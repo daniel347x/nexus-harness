@@ -179,6 +179,56 @@ class DailyRunner(unittest.TestCase):
         history = D.plan_holds({"warnings": [], "keep_source": "abc:conductor_state_v9:keep_writable_7"})
         self.assertIn("keep list read from history", history[0])
 
+    def test_a_keep_handle_outside_the_program_warns_every_other_unfound_one_holds(self):
+        unfound = "keep_writable: {} not found (outside the inventory or a typo)"
+        warnings = [unfound.format(h) for h in ("[ap:EXT1]", "[ap:IN1]", "[ap:ARC1]", "[ap:TYPO1]", "[ap:ERR1]")]
+        plan = {"warnings": [*warnings, "keep_writable: [ap:TWO] ambiguous: a, b"], "keep_source": "live"}
+        placed = {"[ap:EXT1]": {"where": "outside", "title": "Manager App"}, "[ap:IN1]": {"where": "inside", "title": "x"},
+                  "[ap:ARC1]": {"where": "archived", "title": "y"}, "[ap:TYPO1]": {"where": "nowhere"},
+                  "[ap:ERR1]": {"where": "unknown"}}
+        holds = D.plan_holds(plan, placed)
+        self.assertEqual(len(holds), 1)
+        self.assertNotIn("EXT1", holds[0])
+        for text in ("[ap:IN1] is under the program root", "[ap:ARC1] is only in an export archive",
+                     "[ap:TYPO1] not found", "[ap:ERR1] not found", "[ap:TWO] ambiguous"):
+            self.assertIn(text, holds[0])
+        self.assertEqual(D.plan_holds({"warnings": warnings[:1], "keep_source": "live"}, placed), [])
+        self.assertEqual(len(D.plan_holds({"warnings": warnings[:1], "keep_source": "live"})), 1)  # unplaced: held
+
+    def test_place_unfound_keeps_asks_the_daemon_once_per_unfound_handle(self):
+        wf = AncestorsWorkflowy()
+        warnings = ["keep_writable: [ap:EXT1] not found (outside the inventory or a typo)",
+                    "keep_writable: 3FAH7A not found (outside the inventory or a typo)",
+                    "keep_writable: [ap:IN1] not found (outside the inventory or a typo)",
+                    "keep_writable: [ap:ARC1] not found (outside the inventory or a typo)",
+                    "keep_writable: [ap:TYPO1] not found (outside the inventory or a typo)",
+                    "keep_writable: [ap:ERR1] not found (outside the inventory or a typo)",
+                    "keep_writable: [ap:TWO] ambiguous: a, b", "fixture: [ap:FIX1] not found (outside the inventory or a typo)"]
+        placed = asyncio.run(D.place_unfound_keeps(wf, ROOT, warnings + warnings[:1]))
+        self.assertEqual({h: p["where"] for h, p in placed.items()},
+                         {"[ap:EXT1]": "outside", "3FAH7A": "outside", "[ap:IN1]": "inside", "[ap:ARC1]": "archived",
+                          "[ap:TYPO1]": "nowhere", "[ap:ERR1]": "unknown"})
+        self.assertEqual([p["node_handle"] for _, _, p in wf.calls],
+                         ["[ap:EXT1]", "[ap:3FAH7A]", "[ap:IN1]", "[ap:ARC1]", "[ap:TYPO1]", "[ap:ERR1]"])
+        self.assertEqual(placed["[ap:EXT1]"]["title"], "🎙️ MANAGER APP — docs")
+        self.assertEqual(D.daemon_handle("146c03a6"), "146c03a6")
+
+    def test_one_program_cuts_past_an_outside_keep_and_prints_it(self):
+        working = row(1, "📁 Working notes")
+        done = row(2, "⚡ QUICK · done", working["uuid"], note="## Result\ndone")
+
+        async def read_program(wf, program):
+            return dict(ROOT), {"id": "parent"}, [working, done], {}, state(["[ap:EXT1]"])
+        args = type("Args", (), {"min_mib": 0, "apply": False})()
+        with patch.object(D.cut, "read_program", read_program):
+            result = asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
+        self.assertEqual((result["outcome"], result["holds"]), ("would_cut", []))
+        self.assertIn("⚠️ keep list names a node outside the program (never in the cut): [ap:EXT1] 🎙️ MANAGER APP",
+                      D.line_for(result))
+        with patch.object(D.cut, "read_program", read_program):
+            typo = AncestorsWorkflowy(chains={})
+            self.assertEqual(asyncio.run(D.one_program(typo, "[ap:ROOT]", args))["outcome"], "held")
+
     def test_archive_target_never_reuses_a_taken_file(self):
         library = Path(os.environ["OC_ARCHIVE_LEDGER"]).parent / "library"
         (library / "workflowy").mkdir(parents=True)
@@ -226,6 +276,36 @@ class FakeWorkflowy:
         if verb == "archives.list":
             return "📦 Archive folder\nprog-ROOT-earlier-record-003.json · dormant · dormant · name: x"
         raise AssertionError(verb)
+
+
+def chain(*names):
+    rows = [{"id": "wf-root", "name": "Workflowy Root", "title": "Workflowy Root", "parent_id": None}]
+    for n, name in enumerate(names):
+        rows.append({"id": name if name == "root" else f"n{n}", "name": name, "title": name, "parent_id": rows[-1]["id"]})
+    return rows
+
+
+EXTERNAL = chain("Runbook", "[ap:EXT1] 🎙️ MANAGER APP — docs #wfy-ns--fav")
+
+
+class AncestorsWorkflowy:
+    """node.ancestors only: a live chain, an archived answer, an unresolved handle or another failure."""
+    def __init__(self, chains=None):
+        self.calls = []
+        self.chains = chains if chains is not None else {"[ap:EXT1]": EXTERNAL, "[ap:3FAH7A]": EXTERNAL,
+                                                         "[ap:IN1]": chain("Program", "root", "lost page")}
+
+    async def call(self, family, verb, params=None):
+        self.calls.append((family, verb, params))
+        assert verb == "ancestors", verb
+        handle = params["node_handle"]
+        if handle in self.chains:
+            return json.dumps({"success": True, "rows": self.chains[handle]})
+        if handle == "[ap:ARC1]":
+            return json.dumps({"success": True, "rows": EXTERNAL, "archive_warning": "⚠️ ARCHIVED NODE", "archived": [{}]})
+        if handle == "[ap:ERR1]":
+            return json.dumps({"success": False, "error": {"message": "handle is ambiguous"}})
+        return json.dumps({"success": False, "error": {"message": f"handle '{handle}' did not resolve to a Workflowy node"}})
 
 
 class ExportStep(unittest.TestCase):
