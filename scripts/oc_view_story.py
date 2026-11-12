@@ -39,7 +39,7 @@ from oc_common import registry_from_note
 from oc_view import _record_briefs, _record_handle, _record_number, extract_yaml_block
 
 
-POLICY = "boom-story-v3-2"
+POLICY = "boom-story-v3-3"
 SMALL_TOKENS = 32_000
 STORY_TOKENS = 100_000
 LARGE_TOKENS = 300_000
@@ -53,8 +53,15 @@ PLAN_HEADING = re.compile(r"\b(?:purpose|contract|scope|waves?|units?|chains?|pl
 OLD_HEADING = re.compile(r"\b(?:original prompt|revision history|changelog|superseded|old prompt|previous revisions)\b", re.I)
 UNIT_TITLE = re.compile(r"^\W*(?:Unit|Wave|Chain|Phase|Stage|Scope)\b", re.I)
 LEG_TITLE = re.compile(r"\bLeg\s*(\d+)\b", re.I)
+# A consolidator's record (the Toolkit's CONSOLIDATION block): `⚖️ CONSOLIDATION · status · FINAL|PREFIX … ·
+# SELECT|SYNTHESIZE`. A `⚖️ DISPATCHED · CONSOLIDATION` socket is still only its prompt.
+CONSOLIDATION_TITLE = re.compile(r"^\W*CONSOLIDATION\b", re.I)
+CONSOLIDATION_KIND = re.compile(r"\b(FINAL|PREFIX)\b")
+CONSOLIDATION_FORM = re.compile(r"\b(SELECT|SYNTHESIZE)\b")
+CONSOLIDATION_STATUS = re.compile(r"\b(accepted|DRAFT|PARTIAL|HOLD)\b")
+COVERS = re.compile(r"\bcovers\s+(.+?)\s+·\s+rev\b", re.I)
 CLASSES = ("purpose", "skyview", "brief", "assignment", "report", "decision", "plan", "scope",
-           "ledger", "state", "human", "working", "quick_leg", "leg", "program", "messages", "card")
+           "ledger", "state", "human", "working", "quick_leg", "leg", "consolidation", "program", "messages", "card")
 
 
 def _get(value, key, default=None):
@@ -314,6 +321,85 @@ def _leg_place(row, index, classes, root):
     return unit or top, f"Leg {match[1]}" if match else None
 
 
+def _consolidation(row):
+    """A consolidator's record, or None: its kind (FINAL or PREFIX), form, status and declared scope, read from the
+    Toolkit's title (`⚖️ CONSOLIDATION · accepted · FINAL · covers U47 · rev 1 · SYNTHESIZE`) or, without that title,
+    from its own gate record (`artifact: Consolidation`); what the title omits comes from the gate record, else the
+    consolidator's dispatch. A record whose kind cannot be read counts as a FINAL, so it is never lost."""
+    title, note = row.get("title") or row.get("name") or "", row.get("note") or ""
+    gate = (_block(note, "gate_record") if "gate_record" in note
+            and re.search(r"\bartifact\s*:\s*['\"]?consolidation\b", note, re.I) else {})
+    if not CONSOLIDATION_TITLE.search(title) and str(gate.get("artifact") or "").lower() != "consolidation":
+        return None
+    record = gate or (_block(note, "dispatch") if "dispatch" in note else {})
+    covers = record.get("covers") if isinstance(record.get("covers"), dict) else {}
+    scope = covers.get("scope")
+    scope = scope[0] if isinstance(scope, list) and scope else scope
+    kind = CONSOLIDATION_KIND.search(title)
+    kind = kind[1] if kind else str(record.get("kind") or "").upper()
+    form, status = CONSOLIDATION_FORM.search(title), CONSOLIDATION_STATUS.search(title)
+    return {"kind": kind if kind in ("FINAL", "PREFIX") else "FINAL",
+            "form": form[1] if form else str(record.get("form") or "").upper() or None,
+            "status": status[1] if status else str(record.get("status") or "") or None,
+            "scope": str(scope) if isinstance(scope, str) and scope.strip() else None}
+
+
+def _consolidations(rows, index, classes, root, quick=None):
+    """Every consolidator's record that is primary evidence: each FINAL, and the current PREFIX of each scope that has
+    no FINAL yet (the newest at its scope; it absorbs the earlier ones). A PREFIX inside a scope whose FINAL exists, at
+    that scope or any enclosing one, or behind a newer PREFIX at its scope, is superseded: {id: reason}. A quick
+    program's current history summary (quick_state.history_summary) is its consolidator's record too.
+    A scope is the declared `covers.scope`, else the nearest unit-like container, else the program for a record
+    directly under the root; a record whose parent lies outside the inventory (an archived one read by reference) has
+    an unknown scope, never the program's, and is matched by its title's `covers ‹…›` words instead.
+    Returns ({id: record with kind, form, status, scope row, scopeKnown}, {id: superseded reason})."""
+    root_id = (root or {}).get("id")
+    records = {}
+    for row in rows:
+        if classes.get(row["id"]) != "consolidation" or not (info := _consolidation(row)):
+            continue
+        declared = index.resolve(info["scope"]) if info["scope"] else None
+        scope = declared or _leg_place(row, index, classes, root)[0]
+        program = scope is None and row.get("parent_id") == root_id
+        covers = COVERS.search(row.get("title") or row.get("name") or "")
+        keys = {("row", scope["id"]) if scope else ("row", root_id) if program else ("self", row["id"])}
+        if covers:
+            keys.add(("covers", " ".join(covers[1].split()).lower()))
+        records[row["id"]] = {**info, "scope": None if scope and scope["id"] == root_id else scope,
+                              "scopeKnown": scope is not None or program, "keys": keys}
+    summary = _record_handle((quick or {}).get("history_summary"))
+    summary = index.resolve(summary) if summary else None
+    if summary and classes.get(summary["id"]) in ("working", "consolidation"):
+        records.setdefault(summary["id"], {"kind": "history summary", "form": None, "status": None, "scope": None,
+                                           "scopeKnown": True, "keys": {("self", summary["id"])}})
+
+    def group(record):  # the scope a PREFIX's newer sibling replaces it within
+        return next((key for key in sorted(record["keys"]) if key[0] == "row"),
+                    next((key for key in sorted(record["keys"]) if key[0] == "covers"), min(record["keys"])))
+
+    closed = set().union(*(record["keys"] for record in records.values() if record["kind"] == "FINAL"))
+    superseded, newest = {}, {}
+    for identifier, record in records.items():
+        if record["kind"] != "PREFIX":
+            continue
+        row, ancestors = index.rows[identifier], set()
+        parent = index.rows.get(row.get("parent_id"))
+        while parent and parent["id"] not in ancestors:
+            ancestors.add(parent["id"])
+            parent = index.rows.get(parent.get("parent_id"))
+        if (record["keys"] | {("row", ancestor) for ancestor in ancestors}) & closed:
+            superseded[identifier] = "A PREFIX whose scope has its FINAL: the FINAL carries it forward"
+            continue
+        clock = (_seconds(row.get("created_at")) or 0, row.get("order", 0), identifier)
+        if group(record) not in newest or clock > newest[group(record)][0]:
+            newest[group(record)] = (clock, identifier)
+    current = {identifier for _, identifier in newest.values()}
+    for identifier, record in records.items():
+        if record["kind"] == "PREFIX" and identifier not in superseded and identifier not in current:
+            superseded[identifier] = "An earlier PREFIX: a later PREFIX at its scope carries it forward"
+    return {identifier: record for identifier, record in records.items() if identifier not in superseded}, superseded
+
+
 def _class(row):
     tags, title, note = _tags(row), row.get("title") or row.get("name") or "", row.get("note") or ""
     for tag, kind in (("prog-skyview", "skyview"), ("prog-brief", "brief"), ("prog-report", "report"),
@@ -321,6 +407,8 @@ def _class(row):
                       ("prog-card", "card"), ("prog-ledger", "ledger")):
         if tag in tags:
             return kind
+    if _consolidation(row):
+        return "consolidation"
     if re.search(r"\bSkyView\b", title, re.I):
         return "skyview"
     if _block(note, "conductor_state") or re.search(r"^\W*ConductorState\b", title, re.I):
@@ -380,11 +468,38 @@ def _leg_list(sockets, candidates, selected, index, classes, root, *, ordered=Fa
     return out
 
 
+def _crop(text, width):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= width else text[:width - 1].rstrip() + "…"
+
+
+def _consolidation_list(records, candidates, selected):
+    """Every consolidator's record the packet guarantees (_consolidations), in history order, for the gatherer's brief:
+    handle, title, kind (FINAL, PREFIX or a quick program's history summary), form, state, scope, Conductor, rendered
+    size and whether the packet carries it (an unread note is listed, not carried)."""
+    chosen = {id(item) for item in selected}
+    out = []
+    for item in candidates:
+        if item["class"] != "consolidation" or item["id"] not in records:
+            continue
+        record, scope = records[item["id"]], records[item["id"]]["scope"]
+        out.append({"id": item["id"], "handle": item["handle"], "title": item["title"], "kind": record["kind"],
+                    "form": record["form"], "state": record["status"],
+                    "scope": {"handle": scope.get("ap_id") or scope["id"][:8], "title": scope.get("title") or ""} if scope else None,
+                    "scopeKnown": record["scopeKnown"],
+                    "conductor": item["conductor"], "createdAt": item["createdAt"], "order": item["order"],
+                    "lineCount": item["lineCount"], "read": item["text"] is not None,
+                    "characters": len(_render(item)) if item["text"] is not None else 0, "inPacket": id(item) in chosen})
+    out.sort(key=lambda entry: (entry["conductor"] if entry["conductor"] is not None else math.inf,
+                                entry["createdAt"] if entry["createdAt"] is not None else math.inf, entry["order"]))
+    return out
+
+
 # @beacon[
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the legs list the gatherer's brief names; a delta carries only records changed since the base cut (orientation and overlays only when they changed) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the gatherer's brief names; a delta carries only records changed since the base cut (orientation and overlays only when they changed) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
@@ -395,8 +510,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     records only; the independent purpose fingerprint covers outside contracts.
     ``inProgram`` records discovery; ``programRecord`` also recognizes this
     program's registered reports and actual policy.job, even on direct recovery.
-    A full program's leg Results are priority 0 like its reports: never dropped by
-    the soft target, and counted in the measured packet. ``legs`` lists every leg.
+    A full program's leg Results and every consolidator's FINAL (or an open scope's
+    current PREFIX) are priority 0 like its reports: never dropped by the soft
+    target, and counted in the measured packet. ``legs`` lists every leg and
+    ``consolidations`` every FINAL and current PREFIX.
     """
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
     interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
@@ -519,8 +636,29 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         line = note.count("\n", 0, split.start()) + 1 if split else 1
         add(row, "leg", "history", ranges=[(line, len(note.splitlines()))] if split else None, number=number,
             attribution="leg Result, its socket's Result section · " + attribution)
+    # The consolidators' records: every FINAL, and each open scope's current PREFIX (a quick program's current history
+    # summary too), whole at the guaranteed priority, in history order beside its scope's legs and decisions. A
+    # superseded PREFIX (its scope's FINAL, or a later PREFIX, carries it forward) is left out, with its reason.
+    consolidations, superseded = _consolidations(rows, index, classes, root, quick)
+    for identifier in superseded:
+        classes[identifier] = "working"
+    for row in rows:
+        if not (record := consolidations.get(row["id"])):
+            continue
+        classes[row["id"]] = "consolidation"
+        number, attribution = _leg_owner(row, registry, sessions, report_references)
+        if number is None and (citing := report_references.get(row["id"])):
+            # Later reports cite a FINAL as standing history: the first one citing it is where it landed.
+            number, attribution = min(citing), "the first report citing it"
+        scope = record["scope"]
+        where = (f"{_crop(scope.get('title'), 90)} {scope.get('ap_id') or scope['id'][:8]}" if scope else
+                 "the program" if record["scopeKnown"] else "as its title names it")
+        what = {"FINAL": "the consolidator's FINAL", "PREFIX": "the consolidator's current PREFIX (no FINAL yet)",
+                "history summary": "the quick program's current history summary"}[record["kind"]]
+        add(row, "consolidation", "history", number=number, attribution=f"{what} · scope: {where} · {attribution}")
 
-    primary_rows =[row for row in rows if classes[row["id"]] in {"report", "decision", "state", "plan", "scope", "quick_leg"}
+    primary_rows =[row for row in rows if classes[row["id"]] in {"report", "decision", "state", "plan", "scope", "quick_leg",
+                                                                  "consolidation"}
                     or root and row["id"] == root["id"]]
     referenced = {hit["id"] for row in primary_rows for handle in _references(row.get("note")) if (hit := index.resolve(handle))}
     # Explicit human accounts, including cited Navigator accounts, have meaning
@@ -543,6 +681,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             add(row, "working", "history", priority=2 if identifier in referenced else 3,
                 reason="A leg socket's prompt above its Result" if identifier in represented else
                 "A leg socket with no Result section yet")
+        elif identifier in superseded:
+            add(row, "working", "history", priority=3, eligible=False, reason=superseded[identifier])
         elif root and identifier == root["id"]:
             add(row, "program", "overlays")
         elif kind in {"plan", "scope", "ledger", "state"}:
@@ -609,7 +749,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     all_size = sum(len(_render(item)) for item in candidates if item["eligible"] and item["text"] is not None)
     clocks = [clock for version in versions.values() for clock in [version["createdAt"], version["modifiedAt"]]]
     clocks = [clock for clock in clocks if clock is not None]
-    complex_program = (clocks and max(clocks) - min(clocks) >= 7 * 86400) or sum(item["class"] in {"decision", "scope"} for item in candidates) >= 100
+    complex_program = (clocks and max(clocks) - min(clocks) >= 7 * 86400) or sum(item["class"] in {"decision", "scope", "consolidation"} for item in candidates) >= 100
     target = SMALL_TOKENS if all_size <= SMALL_TOKENS * 4 else LARGE_TOKENS if complex_program else STORY_TOKENS
     selected, omitted = [], []
     total = 0
@@ -638,7 +778,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             total += size
 
     section_order = {"orientation": 0, "history": 1, "overlays": 2}
-    type_order = {"brief": 0, "report": 1, "decision": 2, "leg": 2, "human": 3, "working": 4}
+    type_order = {"brief": 0, "report": 1, "decision": 2, "leg": 2, "consolidation": 2, "human": 3, "working": 4}
     selected.sort(key=lambda item: (section_order[item["section"]],
                                    -2 if item["class"] == "quick_leg" else item["conductor"] if item["conductor"] is not None else (math.inf if registry and item["section"] == "history" else -1),
                                    type_order.get(item["class"], 0), item["createdAt"] if item["createdAt"] is not None else math.inf,
@@ -666,6 +806,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     legs = _leg_list(sockets if full_program else
                      [(index.rows[item["id"]], "result") for item in candidates if item["class"] == "quick_leg"],
                      candidates, selected, index, classes, root, ordered=not full_program)
+    finals = _consolidation_list(consolidations, candidates, selected)
 
     purpose_card = (card or {}).get("purpose") or {}
     purpose_card = purpose_card.get("text") if isinstance(purpose_card, dict) else purpose_card
@@ -711,7 +852,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             "coverage": {"status": "partial" if missing else "complete", "trimmed": bool(omitted or any(not item["full"] for item in selected)),
                          "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if policy.get("profile") == "quick" else None,
             "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications,
-            "legs": legs, **sections}
+            "legs": legs, "consolidations": finals, **sections}
     result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(_card_text(card, ("purpose",)))}
                                              for key in ("candidate", "selected")}
     if card:
@@ -784,7 +925,7 @@ def _required_references(rows, interface):
             out.extend(_references(state.get(key)))
         # Follow labelled explanations/working notes, not every vault link in
         # every worker prompt. In-program references need no additional GET.
-        if kind in {"report", "decision", "state", "plan", "scope", "human"} or kind == "quick_leg" and quick_history:
+        if kind in {"report", "decision", "state", "plan", "scope", "consolidation", "human"} or kind == "quick_leg" and quick_history:
             for line in note.splitlines():
                 if re.search(r"for the human|navigator|working notes?|\baccount\b|\bBrief\b|SkyView|MasterSpec|\bLedger\b", line, re.I):
                     out.extend(_references(line))
@@ -908,7 +1049,8 @@ def _finalize(result, current=None):
     for error in current.get("errors") or []:
         result["coverage"]["missing"].append({"class": "messages", "reason": str(error), "pending": True})
     heading = f"# Program evidence · {result.get('handle') or 'unknown'} · {result.get('title') or 'unknown title'}\n"
-    mapping = ("Source order: purpose/SkyView/current Briefs; oldest-first registry reports, decisions and leg Results; "
+    mapping = ("Source order: purpose/SkyView/current Briefs; oldest-first registry reports, decisions, the consolidators' "
+               "FINALs (and an open scope's current PREFIX) and leg Results; "
                "current plan/state/whole Ledger; current Conductor/primary-worker material, in whole rounds. "
                "Source order is not authority: newer evidence and later Ledger dispositions can supersede stale snapshots.")
     registry_lines = [f"Conductor -{entry['number']:03d} · {entry.get('sessionId') or 'unbound reservation'} · "

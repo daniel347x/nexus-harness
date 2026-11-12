@@ -35,7 +35,9 @@ progressed and what substantial work remains, then exactly where it is now. The 
 chronological. Registry numbers identify Conductor sessions, not units or a percentage complete. A quick program's
 ordered Result legs are its history; a PARTIAL and its resume are the same piece. A full program's leg items are each
 worker leg's Result section: the worker's own record of what it did and found, which later audits, decisions and
-reports may accept, correct or overrule. Current messages come in whole rounds: a reply written along the way, beside
+reports may accept, correct or overrule. A consolidation item is a consolidator's FINAL, the record of a closed chain,
+unit or wave built to carry forward what matters in it (for a scope still open, its current PREFIX): the program's own
+primary account of that scope, fuller than a Conductor Report. Current messages come in whole rounds: a reply written along the way, beside
 a tool call, can hold the substance that the round's short final reply only points to.
 
 Open with two or three plain sentences, then write three recognizable sections in this order: FOR,

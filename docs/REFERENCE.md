@@ -399,7 +399,12 @@ model/agent work. Native gatherer usage and sealed usage are separate.
 continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and
 selected explanatory human/Navigator accounts. It preserves completed/child-Dock/archive provenance, directly
 follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
-invented reports/waves. **Every leg Result is guaranteed:** on a full program each `prog-result` worker socket's
+invented reports/waves. **Every consolidator's FINAL is guaranteed:** each `⚖️ CONSOLIDATION` record (by its title,
+else its own gate record's `artifact: Consolidation`) is a whole `consolidation` record in history order beside its
+scope's legs and decisions, never dropped by the soft target and counted in the one measured total that routes the
+build; so is each open scope's current PREFIX (the newest at a scope with no FINAL; a superseded PREFIX is left out,
+with its reason) and a quick program's `quick_state.history_summary`. An unfilled `⚖️ DISPATCHED · CONSOLIDATION`
+socket is only its prompt. **Every leg Result is guaranteed:** on a full program each `prog-result` worker socket's
 Result section (from its first `Result`/`PARTIAL` heading) is a whole `leg` record in history order beside its
 Conductor's reports, never dropped by the soft target and counted in the one measured total that routes the build;
 the prompt above it stays a soft working note. **Current material comes in whole rounds** (`oc_view_reports.rounds`:
@@ -447,11 +452,16 @@ investigator line; a request under the rule never joins a build started without 
 the caller's Manager Session receipt Dock, or under the answer AP with `--research`. It receives the deterministic
 packet file, an identities-only inventory, the current messages, on the standing account's delta the base account
 and the changes file, and on a follow-up the earlier questions, with a **select, never answer** brief (led by the
-question when there is one) and a selection budget (about 300K tokens less the writer's frame). The brief tells it
-to read every assistant message of each round it looks at, and lists every leg Result as available material (its
-handle, leg, unit, Conductor and note lines, built deterministically). Earlier boom
+question when there is one) and a selection target of about **450K tokens** (`SELECTION_TOKENS`), less only what the
+writer's frame (orientation, current messages, a delta's base, a follow-up's earlier questions) leaves under the 700K
+ceiling, never below 60K; past that the ceiling guard's trim order above applies. The brief gives Dan's order of
+evidence: **the FINALs first**, primary and above the Conductor Reports, selected whole (an open scope's current
+PREFIX counts the same); **leg Results secondary**, watched for what only they hold; then Conductor Reports,
+decisions and the Ledger. It lists every FINAL (handle, FINAL or PREFIX, form, state, scope, Conductor, size) and
+every leg Result (handle, leg, unit, Conductor and note lines) as available material, and tells it to read every
+assistant message of each round it looks at. Earlier boom
 accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
-cite, unless the question is about the account itself.
+cite, unless the question is about the account itself; a FINAL is the program's own record.
 It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
 code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask`, never steers
 or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not

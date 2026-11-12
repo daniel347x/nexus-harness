@@ -171,9 +171,11 @@ def test_a_follow_up_hands_the_gatherer_its_earlier_questions_and_counts_them(tm
     earlier = tmp_path / "earlier-questions.md"
     tmp_path.mkdir(exist_ok=True)
     earlier.write_text("## Earlier questions in this thread\n" + "Earlier answer. " * 20_000, encoding="utf-8")
-    plain = research.prepare_research(run_record(tmp_path / "plain", kind="full", hint="And why?"), source_bundle())
+    current = "c" * 330_000  # 150K tokens of current messages: with the block the frame passes what 450K leaves
+    plain = research.prepare_research(run_record(tmp_path / "plain", kind="full", hint="And why?"),
+                                      source_bundle(currentText=current))
     result = research.prepare_research(run_record(tmp_path, kind="full", hint="And why?", threadFile=str(earlier)),
-                                       source_bundle())
+                                       source_bundle(currentText=current))
     assert f"{earlier} holds them with their answers" in result["prompt"] and ", the earlier questions" in result["prompt"]
     assert result["aimCharacters"] < plain["aimCharacters"]  # the block is part of the writer's frame
 
@@ -216,7 +218,7 @@ def test_the_brief_lists_every_leg_result_and_says_to_read_every_message_of_a_ro
     assert "Read every assistant message of each round you look at, not only the round's final one" in prompt
     assert "beside a tool call" in prompt and "helpers may do that reading" in prompt
     assert "in whole rounds, each message marked written along the way or its round's final reply" in prompt
-    assert "Leg Results: 1 of the program's 2 legs have a Result" in prompt
+    assert "Leg Results (secondary, but watched): 1 of the program's 2 legs have a Result" in prompt
     lines = prompt.splitlines()
     first = next(line for line in lines if line.startswith("- [ap:LEG001]"))
     assert 'Leg 1 · unit "📁 Unit U57 · First navigation" [ap:UNIT57] · Conductor -050' in first
@@ -224,14 +226,92 @@ def test_the_brief_lists_every_leg_result_and_says_to_read_every_message_of_a_ro
     assert "whole in the packet (24,000 characters)" in first and "changes file" not in first
     second = next(line for line in lines if line.startswith("- [ap:LEG002]"))
     assert "directly under the program" in second and "no Result section yet" in second
-    assert prompt.index("Leg Results:") < prompt.index("Budget:")
+    assert prompt.index("Leg Results (secondary") < prompt.index("Budget:")
     provenance = json.loads(Path(result["packetPath"] + ".provenance.json").read_text())
     assert [leg["handle"] for leg in provenance["legs"]] == ["[ap:LEG001]", "[ap:LEG002]"]
     delta = research.prepare_research(run_record(tmp_path / "delta", kind="delta"),
                                       source_bundle(legs=legs, changes=changes_bundle(items=[{"id": "l1", "class": "leg"}])),
                                       base={"account": {"text": "Previous model-written base."}})
     assert "changed since the base, so in the changes file too" in delta["prompt"]
-    assert "Leg Results:" not in research.prepare_research(run_record(tmp_path / "none"), source_bundle())["prompt"]
+    assert "Leg Results (" not in research.prepare_research(run_record(tmp_path / "none"), source_bundle())["prompt"]
+
+
+FINALS = [{"id": "f1", "handle": "[ap:FINAL1]", "title": "⚖️ CONSOLIDATION · accepted · FINAL · covers U47 · rev 1 · SYNTHESIZE",
+           "kind": "FINAL", "form": "SYNTHESIZE", "state": "accepted",
+           "scope": {"handle": "[ap:UNIT47]", "title": "📁 Unit U47 · Desktop session-name family drop-down"},
+           "conductor": 8, "read": True, "characters": 46_351, "inPacket": True},
+          {"id": "f2", "handle": "[ap:PRE053]", "title": "⚖️ CONSOLIDATION · DRAFT · PREFIX through Leg 2 · covers U53",
+           "kind": "PREFIX", "form": "SYNTHESIZE", "state": "DRAFT", "scope": None, "conductor": None, "read": True,
+           "characters": 9_000, "inPacket": True},
+          {"id": "f3", "handle": "[ap:FINAL3]", "title": "⚖️ CONSOLIDATION · accepted · FINAL · covers U03 · rev 1 · SELECT",
+           "kind": "FINAL", "form": "SELECT", "state": "accepted", "scope": None, "scopeKnown": False, "conductor": 117,
+           "read": False, "characters": 0, "inPacket": False}]
+
+
+@pytest.mark.parametrize("hint", [None, "Where did the test evidence look stronger than it was?"])
+def test_the_brief_puts_finals_first_lists_every_final_and_keeps_leg_results_secondary_but_watched(tmp_path, hint):
+    legs = [{"id": "l1", "handle": "[ap:LEG001]", "title": "⚖️ RESULT · U47 · Leg 1", "class": "leg", "unit": None,
+             "leg": "Leg 1", "status": "result", "conductor": 7, "lines": [5, 9], "lineCount": 9, "characters": 900,
+             "inPacket": True}]
+    result = research.prepare_research(run_record(tmp_path, kind="full", hint=hint),
+                                       source_bundle(consolidations=FINALS, legs=legs))
+    prompt = result["prompt"]
+    assert "Prefer whole reports, decisions and the Ledger" not in prompt
+    for phrase in ("FINALs first: a FINAL is a consolidator's record of a closed scope",
+                   "the result of a consolidator dedicatedly gathering what matters most and carrying it forward",
+                   "FINALs are primary evidence", "more important than the Conductor Reports",
+                   "read them before anything else and select them whole",
+                   "its current PREFIX is the same consolidator's record so far and counts the same way",
+                   "Leg Results are secondary: intermediate results that may hold targeted information that never made "
+                   "it into the FINALs or the Conductor Reports", "pay close attention to them",
+                   "Conductor Reports, decisions and the Ledger keep their place after the FINALs",
+                   "A FINAL or PREFIX is not commentary: it is the program's own record.",
+                   "The consolidators' records: 2 FINALs, 1 current PREFIX, each in the deterministic packet whole"):
+        assert phrase in prompt
+    if hint is None:
+        assert "the FINALs first, then whole Conductor Reports, decisions and the Ledger" in prompt
+    else:
+        assert "Dan's question leads this selection" in prompt
+    lines = prompt.splitlines()
+    first = next(line for line in lines if line.startswith("- [ap:FINAL1]"))
+    assert first.startswith('- [ap:FINAL1] · FINAL · SYNTHESIZE · accepted · scope "📁 Unit U47 · Desktop session-name '
+                            'family drop-down" [ap:UNIT47] · Conductor -008 · whole in the packet (46,351 characters)')
+    assert first.endswith('"⚖️ CONSOLIDATION · accepted · FINAL · covers U47 · rev 1 · SYNTHESIZE"')
+    second = next(line for line in lines if line.startswith("- [ap:PRE053]"))
+    assert "current PREFIX (its scope has no FINAL yet) · SYNTHESIZE · DRAFT · the whole program" in second
+    third = next(line for line in lines if line.startswith("- [ap:FINAL3]"))
+    assert "its scope as its title names it · Conductor -117 · its note could not be read" in third
+    order = [prompt.index(marker) for marker in ("FINALs first:", "The consolidators' records:", "Read every assistant message",
+                                                  "Leg Results (secondary", "Budget:")]
+    assert order == sorted(order)
+    provenance = json.loads(Path(result["packetPath"] + ".provenance.json").read_text())
+    assert [final["handle"] for final in provenance["consolidations"]] == ["[ap:FINAL1]", "[ap:PRE053]", "[ap:FINAL3]"]
+
+
+def test_a_delta_marks_a_final_new_since_the_base_and_a_program_without_finals_says_so(tmp_path):
+    delta = research.prepare_research(run_record(tmp_path / "delta", kind="delta"),
+                                      source_bundle(consolidations=FINALS,
+                                                    changes=changes_bundle(items=[{"id": "f1", "class": "consolidation"}])),
+                                      base={"account": {"text": "Previous model-written base."}})
+    first = next(line for line in delta["prompt"].splitlines() if line.startswith("- [ap:FINAL1]"))
+    assert first.split(" · \"")[0].endswith("new or changed since the base, so in the changes file too")
+    assert "on a delta, those new or changed since the base" in delta["prompt"]
+    none = research.prepare_research(run_record(tmp_path / "none"), source_bundle())["prompt"]
+    assert "This program has no FINAL or PREFIX yet." in none and "The consolidators' records:" not in none
+
+
+def test_the_gatherer_aims_at_450k_tokens_less_only_what_the_frame_leaves_under_the_700k_ceiling(tmp_path):
+    from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, SELECTION_TOKENS
+    assert (SELECTION_TOKENS, CEILING_TOKENS) == (450_000, 700_000)
+    small = research.prepare_research(run_record(tmp_path / "small"), source_bundle())
+    assert small["aimCharacters"] == int(450_000 * CHARS_PER_TOKEN)
+    assert "about 990,000 characters (about 450,000 Opus tokens" in small["prompt"]
+    # A 300K-token frame (current messages here) leaves 400K under the ceiling: the aim is that room.
+    edge = research.prepare_research(run_record(tmp_path / "edge"), source_bundle(currentText="m" * int(300_000 * CHARS_PER_TOKEN)))
+    assert edge["aimCharacters"] == int(400_000 * CHARS_PER_TOKEN)
+    # Past 640K of frame the aim stays at its 60K floor; the owner's trim order handles the rest.
+    floor = research.prepare_research(run_record(tmp_path / "floor"), source_bundle(currentText="m" * int(680_000 * CHARS_PER_TOKEN)))
+    assert floor["aimCharacters"] == int(60_000 * CHARS_PER_TOKEN)
 
 
 def test_per_item_systemexit_and_exception_are_gaps_without_weakening_oc_pack(tmp_path):

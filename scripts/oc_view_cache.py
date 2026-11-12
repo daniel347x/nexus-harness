@@ -21,7 +21,7 @@ import time
 import mark_files
 
 
-POLICY = "boom-one-r5"
+POLICY = "boom-one-r6"
 ROOT = Path.home() / ".local/state/opencode-companion/view-summaries/v2"
 SCRATCH = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-research")
 HOUR = 3600
@@ -31,10 +31,12 @@ SWEEP_SECONDS = 6 * HOUR
 TERMINAL = {"ready", "failed", "cancelled"}
 # Real Opus tokens run about 1.7x characters/4 on program evidence (the boom's own
 # receipts): characters / 2.2 is the estimate. At or under the budget the writer
-# reads the whole packet; over it the gatherer selects. No writer prompt is ever
-# sent over the ceiling.
+# reads the whole packet; over it the gatherer selects, aiming at the selection
+# target (less only what the writer's frame leaves under the ceiling). No writer
+# prompt is ever sent over the ceiling.
 CHARS_PER_TOKEN = 2.2
 BUDGET_TOKENS = 300_000
+SELECTION_TOKENS = 450_000
 CEILING_TOKENS = 700_000
 MAX_DELTAS = 3
 # A follow-up: the selector sees the newest stored questions with the start of each answer; the

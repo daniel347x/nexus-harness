@@ -102,7 +102,8 @@ Running/recent share lean headers and session rows; recent shows active sessions
 NOW summaries display the known account (program x question; the empty question is the standing account, the
 fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. It
 measures the whole program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of
-it with the question; over it a Grok gatherer selects the evidence. A question is always a fresh full build. Only the
+it with the question; over it a Grok gatherer selects the evidence (about 450K tokens, the consolidators' FINALs
+first). A question is always a fresh full build. Only the
 standing account's due update over 300K is a delta (its previous account plus what the gatherer selects from the
 deterministic changes since it); a full rebuild follows a cold key, three deltas, 24 hours, a purpose or policy change,
 --refresh, or changes over the budget. A question first passes one small sealed call that picks, from the program's

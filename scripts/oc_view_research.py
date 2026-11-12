@@ -240,7 +240,7 @@ def _packet_hint(packet: dict) -> tuple[bool, object]:
 def _source_catalog(bundle: dict) -> dict:
     return {key: _identities_only(bundle[key]) for key in
             ("items", "inventory", "coverage", "measurements", "cut", "registry", "purposeFingerprint", "watermark",
-             "dependencies", "legs")
+             "dependencies", "consolidations", "legs")
             if key in bundle}
 
 
@@ -279,24 +279,55 @@ def leg_lines(bundle: dict) -> list[str]:
 
 
 # @beacon[
+#   id=oc-view-research@final_lines,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The gatherer brief's described list of the consolidators' records (the packet's consolidations, oc_view_story.select_sources), listed the way leg_lines lists the leg Results: one line each with its handle, FINAL or current PREFIX, form and state, its scope, Conductor and size in the packet, marked whole in the packet; an unread note is named so, and on a delta a record new or changed since the base is marked.,
+# ]
+def final_lines(bundle: dict) -> list[str]:
+    """One line per FINAL (and each open scope's current PREFIX), in history order, for the gatherer's brief."""
+    changed = {item.get("id") for item in (bundle.get("changes") or {}).get("items") or []
+               if item.get("class") == "consolidation"}
+    lines = []
+    for final in bundle.get("consolidations") or []:
+        scope = final.get("scope") or {}
+        where = (f'scope "{_crop(scope.get("title"), 90)}" {scope.get("handle")}' if scope else
+                 "the whole program" if final.get("scopeKnown", True) else "its scope as its title names it")
+        who = f" · Conductor -{final['conductor']:03d}" if isinstance(final.get("conductor"), int) else ""
+        kind = {"PREFIX": "current PREFIX (its scope has no FINAL yet)",
+                "history summary": "current history summary (this quick program's consolidator)"}.get(final.get("kind"), "FINAL")
+        how = " · ".join(str(part) for part in (final.get("form"), final.get("state")) if part)
+        if final.get("read"):
+            what = f"whole in the packet ({final.get('characters') or 0:,} characters)"
+            if final.get("id") in changed:
+                what += "; new or changed since the base, so in the changes file too"
+        else:
+            what = "its note could not be read"
+        lines.append(f'- {final.get("handle")} · {kind}{" · " + how if how else ""} · {where}{who} · {what} · '
+                     f'"{_crop(final.get("title"), 140)}"')
+    return lines
+
+
+# @beacon[
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, with the selection budget and the writer's ceiling, the rule to read every assistant message of each round it looks at (an answer beside a tool call), and every leg Result listed as available material (leg_lines); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and the leg Results each listed as available material (final_lines, leg_lines), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
 
     `bundle` is the fresh deterministic packet (everything the collector selects,
-    whole), with `bundle["changes"]` on a delta; its `legs` (every leg Result,
-    select_sources) become the brief's described list. `base` is the delta's base
+    whole), with `bundle["changes"]` on a delta; its `consolidations` (every FINAL
+    and open scope's current PREFIX) and `legs` (every leg Result, select_sources)
+    become the brief's described lists. `base` is the delta's base
     account entry: the standing account's own previous account (a question is
     never a delta). `run["threadFile"]` is a follow-up's earlier-questions block,
     which the writer also receives. There is exactly one output manifest path.
     `packet` (an older stored gathering) is accepted for compatibility and unused:
     the fresh deterministic packet supersedes it.
     """
-    from oc_view_cache import BUDGET_TOKENS, CEILING_TOKENS, CHARS_PER_TOKEN, opus_tokens
+    from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, SELECTION_TOKENS, opus_tokens
     scratch = pack.host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
@@ -321,7 +352,9 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     earlier = pack.host_path(str(earlier_path)).read_text(encoding="utf-8") if earlier_path else ""
     frame = opus_tokens(str(bundle.get("orientation") or "")) + opus_tokens(base_text) + opus_tokens(earlier) + \
         opus_tokens(current if isinstance(current, str) else _json(current))
-    aim = max(60_000, BUDGET_TOKENS - frame)
+    # The selection target, less only what the writer's frame leaves under the ceiling (never below 60K): at the edge
+    # the gatherer aims at the room left, and the owner's trim order (_within_ceiling) handles any overshoot.
+    aim = max(60_000, min(SELECTION_TOKENS, CEILING_TOKENS - frame))
     aim_chars, ceiling_chars = int(aim * CHARS_PER_TOKEN), int((CEILING_TOKENS - frame) * CHARS_PER_TOKEN)
     question = run.get("hint") is not None
 
@@ -354,13 +387,38 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
                       "the records that answer it, wherever they sit in the program's history (early records as readily "
                       "as recent ones), whole where they matter, plus enough of the program's journey for perspective.")
     else:
-        prompt.append("Select from the packet, and from anything else worth reading, the evidence for a good account. "
-                      "Prefer whole reports, decisions and the Ledger.")
+        prompt.append("Select from the packet, and from anything else worth reading, the evidence for a good account: "
+                      "the FINALs first, then whole Conductor Reports, decisions and the Ledger for the journey around "
+                      "them, and any leg Result that holds something material they leave out.")
     if earlier:
         prompt.append(f"Dan's question follows up on earlier questions in a thread: {earlier_path} holds them with their "
                       "answers, verbatim, oldest first (the writer receives it too). Read it first: it says what the new "
                       "question refers to. Select for the new question read in that light; a follow-up often needs more "
                       "depth on what an earlier answer only touched.")
+    finals = final_lines(bundle)
+    prompt.append("Evidence, in Dan's order. FINALs first: a FINAL is a consolidator's record of a closed scope (a chain, "
+                  "unit or wave), the result of a consolidator dedicatedly gathering what matters most and carrying it "
+                  "forward. FINALs are primary evidence, among the most important records in a program and more "
+                  "important than the Conductor Reports: read them before anything else and select them whole (with no "
+                  "question, every one; for a question, every one that bears on it, and when in doubt include it; on a "
+                  "delta, those new or changed since the base). A scope still open has no FINAL yet: its current PREFIX "
+                  "is the same consolidator's record so far and counts the same way. Leg Results are secondary: "
+                  "intermediate results that may hold targeted information that never made it into the FINALs or the "
+                  "Conductor Reports, so pay close attention to them whenever the question may be asking something "
+                  "found only there: search them, and select the ones that bear on it, whole. Conductor Reports, "
+                  "decisions and the Ledger keep their place after the FINALs: the journey around and between the "
+                  "closed scopes, the rulings and the open obligations."
+                  + ("" if finals else " This program has no FINAL or PREFIX yet."))
+    if finals:
+        kinds = [final.get("kind") for final in bundle.get("consolidations") or []]
+        counts = [f"{count} {name}" for count, name in (
+            (kinds.count("FINAL"), "FINAL" if kinds.count("FINAL") == 1 else "FINALs"),
+            (kinds.count("PREFIX"), "current PREFIX" if kinds.count("PREFIX") == 1 else "current PREFIXes"),
+            (kinds.count("history summary"), "current history summary" if kinds.count("history summary") == 1
+             else "current history summaries")) if count]
+        prompt.append(f"The consolidators' records: {', '.join(counts)}, each in the deterministic packet whole, in history "
+                      "order, under its `### consolidation` heading with its handle; `ap HANDLE` hands one over whole. "
+                      "Every one:\n" + "\n".join(finals))
     prompt.append("Read every assistant message of each round you look at, not only the round's final one: an agent "
                   "often writes its answer beside a tool call and then ends the round with a one-line final message. "
                   "That holds for the current context file, a native session history and `oc.sh peek` alike; helpers "
@@ -368,8 +426,8 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     legs = leg_lines(bundle)
     if legs:
         results = sum(leg.get("status") == "result" for leg in bundle.get("legs") or [])
-        prompt.append(f"Leg Results: {results} of the program's {len(legs)} legs have a Result, and each of those is "
-                      "in the deterministic packet, whole, in history order, under its `### leg` (a quick program's: "
+        prompt.append(f"Leg Results (secondary, but watched): {results} of the program's {len(legs)} legs have a Result, "
+                      "and each of those is in the deterministic packet, whole, in history order, under its `### leg` (a quick program's: "
                       "`### quick_leg`) heading with its handle. They are available material for your selection: "
                       "`render node read {\"node_handle\": \"HANDLE\", \"start_line\": FIRST, \"end_line\": LAST}` "
                       "hands over one Result alone, `ap HANDLE` its whole socket, prompt included. Every leg:\n"
@@ -409,7 +467,8 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "into a new summary instead of selecting it. You do not publish an account or write any answer AP. After saving "
         "the manifest, put a brief selection receipt under ## Result in your own socket.",
         "Earlier boom accounts and answer APs, fork Results, and Navigator or other human-readable accounts are "
-        "commentary: select the records they cite, not them, unless the question is about the account itself.",
+        "commentary: select the records they cite, not them, unless the question is about the account itself. A FINAL "
+        "or PREFIX is not commentary: it is the program's own record.",
         "Optimize elapsed time without weakening evidence.",
         "Effective question (JSON, null means none: the program's standing account): " + json.dumps(run.get("hint"), ensure_ascii=True),
     ]

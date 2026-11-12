@@ -278,6 +278,76 @@ def test_full_program_leg_results_past_the_old_soft_target_are_all_whole_in_hist
     assert (legs[4]["leg"], legs[4]["conductor"], legs[4]["lines"][0]) == ("Leg 2", 2, 4)
 
 
+def test_every_final_is_whole_and_guaranteed_in_history_order_and_an_open_scope_s_current_prefix_stands_in():
+    rows, interface = program(3)
+    rows[4]["note"] += "\nAccepted: [ap:FINAL1]\n"
+    rows[5]["note"] += "\nAccepted: [ap:CHAINF] and [ap:FINAL2]\n"
+    rows[6]["note"] += "\nStanding history: [ap:FINAL1]\n"  # cited again later: the first citing report places it
+    rows += [node(40 + c, f"UNIT{c:02d}", f"📁 Unit U0{c} · the unit's work", parent=1) for c in (1, 2, 3)]
+    rows += [node(50 + c, f"IMPL{c:02d}", f"📁 Implementation · U0{c}", parent=40 + c) for c in (1, 2, 3)]
+    gate = "```yaml\ngate_record:\n  artifact: Consolidation\n  form: {form}\n  kind: FINAL\n  covers: {{scope: \"{scope}\"}}\n  status: accepted\n```\n\n"
+    rows += [
+        # Unit 1: a SYNTHESIZE FINAL whose title names no "Unit N", and the PREFIX it supersedes.
+        node(60, "FINAL1", "⚖️ CONSOLIDATION · accepted · FINAL · covers U01 · rev 1 · SYNTHESIZE",
+             "```yaml\ndispatch:\n  role: CONSOLIDATOR\n  kind: FINAL\n  covers: {scope: \"[ap:UNIT01]\"}\n```\n\nFINAL ONE "
+             + "f" * 250_000 + " END ONE\n", parent=41, created=NOW - 9000),
+        node(61, "PRE1A", "⚖️ CONSOLIDATION · accepted · PREFIX through Leg 1 · covers U01 · rev 1 · SYNTHESIZE",
+             "OLD UNIT ONE PREFIX", parent=51, created=NOW - 9500),
+        # Unit 2: a chain's SELECT FINAL (once a scope overlay) and a FINAL known only by its own gate record.
+        node(70, "CHAIN2", "📁 Chain 1 · U02 · charter X", parent=52),
+        node(71, "CHAINF", "⚖️ CONSOLIDATION · accepted · FINAL · covers U02 Chain 1 · rev 1 · SELECT [ap:LEG201]",
+             gate.format(form="SELECT", scope="[ap:CHAIN2]") + "CHAIN FINAL BODY\n", parent=70, created=NOW - 8000),
+        node(72, "FINAL2", "Handoff record · the closing account", gate.format(form="SYNTHESIZE", scope="[ap:UNIT02]")
+             + "FINAL TWO " + "g" * 250_000 + " END TWO\n", parent=42, created=NOW - 7000),
+        # Unit 3 is still open: its newest PREFIX is current, the earlier one superseded; an unfilled socket is a prompt.
+        node(80, "PRE3A", "⚖️ CONSOLIDATION · accepted · PREFIX through Leg 1 · covers U03 · rev 1 · SYNTHESIZE",
+             "OLD UNIT THREE PREFIX", parent=53, created=NOW - 3000),
+        node(81, "PRE3B", "⚖️ CONSOLIDATION · DRAFT · PREFIX through Leg 2 · covers U03 · rev 1 · SYNTHESIZE",
+             "CURRENT UNIT THREE PREFIX", parent=53, created=NOW - 2000),
+        node(82, "DISP3", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers U03 · sol61-xhigh", "Only the prompt.",
+             parent=43, created=NOW - 1000),
+        # An archived unit read by reference: its parent lies outside the inventory, so its scope is unknown (never
+        # the program's, which would close the open unit 3) and its title's "covers U09" matches its own PREFIX.
+        node(85, "ARCHF9", "📦 ⚖️ CONSOLIDATION · accepted · FINAL · covers U09 · rev 1 · SYNTHESIZE", "ARCHIVED UNIT NINE FINAL",
+             parent=999, created=NOW - 9900, in_program=False),
+        node(86, "ARCHP9", "📦 ⚖️ CONSOLIDATION · accepted · PREFIX through Leg 1 · covers U09 · rev 1 · SYNTHESIZE",
+             "ARCHIVED UNIT NINE PREFIX", parent=998, created=NOW - 9950, in_program=False),
+        node(90, "SCRTCH", "Unreferenced scratch", "Scratch prose " * 30_000)]
+    result = S.select_sources(rows, interface)
+    # 500K characters of FINALs: the old soft target kept the first and dropped the second (priority 2 working notes).
+    assert result["selectionTargetTokens"] * 4 < 500_000
+    text = result["text"]
+    for body in ("FINAL ONE " + "f" * 250_000 + " END ONE\n", "FINAL TWO " + "g" * 250_000 + " END TWO\n",
+                 "CHAIN FINAL BODY\n", "CURRENT UNIT THREE PREFIX"):
+        assert text.count(body) == 1
+    items = {item["handle"]: item for item in result["items"] if item["class"] == "consolidation"}
+    assert set(items) == {"[ap:FINAL1]", "[ap:CHAINF]", "[ap:FINAL2]", "[ap:ARCHF9]", "[ap:PRE3B]"}
+    assert all(item["priority"] == 0 and item["section"] == "history" and item["full"] for item in items.values())
+    positions = [text.index(marker) for marker in ("REPORT BODY 1", "FINAL ONE", "REPORT BODY 2", "CHAIN FINAL BODY",
+                                                    "FINAL TWO", "REPORT BODY 3", "CURRENT UNIT THREE PREFIX")]
+    assert positions == sorted(positions)  # history order, each beside its scope's Conductor
+    assert items["[ap:FINAL1]"]["attribution"] == ("the consolidator's FINAL · scope: 📁 Unit U01 · the unit's work "
+                                                   "[ap:UNIT01] · the first report citing it")
+    assert "the consolidator's FINAL · scope: as its title names it" in items["[ap:ARCHF9]"]["attribution"]
+    for absent in ("OLD UNIT ONE PREFIX", "OLD UNIT THREE PREFIX", "ARCHIVED UNIT NINE PREFIX", "Scratch prose"):
+        assert absent not in text
+    reasons = {item["handle"]: item["reason"] for item in result["coverage"]["omissions"]}
+    assert reasons["[ap:PRE1A]"] == reasons["[ap:ARCHP9]"] == "A PREFIX whose scope has its FINAL: the FINAL carries it forward"
+    assert reasons["[ap:PRE3A]"] == "An earlier PREFIX: a later PREFIX at its scope carries it forward"
+    assert "soft input target" in reasons["[ap:SCRTCH]"]  # the soft target still drops what it always dropped
+    assert not any(item["class"] == "consolidation" for item in result["coverage"]["omissions"])
+    assert next(item for item in result["inventory"] if item["handle"] == "[ap:DISP3]")["class"] == "working"
+    assert result["measurements"]["consolidation"]["selected"]["items"] == 5  # in the one measured total
+    assert result["measurements"]["consolidation"]["selected"]["characters"] > 500_000
+    listed = [(entry["handle"], entry["kind"], entry["form"], entry["state"], (entry["scope"] or {}).get("handle"),
+               entry["scopeKnown"], entry["conductor"], entry["inPacket"]) for entry in result["consolidations"]]
+    assert listed == [("[ap:FINAL1]", "FINAL", "SYNTHESIZE", "accepted", "[ap:UNIT01]", True, 1, True),
+                      ("[ap:CHAINF]", "FINAL", "SELECT", "accepted", "[ap:CHAIN2]", True, 2, True),
+                      ("[ap:FINAL2]", "FINAL", "SYNTHESIZE", "accepted", "[ap:UNIT02]", True, 2, True),
+                      ("[ap:ARCHF9]", "FINAL", "SYNTHESIZE", "accepted", None, False, None, True),
+                      ("[ap:PRE3B]", "PREFIX", "SYNTHESIZE", "DRAFT", "[ap:UNIT03]", True, None, True)]
+
+
 def test_legacy_fallback_is_qualified_and_self_bodies_are_not_duplicated_by_ancestors():
     rows = [root(), node(2, "WORK01", "Working notes", "A container's own explanation."),
             node(3, "WORK02", "Nested observation", "Unique nested self body.", parent=2)]
