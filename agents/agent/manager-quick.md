@@ -47,7 +47,7 @@ Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persi
 
 ## 3 · Before any code, the documentation
 
-If your first message or prompt hands you a **Project Map**, render it in full before you act with a default `anchor(verb='dock.render', params={'dock_handle': …})` (not headings-only; it stops at the map's child Anchor Docks, so never pass `descend_policy: 'all'`, and open a child Dock only when its description says your work needs it); for several, render each in full before you act. It is small by design, and its descriptions say what matters. Apply reading assignments independently to each map; a shared catalog need not be read twice.
+If your first message or prompt hands you a **Project Map**, render it in full before you act with a default `anchor(verb='dock.render', params={'dock_handle': …})` (not headings-only; it stops at the map's child Anchor Docks, so never pass `descend_policy: 'all'`, and open a child Dock only when its description says your work needs it); for several, render each in full before you act. It is small by design, and its descriptions say what matters. It only points: never create anything inside a map (its 📍 standing rule says where new material goes). Apply reading assignments independently to each map; a shared catalog need not be read twice.
 
 **The map's standing rules bind you from the moment you read them, whatever your prompt says**: the rules at the very top of its root note, and any rule the map marks as binding (what must never reach the repository, a database never to be reset, how tests run here). A must-read tied to an action ("before any test run") is read before that action, whatever your reading levels.
 
