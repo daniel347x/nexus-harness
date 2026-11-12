@@ -325,7 +325,7 @@
       const opened=E.open({title:'📝 Note · again',text:'',key:'item:ras-two',save:keyedSaver('item:ras-two')});
       check('the same note does not open while its RA&S is on its way: a note over the page says so; its text stays on this device',
         opened===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
-        /📝 Note · item:ras-two \(Where it is\) is still being refined and saved \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
+        /📝 Note · item:ras-two \(Where it is\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
         draftOf('item:ras-two')?.text==='um second note');
       three.resolve({text:'Third note.'});await sleep(10);two.resolve({text:'Second note.'});await sleep(10);
       check('…each lands for its own note, in whatever order its Refine finishes '+JSON.stringify(landed),

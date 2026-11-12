@@ -46,6 +46,9 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-ras-menu .opc-note-button { display: block; width: 100%; min-height: 0; text-align: left; border: 0; background: transparent; font-weight: 600; white-space: normal; }
 .opc-note-ras-menu .opc-note-button:is(:hover, :focus-visible, :active) { background: #283d5b; }
 .opc-note-ras-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--text-dim, #8b93a1); }
+/* ✍️ Full / Short, then Save: the writer's choices in RA&S's menu, set apart from Refine's by the writer's purple. */
+.opc-note-ras-menu .opc-note-ras-write { color: #d9ccff; }
+.opc-note-ras-menu .opc-note-button.opc-note-ras-write-full { border-top: 1px solid #4b3f78; }
 
 /* ✍️ Claude writes it (note-editor.js writeNote): one row at the top of a window whose note has a subject (an item or a
    session): ✍️ Short, ✍️ Full (the same purple, outlined: the alternative; the reply view's ✍️ Full wears it too) and the

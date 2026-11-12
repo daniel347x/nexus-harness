@@ -17,14 +17,17 @@
  * saved; a failure says so in a note over the page, naming the note, with Open to bring its text back. Meanwhile the
  * note's row is outlined wherever it is shown (status/subscribe: the row painters paint data-note-pending), then a brief
  * done cue once it has saved.
- * ✍️ Claude writes it (a note with a subject: context.item or context.session) asks Claude, on Dan's subscription
+ * ✍️ Claude writes it (a note with a subject: context.item, context.session, or a View note's context.view) asks Claude, on Dan's subscription
  * (POST /api/note-writer, one sealed Claude Code call), to write the note itself from the same context Refine reads, as
  * one or more blocks by meaning (the prompt is fixed in refine-defaults.js, NOTE_WRITER_*); two buttons start it, ✍️ Short
  * (the prompt plus NOTE_WRITER_SHORT_*: each block about a quarter of what it summarizes) and ✍️ Full (the prompt alone,
  * as it always was). Dan's own message adds one section (NOTE_WRITER_USER_ADDITION); a tool call sends its input and output in the
  * places of the conversation before and after it and comes back as exactly one block (NOTE_WRITER_CALL_*). The window stays open, and
  * the blocks come back on a picker, one checkbox each: OK replaces the note
- * with the checked blocks separated by --- lines (Undo puts the text from before back), Cancel changes nothing.
+ * with the checked blocks separated by --- lines (Undo puts the text from before back), Cancel changes nothing. RA&S's menu also
+ * offers ✍️ Full (or Short), then Save (writeAndSave): the window closes at once and every block is saved as the note in the
+ * background, RA&S's own background run carrying Claude's text instead of Refine's. A View note's subject is the renders of its
+ * outer history (viewRenders); its Refine reads nothing, as before.
  * The message in view (messageView, shared with the reply view): a window on an item shows that message, rendered, whole and scrollable,
  * beside the box on the desktop and between the buttons and the box on the phone, with a toggle to a larger view that leaves the box its
  * focus. A session's note has no one message, so its window stays as it is.
@@ -56,6 +59,9 @@
   // keyboard; past MARKDOWN_LIMIT its exact text (item-stars.js's bound on a message rendered whole). MESSAGE_BUDGET: the least of its
   // conversation the note-context route will send with it (bytes).
   const DRAW_AT_ONCE = 32 * 1024, MARKDOWN_LIMIT = 1024 * 1024, MESSAGE_BUDGET = 5 * 1024;
+  // A View note's ✍️ reads its renders up to this many characters in all (about 180K tokens by the boom's measure, characters ÷ 2.2):
+  // one sealed writer call then answers in a minute or two, well inside its time limit, with no gatherer.
+  const VIEW_BUDGET = 400 * 1000;
 
   function el(tag, cls, content) { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
@@ -279,6 +285,7 @@
   // session:…) with this browser's Refine context choice (whole or budgeted, the one budget); the server cuts a long item
   // head and tail, unless context.whole asks for it whole (a reply). Rejects with why; Refine then goes on without it and says so.
   async function noteConversation(open, settings, signal) {
+    if (open.context?.view) return viewRenders(open, signal);
     const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
     const budget = Math.max(5, Math.min(400, Number(settings.budgetKb) || 50)) * 1024, ask = mode + ':' + budget;
     if (open.conversation?.ask === ask) return open.conversation.data;
@@ -290,11 +297,71 @@
     open.conversation = { ask, data };
     return data;
   }
+  // @beacon[
+  //   id=opc-pane@noteEditorViewRenders,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A View note's subject for ✍️ (context.view from view-history.js noteSubject: a saved view's or a Recent root's outer history): every render of it, the root then each handle opened from it in the order Dan opened them, read through View's own POST /api/glimpse/render three at a time, each whole up to its share of VIEW_BUDGET (fitRenders: small renders whole, the rest cut head and tail with a marked line) and joined under ===== RENDER n of N ===== lines, the one Dan stood at marked. Read once per window, deterministically, no gatherer: about 180K tokens at most, so the sealed writer answers in a minute or two. An unreadable render stays as its name and why; none readable rejects with why. Refine never reads it.,
+  // ]
+  async function viewRenders(open, signal) {
+    if (open.conversation?.ask === 'view') return open.conversation.data;
+    const view = open.context.view;
+    let material = view.renders ? view : null;
+    if (!material) { try { material = await view.material?.(); } catch (e) { if (signal.aborted) throw e; material = null; } }
+    const renders = Array.isArray(material?.renders) ? material.renders.filter(r => r && typeof r.label === 'string' && r.request && typeof r.request === 'object') : [];
+    if (signal.aborted) throw cancelled();
+    if (!renders.length) throw new Error('this View root could not be read back');
+    const read = async r => {
+      try {
+        const response = await fetch('/api/glimpse/render', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r.request) });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || typeof data?.markdown !== 'string') return { text: '', why: data?.error || 'HTTP ' + response.status };
+        return { text: data.markdown, why: data.markdown.trim() ? '' : 'it rendered empty' };
+      } catch (e) { if (signal.aborted) throw e; return { text: '', why: e.message || 'unreadable' }; }
+    };
+    const out = new Array(renders.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(3, renders.length) }, async () => { while (next < renders.length) { const i = next++; out[i] = await read(renders[i]); } }));
+    if (signal.aborted) throw cancelled();
+    const readable = out.filter(o => o.text.trim()).length;
+    if (!readable) throw new Error('none of its renders could be read (' + (out[0]?.why || 'unknown error') + ')');
+    const fitted = fitRenders(out.map(o => o.text), VIEW_BUDGET), n = renders.length;
+    const item = renders.map((r, i) => '===== RENDER ' + (i + 1) + ' of ' + n + ' · ' + r.label + (r.here ? ' · where Dan stopped' : '') +
+      (out[i].why ? ' · not readable: ' + out[i].why : fitted[i].cut ? ' · cut to fit' : '') + ' =====' + (fitted[i].text ? '\n' + fitted[i].text : '')).join('\n\n');
+    const data = { schemaVersion: 1, kind: 'view', item, history: '', after: '', historyBytes: 0, afterBytes: 0,
+      view: { read: readable, total: n, cut: fitted.filter(f => f.cut).length, bytes: utf8Size(item) } };
+    open.conversation = { ask: 'view', data };
+    return data;
+  }
+  // Each render whole up to an equal share of the budget, what a smaller one leaves going to the larger ones; past its share a render
+  // keeps its first two thirds and its last third around one marked line, never a split character.
+  function fitRenders(texts, budget) {
+    const caps = new Array(texts.length), order = texts.map((_, i) => i).sort((a, b) => texts[a].length - texts[b].length);
+    let left = budget;
+    order.forEach((i, k) => { caps[i] = Math.min(texts[i].length, Math.floor(left / (order.length - k))); left -= caps[i]; });
+    const whole = (text, at) => at > 0 && at < text.length && /[\udc00-\udfff]/.test(text[at]) ? at - 1 : at;
+    return texts.map((text, i) => {
+      if (caps[i] >= text.length) return { text, cut: false };
+      const head = whole(text, Math.ceil(caps[i] * 2 / 3)), tail = whole(text, text.length - (caps[i] - head));
+      return { text: text.slice(0, head) + '\n\n[… ' + (tail - head).toLocaleString() + ' characters of this render left out to fit …]\n\n' + text.slice(tail), cut: true };
+    });
+  }
+  // open's context.view (view-history.js noteSubject): its renders now ({label, request, here?} each), or material() reading them when the
+  // writer starts (a Recent root whose trail is not at hand); the root's name for the writer's heading. Anything else: no View subject.
+  function viewContext(view) {
+    if (!view || typeof view !== 'object' || !(Array.isArray(view.renders) || typeof view.material === 'function')) return null;
+    return { view: { title: typeof view.title === 'string' ? view.title : '', ...(Array.isArray(view.renders) ? { renders: view.renders } : { material: view.material }) } };
+  }
   // What went with the note, for the status line: "with 32 KB of its conversation", "with the noted item (conversation
   // unavailable)", "(conversation unavailable)" (a session's note: its conversation, or unavailable); a note opened with
-  // no context says "(no conversation context)".
+  // no context says "(no conversation context)", and so does a View note's Refine; its writer says "with 4 View renders (38 KB)".
   function contextSaid(open, data) {
     if (!open.context) return '(no conversation context)';
+    if (open.context.view) {
+      const v = data?.view;
+      return v ? 'with ' + v.read + (v.read < v.total ? ' of ' + v.total : '') + ' View render' + (v.total === 1 ? '' : 's') + ' (' + sizeSaid(v.bytes) + (v.cut ? ', cut to fit' : '') + ')' : '(no conversation context)';
+    }
     const bytes = (data?.historyBytes || 0) + (data?.afterBytes || 0), size = bytes < 1024 ? bytes + ' bytes' : Math.round(bytes / 1024) + ' KB';
     if ((data?.item || open.context.session) && bytes) return 'with ' + size + ' of its conversation';
     if (open.context.session && data && !data.unavailable) return '(its conversation has no messages yet)';
@@ -370,9 +437,12 @@
   // provider call. Resolves {cleaned, next: the whole note with the passage replaced, said: what went}; rejects on a failure
   // or once `signal` aborts. progress(text) hears its status lines.
   async function cleanPassage(open, job, signal, progress) {
+    // A job that brings its own text (✍️ → Save: Claude's blocks, writtenNote) rides the same background save as RA&S.
+    if (job.produce) return job.produce(signal);
     const { core, settings, thinking, passage, what } = job, { original, usingSelection, start, end, transcription } = passage;
     let data = null;
-    if (open.context) {
+    // A View note's renders are its writer's subject, never Refine's context: its Refine reads nothing, as before.
+    if (open.context && !open.context.view) {
       progress('Refining ' + what + '… reading its conversation');
       try { data = await noteConversation(open, settings, signal); }
       catch (e) { if (signal.aborted) throw e; data = null; }
@@ -438,14 +508,18 @@
   //   id=opc-pane@noteEditorWriterRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one request composer of both writers (✍️ Short and ✍️ Full in the Edit Note window; the reply view's blocks through reply.js blocksRequest): the fixed system prompt (NOTE_WRITER_SYSTEM_PROMPT plus a reply's own addition), then the user parts in reading order: the conversation before the subject · THE SUBJECT (the item, a reply's whole turn, or a session's whole conversation) · what followed it · the existing text (only when there is some) · the task with the block marker; empty parts are left out. words.kind (subjectKind) changes only what it names: 'user' (Dan's own message) adds its kind's one section to the system prompt; 'call' (a tool call) adds its own section, puts the call's INPUT where the conversation before goes and its OUTPUT where what followed goes, around the call's head as THE SUBJECT (callParts; no conversation), and NOTE_WRITER_CALL_REMINDER (exactly one block) after the task; the notes' forms are NOTE_WRITER_KINDS, the reply's words.kinds. words.mode 'short' adds exactly two texts and nothing else: NOTE_WRITER_SHORT_ADDITION at the end of the system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task. An assistant's message (any other kind, or none) in any mode but short is the request byte for byte as both writers sent it before short mode existed (tests/note-writer.test.cjs holds that golden).,
+  //   comment=The one request composer of both writers (✍️ Short and ✍️ Full in the Edit Note window; the reply view's blocks through reply.js blocksRequest): the fixed system prompt (NOTE_WRITER_SYSTEM_PROMPT plus a reply's own addition), then the user parts in reading order: the conversation before the subject · THE SUBJECT (the item, a reply's whole turn, or a session's whole conversation) · what followed it · the existing text (only when there is some) · the task with the block marker; empty parts are left out. words.kind (subjectKind) changes only what it names: 'user' (Dan's own message) adds its kind's one section to the system prompt; 'call' (a tool call) adds its own section, puts the call's INPUT where the conversation before goes and its OUTPUT where what followed goes, around the call's head as THE SUBJECT (callParts; no conversation), and NOTE_WRITER_CALL_REMINDER (exactly one block) after the task; the notes' forms are NOTE_WRITER_KINDS, the reply's words.kinds. A View note (context.view) sends its renders (viewRenders) as THE SUBJECT under NOTE_WRITER_VIEW_PREAMBLE and adds NOTE_WRITER_VIEW_ADDITION to the system prompt, before short mode's. words.mode 'short' adds exactly two texts and nothing else: NOTE_WRITER_SHORT_ADDITION at the end of the system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task. An assistant's message (any other kind, or none) in any mode but short is the request byte for byte as both writers sent it before short mode existed (tests/note-writer.test.cjs holds that golden).,
   // ]
   function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim(), short = words.mode === 'short';
-    const kind = !open.context?.session && (words.kind === 'user' || words.kind === 'call') ? (words.kinds || NOTE_WRITER_KINDS)[words.kind] : null, call = !!kind && words.kind === 'call';
+    const view = !!open.context?.view;
+    const kind = !open.context?.session && !view && (words.kind === 'user' || words.kind === 'call') ? (words.kinds || NOTE_WRITER_KINDS)[words.kind] : null, call = !!kind && words.kind === 'call';
     if (open.context?.session) {
       const title = String(open.context.title || '').trim();
       parts.push(fill(NOTE_WRITER_SESSION_PREAMBLE, values({ session_name: title ? ' “' + title + '”' : '', subject: data.history })));
+    } else if (view) {
+      const title = String(open.context.view.title || '').trim();
+      parts.push(fill(NOTE_WRITER_VIEW_PREAMBLE, values({ view_name: title ? ' “' + title + '”' : '', subject: data.item })));
     } else if (call) {
       const { head, input, output } = callParts(data.item);
       if (input.trim()) parts.push(fill(NOTE_WRITER_CALL_INPUT_PREAMBLE, values({ input })));
@@ -460,7 +534,7 @@
     parts.push(fill(words.task || NOTE_WRITER_TASK, values({ existing_rule: (words.rules || NOTE_WRITER_EXISTING_RULES)[own ? 'given' : 'empty'] })));
     if (call) parts.push(fill(NOTE_WRITER_CALL_REMINDER, values({})));
     if (short) parts.push(NOTE_WRITER_SHORT_REMINDER);
-    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || '') + (kind?.addition || '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
+    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || '') + (kind?.addition || '') + (view ? NOTE_WRITER_VIEW_ADDITION : '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
   }
   // The reply's blocks, deterministically: split on the lines that are exactly NOTE_WRITER_BLOCK_MARK (spaces around it
   // allowed); text before the first marker is a block of its own; empty blocks drop out; a reply wrapped whole in one
@@ -482,11 +556,54 @@
   function utf8Size(text) { try { return new TextEncoder().encode(text).length; } catch (_) { return String(text).length; } }
   function sizeSaid(bytes) { return bytes < 1024 ? bytes + ' bytes' : Math.round(bytes / 1024) + ' KB'; }
 
+  // ✍️ → Save's text, away from any window: the same context read, request and sealed call as ✍️ (writeNote), and every block that
+  // comes back kept, joined as OK joins checked blocks (--- lines between; a tool call's into its one block). Rejects with why.
+  async function writtenNote(open, mode, existing, signal) {
+    let data = null, why = '';
+    try { data = await noteConversation(open, refineSettings(), signal); }
+    catch (e) { if (signal.aborted) throw e; why = e.message || 'unknown error'; }
+    if (signal.aborted) throw cancelled();
+    const subject = open.context.session ? data?.history : data?.item;
+    if (!subject || !subject.trim()) {
+      throw new Error('Claude can’t write this note: ' + (open.context.session ? 'its conversation could not be read' : open.context.view ? 'its View renders could not be read'
+        : 'the item this note is about could not be read') + (why ? ' (' + why + ')' : ''));
+    }
+    const kind = open.context.session || open.context.view ? null : subjectKind(data), settings = writerSettings();
+    const request = writerRequest(open, data, existing, { mode, kind });
+    open.lastWrite = request;  // for checks: exactly what went
+    const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking }) });
+    let reply = null;
+    try { reply = await response.json(); } catch (_) { reply = null; }
+    if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') {
+      throw new Error('Claude couldn’t write the note: ' + (reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status)));
+    }
+    const blocks = parseBlocks(reply.text);
+    if (!blocks.length) throw new Error('Claude answered with no text');
+    const next = blocks.join(kind === 'call' ? '\n\n' : '\n\n---\n\n');
+    return { cleaned: next, next, said: '' };
+  }
+  // @beacon[
+  //   id=opc-pane@noteEditorWriteAndSave,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. With the note's text safe on this device (keepText, as RA&S checks) it hands inBackground a job whose text is Claude's (job.produce: writtenNote, the same context, request and sealed call as ✍️, every block kept, --- between them), so the window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. The text in the box goes as ✍️ reads it (hint, instruction, his own words) and blank means everything. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
+  // ]
+  function writeAndSave(open, mode = 'full') {
+    if (open.run || open.saving || open.writing || open.picker || !open.context) return Promise.resolve('refused');
+    mode = mode === 'short' ? 'short' : 'full';
+    const existing = open.box.value;
+    // The text is on this device (its unsaved copy, or the saved note itself) before the window goes: nothing can be lost.
+    if (open.key && keepText(open.key, existing, open.saved)) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
+    return writeNote(open, mode);
+  }
+
   // @beacon[
   //   id=opc-pane@noteEditorWriteNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item or context.session; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes, the topic and the one fact that places it) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude and the other waiting (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*, plus NOTE_WRITER_SHORT_* in short mode: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) for the subject's kind (subjectKind: an assistant's message as always; Dan's own message with its one section; a tool call with its input and output around it in place of the conversation, which then does not go, and exactly one block, the reply joined into one should several come back) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line names the mode first (a short note, a full note), then what it is doing, what went (how much of its conversation; for a call its input and output) and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker, its heading naming the mode); a failure says why and leaves the note unchanged.,
+  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item, context.session or a View note's context.view; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes, the topic and the one fact that places it) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude and the other waiting (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*, plus NOTE_WRITER_SHORT_* in short mode: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) for the subject's kind (subjectKind: an assistant's message as always; Dan's own message with its one section; a tool call with its input and output around it in place of the conversation, which then does not go, and exactly one block, the reply joined into one should several come back) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line names the mode first (a short note, a full note), then what it is doing, what went (how much of its conversation; for a call its input and output) and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker, its heading naming the mode); a failure says why and leaves the note unchanged.,
   // ]
   async function writeNote(open, mode = 'short') {
     if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
@@ -735,7 +852,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root has no subject. One multi-line textarea with Refine After --- Undo Delete Cancel RA&S and Save plus Short/Full Claude writing for a readable subject. Phone: the full visible screen and textEntry's shared ⌨ at the box's lower right while the keyboard is down; desktop: the original panel and textarea. An item shows messageView beside the work or above it on the phone with its larger-view toggle; other notes keep one column. Focus inside the tap raises the keyboard. Escape closes the picker then the menu then the window keeping unsaved text; Cancel drops it; successful Save/Delete close after the caller saves. Background RA&S keeps its per-note run and recovery; a running note says so rather than opening twice. Removed on close with its entry's listeners retired.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). One multi-line textarea with Refine After --- Undo Delete Cancel RA&S and Save plus Short/Full Claude writing for a readable subject, whose RA&S menu adds ✍️ Full/Short, then Save (writeAndSave). Phone: the full visible screen and textEntry's shared ⌨ at the box's lower right while the keyboard is down; desktop: the original panel and textarea. An item shows messageView beside the work or above it on the phone with its larger-view toggle; other notes keep one column. Focus inside the tap raises the keyboard. Escape closes the picker then the menu then the window keeping unsaved text; Cancel drops it; successful Save/Delete close after the caller saves. Background RA&S keeps its per-note run and recovery; a running note says so rather than opening twice. Removed on close with its entry's listeners retired.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
@@ -744,11 +861,11 @@
     // a session's key (and context.title, its name on the row).
     const noteContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item, ...(context.call === true ? { call: true } : {}) }
       : typeof context?.session === 'string' && context.session.startsWith('session:')
-        ? { session: context.session, title: typeof context.title === 'string' ? context.title : '' } : null;
+        ? { session: context.session, title: typeof context.title === 'string' ? context.title : '' } : viewContext(context?.view);
     // How a note over the page names it: the window's title, and for an item where it is (a session's title already names it).
     const name = String(title) + (noteContext?.item && subtitle ? ' (' + String(subtitle) + ')' : '');
     if (typeof key === 'string' && runs.has(key)) {
-      notify(runs.get(key).name + ' is still being refined and saved (RA&S); open it again once it has saved.');
+      notify(runs.get(key).name + ' is still being written or refined and saved in the background (RA&S); open it again once it has saved.');
       return false;
     }
     if (current) close();
@@ -769,7 +886,8 @@
       const writer = (mode, cls, how) => {
         const b = el('button', 'opc-note-button ' + cls, WRITER_MODES[mode]); b.type = 'button';
         b.title = 'Claude writes this note for you, on your Claude subscription, as ' + how + ' It reads ' + (noteContext.call ? 'the tool call, its input and its output, and answers with one block, which you keep with OK.'
-          : (noteContext.item ? 'the item and its conversation' : 'this session’s conversation') + ' and answers with one or more blocks by topic, and you check the ones to keep.') +
+          : (noteContext.item ? 'the item and its conversation' : noteContext.view ? 'the renders of this View root and of every handle opened from it' : 'this session’s conversation') +
+            ' and answers with one or more blocks by topic, and you check the ones to keep.') +
           ' Text already in the note is read as a hint, an instruction or your own words.';
         return b;
       };
@@ -805,7 +923,7 @@
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip; return b; };
     const refineButton = button('Refine', 'opc-note-refine', 'Clean up the selection, or the whole note, with your Refine settings' +
       (noteContext?.item ? ' and, as context, the item this note is about and its own conversation'
-        : noteContext ? ' and, as context, this session’s whole conversation' : ' (no conversation context)'));
+        : noteContext?.session ? ' and, as context, this session’s whole conversation' : ' (no conversation context)'));
     const afterButton = button('After ---', 'opc-note-after', 'Clean up only the part after the last --- line (or the selection)');
     const undoButton = button('Undo', 'opc-note-undo', 'Put back the text from before the last Refine (once more brings the refined text back)');
     const cancel = button('Cancel', 'opc-note-cancel', 'Close without saving; unsaved text is dropped');
@@ -813,14 +931,24 @@
     deleteButton.hidden = !saved.trim();
     // RA&S, the main box's Refine & Send for a note: its two choices over it, as the main box's menu.
     const rasButton = button('RA&S', 'opc-note-ras', 'Refine or After ---, then Save: one tap refines, then saves once Refine has applied its result; ' +
-      'the window closes at once and the note is refined and saved in the background (its text stays on this device until it has saved). Nothing is saved if Refine fails or is cancelled.');
+      'the window closes at once and the note is refined and saved in the background (its text stays on this device until it has saved). Nothing is saved if Refine fails or is cancelled.' +
+      (noteContext ? ' Or ✍️ Full (or Short), then Save: Claude writes the blocks in the background and every one of them is saved as the note.' : ''));
     rasButton.setAttribute('aria-haspopup', 'menu'); rasButton.setAttribute('aria-expanded', 'false'); rasButton.setAttribute('aria-label', 'Refine or After ---, then Save');
     const rasMenu = el('span', 'opc-note-ras-menu'), rasSlot = el('span', 'opc-note-ras-slot');
     rasMenu.setAttribute('role', 'menu'); rasMenu.setAttribute('aria-label', 'Refine or After ---, then Save'); rasMenu.hidden = true;
     const choice = (label, hint, cls) => { const b = button(label, 'opc-note-ras-choice ' + cls, label + ': ' + hint); b.setAttribute('role', 'menuitem'); b.append(el('small', '', hint)); return b; };
     const rasRefine = choice('Refine, then Save', 'The selection, else the whole note', 'opc-note-ras-refine');
     const rasBreak = choice('After ---, then Save', 'The text after the last ---, else the whole note', 'opc-note-ras-break');
-    rasMenu.append(rasRefine, rasBreak); rasSlot.append(rasMenu, rasButton);
+    // With a subject Claude can read, ✍️ in one tap too (writeAndSave): Claude writes the blocks in the background and every one of them
+    // is saved as the note, the window closing at once, as RA&B's → Send does for a reply. Full first: the one Dan reaches for.
+    const writeThen = !noteContext ? [] : [['full', 'Every block Claude writes, full, becomes the note: no picking'], ['short', 'The same, with short blocks']].map(([mode, hint]) => {
+      const item = choice(WRITER_MODES[mode] + ', then Save', hint, 'opc-note-ras-write opc-note-ras-write-' + mode);
+      item.title += '. The window closes at once; the text in the box is read as ' + WRITER_MODES[mode] + ' reads it, and blank means the whole subject.';
+      item.addEventListener('pointerdown', event => event.preventDefault());
+      item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void writeAndSave(state, mode); });
+      return item;
+    });
+    rasMenu.append(rasRefine, rasBreak, ...writeThen); rasSlot.append(rasMenu, rasButton);
     const saveButton = button('Save', 'opc-note-save', 'Save this note (an empty note removes it)');
     undoButton.hidden = true;
     tools.append(refineButton, afterButton, undoButton); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);

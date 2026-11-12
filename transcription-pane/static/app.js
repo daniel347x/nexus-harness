@@ -3417,7 +3417,10 @@ function wire() {
     },
     send(text, {automatic=false} = {}) {
       if (!drafts) throw new Error('drafts are unavailable on this page');
-      const d = drafts.stage(text); void send(d.id,automatic); return d.id;
+      const d = drafts.stage(text);
+      // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
+      status('↩ Reply sending by itself from its ' + drafts.nameOf(d.id) + ' chip · the box is untouched: keep dictating, ＋ is safe', 'info');
+      void send(d.id,automatic); return d.id;
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));

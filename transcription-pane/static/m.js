@@ -5610,7 +5610,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       target:()=>{ const t=state.target; if (!t) return null; const id=mid(t); return {session:OC_SID.test(id || '') ? 'opencode:'+id : 'claude:'+id,name:t.title || 'the Manager'}; },
       send(text, {automatic=false} = {}) {
         if (!drafts) throw new Error('drafts are unavailable on this page');
-        const d=drafts.stage(text); void paneActivity('send',phoneSend)(true,d.id,automatic); return d.id;
+        const d=drafts.stage(text);
+        // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
+        notice('↩ Reply sending by itself from its '+drafts.nameOf(d.id)+' chip · your box is untouched: keep dictating, ＋ is safe.');
+        void paneActivity('send',phoneSend)(true,d.id,automatic); return d.id;
       }}});
     if (drafts) globalThis.opcReply?.shelf($('drafts'));
     globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });

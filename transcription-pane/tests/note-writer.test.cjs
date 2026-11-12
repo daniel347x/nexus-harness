@@ -196,3 +196,51 @@ test('the reply\'s Refine reads a tool call as a tool call; a message\'s turn is
   assert.equal(core.replyContext({ turn: CALL_ITEM, call: true }).between[0].text, fill(rc.__turn.call, CALL_ITEM));
   assert.ok(rc.__turn.call.startsWith('===== THE TOOL CALL BEING REPLIED TO (READ-ONLY) =====') && rc.__turn.call.includes('its input and its output'));
 });
+
+// A View note (context.view: a saved view's or a Recent root's outer history): its renders are THE SUBJECT under the View preamble,
+// the View addition joins the system prompt before short mode's, no conversation goes, and Dan's own text reads as for any note.
+// Every golden case above is unchanged (no case has context.view).
+test('a View note sends its renders as the subject, with the View addition', () => {
+  const V = vm.runInContext('({ add: NOTE_WRITER_VIEW_ADDITION })', ctx), item = E.writerRequest({ context: { item: 'item:x' } }, { item: 'x' }, '');
+  const open = { context: { view: { title: 'Root name', renders: [] } } }, data = { item: '===== RENDER 1 of 1 · the root · Root name =====\n# Root name\nBody', history: 'never sent', after: '' };
+  const full = E.writerRequest(open, data, ''), short = E.writerRequest(open, data, 'the plan', { mode: 'short', kind: 'call' });
+  assert.equal(full.system, item.system + V.add);
+  assert.ok(full.user.startsWith('===== THE SUBJECT: a View history “Root name” =====') && full.user.includes('<subject>\n' + data.item + '\n</subject>'));
+  assert.ok(!full.user.includes('never sent') && !full.user.includes('<conversation>') && !full.user.includes('<existing-note>'));
+  assert.equal(short.system, item.system + V.add + T.addition, 'a kind never applies to a View note; short mode still adds its text last');
+  assert.ok(short.user.includes('<existing-note>\nthe plan\n</existing-note>') && short.user.endsWith('\n\n' + T.reminder));
+  for (const r of [full, short]) assert.ok(!r.system.includes('{{') && !r.user.includes('{{'));
+});
+
+// What the writer reads for a View note: every render through View's own route, in trail order, under its RENDER line (the one Dan
+// stood at marked, an unreadable one kept as its name and why), the whole packet fitted to the budget (small renders whole, the
+// large cut head and tail around one marked line), read once per window; and the status line's words. Refine never reads it.
+test('a View note reads its renders once, in order, fitted to the budget', async () => {
+  const asked = [], sizes = { a: 1000, b: 900000, c: 5000 };
+  ctx.fetch = async (url, init) => {
+    const body = JSON.parse(init.body), key = body.value.node || body.value.dock; asked.push([url, key, body.options]);
+    if (key === 'gone') return { ok: false, status: 404, json: async () => ({ error: 'node not found' }) };
+    return { ok: true, status: 200, json: async () => ({ markdown: '# ' + key + '\n' + 'x'.repeat(sizes[key]) + 'END-' + key }) };
+  };
+  const renders = [['the root · A', 'a', true], ['opened from it · B', 'b'], ['opened from it · Gone', 'gone'], ['opened from it · C', 'c']]
+    .map(([label, key, here]) => ({ label, request: { kind: 'parcel', value: key === 'b' ? { dock: key } : { node: key }, options: { headings_only: false } }, ...(here ? { here } : {}) }));
+  const open = { context: { view: { title: 'A', renders } } }, signal = new AbortController().signal;
+  const data = await E.noteConversation(open, {}, signal);
+  assert.deepEqual(asked.map(a => a[1]), ['a', 'b', 'gone', 'c']);
+  assert.ok(asked.every(a => a[0] === '/api/glimpse/render' && a[2].headings_only === false));
+  const lines = data.item.split('\n').filter(l => l.startsWith('===== RENDER'));
+  assert.deepEqual(lines, ['===== RENDER 1 of 4 · the root · A · where Dan stopped =====', '===== RENDER 2 of 4 · opened from it · B · cut to fit =====',
+    '===== RENDER 3 of 4 · opened from it · Gone · not readable: node not found =====', '===== RENDER 4 of 4 · opened from it · C =====']);
+  assert.ok(data.item.includes('END-a') && data.item.includes('END-c') && data.item.includes('END-b'), 'small renders whole, the cut one keeps its end');
+  assert.ok(/\[… [\d,]+ characters of this render left out to fit …\]/.test(data.item));
+  assert.ok(data.item.length < 400 * 1000 + 2000, 'within the budget');
+  assert.deepEqual({ read: data.view.read, total: data.view.total, cut: data.view.cut }, { read: 3, total: 4, cut: 1 });
+  assert.equal(await E.noteConversation(open, {}, signal), data, 'read once per window');
+  assert.equal(asked.length, 4);
+  assert.match(E.contextSaid(open, data), /^with 3 of 4 View renders \(\d+ KB, cut to fit\)$/);
+  assert.equal(E.contextSaid(open, null), '(no conversation context)', 'what a View note’s Refine says: it reads nothing');
+  ctx.fetch = async () => ({ ok: false, status: 502, json: async () => ({ error: 'daemon down' }) });
+  await assert.rejects(E.noteConversation({ context: { view: { title: 'A', renders } } }, {}, signal), /none of its renders could be read \(daemon down\)/);
+  await assert.rejects(E.noteConversation({ context: { view: { title: 'A', material: async () => null } } }, {}, signal), /could not be read back/);
+  delete ctx.fetch;
+});

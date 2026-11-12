@@ -19,6 +19,8 @@
     ['mint', '#86efac'], ['amber', '#f59e0b'], ['lavender', '#c4b5fd'], ['coral', '#ff7a5c'], ['olive', '#9aa83a'],
     ['indigo', '#818cf8'], ['salmon', '#fa8072'], ['aqua', '#5eead4'], ['silver', '#cbd5e1']];
   const MAX = PALETTE.length, HOLD_MS = 480, HOLD_SLOP = 10, SENT_MS = 2500;
+  // ＋ touches no other draft: a Refine, RA&S or reply Send running in the background keeps its own draft, by id, whatever the box shows.
+  const ADD_TIP = 'New draft: an empty box in the next colour. The other drafts stay as they are, and anything running in the background (a Refine, RA&S, a reply’s Send, a note being saved) carries on untouched.';
   // Persisted marks survive a reload (a Refine cut off by one says so); 'sending' and 'sent' live in this page only.
   const MARKS = new Set(['refining', 'refined', 'failed']);
 
@@ -251,7 +253,7 @@
     let menu = null, hold = null, swallow = false;
     const plus = doc.createElement('button');
     plus.type = 'button'; plus.className = 'dr-add'; plus.textContent = '＋';
-    plus.title = 'New draft: an empty box in the next colour; the other drafts stay as they are';
+    plus.title = ADD_TIP;
     plus.setAttribute('aria-label', 'New draft');
     plus.addEventListener('click', () => { closeMenu(); add(); });
     row.append(plus);
@@ -330,7 +332,7 @@
         chip.setAttribute('aria-label', PALETTE[d.color][0] + ' draft: ' + label(d.text) + (states[mark] ? ', ' + states[mark] : ''));
       }
       plus.disabled = !store.canAdd();
-      plus.title = plus.disabled ? 'All ' + MAX + ' draft colours are in use: send or delete a draft first' : 'New draft: an empty box in the next colour; the other drafts stay as they are';
+      plus.title = plus.disabled ? 'All ' + MAX + ' draft colours are in use: send or delete a draft first' : ADD_TIP;
       const lit = chips.get(store.activeId());
       if (lit && typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
         const a = lit.offsetLeft, b = a + lit.offsetWidth;

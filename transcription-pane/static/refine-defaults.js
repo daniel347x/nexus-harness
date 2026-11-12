@@ -582,6 +582,31 @@ const NOTE_WRITER_KINDS = Object.freeze({
   call: Object.freeze({ addition: NOTE_WRITER_CALL_ADDITION, item: NOTE_WRITER_CALL_PREAMBLE }),
 });
 
+// A View note (a saved view's, or a Recent root's on the phone; note-editor.js writerRequest with context.view): the subject is one of
+// Dan's View histories, a root and the documents he opened from it, sent as their renders in the order he opened them (viewRenders:
+// read deterministically through View's own render route, each whole up to its share of a fixed budget, cut head and tail beyond it).
+// The addition joins the system prompt before short mode's; the preamble wraps the renders. His EXISTING NOTE TEXT reads as for any note.
+const NOTE_WRITER_VIEW_ADDITION = [
+  '',
+  'THIS TIME THE SUBJECT IS A VIEW HISTORY (this adds to what is said above)',
+  'THE SUBJECT is not a conversation item but one of Dan\'s View histories: a Workflowy document he opened in his Manager App\'s',
+  'View (the root) and the documents he then opened from it, one after another, each rendered as Markdown, in the order he opened',
+  'them. They are pages of his own records (programs, specs, results, to-do lists, notes). Summarize what they say together, by',
+  'meaning, as described above: blocks follow the topics across the renders, never one block per render, and a render that only',
+  'repeats or points to another adds nothing of its own. There is no conversation around them. A render marked as cut keeps its',
+  'start and its end around one marked line; one marked as not readable is only its name.',
+].join('\n');
+
+const NOTE_WRITER_VIEW_PREAMBLE = [
+  '===== THE SUBJECT: a View history{{view_name}} =====',
+  'Dan is writing this note about a root he opened in View and the documents he opened from it. The text between the <subject>',
+  'tags is their renders, the root first, each after its own line ===== RENDER n of N · how it was opened · its name =====',
+  '(the one marked "where Dan stopped" is the document he was reading when he left).',
+  '<subject>',
+  '{{subject}}',
+  '</subject>',
+].join('\n');
+
 // ===== Reply to an earlier turn (reply.js): fixed defaults, not editable parts =====
 // Phase 1 and Phase 3 run the STANDARD Refine (the four editable parts, the standard draft wrappers): <chat-history> (the
 // turn's own conversation before it) · THE TURN · CHAT AFTER IT · REPLY MODE · draft before · <transcription> · draft after ·
