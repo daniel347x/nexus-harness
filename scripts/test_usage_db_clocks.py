@@ -1,5 +1,7 @@
-"""Per-call clocks the ledger keeps for OpenCode calls (usage_db_sources.ingest_opencode): request start,
-first output (time to first token), stream end and completion; an unknown first output stays NULL."""
+"""Per-call clocks the ledger keeps for OpenCode calls (usage_db_sources.ingest_opencode) and native Claude
+calls (usage_db_claude, from the host's call-timing sidecar): request start, first output (time to first
+token), stream end and completion; an unknown clock stays NULL."""
+from datetime import datetime, timezone
 import json
 import sqlite3
 import sys
@@ -9,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from usage_db_claude import ingest_claude  # noqa: E402
 from usage_db_sources import ingest_opencode  # noqa: E402
 from usage_db_store import CALL_COLUMNS, connect  # noqa: E402
 
@@ -84,6 +87,117 @@ class OpenCodeClocks(unittest.TestCase):
             self.assertEqual(tuple(db.execute("SELECT id, first_output_ms FROM calls").fetchone()), ("opencode:old", None))
         finally:
             db.close()
+
+
+S0 = 1_794_000_000.0  # s
+BASE, FORK = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+
+def assistant(sid, mid, at):
+    stamp = datetime.fromtimestamp(at, timezone.utc).isoformat().replace("+00:00", "Z")
+    return {"type": "assistant", "sessionId": sid, "timestamp": stamp, "uuid": mid + sid[:4],
+            "message": {"id": mid, "model": "claude-opus-5-5", "stop_reason": "tool_use", "content": [],
+                        "usage": {"input_tokens": 2, "cache_read_input_tokens": 90_000,
+                                  "cache_creation_input_tokens": 100, "output_tokens": 600}}}
+
+
+def timing(mid, requested_at, first=1.5, stop=21.5, ttft_ms=None, started=1.4):
+    return {"mid": mid, "sid": BASE, "generation": 1, "requested_at": requested_at,
+            "started_at": S0 + started, "ttft_ms": ttft_ms, "first_output_at": S0 + first, "stopped_at": S0 + stop}
+
+
+class ClaudeClocks(unittest.TestCase):
+    """Native Claude calls take their clocks from the host's call-timing sidecar (claude_headless/call_timing.py)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.db = connect(root / "ledger.sqlite")
+        self.projects, self.timings = root / "projects", root / "call-timings"
+        (self.projects / "slug").mkdir(parents=True)
+        self.timings.mkdir()
+        self.day = self.timings / (datetime.fromtimestamp(S0, timezone.utc).strftime("%Y-%m-%d") + ".jsonl")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def transcript(self, sid, rows):
+        with (self.projects / "slug" / f"{sid}.jsonl").open("a") as stream:
+            stream.writelines(json.dumps(row) + "\n" for row in rows)
+
+    def sidecar(self, *lines, tail=""):
+        with self.day.open("a") as stream:
+            stream.writelines(json.dumps(line) + "\n" for line in lines)
+            stream.write(tail)
+
+    def build(self, records=None):
+        receipt = ingest_claude(self.db, self.projects, records or {}, S0 - 60, S0 + 3600, self.timings)
+        rows = {r[0].removeprefix("claude:"): tuple(r)[1:] for r in self.db.execute(
+            "SELECT id, session_id, first_output_ms, streamed_duration_ms, duration_ms FROM calls")}
+        return rows, receipt
+
+    def test_a_timed_call_gets_all_three_clocks_and_an_untimed_one_stays_null(self):
+        self.transcript(BASE, [assistant(BASE, "msg_timed", S0 + 2), assistant(BASE, "msg_old", S0 + 30)])
+        self.sidecar(timing("msg_timed", S0))
+        rows, receipt = self.build()
+        self.assertEqual(rows["msg_timed"], ("cc-" + BASE, 1_500, 21_500, 21_500))
+        self.assertEqual(rows["msg_old"], ("cc-" + BASE, None, None, None))
+        self.assertEqual((receipt["timing_lines"], receipt["timed_calls"]), (1, 1))
+
+    def test_without_a_requesting_frame_the_start_is_message_start_less_native_ttft(self):
+        self.transcript(BASE, [assistant(BASE, "msg_retry", S0 + 2)])
+        self.sidecar(timing("msg_retry", None, ttft_ms=400))
+        self.assertEqual(self.build()[0]["msg_retry"][1:], (500, 20_500, 20_500))
+
+    def test_no_start_or_an_inconsistent_line_keeps_null(self):
+        self.transcript(BASE, [assistant(BASE, "msg_nostart", S0 + 2), assistant(BASE, "msg_backwards", S0 + 3)])
+        self.sidecar(timing("msg_nostart", None), timing("msg_backwards", S0 + 30))
+        rows, _ = self.build()
+        self.assertEqual(rows["msg_nostart"][1:], (None, None, None))
+        self.assertEqual(rows["msg_backwards"][1:], (None, None, None))
+
+    def test_a_late_line_fills_an_emitted_call_and_an_unfinished_line_waits(self):
+        self.transcript(BASE, [assistant(BASE, "msg_late", S0 + 2)])
+        partial = json.dumps(timing("msg_late", S0))
+        self.sidecar(tail=partial[:20])
+        self.assertEqual(self.build()[0]["msg_late"][1:], (None, None, None))
+        self.sidecar(tail=partial[20:] + "\n")
+        rows, receipt = self.build()
+        self.assertEqual(rows["msg_late"][1:], (1_500, 21_500, 21_500))
+        self.assertEqual(receipt["timing_lines"], 1)
+        self.assertNotIn("malformed_timing_lines", receipt)
+        self.assertEqual(self.build()[1].get("timed_calls"), None)  # applied once; an unchanged file is skipped
+
+    def test_a_line_before_its_transcript_row_waits_for_it(self):
+        self.sidecar(timing("msg_early", S0))
+        self.assertNotIn("msg_early", self.build()[0])
+        self.transcript(BASE, [assistant(BASE, "msg_early", S0 + 2)])
+        self.assertEqual(self.build()[0]["msg_early"][1:], (1_500, 21_500, 21_500))
+
+    def test_the_first_line_for_a_message_wins_and_malformed_lines_are_counted(self):
+        self.transcript(BASE, [assistant(BASE, "msg_twice", S0 + 2)])
+        self.day.write_text("not json\n" + json.dumps({"sid": BASE}) + "\n")
+        self.sidecar(timing("msg_twice", S0), timing("msg_twice", S0 - 100))
+        rows, receipt = self.build()
+        self.assertEqual(rows["msg_twice"][1:], (1_500, 21_500, 21_500))
+        self.assertEqual(receipt["malformed_timing_lines"], 2)
+
+    def test_copied_fork_history_keeps_its_one_base_row_and_its_clocks(self):
+        launched = S0 + 10
+        self.transcript(BASE, [assistant(BASE, "msg_base", S0 + 2)])
+        self.transcript(FORK, [assistant(FORK, "msg_base", S0 + 2), assistant(FORK, "msg_fork", S0 + 12)])
+        self.sidecar(timing("msg_base", S0), timing("msg_fork", S0 + 11, first=11.5, stop=13.0))
+        rows, _ = self.build({FORK: {"forked_from": "cc-" + BASE, "first_launched_at": launched}})
+        self.assertEqual(rows["msg_base"], ("cc-" + BASE, 1_500, 21_500, 21_500))
+        self.assertEqual(rows["msg_fork"], ("cc-" + FORK, 500, 2_000, 2_000))
+        self.assertEqual(sorted(rows), ["msg_base", "msg_fork"])
+
+    def test_no_sidecar_folder_changes_nothing(self):
+        self.transcript(BASE, [assistant(BASE, "msg_timed", S0 + 2)])
+        receipt = ingest_claude(self.db, self.projects, {}, S0 - 60, S0 + 3600)
+        self.assertEqual(receipt["calls_upserted"], 1)
+        self.assertNotIn("timing_lines", receipt)
 
 
 if __name__ == "__main__":

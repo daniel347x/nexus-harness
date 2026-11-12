@@ -32,6 +32,7 @@ from .root_search import judge as judge_root_search
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
 from . import adoption, channels
+from .call_timing import CallTimings
 from .stdio_probe import probe as stdio_probe_check, PROBE_BUDGET_SECONDS as STDIO_PROBE_BUDGET_SECONDS
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
@@ -550,6 +551,7 @@ class NativeSession:
         self.control_tasks = set()
         self.context_revision = 0
         self.context_stream = None
+        self.call_timings = CallTimings(getattr(host, 'root', None), self.sid, self.generation)
         self.settled_since = None  # monotonic, never restored across host/process generations
         self.work_revision = 0
         self.frame_number = 0
@@ -990,6 +992,9 @@ class NativeSession:
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
             self.event('protocol_attention', {'frame_cursor': cursor, 'error': type(error).__name__})
             self.update(protocol_attention=True)
+        # usage_db's speed clocks; never raises. Bytes a channel reader found already written read late.
+        self.call_timings.observe(event, raw_ref['arrival_time'], offset,
+            getattr(getattr(self.process, 'stdout', None), 'backlog_end', 0))
 
     def track_tool_use(self, block):
         """One main-thread tool_use (stream start or assistant frame): a Bash may move the shell until its result,

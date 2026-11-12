@@ -99,6 +99,12 @@ class Reader:
         self.offset = self.checkpoint = offset
         self.last_offset = offset
         self.revision = 0
+        # Bytes already written when this reader starts (adoption) or rewinds are read late: their read
+        # time is not their own, so call timings skip them. Only that diagnostic reads this.
+        try:
+            self.backlog_end = self.size()
+        except OSError:
+            self.backlog_end = float('inf')
         self.wake = asyncio.Event()
         self.error = None
         self.yield_read = False
@@ -149,8 +155,10 @@ class Reader:
         return self.last_offset
 
     def reset(self, offset):
-        if self.size() < offset:
+        size = self.size()
+        if size < offset:
             raise ShortFile('channel shorter than committed stream end')
+        self.backlog_end = size
         self.offset = self.checkpoint = offset
         self.revision += 1
         self.error = None

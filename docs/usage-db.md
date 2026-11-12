@@ -112,10 +112,20 @@ thinking level and billing-account filters, `--json`, and `--output PATH`.
   `first_output_ms` the time to its first output (the first reasoning, tool or
   text item's stored start, as `telemetry --phases` measures it; NULL when that
   item has no start, usually text); `streamed_duration_ms` the end of the
-  provider stream; `duration_ms` the step's completion, after its tools. Native
-  Claude rows carry none of them (NULL), and rows loaded before a column existed
-  stay NULL until a build reaches their still-retained source. Any rate built on
-  them excludes NULLs.
+  provider stream; `duration_ms` the step's completion, after its tools.
+- **Clocks of a native Claude call** come from the Claude host's call-timing
+  log (`claude-headless/call-timings/<UTC date>.jsonl` beside `host.sqlite3`,
+  one line per primary call at its `message_stop`, matched by provider message
+  id; [host doc](claude-headless-host.md#call-timings-for-the-usage-ledger)).
+  They count from the host's arrival of the CLI's `requesting` frame, else
+  `message_start` less the CLI's own `ttft_ms`: `first_output_ms` to the first
+  content block, `streamed_duration_ms` to `message_stop`, and `duration_ms`
+  the same, since tools run between calls. `timestamp` stays the transcript's
+  time for the response, not the request start. Calls before the host carried
+  the log, native Agent subagents' calls and calls the host read late (after a
+  restart or a storage rewind) stay NULL.
+- Rows loaded before a column existed stay NULL until a build reaches their
+  still-retained source. Any rate built on the clocks excludes NULLs.
 - Missing usage is not a zero-token success. Failed/refused native responses
   retain their error code. Internal retry attempts without separately persisted
   usage cannot be recovered as distinct calls. Retained native sources do not

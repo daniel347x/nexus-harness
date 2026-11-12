@@ -1199,6 +1199,19 @@ startup. An unindexed append (including an older host's) invalidates coverage; a
 uses the original scan. Raw-input deduplication, first-frame cursors and all task-proof reasons stay
 unchanged. `forget` removes both the frame pointers and coverage with the session's other rows.
 
+### Call timings for the usage ledger
+
+For each primary model call `CallTimings` (`call_timing.py`) keeps the read arrival times of three frames
+the host already parses: the CLI's `system/status` `requesting` (request start), the first
+`content_block_start` (first output) and `message_stop` (stream end), plus `message_start`'s native
+`ttft_ms`, keyed by `api_message_id`. At `message_stop` it appends one JSON line to
+`<state>/call-timings/<UTC date>.jsonl` (0600; outside `host.sqlite3` and its transactions, never
+fsynced); `usage_db build` loads it ([Counting and rates](usage-db.md#counting-and-rates)). It changes
+nothing a session sends or receives and never raises: a line that cannot be written is dropped, and so is
+a call with any frame a channel reader found already written when it started or rewound (adoption,
+`clear_infrastructure_error`), because that read time is not the frame's. Native Agent child frames are not
+timed. Old days' files stay; removing one loses only clocks not yet loaded.
+
 ### Durable conversation rows (prepared; operator activation remains gated)
 
 The same private `host.sqlite3` also holds display-row structure and raw-frame witnesses, not prose

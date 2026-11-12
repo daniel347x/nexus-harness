@@ -15,6 +15,11 @@ costs one stat and only appended bytes are parsed; a partially written last
 line waits for its newline. Response maxima and fork boundaries persist across
 builds, which makes incremental runs idempotent. Helper tables are prefixed
 ``claude_ingest_`` and live beside the shared ledger schema.
+
+The host's call-timing sidecar (``claude_headless/call_timing.py``: one line
+per primary call, keyed by the same provider message id) is read the same way
+and fills a call's ``first_output_ms``, ``streamed_duration_ms`` and
+``duration_ms``; a call without a line keeps them NULL.
 """
 from __future__ import annotations
 
@@ -26,7 +31,7 @@ import time
 
 from oc_claude_usage import (FIELDS, auth_kind, classify, fork_base,
                              fork_message_base, short_title, timestamp)
-from usage_db_store import upsert_call, upsert_session
+from usage_db_store import state_get, state_put, upsert_call, upsert_session
 
 # A transcript file older than the requested window by more than this margin
 # cannot hold a response inside it; mtimes and row timestamps are written
@@ -58,7 +63,13 @@ TABLE_SQL = (
     """CREATE TABLE IF NOT EXISTS claude_ingest_sessions (
         session_id TEXT PRIMARY KEY, sid TEXT NOT NULL,
         agent TEXT NOT NULL DEFAULT '', agent_type TEXT, title TEXT)""",
+    """CREATE TABLE IF NOT EXISTS claude_ingest_timings (
+        mid TEXT PRIMARY KEY, sid TEXT, generation INTEGER,
+        requested_at REAL, started_at REAL, ttft_ms REAL,
+        first_output_at REAL, stopped_at REAL,
+        applied INTEGER NOT NULL DEFAULT 0)""",
 )
+TIMING_COLUMNS = ("requested_at", "started_at", "ttft_ms", "first_output_at", "stopped_at")
 
 RESPONSE_COLUMNS = (
     "mid", "at", "first_sid", "first_agent", "model", "effort", "request_id",
@@ -95,12 +106,37 @@ def _load_json_list(value):
     return parsed if isinstance(parsed, list) else []
 
 
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _clocks(requested_at, started_at, ttft_ms, first_output_at, stopped_at):
+    """A timed call's ledger clocks in ms from its request start.
+
+    The start is the host's arrival of the CLI's ``requesting`` frame, else
+    ``message_start``'s arrival less the CLI's own ``ttft_ms`` (a retry after a
+    broken stream sends no new ``requesting``). Tools run between calls, so the
+    call's completion is its stream end. Anything inconsistent stays unknown.
+    """
+    start = (requested_at if _number(requested_at) else
+             started_at - ttft_ms / 1000 if _number(started_at) and _number(ttft_ms) else None)
+    if start is None or not _number(stopped_at) or stopped_at < start:
+        return {}
+    streamed = round((stopped_at - start) * 1000)
+    clocks = {"streamed_duration_ms": streamed, "duration_ms": streamed}
+    if _number(first_output_at) and start <= first_output_at <= stopped_at:
+        clocks["first_output_ms"] = round((first_output_at - start) * 1000)
+    return clocks
+
+
 class _ClaudeIngest:
     """One incremental pass over the native transcript tree."""
 
-    def __init__(self, db, projects, records, since, until):
+    def __init__(self, db, projects, records, since, until, timings=None):
         self.db = db
         self.projects = Path(projects)
+        self.timings = Path(timings) if timings is not None else None
+        self.timing_pending = set()
         self.records = records or {}
         self.since = float(since)
         self.until = float(until)
@@ -122,6 +158,8 @@ class _ClaudeIngest:
             self.db.execute(statement)
         self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_claims_mid "
                         "ON claude_ingest_claims(mid)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_timings_pending "
+                        "ON claude_ingest_timings(applied, stopped_at)")
 
     def _load_files(self):
         self.files = {
@@ -399,6 +437,65 @@ class _ClaudeIngest:
         for mid in mids:
             self.claims.pop(mid, None)
 
+    def load_timings(self):
+        """Read the host's daily call-timing files from persisted byte offsets.
+
+        The first line for a message id wins (the host writes one per live
+        call). Lines not yet applied to a call row are revisited until their
+        response is loaded, so a timing that arrives before or after its
+        transcript row lands either way.
+        """
+        if self.timings is None or not self.timings.is_dir():
+            return
+        first_day = time.strftime("%Y-%m-%d", time.gmtime(self.since - 86400))
+        for path in sorted(self.timings.glob("*.jsonl")):
+            if path.stem < first_day:
+                continue
+            key = "claude-timings:" + str(path)
+            old = state_get(self.db, key, {})
+            try:
+                stat = path.stat()
+                offset = old.get("offset", 0)
+                if old.get("inode") != stat.st_ino or offset > stat.st_size:
+                    offset = 0
+                if offset == stat.st_size:
+                    continue
+                with path.open("rb") as stream:
+                    stream.seek(offset)
+                    while stream.tell() < stat.st_size:
+                        begin = stream.tell()
+                        raw = stream.readline(stat.st_size - begin)
+                        if not raw.endswith(b"\n"):
+                            stream.seek(begin)  # the host's unfinished last line
+                            break
+                        try:
+                            line = json.loads(raw)
+                            mid = line["mid"]
+                            if not isinstance(mid, str) or not mid:
+                                raise ValueError
+                            values = [line.get(column) for column in TIMING_COLUMNS]
+                            values = [value if _number(value) else None for value in values]
+                        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                            self.diagnostics["malformed_timing_lines"] += 1
+                            continue
+                        self.diagnostics["timing_lines"] += self.db.execute(
+                            "INSERT OR IGNORE INTO claude_ingest_timings(mid,sid,generation," +
+                            ",".join(TIMING_COLUMNS) + ") VALUES (?,?,?,?,?,?,?,?)",
+                            (mid, line.get("sid"), line.get("generation"), *values)).rowcount
+                    offset = stream.tell()
+            except OSError:
+                self.diagnostics["unreadable_timing_files"] += 1
+                continue
+            state_put(self.db, key, {"offset": offset, "inode": stat.st_ino})
+        self.timing_pending = {row[0] for row in self.db.execute(
+            "SELECT mid FROM claude_ingest_timings WHERE applied=0 AND stopped_at>=?",
+            (self.since - OLD_FILE_MARGIN,))}
+
+    def _timing(self, mid):
+        row = self.db.execute("SELECT " + ",".join(TIMING_COLUMNS) +
+                              " FROM claude_ingest_timings WHERE mid=?", (mid,)).fetchone()
+        return None if row is None else _clocks(*row)
+
     # -------------------------------------------------------------------- merge
 
     def _merge(self, block, copied):
@@ -510,7 +607,7 @@ class _ClaudeIngest:
         for mid, emitted in self.db.execute(
                 "SELECT mid,emitted_at FROM claude_ingest_responses "
                 "WHERE at>=? AND at<?", (self.since, self.until)):
-            if emitted is None or mid in self.affected:
+            if emitted is None or mid in self.affected or mid in self.timing_pending:
                 mids.append(mid)
         mids.sort(key=lambda mid: ((self.responses.get(mid) or
                                     self._load_response(mid) or {}).get("at") or 0,
@@ -591,6 +688,11 @@ class _ClaudeIngest:
                 row["service_tier"] = response["service_tier"]
             if response["error_code"]:
                 row["error_code"] = response["error_code"]
+            clocks = self._timing(mid)
+            if clocks is not None:
+                row.update(clocks)
+                self.db.execute("UPDATE claude_ingest_timings SET applied=1 WHERE mid=?", (mid,))
+                self.diagnostics["timed_calls"] += 1
             self.diagnostics["changed_calls"] += upsert_call(self.db, row)
             self.diagnostics["calls_upserted"] += 1
             if not response["usage_known"]:
@@ -727,6 +829,11 @@ class _ClaudeIngest:
             except Exception as error:  # one malformed file never hides the rest
                 self.diagnostics["file_failures"] += 1
                 self.diagnostics["last_file_error"] = type(error).__name__
+        try:
+            self.load_timings()
+        except Exception as error:  # the clocks are optional; never the calls
+            self.timing_pending = set()
+            self.diagnostics["timing_failure"] = type(error).__name__
         self._emit()
         self.diagnostics["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         return dict(self.diagnostics)
@@ -736,14 +843,15 @@ class _ClaudeIngest:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Streams finite native transcript snapshots from persisted byte offsets, merges provider-message counters and fork claims, and retains current-generation account and launch-effort evidence without assigning it backwards to older generations.,
+#   comment=Streams finite native transcript snapshots from persisted byte offsets, merges provider-message counters and fork claims, retains current-generation account and launch-effort evidence without assigning it backwards to older generations, and fills first-output and stream clocks from the host's call-timing sidecar by provider message id.,
 # ]
-def ingest_claude(db, projects, records, since, until):
+def ingest_claude(db, projects, records, since, until, timings=None):
     """Upsert native Claude responses in ``[since, until)`` and their sessions.
 
     ``projects`` is the native projects root, ``records`` is
-    ``oc_claude_usage.read_host`` keyed by native UUID, and all times are epoch
+    ``oc_claude_usage.read_host`` keyed by native UUID, ``timings`` the host's
+    ``call-timings`` folder (None: no clocks), and all times are epoch
     seconds. Returns a diagnostics dictionary; a missing projects root returns
     a status instead of raising. The caller owns the transaction.
     """
-    return _ClaudeIngest(db, projects, records, since, until).run()
+    return _ClaudeIngest(db, projects, records, since, until, timings).run()

@@ -46,9 +46,10 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Incrementally loads native OpenCode and deduplicated Claude responses into the independent ledger, enriches GPT tiers, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
+#   comment=Incrementally loads native OpenCode and deduplicated Claude responses (with the Claude host's call clocks) into the independent ledger, enriches GPT tiers, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
 # ]
 def build(db, args, since, until):
+    from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
     from usage_db_phases import stamp_phases
@@ -59,7 +60,8 @@ def build(db, args, since, until):
     records = read_host(args.host_db)
     with open_source(args.opencode_db) as source:
         receipt["opencode"] = ingest_opencode(db, source, since, until)
-        receipt["claude"] = ingest_claude(db, args.projects_root, records, since, until)
+        receipt["claude"] = ingest_claude(db, args.projects_root, records, since, until,
+                                          Path(args.host_db).parent / TIMING_DIR)
         receipt["classification"] = classify_sessions(db, source, records)
     receipt["tap"] = ingest_tap(db, args.tap, since, until)
     receipt["phases"] = stamp_phases(db, since, until, args.opencode_db, args.host_db)
