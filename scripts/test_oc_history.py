@@ -2547,6 +2547,8 @@ def test_the_compact_copy_keeps_turn_and_tool_rows_beside_an_unchanged_body(arch
     assert (calls['toolu_1']['class'], calls['toolu_1']['class_rules']) == ('tests', 'tt0.4')
     assert (calls['toolu_1']['started_at'], calls['toolu_1']['ended_at']) == (1790858100000, 1790858109500)
     assert calls['toolu_2']['edited_paths'] == json.dumps(['/r/a.py'])
+    assert (calls['toolu_1']['waits_on_kind'], calls['toolu_1']['waits_on']) == (None, None)   # a test run waits on nothing named
+    assert facts['waits_rules'] == 'w1'
     assert facts_of(e.con, OC)['turns'][0]['kind'] == 'launch'
 
 

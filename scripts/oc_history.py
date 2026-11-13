@@ -700,7 +700,7 @@ class Telemetry:
 #   id=opc-history@compact_facts,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The compact copy's telemetry rows for one session, through the ledger's own reader (usage_db_turns): the launch stamp, every turn with its send kind, sender, leg and absorption, and every tool call with its whole input, clocks, background run and completion notice, tt0.4 class, edited paths and exit, in epoch ms. None when unreadable: the body is archived regardless and trimming never waits on it.,
+#   comment=The compact copy's telemetry rows for one session, through the ledger's own reader (usage_db_turns): the launch stamp, every turn with its send kind, sender, leg and absorption, and every tool call with its whole input, clocks, background run and completion notice, tt0.4 class, what a wait waits on, edited paths and exit, in epoch ms. None when unreadable: the body is archived regardless and trimming never waits on it.,
 # ]
 def compact_facts(backend, key, *, path=None, record=None, info=None, messages=None, sources=None):
     """History's compact copy of one session's telemetry (the ledger's turns and tool_calls), or None."""

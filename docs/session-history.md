@@ -586,7 +586,7 @@ Each gzip UTF-8 JSON-lines image contains:
 4. After a session written since the launch-stamp program, a `type: "facts"` line (`key`, `version`,
    `sha256`, `facts`): its **compact copy's telemetry rows**, `{stamp, turns, tool_calls}` in the usage
    ledger's `turns` / `tool_calls` shape with epoch-ms clocks (whole tool inputs, start and end, background
-   run and notice, tt0.4 class, edited paths, exit; each turn's send kind, sender and leg). The archive keeps
+   run and notice, tt0.4 class, what a wait waits on, edited paths, exit; each turn's send kind, sender and leg). The archive keeps
    them in the `facts` side table, written in the session's own transaction; `valid_turns`,
    `archive_version` and the trim gate do not read them, an older backup simply has none, and the usage
    ledger rebuilds its rows from them alone (`usage_db backfill`; docs/usage-db.md).

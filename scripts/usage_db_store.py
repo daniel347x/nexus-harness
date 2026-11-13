@@ -54,7 +54,7 @@ TURN_TABLE_SQL = (
     """CREATE TABLE IF NOT EXISTS tool_calls (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, call_id TEXT NOT NULL,
         call_row TEXT, tool TEXT NOT NULL, input TEXT, started_at REAL, ended_at REAL, background INTEGER,
         run_id TEXT, notice_at REAL, class TEXT, class_rules TEXT, edited_paths TEXT, exit_status TEXT,
-        exit_code INTEGER, source TEXT)""",
+        exit_code INTEGER, source TEXT, waits_on_kind TEXT, waits_on TEXT)""",
     "CREATE INDEX IF NOT EXISTS tool_calls_session_time ON tool_calls(session_id, started_at)",
     """CREATE TABLE IF NOT EXISTS turns_ingest_state (session_id TEXT PRIMARY KEY, source TEXT NOT NULL,
         signature TEXT, built_at REAL, turns INTEGER, tool_calls INTEGER)""",
@@ -108,6 +108,10 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     """)
     for statement in TURN_TABLE_SQL:
         db.execute(statement)
+    have = {row[1] for row in db.execute("PRAGMA table_info(tool_calls)")}
+    for name in ("waits_on_kind", "waits_on"):   # added after the table (launch-stamp Leg 2)
+        if name not in have:
+            db.execute(f"ALTER TABLE tool_calls ADD COLUMN {name} TEXT")
     _ensure_columns(db)
     db.execute("DROP VIEW IF EXISTS call_details")
     db.execute("""

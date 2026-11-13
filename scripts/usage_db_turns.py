@@ -13,7 +13,8 @@ copy back into ledger rows with no transcript at all.
   same steps), united with stamped `launch` / `follow-up` turns; `leg_check` flags a start only one side marks.
 - **Tool calls** keep the whole input (a shell command whole; any other string value over INPUT_STRING_CAP
   characters keeps its head and tail), start and end, the background run id and its completion notice, the tt0.4
-  class (TOOLTIME_RULES[TT_VERSION], `usage_db_tooltime_tt04.yaml`), edited paths and exit status.
+  class (TOOLTIME_RULES[TT_VERSION], `usage_db_tooltime_tt04.yaml`), what a wait waits on (`waits_of`, WAITS_VERSION),
+  edited paths and exit status.
 
 Nothing refuses: an unknown or missing value is stored as given and counted in `warnings`. Times: the ledger stores
 UTC epoch seconds; facts carry epoch milliseconds (History's rule) and the ledger rows divide by 1000.
@@ -31,7 +32,7 @@ import sqlite3
 import time
 
 from oc_claude_view import queued_message
-from oc_telemetry import FOLLOWUP_RX, own_steps, result_text, segment_bounds
+from oc_telemetry import FOLLOWUP_RX, HEREDOC_RX, own_steps, result_text, segment_bounds
 from usage_db_store import TURN_TABLE_SQL
 
 try:  # the shared module Piece A owns; without it every kind falls back to wording
@@ -44,6 +45,9 @@ FACTS_VERSION = 1
 # to swap rules: add the new file here, point TT_VERSION at it; the next builds re-class stored rows, see reclass).
 TOOLTIME_RULES = {"tt0.4": "usage_db_tooltime_tt04.yaml"}
 TT_VERSION = "tt0.4"
+# What a wait waits on (waits_on): its own derivation, versioned like the class; bump it when waits_of changes and
+# the next builds (or `usage_db reclass`) re-derive every stored row from its stored input.
+WAITS_VERSION = "w1"
 INPUT_STRING_CAP = 8000      # characters of one non-command string value kept whole in a tool input
 OLD_FILE_MARGIN = 3600.0     # a never-seen source older than the build window by more than this waits for backfill
 SHELL_COMMAND_KEYS = ("command", "cmd")
@@ -73,7 +77,8 @@ VERB_KIND = {"rules": "relay", "writes": "steer", "asks": "question"}
 TURN_COLUMNS = ("id", "session_id", "at", "input_id", "kind", "kind_source", "sender", "sender_kind", "absorbed",
                 "leg", "leg_source", "leg_check", "stamp_row", "source")
 TOOL_COLUMNS = ("id", "session_id", "call_id", "call_row", "tool", "input", "started_at", "ended_at", "background",
-                "run_id", "notice_at", "class", "class_rules", "edited_paths", "exit_status", "exit_code", "source")
+                "run_id", "notice_at", "class", "class_rules", "edited_paths", "exit_status", "exit_code", "source",
+                "waits_on_kind", "waits_on")
 def ensure_tables(db):
     for statement in TURN_TABLE_SQL:
         db.execute(statement)
@@ -139,23 +144,110 @@ def class_of(tool, stored_input, version=TT_VERSION):
     return tool_classes(version).classify(tool, command_of(tool, value))
 
 
+SID = r"(?:ses_[0-9A-Za-z]{20,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+SEAT = r"(?:oc_seat\.sh|oc_seat\.py|oc\.sh\s+seat|oc\.sh\s+claude|oc_claude\.py)['\"]?"
+SEAT_WAIT = re.compile(rf"{SEAT}\s+(?:--\S+\s+\S+\s+)*wait\b([^;&|\n]*)")
+SEAT_RESUME = re.compile(rf"{SEAT}\s+(?:--\S+\s+\S+\s+)*resume\s+({SID})")
+WAIT_ON = re.compile(rf"--wait-on[= ]\s*({SID})")
+SOCKET_ARG = re.compile(r"--socket[= ]\s*['\"]?(\[ap:[A-Za-z0-9]{6}\]|[0-9a-f]{8})")
+LOOP = re.compile(r"\b(?:until|while)\b(.*?)(?:;|\n)\s*do\b", re.S)
+SHELL_WAIT = re.compile(r"(?:^|[;&|(\n]|\bdo|\bthen)\s*wait\s+(\$\{?\w+\}?|\$!|\d+)")
+LOOP_PID = re.compile(r"kill\s+-0\s+(\$\{?\w+\}?|\d+)|/proc/(\$\{?\w+\}?|\d+)\b|ps\s+-p\s+(\$\{?\w+\}?|\d+)")
+LOOP_PATH = re.compile(r"(?:\[\[?|\btest)\s+(?:!\s+)?-[efsdr]\s+(['\"]?)([^\s'\"\]]+)\1|\bls\s+(?:-\w+\s+)*(['\"]?)([^\s'\";|&>]+)\3")
+TMUX_TARGET = re.compile(r"\btmux\s+(?:wait-for\s+(?:-\w\s+)?([^\s'\";|&]+)|[^;&|\n]*?\s-t\s*(['\"]?)([^\s'\";|&]+)\2)")
+SSH = re.compile(r"(?:^|[\s;&|(])ssh\s+([^;&|\n]*)")
+SSH_ARG_OPTIONS = set("bcDEeFIiJLlmOopQRSWw")
+
+
+def _ssh_host(rest):
+    words = rest.split()
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if word.startswith("-"):
+            skip = len(word) == 2 and word[1] in SSH_ARG_OPTIONS
+            continue
+        return word.strip("'\"")
+    return None
+
+
+def waits_of(tool, stored_input):
+    """(waits_on_kind, waits_on) for one stored tool call, or (None, None): what the command itself names as the thing
+    it waits on (a session id, a pid, a polled marker path, a tmux target, an ssh host), in that order of precedence.
+    A pure function of the stored row: shell commands only, wrappers stripped as tt0.4 strips them, heredoc bodies
+    ignored; nothing is inferred beyond the command's own words (a bare sleep names nothing)."""
+    if tool not in tool_classes().shell_tools:
+        return None, None
+    try:
+        value = json.loads(stored_input) if isinstance(stored_input, str) else stored_input
+    except ValueError:
+        value = stored_input
+    command = command_of(tool, value)
+    if not isinstance(command, str) or not command.strip():
+        return None, None
+    bare = HEREDOC_RX.sub(lambda m: m[1] + " " + m[4], command)
+    stripped, previous = bare, None
+    while previous != stripped:
+        previous = stripped
+        for pattern in tool_classes().strip:
+            stripped = pattern.sub("", stripped, count=1)
+    for text in (stripped, bare):
+        wait = SEAT_WAIT.search(text)
+        if wait:
+            ids = re.findall(SID, wait.group(1))
+            if ids:
+                return "session", ",".join(dict.fromkeys(ids))
+            socket = SOCKET_ARG.search(wait.group(1))
+            if socket:
+                return "session", socket.group(1)
+        found = WAIT_ON.search(text) or (SEAT_RESUME.search(text) if "--no-wait" not in text else None)
+        if found:
+            return "session", found.group(1)
+        found = SHELL_WAIT.search(text)
+        if found:
+            return "pid", found.group(1)
+        for loop in LOOP.finditer(text):
+            found = LOOP_PID.search(loop.group(1))
+            if found:
+                return "pid", next(g for g in found.groups() if g)
+            found = LOOP_PATH.search(loop.group(1))
+            if found:
+                return "path", found.group(2) or found.group(4)
+        found = TMUX_TARGET.search(text)
+        if found:
+            return "tmux", found.group(1) or found.group(3)
+        found = SSH.search(text)
+        if found:
+            host = _ssh_host(found.group(1))
+            if host:
+                return "host", host
+    return None, None
+
+
 # @beacon[
 #   id=usage-db-turns@reclass,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Re-classes stored tool_calls whose class_rules is not the loaded rules version, from their stored tool name and input alone (class_of); bounded per call so the 15-minute build converges over a few runs after a rules swap, and free once a version is complete (remembered in the ledger's state).,
+#   comment=Re-derives stored tool_calls after a change of the tool-time rules (TT_VERSION) or of the wait derivation (WAITS_VERSION): class and waits_on from each row's stored tool name and input alone (class_of, waits_of), walking the table by rowid from a cursor kept in the ledger's state; bounded per call so the 15-minute build converges over a few runs, and free once a derivation is complete.,
 # ]
-def reclass(db, version=TT_VERSION, limit=None):
-    """Bring stored rows to `version`; returns how many changed. `limit` bounds one call (None: all)."""
+def reclass(db, version=TT_VERSION, limit=None, waits=WAITS_VERSION):
+    """Bring every stored row to these rules and this wait derivation; returns rows visited. `limit` bounds one call
+    (None: all). Rows written meanwhile are already current."""
     from usage_db_store import state_get, state_put
-    if state_get(db, "tool_calls_class_rules") == version:
+    target = {"rules": version, "waits": waits}
+    state = state_get(db, "tool_calls_derivation") or {}
+    if {k: state.get(k) for k in target} == target and state.get("done"):
         return 0
-    rows = db.execute("SELECT id, tool, input FROM tool_calls WHERE class_rules IS NOT ?" +
-                      (" LIMIT ?" if limit else ""), (version, limit) if limit else (version,)).fetchall()
-    db.executemany("UPDATE tool_calls SET class=?, class_rules=? WHERE id=?",
-                   [(class_of(tool, stored, version), version, ident) for ident, tool, stored in rows])
-    if not limit or len(rows) < limit:
-        state_put(db, "tool_calls_class_rules", version)
+    after = state.get("after", 0) if {k: state.get(k) for k in target} == target else 0
+    rows = db.execute("SELECT rowid, id, tool, input FROM tool_calls WHERE rowid>? ORDER BY rowid" +
+                      (" LIMIT ?" if limit else ""), (after, limit) if limit else (after,)).fetchall()
+    db.executemany("UPDATE tool_calls SET class=?, class_rules=?, waits_on_kind=?, waits_on=? WHERE id=?",
+                   [(class_of(tool, stored, version), version, *waits_of(tool, stored), ident)
+                    for _rowid, ident, tool, stored in rows])
+    state_put(db, "tool_calls_derivation", {**target, "after": rows[-1][0] if rows else after,
+                                            "done": not limit or len(rows) < limit})
     return len(rows)
 
 
@@ -541,14 +633,15 @@ def build_facts(items, *, session, receipts=None, manager=False, launch=None):
                           "class": classes.classify(call["tool"], command_of(call["tool"], call["raw"])),
                           # the row's class_rules names the rules that classed it; reclass() moves old rows on
                           "class_rules": classes.version, "edited_paths": edited_paths(call["tool"], call["raw"]),
-                          "exit_status": exit_status, "exit_code": exit_code})
+                          "exit_status": exit_status, "exit_code": exit_code,
+                          **dict(zip(("waits_on_kind", "waits_on"), waits_of(call["tool"], call["raw"])))})
         if call["background"] and not notice:
             warnings["background_without_notice"] += 1
     for row in rows:
         for key in ("pos", "stamp_leg"):
             row.pop(key, None)
     return {"v": FACTS_VERSION, "stamp": _plain_stamp(launch), "turns": rows, "tool_calls": tool_rows,
-            "warnings": dict(warnings)}
+            "waits_rules": WAITS_VERSION, "warnings": dict(warnings)}
 
 
 def _plain_stamp(stamp):
@@ -658,13 +751,16 @@ def ledger_rows(session_id, facts, source):
     for c in facts.get("tool_calls") or ():
         if c.get("class_rules") != TT_VERSION:   # a copy classed under older rules: the ledger holds the current ones
             c = {**c, "class": class_of(c.get("tool") or "unknown", c.get("input")), "class_rules": TT_VERSION}
+        if facts.get("waits_rules") != WAITS_VERSION:   # an older copy (or none): derive what each wait waits on
+            c = {**c, **dict(zip(("waits_on_kind", "waits_on"), waits_of(c.get("tool") or "unknown", c.get("input"))))}
         calls.append({"id": f"{session_id}:{c['call_id']}", "session_id": session_id, "call_id": c["call_id"],
                       "call_row": c.get("call_row"), "tool": c.get("tool") or "unknown", "input": c.get("input"),
                       "started_at": seconds(c.get("started_at")), "ended_at": seconds(c.get("ended_at")),
                       "background": c.get("background"), "run_id": c.get("run_id"),
                       "notice_at": seconds(c.get("notice_at")), "class": c.get("class"),
                       "class_rules": c.get("class_rules"), "edited_paths": c.get("edited_paths"),
-                      "exit_status": c.get("exit_status"), "exit_code": c.get("exit_code"), "source": source})
+                      "exit_status": c.get("exit_status"), "exit_code": c.get("exit_code"), "source": source,
+                      "waits_on_kind": c.get("waits_on_kind"), "waits_on": c.get("waits_on")})
     return turns, calls
 
 
@@ -691,7 +787,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 #   id=usage-db-turns@ingest_turns,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tt0.4 class, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
+#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tt0.4 class, what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
 # ]
 def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None):
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.

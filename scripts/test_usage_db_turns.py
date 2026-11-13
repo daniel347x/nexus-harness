@@ -385,6 +385,93 @@ class RulesSwap(unittest.TestCase):
         self.assertEqual((calls[0]["class"], calls[0]["class_rules"]), ("tests", T.TT_VERSION))
 
 
+CC_ID = "cc-0de487ed-aff1-4858-ac45-24ed5ac06140"
+OC_ID = "ses_e2b25d3e6ffeuHxeDnZ6WOjcnt"
+
+
+class WaitsOn(unittest.TestCase):
+    """What a wait waits on, only as the command itself names it."""
+
+    def waits(self, command, tool="Bash"):
+        return T.waits_of(tool, json.dumps({"command": command}))
+
+    def test_each_kind_from_a_real_shaped_command(self):
+        cases = {
+            f"bash /mnt/e/x/scripts/oc_seat.sh wait {CC_ID} --max 3000 2>&1 | tail -40": ("session", CC_ID),
+            f"cd /r && bash scripts/oc.sh seat wait {OC_ID} {CC_ID} --max 540": ("session", f"{OC_ID},{CC_ID}"),
+            f'bash scripts/oc.sh ask "[ap:JZL9NG]" --max 540 --wait-on {CC_ID}': ("session", CC_ID),
+            'bash scripts/oc_seat.sh wait --socket "[ap:ABCDEF]" --max 540': ("session", "[ap:ABCDEF]"),
+            f'bash scripts/oc_seat.sh resume {CC_ID} --socket "[ap:ABCDEF]"': ("session", CC_ID),
+            "python3 run.py > log 2>&1 & pid=$!; wait $pid; echo done": ("pid", "$pid"),
+            "while kill -0 12345 2>/dev/null; do sleep 30; done": ("pid", "12345"),
+            "until [ -f /mnt/c/tmp/run/done.json ]; do sleep 10; done; cat /mnt/c/tmp/run/done.json":
+                ("path", "/mnt/c/tmp/run/done.json"),
+            "while ! ls /tmp/out/*.ok >/dev/null 2>&1; do sleep 5; done": ("path", "/tmp/out/*.ok"),
+            "ssh -i ~/.ssh/k -p 22 ubuntu@gpu-host-01 'tail -5 /home/ubuntu/run.log'": ("host", "ubuntu@gpu-host-01"),
+            "tmux capture-pane -p -t train:0 | tail -20": ("tmux", "train:0"),
+        }
+        for command, expected in cases.items():
+            self.assertEqual(self.waits(command), expected, command)
+
+    def test_wrappers_are_stripped_and_a_command_that_names_nothing_is_null(self):
+        self.assertEqual(self.waits("cd /r && timeout 600 bash -c 'tmux wait-for done-chan'"), ("tmux", "done-chan"))
+        self.assertEqual(self.waits(f"OMP_NUM_THREADS=1 env -u X bash oc_seat.sh wait {CC_ID}"), ("session", CC_ID))
+        for nothing in ("sleep 300", f"bash oc_seat.sh resume {CC_ID} --no-wait", "pytest -q",
+                        "cat <<'EOF'\nwait 5\nssh nowhere\nEOF"):
+            self.assertEqual(self.waits(nothing), (None, None), nothing)
+        self.assertEqual(T.waits_of("Read", json.dumps({"file_path": "/x"})), (None, None))
+
+    def test_rows_carry_it_and_a_derivation_bump_re_derives_stored_rows(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = connect(Path(tmp.name) / "ledger.sqlite")
+        self.addCleanup(db.close)
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
+            ("t1", "Bash", {"command": f"bash oc_seat.sh wait {CC_ID}"}), ("t2", "Bash", {"command": "ls"})])), SID)
+        self.assertEqual((facts["waits_rules"], facts["tool_calls"][0]["waits_on_kind"]), (T.WAITS_VERSION, "session"))
+        T.write_rows(db, SID, facts, "live")
+        stored = lambda: {tuple(r) for r in db.execute("SELECT call_id, waits_on_kind, waits_on FROM tool_calls")}  # noqa: E731
+        self.assertEqual(stored(), {("t1", "session", CC_ID), ("t2", None, None)})
+        db.execute("UPDATE tool_calls SET waits_on_kind=NULL, waits_on=NULL")
+        self.assertEqual(T.reclass(db), 2)            # the first derivation pass on this ledger
+        self.assertEqual(T.reclass(db), 0)            # then free
+        db.execute("UPDATE tool_calls SET waits_on_kind=NULL, waits_on=NULL")
+        self.assertEqual(T.reclass(db, waits="w9", limit=1), 1)
+        self.assertEqual(T.reclass(db, waits="w9", limit=1), 1)
+        self.assertEqual(T.reclass(db, waits="w9", limit=1), 0)
+        self.assertEqual(stored(), {("t1", "session", CC_ID), ("t2", None, None)})
+
+    def test_facts_with_and_without_the_fields_load_alike(self):
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
+            ("t1", "Bash", {"command": "ssh gpu1 nvidia-smi"})])), SID)
+        new = T.ledger_rows(SID, facts, "history")[1][0]
+        old = {**facts, "tool_calls": [{k: v for k, v in c.items() if not k.startswith("waits_on")}
+                                       for c in facts["tool_calls"]]}
+        old.pop("waits_rules")
+        self.assertEqual(T.ledger_rows(SID, old, "history")[1][0], new)
+        self.assertEqual((new["waits_on_kind"], new["waits_on"]), ("host", "gpu1"))
+
+    def test_an_old_tool_calls_table_gains_the_columns(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "ledger.sqlite"
+        db = connect(path)
+        db.close()
+        raw = sqlite3.connect(path)
+        raw.execute("DROP TABLE tool_calls")
+        raw.execute("CREATE TABLE tool_calls (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, call_id TEXT NOT NULL,"
+                    " call_row TEXT, tool TEXT NOT NULL, input TEXT, started_at REAL, ended_at REAL, background INTEGER,"
+                    " run_id TEXT, notice_at REAL, class TEXT, class_rules TEXT, edited_paths TEXT, exit_status TEXT,"
+                    " exit_code INTEGER, source TEXT)")   # Leg 1's shape
+        raw.execute("INSERT INTO tool_calls(id, session_id, call_id, tool) VALUES ('s:t', 's', 't', 'Bash')")
+        raw.commit()
+        raw.close()
+        db = connect(path)
+        self.addCleanup(db.close)
+        self.assertEqual(tuple(db.execute("SELECT id, waits_on_kind, waits_on FROM tool_calls").fetchone()),
+                         ("s:t", None, None))
+
+
 class Stamps(unittest.TestCase):
     def test_classify_sessions_copies_launch_stamps_from_labels_and_metadata(self):
         from usage_db_sources import classify_sessions
