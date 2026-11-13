@@ -90,7 +90,15 @@ CREATE TABLE IF NOT EXISTS units (unit_key TEXT PRIMARY KEY NOT NULL, kind TEXT 
     sessions INTEGER NOT NULL, cost_usd REAL, backends_json TEXT NOT NULL,
     sealed_at INTEGER, seal TEXT, telemetry_json TEXT, archived_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS units_last ON units(last_at DESC,unit_key DESC);
+CREATE TABLE IF NOT EXISTS facts (key TEXT PRIMARY KEY,
+    version INTEGER NOT NULL, codec TEXT NOT NULL CHECK(codec = 'zlib-json'), body BLOB NOT NULL, sha256 TEXT NOT NULL);
 """
+# The compact copy's telemetry rows (usage_db_turns), beside the body: {stamp, turns, tool_calls} in the ledger's
+# shape with epoch-ms clocks. A side table, so valid_turns, ARCHIVE_VERSION and the trim gate are untouched; an
+# older reader ignores it, an older backup simply has none. No foreign key: nothing that deletes a session row
+# (now or in a later archive design) is ever blocked by its copy; export joins it through sessions.
+FACTS_COLUMNS = ('key', 'version', 'codec', 'body', 'sha256')
+HOST_DB = Path.home() / '.local/state/opencode-companion/claude-headless/host.sqlite3'
 
 
 def compact(value, *, sort_keys=False):
@@ -241,6 +249,7 @@ class Reduced:
     witness: str = ''
     raw_bytes: int = 0
     fork: bool = False
+    compact: dict | None = None   # the compact copy's telemetry rows (compact_facts), kept in `facts`
 
 
 def turn(role, ts, text, ident=None):
@@ -521,9 +530,11 @@ class Metrics:
 class Sources:
     """Read-only source access, injectable in tests; all host calls are selected lists."""
 
-    def __init__(self, projects=None, *, metrics=None):
+    def __init__(self, projects=None, *, metrics=None, host_db=None):
         self.projects = Path(projects) if projects else Path.home() / '.claude/projects'
         self.metrics = metrics or Metrics()
+        # Send receipts (their stamps) are read from the host database, read-only; a fixture tree reads none.
+        self.host_db = Path(host_db) if host_db else HOST_DB if projects is None else None
         self._transcripts = None
         self._host = None
 
@@ -685,6 +696,32 @@ class Telemetry:
             self.inv.con.close()
 
 
+# @beacon[
+#   id=opc-history@compact_facts,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The compact copy's telemetry rows for one session, through the ledger's own reader (usage_db_turns): the launch stamp, every turn with its send kind, sender, leg and absorption, and every tool call with its whole input, clocks, background run and completion notice, tt0.4 class, edited paths and exit, in epoch ms. None when unreadable: the body is archived regardless and trimming never waits on it.,
+# ]
+def compact_facts(backend, key, *, path=None, record=None, info=None, messages=None, sources=None):
+    """History's compact copy of one session's telemetry (the ledger's turns and tool_calls), or None."""
+    try:
+        import usage_db_turns
+        sid = key.split(':', 1)[1]
+        if backend == 'claude':
+            subagent = '/agent-' in sid
+            native = sid.removeprefix('cc-').split('/')[0]
+            host_db = getattr(sources, 'host_db', None)
+            receipts = {} if subagent or host_db is None else usage_db_turns.host_receipts(host_db, [native])
+            with Path(path).open('rb') as stream:
+                facts = usage_db_turns.claude_facts(stream, sid, record or {}, receipts.get(native), subagent=subagent)
+        else:
+            facts = usage_db_turns.opencode_facts(sid, info, messages)
+        facts.pop('warnings', None)
+        return facts
+    except Exception:  # noqa: BLE001 - telemetry is extra: never a failed archive
+        return None
+
+
 def program_for_opencode(info, by_id):
     row = opencode_row(info, by_id)
     if row is not None:
@@ -769,7 +806,7 @@ def _older_capture(new, old):
 #   id=opc-history@write_session,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one session writer: preserve the durable restored_at fact across recaptures; row/body/unit commit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
+#   comment=The one session writer: preserve the durable restored_at fact across recaptures; row/body/compact-copy facts/unit commit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
 # ]
 def write_session(con, row, reduced, *, ledger, unit_telemetry):
     body = compact(reduced.turns).encode('utf-8')
@@ -814,6 +851,12 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
                                      for grain in ('month', 'year')])
         _upsert(con, 'sessions', SESSION_COLUMNS, row)
         _upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': row['key'], 'codec': 'zlib-json', 'body': compressed})
+        if reduced.compact is not None:
+            raw = compact(reduced.compact, sort_keys=True).encode('utf-8')
+            _upsert(con, 'facts', FACTS_COLUMNS, {'key': row['key'], 'version': reduced.compact.get('v', 1),
+                    'codec': 'zlib-json', 'body': zlib.compress(raw, 6), 'sha256': hashlib.sha256(raw).hexdigest()})
+        else:
+            con.execute('DELETE FROM facts WHERE key=?', (row['key'],))  # never a copy of an older capture
         refresh_unit(con, row['unit_key'], ledger, unit_telemetry, row['archived_at'])
         if old and old['unit_key'] != row['unit_key']:
             previous = con.execute('SELECT telemetry_json FROM units WHERE unit_key=?', (old['unit_key'],)).fetchone()
@@ -973,6 +1016,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
                 reduced = reduce_claude(t.path, subagent=bool(t.parent_key), children=child_links.get(key),
                                         native_uuid=t.native_uuid)
                 record = records.get(eid)
+                reduced.compact = compact_facts('claude', key, path=t.path, record=record, sources=sources)
                 fields = host_row_fields(record) if record else {}
                 if t.parent_key:
                     source, role, title = t.labels, 'subagent', t.labels.get('description') or t.path.stem
@@ -1044,7 +1088,9 @@ def archive(con, selection, *, sources=None, telemetry=None):
                     report['unchanged'] += 1
                     continue
                 # The list is the session-info snapshot BEFORE its messages, as §3.5 requires.
-                reduced = reduce_opencode(info, sources.opencode_messages(sid))
+                messages = sources.opencode_messages(sid)
+                reduced = reduce_opencode(info, messages)
+                reduced.compact = compact_facts('opencode', key, info=info, messages=messages, sources=sources)
                 fields = fields or {}
                 save({'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'opencode', 'id': sid,
                       'program_core': core, 'parent_key': parents[key],
@@ -1362,7 +1408,7 @@ def _remember_export_periods(con, labels):
 #   id=opc-history@export_archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images include source-clock relocations and remembered periods now empty. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit, never dropped; the header counts it as carried.,
+#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images include source-clock relocations and remembered periods now empty; each session's compact-copy facts follow it as a facts line. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit, never dropped; the header counts it as carried.,
 # ]
 def export_archive(con, settings=None, *, month=None):
     """Publish complete periods, including seals and clock moves out of an old period."""
@@ -1383,8 +1429,10 @@ def export_archive(con, settings=None, *, month=None):
             with gzip.open(path, 'rt', encoding='utf-8') as source:
                 for line in source:
                     value = json.loads(line)
-                    if value.get('type') == 'session' and value.get('key') not in known:
-                        sessions.append((value.get('unit_key'), line.rstrip('\n')))
+                    if value.get('type') in ('session', 'facts') and value.get('key') not in known:
+                        # a never-seen session's compact copy travels right after it, as it was written
+                        sessions.append((value.get('unit_key') if value['type'] == 'session' else sessions[-1][0]
+                                         if sessions else None, line.rstrip('\n')))
                     elif value.get('type') == 'unit':
                         units[value.get('unit_key')] = line.rstrip('\n')
         except (OSError, ValueError, EOFError, UnicodeError, AttributeError):
@@ -1420,7 +1468,9 @@ def export_archive(con, settings=None, *, month=None):
                           'exported_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')},
                           'schema_version': SCHEMA_VERSION, 'archive_version': ARCHIVE_VERSION,
                           'month': label, 'sessions': period['sessions'], 'units': period['units'],
-                          'through': period['through'], **({'carried': len(carried)} if carried else {})}
+                          'through': period['through'],
+                          **({'carried': sum(1 for line in carried if line.startswith('{"type":"session"'))}
+                             if carried else {})}
                 fd, temp = tempfile.mkstemp(prefix=f'.session-history-{label}-', suffix='.tmp', dir=folder)
                 with os.fdopen(fd, 'wb') as raw:
                     with gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as output:
@@ -1434,13 +1484,19 @@ def export_archive(con, settings=None, *, month=None):
                             emit({'type': 'unit', **dict(unit)})
                         for line in carried:  # never-seen conversations: kept exactly as the old image had them
                             output.write((line + '\n').encode('utf-8'))
-                        for session in con.execute(f"""SELECT s.*,b.body FROM sessions s JOIN bodies b ON b.key=s.key
-                            WHERE {period_sql}=? ORDER BY s.key""", (label,)):
+                        for session in con.execute(f"""SELECT s.*,b.body,f.version AS facts_version,
+                            f.body AS facts_body,f.sha256 AS facts_sha256 FROM sessions s JOIN bodies b ON b.key=s.key
+                            LEFT JOIN facts f ON f.key=s.key WHERE {period_sql}=? ORDER BY s.key""", (label,)):
                             row = dict(session)
                             turns = json.loads(zlib.decompress(row.pop('body')))
+                            facts = [row.pop(name) for name in ('facts_version', 'facts_body', 'facts_sha256')]
                             # L-07: the decoded body is called turns; its row count is recovered by len on rebuild.
                             row['turns'] = turns
                             emit({'type': 'session', **row})
+                            if facts[1] is not None:
+                                # The compact copy's telemetry rows, right after their session (rebuild pairs them).
+                                emit({'type': 'facts', 'key': row['key'], 'version': facts[0], 'sha256': facts[2],
+                                      'facts': json.loads(zlib.decompress(facts[1]))})
                     raw.flush()
                     os.fsync(raw.fileno())
                 os.replace(temp, path)
@@ -2822,7 +2878,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
 #   id=opc-history@rebuild,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays and retain newest session/unit images across periods; restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target, or (replace=False, the missing-archive seed) is linked in only while no archive exists.,
+#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays and retain newest session/unit images across periods, each with the compact-copy facts that followed it (hash-checked; an old backup has none); restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target, or (replace=False, the missing-archive seed) is linked in only while no archive exists.,
 # ]
 def rebuild(folder, target, *, replace=True):
     """Restore rows and period inventory from exports alone, with no live source reads.
@@ -2838,6 +2894,7 @@ def rebuild(folder, target, *, replace=True):
         con.execute('BEGIN IMMEDIATE')
         for path in sorted(Path(folder).glob('session-history-*.jsonl.gz')):
             files += 1
+            accepted = None   # the session image just restored: only its own facts line follows it in
             with gzip.open(path, 'rt', encoding='utf-8') as source:
                 for line in source:
                     value = json.loads(line)
@@ -2845,6 +2902,14 @@ def rebuild(folder, target, *, replace=True):
                     if kind == 'header':
                         _remember_export_periods(con, [value['month']])
                         continue
+                    if kind == 'facts':
+                        raw = compact(value.get('facts'), sort_keys=True).encode('utf-8')
+                        if value.get('key') != accepted or hashlib.sha256(raw).hexdigest() != value.get('sha256'):
+                            continue   # an older image's copy, or a damaged one: the body is what rebuild guarantees
+                        _upsert(con, 'facts', FACTS_COLUMNS, {'key': accepted, 'version': value.get('version') or 1,
+                                'codec': 'zlib-json', 'body': zlib.compress(raw, 6), 'sha256': value['sha256']})
+                        continue
+                    accepted = None
                     if kind == 'unit':
                         previous = con.execute('SELECT archived_at FROM units WHERE unit_key=?',
                                                (value['unit_key'],)).fetchone()
@@ -2865,6 +2930,8 @@ def rebuild(folder, target, *, replace=True):
                         _upsert(con, 'sessions', SESSION_COLUMNS, value)
                         _upsert(con, 'bodies', ('key', 'codec', 'body'),
                                 {'key': value['key'], 'codec': 'zlib-json', 'body': compressed})
+                        con.execute('DELETE FROM facts WHERE key=?', (value['key'],))   # an older image's copy
+                        accepted = value['key']
         con.commit()
         counts = {table: con.execute('SELECT count(*) FROM ' + table).fetchone()[0]
                   for table in ('sessions', 'units', 'bodies')}
