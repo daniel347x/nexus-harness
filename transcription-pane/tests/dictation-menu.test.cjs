@@ -1,7 +1,8 @@
 // The ⋯ menu under the dictation box and its two shortcuts, through the actual app.js (offline VM; inert provider stream
 // and /api/send): ⋯ opens and closes as RA&S's menu does (one of the two at a time), 📄 Paste MD hands the box to
-// paste-markdown.js, Ctrl+M opens the Teams break for the box from anywhere on the page, and Alt+Shift+R is RA&S's
-// "Refine, then Send" exactly as its menu item. The real menu, clipboard and converter run in paste-markdown.html.
+// paste-markdown.js, Ctrl+M opens the Teams break for the box from anywhere on the page, and Ctrl+Alt+Shift+R is RA&S's
+// "Refine, then Send" exactly as its menu item (not Alt+Shift+R, which a Chrome extension can hold before the page). The
+// real menu, clipboard and converter run in paste-markdown.html.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -46,7 +47,9 @@ test('index.html: ⋯ after RA&S holds Paste MD, Teams break, last sent, origina
     ['paste-md-btn', 'teams-break-btn', 'restore-btn', 'recovery-btn', 'claude-interrupt-now']);
   assert.match(menu, /id="teams-break-btn"[^>]*data-teams-break-for="transcript"[^>]*Ctrl\+M anywhere on this pane/);
   assert.match(menu, /id="claude-interrupt-now"[^>]*hidden/);
-  assert.match(strip, /<button id="ras-refine"[^>]*title="[^"]*Alt\+Shift\+R"[^>]*>Refine, then Send<small>[^<]*Alt\+Shift\+R<\/small>/);
+  assert.match(strip, /<button id="ras-refine"[^>]*title="[^"]*· Ctrl\+Alt\+Shift\+R"[^>]*>Refine, then Send<small>[^<]*· Ctrl\+Alt\+Shift\+R<\/small>/);
+  assert.match(html, /&#10;Ctrl\+Alt\+Shift\+R = ✨📤 Refine, then Send&#10;/);
+  assert.doesNotMatch(html, /[^+]Alt\+Shift\+R/, 'nothing names the extension-held Alt+Shift+R any more');
   assert.ok(html.indexOf('<script src="paste-markdown.js">') < html.indexOf('<script src="app.js">'));
 });
 
@@ -92,32 +95,49 @@ test('Ctrl+M anywhere on the page opens the Teams break for the box; never twice
   key(f, 'm', { ctrlKey: true }); assert.equal(f.teams.length, 3);
 });
 
-test('Alt+Shift+R is Refine, then Send: one Refine, then the refined box sent once, as the menu item does', async () => {
-  const f = fixture(); f.box.value = 'raw dictated words';
-  const e = key(f, 'R', { altKey: true, shiftKey: true });
-  assert.equal(e.defaultPrevented, true);
-  for (let i = 0; i < 20 && !sends(f).length; i++) await settle();
-  assert.equal(calls(f).length, 1);
-  assert.deepEqual(sends(f).map(body => body.text), ['Cleaned whole.']);
-});
-
-test('Alt+Shift+R runs nothing while RA&S is unavailable; Alt+R (Caps Lock\'s R too) stays ✨ Refine alone', async () => {
-  const f = fixture(); f.box.value = 'held';
-  f.el('refine-send-btn').disabled = true;
-  key(f, 'R', { altKey: true, shiftKey: true }); await settle();
-  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0);
-  f.el('refine-send-btn').disabled = false;
-  for (const k of ['r', 'R']) {
-    const g = fixture(); g.box.value = 'refine only';
-    key(g, k, { altKey: true });
-    for (let i = 0; i < 20 && g.box.value !== 'Cleaned whole.'; i++) await settle();
-    assert.equal(g.box.value, 'Cleaned whole.'); assert.equal(sends(g).length, 0);
+const RAS = { ctrlKey: true, altKey: true, shiftKey: true };
+test('Ctrl+Alt+Shift+R is Refine, then Send: one Refine, then the refined box sent once, as the menu item does', async () => {
+  for (const mods of [{ key: 'R', code: 'KeyR' }, { key: 'r', code: 'KeyR' }, { key: '®', code: 'KeyR' }]) {  // Caps Lock; a layout's AltGr character
+    const f = fixture(); f.box.value = 'raw dictated words';
+    const e = key(f, mods.key, { ...RAS, code: mods.code });
+    assert.equal(e.defaultPrevented, true);
+    for (let i = 0; i < 20 && !sends(f).length; i++) await settle();
+    assert.equal(calls(f).length, 1);
+    assert.deepEqual(sends(f).map(body => body.text), ['Cleaned whole.']);
   }
 });
 
-test('with a Reply open its shortcuts are its own: Alt+Shift+R reaches the Reply as Refine, as before', () => {
+test('Ctrl+Alt+Shift+R runs nothing while RA&S is unavailable; Alt+R and Alt+Shift+R (Caps Lock\'s R too) are ✨ Refine alone', async () => {
+  const f = fixture(); f.box.value = 'held';
+  f.el('refine-send-btn').disabled = true;
+  key(f, 'R', RAS); await settle();
+  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0);
+  f.el('refine-send-btn').disabled = false;
+  for (const [k, mods] of [['r', {}], ['R', {}], ['R', { shiftKey: true }]]) {
+    const g = fixture(); g.box.value = 'refine only';
+    key(g, k, { altKey: true, ...mods });
+    for (let i = 0; i < 20 && g.box.value !== 'Cleaned whole.'; i++) await settle();
+    assert.equal(g.box.value, 'Cleaned whole.'); assert.equal(sends(g).length, 0);
+  }
+  const h = fixture(); h.box.value = 'neither';
+  key(h, 'r', { ctrlKey: true, altKey: true }); key(h, 'R', { ...RAS, metaKey: true }); await settle();
+  assert.equal(calls(h).length, 0, 'Ctrl+Alt+R and the chord with Meta are nothing');
+});
+
+test('with a Reply open its shortcuts are its own: Ctrl+Alt+Shift+R and Alt+Shift+R reach the Reply as its Refine', () => {
   const f = fixture(); const asked = [];
   f.ctx.opcReply = { isOpen: () => true, shortcut: what => asked.push(what) };
-  key(f, 'R', { altKey: true, shiftKey: true });
-  assert.deepEqual(asked, ['refine']); assert.equal(calls(f).length, 0);
+  key(f, 'R', RAS); key(f, 'R', { altKey: true, shiftKey: true });
+  assert.deepEqual(asked, ['refine', 'refine']); assert.equal(calls(f).length, 0);
+});
+
+test('under an Edit Note window (this page\'s or the sessions frame\'s) Ctrl+Alt+Shift+R never refines or sends the box', async () => {
+  const f = fixture(); f.box.value = 'covered draft';
+  f.ctx.opcNoteEditor = { isOpen: () => true };
+  const e = key(f, 'R', RAS); await settle();
+  assert.equal(e.defaultPrevented, true); assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0);
+  f.ctx.opcNoteEditor = { isOpen: () => false };
+  f.el('claude-sessions-frame').contentWindow = { opcNoteEditor: { isOpen: () => true } };
+  key(f, 'R', RAS); await settle();
+  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'covered draft');
 });

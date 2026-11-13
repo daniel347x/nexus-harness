@@ -26,6 +26,9 @@
     reject(new Error('unexpected '+u));
   });
   const cleaned=(n,t)=>models[n].resolve(json(200,{choices:[{finish_reason:'stop',message:{content:t}}]}));
+  // A billed answer (OpenRouter's usage.cost, its cached-token counts) and the grand total it goes onto (app.js opcRefineTotal's stand-in).
+  const priced=(n,t,cost,cached=0)=>models[n].resolve(json(200,{choices:[{finish_reason:'stop',message:{content:t}}],usage:{cost,prompt_tokens_details:{cached_tokens:cached,cache_write_tokens:0}}}));
+  const added=[];globalThis.opcRefineTotal={add:cost=>added.push(cost)};
   const blocks=(t,n=writes.length-1)=>writes[n].resolve(json(200,{schemaVersion:1,text:t}));
   const reach=async(list,n)=>{for(let i=0;i<200&&list.length<n;i++)await sleep(5);};
   const sent=[],BREAKS='\n\n---\n\n';let refuse=null,target={session:'opencode:'+SID,name:'Manager-Session-244'};
@@ -818,8 +821,10 @@
     check('RA&S refines what he changed, as his words, with the block as read-only context',models.length===fromDraft+1&&JSON.stringify(models[fromDraft].body.messages).includes('<transcription>\\nDrafted words, and my own.\\n</transcription>')&&JSON.stringify(models[fromDraft].body.messages).includes('<replying-to>\\n### One\\nFirst.\\n</replying-to>'));
     tap($('.opc-note-ras'));await sleep(10);R.close();wipe();
     await askD(M+'\n### One\nFirst.\n'+DM+'\nDrafted words.');
-    const undoFrom=models.length;tap($('.opc-note-refine'));await reach(models,undoFrom+1);cleaned(undoFrom,'Refined draft.');await sleep(10);
+    const undoFrom=models.length,addedBefore=added.length;tap($('.opc-note-refine'));await reach(models,undoFrom+1);priced(undoFrom,'Refined draft.',0.0031,900);await sleep(10);
     check('Refine works on a draft like any words',box().value==='Refined draft.'&&$('.opc-note-undo').textContent==='Undo');
+    check('its billed cost goes once onto the grand total, and its completion line shows the cost and cache counts as the main box does: '+status(),
+      JSON.stringify(added.slice(addedBefore))==='[0.0031]'&&status().endsWith(') · $0.00310 · cache: read 900 · wrote 0.'));
     tap($('.opc-note-undo'));
     check('and Undo goes back to the draft',box().value==='Drafted words.'&&$('.opc-note-undo').textContent==='Redo');
     type('Drafted words.\n\n---\n\nnew dictation');const afterFrom=models.length;tap($('.opc-note-after'));await reach(models,afterFrom+1);
@@ -1033,8 +1038,10 @@
         box().setSelectionRange(one.indexOf('NEXUS'),one.indexOf(' and suffix'));const n=models.length,s=sent.length;chooseRas(mode);await reach(models,n+2);
         const transcripts=models.slice(n,n+2).map(m=>{const u=m.body.messages.find(m=>m.role==='user').content;return typeof u==='string'?u:u.map(b=>b.text).join('');});
         check('multi-pill RA&S '+mode+': enabled with two ticks, starts both calls in parallel, active selection only on the shown pill',transcripts[0].includes('<transcription>\nNEXUS selected ONE\n</transcription>')&&transcripts[1].includes('<transcription>\n'+(mode==='whole'?two:'NEXUS SECOND')+'\n</transcription>')&&sent.length===s);
-        cleaned(n,'ONE CLEAN');await sleep(2);check('multi-pill RA&S '+mode+': sends nothing until both have applied',sent.length===s);cleaned(n+1,'TWO CLEAN');await sleep(10);
-        check('multi-pill RA&S '+mode+': sends exactly both ticked pills once',sent.length===s+1&&sent.at(-1).includes('ONE CLEAN')&&sent.at(-1).includes('TWO CLEAN'));R.close();wipe();
+        const paidFrom=added.length;
+        priced(n,'ONE CLEAN',0.002);await sleep(2);check('multi-pill RA&S '+mode+': sends nothing until both have applied',sent.length===s);priced(n+1,'TWO CLEAN',0.003);await sleep(10);
+        check('multi-pill RA&S '+mode+': sends exactly both ticked pills once',sent.length===s+1&&sent.at(-1).includes('ONE CLEAN')&&sent.at(-1).includes('TWO CLEAN'));
+        check('multi-pill RA&S '+mode+': each pill\'s billed Refine goes onto the grand total once',JSON.stringify(added.slice(paidFrom))==='[0.002,0.003]');R.close();wipe();
       }
       // RA&S, then the view closed (✕ or Escape) while its Refines run: they carry on, and the ticked pills still go, once.
       for(const sheet of [false,true])for(const how of ['✕','Escape']){

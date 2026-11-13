@@ -89,6 +89,11 @@
     check('Alt+R and Alt+Shift+R are heard first: neither reaches the page\'s Refine, nothing saves, the window stays',pageRefine===0&&keySaves.length===notSaved&&!!editor());
     pressKey({key:'r',altKey:true,ctrlKey:true});await sleep(10);
     check('Ctrl+Alt+R is not the window\'s Refine and reaches the page as ever',pageRefine===1);
+    // The page's RA&S key (app.js rasKey) is this window's Refine too: the page's RA&S would refine and send the draft it covers.
+    let windowRefine=0;$('.opc-note-refine').addEventListener('click',()=>windowRefine++);
+    pressKey({key:'R',code:'KeyR',altKey:true,ctrlKey:true,shiftKey:true});await sleep(10);
+    check('Ctrl+Alt+Shift+R is heard first as the window\'s own Refine (no key here: it says so), never the page\'s; nothing saves: '+status(),
+      windowRefine===1&&pageRefine===1&&keySaves.length===notSaved&&!!editor()&&/isn.t set up/.test(status()));
     document.removeEventListener('keydown',onRefine);
     tap($('.opc-note-cancel'));
     let holdSave;keyAnswer=()=>new Promise(r=>{holdSave=r;});
@@ -136,9 +141,13 @@
       /\(no conversation context\)/.test(status()));
     check('while it runs the box is read-only, its button reads Cancel Refine, After --- and Save wait',box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
        $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&/Refining the whole note/.test(status()));
-    calls[0].resolve({text:'So this is the note.\n'});await sleep(5);
+    // The grand total under the editor's Refine tab (app.js opcRefineTotal), stood in for here.
+    const added=[];globalThis.opcRefineTotal={add:cost=>added.push(cost)};
+    calls[0].resolve({text:'So this is the note.\n',cost:0.0042,estimated:true,cache:{read:0,write:12345}});await sleep(5);
     check('the result replaces the note, Undo appears, the max-thinking reminder shows in red',box().value==='So this is the note.'&&!box().readOnly&&
       !$('.opc-note-undo').hidden&&$('.opc-note-undo').textContent==='Undo'&&/Refined the whole note/.test(status())&&$('.opc-note-warn')?.textContent==='Reminder: you are currently set to max');
+    check('its billed cost goes once onto the grand total, and the completion line shows it with the cache counts as the main box does: '+status(),
+      JSON.stringify(added)==='[0.0042]'&&/\(no conversation context\) · ~\$0\.00420 · cache: read 0 · wrote 12\.3K\. Undo puts back/.test(status()));
     tap($('.opc-note-undo'));
     check('Undo puts back the text from before; the button becomes Redo',box().value==='um so this is the note'&&$('.opc-note-undo').textContent==='Redo');
     tap($('.opc-note-undo'));
@@ -153,6 +162,7 @@
     calls[1].resolve({text:'Second line.'});await sleep(5);
     check('only the selection is replaced, and the refined part stays selected',box().value==='First line.\nSecond line.\nThird line.'&&
       box().value.slice(box().selectionStart,box().selectionEnd)==='Second line.'&&!$('.opc-note-warn'));
+    check('a call with no reported cost adds nothing and shows none',added.length===1&&!status().includes('$'));
     // A selection the box lost before the tap (iOS can drop it as the button is pressed) is still the one refined.
     box().focus();box().setSelectionRange(0,11);await sleep(5);document.getElementById('opener').focus();
     tap($('.opc-note-refine'));await sleep(5);

@@ -423,7 +423,7 @@
     key(td,'ArrowRight');check('the narrowed divider still moves by keyboard',W(el('editor-main'))>narrowWidth+4);
     key(td,'End');
     check('Dictation help puts Refine, Refine then Send, the Send shortcuts, Teams break and Paste MD on separate lines and allows soft wrapping',
-      el('transcript').placeholder.split('\n').slice(2).join('\n')==='Alt+R = ✨ Refine (selection, or everything)\nAlt+Shift+R = ✨📤 Refine, then Send\nCtrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send\nCtrl+M = Teams message break\n⋯ under the box = 📄 Paste MD (a Teams copy as Markdown)'&&
+      el('transcript').placeholder.split('\n').slice(2).join('\n')==='Alt+R = ✨ Refine (selection, or everything)\nCtrl+Alt+Shift+R = ✨📤 Refine, then Send\nCtrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send\nCtrl+M = Teams message break\n⋯ under the box = 📄 Paste MD (a Teams copy as Markdown)'&&
       w.getComputedStyle(el('transcript')).whiteSpace==='pre-wrap'&&w.getComputedStyle(el('transcript')).overflowWrap==='anywhere'&&near(W(el('transcript')),narrowWidth));
     el('transcript').value='a'.repeat(300);el('transcript').scrollLeft=1000;
     check('even an unbroken draft wraps inside the narrow textarea, never setting its width',el('transcript').scrollWidth<=el('transcript').clientWidth+1&&el('transcript').scrollLeft===0);

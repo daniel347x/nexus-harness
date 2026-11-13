@@ -1561,14 +1561,26 @@ async function refine(mode, passage, chainFocus) {
 function refineCacheSummary(cache) {
   return typeof opcRefineCore.cacheSummary === 'function' ? (opcRefineCore.cacheSummary(cache) || '') : '';
 }
-function showCost(cost, estimated, ms, cache) {
+// The grand total under the Refine tab (K.totalCost, in #cost-info): every billed Refine call adds its cost once, the main
+// box's through showCost, the Reply view's and the note windows' through opcRefineTotal.add (note-editor.js spent; a
+// session note's window in the sessions frame reaches it as its parent's). The line keeps the main box's last call.
+let costLast = '';
+function addRefineTotal(cost) {
   let total = parseFloat(ls.get(K.totalCost, '0')) || 0;
   if (typeof cost === 'number' && !isNaN(cost)) { total += cost; ls.set(K.totalCost, String(total)); }
+  return total;
+}
+function paintCostInfo(total) {
+  if ($('cost-info')) $('cost-info').textContent = (costLast ? costLast + '   ' : '') + 'total: $' + total.toFixed(2);
+}
+function showCost(cost, estimated, ms, cache) {
+  const total = addRefineTotal(cost);
   const c = typeof cost === 'number' ? (estimated ? '~$' : '$') + (cost < 0.01 ? cost.toFixed(5) : cost.toFixed(4)) : '—';
   const cacheLine = refineCacheSummary(cache);
-  $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's'
-    + (cacheLine ? ' · ' + cacheLine : '') + '   total: $' + total.toFixed(2);
+  costLast = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's' + (cacheLine ? ' · ' + cacheLine : '');
+  paintCostInfo(total);
 }
+globalThis.opcRefineTotal = Object.freeze({ add(cost) { if (typeof cost === 'number' && !isNaN(cost)) paintCostInfo(addRefineTotal(cost)); } });
 
 // @beacon[
 //   id=opc-pane@showRefineView,
@@ -3210,7 +3222,7 @@ function setRasMenu(open) {
   $('ras-menu').hidden = !open; $('refine-send-btn').setAttribute?.('aria-expanded', String(open));
   if (open && $('more-menu')) setMoreMenu(false);
 }
-// One RA&S choice, from its menu item or (Refine, then Send) Alt+Shift+R: the menu closes, and it runs only while RA&S is
+// One RA&S choice, from its menu item or (Refine, then Send) Ctrl+Alt+Shift+R: the menu closes, and it runs only while RA&S is
 // available (Send's own hold), exactly as the item's click.
 function rasChoice(passage) {
   setRasMenu(false);
@@ -3402,7 +3414,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation/drafts and Reply host (including automatic-Send waits), backend-qualified Manager controls/recovery and global shortcuts (Send keys, Alt+R Refine, Alt+Shift+R RA&S's Refine then Send, Ctrl+M Teams break anywhere on the page); RA&S's menu and the ⋯ menu under the box (📄 Paste MD, Teams break, last sent, originals, Interrupt), one open at a time, closed by a choice, a click outside or Escape; beside-Send held controls call each runtime's existing release owner through the shared explanation. Reply owns shortcuts while open. Dividers and storage revisions retain their existing behavior; tool reading/copy/resize never sends or refines.,
+//   comment=The existing editor's dictation/drafts and Reply host (including automatic-Send waits), backend-qualified Manager controls/recovery and global shortcuts (Send keys, Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine then Send, not Alt+Shift+R, which a Chrome extension can hold before the page; Ctrl+M Teams break anywhere on the page); RA&S's menu and the ⋯ menu under the box (📄 Paste MD, Teams break, last sent, originals, Interrupt), one open at a time, closed by a choice, a click outside or Escape; beside-Send held controls call each runtime's existing release owner through the shared explanation. Reply owns shortcuts while open (the RA&S key is its Refine), and neither the RA&S key nor Ctrl+M reaches a box an Edit Note window covers. Dividers and storage revisions retain their existing behavior; tool reading/copy/resize never sends or refines.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3515,14 +3527,19 @@ function wire() {
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4
-    const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);
-    const rasKey = refineKey && e.shiftKey;  // Alt+Shift+R: RA&S's Refine, then Send (Caps Lock's Alt+R stays ✨ Refine)
+    const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);  // Alt+R (Alt+Shift+R and Caps Lock's Alt+R too)
+    // Ctrl+Alt+Shift+R: RA&S's Refine, then Send. Not Alt+Shift+R: Chrome hands an extension's command its key before the
+    // page (Obsidian Web Clipper's reader holds Alt+Shift+R in Dan's profile), and no extension may take a Ctrl+Alt key.
+    const rasKey = e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.code === 'KeyR' || /^(r|R)$/.test(e.key));
     const teamsKey = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && /^(m|M)$/.test(e.key);
     // The reply view owns the screen: this page's shortcuts are its, and nothing below this line, now or later, reaches the box it covers.
+    // The RA&S key is its ✨ Refine there, as Alt+R (its RA&B and its pills' RA&S each offer several choices).
     if (globalThis.opcReply?.isOpen?.()) {
-      if (sendKey || refineKey) { e.preventDefault(); globalThis.opcReply.shortcut(refineKey ? 'refine' : 'go'); }
+      if (sendKey || refineKey || rasKey) { e.preventDefault(); globalThis.opcReply.shortcut(refineKey || rasKey ? 'refine' : 'go'); }
       return;
     }
+    // An Edit Note window hears its own keys first (note-editor.js; the RA&S key is its ✨ Refine); none reaches the box it covers.
+    if (rasKey && windowOverBox()) { e.preventDefault(); return; }
     if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
     if (e.key === 'Escape' && $('ras-menu')?.hidden === false) { e.preventDefault(); setRasMenu(false); return; }
     if (e.key === 'Escape' && $('more-menu')?.hidden === false) { e.preventDefault(); setMoreMenu(false); return; }
@@ -3532,7 +3549,7 @@ function wire() {
       e.preventDefault(); if ($('more-menu')) setMoreMenu(false); opcTeamsBreak.open($('transcript')); return;
     }
     // Reading/copying/resizing a tool must never submit or refine dictation.
-    if ((sendKey || refineKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
+    if ((sendKey || refineKey || rasKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
       e.preventDefault(); return;
     }
     if (sendKey) { e.preventDefault(); send(); return; }

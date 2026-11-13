@@ -115,6 +115,30 @@
   function holdAwake() {
     try { const release = config.awake?.(); return typeof release === 'function' ? release : () => {}; } catch (_) { return () => {}; }
   }
+  // A window's Refine key (this one's and the reply view's): app.js's Alt+R (`refineKey`, Shift too) and its RA&S key
+  // Ctrl+Alt+Shift+R (`rasKey`), so neither reaches the page's draft under the window.
+  function refineKey(event) {
+    return event.altKey && !event.ctrlKey && /^r$/i.test(event.key)
+      || event.ctrlKey && event.altKey && event.shiftKey && !event.metaKey && (event.code === 'KeyR' || /^r$/i.test(event.key));
+  }
+
+  // @beacon[
+  //   id=opc-pane@noteEditorSpent,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=What one billed Refine call from this window or the reply view cost: its cost goes once onto the grand total under the editor's Refine tab (app.js opcRefineTotal: this page's, or for a session note's window in the sessions frame its parent's), as the main box's own calls do; a page that keeps no total (the phone) adds nothing. Answers the call's cost and measured cache read/write in the main box's words (' · ~$0.00421 · cache: read 0 · wrote 12.3K'), or '' when the provider reported neither.,
+  // ]
+  function spent(result) {
+    const cost = result?.cost, priced = typeof cost === 'number' && !isNaN(cost);
+    if (priced) {
+      let total = null;
+      try { total = globalThis.opcRefineTotal || (globalThis.parent !== globalThis ? globalThis.parent?.opcRefineTotal : null); } catch (_) { /* another origin */ }
+      try { total?.add?.(cost); } catch (_) { /* the total is the editor's: it never fails this Refine */ }
+    }
+    const core = globalThis.opcRefineCore, cache = typeof core?.cacheSummary === 'function' ? core.cacheSummary(result?.cache) || '' : '';
+    const bits = [...(priced ? [(result.estimated ? '~$' : '$') + (cost < 0.01 ? cost.toFixed(5) : cost.toFixed(4))] : []), ...(cache ? [cache] : [])];
+    return bits.length ? ' · ' + bits.join(' · ') : '';
+  }
 
   // ---- the phone's tap rule, one owner for both windows. With the keyboard up a press on a control is cancelled, so the box keeps its focus
   // and the keyboard stays; the page then cannot count on a click, so a tap acts as the finger lifts, inside the tap (m.js wireTapOnLift's
@@ -434,8 +458,8 @@
   const cancelled = () => Object.assign(new Error('Refine canceled.'), { userCanceled: true });
   // One Refine of a begun passage, the window's and a background Refine & Save's alike: the note's context first
   // (noteConversation, kept on `open`, the window's state whether or not it is still on screen), then the request and the
-  // provider call. Resolves {cleaned, next: the whole note with the passage replaced, said: what went}; rejects on a failure
-  // or once `signal` aborts. progress(text) hears its status lines.
+  // provider call, its cost on the grand total (spent). Resolves {cleaned, next: the whole note with the passage replaced,
+  // said: what went, paid: what it cost}; rejects on a failure or once `signal` aborts. progress(text) hears its status lines.
   async function cleanPassage(open, job, signal, progress) {
     // A job that brings its own text (✍️ → Save: Claude's blocks, writtenNote) rides the same background save as RA&S.
     if (job.produce) return job.produce(signal);
@@ -460,9 +484,10 @@
       ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
       system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: session && history ? 'note:' + session : 'note',
       signal });
+    const paid = spent(result);  // billed once it answered, whatever happens to its text
     if (signal.aborted) throw cancelled();
     const cleaned = String(result.text).replace(/\s+$/, '');
-    return { cleaned, next: original.slice(0, start) + cleaned + original.slice(end), said };
+    return { cleaned, next: original.slice(0, start) + cleaned + original.slice(end), said, paid };
   }
 
   // ---- Claude writes the note: its settings, its request (the fixed prompt in refine-defaults.js), the reply's blocks.
@@ -717,7 +742,7 @@
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs): the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); first its context (noteConversation: /api/item-stars/note-context): for a starred item's note the item and its OWN conversation (the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed), for a session's note that session's whole conversation (the main Refine's own history choice and budget, user and assistant prose only); then opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary, that history in the chat-history part, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking (a session's note caches per session, as the main Refine per target). The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone, as before). The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. chained (RA&S in this window): RA&S reads Cancel and every stop adds that nothing was saved. Resolves applied, cancelled, failed, refused or closed. No Send exists here.,
+  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs): the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); first its context (noteConversation: /api/item-stars/note-context): for a starred item's note the item and its OWN conversation (the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed), for a session's note that session's whole conversation (the main Refine's own history choice and budget, user and assistant prose only); then opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary, that history in the chat-history part, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking (a session's note caches per session, as the main Refine per target), each billed call's cost added to the grand total under the editor's Refine tab (spent, in the background Refine & Save too). The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone, as before) and, on completion, what the call cost and its cache read/write. The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. chained (RA&S in this window): RA&S reads Cancel and every stop adds that nothing was saved. Resolves applied, cancelled, failed, refused or closed. No Send exists here.,
   // ]
   async function refine(open, mode, chained = false) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
@@ -728,14 +753,14 @@
     const controller = new AbortController(), { core, thinking, passage, what } = job, { original, start, end } = passage;
     open.run = { controller, mode, chained }; paintButtons(open);
     try {
-      const { cleaned, next, said } = await cleanPassage(open, job, controller.signal, text => { if (current === open) say(open, text); });
+      const { cleaned, next, said, paid } = await cleanPassage(open, job, controller.signal, text => { if (current === open) say(open, text); });
       if (current !== open) return 'closed';
       open.undoState = { before: original, redo: false };
       open.box.value = next; writeDraft(open); count(open);
       if (end === original.length || passage.sinceBreak) open.box.setSelectionRange(next.length, next.length);
       else open.box.setSelectionRange(start, start + cleaned.length);
       open.selection = null;
-      say(open, 'Refined ' + what + ' ' + (said.startsWith('(') ? said : '(' + said + ')') + (chained ? '; saving…' : '. Undo puts back the text from before; nothing is saved until Save.'),
+      say(open, 'Refined ' + what + ' ' + (said.startsWith('(') ? said : '(' + said + ')') + paid + (chained ? '; saving…' : '. Undo puts back the text from before; nothing is saved until Save.'),
         false, core.thinkingReminder?.(thinking) || '');
       return 'applied';
     } catch (e) {
@@ -984,8 +1009,9 @@
     document.addEventListener('selectionchange', state.onSelection);
     // Escape first, before the page's own (which would close a ★ list under the window): it closes RA&S's menu, else the
     // window, keeping unsaved text. Every Send shortcut saves (Ctrl/⌘+Enter, F4, Shift+F11; app.js `wire` lists them), heard
-    // first so that none reaches the page's Send and posts the draft under this window. Alt+R (app.js `refineKey`'s test) is
-    // this window's own Refine button, for the same reason: the page's Refine would rewrite that hidden draft.
+    // first so that none reaches the page's Send and posts the draft under this window. Alt+R (app.js `refineKey`'s test) and
+    // the page's RA&S key, Ctrl+Alt+Shift+R (`rasKey`), are this window's own Refine button, for the same reason: the page's
+    // Refine would rewrite that hidden draft, and its RA&S would send it.
     state.onKey = event => {
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation();
@@ -995,7 +1021,7 @@
       else if ((event.key === 'Enter' && (event.ctrlKey || event.metaKey)) || (event.key === 'F11' && event.shiftKey) || (event.key === 'F4' && !event.ctrlKey && !event.altKey)) {
         event.preventDefault(); event.stopPropagation(); void save(state);
       }
-      else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
+      else if (refineKey(event)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
     };
     window.addEventListener('keydown', state.onKey, true);
     current = state;
@@ -1054,9 +1080,10 @@
     },
     // The pieces the reply view (reply.js) shares with this window, so neither keeps a copy: this browser's Refine settings,
     // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, what kind of subject a context holds and a
-    // call's parts and words, a block's drawing, the note over the page, the message in view and the phone's tap rule.
+    // call's parts and words, a block's drawing, the note over the page, the message in view, the phone's tap rule, a window's Refine key
+    // and what a Refine cost (onto the grand total).
     engine: Object.freeze({ refineSettings, refineParts, dictionary, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
-      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps }),
+      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,

@@ -272,7 +272,7 @@
   //   id=opc-pane@replyRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the selection on the box shown, else the whole text; After --- the part after the last --- line), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts and dictionary, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed.,
+  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the selection on the box shown, else the whole text; After --- the part after the last --- line), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts and dictionary, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider, each billed call's cost added once to the grand total under the editor's Refine tab (engine spent; RA&B's parallel pills each their own) and shown with its cache read/write on the completion line. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed.,
   // ]
   async function refine(r, target, mode) {
     const id = targetId(r, target), running = jobs.get(id);
@@ -297,6 +297,7 @@
       const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
         ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
         system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal });
+      const paid = E.spent(result);  // billed once it answered, whatever happens to its text
       if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
       const cleaned = String(result.text).replace(/\s+$/, ''), next = original.slice(0, start) + cleaned + original.slice(end);
       const live = view?.reply === r && shownTarget(r) === target, tail = end === original.length || passage.sinceBreak;
@@ -311,7 +312,7 @@
       carets.set(target, tail ? { start: next.length, end: next.length } : { start, end: start + cleaned.length });
       if (live) { view.box.value = next; place(target); }
       if (!save(r)) say(r, 'Refined, but this device would not keep it: it is on this page only.', true);
-      else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + '.');
+      else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + paid + '.');
       return 'applied';
     } catch (e) {
       if (signal.aborted || e.userCanceled) { say(r, 'Refine cancelled; your text is unchanged.'); return 'cancelled'; }
@@ -905,7 +906,7 @@
     state.onKey = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) cancelPicker(r); else if (!rasMenu.hidden) state.menu(false); else close(); }
       else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
-      else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
+      else if (engine().refineKey(event)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }  // Alt+R; the page's RA&S key too
     };
     window.addEventListener('keydown', state.onKey, true);
     paint();

@@ -74,7 +74,7 @@
     soft('the clipboard choice: formatted Markdown; the plain text when the formatting lost the words, or with no HTML',
       formatted.formatted && formatted.text === '- one' && !lost.formatted && lost.text === 'Plain words here' && !none.formatted && none.text === 'a\nb', {lost, formatted, none});
 
-    // ------------------------------------------------------------ the actual pane: ⋯, Paste MD, Ctrl+M anywhere, Alt+Shift+R
+    // ------------------------------------------------------------ the actual pane: ⋯, Paste MD, Ctrl+M anywhere, Ctrl+Alt+Shift+R
     const safe = text => text.replace(/<\/script/gi, '<\\/script');
     const seed = JSON.stringify([['teams_message_known_speakers', '["Dan","Pat"]'],
       ['teams_message_speakers', JSON.stringify(['Dan', 'Pat', '', '', '', '', '', '', '', ''])],
@@ -116,8 +116,8 @@
     check('⋯ holds 📄 Paste MD, 🗨 Teams break, ↩ Last sent, ↩ Originals, then ■ Interrupt (hidden without a Manager target), all menu items',
       items.join() === 'paste-md-btn,teams-break-btn,restore-btn,recovery-btn,claude-interrupt-now' && !menuOpen() &&
       [...el('more-menu').children].every(b => b.getAttribute('role') === 'menuitem') && el('claude-interrupt-now').hidden &&
-      /Ctrl\+M/.test(el('teams-break-btn').title + el('teams-break-btn').textContent) && /Alt\+Shift\+R/.test(el('ras-refine').title) && /Alt\+Shift\+R/.test(el('ras-refine').textContent), items);
-    check('the box\'s help names Alt+Shift+R, Ctrl+M and ⋯ → 📄 Paste MD', /Alt\+Shift\+R = ✨📤 Refine, then Send/.test(box.placeholder) && /Ctrl\+M = Teams message break/.test(box.placeholder) && /📄 Paste MD/.test(box.placeholder));
+      /Ctrl\+M/.test(el('teams-break-btn').title + el('teams-break-btn').textContent) && /· Ctrl\+Alt\+Shift\+R/.test(el('ras-refine').title) && /· Ctrl\+Alt\+Shift\+R/.test(el('ras-refine').textContent), items);
+    check('the box\'s help names Ctrl+Alt+Shift+R, Ctrl+M and ⋯ → 📄 Paste MD', /\nCtrl\+Alt\+Shift\+R = ✨📤 Refine, then Send/.test(box.placeholder) && /Ctrl\+M = Teams message break/.test(box.placeholder) && /📄 Paste MD/.test(box.placeholder));
 
     // Opening and closing: ⋯ toggles, above the button and inside the window; one menu at a time; Escape; a click outside.
     el('more-btn').click();
@@ -178,14 +178,15 @@
     el('teams-break-btn').click();
     check('the 🗨 Teams break item opens the same popover', dlg().open); dlg().querySelector('.tb-cancel').click();
 
-    // Alt+Shift+R: RA&S's Refine, then Send, exactly as its menu item; Alt+R stays ✨ Refine.
+    // Ctrl+Alt+Shift+R: RA&S's Refine, then Send, exactly as its menu item (not Alt+Shift+R: a Chrome extension can hold it
+    // before the page); Alt+R and Alt+Shift+R stay ✨ Refine.
     el('refine-send-btn').disabled = false;
-    const rasKey = key(box, 'R', {altKey: true, shiftKey: true});
-    check('Alt+Shift+R runs Refine, then Send (the menu item\'s action), never a plain Refine', rasKey && f.ras.join() === 'refine' && f.refines === 0);
-    key(box, 'r', {altKey: true});
-    check('Alt+R is still ✨ Refine alone', f.refines === 1 && f.ras.length === 1);
-    el('refine-send-btn').disabled = true; key(d.body, 'R', {altKey: true, shiftKey: true}); el('refine-send-btn').disabled = false;
-    check('Alt+Shift+R runs nothing while RA&S is unavailable (Send\'s hold)', f.ras.length === 1 && f.refines === 1);
+    const rasKey = key(box, 'R', {code: 'KeyR', ctrlKey: true, altKey: true, shiftKey: true});
+    check('Ctrl+Alt+Shift+R runs Refine, then Send (the menu item\'s action), never a plain Refine', rasKey && f.ras.join() === 'refine' && f.refines === 0);
+    key(box, 'r', {altKey: true}); key(box, 'R', {altKey: true, shiftKey: true});
+    check('Alt+R and Alt+Shift+R are ✨ Refine alone', f.refines === 2 && f.ras.length === 1);
+    el('refine-send-btn').disabled = true; key(d.body, 'R', {code: 'KeyR', ctrlKey: true, altKey: true, shiftKey: true}); el('refine-send-btn').disabled = false;
+    check('Ctrl+Alt+Shift+R runs nothing while RA&S is unavailable (Send\'s hold)', f.ras.length === 1 && f.refines === 2);
     el('ras-refine').click();
     check('the menu item runs the same choice', f.ras.join() === 'refine,refine');
 

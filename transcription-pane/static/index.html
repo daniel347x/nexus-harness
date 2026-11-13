@@ -145,7 +145,7 @@
   <div id="older-manager" class="older-manager" role="status" hidden><div class="older-words"><span class="older-line"></span><span class="older-note" hidden></span></div><button id="older-manager-move" class="older-move" type="button" hidden></button></div>
   <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; app.js switches the box). -->
   <div id="drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
-  <textarea id="transcript" spellcheck="true" data-teams-break placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)&#10;Alt+Shift+R = ✨📤 Refine, then Send&#10;Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send&#10;Ctrl+M = Teams message break&#10;⋯ under the box = 📄 Paste MD (a Teams copy as Markdown)"></textarea>
+  <textarea id="transcript" spellcheck="true" data-teams-break placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)&#10;Ctrl+Alt+Shift+R = ✨📤 Refine, then Send&#10;Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send&#10;Ctrl+M = Teams message break&#10;⋯ under the box = 📄 Paste MD (a Teams copy as Markdown)"></textarea>
 
   <section class="row buttons">
     <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
@@ -154,7 +154,7 @@
     <button id="opencode-send-release" type="button" class="btn btn-quiet" aria-haspopup="dialog" title="Explain this held OpenCode Send and its local release; no cancellation or resend" hidden>Release held Send…</button>
     <span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send: refines, and once Refine has applied its result sends the whole box; nothing is sent if Refine fails, is canceled, or the target or text changes">✨📤 RA&amp;S</button>
       <span id="ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
-        <button id="ras-refine" type="button" role="menuitem" title="Refine, then Send · Alt+Shift+R">Refine, then Send<small>The selection, else everything · Alt+Shift+R</small></button>
+        <button id="ras-refine" type="button" role="menuitem" title="Refine, then Send · Ctrl+Alt+Shift+R">Refine, then Send<small>The selection, else everything · Ctrl+Alt+Shift+R</small></button>
         <button id="ras-break" type="button" role="menuitem">After ---, then Send<small>The text after the last ---, else everything</small></button>
       </span></span>
     <!-- ⋯ under the box (app.js setMoreMenu; RA&S's kind of pop-up): the rarer controls, each with its own id and handler as before.

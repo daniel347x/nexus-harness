@@ -1885,8 +1885,11 @@ Send's own existing prompts), is available whenever Send is (a click on it while
 and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
 the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
 Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
-The phone's RA&S is the same (see *Phone Manager page*). **Alt+Shift+R** is RA&S's *Refine, then Send* from the
-keyboard: the menu item's own action (`rasChoice`), so it runs only while RA&S is available; Alt+R stays ✨ Refine.
+The phone's RA&S is the same (see *Phone Manager page*). **Ctrl+Alt+Shift+R** is RA&S's *Refine, then Send* from the
+keyboard: the menu item's own action (`rasChoice`), so it runs only while RA&S is available; Alt+R (Alt+Shift+R too) stays
+✨ Refine. Not Alt+Shift+R: Chrome gives an extension's shortcut its key before the page (the Obsidian Web Clipper's reader
+holds Alt+Shift+R in Dan's profile), and no extension may take a Ctrl+Alt key. In a Reply or Edit Note window it is that
+window's ✨ Refine, never the main box's RA&S.
 
 **⋯ under the box** holds the rarer controls, each its own button with its own handler and visibility rule as before:
 **📄 Paste MD**, **🗨 Teams break** (Ctrl+M), **↩ Last sent**, **↩ Originals** and, last, **■ Interrupt** (shown for a
@@ -2395,7 +2398,7 @@ instruction fence. The two draft blocks have fixed wrappers (not editable parts)
 older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
 selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
 prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Every
-Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices; After ---, then Send's text above the last
+Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices, Ctrl+Alt+Shift+R the first; After ---, then Send's text above the last
 `---` goes as draft-before, as a selection's would) takes this path. Whitespace-only sides are omitted, and
 **Refine without conversation context** suppresses chat history only, never the draft.
 
@@ -2445,6 +2448,13 @@ Prefixes below a model's cache minimum are simply not cached. Cost estimates use
 separate cache reads and five-minute/one-hour write buckets (1.25×/2× base input; never charge their aggregate
 again). In particular Opus 5.5 uses $4/$20/$0.20 per million input/output/cache-read tokens, Sonnet 5 $2/$10/$0.20.
 The estimate is not an invoice; thinking/output and cold one-hour writes can dominate an individual call.
+
+**The grand total** at the end of that line (`total: $…`, `refine_total_cost` in this browser) counts every billed
+Refine call on the desktop once: the main box's, the Reply view's (each of RA&B's pills its own) and the Edit Note
+windows' (an item's, a View note's and a session's, a background Refine & Save too: `note-editor.js` `spent` onto
+`app.js` `opcRefineTotal`). Those windows show their call's cost and cache counts on their own completion line. A
+call that failed or was retried has no reported cost, so it adds nothing, as in the main box. Read Aloud's passes
+(priced on their saved reading) and ✍️ Claude's note writer (Dan's subscription) are not in it; the phone keeps no total.
 
 ### Long inputs and Refine completion safety
 
@@ -2739,7 +2749,7 @@ reserved lower-right column while the keyboard is down: the main draft's end-car
 behaviour, never a blur. Focus alone does not hide it; the measured keyboard does. The reply view uses the same `textEntry`.
 Notes are multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
-keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
+keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R (and the page's RA&S key, Ctrl+Alt+Shift+R) is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
 button does, then calls the note's own save with empty text: success clears this device's draft, runs the caller's
 after-save step and closes the window. Declining changes nothing; a failure keeps the window, edits and reason. It waits
@@ -2892,7 +2902,7 @@ old excerpt). On the phone its scroller is the one reading area: on a pill the b
 pills share one row with the tick and Drop; on the desktop the card keeps the summary beside the message. With the phone's keyboard up a press on a control is
 cancelled to keep that focus, so every control acts as the finger lifts (`wireLift` on `note-editor.js` `liftTaps`, `m.js` `wireTapOnLift`'s rule): one activation whether or
 not a click follows, nothing for a finger that moved; with the keyboard down, and on the desktop, the native click stands. While the view is open it owns the screen: on the
-desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine
+desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine, as is the page's RA&S key Ctrl+Alt+Shift+R
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
@@ -5241,9 +5251,12 @@ copy with computed styles and `&nbsp;` blank lines, a CF_HTML header with fragme
 numbering, `<div>` lines, headings/quotes/code/rule/table, stored-message white space, style-based bold and Google Docs'
 plain `<b>`, links and Safe Links, skipped head/script), then drives the actual pane with an inert clipboard: ⋯ and its
 items, one menu at a time, Escape and outside presses, Paste MD replacing a selection as undoable input that saves the
-draft, plain-text, refused and empty clipboards, Ctrl+M from outside the box (once in it), Alt+Shift+R as RA&S's item, and
+draft, plain-text, refused and empty clipboards, Ctrl+M from outside the box (once in it), Ctrl+Alt+Shift+R as RA&S's item, and
 Interrupt, last sent and originals from the menu. `dictation-menu.test.cjs` holds the same wiring in the offline VM
-(`node --test`): Alt+Shift+R refining then sending once, its Send hold, Alt+R unchanged, a Reply owning the keys. `phone-manager.html`
+(`node --test`): Ctrl+Alt+Shift+R refining then sending once, its Send hold, Alt+R and Alt+Shift+R plain Refine, a Reply
+owning the keys, nothing under an Edit Note window. `refine-total.test.cjs` checks the grand total: `opcRefineTotal` beside
+the main box's own line, `spent` on this page, a frame's parent or none (the phone), and the windows' Refine key;
+`note-editor`, `reply` and `reply-desktop` (the actual editor page) add the windows' billed calls end to end. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
 colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown
