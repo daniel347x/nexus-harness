@@ -1043,15 +1043,21 @@ def backfill_turns(db, source, records, projects, host_db, *, originals_dir=None
 
 # ------------------------------------------------------------------------------------------------ the read rows
 
+# Taxonomy codes whose stamped name differs (contract Amendment 3): the raw values stay in t3_row_code / t3_sub_code.
+# A helper needs none: its t3 sub-code is the parent's row name, which oc_stamp.ROWS holds as HELPER.<name>.
+CODE_ALIASES = {"NO_NODE.usage_tap": "NO_NODE.tap"}
+
+
 def normal_code(row_code, sub_code):
-    """(code, basis): the taxonomy's family and sub-row codes in oc_stamp's FAMILY.sub form. `exact` when oc_stamp
-    knows the code, `family` when only its family is known (the sub-row kept raw beside it), `unmapped` when
-    neither is (the code is stored as given)."""
+    """(code, basis): the taxonomy's family and sub-row codes in oc_stamp's FAMILY.sub form (a helper's sub-code, its
+    parent's t3 row name, verbatim; CODE_ALIASES applied). `exact` when oc_stamp knows the code, `family` when only
+    its family is known (the sub-row kept raw beside it), `unmapped` when neither is (the code stored as given)."""
     family = str(row_code or "").strip()
     sub = str(sub_code or "").strip()
     if not family:
         return None, "unmapped"
     candidate = family + ("." + sub if sub and sub != "-" else "")
+    candidate = CODE_ALIASES.get(candidate, candidate)
     rows = getattr(oc_stamp, "ROWS", {}) if oc_stamp is not None else {}
     if candidate in rows:
         return candidate, "exact"
@@ -1064,7 +1070,7 @@ def normal_code(row_code, sub_code):
 #   id=usage-db-turns@import_read_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one-shot, idempotent import of the taxonomy's session_rows_t3 (codebook t3) from the path it is given, read-only, into session_rows_read: every source column as t3_<name> plus the code normalized to oc_stamp's FAMILY.sub form and its basis; never touches sessions or a launch stamp, short transactions, a re-run changes nothing. The session_rows view joins it under the stamp.,
+#   comment=The one-shot, idempotent import of the taxonomy's session_rows_t3 (codebook t3) from the path it is given, read-only, into session_rows_read: every source column as t3_<name> plus the code normalized to oc_stamp's FAMILY.sub form (helpers by their parent's t3 row name, usage-tap as NO_NODE.tap) and its basis; a re-run after oc_stamp gains codes updates only the changed rows; never touches sessions or a launch stamp, short transactions, a re-run changes nothing. The session_rows view joins it under the stamp.,
 # ]
 def import_read_rows(db, path, *, codebook="t3", batch=500):
     """Import `session_rows_t3` from the taxonomy database at `path`; returns the counts."""

@@ -539,6 +539,31 @@ class ReadRows(unittest.TestCase):
         self.assertEqual(codes, {"cc-stamped": "IMPL.primary", "ses_readonly": "CONDUCTOR", "ses_family": "HELPER",
                                  "ses_gone": "WEIRD.x"})
 
+    def test_helpers_by_parent_row_and_usage_tap_normalize_exactly_and_a_rerun_changes_nothing(self):
+        src = sqlite3.connect(self.source)
+        src.execute("INSERT INTO session_rows_t3(session_id, row_code, sub_code) VALUES ('ses_tap', 'NO_NODE', 'usage_tap')")
+        src.execute("UPDATE session_rows_t3 SET sub_code='Auditor of an implementation' WHERE session_id='ses_family'")
+        src.commit()
+        src.close()
+        old = mock.Mock(ROWS={"IMPL.primary": "", "CONDUCTOR": "", "HELPER": "", "NO_NODE": ""})
+        new = mock.Mock(ROWS={**old.ROWS, "NO_NODE.tap": "", "HELPER.Auditor of an implementation": ""})
+        with mock.patch.object(T, "oc_stamp", old):
+            before = T.import_read_rows(self.db, self.source)
+        with mock.patch.object(T, "oc_stamp", new):
+            after = T.import_read_rows(self.db, self.source)
+            again = T.import_read_rows(self.db, self.source)
+        self.assertEqual(before["code_basis"], {"exact": 2, "family": 2, "unmapped": 1})
+        self.assertEqual((after["code_basis"], after["updated"], after["unchanged"]),
+                         ({"exact": 4, "unmapped": 1}, 2, 3))
+        self.assertEqual((again["unchanged"], again.get("updated", 0)), (5, 0))
+        rows = {r[0]: tuple(r)[1:] for r in self.db.execute(
+            "SELECT session_id, code, code_basis, t3_row_code, t3_sub_code FROM session_rows_read")}
+        self.assertEqual(rows["ses_tap"], ("NO_NODE.tap", "exact", "NO_NODE", "usage_tap"))
+        self.assertEqual(rows["ses_family"], ("HELPER.Auditor of an implementation", "exact", "HELPER",
+                                              "Auditor of an implementation"))
+        self.assertEqual(tuple(self.db.execute("SELECT stamp_row FROM sessions WHERE id='cc-stamped'").fetchone()),
+                         ("AUDIT_IMPL.single",))
+
     def test_the_view_prefers_the_stamp_then_the_read_row_and_says_which(self):
         with mock.patch.object(T, "oc_stamp", mock.Mock(ROWS={"IMPL.primary": "", "CONDUCTOR": "", "HELPER": ""})):
             T.import_read_rows(self.db, self.source)
