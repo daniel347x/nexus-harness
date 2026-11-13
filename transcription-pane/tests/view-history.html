@@ -67,9 +67,10 @@
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     // Check every rendered descendant, not just scrollWidth: a shrunken grid row can overlap the next card vertically.
+    // A folded note (view-history.js foldNotes) clips its own text on purpose: its text box is checked, not what it hides.
     const containment=nodes=>nodes.flatMap((card,i)=>{
       const b=card.getBoundingClientRect(),bad=[];
-      for(const child of card.querySelectorAll('*'))for(const c of child.getClientRects())if(c.width&&c.height&&
+      for(const child of card.querySelectorAll('*:not(.g-rcard-note[data-fold="closed"] .g-rcard-note-text *)'))for(const c of child.getClientRects())if(c.width&&c.height&&
         (c.top<b.top-1||c.bottom>b.bottom+1||c.left<b.left-1||c.right>b.right+1))
         bad.push({card:i,child:child.className,box:[b.top,b.bottom],content:[c.top,c.bottom]});
       if(i+1<nodes.length&&b.bottom>nodes[i+1].getBoundingClientRect().top+1)bad.push({card:i,overlapsNext:true});
@@ -444,8 +445,12 @@
       check('390×844 '+(glare?'glare':'normal')+': every child inside every long Recent roots card, none overlaps the next ('+rcards().length+' cards): '+JSON.stringify(bad),
         rcards().length>=12&&!bad.length&&caps(rcards())&&oneLine(rcards())&&noSideways());
     }
-    const noted=rcards().find(c=>c.dataset.key==='node:ap:FIT000');
-    check('saved notes are whole, can make a card taller than the viewport, and scroll with the list (never clipped)',
+    const noted=rcards().find(c=>c.dataset.key==='node:ap:FIT000'),more=noted.querySelector('.g-rcard-more');
+    check('a long saved note folds to about three lines under its own ▸ more, so its card stays short',
+      noted.querySelector('.g-rcard-note').dataset.fold==='closed'&&more?.textContent==='▸ more'&&noted.getBoundingClientRect().height<w.innerHeight/2);
+    more.click();
+    check('▸ more shows it whole: the note can make a card taller than the viewport, and scrolls with the list (never clipped)',
+      noted.querySelector('.g-rcard-note').dataset.fold==='open'&&!containment([noted]).length&&
       noted.querySelector('.g-rcard-note').textContent.trim().endsWith('Last line of the note')&&noted.getBoundingClientRect().height>w.innerHeight&&g('roots-list').scrollHeight>g('roots-list').clientHeight);
     hist.startNote('node:ap:FIT001');await sleep(20);
     check('long-card note editor and its action buttons contained too',!containment(rcards()).length);g('roots-list').querySelector('[data-act="cancel"]').click();

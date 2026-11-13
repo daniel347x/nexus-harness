@@ -245,10 +245,16 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-rdepth[data-depth="0"] { opacity: .55; font-weight: 600; }
 .g-rdepth[data-depth="2"] { background: rgba(154,195,255,.26); color: #fff; }
 .g-rdepth[data-depth="3"] { border-color: #9ac3ff; background: #3d6db3; color: #fff; }
-/* Dan's note, whole, rendered as Markdown (view-history.js noteBody; the shared .opc-note-md rules of note-editor.css). */
+/* Dan's note, rendered as Markdown (view-history.js noteBody; the shared .opc-note-md rules of note-editor.css). */
 .g-rcard-note { display: flex; align-items: flex-start; gap: .35em; color: #f0d39a; font-size: 14px; overflow-wrap: anywhere; }
 .g-rcard-note::before { content: '📝'; flex: none; }
 .g-rcard-note-text { flex: 1 1 auto; min-width: 0; }
+/* A long note folds to about three lines under a soft fade (view-history.js foldNotes); its own ▸ more / ▾ less under it
+   opens the whole note in place. A note that fits carries no data-fold and no button. */
+.g-rcard-note[data-fold="closed"] .g-rcard-note-text { max-height: 3.9em; max-height: 3lh; overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.3em), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 1.3em), transparent); }
+.g-rcard-more { align-self: flex-start; min-height: 30px; margin-left: 1.5em; padding: 2px 10px; border: 0; background: transparent; color: var(--link); font-size: 13px; }
+html[data-view-embed="desktop"] .g-rcard-more { min-height: 22px; padding: 0 8px; font-size: 12.5px; }
 .g-rcard-foot { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
 .g-rcard-foot .g-hcard-source { flex: 1 1 0; min-width: 0; }
 .g-rcard-act { flex: 0 0 auto; min-height: 34px; padding: 2px 10px; font-size: 13px; }

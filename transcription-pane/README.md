@@ -3804,7 +3804,10 @@ The **inner history**, browser-style:
   show the telling spec). Names and descriptions display up to **256 Unicode characters each**, with a middle ellipsis
   keeping both ends and cutting at a nearby word boundary where possible. The name may wrap; the smaller gray description
   (the first meaningful note line, or the group's description) is **one line**. Cards grow to contain their text and your
-  whole 📝 note, never shrink to fit the list; scroll for the rest. The note renders as Markdown like every other note
+  📝 note, never shrink to fit the list; scroll for the rest. A note longer than about three lines shows its first three
+  under a soft fade, with its own **▸ more** under it that opens the whole note in place (**▾ less** folds it again); a
+  shorter note shows whole, with none (`foldNotes`: display only, ★ Saved and Recent roots, phone and desktop; that card
+  only, kept through repaints until a reload; it never picks the card). The note renders as Markdown like every other note
   (`noteBody`: the shared `message-markdown.js` with its line breaks kept, the `.opc-note-md` styles of `note-editor.css`,
   which `glimpse.html` loads with DOMPurify for the notes only; the document keeps NEXUS's own renderer and its one
   `marked`), the exact text without the renderer; a link in it opens in a new tab and never picks the card, and a tap that

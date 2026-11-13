@@ -788,6 +788,56 @@ const opcViewHistory = (() => {
       if (md?.render) md.render(body, text, true, {breaks: true}); else { body.textContent = text; body.dataset.rendering = 'text'; }
       return body;
     }
+    // The cards whose long note is open (foldNotes), by kind and key: this page only, until it reloads.
+    const unfolded = new Set();
+    let foldWatch = null, foldWidth = 0;
+    // @beacon[
+    //   id=opc-pane@viewRootNoteFold,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Folds each long card note (★ Saved and Recent roots, phone and desktop) to about three lines with a soft fade, with its own ▸ more / ▾ less button under it that opens and closes the whole note in place; a note within about three lines shows whole with no button. Display only: measured once the cards are in the list (one read pass, then one write pass) and again when the list's width changes; the open cards are kept by key in memory across repaints, never stored. The button's click stops there: it never picks the card or starts a note edit.,
+    // ]
+    function foldNotes(list) {
+      if (!list) return;
+      if (!foldWatch && typeof globalThis.ResizeObserver === 'function') {
+        // A list painted while hidden measures nothing (its notes stay whole); a new width (shown, rotated, the pane
+        // dragged) measures again. Height changes are ignored, so a fold never re-triggers itself.
+        foldWidth = Math.round(list.clientWidth);
+        foldWatch = new globalThis.ResizeObserver(entries => {
+          const width = Math.round(entries[0]?.contentRect?.width || 0);
+          if (width && width !== foldWidth) { foldWidth = width; foldNotes(list); }
+        });
+        foldWatch.observe(list);
+      }
+      const notes = [...list.querySelectorAll('.g-rcard > .g-rcard-note')];
+      for (const note of notes) { note.parentNode.querySelector(':scope > .g-rcard-more')?.remove(); note.dataset.fold = 'closed'; }
+      // Read every height first (one layout), then write. Up to a fifth over three lines (a heading's or a block's
+      // margins) still fits; a note not laid out (clientHeight 0) shows whole.
+      const long = notes.map(note => {
+        const text = note.querySelector('.g-rcard-note-text');
+        return !!text && text.clientHeight > 0 && text.scrollHeight > text.clientHeight * 1.2 + 1;
+      });
+      notes.forEach((note, i) => {
+        if (!long[i]) { delete note.dataset.fold; return; }
+        const card = note.closest('[data-key]'), id = (card?.dataset.saved === 'true' ? 'saved:' : 'root:') + (card?.dataset.key || '');
+        const more = el('button', 'g-rcard-more');
+        more.type = 'button'; more.dataset.act = 'fold';
+        const paint = () => {
+          const open = unfolded.has(id);
+          note.dataset.fold = open ? 'open' : 'closed';
+          more.textContent = open ? '▾ less' : '▸ more';
+          more.title = open ? 'Show only the first lines of this note' : 'Show the whole note';
+          more.setAttribute('aria-expanded', String(open));
+        };
+        more.addEventListener('click', event => {
+          event.preventDefault(); event.stopPropagation();
+          if (unfolded.has(id)) unfolded.delete(id); else unfolded.add(id);
+          paint();
+          if (!unfolded.has(id)) more.scrollIntoView?.({block: 'nearest'});
+        });
+        paint(); note.after(more);
+      });
+    }
     // @beacon[
     //   id=opc-pane@viewRootCard,
     //   slice_labels=opc-pane,
@@ -848,7 +898,7 @@ const opcViewHistory = (() => {
       if ($('roots-foot')) $('roots-foot').hidden = only;
       paintUndo();
       const typing = outer.editing && list.querySelector?.('textarea') && !force;
-      if (!typing) list.replaceChildren(...shown.map(cardNode));
+      if (!typing) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); }
       if (only) {
         $('roots-status').textContent = outer.note ? outer.note : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
           : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.' : '';
