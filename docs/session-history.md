@@ -583,6 +583,13 @@ Each gzip UTF-8 JSON-lines image contains:
    the period. A unit spanning periods appears in several files.
 3. A `type: "session"` line with every session column and its decoded body under
    `turns` (an array; rebuilding recovers the row's turn count from its length).
+4. After a session written since the launch-stamp program, a `type: "facts"` line (`key`, `version`,
+   `sha256`, `facts`): its **compact copy's telemetry rows**, `{stamp, turns, tool_calls}` in the usage
+   ledger's `turns` / `tool_calls` shape with epoch-ms clocks (whole tool inputs, start and end, background
+   run and notice, tt0.4 class, edited paths, exit; each turn's send kind, sender and leg). The archive keeps
+   them in the `facts` side table, written in the session's own transaction; `valid_turns`,
+   `archive_version` and the trim gate do not read them, an older backup simply has none, and the usage
+   ledger rebuilds its rows from them alone (`usage_db backfill`; docs/usage-db.md).
 
 `through` is the newest `archived_at`/`pruned_at` among that period's sessions
 and units. Every writer run replaces any missing or older-through image as a
@@ -601,8 +608,8 @@ bash scripts/oc.sh history rebuild \
 
 Rebuild uses no live source or telemetry. It verifies each body's canonical
 uncompressed hash, retains the newest session image and the unit image with
-greatest `archived_at`, initializes the required meta keys, and publishes the
-completed database to `--to`. Session/unit rows and body hashes are restorable
+greatest `archived_at` (with the facts line that followed that session image, hash-checked), initializes
+the required meta keys, and publishes the completed database to `--to`. Session/unit rows and body hashes are restorable
 from these files alone; sweep/export meta timestamps are local run metadata.
 
 ## Full originals

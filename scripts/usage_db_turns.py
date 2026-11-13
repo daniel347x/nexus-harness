@@ -662,6 +662,7 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.
     The caller owns the transaction. Returns counts; warnings are summed by name."""
     ensure_tables(db)
+    started = time.perf_counter()
     receipt, warnings = Counter(), Counter()
     state = {row[0]: row[1] for row in db.execute("SELECT session_id, signature FROM turns_ingest_state")}
     floor = None if everything else since - OLD_FILE_MARGIN
@@ -729,6 +730,8 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
     receipt = dict(receipt)
     if warnings:
         receipt["warnings"] = dict(warnings)
+    if receipt:
+        receipt["seconds"] = round(time.perf_counter() - started, 2)
     return receipt
 
 

@@ -90,7 +90,7 @@ calls whose sessions still exist.
 
 ## Query it later
 
-`programs`, `sessions`, `calls`, `quota_readings`, `prices` and `refusals` are ordinary tables.
+`programs`, `sessions`, `calls`, `turns`, `tool_calls`, `quota_readings`, `prices` and `refusals` are ordinary tables.
 `call_details` joins calls to their program, seat role, socket and session metadata;
 `refusal_details` joins refusals to the same. Clocks are UTC epoch seconds; durations are
 milliseconds. The `builds` table keeps compact extraction receipts. Unknown fields remain SQL
@@ -105,6 +105,37 @@ bash scripts/oc.sh usage_db query 'SELECT session_id, max(timestamp) AS latest, 
 The query command runs SQL against this independent ledger, not a source store.
 Direct SQLite access is also available for new questions and analysis. Reports support program, role, provider, model substring,
 thinking level and billing-account filters, `--json`, and `--output PATH`.
+
+## Turns, tool calls and launch stamps
+
+The launch-stamp program ([ap:WAMFAU], contract [ap:CLOD2S]) keeps what each session is and what woke it
+(`scripts/usage_db_turns.py`):
+
+- **`sessions.stamp_*`** (`stamp_v`, `stamp_row`, `stamp_row_by`, `stamp_launcher`, `stamp_program`,
+  `stamp_socket`): the launch stamp from the host record's labels or OpenCode's session metadata
+  (`oc_stamp.read_launch_stamp`); NULL for a session launched before stamping.
+- **`calls.model_start` / `model_end`**: each round trip's request start and stream end (Claude from the
+  host's call-timing sidecar; OpenCode created and streamed). `calls.timestamp` is unchanged.
+- **`turns`**, one row per input a session received: `kind` (`launch`, `follow-up`, `steer`, `relay`,
+  `question`, `recovery`, `restart`, `quota`, `human`, `notice`, else `unknown`) with `kind_source`
+  (`stamp` · `receipt` · `runtime` · `wording`), `sender`, `sender_kind`, `absorbed` (`first` · `mid-turn` ·
+  `after-turn`), `leg` with `leg_source` and, in a stamped session, `leg_check` (`agree` · `stamp-only` ·
+  `wording-only`). Legs are `calls.segment_id`'s, united with stamped starts, so never fewer.
+- **`tool_calls`**, one row per tool call: the whole input as JSON (a shell command whole; another string
+  value over 8,000 characters keeps its head and tail), `started_at` / `ended_at`, `background`, `run_id`,
+  `notice_at` (its completion notice), `class` from tt0.4 (`class_rules`, vendored as
+  `scripts/usage_db_tooltime.yaml`), `edited_paths`, `exit_status`, `exit_code`, and `call_row` (the
+  `calls.id` that issued it).
+
+Every row's `source` says where it came from (`live`, `original`, `history`). Each build rebuilds the rows
+of every session whose live source changed (`turns_ingest_state` keeps the signature); a source older than
+the window waits for the one-time backfill, run in the background:
+
+```bash
+bash scripts/oc.sh usage_db backfill --json   # live sources, then full originals, then History; idempotent
+```
+
+Unknown values are stored as given and counted in the build receipt's `turns.warnings`.
 
 ## Refusals
 
