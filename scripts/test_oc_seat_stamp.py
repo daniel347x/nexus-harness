@@ -262,6 +262,105 @@ def test_a_helper_takes_its_parents_kind_from_the_same_read(runtime, monkeypatch
     assert (written["row"], written["row_by"]) == ("HELPER.fork", "default")
 
 
+def stamped(row, **fields):
+    """A parent's own labels or metadata carrying its launch stamp (oc_stamp.claude_labels drops the None keys)."""
+    stamp, _ = oc_stamp.launch_stamp(launcher="oc_seat.dispatch", row=row, program="[ap:PROG]", socket="[ap:LEAD01]")
+    return {**fields, **oc_stamp.claude_labels(stamp)}
+
+
+UNREADABLE = {"kind": "seat", "quick": True, "stamp_v": 1, "row": {"not": "a row"}}
+
+
+@pytest.mark.parametrize("fields,role,row", [
+    # Amendment 3: a parent's stamped row → HELPER.<its t3 row name>, whatever its kind
+    (stamped("IMPL.primary", kind="seat", quick=True), None, "HELPER.Implementer"),
+    (stamped("RESEARCH.diagnosis", kind="seat", fresh=True), None, "HELPER.Research and analysis"),
+    (stamped("AUDIT_IMPL.findings", kind="seat", fresh=True), None, "HELPER.Auditor of an implementation"),
+    (stamped("AUDIT_REMED.focused", kind="fork", seat_base="sb-x"), None, "HELPER.Auditor of a remediation (chain round)"),
+    (stamped("SURVEY.support", kind="seat", quick=True), None, "HELPER.Readers and planners"),
+    (stamped("FORKLIFT.seed_launch", kind="fork", quick=True, fork_source="manager"), None, "HELPER.Forklift agent"),
+    (stamped("CONDUCTOR", kind="conductor"), None, "HELPER.Conductor"),
+    # no row, an unmapped family, an unreadable stamp: the launch form exactly as before
+    (stamped(None, kind="seat", quick=True), None, "HELPER.quick"),
+    (stamped(None, kind="fork", quick=True, fork_source="manager"), None, "HELPER.fork"),
+    (stamped("MEASURE_HELPER", kind="seat", quick=True), None, "HELPER.quick"),
+    (stamped("NO_NODE.warm", kind="seat", seat_base="sb-x"), None, "HELPER.seat"),
+    (stamped("BOGUS.row", kind="conductor"), None, "HELPER.conductor"),
+    (UNREADABLE, None, "HELPER.quick"),
+    ({"kind": "seat", "quick": True, "row": "IMPL.primary"}, None, "HELPER.quick"),  # no stamp_v: not a launch stamp
+])
+def test_helper_row_by_the_parents_stamped_row(fields, role, row, capsys):
+    assert oc_seat.helper_row(fields, role) == row
+    assert oc_stamp.check_row(row) == (row, None)                      # every code it gives is known, no warning
+    assert capsys.readouterr().out == ""
+
+
+def test_helper_row_keeps_the_launch_form_when_the_stamp_read_raises(monkeypatch):
+    monkeypatch.setattr(oc_seat.oc_stamp, "read_launch_stamp", lambda s: 1 / 0)
+    assert oc_seat.helper_row(stamped("IMPL.primary", kind="seat", quick=True)) == "HELPER.quick"
+    assert oc_seat.helper_row(stamped("IMPL.primary"), launch_form="HELPER.seat") == "HELPER.seat"
+
+
+@pytest.mark.parametrize("parent_row,helper", [
+    ("IMPL.primary", "HELPER.Implementer"),
+    ("RESEARCH.measure", "HELPER.Research and analysis"),
+    ("AUDIT_IMPL.single", "HELPER.Auditor of an implementation"),
+    (None, "HELPER.quick"),                                          # an unstamped parent: the launch form
+    ("MEASURE_HELPER", "HELPER.quick"),                              # an unmapped family
+    ("unreadable", "HELPER.quick"),
+])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_a_helper_stamps_its_parents_t3_row_from_the_same_read(runtime, monkeypatch, capsys, backend, parent_row,
+                                                               helper):
+    monkeypatch.setattr(oc_seat, "quick_parent", oc_seat.quick_parent)
+    if parent_row == "unreadable":
+        fields = dict(UNREADABLE)
+    else:
+        fields = stamped(parent_row, kind="seat", quick=True) if parent_row else {"kind": "seat", "quick": True}
+    reads = []
+    if backend == "opencode":
+        runtime["parent"] = {**fields, "program": "[ap:PROG]"}
+        real_session_of = oc_seat.session_of
+        monkeypatch.setattr(oc_seat, "session_of", lambda p: reads.append(p) or real_session_of(p))
+        path, parent = "quick", "ses_lead"
+    else:
+        status = {"execution_id": "cc-lead", "program": "[ap:PROG]", "labels": fields, "record": {"role": "worker"}}
+        monkeypatch.setattr(oc_seat, "claude_parent", lambda h: reads.append(h) or ("cc-lead", status))
+        monkeypatch.setattr(oc_seat.oc_backend, "is_claude_handle", lambda h: str(h).startswith("cc-"))
+        path, parent = "quick-claude", "cc-lead"
+    _, written = start_path(runtime, path, parent_seat=parent)
+    assert (written["row"], written["row_by"], written["parent_seat"]) == (helper, "default", parent)
+    assert len(reads) == 1                                           # the one parent read the helper start makes
+    assert "⚠️" not in capsys.readouterr().out                       # a normal launch prints nothing new
+    runtime["stamps"].clear()
+    _, written = start_path(runtime, path, parent_seat=parent, row="MEASURE_HELPER")   # --row still overrides
+    assert (written["row"], written["row_by"]) == ("MEASURE_HELPER", "override")
+
+
+@pytest.mark.parametrize("parent,helper", [
+    (stamped("AUDIT_IMPL.findings", kind="seat", fresh=True), "HELPER.Auditor of an implementation"),
+    (stamped(None, kind="seat", fresh=True), "HELPER.seat"),
+    (None, "HELPER.seat"),                                           # no --parent-seat: as before
+])
+def test_a_seat_fork_helper_takes_its_parents_t3_row_from_the_resolving_read(runtime, monkeypatch, capsys, parent,
+                                                                              helper):
+    base = {"id": "ses_base", "time": {}, "metadata": {
+        "role": "helper", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol", "program": "[ap:PROG]",
+        "stamp_v": 1, "row": "NO_NODE.warm", "row_by": "default", "leg": 1, "socket": None, "launcher": "oc_seat.warm"}}
+    monkeypatch.setattr(oc_seat, "base_session", lambda b: base)
+    reads = []
+    monkeypatch.setattr(oc_seat, "resolve_session_id",
+                        lambda h: reads.append(h) or {"id": "ses_lead", "metadata": parent})
+    for row, want, by in ((None, helper, "default"), ("ANALYST.test_runner", "ANALYST.test_runner", "override")):
+        runtime["stamps"].clear()
+        oc_seat.cmd_fork(SimpleNamespace(base="sb-test", socket="[ap:SOCKET]", title=None, no_wait=True, timeout=1,
+                                         parent_seat="ses_le" if parent is not None else None, row=row))
+        ((_, written),) = runtime["stamps"]
+        assert (written["row"], written["row_by"]) == (want, by)
+    assert len(reads) == (2 if parent is not None else 0)            # one resolving read per fork, nothing extra
+    assert "⚠️" not in capsys.readouterr().out
+
+
 def test_the_view_seats_pass_their_own_launcher_and_row(runtime):
     runtime["name"], runtime["note"] = "Boom research", ""
     _, written = start_path(runtime, "quick", program=None, launcher="oc_view.research", default_row="MGR_TOOL.boom")

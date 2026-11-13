@@ -256,7 +256,7 @@ from typing import Callable, NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
-                       oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid,
+                       oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
                        parse_session_id, quick_policy, run_bounded, WorkflowyHTTP)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
@@ -916,14 +916,30 @@ ROW_HELP = ("the codebook row this session fills (FAMILY or FAMILY.sub, e.g. ANA
             "given with one ⚠️ line")
 
 _HELPER_ROWS: dict[str, str] = {}
-"""quick_parent's reading of each parent seat → its helpers' row (HELPER.quick · seat · fork · conductor), kept here so
-quick_parent's (id, program) shape is unchanged; a parent not read here stamps the HELPER family."""
+"""quick_parent's reading of each parent seat → its helpers' row (helper_row: HELPER.<the parent's t3 row name>, else
+its launch form), kept here so quick_parent's (id, program) shape is unchanged; a parent not read here stamps the
+HELPER family."""
 
 
-def helper_row(fields: dict, role: str | None = None) -> str:
-    """The row of a quick helper from its parent's own labels (Claude) or metadata (OpenCode), t3's *Helpers, by parent
-    kind*: a quick worker → HELPER.quick · a Manager's fork (either runtime) → HELPER.fork · a Conductor → HELPER.conductor ·
-    a program seat, dispatched worker, lead or seat fork → HELPER.seat · anything else → the HELPER family."""
+# @beacon[
+#   id=oc-seat@helper_row,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A helper's launch row from its parent's own labels (Claude) or metadata (OpenCode), the read its start already makes (contract Amendment 3): a parent whose launch stamp carries a row → HELPER.<that row's t3 name> (oc_stamp.t3_helper_row: IMPL.primary → HELPER.Implementer, CONDUCTOR → HELPER.Conductor); no row, an unmapped family or an unreadable stamp → the launch form (given, or HELPER.quick · fork · conductor · seat by the parent's kind, else the HELPER family). Never prints.,
+# ]
+def helper_row(fields: dict, role: str | None = None, launch_form: str | None = None) -> str:
+    """The row of a helper from its parent's own labels (Claude) or metadata (OpenCode). Amendment 3: the parent's
+    stamped row named as the taxonomy names it, HELPER.<t3 row name>. Without one, the launch form: `launch_form` when
+    the caller fixes it (a seat fork's HELPER.seat), else t3's *Helpers, by parent kind*: a quick worker → HELPER.quick ·
+    a Manager's fork (either runtime) → HELPER.fork · a Conductor → HELPER.conductor · a program seat, dispatched
+    worker, lead or seat fork → HELPER.seat · anything else → the HELPER family."""
+    try:
+        if by_row := oc_stamp.t3_helper_row((oc_stamp.read_launch_stamp(fields) or {}).get("row")):
+            return by_row
+    except Exception:  # noqa: BLE001 — an unreadable stamp keeps the launch form, silently
+        pass
+    if launch_form:
+        return launch_form
     kind = fields.get("kind")
     if "conductor" in (kind, role):
         return "HELPER.conductor"
@@ -1381,7 +1397,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; every launch-stamp key written over the base's copied metadata (oc_seat.fork; --row, else HELPER.seat for a helper, else the socket's role); announce id then switch before one new-socket authority message.,
+#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; every launch-stamp key written over the base's copied metadata (oc_seat.fork; --row, else for a helper HELPER.<its --parent-seat's t3 row name> from the read that resolves the parent (helper_row), else HELPER.seat, else the socket's role); announce id then switch before one new-socket authority message.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1392,9 +1408,14 @@ def cmd_fork(a) -> int:
     if getattr(a, "model", None):
         raise SystemExit("❌ fork --model applies to a Claude base (cc-…) only: an OpenCode seat base's forks keep its "
                          "model (create another base for another model)")
+    parent_fields: dict = {}  # the parent's own labels or metadata, from the read that resolves it (helper_row)
     if a.parent_seat:
-        a.parent_seat = (claude_parent(a.parent_seat)[0] if oc_backend.is_claude_handle(a.parent_seat)
-                         else resolve_sid(a.parent_seat))
+        if oc_backend.is_claude_handle(a.parent_seat):
+            a.parent_seat, status = claude_parent(a.parent_seat)
+            parent_fields = status.get("labels") or {}
+        else:
+            parent = resolve_session_id(a.parent_seat)
+            a.parent_seat, parent_fields = parent["id"], parent.get("metadata") or {}
     known, busy = busy_seats_on_socket(a.socket)
     if busy and not getattr(a, "force", False):
         rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
@@ -1444,7 +1465,8 @@ def cmd_fork(a) -> int:
     # Every stamp key explicitly: fork_session merges the base's metadata, whose own stamp must not pass for the fork's.
     meta = stamped_metadata(meta, launch_stamp_for(launcher="oc_seat.fork", program=program, socket=a.socket,
                                                    row=getattr(a, "row", None),
-                                                   default="HELPER.seat" if kind == "helper" else None, facts=facts))
+                                                   default=helper_row(parent_fields, launch_form="HELPER.seat")
+                                                   if kind == "helper" else None, facts=facts))
     if conversation:
         # fork_session PATCH merges copied metadata: absence would retain the base's ownership/overrides.
         meta.update(seat_role="lead", role="lead", fresh=False, pre_pass=False, quick=False,
@@ -1691,7 +1713,7 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): an anthropic model routes to Claude Code Max, else validate and create in the quick-worker folder with the launch stamp in its metadata (launcher given by the caller; row --row, else the caller's default, else HELPER.<parent kind>, else the declared role) and a launch send stamp on its first prompt; preserve title numbering, wait for Workflowy MCP and print id before sending.,
+#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): an anthropic model routes to Claude Code Max, else validate and create in the quick-worker folder with the launch stamp in its metadata (launcher given by the caller; row --row, else the caller's default, else a helper's HELPER.<its parent's t3 row name>, else HELPER.<parent kind>, else the declared role) and a launch send stamp on its first prompt; preserve title numbering, wait for Workflowy MCP and print id before sending.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -1707,7 +1729,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps are passed
     through to the first message, never resolved or inferred by this starter. The launch stamp (launch_stamp_for)
     names `launcher`; its row is `row` (--row), else `default_row` (oc_view's boom and finder), else a helper's
-    HELPER.<parent kind>, else the worker's declared role."""
+    HELPER.<the parent's t3 row name> (helper_row), else HELPER.<parent kind>, else the worker's declared role."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if seat_backend(agent, model) == "claude":
