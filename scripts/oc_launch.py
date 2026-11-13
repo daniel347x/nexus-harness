@@ -477,10 +477,31 @@ def launched_by(environ: dict | None = None) -> str | None:
     return sid if sid.startswith("ses_") else None
 
 
+def conductor_launcher(args) -> str:
+    """The launch stamp's `launcher` for this Conductor (contract [ap:CLOD2S] §1b): a self-resume, a resume, a quick
+    program's first Conductor (oc_quick's `--seeded --quick` child), else a fresh oc_launch."""
+    if getattr(args, "self_resume", False):
+        return "oc_launch.self_resume"
+    if getattr(args, "resume", False):
+        return "oc_launch.resume"
+    if getattr(args, "quick", False):
+        return "oc_quick"
+    return "oc_launch"
+
+
+def conductor_stamp(program: str, launcher: str) -> dict:
+    """A Conductor's launch stamp: row CONDUCTOR (default), leg 1, no socket; one ⚠️ line for a stamp problem."""
+    import oc_stamp
+    stamp, warnings = oc_stamp.launch_stamp(launcher=launcher, row="CONDUCTOR", row_by="default", program=program)
+    if line := oc_stamp.warning_line(warnings, "launch stamp"):
+        print(line, flush=True)
+    return stamp
+
+
 def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
-                            composed: dict) -> dict:
+                            composed: dict, launcher: str = "oc_launch") -> dict:
     """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place),
-    `launched_by` included."""
+    `launched_by` and the launch stamp (row CONDUCTOR, `launcher`) included."""
     from claude_headless.seat_prompt import drift_label
     labels = {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
               "entry_action": entry_action, "quick_program": bool(quick),
@@ -489,6 +510,8 @@ def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: s
               "prompt_sha256": composed["prompt_sha256"][:16], "launched_by": launched_by()}
     if drift := drift_label(composed):
         labels["prompt_drift"] = drift   # a doctrine drift skipped these overrides (loud at launch, kept here)
+    import oc_stamp
+    labels.update(oc_stamp.claude_labels(conductor_stamp(program, launcher)))
     return labels
 
 
@@ -504,15 +527,16 @@ def conductor_like(kind, role=None) -> bool:
     return kind not in NOT_CONDUCTOR_KINDS
 
 
-def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None) -> dict:
+def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None,
+                                launcher: str = "oc_launch") -> dict:
     """An OpenCode Conductor's session metadata, mirroring a Claude Conductor's labels, so readers (the pane's program
     tree) place it by label rather than by its title prefix: kind, program, number, Manager Session, launched_by (+
-    context target)."""
+    context target), and the launch stamp (its `program` keeps the value given here)."""
     meta = {"kind": "conductor", "program": program, "conductor_n": int(n), "quick_program": bool(quick),
             "manager_session": str(load_config().get("manager_session") or "?"), "launched_by": launched_by()}
     if target is not None:
         meta["context_target"] = target
-    return meta
+    return {**conductor_stamp(program, launcher), **meta}
 
 
 # ----------------------------------------------------------------------------- main
@@ -825,7 +849,8 @@ async def run(args: argparse.Namespace) -> int:
             model_ref["variant"] = args.variant
         create_body: dict = {"title": title, "agent": CONDUCTOR_AGENT, "model": model_ref}
         labels = (claude_conductor_labels(title=title, program=program, n=n, entry_action=entry_action, quick=bool(qp),
-                                          choice=choice, composed=composed) if backend == "claude" else None)
+                                          choice=choice, composed=composed, launcher=conductor_launcher(args))
+                  if backend == "claude" else None)
 
         print(RULE)
         print(f"LAUNCH · {title}")
@@ -987,7 +1012,8 @@ async def run(args: argparse.Namespace) -> int:
             # ---- 3. create → verify title and model
             code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
                                               metadata=opencode_conductor_metadata(program=program, n=n, quick=bool(qp),
-                                                                                   target=args.target))
+                                                                                   target=args.target,
+                                                                                   launcher=conductor_launcher(args)))
             if code != 200 or not isinstance(created, dict) or not created.get("id"):
                 print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
                 print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")

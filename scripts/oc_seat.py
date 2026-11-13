@@ -267,6 +267,7 @@ from claude_headless.client import list_all
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
 import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a job with no id, a manager-quick child
+import oc_stamp  # noqa: E402  — the launch stamp (row · leg · socket · launcher · program) and the send stamp
 
 
 # No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
@@ -671,10 +672,11 @@ class SocketRunNumber:
 #   comment=The shared start-time title tail: socket then own role (declared, else the role manual the socket cites)/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
 # ]
 def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False,
-                 quick: bool = False, run_number: SocketRunNumber | None = None) -> str:
-    """Preserve the old socket/role/detail bytes, then optionally stamp this fresh run's stored sequence number."""
+                 quick: bool = False, run_number: SocketRunNumber | None = None, facts: dict | None = None) -> str:
+    """Preserve the old socket/role/detail bytes, then optionally stamp this fresh run's stored sequence number.
+    `facts` (a dict, optional) receives the program worker's declared role and remediation marker for its launch row."""
     if program_worker:
-        tail = program_socket_title(socket, title, agent=agent, quick=quick)
+        tail = program_socket_title(socket, title, agent=agent, quick=quick, facts=facts)
     elif title is not None:
         tail = title or socket
     else:
@@ -801,8 +803,10 @@ def program_title_source(socket: str) -> tuple[str, str, str]:
     return name, "\n".join(lines[index + 1:]), ancestors
 
 
-def program_socket_title(socket: str, title: str | None, *, agent: str | None, quick: bool = False) -> str:
-    """Never suppress socket/role with --title; lookup failure is visible and never blocks existing calls."""
+def program_socket_title(socket: str, title: str | None, *, agent: str | None, quick: bool = False,
+                         facts: dict | None = None) -> str:
+    """Never suppress socket/role with --title; lookup failure is visible and never blocks existing calls. `facts`
+    receives `role` (the declared or manual-named role, None for the QUICK/WORKER fallback) and `remediation`."""
     name, note, ancestors = "", "", ""
     failed = False
     try:
@@ -814,6 +818,9 @@ def program_socket_title(socket: str, title: str | None, *, agent: str | None, q
     if not role and not failed and not quick:
         # No declared role: the role manual the socket cites names it (a pre-pass fork's socket often has only that).
         role = manual_role(note)
+    if facts is not None:
+        facts["role"] = role
+        facts["remediation"] = bool(title_in_chain(ancestors) or role == "FOCUSED AUDITOR")
     if not role:
         # A quick job with no declared role is simply a quick worker; a dispatched worker without one is unusual.
         role = "QUICK" if quick else "WORKER"
@@ -863,6 +870,70 @@ def claude_parent(handle: str) -> tuple[str, dict]:
     dispatch or resume, so a gap after the first health check must not fail it with "nothing started"."""
     status = oc_claude.status(handle, wait=True)
     return status["execution_id"], status
+
+
+# ------------------------------------------------------------------------------------ the launch stamp
+
+ROW_HELP = ("the codebook row this session fills (FAMILY or FAMILY.sub, e.g. ANALYST.test_runner, MEASURE_HELPER; "
+            "oc_stamp.ROWS), stamped as its launch row over the launcher's default; an unknown code is stamped as "
+            "given with one ⚠️ line")
+
+_HELPER_ROWS: dict[str, str] = {}
+"""quick_parent's reading of each parent seat → its helpers' row (HELPER.quick · seat · fork · conductor), kept here so
+quick_parent's (id, program) shape is unchanged; a parent not read here stamps the HELPER family."""
+
+
+def helper_row(fields: dict, role: str | None = None) -> str:
+    """The row of a quick helper from its parent's own labels (Claude) or metadata (OpenCode), t3's *Helpers, by parent
+    kind*: a quick worker → HELPER.quick · a Manager's fork (either runtime) → HELPER.fork · a Conductor → HELPER.conductor ·
+    a program seat, dispatched worker, lead or seat fork → HELPER.seat · anything else → the HELPER family."""
+    kind = fields.get("kind")
+    if "conductor" in (kind, role):
+        return "HELPER.conductor"
+    if fields.get("fork_source") == "manager" or fields.get("manager_fork") or (fields.get("fork") and fields.get("quick")):
+        return "HELPER.fork"
+    if fields.get("quick") and kind == "seat":
+        return "HELPER.quick"
+    if kind in ("seat", "fork", "worker") or fields.get("fresh") or fields.get("seat_base"):
+        return "HELPER.seat"
+    return "HELPER"
+
+
+# @beacon[
+#   id=oc-seat@launch_stamp_for,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The launch stamp every oc_seat launcher writes (Claude labels, OpenCode metadata; contract [ap:CLOD2S] §1b): --row wins (row_by override), then the launcher's own default (pre-pass, helper, forklift, warm, boom, finder, Conductor: row_by default), then the declared role through oc_stamp.ROLE_ROWS (row_by role), else no row. A stamp problem prints one ⚠️ line and never refuses the launch.,
+# ]
+def launch_stamp_for(*, launcher: str, program: str | None = None, socket: str | None = None, row: str | None = None,
+                     default: str | None = None, facts: dict | None = None) -> dict:
+    """Every oc_stamp.LAUNCH_KEY (None where unknown, so an OpenCode fork overwrites its base's); at most one ⚠️ line."""
+    row_by = None
+    if row:
+        row_by = "override"
+    elif default:
+        row, row_by = default, "default"
+    elif facts and (role := oc_stamp.role_row(facts.get("role"), remediation=bool(facts.get("remediation")))):
+        row, row_by = role, "role"
+    else:
+        row = None
+    stamp, warnings = oc_stamp.launch_stamp(launcher=launcher, row=row, row_by=row_by, program=program, socket=socket)
+    if line := oc_stamp.warning_line(warnings, "launch stamp"):
+        print(line, flush=True)
+    return stamp
+
+
+def manager_fork_stamp(*, forklift: bool, row: str | None = None) -> dict:
+    """A Manager fork's launch stamp on either runtime: no socket or program (its result AP stays in `result`); a
+    forklift seeds and launches a program (FORKLIFT.seed_launch)."""
+    return launch_stamp_for(launcher="oc_seat.forklift" if forklift else "oc_seat.fork_self", row=row,
+                            default="FORKLIFT.seed_launch" if forklift else None)
+
+
+def stamped_metadata(meta: dict, stamp: dict) -> dict:
+    """An OpenCode session's metadata with the launch stamp: every stamp key written; the existing `program` and
+    `socket` keys keep the values the launcher already wrote (same meaning, same value)."""
+    return {**stamp, **meta}
 
 
 # ------------------------------------------------------------------------------------ the map: handle → session id
@@ -1088,7 +1159,7 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 #   role=create_base,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render the snapshot (map → SkyView → material) · reuse a live byte-identical base or park a new one (oc_pack.warm) · write one map line · stamp role/agent/model/program/maps/skyview on the parked session.,
+#   comment=Render the snapshot (map → SkyView → material) · reuse a live byte-identical base or park a new one (oc_pack.warm) · write one map line · stamp role/agent/model/program/maps/skyview and the launch stamp (oc_seat.warm · NO_NODE.warm) on the parked session.,
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
@@ -1107,6 +1178,7 @@ def create_base(*, program: str, agent: str, model: str, role: str, maps: list[s
         return bid, sid, False
     meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "variant": level or "", "program": program,
             "maps": " ".join(maps), "skyview": skyview or "", "seat_base": bid, "manager_session": manager_session()}
+    meta = stamped_metadata(meta, launch_stamp_for(launcher="oc_seat.warm", program=program, default="NO_NODE.warm"))
     if conductor:
         meta["conductor_sid"], meta["conductor_n"] = conductor
     title = f"{title_prefix(program, conductor)} ▸ warm · {label or bid}".strip()
@@ -1210,7 +1282,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; announce id then switch before one new-socket authority message.,
+#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; every launch-stamp key written over the base's copied metadata (oc_seat.fork; --row, else HELPER.seat for a helper, else the socket's role); announce id then switch before one new-socket authority message.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1266,9 +1338,14 @@ def cmd_fork(a) -> int:
     program = md.get("program")
     cond = conductor_of(program)
     kind = "seat" if role == "lead" else "helper"
-    title = f"{title_prefix(program, cond)} ▸ {kind} · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program) and kind == 'seat', run_number=run_number)}".strip()
+    facts: dict = {}
+    title = f"{title_prefix(program, cond)} ▸ {kind} · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program) and kind == 'seat', run_number=run_number, facts=facts)}".strip()
     meta = {"kind": kind, "seat_base": base, "warm_sid": s["id"], "program": program, "socket": a.socket,
             "manager_session": manager_session()}
+    # Every stamp key explicitly: fork_session merges the base's metadata, whose own stamp must not pass for the fork's.
+    meta = stamped_metadata(meta, launch_stamp_for(launcher="oc_seat.fork", program=program, socket=a.socket,
+                                                   row=getattr(a, "row", None),
+                                                   default="HELPER.seat" if kind == "helper" else None, facts=facts))
     if conversation:
         # fork_session PATCH merges copied metadata: absence would retain the base's ownership/overrides.
         meta.update(seat_role="lead", role="lead", fresh=False, pre_pass=False, quick=False,
@@ -1321,7 +1398,7 @@ def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: 
 #   id=oc-seat@fork_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base, the first message naming its own id, its job socket and that the base's socket is not its own; oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…,
+#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base + its own launch stamp (oc_seat.fork; --row, else the socket's role), the first message naming its own id, its job socket and that the base's socket is not its own; oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…,
 # ]
 def fork_claude(a) -> int:
     """Fork a Claude seat natively: a new top-level Claude Code session holding the base's whole conversation (Claude
@@ -1358,7 +1435,8 @@ def fork_claude(a) -> int:
     guard_socket(a.socket, a.force, claude=True)
     program, agent = record.get("program"), record.get("agent")
     cond = conductor_of(program)
-    full_title = f"{title_prefix(program, cond)} ▸ fork · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program))}".strip()
+    facts: dict = {}
+    full_title = f"{title_prefix(program, cond)} ▸ fork · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program), facts=facts)}".strip()
     base_labels = status.get("labels") or {}
     labels = {"title": full_title, "kind": "fork", "seat_base": base, "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"],
@@ -1367,6 +1445,8 @@ def fork_claude(a) -> int:
         labels["parent_seat"] = parent
     if cond:
         labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
+    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.fork", program=program, socket=a.socket,
+                                                          row=getattr(a, "row", None), facts=facts)))
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
@@ -1512,31 +1592,36 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): anthropic/* routes to Claude Code Max, else validate and create in the quick-worker folder; preserve title numbering, wait for Workflowy MCP and print id before sending.,
+#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): anthropic/* routes to Claude Code Max, else validate and create in the quick-worker folder with the launch stamp in its metadata (launcher given by the caller; row --row, else the caller's default, else HELPER.<parent kind>, else the declared role); preserve title numbering, wait for Workflowy MCP and print id before sending.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
                 parent_seat: str | None = None, helper: bool = False, force: bool = False,
                 lookup_conductor: bool = True, conductor_n: int | None = None,
-                map_handles: list[str] | None = None) -> str:
+                map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
+                default_row: str | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Raises SystemExit, or
     oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
     Conductor lookup (oc_quick's worker, started before its Conductor: row 001). Program workers carry their own
     role/remediation marker after the socket; --title supplies detail. Fresh workers append an optional stored
     per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps are passed
-    through to the first message, never resolved or inferred by this starter."""
+    through to the first message, never resolved or inferred by this starter. The launch stamp (launch_stamp_for)
+    names `launcher`; its row is `row` (--row), else `default_row` (oc_view's boom and finder), else a helper's
+    HELPER.<parent kind>, else the worker's declared role."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
                                   force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
-                                  map_handles=map_handles)
+                                  map_handles=map_handles, launcher=launcher, row=row, default_row=default_row)
     helper = bool(parent_seat) or helper
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = quick_parent(parent_seat)
+    if helper and not default_row:
+        default_row = _HELPER_ROWS.get(parent_seat, "HELPER")
     run_number = None if helper else SocketRunNumber(socket)
     guard_socket(socket, force)
     model_ref = parse_model_ref(model or agent_model(agent))
@@ -1553,9 +1638,12 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     cond = conductor_of(program) if lookup_conductor else None
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number)}".strip()
+    facts: dict = {}
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts)}".strip()
     meta = {"kind": kind, "quick": True, "program": program, "socket": socket, "agent": agent,
             "model": model_str, "manager_session": manager_session()}
+    meta = stamped_metadata(meta, launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
+                                                   default=default_row, facts=facts))
     if variant:
         meta["variant"] = variant
     if parent_seat:
@@ -1582,14 +1670,16 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
 def quick_parent(handle: str) -> tuple[str, str | None]:
     """A quick helper's parent seat → (its exact id, its program). A `cc-…` parent is read from the Claude host, any
     other from OpenCode (through the typo-tolerant resolver). A parent that is itself a helper is refused: one level
-    only, quick worker → helper."""
+    only, quick worker → helper. The same read gives the helper's launch row (helper_row, kept in _HELPER_ROWS)."""
     if oc_backend.is_claude_handle(handle):
         pid, status = claude_parent(handle)
         kind, program = (status.get("labels") or {}).get("kind"), status.get("program")
+        _HELPER_ROWS[pid] = helper_row(status.get("labels") or {}, (status.get("record") or {}).get("role"))
     else:
         pid = resolve_sid(handle)
         md = (session_of(pid) or {}).get("metadata") or {}
         kind, program = md.get("kind"), md.get("program")
+        _HELPER_ROWS[pid] = helper_row(md)
     if kind == "helper":
         raise SystemExit(f"❌ refusing: {pid} is itself a quick HELPER, and a helper never starts helpers "
                          "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
@@ -1623,19 +1713,20 @@ def prompt_labels(composed: dict) -> dict:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels; supplied maps reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
+#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels with the launch stamp (as start_quick's); supplied maps reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
                        parent_seat: str | None = None, helper: bool = False, force: bool = False,
                        lookup_conductor: bool = True, conductor_n: int | None = None,
-                       map_handles: list[str] | None = None) -> str:
+                       map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
+                       default_row: str | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
     before automatic or explicit detail, then a best-effort per-socket run number; helpers retain the old policy.
     Display failures never refuse, and numbering never waits. Supplied maps pass through to the first message;
-    this starter never resolves or infers them."""
+    this starter never resolves or infers them. The launch stamp joins its labels exactly as start_quick's."""
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent or ""):
         raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
@@ -1643,6 +1734,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = quick_parent(parent_seat)
+    if helper and not default_row:
+        default_row = _HELPER_ROWS.get(parent_seat, "HELPER")
     run_number = None if helper else SocketRunNumber(socket)
     guard_socket(socket, force, claude=True)
     if not program and parent_seat:
@@ -1652,7 +1745,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
     who = "helper" if helper else "worker"
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number)}".strip()
+    facts: dict = {}
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts)}".strip()
     labels = {"title": full_title, "kind": kind, "quick": True, "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
     if parent_seat:
@@ -1661,6 +1755,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
         labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
     elif numbered:
         labels["conductor_n"] = numbered[1]
+    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
+                                                          default=default_row, facts=facts)))
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
@@ -1837,11 +1933,13 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
-                     force: bool = False, lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
+                     force: bool = False, lookup_conductor: bool = True, conductor_n: int | None = None,
+                     launcher: str = "oc_seat.fork_self", row: str | None = None) -> str:
     """Fork the Manager's session before `before` (a msg_ id recorded at launch, so every fork of the job copies the same
     conversation) → the fork worker's session id. It keeps the source's agent and model unless `model` is given.
     Existing program and Manager-direct titles gain only an optional stored per-socket run number; the restamp
-    cross-checks every supplied Project Map."""
+    cross-checks every supplied Project Map. Every launch-stamp key is written (the copied Manager metadata has none
+    of its own to keep): `launcher` (oc_quick's fork route passes its own), row from --row or the declared role."""
     refuse_claude_fork(source)
     source = resolve_sid(source)
     src = session_of(source)
@@ -1856,11 +1954,14 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     cond = conductor_of(program) if lookup_conductor else None
     numbered = seat_number(program, cond, conductor_n)
     prefix = title_prefix(program, numbered) or f"Manager-Session-{manager_session()}"   # no program: the Manager forking itself
-    full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program), quick=True, run_number=run_number)}"
+    facts: dict = {}
+    full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program), quick=True, run_number=run_number, facts=facts)}"
     src_model = model_ref_str(src.get("model"))
     meta = {"kind": "seat", "quick": True, "fork": True, "program": program, "socket": socket, "forked_from": source,
             "before": before, "agent": src.get("agent") or "", "model": model or src_model,
             "manager_session": manager_session()}
+    meta = stamped_metadata(meta, launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
+                                                   facts=facts))
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
     elif numbered:
@@ -2393,7 +2494,8 @@ def claimed_fork_calls(host) -> set:
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
-                       allow_high_context: bool = False, model: str | None = None) -> "ManagerFork":
+                       allow_high_context: bool = False, model: str | None = None,
+                       row: str | None = None) -> "ManagerFork":
     """Fork the calling Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
@@ -2408,7 +2510,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     but anthropic/*, or any model on an OpenCode Manager, is refused before the host is touched.
     Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
-    other pre-announcement refusals keep that line. No retry or existence lookup."""
+    other pre-announcement refusals keep that line. No retry or existence lookup. The launch stamp (both runtimes):
+    launcher oc_seat.fork_self, a forklift's oc_seat.forklift with FORKLIFT.seed_launch; `row` (--row) overrides."""
     env = os.environ if environ is None else environ
     if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or
                                           oc_doorbell.nearest_runtime(env) == "opencode"):
@@ -2417,7 +2520,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
                              "sets its level); --model on --fork-self is for a Claude Code Manager. Nothing started.")
         from oc_manager_fork import start
         return start(title=title, forklift=forklift, doorbell=doorbell, variant=variant, environ=env,
-                     seat=sys.modules[__name__], allow_high_context=allow_high_context)
+                     seat=sys.modules[__name__], allow_high_context=allow_high_context,
+                     **({"row": row} if row else {}))
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
         raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn or an OpenCode Manager's "
@@ -2497,6 +2601,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
               "fork_mode": "background" if background else "foreground"}
     if forklift:
         labels["forklift"] = True
+    labels.update(oc_stamp.claude_labels(manager_fork_stamp(forklift=forklift, row=row)))
     eid = oc_claude.new_execution_id()
     started = []
     receipt = fork_receipt(title=title, sid=eid, forklift=forklift, session=session)   # the prompt must name it
@@ -2731,7 +2836,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). --row (every route) overrides the launch stamp's row. start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -2751,6 +2856,7 @@ def cmd_quick(a) -> int:
     parent_seat, helper = getattr(a, "parent_seat", None), getattr(a, "helper", False)
     model, variant, target = getattr(a, "model", None), getattr(a, "variant", None), getattr(a, "target", None)
     force, no_wait = getattr(a, "force", False), getattr(a, "no_wait", False)
+    row = getattr(a, "row", None)
     if not fork_self:
         stray = [flag for flag, value in (("--forklift", forklift), ("--doorbell", doorbell),
                                           ("--max", maximum is not None),
@@ -2773,8 +2879,8 @@ def cmd_quick(a) -> int:
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
                                           ("--force", force)) if value]
         if given:
-            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model and "
-                             "--allow-high-context: "
+            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, "
+                             "--row and --allow-high-context: "
                              "the fork is the Manager's own conversation and model (unless --model anthropic/…; level "
                              "inherited unless --variant), and the "
                              f"call is its doorbell ({', '.join(given)} given). Nothing started.")
@@ -2785,7 +2891,7 @@ def cmd_quick(a) -> int:
             raise SystemExit("❌ --fork-self needs --title \"‹what›\" (a few plain words, its own for each fork). "
                              "Nothing started.")
         fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant,
-                                  allow_high_context=allow_high_context, model=model)
+                                  allow_high_context=allow_high_context, model=model, row=row)
         max_s = FORK_WAIT_MAX if maximum is None else maximum
         rearm = (f"--forklift {fork.eid}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
                  if forklift else f"{fork.eid} --max {max_s} --tail {FORK_RESULT_TAIL}")
@@ -2833,7 +2939,7 @@ def cmd_quick(a) -> int:
                 map_handles = []
         seal_warning(program)
         sid = start_quick_fork(source=source, before=before, socket=socket, program=program, title=title,
-                                model=model, map_handles=map_handles, force=force)
+                                model=model, map_handles=map_handles, force=force, row=row)
     else:
         if not agent:
             raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
@@ -2850,7 +2956,7 @@ def cmd_quick(a) -> int:
         seal_warning(program)
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
-                          map_handles=map_handles)
+                          map_handles=map_handles, row=row)
     if no_wait:
         return no_doorbell(sid)
     return rang(sid, wait_any(sid, timeout))
@@ -2920,17 +3026,19 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=FRESH SEATS: worker or lead/pre-pass for a cast agent on either backend; OpenCode creates in home with pinned model/level and pre_pass identity, existing titles/guards, id+PRE-PASS announcement before the ordinary worker line.,
+#   comment=FRESH SEATS: worker or lead/pre-pass for a cast agent on either backend; OpenCode creates in home with pinned model/level and pre_pass identity and the launch stamp in its metadata (oc_seat.dispatch; --row, else PREPASS.base, else the socket's role), existing titles/guards, id+PRE-PASS announcement before the ordinary worker line.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
-                   force: bool = False, lookup_conductor: bool = True, pre_pass: bool = False) -> str:
+                   force: bool = False, lookup_conductor: bool = True, pre_pass: bool = False,
+                   row: str | None = None) -> str:
     """Start one fresh seat → its session id (`ses_…` or `cc-…`), printed before the first message is sent so a failed
     send still leaves it on screen. No seat base, no fork, no subagent: Dan's rule is that every program agent is a
     top-level session started by a script. Raises SystemExit, or oc_backend.SeatError (exit codes 4–8) on Claude.
     The unchanged socket handle is followed by its own role/remediation marker, then automatic or --title detail
     and a best-effort stored per-socket run number; numbering never waits or refuses. A lead pre-pass reads the
-    socket's background assignment once; independent jobs later fork its completed conversation."""
+    socket's background assignment once; independent jobs later fork its completed conversation. Launch stamp:
+    oc_seat.dispatch; row --row, else PREPASS.base for a pre-pass, else the socket's role through ROLE_ROWS."""
     cast_agent(agent)
     if not ap_core(program or ""):
         raise SystemExit("❌ --program \"[ap:PROG]\" is required: a dispatched worker belongs to a program")
@@ -2941,7 +3049,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     if seat_backend(agent, model) == "claude":
         return start_dispatch_claude(agent=agent, socket=socket, program=program, lead=lead, title=title,
                                      model=model, variant=variant, target=target, force=force,
-                                     lookup_conductor=lookup_conductor, pre_pass=pre_pass)
+                                     lookup_conductor=lookup_conductor, pre_pass=pre_pass, row=row)
     run_number = SocketRunNumber(socket)
     guard_socket(socket, force)
     model_ref = parse_model_ref(model or agent_model(agent))
@@ -2956,9 +3064,12 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     validate_cast_runtime(model_ref, agent)
     cond = conductor_of(program) if lookup_conductor else None
     seat_role = "lead" if lead else "worker"
-    full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=True, run_number=run_number)}".strip()
+    facts: dict = {}
+    full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=True, run_number=run_number, facts=facts)}".strip()
     meta = {"kind": "seat", "fresh": True, "seat_role": seat_role, "program": program, "socket": socket, "agent": agent,
             "model": model_str, "manager_session": manager_session()}
+    meta = stamped_metadata(meta, launch_stamp_for(launcher="oc_seat.dispatch", program=program, socket=socket,
+                                                   row=row, default="PREPASS.base" if pre_pass else None, facts=facts))
     if pre_pass:
         meta["pre_pass"] = True
     if variant:
@@ -2981,24 +3092,26 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
 #   id=oc-seat@start_dispatch_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fresh Claude Code Max seat with the edit/web-enabled worker policy: cast model/level, cross-backend socket guard, composed prompt and immutable kind/fresh/seat_role (and pre_pass) labels with existing socket/role/detail title plus best-effort per-socket run number, cwd HOME; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
+#   comment=A fresh Claude Code Max seat with the edit/web-enabled worker policy: cast model/level, cross-backend socket guard, composed prompt and immutable kind/fresh/seat_role (and pre_pass) labels plus the launch stamp, with existing socket/role/detail title plus best-effort per-socket run number, cwd HOME; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
 # ]
 def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                           model: str | None = None, variant: str | None = None, target: float | None = None,
-                          force: bool = False, lookup_conductor: bool = True, pre_pass: bool = False) -> str:
+                          force: bool = False, lookup_conductor: bool = True, pre_pass: bool = False,
+                          row: str | None = None) -> str:
     """One fresh seat as a top-level Claude Code session → its `cc-…` id, printed as soon as the host has registered it.
     Role `worker` (append; Bash/Read/Edit/Write/Grep/Glob/WebFetch/WebSearch/TaskStop, no Agent) for a worker and
     a lead seat alike; the first message says which. Title keeps socket then own role/remediation marker before
     automatic or --title detail and a best-effort stored per-socket run number; unavailable role/number evidence
     never refuses a launch, and numbering never waits. pre_pass labels a lead seat a pre-pass: author jobs fork it, and
-    resume refuses it without --extend."""
+    resume refuses it without --extend. The launch stamp joins its labels exactly as start_dispatch's."""
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
     run_number = SocketRunNumber(socket)
     guard_socket(socket, force, claude=True)
     composed = compose_cast_prompt(agent)
     cond = conductor_of(program) if lookup_conductor else None
     who = "LEAD SEAT" if lead else "WORKER"
-    full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=True, run_number=run_number)}".strip()
+    facts: dict = {}
+    full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=True, run_number=run_number, facts=facts)}".strip()
     labels = {"title": full_title, "kind": "seat", "fresh": True, "seat_role": "lead" if lead else "worker",
               "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
@@ -3006,6 +3119,9 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
         labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
     if pre_pass:
         labels["pre_pass"] = True
+    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.dispatch", program=program, socket=socket,
+                                                          row=row, default="PREPASS.base" if pre_pass else None,
+                                                          facts=facts)))
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
@@ -3034,7 +3150,7 @@ def cmd_dispatch(a) -> int:
     seal_warning(a.program)
     sid = start_dispatch(agent=a.agent, socket=a.socket, program=a.program, lead=a.lead, title=a.title, model=a.model,
                          variant=a.variant, target=a.target, force=a.force,
-                         pre_pass=getattr(a, "pre_pass", False))
+                         pre_pass=getattr(a, "pre_pass", False), row=getattr(a, "row", None))
     if a.no_wait:
         return no_doorbell(sid)
     return rang(sid, wait_any(sid, a.timeout))
@@ -3991,6 +4107,7 @@ def main() -> int:
                    "land_by. Omit = the model's profile")
     f.add_argument("--model", help="a Claude base (cc-…) only: run the fork on anthropic/M[#level] instead of the "
                    "base's model (warns: the cache is per model, so its first call writes the base again)")
+    f.add_argument("--row", help=ROW_HELP)
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
@@ -4048,6 +4165,7 @@ def main() -> int:
     q.add_argument("--title"); q.add_argument("--no-wait", action="store_true")
     q.add_argument("--timeout", type=int, help="how long to wait for the session (default 540)")
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
+    q.add_argument("--row", help=ROW_HELP)
     q.set_defaults(fn=cmd_quick)
     d = sub.add_parser("dispatch", help="FRESH SEATS: start a program worker (or, with --lead, a lead seat with no seat "
                        "base) as a top-level session of its own for a CAST agent on a socket, and send it the one worker "
@@ -4071,6 +4189,7 @@ def main() -> int:
     d.add_argument("--title"); d.add_argument("--no-wait", action="store_true")
     d.add_argument("--timeout", type=int, default=540)
     d.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
+    d.add_argument("--row", help=ROW_HELP)
     d.set_defaults(fn=cmd_dispatch)
     so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
     so.add_argument("socket"); so.set_defaults(fn=cmd_socket)

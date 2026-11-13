@@ -386,6 +386,8 @@ def main() -> int:
                      "(no policy default; launcher fallback fast); "
                      "forks still inherit the Manager's model and thinking")
     ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default xhigh)")
+    ap.add_argument("--row", help="the first worker's codebook row (fresh and fork routes), stamped over the default "
+                                  "(its socket's declared role, else none): " + oc_seat.ROW_HELP)
     conductor = ap.add_mutually_exclusive_group()
     conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
     conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS),
@@ -491,10 +493,12 @@ def main() -> int:
             if a.route == "fork":
                 worker_sid = oc_seat.start_quick_fork(source=fork_from, before=before, socket=job, program=root,
                                                       title=a.title, map_handles=map_handles, lookup_conductor=False,
-                                                      conductor_n=1)
+                                                      conductor_n=1, launcher="oc_quick",
+                                                      row=getattr(a, "row", None))
             else:
                 worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
-                                                 lookup_conductor=False, conductor_n=1, map_handles=map_handles)
+                                                 lookup_conductor=False, conductor_n=1, map_handles=map_handles,
+                                                 launcher="oc_quick", row=getattr(a, "row", None))
             state = "running"
         except (SystemExit, oc_backend.SeatError) as e:
             record = f"worker start failed at launch: {str(e)[:300]}"

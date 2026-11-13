@@ -815,10 +815,13 @@ def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known
     return sid, launch
 
 
-def _start_one(launch, *, socket, title, log_path, allocated):
+def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom"):
+    """One boom seat through oc_seat.start_quick: the gatherer (its launch stamp oc_view.research · MGR_TOOL.boom), or
+    the finder (oc_view_find passes oc_view.find · MGR_TOOL.finder)."""
     return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
                        model=launch["model"], variant=launch["variant"], program=None, parent_seat=None,
-                       lookup_conductor=False, map_handles=[], title=title)
+                       lookup_conductor=False, map_handles=[], title=title, launcher=launcher,
+                       default_row=default_row)
 
 
 def _existing_inputs(run: dict) -> dict:

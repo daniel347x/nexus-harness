@@ -436,7 +436,12 @@ def claims_file(state, tmp_path):
 
 
 def expected_metadata(**over):
-    meta = {"kind": "fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",
+    # Every launch-stamp key explicitly (fork_session merges the Manager's copied metadata); a forklift's own row.
+    forklift = over.get("forklift")
+    meta = {"stamp_v": 1, "row": "FORKLIFT.seed_launch" if forklift else None, "row_by": "default" if forklift else None,
+            "leg": 1, "socket": None, "launcher": "oc_seat.forklift" if forklift else "oc_seat.fork_self",
+            "program": None,
+            "kind": "fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",
             "fork_entry": ENTRY, "fork_call": CALL, "fork_mode": "background", "manager_session": "227",
             "composer": "manager", "fork_launch_pending": True,
             "model_ref": "openrouter/deepseek-v4.1-flash-1017#high", "variant": "high",
@@ -599,7 +604,7 @@ def test_the_sub_session_stamp_reaches_seat_quick_from_its_own_flag(monkeypatch)
                                       "--doorbell", "none"])
     assert oc_seat.main() == 0
     assert seen == [{"title": TITLE, "forklift": False, "doorbell": "none", "variant": None,
-                     "allow_high_context": False, "model": None}]
+                     "allow_high_context": False, "model": None, "row": None}]
     assert oc_seat.manager_session() == "227-a"
 
 

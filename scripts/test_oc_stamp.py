@@ -48,7 +48,8 @@ def test_rows_cover_the_lock_and_the_t3_additions():
 @pytest.mark.parametrize("value,expected", [
     ("[ap:K7M2QF]", "[ap:K7M2QF]"), ("[ap:k7m2qf]", "[ap:K7M2QF]"), ("ap:WAMFAU", "[ap:WAMFAU]"),
     (" [ap:wamfau] ", "[ap:WAMFAU]"), ("WAMFAU", "[ap:WAMFAU]"), ("socket", None), ("", None), (None, None),
-    ("[ap:K7M2]", None), (12, None), ("3f3754e2", None),
+    ("[ap:K7M2]", "[ap:K7M2]"), ("[ap:prog]", "[ap:PROG]"), ("[ap:]", None), (12, None), ("3f3754e2", None),
+    ("cc-3f3754e2", None),
 ])
 def test_ap_handle(value, expected):
     assert S.ap_handle(value) == expected
@@ -114,6 +115,13 @@ def test_launch_stamp_warns_and_keeps_unknown_values():
     assert S.warning_line([]) is None
     stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row="UNCLEAR")
     assert stamp["row"] == "UNCLEAR" and any("reader-only" in w for w in warnings)
+
+
+def test_claude_labels_keep_the_known_keys():
+    stamp, _ = S.launch_stamp(launcher="oc_seat.fork_self")
+    assert S.claude_labels(stamp) == {"stamp_v": 1, "leg": 1, "launcher": "oc_seat.fork_self"}
+    assert S.read_launch_stamp(S.claude_labels(stamp))["socket"] is None
+    assert S.claude_labels(None) == {}
 
 
 def test_launch_stamp_never_raises_on_bad_input():

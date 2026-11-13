@@ -106,7 +106,8 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert expected["agent"] == "quick-grok47sub-high" and expected["model"].startswith("xai/grok-4.7")
     assert launches == [{"agent": expected["agent"], "socket": "[ap:GATHER]", "model": expected["model"],
                          "variant": expected["variant"], "program": None, "parent_seat": None, "lookup_conductor": False,
-                         "map_handles": [], "title": "Boom research · Gapless handoff"}]
+                         "map_handles": [], "title": "Boom research · Gapless handoff",
+                         "launcher": "oc_view.research", "default_row": "MGR_TOOL.boom"}]
     assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
     assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:ANSWER]",
                                                      "name": "🔬 Boom research · Gapless handoff",

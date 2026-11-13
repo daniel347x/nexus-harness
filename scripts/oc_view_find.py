@@ -422,9 +422,9 @@ def find_agent_choice(value=None, *, no_chinese=False) -> str:
 
 
 def launch_finder(agent, *, socket, title, log_path, allocated=None, no_chinese=False):
-    """Start the finder seat. A start refused before any session exists (quota 429/402, a 5xx, OpenCode
-    unreachable) falls back once along START_FALLBACK; no launch whose model is not allow-listed starts under the
-    no-Chinese rule. Returns (session id, launch facts)."""
+    """Start the finder seat (launch stamp oc_view.find · MGR_TOOL.finder). A start refused before any session exists
+    (quota 429/402, a 5xx, OpenCode unreachable) falls back once along START_FALLBACK; no launch whose model is not
+    allow-listed starts under the no-Chinese rule. Returns (session id, launch facts)."""
     import oc_view_research as research
     seen = {}
 
@@ -435,7 +435,8 @@ def launch_finder(agent, *, socket, title, log_path, allocated=None, no_chinese=
             seen["sid"] = sid
             if allocated:
                 allocated(sid)
-        return research._start_one(launch, socket=socket, title=title, log_path=log_path, allocated=note)
+        return research._start_one(launch, socket=socket, title=title, log_path=log_path, allocated=note,
+                                   launcher="oc_view.find", default_row="MGR_TOOL.finder")
 
     launch = research.research_launch(agent)
     try:

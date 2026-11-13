@@ -651,6 +651,12 @@ def test_the_one_call_forks_a_titled_labelled_quick_fork_worker_and_a_forklift(f
             "fork_entry": "call-entry-1", "manager_session": "219", "composer": "manager", "variant": "max",
             "fork_call": "toolu_1", "fork_mode": "background"}
         assert (labels.get("forklift") is True) is forklift and "job" not in labels and "socket" not in labels
+        # The launch stamp: a forklift seeds and launches a program; a quick fork worker has no default row.
+        stamp = {k: labels.get(k) for k in ("stamp_v", "row", "row_by", "leg", "launcher", "program")}
+        assert stamp == ({"stamp_v": 1, "row": "FORKLIFT.seed_launch", "row_by": "default", "leg": 1,
+                          "launcher": "oc_seat.forklift", "program": None} if forklift else
+                         {"stamp_v": 1, "row": None, "row_by": None, "leg": 1, "launcher": "oc_seat.fork_self",
+                          "program": None})
         assert kw["prompt"] == oc_seat.manager_fork_prompt(
             sid=fork.eid, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd=kw["cwd"],
             title="X", tool_use_id="toolu_1", forklift=forklift, bell="launch" if forklift else "done")

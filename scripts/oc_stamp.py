@@ -154,7 +154,7 @@ SENDER_KINDS: tuple[str, ...] = (
 )
 ROW_BY = ("default", "role", "override")
 
-_AP = re.compile(r"\[?ap:([A-Za-z0-9]{6})\]?", re.I)
+_AP = re.compile(r"\[?ap:([A-Za-z0-9]+)\]?", re.I)   # a handle as the scripts accept it (oc_socket_wait._AP)
 _BARE_AP = re.compile(r"[A-Z0-9]{6}")
 _ROWS_FOLDED = {code.casefold(): code for code in ROWS}
 _KIND_ALIASES = {"followup": "follow-up", "follow_up": "follow-up", "follow up": "follow-up"}
@@ -179,7 +179,8 @@ def _scalar(value):
 #   comment=The canonical `[ap:CORE]` form (core upper case) of a program or socket handle, or None for no handle or one that is not an AP; callers keep a non-AP as given, with a warning.,
 # ]
 def ap_handle(value) -> str | None:
-    """`[ap:k7m2qf]`, `ap:K7M2QF` or a bare upper-case six-character core → `[ap:K7M2QF]`; anything else → None."""
+    """`[ap:k7m2qf]`, `ap:K7M2QF` or a bare upper-case six-character core → `[ap:K7M2QF]`; anything else (a UUID, a
+    title, a bare word) → None."""
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -331,6 +332,13 @@ def send_stamp(*, kind, sender=None, sender_kind=None, leg=None, socket=None, ro
     except Exception as e:  # noqa: BLE001 — a stamp problem never refuses a send
         return {"v": STAMP_VERSION, "kind": None, "sender": None, "sender_kind": None}, \
             warnings + [f"send stamp failed ({type(e).__name__})"]
+
+
+def claude_labels(stamp: dict) -> dict:
+    """A launch stamp in Claude launch-label form: the keys whose value is known. A host record's labels are its own
+    (immutable, never inherited from a fork's base), so an absent key reads as None and saves one of the 32 slots;
+    OpenCode metadata keeps every key, because a fork merges its base's."""
+    return {key: value for key, value in (stamp or {}).items() if value is not None}
 
 
 def _flat(source) -> dict | None:

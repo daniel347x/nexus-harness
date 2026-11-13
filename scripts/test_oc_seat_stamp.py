@@ -1,0 +1,220 @@
+"""The launch stamp (contract [ap:CLOD2S] §1b, §2.1) through every oc_seat start path, both backends, offline: the
+row each launcher can know (--row · the launcher's own default · the declared role through ROLE_ROWS), leg 1, the
+socket, the launcher and the program, in OpenCode metadata (every key, so a fork overwrites its base's) and in Claude
+launch labels (the known keys). A stamp problem warns once and never refuses; a normal launch prints nothing new."""
+import argparse
+from types import SimpleNamespace
+
+import pytest
+
+import oc_launch
+import oc_seat
+import oc_stamp
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    """Record what every starter would create, fork or launch; no daemon, host or OpenCode is touched."""
+    seen = {"stamps": [], "name": "⚡ QUICK · IMPLEMENTER · stamp", "note": "dispatch:\n  role: IMPLEMENTER\n",
+            "ancestors": "", "parent": None}
+
+    def create(**kw):
+        seen["stamps"].append(("opencode", kw["metadata"]))
+        return 200, {"id": "ses_test"}
+
+    def fork(source, title, metadata=None, **kw):
+        seen["stamps"].append(("opencode", metadata))
+        return "ses_test"
+
+    def claude(**kw):
+        seen["stamps"].append(("claude", kw["labels"]))
+        return {"message_uuid": "m123456789", "acknowledged": True}
+
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (seen["name"], seen["note"], seen["ancestors"]))
+    monkeypatch.setattr(oc_seat, "socket_name", lambda s: seen["name"])
+    monkeypatch.setattr(oc_seat, "manual_role", lambda note: None)
+    monkeypatch.setattr(oc_seat, "Workflowy", lambda *a, **k: pytest.fail("a test reached Workflowy"))
+    monkeypatch.setattr(oc_seat, "agent_model", lambda a: "openai/gpt-6.1-sol")
+    monkeypatch.setattr(oc_seat, "agent_variant", lambda a: "xhigh")
+    monkeypatch.setattr(oc_seat, "cast_agent", lambda a: None)
+    monkeypatch.setattr(oc_seat.oc_backend, "claude_launch_choice", lambda **k: {
+        "model": "claude-opus-5-5", "effort": "high", "model_ref": "anthropic/claude-opus-5-5#high"})
+    monkeypatch.setattr(oc_seat, "guard_socket", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "busy_seats_on_socket", lambda *a: (True, []))
+    monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "validate_cast_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
+    monkeypatch.setattr(oc_seat, "manager_session", lambda: "190")
+    monkeypatch.setattr(oc_seat, "conductor_of", lambda p: ("ses_cond", 8) if p else None)
+    monkeypatch.setattr(oc_seat, "resolve_sid", lambda p: p)
+    monkeypatch.setattr(oc_seat, "session_of", lambda p: {"agent": "sol61-xhigh", "metadata": seen["parent"] or {},
+                                                          "model": {"providerID": "openai", "id": "gpt-6.1-sol"}})
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda p: [{"id": "msg_before"}])
+    monkeypatch.setattr(oc_seat, "oc_create_session", create)
+    monkeypatch.setattr(oc_seat, "fork_session", fork)
+    monkeypatch.setattr(oc_seat, "send", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat.oc_claude, "new_execution_id", lambda: "cc-00000000-0000-0000-0000-000000000008")
+    monkeypatch.setattr(oc_seat.oc_claude, "start", claude)
+    composed = {"kind": "test", "text": "offline prompt", "prompt_sha256": "a" * 64}
+    monkeypatch.setattr(oc_seat, "compose_quick_prompt", lambda a: composed)
+    monkeypatch.setattr(oc_seat, "compose_cast_prompt", lambda a: composed)
+    seen["monkeypatch"] = monkeypatch
+    return seen
+
+
+def start_path(runtime, path, *, program="[ap:PROG]", **extra):
+    """Drive the actual starters (as test_oc_seat_titles does) → the one (backend, labels-or-metadata) they wrote."""
+    kw = {"socket": "[ap:SOCKET]", "program": program, "title": None, **extra}
+    runtime["monkeypatch"].setattr(oc_seat, "seat_backend", lambda *a: "claude" if "claude" in path else "opencode")
+    if path.startswith("quick") and path != "quick-fork":
+        oc_seat.start_quick(agent="quick-opus55-high" if "claude" in path else "quick-ds41-flash",
+                            helper="helper" in path, **kw)
+    elif path.startswith("dispatch"):
+        oc_seat.start_dispatch(agent="opus55" if "claude" in path else "sol61-xhigh", lead="lead" in path,
+                               pre_pass="pre-pass" in path, **kw)
+    elif path == "quick-fork":
+        oc_seat.start_quick_fork(source="ses_manager", before="msg_before", **kw)
+    else:
+        base = {"id": "ses_base", "time": {}, "metadata": {
+            "role": "helper" if "helper" in path else "lead", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol",
+            "program": program, "stamp_v": 1, "row": "NO_NODE.warm", "row_by": "default", "leg": 1, "socket": None,
+            "launcher": "oc_seat.warm"}}                                    # a parked base carries its own stamp
+        runtime["monkeypatch"].setattr(oc_seat, "base_session", lambda b: base)
+        oc_seat.cmd_fork(SimpleNamespace(base="sb-test", socket=kw["socket"], title=None, parent_seat=None,
+                                         no_wait=True, timeout=1, row=extra.get("row")))
+    (written,) = runtime["stamps"]
+    return written
+
+
+EXPECTED = [
+    # path, launcher, row, row_by
+    ("quick", "oc_seat.quick", "IMPL.primary", "role"),
+    ("quick-claude", "oc_seat.quick", "IMPL.primary", "role"),
+    ("quick-helper", "oc_seat.quick", "HELPER", "default"),        # --helper names no parent: the family
+    ("quick-claude-helper", "oc_seat.quick", "HELPER", "default"),
+    ("dispatch", "oc_seat.dispatch", "IMPL.primary", "role"),
+    ("dispatch-lead", "oc_seat.dispatch", "IMPL.primary", "role"),
+    ("dispatch-claude", "oc_seat.dispatch", "IMPL.primary", "role"),
+    ("dispatch-lead-pre-pass", "oc_seat.dispatch", "PREPASS.base", "default"),
+    ("dispatch-claude-lead-pre-pass", "oc_seat.dispatch", "PREPASS.base", "default"),
+    ("fork", "oc_seat.fork", "IMPL.primary", "role"),
+    ("fork-helper", "oc_seat.fork", "HELPER.seat", "default"),
+    ("quick-fork", "oc_seat.fork_self", "IMPL.primary", "role"),
+]
+
+
+@pytest.mark.parametrize("path,launcher,row,row_by", EXPECTED)
+def test_every_start_path_stamps_its_launch(runtime, capsys, path, launcher, row, row_by):
+    backend, written = start_path(runtime, path)
+    got = oc_stamp.read_launch_stamp(written)
+    assert got == {"v": 1, "row": row, "row_by": row_by, "leg": 1, "socket": "[ap:SOCKET]", "launcher": launcher,
+                   "program": "[ap:PROG]", "warnings": []}
+    if backend == "opencode":
+        assert set(oc_stamp.LAUNCH_KEYS) <= set(written)                   # every key, a fork's base overwritten
+        assert written["program"] == "[ap:PROG]" and written["socket"] == "[ap:SOCKET]"
+    else:
+        assert all(written.get(k) is not None for k in oc_stamp.LAUNCH_KEYS if k in written)
+    assert "⚠️" not in capsys.readouterr().out                             # a normal launch prints nothing new
+
+
+@pytest.mark.parametrize("path", ["quick", "quick-claude", "dispatch", "dispatch-claude", "fork", "quick-fork"])
+def test_row_overrides_every_default_and_an_unknown_code_warns_once(runtime, capsys, path):
+    _, written = start_path(runtime, path, row="ANALYST.test_runner")
+    assert (written["row"], written["row_by"]) == ("ANALYST.test_runner", "override")
+    capsys.readouterr()
+    runtime["stamps"].clear()
+    _, written = start_path(runtime, path, row="NOT.a_row")
+    assert (written["row"], written["row_by"]) == ("NOT.a_row", "override")      # stamped as given, never refused
+    warned = [line for line in capsys.readouterr().out.splitlines() if "⚠️" in line]
+    assert len(warned) == 1 and "unknown row 'NOT.a_row'" in warned[0]
+
+
+@pytest.mark.parametrize("path", ["quick", "quick-claude", "dispatch", "fork"])
+def test_no_declared_role_means_no_row(runtime, capsys, path):
+    runtime["name"], runtime["note"] = "Some task", "Just do the task.\n"
+    backend, written = start_path(runtime, path)
+    assert written.get("row") is None and written.get("row_by") is None
+    if backend == "opencode":
+        assert "row" in written and "row_by" in written                  # explicit None: no base's row survives
+    out = capsys.readouterr().out
+    assert "launch stamp" not in out
+
+
+def test_an_auditor_or_recon_role_has_no_default_and_remediation_is_a_chain_repair(runtime):
+    runtime["note"] = "dispatch:\n  role: FINDINGS_AUDITOR\n"
+    assert start_path(runtime, "dispatch")[1]["row"] is None
+    runtime["stamps"].clear()
+    runtime["note"], runtime["ancestors"] = "dispatch:\n  role: IMPLEMENTER\n", "# Chain 3 · fixes\n"
+    assert start_path(runtime, "dispatch")[1]["row"] == "IMPL.repair_chain"
+
+
+def test_a_fork_overwrites_every_key_of_its_bases_stamp(runtime):
+    runtime["name"], runtime["note"] = "Some task", ""
+    _, written = start_path(runtime, "fork", program=None)
+    assert {k: written[k] for k in oc_stamp.LAUNCH_KEYS} == {
+        "stamp_v": 1, "row": None, "row_by": None, "leg": 1, "socket": "[ap:SOCKET]", "launcher": "oc_seat.fork",
+        "program": None}
+
+
+@pytest.mark.parametrize("fields,role,row", [
+    ({"kind": "seat", "quick": True}, None, "HELPER.quick"),
+    ({"kind": "seat", "fresh": True, "seat_role": "worker"}, None, "HELPER.seat"),
+    ({"kind": "seat", "seat_base": "sb-x"}, None, "HELPER.seat"),
+    ({"kind": "fork", "seat_base": "cc-base"}, None, "HELPER.seat"),             # a Claude seat fork
+    ({"kind": "fork", "quick": True, "fork_source": "manager"}, None, "HELPER.fork"),
+    ({"kind": "seat", "quick": True, "fork": True, "forked_from": "ses_m"}, None, "HELPER.fork"),
+    ({"kind": "conductor"}, None, "HELPER.conductor"),
+    ({}, "conductor", "HELPER.conductor"),
+    ({}, "Manager", "HELPER"),
+])
+def test_helper_row_by_parent_kind(fields, role, row):
+    assert oc_seat.helper_row(fields, role) == row
+
+
+def test_a_helper_takes_its_parents_kind_from_the_same_read(runtime, monkeypatch):
+    real_parent = oc_seat.quick_parent
+    monkeypatch.setattr(oc_seat, "quick_parent", real_parent)
+    runtime["parent"] = {"kind": "seat", "quick": True, "program": "[ap:PROG]"}
+    _, written = start_path(runtime, "quick", parent_seat="ses_lead")
+    assert (written["row"], written["row_by"], written["parent_seat"]) == ("HELPER.quick", "default", "ses_lead")
+    runtime["stamps"].clear()
+    status = {"execution_id": "cc-lead", "program": "[ap:PROG]", "labels": {"kind": "fork", "fork_source": "manager"},
+              "record": {"role": "worker"}}
+    monkeypatch.setattr(oc_seat, "claude_parent", lambda h: ("cc-lead", status))
+    monkeypatch.setattr(oc_seat.oc_backend, "is_claude_handle", lambda h: str(h).startswith("cc-"))
+    _, written = start_path(runtime, "quick-claude", parent_seat="cc-lead")
+    assert (written["row"], written["row_by"]) == ("HELPER.fork", "default")
+
+
+def test_the_view_seats_pass_their_own_launcher_and_row(runtime):
+    runtime["name"], runtime["note"] = "Boom research", ""
+    _, written = start_path(runtime, "quick", program=None, launcher="oc_view.research", default_row="MGR_TOOL.boom")
+    assert (written["launcher"], written["row"], written["row_by"]) == ("oc_view.research", "MGR_TOOL.boom", "default")
+
+
+def test_the_parked_base_and_a_manager_fork():
+    stamp = oc_seat.launch_stamp_for(launcher="oc_seat.warm", program="[ap:PROG]", default="NO_NODE.warm")
+    assert (stamp["row"], stamp["socket"], stamp["launcher"]) == ("NO_NODE.warm", None, "oc_seat.warm")
+    assert oc_seat.manager_fork_stamp(forklift=True)["row"] == "FORKLIFT.seed_launch"
+    plain = oc_seat.manager_fork_stamp(forklift=False, row="RESEARCH.explain")
+    assert (plain["launcher"], plain["row"], plain["row_by"]) == ("oc_seat.fork_self", "RESEARCH.explain", "override")
+
+
+@pytest.mark.parametrize("flags,launcher", [
+    ({}, "oc_launch"), ({"quick": True}, "oc_quick"), ({"resume": True}, "oc_launch.resume"),
+    ({"resume": True, "quick": True}, "oc_launch.resume"), ({"self_resume": True, "resume": True}, "oc_launch.self_resume"),
+])
+def test_the_conductor_stamp(flags, launcher, monkeypatch, capsys):
+    args = argparse.Namespace(**{"quick": False, "resume": False, "self_resume": False, **flags})
+    assert oc_launch.conductor_launcher(args) == launcher
+    monkeypatch.setattr(oc_launch, "launched_by", lambda *a: None)
+    meta = oc_launch.opencode_conductor_metadata(program="[ap:PROG]", n=2, quick=False, target=None, launcher=launcher)
+    assert {k: meta[k] for k in oc_stamp.LAUNCH_KEYS} == {"stamp_v": 1, "row": "CONDUCTOR", "row_by": "default", "leg": 1,
+                                                           "socket": None, "launcher": launcher, "program": "[ap:PROG]"}
+    labels = oc_launch.claude_conductor_labels(title="t", program="[ap:PROG]", n=2, entry_action="seeded", quick=False,
+                                               choice={"model_ref": "anthropic/m", "effort": "high"},
+                                               composed={"kind": "k", "prompt_sha256": "a" * 64}, launcher=launcher)
+    assert oc_stamp.read_launch_stamp(labels)["row"] == "CONDUCTOR" and "socket" not in labels
+    assert len(labels) <= 32
+    assert "⚠️" not in capsys.readouterr().out
