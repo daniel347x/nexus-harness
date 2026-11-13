@@ -1356,6 +1356,18 @@ Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `cond
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
 lives in `oc_client.py`. Two modules:
 
+**Launch and send stamps** (`scripts/oc_stamp.py`; contract [ap:CLOD2S]). Every launcher writes the
+launch stamp (`stamp_v`, `row`, `row_by`, `leg`, `socket`, `launcher`, `program`) into the launch
+`labels` (only the known keys) and into an OpenCode session's `metadata` (every key, so a fork
+overwrites its base's); `--row` overrides the row. Every script sender and the host's own senders
+(recovery, restart and watch notices) put a send stamp `{v, kind, sender, sender_kind, leg?,
+socket?, row?}` on the message: OpenCode in the prompt's `metadata.stamp`, Claude as
+`receipt["stamp"]` (`send`/`steer` take an optional `stamp`, checked by `validate_stamp`; a bad
+one is kept as `{"invalid": …}`, never a refusal). Scripts send it only to a host whose health has
+`send_stamp`, since an older host refuses an unknown parameter. **Activation:** launch stamps,
+`--row` and OpenCode send stamps work from disk at once; Claude send stamps need the warm host
+restart (`oc.sh claude_restart --warm`).
+
 * `scripts/oc_backend.py`: **routing** `backend_for(agent | model ref)`: `anthropic/*` → Claude
   Code on Max, everything else (also `openrouter/anthropic/*`) → OpenCode; one loud global switch,
   `.oc_config.json` `"claude_backend": "opencode"` or env `OC_CLAUDE_BACKEND=opencode` (env wins); an

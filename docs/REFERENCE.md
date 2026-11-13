@@ -198,6 +198,15 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
   per record or process, or keep working with a visible warning.
 
+## The codebook row of a seat (`--row`)
+
+Every start stamps the codebook row the session fills (`scripts/oc_stamp.py` `ROWS`; contract [ap:CLOD2S] §1b):
+the launcher's default (a pre-pass `PREPASS.base`, a helper `HELPER.<parent kind>`, a forklift
+`FORKLIFT.seed_launch`, a Conductor `CONDUCTOR`), else the socket's declared role (implementer → `IMPL.primary` …),
+else none. `--row CODE` on `oc_seat quick | dispatch | fork`, `quick --fork-self` and `oc_quick` overrides it (e.g.
+`--row ANALYST.test_runner`, `--row MEASURE_HELPER`); on `oc_seat resume` it stamps the follow-up's own row. An
+unknown code is stamped as given with one ⚠️ line, never refused.
+
 ## Read once, independent seat jobs
 
 Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):
