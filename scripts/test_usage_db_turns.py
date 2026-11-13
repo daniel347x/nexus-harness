@@ -138,6 +138,27 @@ class Kinds(unittest.TestCase):
         self.assertEqual(rows[1]["input_id"], "src1")
 
 
+class RealStampModule(unittest.TestCase):
+    """The same rows through Piece A's own writer and reader (oc_stamp), not the fake."""
+
+    def test_a_stamped_follow_up_and_launch_read_back_through_oc_stamp(self):
+        import oc_stamp
+        follow, _ = oc_stamp.send_stamp(kind="follow-up", sender="cc-c", sender_kind="conductor", leg=2,
+                                        socket="[ap:ABCDEF]", row="IMPL.repair")
+        launch, _ = oc_stamp.launch_stamp(launcher="oc_seat.quick", row="ANALYST.test_runner", row_by="override",
+                                          program="[ap:PROG01]", socket="[ap:SOCK01]")
+        recs = [user(0, "You are a QUICK WORKER", "a"), assistant(1, "m1", stop="end_turn"),
+                user(5, "FOLLOW-UP from your conductor", "b")]
+        facts = T.claude_facts(lines(*recs), SID, {"labels": oc_stamp.claude_labels(launch)}, {"b": {"stamp": follow}})
+        row = facts["turns"][1]
+        self.assertEqual((row["kind"], row["kind_source"], row["sender_kind"], row["leg"], row["leg_source"],
+                          row["leg_check"], row["stamp_row"]),
+                         ("follow-up", "stamp", "conductor", 2, "both", "agree", "IMPL.repair"))
+        self.assertEqual((facts["stamp"]["row"], facts["stamp"]["launcher"], facts["stamp"]["program"]),
+                         ("ANALYST.test_runner", "oc_seat.quick", "[ap:PROG01]"))
+        self.assertEqual(facts["warnings"], {})
+
+
 class Legs(unittest.TestCase):
     def facts(self, records, receipts=None):
         with mock.patch.object(T, "oc_stamp", FakeStamp):
