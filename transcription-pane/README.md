@@ -5333,6 +5333,12 @@ fling reads one batch, never cascading toward the start: under a momentum that c
 way), one that keeps its own position (iOS's UI process; a mid-fling write is lost), slow flicks with pauses, the paging notice,
 trusted wheel events and, in Chrome, a real touch fling (`run_phone_device_browser.cjs` answers `wheelAt` / `gestureAt`).
 Desktop engines have no iOS momentum: the modelled flings are evidence for the mechanism, not iPhone acceptance.
+`phone-quiet-hold` (a device suite) loads the actual `/m` page at 428×926 with scroll anchoring off, `marks.js` and
+`item-stars.js`, on a quiet Claude Manager conversation full of text beside tool calls (each with its read circle), and
+records the line being read every 50 ms while the page's own poll keeps reading the empty delta: nothing moves at the cold
+load while the circles arrive, nor for ten seconds after a scroll up, the very bottom, ↓ Latest or a round tapped in the
+sheet; no quiet poll hides a head it shows again (`classify` keeps a head carrying its circle; `paintReads` holds the line
+across a first reveal); and a batch read in above lands with its circles, the line unmoved.
 `desktop-item-stars` loads the actual editor page with the actual conversation frame inside it (inert transport,
 headless): the ☆ after the date on settled messages and beside each tool bar with final input (a sibling, one column at
 the right; none while a row streams or a call's input is not final; transparent until hover, a lit ★ always), one click

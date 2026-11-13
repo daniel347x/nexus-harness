@@ -1724,11 +1724,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phonePaintRead,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Reveals the existing message header when it carries a read control, including text beside calls, without reclassifying the row or its tools. Both circles use the existing toggle and last-line reply/read pair.,
+  //   comment=Paints a message's header and bottom read circles from the shared readReplies index, never its tool/final display class. Reveals the existing message header when it carries a read control, including text beside calls, without reclassifying the row or its tools; classify keeps that header shown while its circle is, and paintReads holds the line Dan reads across a first reveal (iOS WebKit has no scroll anchoring). Both circles use the existing toggle and last-line reply/read pair.,
   // ]
   function paintRead(row) {
     const dot=row?.read; if (!dot) return;
-    const key=row.event?.star?.key, entry=typeof key === 'string' ? state.readKeys?.get(key) : null;
+    const entry=readEntry(row);
     const on=!!entry, before=row.readOn;
     if (on && row.head.hidden) row.head.hidden=false;
     const title=entry?.read ? 'Read: tap to mark this round unread' : 'Unread: tap to mark this round read';
@@ -1770,7 +1770,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       host=last;
     }
   }
-  function paintReads(chat) { for (const row of chat?.rows?.values() || []) paintRead(row); }
+  // A row's entry in the read index (state.readKeys, from the last recount) by its item key; null without one.
+  const readEntry=row=>{ const key=row.event?.star?.key; return typeof key === 'string' ? state.readKeys?.get(key) || null : null; };
+  // A head paintRead shows for the first time (its circle just came: the read store's first answer, a batch read in above)
+  // grows the conversation above the line Dan reads after that line was kept, and iOS WebKit has no scroll anchoring:
+  // the line is held across it (Following: the end), as applyEvents' own height changes are (keepAnchor).
+  function paintReads(chat) {
+    const rows=[...chat?.rows?.values() || []], shows=chat === shown() && rows.some(row=>row.read && row.head.hidden && readEntry(row));
+    const follow=state.follow, anchor=shows && !follow ? readingAnchor() : null;
+    for (const row of rows) paintRead(row);
+    if (!shows) return;
+    const box=$('conversation');
+    if (follow) box.scrollTop=box.scrollHeight; else keepAnchor(anchor);
+  }
   function toggleRead(row) {
     const chat=shown(), reads=roundReads(chat), key=row.event?.star?.key, entry=key && state.readKeys?.get(key);
     if (reads && entry) void reads.set(key,!entry.read);
@@ -1895,7 +1907,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       else kind='m-thinking-row';
       if (row.kind !== kind) { row.node.className='m-row '+kind; row.kind=kind; }
       text(row.role,kind === 'm-user' ? you : event.partial ? who+' · writing…' : who);
-      row.head.hidden=!['m-user','m-final','m-mid'].includes(kind);
+      // A head carrying its read circle (paintRead: text beside calls) stays shown: hidden here at every poll and shown
+      // again after the reading place was kept, it threw the iPhone up the conversation by those heads' height each time.
+      row.head.hidden=!['m-user','m-final','m-mid'].includes(kind) && !row.readOn;
     }
     applyThinkingMode(chat,ordered);
     chat.roundItems=[...ordered.map(({event,node})=>roundItem(event,node)),...marks].sort((a,b)=>a.seq-b.seq);
