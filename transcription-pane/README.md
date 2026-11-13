@@ -3744,11 +3744,16 @@ Diff), the sidebar and Programs, the inspector and View itself. `static/handle-l
 it never rewrites a renderer's DOM. Handles get a faint tint and a dotted underline (CSS Custom Highlight API,
 `::highlight(opc-handle)`, brighter in glare mode), and the handle under a press is found from the text at that
 point, so selection, copying a whole message, streaming repaints and the readers' selection rules are unchanged.
-**Not in the rounds list** (the Rounds pill's sheet on `/m`, its panel on the desktop; `data-opc-no-handles` on the list, as on
+**Not in a round's preview** (the Rounds pill's sheet on `/m`, its panel on the desktop; `data-opc-no-handles` on the list, as on
 View's history strip and sheet): each row there is one target, so a tap on a handle in a round's preview jumps to that
 round like any other tap on the row, with no tint, no View and no hold menu (a hold there opens the row's whole message
-instead), and a handle in a row's note is plain text too; a link in a note still opens. Round previews name Anchor Points
-often, and the same handle is one tap away in the conversation the jump lands on.
+instead). Round previews name Anchor Points often, and the same handle is one tap away in the conversation the jump lands on.
+**Notes are live everywhere:** a row's note in the rounds list, and a card's note in View's Recent roots and ★ Saved, carry
+`data-opc-handles`, which turns handles back on inside a `data-opc-no-handles` region (the nearer of the two decides), so a
+handle in a note is tinted, opens in View on a tap and has its hold menu, as everywhere else; the swallowed click never
+jumps to the round, picks the card or opens the saved view, and a tap on a note's plain words does what it did. In View
+a handle from a card's note opens as an entry of the root on screen, closing the list, as any handle tapped in View. The ★
+Starred notes needed nothing: they sit in no whole-target region.
 
 - **What counts:** `[ap:XXXXXX]` always; a standalone six-character uppercase-letter/digit AP core (`HV018A`,
   all-letter `QHUADA`, digits-only `123456`); a whole lowercase UUID; any standalone 8-character lowercase-hex token,
@@ -3810,7 +3815,8 @@ The **inner history**, browser-style:
   only, kept through repaints until a reload; it never picks the card). The note renders as Markdown like every other note
   (`noteBody`: the shared `message-markdown.js` with its line breaks kept, the `.opc-note-md` styles of `note-editor.css`,
   which `glimpse.html` loads with DOMPurify for the notes only; the document keeps NEXUS's own renderer and its one
-  `marked`), the exact text without the renderer; a link in it opens in a new tab and never picks the card, and a tap that
+  `marked`), the exact text without the renderer; a link in it opens in a new tab and a handle in it opens in View
+  (`data-opc-handles`, above), neither picking the card, and a tap that
   ends a selection in it holds, so the text can be copied. The 📝 Note box still edits the exact source. The badge still shows how many entries its inner history
   holds (brighter from 5, brighter still from 10). Source (conversation/session/turn, pick kind, program position, handle),
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
@@ -3921,7 +3927,8 @@ dictation box and its keyboard shell stay as they are; the image lightbox still 
 asked again when the View tab is shown or the lightbox closes). The same button, in the same place, restores. Kept per
 device (`pane_view_max_v1:‹embed›`), applied while a document is shown.
 
-Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`).
+Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`), except in a
+Recent-roots or saved card's note (`[data-opc-handles]`).
 
 **The root** is named first, whatever route opened it (on the header row and on the inner-history sheet's root card, whose
 secondary lines keep the description then source):
@@ -5454,7 +5461,10 @@ or reply and never opens View; a hold or right-click on one opens no handle menu
 opens View. B: a starred reply's note under its row (Markdown, a link to a new tab, outside the jump, ✎), a starred message
 with no note its 📝 under its ★, an unstarred message's retained note; taps on a note or its link never jump; ✎ and 📝 open
 the Edit Note window over the list and Save repaints the row; a ☆ tap only stars (with its ref), its 📝 appearing and the
-★ unmoved; on the desktop a press in the Edit Note window never closes the panel. C: a press-and-hold (phone) or
+★ unmoved; on the desktop a press in the Edit Note window never closes the panel. H: a handle in a row's note is tinted, a
+tap or click opens View with no jump, a hold or right-click its menu, never the whole message, plain words unchanged; the
+same note in ★ Starred opens View without opening its entry (`view-saved` checks the same on Recent-roots and ★ Saved
+card notes: an entry of the root on screen, never a picked card or opened saved view). C: a press-and-hold (phone) or
 right-click and mouse hold (desktop) opens that whole message in the ★ list's reader over the list (full screen on the
 phone, a panel over 800 px wide on the desktop): Rendered · Source, Wrap, Copy of the exact text, no ⤢ Expand; the click
 ending the hold never jumps; a reply above the loaded window reads whole past the lean cut from one ordinary page at its

@@ -554,7 +554,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-    //   comment=The one rounds list for desktop and phone: each assistant text message has its own reply row, preview, jump and whole-message reader, even with calls; each user message appears once in order. Textless tools, thinking and metadata add no reply row. Every settled starrable message has its own existing ☆, note controls and menu; Manager messages also have their own explicit read dot. The star filter admits individual items and all unread entries. Rows update in place under stable message keys, retaining the list's reading position and last-opened marker. Notes, stars, menus and holds are siblings of the jump, never accidental jumps. Display only, with no request or conversation scroll of its own.,
+    //   comment=The one rounds list for desktop and phone: each assistant text message has its own reply row, preview, jump and whole-message reader, even with calls; each user message appears once in order. Textless tools, thinking and metadata add no reply row. Every settled starrable message has its own existing ☆, note controls and menu; Manager messages also have their own explicit read dot. The star filter admits individual items and all unread entries. Rows update in place under stable message keys, retaining the list's reading position and last-opened marker. Notes, stars, menus and holds are siblings of the jump, never accidental jumps. The list is one whole target per row for handles (data-opc-no-handles) except each row's note line, opted back in (data-opc-handles): a handle there opens View. Display only, with no request or conversation scroll of its own.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -649,7 +649,8 @@
       // The note of that same item, as the conversation shows it under the item (item-stars.js noteLine: yellow, whole,
       // Markdown, its ✎ to the Edit Note window), and while the item is starred with no note yet its 📝 under the ☆
       // (noteButton); siblings of the jump, never inside it, so their taps never jump. Each repaints itself from the
-      // store by its key; only the real store has them (a store without notes shows neither).
+      // store by its key; only the real store has them (a store without notes shows neither). The note's handles are live
+      // (data-opc-handles inside the list's data-opc-no-handles): a tap opens View, a hold their menu, as everywhere else.
       // What the row knows of its item, for an item the store does not hold (its record: the Edit Note window's title, the
       // ⋯'s Copy and ↩ Reply): who said it, when, and the start of its text.
       if (item) { li.noteItem = item; li.noteHint = {kind: 'message', role: message ? 'user' : 'assistant', time: whole?.time ?? null, excerpt: said.head}; }
@@ -657,6 +658,7 @@
         if (!li.noteLine) {
           li.noteAdd = store.noteButton(() => li.noteItem, () => li.noteHint, 'opc-item-note-add round-note-add');
           li.noteLine = store.noteLine(() => li.noteItem, () => li.noteHint, 'round-note');
+          li.noteLine.setAttribute('data-opc-handles', '');
           li.append(li.noteAdd, li.noteLine);
         } else { store.paintNote?.(li.noteAdd); store.paintNote?.(li.noteLine); }
       } else if (li.noteLine) { li.noteAdd.remove(); li.noteLine.remove(); li.noteAdd = li.noteLine = null; }

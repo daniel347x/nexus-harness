@@ -653,6 +653,56 @@
       }
       delete fx.saved.entries['view:'+L1];fx.saved.rev++;
     }
+    // --- a handle in a card's note is live (data-opc-handles inside the panel's data-opc-no-handles), as everywhere else in
+    // View: tinted; a tap opens it in View as an entry of the root on screen (the panel closed, as any handle tapped in View)
+    // and never picks the card or opens the saved view; a hold or right-click opens its menu; a tap on the note's plain words
+    // still picks the card. Recent roots and ★ Saved, phone and desktop.
+    {
+      const N1='node:ap:NOTEH1',R0='[ap:HROOT1]',H2='[ap:HNOTE2]';
+      fx.roots.handle('POST',{op:'visit',key:N1,root:{id:1,handle:'[ap:NOTEH1]',how:'node'}});  // an id: a pick reads it back
+      fx.roots.handle('POST',{op:'note',key:N1,note:'Next: '+H2+' and 1edcc8a7.'});
+      const tint=(v,node)=>{v.w.opcHandleLinks.flush();return [...v.w.CSS.highlights.get('opc-handle')].filter(r=>node.contains(r.startContainer)).length;};
+      const at=(v,node,token)=>{const walker=v.d.createTreeWalker(node,v.w.NodeFilter.SHOW_TEXT);
+        for(let n=walker.nextNode();n;n=walker.nextNode()){const i=n.data.indexOf(token);if(i<0)continue;
+          const r=v.d.createRange();r.setStart(n,i);r.setEnd(n,i+token.length);const b=r.getClientRects()[0];return {x:b.left+b.width/2,y:b.top+b.height/2};}
+        return null;};
+      const fire=(v,p,type,kind)=>{const init={bubbles:true,cancelable:true,composed:true,clientX:p.x,clientY:p.y,pointerId:1,isPrimary:true,pointerType:kind,button:type==='contextmenu'?2:0,buttons:type==='pointerdown'?1:0};
+        v.d.elementFromPoint(p.x,p.y).dispatchEvent(type==='click'||type==='contextmenu'?new v.w.MouseEvent(type,init):new v.w.PointerEvent(type,init));};
+      const tap=(v,p,kind)=>{fire(v,p,'pointerdown',kind);fire(v,p,'pointerup',kind);fire(v,p,'click',kind);};
+      const now=v=>v.hist.state.entries[v.hist.state.cursor]?.handle,rootOf=v=>v.hist.state.entries[0]?.handle;
+      for(const embed of ['phone','desktop']){
+        const v=await load(embed),kind=embed==='phone'?'touch':'mouse';
+        const fresh=async(show)=>{await v.api.openHandle(R0);await settled(v);await flushed(v);v.hist.saved.show(show);await v.hist.readOuter();v.hist.openRoots();
+          await until(()=>cardOf(v,N1)&&(show==='all'||cardOf(v,N1).dataset.saved==='true'),embed+' '+show+' note-handle card');await sleep(80);};
+        await fresh('all');
+        const note=()=>cardOf(v,N1).querySelector('.g-rcard-note-text');
+        check(embed+': a Recent-root card note\'s two handles are tinted, nothing else on its card',note().hasAttribute('data-opc-handles')&&tint(v,note())===2&&tint(v,cardOf(v,N1))===2);
+        tap(v,at(v,note(),H2),kind);await sleep(60);await settled(v);
+        check(embed+': a tap on a handle in the note opens it in View as an entry of the root on screen, the panel closed, the card never picked '+JSON.stringify({root:rootOf(v),now:now(v)}),
+          now(v)===H2&&rootOf(v)===R0&&v.g('roots-panel').hidden);
+        await fresh('all');
+        if(kind==='touch'){const p=at(v,note(),H2);fire(v,p,'pointerdown',kind);await sleep(520);fire(v,p,'pointerup',kind);fire(v,p,'click',kind);}
+        else fire(v,at(v,note(),H2),'contextmenu',kind);
+        await sleep(30);const menu=v.d.querySelector('.opc-handle-menu');
+        check(embed+': a '+(kind==='touch'?'press-and-hold':'right-click')+' on it opens its handle menu, the panel still open, the card not picked',
+          menu?.dataset.handle===H2&&!v.g('roots-panel').hidden&&rootOf(v)===R0&&now(v)===R0);
+        v.w.opcHandleLinks.closeMenu();
+        tap(v,at(v,note(),'Next:'),kind);
+        await sleep(30);await v.hist.settled();  // the pick reads its trail first, after the queued writes
+        for(let i=0;i<400&&rootOf(v)!=='[ap:NOTEH1]';i++)await sleep(5);await settled(v);
+        check(embed+': a tap on the note\'s plain words still picks the card, as before '+JSON.stringify({root:rootOf(v),last:fx.roots.log.at(-1)?.op}),
+          rootOf(v)==='[ap:NOTEH1]'&&v.g('roots-panel').hidden);
+        if(embed==='phone')await v.hist.saved.star(N1);
+        await until(()=>fx.saved.entries['view:'+N1],'note-handle view saved');
+        await fresh('saved');
+        check(embed+': its ★ Saved card\'s note is live the same way',tint(v,note())===2);
+        tap(v,at(v,note(),'1edcc8a7'),kind);await sleep(60);await settled(v);
+        check(embed+': a tap on a handle in a saved card\'s note opens it in View and never opens the saved view '+JSON.stringify({root:rootOf(v),now:now(v)}),
+          now(v)==='1edcc8a7'&&rootOf(v)===R0&&v.g('roots-panel').hidden);
+        v.hist.saved.show('all');
+      }
+      delete fx.saved.entries['view:'+N1];fx.saved.rev++;
+    }
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,

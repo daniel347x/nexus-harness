@@ -9,7 +9,11 @@ const handleLinks = (() => {
   const HOLD_MS = 450, SLOP = 10, SWALLOW_MS = 500;      // hold below iOS's own ~500 ms long-press; finger slop in px
   const MAX_TEXT = 1 << 20, MAX_RANGES = 5000;           // decoration caps (the gesture works past them)
   // [data-opc-no-handles]: a region whose whole card is one target (View's history strip and sheet), never a handle.
-  const SKIP = 'a[href], textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu, [data-opc-no-handles]';
+  // [data-opc-handles] inside one opts a note back in (a rounds-list row's note, a Recent-roots or saved view's card
+  // note): the nearer of the two decides. Links, text boxes and the rest of HARD stay skipped everywhere.
+  const HARD = 'a[href], textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu';
+  const SKIP = HARD + ', [data-opc-no-handles]', ON = '[data-opc-handles]', REGION = '[data-opc-no-handles], [data-opc-handles]';
+  function skipped(el) { return !!el.closest(SKIP) && (!!el.closest(HARD) || !el.closest(REGION).matches(ON)); }
   // [ap:…] always; a lowercase-hex 8-token (digits-only too), a whole UUID or a six-character uppercase base36 AP
   // core only standing alone: not glued to a prefix (ses_, cc-, #, 0x, a path or URL, =, @, :) and not followed by
   // a word character, a hyphen or a .ext. Capture bare cores only, to normalize them without changing their text range.
@@ -52,12 +56,18 @@ const handleLinks = (() => {
   }
   function scan(root) {
     if (!highlight || !root?.isConnected) return;
-    if (root.nodeType === 3) { if (root.parentElement && !root.parentElement.closest(SKIP)) mark(root); return; }
-    if (root.nodeType !== 1 || root.closest(SKIP)) return;
+    if (root.nodeType === 3) { if (root.parentElement && !skipped(root.parentElement)) mark(root); return; }
+    if (root.nodeType !== 1) return;
+    if (skipped(root)) return void reopened(root);
+    const off = [];  // whole-target regions met on the way: only their opted-in notes are scanned
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {acceptNode: n =>
-      n.nodeType === 3 ? NodeFilter.FILTER_ACCEPT : n.matches(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP});
+      n.nodeType === 3 ? NodeFilter.FILTER_ACCEPT : n.matches(HARD) ? NodeFilter.FILTER_REJECT :
+        n.matches(SKIP) && !n.matches(ON) ? (off.push(n), NodeFilter.FILTER_REJECT) : NodeFilter.FILTER_SKIP});
     for (let n = walker.nextNode(); n; n = walker.nextNode()) mark(n);
+    for (const n of off) reopened(n);
   }
+  // The notes opted back in ([data-opc-handles]) beneath a skipped element; none under a link or a text box.
+  function reopened(el) { if (!el.closest(HARD)) for (const on of el.querySelectorAll(ON)) if (!skipped(on)) scan(on); }
   const pending = new Set();
   let prune = false, timer = 0;
   function flush() {
@@ -88,7 +98,7 @@ const handleLinks = (() => {
     return false;
   }
   function hitIn(node, offset, x, y) {
-    if (!node || node.nodeType !== 3 || !node.parentElement || node.parentElement.closest(SKIP)) return null;
+    if (!node || node.nodeType !== 3 || !node.parentElement || skipped(node.parentElement)) return null;
     const text = node.data, from = Math.max(0, offset - 64), to = Math.min(text.length, offset + 64), slice = text.slice(from, to);
     for (const f of findHandles(slice)) {
       if ((f.start === 0 && from > 0) || (f.end === slice.length && to < text.length)) continue;  // cut by the window
@@ -101,13 +111,13 @@ const handleLinks = (() => {
   //   id=opc-pane@handleAt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The handle under a viewport point, or null: the caret position from the point (caretPositionFromPoint / caretRangeFromPoint), the rule matched in a window around it, and the point confirmed inside the token Range's client rects (a click past a line's end is no hit). A small element whose caret is not in text (WebKit controls) is searched text node by text node. Skips links, editable fields, script/style and the menu.,
+  //   comment=The handle under a viewport point, or null: the caret position from the point (caretPositionFromPoint / caretRangeFromPoint), the rule matched in a window around it, and the point confirmed inside the token Range's client rects (a click past a line's end is no hit). A small element whose caret is not in text (WebKit controls) is searched text node by text node. Skips links, editable fields, script/style, the menu and whole-target regions ([data-opc-no-handles]) except the notes they opt back in ([data-opc-handles]).,
   // ]
   function handleAt(x, y) {
     const caret = caretAt(x, y), hit = caret && hitIn(caret.node, caret.offset, x, y);
     if (hit) return hit;
     const el = document.elementFromPoint(x, y);
-    if (!el || el.closest(SKIP) || (el.textContent || '').length > 4096) return null;
+    if (!el || skipped(el) || (el.textContent || '').length > 4096) return null;
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       for (const f of findHandles(n.data)) if (inside(n, f.start, f.end, x, y)) return {handle: f.handle, node: n, start: f.start, end: f.end};

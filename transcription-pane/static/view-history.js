@@ -782,9 +782,11 @@ const opcViewHistory = (() => {
     }
     // Dan's note on a root, drawn the way every other note is (item-stars.js renderNote's rule): Markdown through the
     // shared message renderer with its line breaks kept, sanitized, links in a new tab, the opc-note-md styles of
-    // note-editor.css; without the renderer, the exact text (pre-wrap). Display only: the store keeps the source.
+    // note-editor.css; without the renderer, the exact text (pre-wrap). Display only: the store keeps the source. Its
+    // handles are live inside the panel's data-opc-no-handles (data-opc-handles): a tap opens View, never the card.
     function noteBody(text) {
       const body = el('div', 'g-rcard-note-text opc-note-md'), md = globalThis.opcMessageMarkdown;
+      body.setAttribute('data-opc-handles', '');
       if (md?.render) md.render(body, text, true, {breaks: true}); else { body.textContent = text; body.dataset.rendering = 'text'; }
       return body;
     }
@@ -842,7 +844,7 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootCard,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap). A saved card whose note an RA&S is refining and saving in the background carries the Edit Note window's status (data-note-pending: outlined, then done briefly).,
+    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, a handle in it opens in View through handle-links.js, and selected note text holds the tap). A saved card whose note an RA&S is refining and saving in the background carries the Edit Note window's status (data-note-pending: outlined, then done briefly).,
     // ]
     function cardNode(card) {
       const t = rootText(card.root, false), box = el('div', 'g-hcard g-hroot g-rcard');
