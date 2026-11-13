@@ -658,9 +658,10 @@ def write_rows(db, session_id, facts, source, signature=None):
 #   kind=ast,
 #   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tt0.4 class, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
 # ]
-def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False):
+def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None):
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.
-    The caller owns the transaction. Returns counts; warnings are summed by name."""
+    The caller owns the transaction, unless `commit_every` (the backfill) commits after that many sessions so a
+    long pass never holds the ledger's write lock from the timer's build. Returns counts; warnings summed by name."""
     ensure_tables(db)
     started = time.perf_counter()
     receipt, warnings = Counter(), Counter()
@@ -692,6 +693,8 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
                 facts = claude_facts(stream, session_id, by_native.get(native), receipts.get(native), subagent=child)
             counted = write_rows(db, session_id, facts, "live", signature)
             receipt["claude_sessions"] += 1
+            if commit_every and receipt["claude_sessions"] % commit_every == 0:
+                db.commit()
             receipt["turns"] += counted[0]
             receipt["tool_calls"] += counted[1]
             warnings.update(facts["warnings"])
@@ -721,6 +724,8 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
                 facts = opencode_facts(sid, info, messages)
                 counted = write_rows(db, sid, facts, "live", signature)
                 receipt["opencode_sessions"] += 1
+                if commit_every and receipt["opencode_sessions"] % commit_every == 0:
+                    db.commit()
                 receipt["turns"] += counted[0]
                 receipt["tool_calls"] += counted[1]
                 warnings.update(facts["warnings"])
@@ -809,7 +814,8 @@ def history_facts(con, key, row):
 #   comment=The one-time (re-runnable, idempotent) backfill of turns and tool_calls for past sessions: every live transcript and OpenCode session, then the full originals of sessions with no live source, then History (its compact copy, else its body); source says which. Also fills past calls' model_start/model_end. A session already built is never overwritten by a weaker source; a bad source is counted and skipped.,
 # ]
 def backfill_turns(db, source, records, projects, host_db, *, originals_dir=None, archive_path=None, progress=None):
-    receipt = {"live": ingest_turns(db, source, records, projects, host_db, 0, time.time(), everything=True)}
+    receipt = {"live": ingest_turns(db, source, records, projects, host_db, 0, time.time(), everything=True,
+                                    commit_every=20)}
     db.commit()
     done = {row[0] for row in db.execute("SELECT session_id FROM turns_ingest_state")}
     counts, warnings = Counter(), Counter()
@@ -832,8 +838,8 @@ def backfill_turns(db, source, records, projects, host_db, *, originals_dir=None
             except Exception as error:  # noqa: BLE001 - a damaged original is counted, never fatal
                 warnings["original_failures"] += 1
                 counts["last_original_failure"] = f"{path.name}: {type(error).__name__}"
-            if number % 100 == 0:
-                db.commit()
+            if number % 10 == 0:
+                db.commit()   # short write transactions: the timer's build must never wait on the lock
                 if progress:
                     progress("originals", number)
     db.commit()
@@ -857,7 +863,7 @@ def backfill_turns(db, source, records, projects, host_db, *, originals_dir=None
                 except Exception as error:  # noqa: BLE001
                     warnings["history_failures"] += 1
                     counts["last_history_failure"] = f"{row['key']}: {type(error).__name__}"
-                if number % 200 == 0:
+                if number % 50 == 0:
                     db.commit()
                     if progress:
                         progress("history", number)
