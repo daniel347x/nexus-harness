@@ -483,53 +483,6 @@
       check(embed+': oldest noted root stays accessible by its words',!!cardOf(v,expected[0]));
     }
     check('U02 root length/retention never changes independent saved-view notes or trails',same(fx.saved.entries,savedBefore));
-    // --- a long note folds to about three lines with its own ▸ more / ▾ less; a note of three lines shows whole with none
-    // (phone and desktop, Recent roots and ★ Saved). The expander opens only its own card, never picks it or starts a note
-    // edit, stays open through a repaint, and changes nothing stored.
-    {
-      const L1='node:ap:FOLDL1',L2='node:ap:FOLDL2',S1='node:ap:FOLDS1';
-      const longText=n=>'## Why view '+n+' matters\n\n'+Array.from({length:10},(_,i)=>'- point '+(i+1)+' of a long summary').join('\n')+'\n\nFOLDEND '+n;
-      const notes={[L1]:longText(1),[L2]:longText(2),[S1]:'one line\ntwo lines\nthree lines'};
-      for(const [key,note] of Object.entries(notes)){
-        fx.roots.handle('POST',{op:'visit',key,root:{handle:'[ap:'+key.slice(8)+']',how:'node'}});
-        fx.roots.handle('POST',{op:'note',key,note});
-      }
-      const fold=(v,key)=>{
-        const c=cardOf(v,key),note=c?.querySelector('.g-rcard-note'),text=note?.querySelector('.g-rcard-note-text'),more=c?.querySelector(':scope > .g-rcard-more');
-        return {state:note?.dataset.fold||'',more:more?.textContent||'',expanded:more?.getAttribute('aria-expanded')||'',after:!!more&&more.previousElementSibling===note,
-          clipped:!!text&&text.scrollHeight>text.clientHeight+1,lines:text?Math.round(text.clientHeight/parseFloat(v.w.getComputedStyle(text).lineHeight)*100)/100:0,
-          words:!!text?.textContent.includes('FOLDEND')};
-      };
-      for(const embed of ['phone','desktop']){
-        const v=await load(embed);v.hist.saved.show('all');await v.hist.readOuter();v.hist.openRoots();
-        await until(()=>cardOf(v,L1)&&cardOf(v,L2)&&cardOf(v,S1),embed+' fold cards');
-        const l1=fold(v,L1),s1=fold(v,S1);
-        check(embed+': a long Recent-root note shows about three lines, faded, with ▸ more under it '+JSON.stringify(l1),
-          l1.state==='closed'&&l1.more==='▸ more'&&l1.expanded==='false'&&l1.after&&l1.clipped&&l1.lines>2.5&&l1.lines<=3.2&&l1.words&&
-          (s=>String(s.maskImage||s.webkitMaskImage||'').includes('gradient'))(v.w.getComputedStyle(cardOf(v,L1).querySelector('.g-rcard-note-text'))));
-        check(embed+': a note of three lines shows whole as before, with no expander '+JSON.stringify(s1),s1.state===''&&!s1.more&&!s1.clipped&&s1.lines>2.5);
-        const renders=fx.renders.length,trail=handles(v);
-        cardOf(v,L1).querySelector('.g-rcard-more').click();
-        const open1=fold(v,L1),closed2=fold(v,L2);
-        check(embed+': ▸ more opens that note whole in place (▾ less) and only that card; the card is not picked and no note edit starts '+JSON.stringify({open1,closed2}),
-          open1.state==='open'&&open1.more==='▾ less'&&open1.expanded==='true'&&!open1.clipped&&open1.lines>8&&closed2.state==='closed'&&closed2.clipped&&
-          !v.g('roots-panel').hidden&&fx.renders.length===renders&&handles(v)===trail&&!document.querySelector('.opc-note-editor')&&!v.g('roots-list').querySelector('textarea'));
-        v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
-        check(embed+': a repaint of the list keeps that card open and the other folded',fold(v,L1).state==='open'&&fold(v,L2).state==='closed');
-        cardOf(v,L1).querySelector('.g-rcard-more').click();
-        check(embed+': ▾ less folds it again; the stored note is unchanged',fold(v,L1).state==='closed'&&fold(v,L1).more==='▸ more'&&
-          fx.roots.db.roots.find(r=>r.key===L1).note===notes[L1]);
-        if(embed==='phone')await v.hist.saved.star(L1);
-        await until(()=>fx.saved.entries['view:'+L1],'fold view saved');
-        v.hist.saved.show('saved');await until(()=>cardOf(v,L1)?.dataset.saved==='true',embed+' saved fold card');
-        const sv=fold(v,L1);
-        check(embed+': its ★ Saved card folds the same way '+JSON.stringify(sv),sv.state==='closed'&&sv.more==='▸ more'&&sv.clipped&&sv.words);
-        cardOf(v,L1).querySelector('.g-rcard-more').click();
-        check(embed+': ▸ more on a saved card opens its note without opening the saved view',fold(v,L1).state==='open'&&!v.g('roots-panel').hidden&&handles(v)===trail&&fx.renders.length===renders);
-        v.hist.saved.show('all');v.hist.closeRoots();
-      }
-      delete fx.saved.entries['view:'+L1];fx.saved.rev++;
-    }
     // --- an older pane server (404): no ★, no switch, no ⋯ item; the list shows Recent roots
     fx.saved.status=404;
     const O=await load('phone');
@@ -652,6 +605,53 @@
       }finally{globalThis.fetch=realFetch;}
       await P2?.saved?.set?.(VKEY,{text:beforeNote});
       await until(()=>fx.saved.entries[VKEY]?.note===beforeNote,'the saved view’s note put back');
+    }
+    // --- a long note folds to about three lines with its own ▸ more / ▾ less; a note of three lines shows whole with none
+    // (phone and desktop, Recent roots and ★ Saved). The expander opens only its own card, never picks it or starts a note
+    // edit, stays open through a repaint, and changes nothing stored.
+    {
+      const L1='node:ap:FOLDL1',L2='node:ap:FOLDL2',S1='node:ap:FOLDS1';
+      const longText=n=>'## Why view '+n+' matters\n\n'+Array.from({length:10},(_,i)=>'- point '+(i+1)+' of a long summary').join('\n')+'\n\nFOLDEND '+n;
+      const notes={[L1]:longText(1),[L2]:longText(2),[S1]:'one line\ntwo lines\nthree lines'};
+      for(const [key,note] of Object.entries(notes)){
+        fx.roots.handle('POST',{op:'visit',key,root:{handle:'[ap:'+key.slice(8)+']',how:'node'}});
+        fx.roots.handle('POST',{op:'note',key,note});
+      }
+      const fold=(v,key)=>{
+        const c=cardOf(v,key),note=c?.querySelector('.g-rcard-note'),text=note?.querySelector('.g-rcard-note-text'),more=c?.querySelector(':scope > .g-rcard-more');
+        return {state:note?.dataset.fold||'',more:more?.textContent||'',expanded:more?.getAttribute('aria-expanded')||'',after:!!more&&more.previousElementSibling===note,
+          clipped:!!text&&text.scrollHeight>text.clientHeight+1,lines:text?Math.round(text.clientHeight/parseFloat(v.w.getComputedStyle(text).lineHeight)*100)/100:0,
+          words:!!text?.textContent.includes('FOLDEND')};
+      };
+      for(const embed of ['phone','desktop']){
+        const v=await load(embed);v.hist.saved.show('all');await v.hist.readOuter();v.hist.openRoots();
+        await until(()=>cardOf(v,L1)&&cardOf(v,L2)&&cardOf(v,S1),embed+' fold cards');
+        const l1=fold(v,L1),s1=fold(v,S1);
+        check(embed+': a long Recent-root note shows about three lines, faded, with ▸ more under it '+JSON.stringify(l1),
+          l1.state==='closed'&&l1.more==='▸ more'&&l1.expanded==='false'&&l1.after&&l1.clipped&&l1.lines>2.5&&l1.lines<=3.2&&l1.words&&
+          (s=>String(s.maskImage||s.webkitMaskImage||'').includes('gradient'))(v.w.getComputedStyle(cardOf(v,L1).querySelector('.g-rcard-note-text'))));
+        check(embed+': a note of three lines shows whole as before, with no expander '+JSON.stringify(s1),s1.state===''&&!s1.more&&!s1.clipped&&s1.lines>2.5);
+        const renders=fx.renders.length,trail=handles(v);
+        cardOf(v,L1).querySelector('.g-rcard-more').click();
+        const open1=fold(v,L1),closed2=fold(v,L2);
+        check(embed+': ▸ more opens that note whole in place (▾ less) and only that card; the card is not picked and no note edit starts '+JSON.stringify({open1,closed2}),
+          open1.state==='open'&&open1.more==='▾ less'&&open1.expanded==='true'&&!open1.clipped&&open1.lines>8&&closed2.state==='closed'&&closed2.clipped&&
+          !v.g('roots-panel').hidden&&fx.renders.length===renders&&handles(v)===trail&&!document.querySelector('.opc-note-editor')&&!v.g('roots-list').querySelector('textarea'));
+        v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
+        check(embed+': a repaint of the list keeps that card open and the other folded',fold(v,L1).state==='open'&&fold(v,L2).state==='closed');
+        cardOf(v,L1).querySelector('.g-rcard-more').click();
+        check(embed+': ▾ less folds it again; the stored note is unchanged',fold(v,L1).state==='closed'&&fold(v,L1).more==='▸ more'&&
+          fx.roots.db.roots.find(r=>r.key===L1).note===notes[L1]);
+        if(embed==='phone')await v.hist.saved.star(L1);
+        await until(()=>fx.saved.entries['view:'+L1],'fold view saved');
+        v.hist.saved.show('saved');await until(()=>cardOf(v,L1)?.dataset.saved==='true',embed+' saved fold card');
+        const sv=fold(v,L1);
+        check(embed+': its ★ Saved card folds the same way '+JSON.stringify(sv),sv.state==='closed'&&sv.more==='▸ more'&&sv.clipped&&sv.words);
+        cardOf(v,L1).querySelector('.g-rcard-more').click();
+        check(embed+': ▸ more on a saved card opens its note without opening the saved view',fold(v,L1).state==='open'&&!v.g('roots-panel').hidden&&handles(v)===trail&&fx.renders.length===renders);
+        v.hist.saved.show('all');v.hist.closeRoots();
+      }
+      delete fx.saved.entries['view:'+L1];fx.saved.rev++;
     }
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
