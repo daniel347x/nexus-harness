@@ -139,6 +139,19 @@ bash scripts/oc.sh usage_db backfill --json   # live sources, then full original
 
 Unknown values are stored as given and counted in the build receipt's `turns.warnings`.
 
+**Past and future rows in one query.** `session_rows_read` holds the taxonomy's reading of past sessions
+(codebook `t3`: every `session_rows_t3` column as `t3_‹name›`, plus `code`, its family · sub-row in
+`oc_stamp`'s `FAMILY.sub` form, with `code_basis` `exact` · `family` · `unmapped`). It is imported once,
+idempotently, and never touches a launch stamp:
+
+```bash
+bash scripts/oc.sh usage_db import_rows --from /path/to/taxonomy/out/taxonomy.sqlite --json
+```
+
+The view **`session_rows`** gives every session's row: `row_code` is the launch stamp's row when there is one,
+else the read row, and `row_source` says which (`stamp` · `read` · NULL); the stamp and read columns stand
+beside it.
+
 **Swapping the tool-time rules** (tt0.5 after tt0.4): vendor the new file beside the old one, add it to
 `TOOLTIME_RULES` in `scripts/usage_db_turns.py` and point `TT_VERSION` at it (the one place). A class is a
 pure function of a row's stored tool name and input, so no schema changes: each build re-derives up to

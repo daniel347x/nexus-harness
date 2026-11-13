@@ -14,6 +14,7 @@
     oc.sh usage_db phases                      # stamp phase and activity on every loaded call
     oc.sh usage_db backfill                    # once: turns and tool calls of past sessions (minutes; run it in the background)
     oc.sh usage_db reclass                     # re-class every stored tool call under the current tool-time rules
+    oc.sh usage_db import_rows --from PATH     # once: the taxonomy's read rows (session_rows_t3) beside the stamps
     oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
 
 Build, sample, backup and phases are quiet on success; --json prints the compact receipt.
@@ -263,7 +264,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, one-time turns backfill, sample, report, pace, speed report, agent/seat/context-band rates (--json the solver list; --json --detail the whole report with seat hours, for allocator pools), phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, one-time turns backfill, taxonomy read-row import, sample, report, pace, speed report, agent/seat/context-band rates (--json the solver list; --json --detail the whole report with seat hours, for allocator pools), phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -274,7 +275,7 @@ def main(argv=None):
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
     for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill",
-                 "reclass"):
+                 "reclass", "import_rows"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -298,6 +299,9 @@ def main(argv=None):
             command.add_argument("--opencode-db", type=Path, default=OC_DB)
             command.add_argument("--host-db", type=Path, default=HOST_DB)
             command.add_argument("--projects-root", type=Path, default=Path.home() / ".claude/projects")
+        if name == "import_rows":
+            command.add_argument("--from", dest="source", type=Path, required=True,
+                                 help="the taxonomy database holding session_rows_t3 (read only)")
         if name == "backfill":
             command.add_argument("--originals", type=Path, help="full originals folder; default History's originals_dir")
             command.add_argument("--archive", type=Path, help="History archive; default History's archive_path")
@@ -352,6 +356,12 @@ def main(argv=None):
                 if since is not None and until is not None and since >= until:
                     parser.error("--since must precede --until")
                 result = stamp_phases(db, since, until)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                return 0
+            if args.command == "import_rows":
+                from usage_db_turns import import_read_rows
+                result = import_read_rows(db, args.source)
                 if args.json:
                     print(json.dumps(result, indent=2))
                 return 0

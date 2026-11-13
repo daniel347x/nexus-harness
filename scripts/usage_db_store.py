@@ -45,6 +45,32 @@ REFUSAL_COLUMNS = {
     "retry_wait_s": "REAL", "seat_failed": "INTEGER", "source": "TEXT", "reason": "TEXT",
     "detail": "TEXT",
 }
+# The taxonomy's reading of past sessions (codebook t3, `session_rows_t3`), imported once by `usage_db import_rows`:
+# each session's READ row beside its launch stamp, never overwriting it. Every source column is kept as t3_<name>.
+READ_COLUMNS = ("backend", "family", "row", "sub_row", "row_code", "sub_code", "area", "rule", "source", "confidence",
+                "correction", "seat_role", "window", "first_call", "program", "program_name", "program_kind", "line",
+                "line_basis", "parent_session", "parent_row_code", "fork_parent", "fork_kind", "quick", "quick_program",
+                "light_worker", "blind", "measurement_helper", "title")
+READ_TABLE_SQL = ("CREATE TABLE IF NOT EXISTS session_rows_read (session_id TEXT PRIMARY KEY, codebook TEXT NOT NULL, "
+                  "code TEXT, code_basis TEXT, " + ", ".join(f"t3_{c}" + (" REAL" if c == "first_call" else "")
+                                                             for c in READ_COLUMNS) +
+                  ", imported_from TEXT, imported_at REAL)")
+# One query for every session's row: the launch stamp's row when there is one, else the taxonomy's read row.
+SESSION_ROWS_VIEW = """
+    CREATE VIEW session_rows AS
+      SELECT s.id AS session_id, s.backend, s.program_root, s.seat_role,
+             coalesce(s.stamp_row, r.code) AS row_code,
+             CASE WHEN s.stamp_row IS NOT NULL THEN 'stamp' WHEN r.code IS NOT NULL THEN 'read' END AS row_source,
+             s.stamp_row, s.stamp_row_by, s.stamp_launcher, r.code AS read_code, r.code_basis AS read_code_basis,
+             r.codebook AS read_codebook, r.t3_family AS read_family, r.t3_row AS read_row, r.t3_sub_row AS read_sub_row,
+             r.t3_source AS read_source, r.t3_confidence AS read_confidence
+      FROM sessions s LEFT JOIN session_rows_read r ON r.session_id = s.id
+      UNION ALL
+      SELECT r.session_id, r.t3_backend, r.t3_program, r.t3_seat_role, r.code,
+             CASE WHEN r.code IS NOT NULL THEN 'read' END, NULL, NULL, NULL, r.code, r.code_basis, r.codebook,
+             r.t3_family, r.t3_row, r.t3_sub_row, r.t3_source, r.t3_confidence
+      FROM session_rows_read r WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.session_id)
+"""
 # Per-turn and per-tool-call rows (usage_db_turns): one row per input a session received and per tool call it made.
 TURN_TABLE_SQL = (
     """CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at REAL NOT NULL,
@@ -65,7 +91,7 @@ TURN_TABLE_SQL = (
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opens only the independent usage ledger, adds any missing call, session and refusal columns (phase and activity, model start and end, the launch stamp) and the turns and tool_calls tables, and rebuilds the query views without touching source databases.,
+#   comment=Opens only the independent usage ledger, adds any missing call, session and refusal columns (phase and activity, model start and end, the launch stamp) the turns and tool_calls tables and the taxonomy's read rows, and rebuilds the query views (call_details, session_rows: stamped row else read row) without touching source databases.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -106,7 +132,7 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp);
         CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp);
     """)
-    for statement in TURN_TABLE_SQL:
+    for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,):
         db.execute(statement)
     have = {row[1] for row in db.execute("PRAGMA table_info(tool_calls)")}
     for name in ("waits_on_kind", "waits_on"):   # added after the table (launch-stamp Leg 2)
@@ -124,6 +150,8 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
           FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
           LEFT JOIN programs p ON p.id=s.program_root
     """)
+    db.execute("DROP VIEW IF EXISTS session_rows")
+    db.execute(SESSION_ROWS_VIEW)
     db.execute("DROP VIEW IF EXISTS refusal_details")
     db.execute("""
         CREATE VIEW refusal_details AS

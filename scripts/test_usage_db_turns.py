@@ -497,6 +497,60 @@ class WaitsOn(unittest.TestCase):
                          ("s:t", None, None))
 
 
+class ReadRows(unittest.TestCase):
+    """The taxonomy's read rows beside the launch stamps, and the one view over both."""
+
+    def setUp(self):
+        from usage_db_store import READ_COLUMNS
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.db = connect(root / "ledger.sqlite")
+        self.source = root / "taxonomy.sqlite"
+        src = sqlite3.connect(self.source)
+        src.execute("CREATE TABLE session_rows_t3 (session_id primary key, " + ", ".join(READ_COLUMNS) + ", extra_col)")
+        for sid, family, code, sub in (("cc-stamped", "Implementers", "IMPL", "primary"),
+                                       ("ses_readonly", "Conductor", "CONDUCTOR", "-"),
+                                       ("ses_family", "Helpers", "HELPER", "Implementer"),
+                                       ("ses_gone", "Reviews", "WEIRD", "x")):
+            src.execute("INSERT INTO session_rows_t3(session_id, family, row_code, sub_code, source, confidence, first_call)"
+                        " VALUES (?,?,?,?,?,?,?)", (sid, family, code, sub, "area3", "high", 1.5))
+        src.commit()
+        src.close()
+        for sid, row in (("cc-stamped", "AUDIT_IMPL.single"), ("ses_readonly", None), ("ses_family", None),
+                         ("ses_none", None)):
+            self.db.execute("INSERT INTO sessions(id, backend, stamp_v, stamp_row) VALUES (?,?,?,?)",
+                            (sid, "claude" if sid.startswith("cc-") else "opencode", 1 if row else None, row))
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_the_import_is_idempotent_and_never_touches_a_stamp(self):
+        with mock.patch.object(T, "oc_stamp", mock.Mock(ROWS={"IMPL.primary": "", "CONDUCTOR": "", "HELPER": ""})):
+            first = T.import_read_rows(self.db, self.source)
+            again = T.import_read_rows(self.db, self.source)
+        self.assertEqual((first["rows"], first["inserted"], first["matched"], first["unmatched"]), (4, 4, 3, 1))
+        self.assertEqual(first["code_basis"], {"exact": 2, "family": 1, "unmapped": 1})
+        self.assertEqual(first["columns"], {"missing": [], "not_kept": ["extra_col"]})
+        self.assertEqual((again["unchanged"], again.get("inserted", 0), again.get("updated", 0)), (4, 0, 0))
+        self.assertEqual(tuple(self.db.execute("SELECT stamp_row FROM sessions WHERE id='cc-stamped'").fetchone()),
+                         ("AUDIT_IMPL.single",))
+        codes = dict(self.db.execute("SELECT session_id, code FROM session_rows_read").fetchall())
+        self.assertEqual(codes, {"cc-stamped": "IMPL.primary", "ses_readonly": "CONDUCTOR", "ses_family": "HELPER",
+                                 "ses_gone": "WEIRD.x"})
+
+    def test_the_view_prefers_the_stamp_then_the_read_row_and_says_which(self):
+        with mock.patch.object(T, "oc_stamp", mock.Mock(ROWS={"IMPL.primary": "", "CONDUCTOR": "", "HELPER": ""})):
+            T.import_read_rows(self.db, self.source)
+        rows = {r[0]: tuple(r)[1:] for r in self.db.execute(
+            "SELECT session_id, row_code, row_source, stamp_row, read_code, read_codebook FROM session_rows")}
+        self.assertEqual(rows["cc-stamped"], ("AUDIT_IMPL.single", "stamp", "AUDIT_IMPL.single", "IMPL.primary", "t3"))
+        self.assertEqual(rows["ses_readonly"], ("CONDUCTOR", "read", None, "CONDUCTOR", "t3"))
+        self.assertEqual(rows["ses_none"], (None, None, None, None, None))
+        self.assertEqual(rows["ses_gone"], ("WEIRD.x", "read", None, "WEIRD.x", "t3"))   # not in the ledger's sessions
+        self.assertEqual(len(rows), 5)
+
+
 class Stamps(unittest.TestCase):
     def test_classify_sessions_copies_launch_stamps_from_labels_and_metadata(self):
         from usage_db_sources import classify_sessions

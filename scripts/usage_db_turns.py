@@ -33,7 +33,7 @@ import time
 
 from oc_claude_view import queued_message
 from oc_telemetry import FOLLOWUP_RX, HEREDOC_RX, own_steps, result_text, segment_bounds
-from usage_db_store import TURN_TABLE_SQL
+from usage_db_store import READ_COLUMNS, TURN_TABLE_SQL
 
 try:  # the shared module Piece A owns; without it every kind falls back to wording
     import oc_stamp
@@ -1039,3 +1039,70 @@ def backfill_turns(db, source, records, projects, host_db, *, originals_dir=None
     if warnings:
         receipt["warnings"] = dict(warnings)
     return receipt
+
+
+# ------------------------------------------------------------------------------------------------ the read rows
+
+def normal_code(row_code, sub_code):
+    """(code, basis): the taxonomy's family and sub-row codes in oc_stamp's FAMILY.sub form. `exact` when oc_stamp
+    knows the code, `family` when only its family is known (the sub-row kept raw beside it), `unmapped` when
+    neither is (the code is stored as given)."""
+    family = str(row_code or "").strip()
+    sub = str(sub_code or "").strip()
+    if not family:
+        return None, "unmapped"
+    candidate = family + ("." + sub if sub and sub != "-" else "")
+    rows = getattr(oc_stamp, "ROWS", {}) if oc_stamp is not None else {}
+    if candidate in rows:
+        return candidate, "exact"
+    if family in rows:
+        return family, "family"
+    return candidate, "unmapped"
+
+
+# @beacon[
+#   id=usage-db-turns@import_read_rows,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one-shot, idempotent import of the taxonomy's session_rows_t3 (codebook t3) from the path it is given, read-only, into session_rows_read: every source column as t3_<name> plus the code normalized to oc_stamp's FAMILY.sub form and its basis; never touches sessions or a launch stamp, short transactions, a re-run changes nothing. The session_rows view joins it under the stamp.,
+# ]
+def import_read_rows(db, path, *, codebook="t3", batch=500):
+    """Import `session_rows_t3` from the taxonomy database at `path`; returns the counts."""
+    path = Path(path).expanduser().resolve()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)) as source:
+        source.execute("PRAGMA query_only=ON")
+        have = [row[1] for row in source.execute("PRAGMA table_info(session_rows_t3)")]
+        if "session_id" not in have:
+            raise ValueError(f"{path}: no session_rows_t3 table with a session_id")
+        taken = [c for c in READ_COLUMNS if c in have]
+        rows = source.execute("SELECT session_id," + ",".join(taken) + " FROM session_rows_t3").fetchall()
+    data = ["codebook", "code", "code_basis", *(f"t3_{c}" for c in READ_COLUMNS)]
+    columns = ["session_id", *data, "imported_from", "imported_at"]
+    sql = (f"INSERT INTO session_rows_read({','.join(columns)}) VALUES ({','.join('?' * len(columns))}) "
+           "ON CONFLICT(session_id) DO UPDATE SET " + ",".join(f"{c}=excluded.{c}" for c in columns[1:]) +
+           " WHERE " + " OR ".join(f"session_rows_read.{c} IS NOT excluded.{c}" for c in data))
+    existing = {row[0] for row in db.execute("SELECT session_id FROM session_rows_read")}
+    counts, bases, now = Counter(), Counter(), time.time()
+    for offset in range(0, len(rows), batch):
+        for row in rows[offset:offset + batch]:
+            values = dict(zip(["session_id", *taken], row))
+            if not values["session_id"]:
+                counts["without_session_id"] += 1
+                continue
+            code, basis = normal_code(values.get("row_code"), values.get("sub_code"))
+            bases[basis] += 1
+            changed = db.execute(sql, (values["session_id"], codebook, code, basis,
+                                       *(values.get(c) for c in READ_COLUMNS), str(path), now)).rowcount
+            counts["inserted" if values["session_id"] not in existing else "updated" if changed else "unchanged"] += 1
+        db.commit()   # short transactions: builds and backfills write beside this
+    counts["rows"] = len(rows)
+    counts["matched"] = db.execute("SELECT count(*) FROM session_rows_read r JOIN sessions s ON s.id=r.session_id "
+                                   "WHERE r.codebook=?", (codebook,)).fetchone()[0]
+    counts["unmatched"] = db.execute("SELECT count(*) FROM session_rows_read WHERE codebook=?",
+                                     (codebook,)).fetchone()[0] - counts["matched"]
+    result = {**dict(counts), "code_basis": dict(bases)}
+    missing = [c for c in READ_COLUMNS if c not in have]
+    extra = [c for c in have if c not in READ_COLUMNS and c != "session_id"]
+    if missing or extra:
+        result["columns"] = {"missing": missing, "not_kept": extra}
+    return result
