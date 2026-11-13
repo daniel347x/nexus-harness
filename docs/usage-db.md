@@ -123,9 +123,9 @@ The launch-stamp program ([ap:WAMFAU], contract [ap:CLOD2S]) keeps what each ses
   `wording-only`). Legs are `calls.segment_id`'s, united with stamped starts, so never fewer.
 - **`tool_calls`**, one row per tool call: the whole input as JSON (a shell command whole; another string
   value over 8,000 characters keeps its head and tail), `started_at` / `ended_at`, `background`, `run_id`,
-  `notice_at` (its completion notice), `class` from tt0.4 (`class_rules`, vendored as
-  `scripts/usage_db_tooltime.yaml`), `edited_paths`, `exit_status`, `exit_code`, and `call_row` (the
-  `calls.id` that issued it).
+  `notice_at` (its completion notice), `class` with the rules that classed it (`class_rules`, tt0.4 today,
+  vendored as `scripts/usage_db_tooltime_tt04.yaml`), `edited_paths`, `exit_status`, `exit_code`, and
+  `call_row` (the `calls.id` that issued it).
 
 Every row's `source` says where it came from (`live`, `original`, `history`). Each build rebuilds the rows
 of every session whose live source changed (`turns_ingest_state` keeps the signature); a source older than
@@ -136,6 +136,12 @@ bash scripts/oc.sh usage_db backfill --json   # live sources, then full original
 ```
 
 Unknown values are stored as given and counted in the build receipt's `turns.warnings`.
+
+**Swapping the tool-time rules** (tt0.5 after tt0.4): vendor the new file beside the old one, add it to
+`TOOLTIME_RULES` in `scripts/usage_db_turns.py` and point `TT_VERSION` at it (the one place). A class is a
+pure function of a row's stored tool name and input, so no schema changes: each build re-classes up to
+20,000 stored rows whose `class_rules` differs, or `oc.sh usage_db reclass` does all at once. History's copy
+keeps the class it was archived with; the ledger re-classes it on load.
 
 ## Refusals
 

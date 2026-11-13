@@ -1,6 +1,6 @@
 # Vendored from the taxonomy program (leg 4, [ap:PTH116]): oc-scratch/.../taxonomy/rules_tooltime_v4.yaml, copied verbatim
 # below this header on 2026-11-13. The lock [ap:AU19N4] P11 adopts tt0.4 as the primary view. usage_db_turns reads it
-# (never oc-scratch); the ledger and History store its class with class_rules = TT_VERSION ("tt0.4").
+# (never oc-scratch) through TOOLTIME_RULES; the ledger and History store its class with class_rules "tt0.4".
 # Tool-time classes · the data half of scripts/tooltime.py. Versioned: bump `version` with every change.
 # A tool call is classified by its tool name and, for shell tools, by its command text. Classes are tried in
 # `priority` order (first match wins); when parallel tools in one round trip overlap, the overlapped time goes to

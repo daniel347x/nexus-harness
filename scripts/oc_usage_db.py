@@ -13,6 +13,7 @@
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
     oc.sh usage_db phases                      # stamp phase and activity on every loaded call
     oc.sh usage_db backfill                    # once: turns and tool calls of past sessions (minutes; run it in the background)
+    oc.sh usage_db reclass                     # re-class every stored tool call under the current tool-time rules
     oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
 
 Build, sample, backup and phases are quiet on success; --json prints the compact receipt.
@@ -61,7 +62,7 @@ def build(db, args, since, until):
     from usage_db_claude import ingest_claude
     from usage_db_phases import stamp_phases
     from usage_db_quota import import_history, sample
-    from usage_db_turns import ingest_turns
+    from usage_db_turns import ingest_turns, reclass
     started = time.time()
     receipt = {"since": since, "until": until, "program": args.program, "warnings": []}
     before = db.execute("SELECT count(*) FROM calls").fetchone()[0]
@@ -74,6 +75,10 @@ def build(db, args, since, until):
         # Turns and tool calls of every session whose live source changed (usage_db_turns); never fatal.
         try:
             receipt["turns"] = ingest_turns(db, source, records, args.projects_root, args.host_db, since, until)
+            # After a rules swap (usage_db_turns.TT_VERSION), stored rows move to it a bounded batch per build.
+            reclassed = reclass(db, limit=20000)
+            if reclassed:
+                receipt["turns"]["reclassed"] = reclassed
         except Exception as error:  # noqa: BLE001 - the calls above are the ledger's core; these rows wait a build
             receipt["turns"] = {"failure": f"{type(error).__name__}: {error}"[:300]}
     receipt["tap"] = ingest_tap(db, args.tap, since, until)
@@ -268,7 +273,8 @@ def main(argv=None):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
-    for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill"):
+    for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill",
+                 "reclass"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -346,6 +352,13 @@ def main(argv=None):
                 if since is not None and until is not None and since >= until:
                     parser.error("--since must precede --until")
                 result = stamp_phases(db, since, until)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                return 0
+            if args.command == "reclass":
+                from usage_db_turns import TT_VERSION, reclass
+                result = {"rules": TT_VERSION, "reclassed": reclass(db)}
+                db.commit()
                 if args.json:
                     print(json.dumps(result, indent=2))
                 return 0

@@ -13,7 +13,7 @@ copy back into ledger rows with no transcript at all.
   same steps), united with stamped `launch` / `follow-up` turns; `leg_check` flags a start only one side marks.
 - **Tool calls** keep the whole input (a shell command whole; any other string value over INPUT_STRING_CAP
   characters keeps its head and tail), start and end, the background run id and its completion notice, the tt0.4
-  class (`usage_db_tooltime.yaml`), edited paths and exit status.
+  class (TOOLTIME_RULES[TT_VERSION], `usage_db_tooltime_tt04.yaml`), edited paths and exit status.
 
 Nothing refuses: an unknown or missing value is stored as given and counted in `warnings`. Times: the ledger stores
 UTC epoch seconds; facts carry epoch milliseconds (History's rule) and the ledger rows divide by 1000.
@@ -40,8 +40,10 @@ except ImportError:  # pragma: no cover - only before oc_stamp.py lands
     oc_stamp = None
 
 FACTS_VERSION = 1
+# The tool-time class rules, each a vendored file loaded by name; TT_VERSION names the current one (the ONE place
+# to swap rules: add the new file here, point TT_VERSION at it; the next builds re-class stored rows, see reclass).
+TOOLTIME_RULES = {"tt0.4": "usage_db_tooltime_tt04.yaml"}
 TT_VERSION = "tt0.4"
-RULES_PATH = Path(__file__).with_name("usage_db_tooltime.yaml")
 INPUT_STRING_CAP = 8000      # characters of one non-command string value kept whole in a tool input
 OLD_FILE_MARGIN = 3600.0     # a never-seen source older than the build window by more than this waits for backfill
 SHELL_COMMAND_KEYS = ("command", "cmd")
@@ -83,9 +85,10 @@ class ToolClasses:
     """tt0.4: tt0.3's classes in priority order (first match wins); a shell command tt0.3 leaves in `other` is tried
     again with its wrappers stripped, then on tt0.4's own additions (leg 5's rule, `leg5_time.v4`)."""
 
-    def __init__(self, path=RULES_PATH):
+    def __init__(self, version=TT_VERSION):
         import yaml
-        rules = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        self.version = version
+        rules = yaml.safe_load(Path(__file__).with_name(TOOLTIME_RULES[version]).read_text(encoding="utf-8"))
         self.shell_tools = set(rules["shell_tools"])
         self.classes = [(c["id"], set(c.get("tools") or ()), [re.compile(p) for p in c.get("tool_patterns") or ()],
                          [re.compile(p, re.I) for p in c.get("shell") or ()]) for c in rules["classes"]]
@@ -117,14 +120,43 @@ class ToolClasses:
         return next((cid for cid, patterns in self.added if any(p.search(cmd) for p in patterns)), "other")
 
 
-_CLASSES = None
+_CLASSES = {}
 
 
-def tool_classes():
-    global _CLASSES
-    if _CLASSES is None:
-        _CLASSES = ToolClasses()
-    return _CLASSES
+def tool_classes(version=TT_VERSION):
+    if version not in _CLASSES:
+        _CLASSES[version] = ToolClasses(version)
+    return _CLASSES[version]
+
+
+def class_of(tool, stored_input, version=TT_VERSION):
+    """The class of one stored tool call under one rules version: a pure function of its tool name and its stored
+    input (a shell command is stored whole, and every other tool is classed by its name alone)."""
+    try:
+        value = json.loads(stored_input) if isinstance(stored_input, str) else stored_input
+    except ValueError:
+        value = stored_input
+    return tool_classes(version).classify(tool, command_of(tool, value))
+
+
+# @beacon[
+#   id=usage-db-turns@reclass,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Re-classes stored tool_calls whose class_rules is not the loaded rules version, from their stored tool name and input alone (class_of); bounded per call so the 15-minute build converges over a few runs after a rules swap, and free once a version is complete (remembered in the ledger's state).,
+# ]
+def reclass(db, version=TT_VERSION, limit=None):
+    """Bring stored rows to `version`; returns how many changed. `limit` bounds one call (None: all)."""
+    from usage_db_store import state_get, state_put
+    if state_get(db, "tool_calls_class_rules") == version:
+        return 0
+    rows = db.execute("SELECT id, tool, input FROM tool_calls WHERE class_rules IS NOT ?" +
+                      (" LIMIT ?" if limit else ""), (version, limit) if limit else (version,)).fetchall()
+    db.executemany("UPDATE tool_calls SET class=?, class_rules=? WHERE id=?",
+                   [(class_of(tool, stored, version), version, ident) for ident, tool, stored in rows])
+    if not limit or len(rows) < limit:
+        state_put(db, "tool_calls_class_rules", version)
+    return len(rows)
 
 
 # ------------------------------------------------------------------------------------------------ small readers
@@ -507,7 +539,8 @@ def build_facts(items, *, session, receipts=None, manager=False, launch=None):
                           "background": call["background"], "run_id": call["run_id"],
                           "notice_at": notice["at"] if notice else None,
                           "class": classes.classify(call["tool"], command_of(call["tool"], call["raw"])),
-                          "class_rules": TT_VERSION, "edited_paths": edited_paths(call["tool"], call["raw"]),
+                          # the row's class_rules names the rules that classed it; reclass() moves old rows on
+                          "class_rules": classes.version, "edited_paths": edited_paths(call["tool"], call["raw"]),
                           "exit_status": exit_status, "exit_code": exit_code})
         if call["background"] and not notice:
             warnings["background_without_notice"] += 1
@@ -623,6 +656,8 @@ def ledger_rows(session_id, facts, source):
                       "stamp_row": t.get("stamp_row"), "source": source})
     calls = []
     for c in facts.get("tool_calls") or ():
+        if c.get("class_rules") != TT_VERSION:   # a copy classed under older rules: the ledger holds the current ones
+            c = {**c, "class": class_of(c.get("tool") or "unknown", c.get("input")), "class_rules": TT_VERSION}
         calls.append({"id": f"{session_id}:{c['call_id']}", "session_id": session_id, "call_id": c["call_id"],
                       "call_row": c.get("call_row"), "tool": c.get("tool") or "unknown", "input": c.get("input"),
                       "started_at": seconds(c.get("started_at")), "ended_at": seconds(c.get("ended_at")),

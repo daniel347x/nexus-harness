@@ -347,6 +347,44 @@ class Ledger(unittest.TestCase):
         self.assertEqual(rows, {"opencode:a": "100.0-102.5", "claude:m": "100.0-107.0"})
 
 
+class RulesSwap(unittest.TestCase):
+    """A class is a pure function of the stored row and a rules file loaded by name; a swap re-classes stored rows."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = connect(Path(self.tmp.name) / "ledger.sqlite")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_the_stored_input_alone_gives_the_class_the_build_gave(self):
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
+            ("t1", "Bash", {"command": "cd /r && pytest -q " + "x" * 9000}), ("t2", "Agent", {"prompt": "y" * 9000}),
+            ("t3", "Write", {"file_path": "/r/a", "content": "pytest " * 3000})])), SID)
+        for call in facts["tool_calls"]:
+            self.assertEqual(T.class_of(call["tool"], call["input"]), call["class"])
+        self.assertEqual([c["class"] for c in facts["tool_calls"]], ["tests", "waiting", "other"])
+
+    def test_a_swap_reclasses_stored_rows_in_bounded_batches_then_costs_nothing(self):
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
+            (f"t{n}", "Bash", {"command": "pytest -q"}) for n in range(5)])), SID)
+        T.write_rows(self.db, SID, facts, "live")
+        self.db.execute("UPDATE tool_calls SET class='old', class_rules='tt0.3'")
+        with mock.patch.dict(T.TOOLTIME_RULES, {"tt9": T.TOOLTIME_RULES[T.TT_VERSION]}):
+            self.assertEqual(T.reclass(self.db, "tt9", limit=3), 3)
+            self.assertEqual(T.reclass(self.db, "tt9", limit=3), 2)
+            self.assertEqual(T.reclass(self.db, "tt9", limit=3), 0)
+        rows = {tuple(r) for r in self.db.execute("SELECT class, class_rules FROM tool_calls")}
+        self.assertEqual(rows, {("tests", "tt9")})
+
+    def test_a_copy_classed_under_older_rules_is_reclassed_as_it_loads(self):
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [("t1", "Bash", {"command": "pytest"})])), SID)
+        facts["tool_calls"][0].update({"class": "old", "class_rules": "tt0.3"})
+        _turns, calls = T.ledger_rows(SID, facts, "history")
+        self.assertEqual((calls[0]["class"], calls[0]["class_rules"]), ("tests", T.TT_VERSION))
+
+
 class Stamps(unittest.TestCase):
     def test_classify_sessions_copies_launch_stamps_from_labels_and_metadata(self):
         from usage_db_sources import classify_sessions
