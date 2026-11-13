@@ -23,6 +23,34 @@ STAMP_VERSION = 1
 LAUNCH_KEYS = ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
 SEND_KEYS = ("v", "kind", "sender", "sender_kind", "leg", "socket", "row")
 
+# Contract Amendment 3: a helper's row is `HELPER.‹its parent's t3 row name›`, verbatim as the taxonomy writes it
+# (`session_rows_t3.sub_code`), so stamped and read rows compare by string. Stamped family → t3 row name.
+T3_ROW_NAMES: dict[str, str] = {
+    "IMPL": "Implementer",
+    "RESEARCH": "Research and analysis",
+    "PROSE": "Prose",
+    "PREPASS": "Pre-pass base",
+    "SPEC_AUTHOR": "Spec author",
+    "PROMPT_AUTHOR": "Prompt author",
+    "CONSOLIDATOR": "Consolidator",
+    "CONDUCTOR": "Conductor",
+    "MGR_TOOL": "Manager tools and relays",
+    "READER": "Readers and planners",
+    "SURVEY": "Readers and planners",
+    "AUDIT_IMPL": "Auditor of an implementation",
+    "AUDIT_SPEC": "Auditor of a specification",
+    "AUDIT_REMED": "Auditor of a remediation (chain round)",
+    "AUDIT_WAVE": "Auditor of a wave's whole result",
+    "AUDIT_CONSOL": "Auditor of a consolidation",
+    "AUDIT_OTHER": "Auditor, other judgments",
+    "ANALYST": "Analysts",
+    "EXPERIMENT_SUBJECT": "Experiment subjects",
+    "HOUSEKEEPING": "Operations housekeeping",
+    "FORKLIFT": "Forklift agent",
+    "MANAGER": "Manager",
+    "RECON_FALLBACK": "Reconnaissance",
+}
+
 # Codebook t3's row and sub-row codes (area 3 with the Manager's lock [ap:AU19N4] applied, plus t3 §1's rows that
 # area 3 lacks). FAMILY alone is the code a launcher stamps when it cannot know the sub-row.
 ROWS: dict[str, str] = {
@@ -117,6 +145,8 @@ ROWS: dict[str, str] = {
     "HELPER.seat": "helper of a program seat, dispatched worker or lead",
     "HELPER.fork": "helper of a Manager's fork",
     "HELPER.conductor": "helper of a Conductor",
+    # Amendment 3: by the parent's row (`HELPER.Conductor` differs from the launch form `HELPER.conductor` by case).
+    **{f"HELPER.{name}": f"helpers of: {name}" for name in dict.fromkeys(T3_ROW_NAMES.values())},
     "MEASURE_HELPER": "measurement helper",
     "NO_NODE": "No node by design",
     "NO_NODE.tap": "tap",
@@ -178,7 +208,9 @@ ROW_BY = ("default", "role", "override")
 
 _AP = re.compile(r"\[?ap:([A-Za-z0-9]+)\]?", re.I)   # a handle as the scripts accept it (oc_socket_wait._AP)
 _BARE_AP = re.compile(r"[A-Z0-9]{6}")
-_ROWS_FOLDED = {code.casefold(): code for code in ROWS}
+_ROWS_FOLDED: dict[str, str] = {}
+for _code in ROWS:  # the first code wins a case-folded tie, so `helper.CONDUCTOR` still reads as the launch form
+    _ROWS_FOLDED.setdefault(_code.casefold(), _code)
 _KIND_ALIASES = {"followup": "follow-up", "follow_up": "follow-up", "follow up": "follow-up"}
 
 
@@ -224,6 +256,8 @@ def check_row(code):
     text = code.strip()
     if not text:
         return None, None
+    if text in ROWS:  # exact first: `HELPER.Conductor` and `HELPER.conductor` are both codes
+        return text, None
     known = _ROWS_FOLDED.get(text.casefold())
     if known:
         return known, None
@@ -304,6 +338,22 @@ def role_row(role, *, remediation: bool = False, family: str | None = None) -> s
     if row == "IMPL.primary" and remediation:
         return "IMPL.repair_chain"
     return row
+
+
+# @beacon[
+#   id=oc-stamp@t3_helper_row,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Amendment 3: a helper's row from its parent's stamped row, `HELPER.‹the t3 row name›` through T3_ROW_NAMES (IMPL.primary → HELPER.Implementer, AUDIT_REMED.focused → HELPER.Auditor of a remediation (chain round)); None for no row or an unmapped family, where the caller keeps the launch form (HELPER.quick …).,
+# ]
+def t3_helper_row(parent_row) -> str | None:
+    """`HELPER.‹name›` for a parent's row (`FAMILY` or `FAMILY.sub`), or None when there is no row or T3_ROW_NAMES
+    does not map its family. Never raises."""
+    row, _ = check_row(parent_row)
+    if not isinstance(row, str):
+        return None
+    name = T3_ROW_NAMES.get(row.split(".", 1)[0].strip().upper())
+    return f"HELPER.{name}" if name else None
 
 
 # @beacon[

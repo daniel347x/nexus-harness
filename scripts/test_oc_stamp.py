@@ -45,6 +45,60 @@ def test_rows_cover_the_lock_and_the_t3_additions():
         assert row in S.ROWS
 
 
+AMENDMENT_3 = {  # contract [ap:CLOD2S] Amendment 3, item 1, verbatim
+    "IMPL": "Implementer", "RESEARCH": "Research and analysis", "PROSE": "Prose", "PREPASS": "Pre-pass base",
+    "SPEC_AUTHOR": "Spec author", "PROMPT_AUTHOR": "Prompt author", "CONSOLIDATOR": "Consolidator",
+    "CONDUCTOR": "Conductor", "MGR_TOOL": "Manager tools and relays", "READER": "Readers and planners",
+    "SURVEY": "Readers and planners", "AUDIT_IMPL": "Auditor of an implementation",
+    "AUDIT_SPEC": "Auditor of a specification", "AUDIT_REMED": "Auditor of a remediation (chain round)",
+    "AUDIT_WAVE": "Auditor of a wave's whole result", "AUDIT_CONSOL": "Auditor of a consolidation",
+    "AUDIT_OTHER": "Auditor, other judgments", "ANALYST": "Analysts", "EXPERIMENT_SUBJECT": "Experiment subjects",
+    "HOUSEKEEPING": "Operations housekeeping", "FORKLIFT": "Forklift agent", "MANAGER": "Manager",
+    "RECON_FALLBACK": "Reconnaissance",
+}
+
+
+def test_t3_row_names_are_amendment_3():
+    assert S.T3_ROW_NAMES == AMENDMENT_3
+    for family in S.T3_ROW_NAMES:
+        assert family in S.ROWS, family
+
+
+@pytest.mark.parametrize("name", sorted(set(AMENDMENT_3.values())))
+def test_every_helper_t3_code_is_a_known_row(name):
+    code = f"HELPER.{name}"
+    assert S.ROWS[code] == f"helpers of: {name}"
+    assert S.check_row(code) == (code, None)
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row=code, row_by="default")
+    assert (stamp["row"], warnings) == (code, [])
+    assert S.read_launch_stamp(S.claude_labels(stamp))["warnings"] == []
+
+
+def test_helper_codes_by_launch_form_and_by_row_keep_apart():
+    # Both spellings are codes: the launch form (a Conductor's helper) and the t3 row name; exact wins, and a
+    # case variant of either still reads as the launch form, as before Amendment 3.
+    assert S.check_row("HELPER.conductor") == ("HELPER.conductor", None)
+    assert S.check_row("HELPER.Conductor") == ("HELPER.Conductor", None)
+    assert S.check_row("helper.CONDUCTOR") == ("HELPER.conductor", None)
+    assert S.check_row("helper.implementer") == ("HELPER.Implementer", None)
+    for code in ("HELPER.quick", "HELPER.seat", "HELPER.fork", "HELPER.conductor"):
+        assert S.check_row(code) == (code, None)
+    assert len(S.ROWS) == len(set(S.ROWS))
+
+
+@pytest.mark.parametrize("parent,helper", [
+    ("IMPL.primary", "HELPER.Implementer"), ("IMPL", "HELPER.Implementer"), ("impl.repair", "HELPER.Implementer"),
+    ("RESEARCH.diagnosis", "HELPER.Research and analysis"), ("AUDIT_IMPL.single", "HELPER.Auditor of an implementation"),
+    ("AUDIT_REMED.focused", "HELPER.Auditor of a remediation (chain round)"), ("SURVEY.support", "HELPER.Readers and planners"),
+    ("READER.navigator", "HELPER.Readers and planners"), ("CONDUCTOR", "HELPER.Conductor"),
+    ("RECON_FALLBACK", "HELPER.Reconnaissance"), ("IMPL.nonsense", "HELPER.Implementer"),
+    (None, None), ("", None), ("HELPER.quick", None), ("MEASURE_HELPER", None), ("NO_NODE.warm", None),
+    ("UNCLEAR", None), ("BOGUS.row", None), (3, None), ({"row": "IMPL"}, None),
+])
+def test_t3_helper_row(parent, helper):
+    assert S.t3_helper_row(parent) == helper
+
+
 @pytest.mark.parametrize("value,expected", [
     ("[ap:K7M2QF]", "[ap:K7M2QF]"), ("[ap:k7m2qf]", "[ap:K7M2QF]"), ("ap:WAMFAU", "[ap:WAMFAU]"),
     (" [ap:wamfau] ", "[ap:WAMFAU]"), ("WAMFAU", "[ap:WAMFAU]"), ("socket", None), ("", None), (None, None),
