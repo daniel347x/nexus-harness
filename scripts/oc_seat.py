@@ -784,6 +784,18 @@ def title_in_chain(ancestors: str) -> bool:
     return False
 
 
+def ancestor_names(ancestors: str) -> list[str]:
+    """The ancestor headings' names of an F3 ancestor document, nearest last, with heading marks, a leading AP-ID and
+    decoration stripped as title_in_chain does (`📁 Chain 3 · …` → `Chain 3 · …`)."""
+    names = []
+    for line in (ancestors or "").splitlines():
+        if re.match(r"^#+\s", line):
+            name = re.sub(r"^#+\s+[⦿\s]*", "", line)
+            name = re.sub(r"^\[ap:[^\]]+\]\s*", "", name)
+            names.append(re.sub(r"^\W+", "", name).strip())
+    return names
+
+
 def program_title_source(socket: str) -> tuple[str, str, str]:
     """One bounded live header read and cached ancestry, in one connection; no full prompts or tree renders."""
     async def _read():
@@ -821,6 +833,7 @@ def program_socket_title(socket: str, title: str | None, *, agent: str | None, q
     if facts is not None:
         facts["role"] = role
         facts["remediation"] = bool(title_in_chain(ancestors) or role == "FOCUSED AUDITOR")
+        facts["containers"] = ancestor_names(ancestors)   # the same read: an auditor's family (oc_stamp.audit_family)
     if not role:
         # A quick job with no declared role is simply a quick worker; a dispatched worker without one is unusual.
         role = "QUICK" if quick else "WORKER"
@@ -903,7 +916,7 @@ def helper_row(fields: dict, role: str | None = None) -> str:
 #   id=oc-seat@launch_stamp_for,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch stamp every oc_seat launcher writes (Claude labels, OpenCode metadata; contract [ap:CLOD2S] §1b): --row wins (row_by override), then the launcher's own default (pre-pass, helper, forklift, warm, boom, finder, Conductor: row_by default), then the declared role through oc_stamp.ROLE_ROWS (row_by role), else no row. A stamp problem prints one ⚠️ line and never refuses the launch.,
+#   comment=The launch stamp every oc_seat launcher writes (Claude labels, OpenCode metadata; contract [ap:CLOD2S] §1b and Amendment 1): --row wins (row_by override), then the launcher's own default (pre-pass, helper, forklift, warm, boom, finder, Conductor: row_by default), then the declared role through oc_stamp.role_row (row_by role; an auditor's family from its socket's ancestor containers, read with the title's own read; SUPPORT, RECON), else no row and no warning. A stamp problem prints one ⚠️ line and never refuses the launch.,
 # ]
 def launch_stamp_for(*, launcher: str, program: str | None = None, socket: str | None = None, row: str | None = None,
                      default: str | None = None, facts: dict | None = None) -> dict:
@@ -913,7 +926,8 @@ def launch_stamp_for(*, launcher: str, program: str | None = None, socket: str |
         row_by = "override"
     elif default:
         row, row_by = default, "default"
-    elif facts and (role := oc_stamp.role_row(facts.get("role"), remediation=bool(facts.get("remediation")))):
+    elif facts and (role := oc_stamp.role_row(facts.get("role"), remediation=bool(facts.get("remediation")),
+                                               family=oc_stamp.audit_family(facts.get("containers")))):
         row, row_by = role, "role"
     else:
         row = None

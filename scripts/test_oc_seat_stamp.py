@@ -149,6 +149,42 @@ def test_an_auditor_or_recon_role_has_no_default_and_remediation_is_a_chain_repa
     assert start_path(runtime, "dispatch")[1]["row"] == "IMPL.repair_chain"
 
 
+CHAIN = "# Programs\n## [ap:PROG01] 📁 Program X\n### [ap:CHN001] 📁 Chain 3 · fixes\n• the socket\n"
+IMPL_AUDIT = "# Programs\n## 📁 Program X\n### 📁 Implementation U4\n#### 📁 Audit 1 · general\n• the socket\n"
+SPEC_AUDIT = "# Programs\n## 📁 Program X\n### 📁 Spec audit · U4\n• the socket\n"
+WAYPOINT = "# Programs\n## 📁 Program X\n### 📁 Waypoint 2\n• the socket\n"
+UNPLACED = "# Programs\n## 📁 Program X\n### 📁 Working notes\n• the socket\n"
+
+
+@pytest.mark.parametrize("path", ["dispatch", "dispatch-claude", "fork", "quick"])
+@pytest.mark.parametrize("role,ancestors,row", [
+    ("FINDINGS_AUDITOR", IMPL_AUDIT, "AUDIT_IMPL.findings"),
+    ("ADJUDICATOR", SPEC_AUDIT, "AUDIT_SPEC.adjudicator"),
+    ("FINDINGS_AUDITOR", CHAIN, "AUDIT_REMED.findings"),
+    ("FOCUSED_AUDITOR", CHAIN, "AUDIT_REMED.focused"),
+    ("CLOSURE_AUDITOR", UNPLACED, "AUDIT_IMPL.closure"),          # the role word fixes the family
+    ("GENERAL_AUDITOR", WAYPOINT, "AUDIT_WAVE"),                  # no .single in a wave: the family alone
+    ("FINDINGS_AUDITOR", UNPLACED, None),                         # unknown family: no row, no warning
+    ("SUPPORT", UNPLACED, "SURVEY.support"),
+    ("RECON", UNPLACED, "RECON_FALLBACK"),
+])
+def test_auditors_support_and_recon_take_their_row_from_the_same_read(runtime, capsys, path, role, ancestors, row):
+    runtime["note"], runtime["ancestors"] = f"dispatch:\n  role: {role}\n", ancestors
+    _, written = start_path(runtime, path)
+    assert written.get("row") == row and written.get("row_by") == ("role" if row else None)
+    assert "launch stamp" not in capsys.readouterr().out
+    runtime["stamps"].clear()
+    _, written = start_path(runtime, path, row="MEASURE_HELPER")               # --row still overrides everything
+    assert (written["row"], written["row_by"]) == ("MEASURE_HELPER", "override")
+
+
+def test_a_failed_ancestry_read_gives_no_row_and_the_launch_goes_ahead(runtime, monkeypatch, capsys):
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (_ for _ in ()).throw(TimeoutError("slow")))
+    _, written = start_path(runtime, "dispatch")
+    assert written["row"] is None and written["launcher"] == "oc_seat.dispatch"
+    assert "launch stamp" not in capsys.readouterr().out          # only the title's own existing lookup line
+
+
 def test_a_fork_overwrites_every_key_of_its_bases_stamp(runtime):
     runtime["name"], runtime["note"] = "Some task", ""
     _, written = start_path(runtime, "fork", program=None)

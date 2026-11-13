@@ -79,9 +79,45 @@ def test_role_row():
     assert S.role_row("SPEC AUTHOR") == "SPEC_AUTHOR.write"
     assert S.role_row("spec_author") == "SPEC_AUTHOR.write"
     assert S.role_row("PRE-PASS") == "PREPASS.base"
-    assert S.role_row("FINDINGS AUDITOR") is None
-    assert S.role_row("RECON") is None
+    assert S.role_row("FINDINGS AUDITOR") is None                     # an auditor with no known container
+    assert S.role_row("RECON") == "RECON_FALLBACK" and S.role_row("SUPPORT") == "SURVEY.support"
     assert S.role_row(None) is None
+
+
+@pytest.mark.parametrize("containers,family", [
+    (["Program X", "Chain 3 · fixes", "Audit 1 · general"], "AUDIT_REMED"),      # a Chain's audits are remediation
+    (["Program X", "Waypoint 2"], "AUDIT_WAVE"),
+    (["Program X", "Integration audit · wave 3"], "AUDIT_WAVE"),
+    (["Program X", "Spec audit · U4"], "AUDIT_SPEC"),
+    (["Program X", "Spec-set audit"], "AUDIT_SPEC"),
+    (["Program X", "Consolidation · fidelity audit"], "AUDIT_CONSOL"),
+    (["Program X", "Implementation U4", "Audit 1 · general · wave"], "AUDIT_IMPL"),
+    (["Program X", "Working notes"], None), ([], None), (None, None),
+])
+def test_audit_family_from_containers(containers, family):
+    assert S.audit_family(containers) == family
+
+
+@pytest.mark.parametrize("role,family,row", [
+    ("FINDINGS AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.findings"),
+    ("FINDINGS_AUDITOR", "AUDIT_SPEC", "AUDIT_SPEC.findings"),
+    ("ADJUDICATOR", "AUDIT_REMED", "AUDIT_REMED.adjudicator"),
+    ("ADJUDICATOR", "AUDIT_WAVE", "AUDIT_WAVE"),                 # no such position there: the family alone
+    ("ADJUDICATOR", None, None),
+    ("FOCUSED AUDITOR", None, "AUDIT_REMED.focused"),           # the role fixes its family
+    ("FOCUSED AUDITOR", "AUDIT_IMPL", "AUDIT_REMED.focused"),
+    ("CLOSURE AUDITOR", None, "AUDIT_IMPL.closure"),
+    ("WHOLE UNIT AUDITOR", None, "AUDIT_IMPL.single"),
+    ("SPEC AUDITOR", None, "AUDIT_SPEC.single"),
+    ("STRICTNESS", None, "AUDIT_SPEC.strictness"),
+    ("CONSOLIDATION AUDITOR", None, "AUDIT_CONSOL.single"),
+    ("GENERAL AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.single"),     # any other auditor: its family's .single
+    ("GENERAL AUDITOR", "AUDIT_REMED", "AUDIT_REMED"),
+    ("GENERAL AUDITOR", None, None),
+    ("IMPLEMENTER", "AUDIT_IMPL", "IMPL.primary"),               # a container never changes a non-auditor's row
+])
+def test_role_row_for_auditors(role, family, row):
+    assert S.role_row(role, family=family) == row
 
 
 def test_launch_stamp_writes_every_key_and_no_warning_on_the_normal_case():

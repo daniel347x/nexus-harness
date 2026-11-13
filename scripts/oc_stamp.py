@@ -126,7 +126,7 @@ ROWS: dict[str, str] = {
 READER_ONLY_ROWS = {"UNCLEAR", "MANAGER.native_subagent"}
 
 # The role words a launch already computes for its title (oc_seat.title_role, lower case, spaces) → the default row.
-# Auditors (their family depends on the container), RECON and SUPPORT have none: a reader decides, or --row.
+# Auditors take their family from their container (AUDIT_ROLES, audit_family; Amendment 1), never from this table.
 ROLE_ROWS: dict[str, str] = {
     "implementer": "IMPL.primary",
     "spec author": "SPEC_AUTHOR.write",
@@ -139,6 +139,28 @@ ROLE_ROWS: dict[str, str] = {
     "prose worker": "PROSE.prose",
     "documentation maintainer": "PROSE.docs",
     "pre pass": "PREPASS.base",
+    "support": "SURVEY.support",          # Amendment 1, item 3
+    "recon": "RECON_FALLBACK",            # the launch's intent; a later reading may place it in its real row
+}
+
+# Amendment 1, item 1: an auditor's family from its socket's container (any ancestor, in this priority order), its
+# position from its role word. A role that names its family itself wins over the container.
+AUDIT_CONTAINERS = (
+    (re.compile(r"^chain\b", re.I), "AUDIT_REMED"),
+    (re.compile(r"^waypoint\b|\bintegration\s+audit\b", re.I), "AUDIT_WAVE"),
+    (re.compile(r"^spec(?:-set)?\s+audit\b", re.I), "AUDIT_SPEC"),
+    (re.compile(r"\b(?:fidelity|consolidation)\s+audit\b", re.I), "AUDIT_CONSOL"),
+    (re.compile(r"^audit\b", re.I), "AUDIT_IMPL"),
+)
+AUDIT_ROLES: dict[str, tuple[str | None, str]] = {
+    "findings auditor": (None, "findings"),
+    "adjudicator": (None, "adjudicator"),
+    "focused auditor": ("AUDIT_REMED", "focused"),
+    "closure auditor": ("AUDIT_IMPL", "closure"),
+    "whole unit auditor": ("AUDIT_IMPL", "single"),
+    "spec auditor": ("AUDIT_SPEC", "single"),
+    "strictness": ("AUDIT_SPEC", "strictness"),
+    "consolidation auditor": ("AUDIT_CONSOL", "single"),
 }
 
 LAUNCHERS: tuple[str, ...] = (
@@ -249,12 +271,35 @@ def _check_leg(value, warnings, *, default=None):
     return value
 
 
-def role_row(role, *, remediation: bool = False) -> str | None:
-    """The default row for a seat's role word (`IMPLEMENTER`, `spec author`, `PRE-PASS` …) through ROLE_ROWS, or None.
-    A remediation implementer is IMPL.repair_chain."""
+def audit_family(containers) -> str | None:
+    """The audit family of a socket's ancestor containers (their names, decoration stripped; Amendment 1): the first
+    AUDIT_CONTAINERS pattern any of them matches, in that priority order (a Chain's audits are remediation audits), or
+    None when no container places it."""
+    names = [re.sub(r"^\W+", "", str(name)).strip() for name in (containers or ()) if isinstance(name, str)]
+    for pattern, family in AUDIT_CONTAINERS:
+        if any(pattern.search(name) for name in names):
+            return family
+    return None
+
+
+# @beacon[
+#   id=oc-stamp@role_row,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The default row for a seat's declared role word: ROLE_ROWS (implementer, spec author, … SUPPORT → SURVEY.support, RECON → RECON_FALLBACK; a remediation implementer IMPL.repair_chain), and an auditor's row from its container's family (audit_family) and its role's position (AUDIT_ROLES; any other auditor .single); the family alone where the position has no code, None where the family is unknown.,
+# ]
+def role_row(role, *, remediation: bool = False, family: str | None = None) -> str | None:
+    """The default row for a seat's role word (`IMPLEMENTER`, `spec author`, `PRE-PASS`, `FINDINGS AUDITOR` …), or
+    None. `family` is the audit family of the socket's container (audit_family), for auditors."""
     if not isinstance(role, str):
         return None
     key = re.sub(r"[\s_-]+", " ", role).strip().casefold()
+    if key in AUDIT_ROLES or "auditor" in key:
+        fixed, position = AUDIT_ROLES.get(key, (None, "single"))
+        family = fixed or family
+        if not family:
+            return None
+        return f"{family}.{position}" if f"{family}.{position}" in ROWS else family
     row = ROLE_ROWS.get(key)
     if row == "IMPL.primary" and remediation:
         return "IMPL.repair_chain"
