@@ -722,6 +722,90 @@ def compact_facts(backend, key, *, path=None, record=None, info=None, messages=N
         return None
 
 
+def _facts_row(key, facts):
+    raw = compact(facts, sort_keys=True).encode('utf-8')
+    return {'key': key, 'version': facts.get('v', 1), 'codec': 'zlib-json', 'body': zlib.compress(raw, 6),
+            'sha256': hashlib.sha256(raw).hexdigest()}
+
+
+# @beacon[
+#   id=opc-history@backfill_facts,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The one-off history facts --backfill: gives the compact copy to archived sessions that have none (archived before the facts table), from the live source while its witness still equals the stored one, else from its full original; never replaces a copy, never touches a row, body, the sweep or the trim gate. Short write transactions of a few sessions; each touched backup period is marked stale so the next export carries the copies.,
+# ]
+def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
+    """Add `facts` to rows without one; returns counts by source and the failures."""
+    sources = sources or Sources()
+    rows = con.execute('SELECT * FROM sessions s WHERE NOT EXISTS (SELECT 1 FROM facts f WHERE f.key=s.key) '
+                       'ORDER BY s.key').fetchall()[:limit]
+    report, pending, cached = Counter(), [], (None, {})
+    originals = {p.name: p for p in Path(settings.originals_dir).glob('*/*.tar.gz')} if settings.originals_dir else {}
+
+    def flush():
+        if not pending:
+            return
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            periods = set()
+            for row, facts in pending:
+                current = con.execute('SELECT witness, created_at FROM sessions WHERE key=?', (row['key'],)).fetchone()
+                if current is None or current['witness'] != row['witness']:
+                    report['changed_meanwhile'] += 1   # a recapture writes its own copy
+                    continue
+                inserted = con.execute(f"INSERT OR IGNORE INTO facts ({','.join(FACTS_COLUMNS)}) VALUES (?,?,?,?,?)",
+                                       tuple(_facts_row(row['key'], facts)[c] for c in FACTS_COLUMNS)).rowcount
+                report['written'] += inserted
+                if inserted:
+                    periods.add(period_for(current['created_at'], settings.export_grain))
+            stale = set(json.loads(meta_get(con, 'export_stale_periods') or '[]'))
+            if periods - stale:
+                meta_set(con, 'export_stale_periods', compact(sorted(stale | periods)))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        pending.clear()
+
+    import usage_db_turns
+    for row in rows:
+        key, facts = row['key'], None
+        backend, sid = key.split(':', 1)
+        try:
+            if backend == 'opencode':
+                try:
+                    info = sources.opencode_session(sid)
+                    messages = sources.opencode_messages(sid)
+                    if opencode_witness(info, messages) == row['witness']:
+                        facts, how = compact_facts('opencode', key, info=info, messages=messages, sources=sources), 'live'
+                except oc_client.OpenCodeError:
+                    pass
+            else:
+                transcript = sources.transcripts().get(key)
+                if transcript is not None and claude_transcript_witness(transcript.path) == row['witness']:
+                    record = json.loads(row['source_json']) if '/agent-' not in sid else None
+                    facts, how = compact_facts('claude', key, path=transcript.path, record=record, sources=sources), 'live'
+            if facts is None:
+                main = key.split('/agent-')[0].replace(':', '-') + '.tar.gz'
+                if main in originals:
+                    if cached[0] != main:
+                        cached = (main, usage_db_turns.original_facts(originals[main]))
+                    facts, how = cached[1].get(sid), 'original'
+            if facts is None:
+                report['no_source'] += 1
+                continue
+            facts.pop('warnings', None)
+            pending.append((row, facts))
+            report[how] += 1
+        except Exception as error:  # noqa: BLE001 - one session's copy never stops the rest
+            report['failed'] += 1
+            report.setdefault('failures', []).append({'key': key, 'reason': f'{type(error).__name__}: {error}'[:200]})
+        if len(pending) >= batch:
+            flush()
+    flush()
+    return dict(report)
+
+
 def program_for_opencode(info, by_id):
     row = opencode_row(info, by_id)
     if row is not None:
@@ -1408,7 +1492,7 @@ def _remember_export_periods(con, labels):
 #   id=opc-history@export_archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images include source-clock relocations and remembered periods now empty; each session's compact-copy facts follow it as a facts line. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit, never dropped; the header counts it as carried.,
+#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images (a period backfill_facts marked stale included) include source-clock relocations and remembered periods now empty; each session's compact-copy facts follow it as a facts line. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit, never dropped; the header counts it as carried.,
 # ]
 def export_archive(con, settings=None, *, month=None):
     """Publish complete periods, including seals and clock moves out of an old period."""
@@ -1441,6 +1525,7 @@ def export_archive(con, settings=None, *, month=None):
         return [line for _, line in sessions], [units[unit] for unit in sorted(wanted)]
     grain_sql = '%Y' if settings.export_grain == 'year' else '%Y-%m'
     period_sql = f"strftime('{grain_sql}',s.created_at / 1000.0,'unixepoch')"
+    stale = set(json.loads(meta_get(con, 'export_stale_periods') or '[]'))   # copies added since (backfill_facts)
     con.execute('BEGIN')
     try:
         periods = {row['period']: dict(row) for row in con.execute(f"""SELECT {period_sql} AS period, count(*) AS sessions,
@@ -1457,7 +1542,7 @@ def export_archive(con, settings=None, *, month=None):
             path = folder / f'session-history-{label}.jsonl.gz'
             old = export_header(path)
             if old and old['through'] >= period['through'] and (
-                    old.get('sessions'), old.get('units')) == (period['sessions'], period['units']):
+                    old.get('sessions'), old.get('units')) == (period['sessions'], period['units']) and label not in stale:
                 continue
             try:
                 emitted_units = {row[0] for row in con.execute(
@@ -1511,6 +1596,8 @@ def export_archive(con, settings=None, *, month=None):
         raise
     if exported:
         meta_set(con, 'last_export_at', now_ms())
+    if stale & {item['period'] for item in exported}:
+        meta_set(con, 'export_stale_periods', compact(sorted(stale - {item['period'] for item in exported})))
     return {'exported': exported, 'failures': failures}
 
 
@@ -3063,6 +3150,9 @@ def parser():
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
     trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
+    copies = verbs.add_parser('facts', help='one-off: the compact copy for sessions archived without one')
+    copies.add_argument('--backfill', action='store_true', required=True)
+    copies.add_argument('--limit', type=int, help='at most this many sessions in this run')
     seals = verbs.add_parser('seals', help='one-time pre-ledger seal index backfill (Workflowy reads only)')
     seals.add_argument('--backfill', action='store_true', required=True)
     return cli
@@ -3106,7 +3196,7 @@ def main(argv=None):
         _print_restore(result)
         return int(bool(result['exports']['failures']) or any(
             item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
-    if args.verb in ('sweep', 'seals', 'export') or (args.verb == 'archive' and not args.dry_run):
+    if args.verb in ('sweep', 'seals', 'export', 'facts') or (args.verb == 'archive' and not args.dry_run):
         seed_missing(settings)  # a missing archive starts from its backups, never empty over them
     if args.verb in ('sweep', 'seals'):
         con = open_archive(settings.archive_path)
@@ -3133,6 +3223,15 @@ def main(argv=None):
         finally:
             if con:
                 con.close()
+    if args.verb == 'facts':
+        con = open_archive(settings.archive_path)
+        try:
+            result = backfill_facts(con, settings, limit=args.limit)
+            result['exports'] = export_archive(con, settings)
+            print(compact(result))
+            return int(bool(result.get('failed')) or bool(result['exports']['failures']))
+        finally:
+            con.close()
     if args.verb == 'export':
         con = open_archive(settings.archive_path)
         try:

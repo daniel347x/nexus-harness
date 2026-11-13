@@ -2604,3 +2604,47 @@ def test_a_failed_compact_copy_never_fails_the_archive(archive_env, monkeypatch)
     monkeypatch.setattr(usage_db_turns, 'claude_facts', lambda *a, **k: 1 / 0)
     report = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
     assert report['failed'] == 0 and facts_of(e.con, CC) is None and h.valid_turns(body(e.con, CC))
+
+
+def test_facts_backfill_gives_old_rows_their_copy_and_the_next_export_carries_it(archive_env):
+    e = archive_env
+    telemetry_transcript(e.path)
+    archive_and_export(e)
+    settings = h.oc_history_settings.load()
+    expected = {key: facts_of(e.con, key) for key in (CC, OC)}
+    gate = h.verified(CC, con=e.con, settings=settings, sources=e.sources)
+    e.con.execute('DELETE FROM facts')   # as archived before the facts table
+    assert h.export_archive(e.con, settings) == {'exported': [], 'failures': []}
+    report = h.backfill_facts(e.con, settings, sources=e.sources, batch=1)
+    assert (report['live'], report['written']) == (2, 2)
+    assert {key: facts_of(e.con, key) for key in (CC, OC)} == expected
+    assert json.loads(h.meta_get(e.con, 'export_stale_periods')) == ['2026-10']
+    exported = h.export_archive(e.con, settings)
+    assert len(exported['exported']) == 1 and json.loads(h.meta_get(e.con, 'export_stale_periods')) == []
+    lines = export_lines(h.export_path(settings, MS))
+    assert sorted(line['key'] for line in lines if line['type'] == 'facts') == sorted([CC, OC])
+    assert h.backfill_facts(e.con, settings, sources=e.sources) == {}   # idempotent: nothing left
+    assert h.verified(CC, con=e.con, settings=settings, sources=e.sources) == gate   # the trim gate never reads copies
+
+
+def test_facts_backfill_reads_the_full_original_when_the_live_source_changed(archive_env, monkeypatch):
+    import usage_db_turns
+    e = archive_env
+    telemetry_transcript(e.path)
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    settings = h.oc_history_settings.load()
+    copy = facts_of(e.con, CC)
+    e.con.execute('DELETE FROM facts')
+    with e.path.open('ab') as stream:   # the live transcript moved on: its witness no longer matches
+        stream.write(b'{"type":"user","uuid":"later","message":{"content":"more"}}\n')
+    folder = Path(settings.originals_dir) / '2026-10'
+    folder.mkdir(parents=True)
+    (folder / ('claude-cc-' + UUID + '.tar.gz')).write_bytes(b'')
+    reads = []
+    monkeypatch.setattr(usage_db_turns, 'original_facts',
+                        lambda path: reads.append(path.name) or {'cc-' + UUID: dict(copy)})
+    e.sources.infos[0]['time']['updated'] += 1   # OpenCode moved on too, and has no original
+    report = h.backfill_facts(e.con, settings, sources=e.sources)
+    assert (report['original'], report['no_source'], report.get('live', 0)) == (1, 1, 0)
+    assert facts_of(e.con, CC) == copy and facts_of(e.con, OC) is None
+    assert reads == ['claude-cc-' + UUID + '.tar.gz']

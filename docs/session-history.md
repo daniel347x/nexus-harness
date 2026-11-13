@@ -89,6 +89,7 @@ bash scripts/oc.sh history verify --session opencode:ses_ID
 bash scripts/oc.sh history export --all
 bash scripts/oc.sh history export --month 2026-10
 bash scripts/oc.sh history seals --backfill
+bash scripts/oc.sh history facts --backfill [--limit N]   # once: the compact copy's facts for sessions archived without one
 bash scripts/oc.sh history status
 bash scripts/oc.sh history prune --dry-run
 # On Dan's word, the Manager may perform one trim run:
@@ -590,6 +591,9 @@ Each gzip UTF-8 JSON-lines image contains:
    them in the `facts` side table, written in the session's own transaction; `valid_turns`,
    `archive_version` and the trim gate do not read them, an older backup simply has none, and the usage
    ledger rebuilds its rows from them alone (`usage_db backfill`; docs/usage-db.md).
+   Sessions archived before the facts table get theirs from `history facts --backfill` (the live source while
+   its witness still matches, else the full original; never replacing a copy; a few sessions per write
+   transaction); each period it touches is marked stale (`export_stale_periods`) so the next export writes it.
 
 `through` is the newest `archived_at`/`pruned_at` among that period's sessions
 and units. Every writer run replaces any missing or older-through image as a
