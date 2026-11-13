@@ -117,13 +117,16 @@ def _clocks(requested_at, started_at, ttft_ms, first_output_at, stopped_at):
     ``message_start``'s arrival less the CLI's own ``ttft_ms`` (a retry after a
     broken stream sends no new ``requesting``). Tools run between calls, so the
     call's completion is its stream end. Anything inconsistent stays unknown.
+    The same start and stream end are kept as ``model_start`` / ``model_end``
+    (UTC seconds): ``calls.timestamp`` is the response's own clock, not its start.
     """
     start = (requested_at if _number(requested_at) else
              started_at - ttft_ms / 1000 if _number(started_at) and _number(ttft_ms) else None)
     if start is None or not _number(stopped_at) or stopped_at < start:
         return {}
     streamed = round((stopped_at - start) * 1000)
-    clocks = {"streamed_duration_ms": streamed, "duration_ms": streamed}
+    clocks = {"streamed_duration_ms": streamed, "duration_ms": streamed,
+              "model_start": start, "model_end": stopped_at}
     if _number(first_output_at) and start <= first_output_at <= stopped_at:
         clocks["first_output_ms"] = round((first_output_at - start) * 1000)
     return clocks
@@ -843,7 +846,7 @@ class _ClaudeIngest:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Streams finite native transcript snapshots from persisted byte offsets, merges provider-message counters and fork claims, retains current-generation account and launch-effort evidence without assigning it backwards to older generations, and fills first-output and stream clocks from the host's call-timing sidecar by provider message id.,
+#   comment=Streams finite native transcript snapshots from persisted byte offsets, merges provider-message counters and fork claims, retains current-generation account and launch-effort evidence without assigning it backwards to older generations, and fills first-output and stream clocks and each round trip's model start and end from the host's call-timing sidecar by provider message id.,
 # ]
 def ingest_claude(db, projects, records, since, until, timings=None):
     """Upsert native Claude responses in ``[since, until)`` and their sessions.

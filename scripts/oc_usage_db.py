@@ -12,6 +12,7 @@
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
     oc.sh usage_db phases                      # stamp phase and activity on every loaded call
+    oc.sh usage_db backfill                    # once: turns and tool calls of past sessions (minutes; run it in the background)
     oc.sh usage_db timers --install            # every-5-min sample, every-15-min build, daily backup
 
 Build, sample, backup and phases are quiet on success; --json prints the compact receipt.
@@ -52,7 +53,7 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Incrementally loads native OpenCode and deduplicated Claude responses (with the Claude host's call clocks) into the independent ledger, enriches GPT tiers, binds each credential-dependent call to the account its recorded credential bills, loads every provider refusal as an event row from the proxy log, the quota guard's journal and OpenCode's error parts, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
+#   comment=Incrementally loads native OpenCode and deduplicated Claude responses (with the Claude host's call clocks and each round trip's model start and end) into the independent ledger, copies launch stamps into sessions, rebuilds the turns and tool_calls of every session whose live source changed, enriches GPT tiers, binds each credential-dependent call to the account its recorded credential bills, loads every provider refusal as an event row from the proxy log, the quota guard's journal and OpenCode's error parts, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
 # ]
 def build(db, args, since, until):
     from claude_headless.call_timing import TIMING_DIR
@@ -60,6 +61,7 @@ def build(db, args, since, until):
     from usage_db_claude import ingest_claude
     from usage_db_phases import stamp_phases
     from usage_db_quota import import_history, sample
+    from usage_db_turns import ingest_turns
     started = time.time()
     receipt = {"since": since, "until": until, "program": args.program, "warnings": []}
     before = db.execute("SELECT count(*) FROM calls").fetchone()[0]
@@ -69,6 +71,11 @@ def build(db, args, since, until):
         receipt["claude"] = ingest_claude(db, args.projects_root, records, since, until,
                                           Path(args.host_db).parent / TIMING_DIR)
         receipt["classification"] = classify_sessions(db, source, records)
+        # Turns and tool calls of every session whose live source changed (usage_db_turns); never fatal.
+        try:
+            receipt["turns"] = ingest_turns(db, source, records, args.projects_root, args.host_db, since, until)
+        except Exception as error:  # noqa: BLE001 - the calls above are the ledger's core; these rows wait a build
+            receipt["turns"] = {"failure": f"{type(error).__name__}: {error}"[:300]}
     receipt["tap"] = ingest_tap(db, args.tap, since, until)
     # OpenAI/xAI/Go/OpenRouter bill whichever credential was active at the request: only the
     # billing-identity hook's own record of that step names it. Never infer an account from now.
@@ -251,7 +258,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, sample, report, pace, speed report, agent/seat/context-band rates (--json the solver list; --json --detail the whole report with seat hours, for allocator pools), phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build, one-time turns backfill, sample, report, pace, speed report, agent/seat/context-band rates (--json the solver list; --json --detail the whole report with seat hours, for allocator pools), phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -261,7 +268,7 @@ def main(argv=None):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
-    for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed"):
+    for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -281,10 +288,15 @@ def main(argv=None):
         if name == "phases":
             command.add_argument("--since", help="duration or inclusive ISO timestamp; omit to stamp every loaded call")
             command.add_argument("--until", help="exclusive ISO timestamp with timezone; default no upper bound")
-        if name == "build":
+        if name in ("build", "backfill"):
             command.add_argument("--opencode-db", type=Path, default=OC_DB)
             command.add_argument("--host-db", type=Path, default=HOST_DB)
             command.add_argument("--projects-root", type=Path, default=Path.home() / ".claude/projects")
+        if name == "backfill":
+            command.add_argument("--originals", type=Path, help="full originals folder; default History's originals_dir")
+            command.add_argument("--archive", type=Path, help="History archive; default History's archive_path")
+            command.add_argument("--no-history", action="store_true", help="skip the full originals and History")
+        if name == "build":
             command.add_argument("--tap", type=Path, default=TAP)
             command.add_argument("--billing", type=Path, default=BILLING,
                                  help="billing-identity day files (the plugin's per-request credential records)")
@@ -334,6 +346,26 @@ def main(argv=None):
                 if since is not None and until is not None and since >= until:
                     parser.error("--since must precede --until")
                 result = stamp_phases(db, since, until)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                return 0
+            if args.command == "backfill":
+                from oc_claude_usage import read_host
+                from usage_db_turns import backfill_turns
+                originals = archive = None
+                if not args.no_history:
+                    from oc_history_settings import load as history_settings
+                    settings = history_settings()
+                    originals = args.originals or Path(settings.originals_dir)
+                    archive = args.archive or Path(settings.archive_path)
+                records = read_host(args.host_db) if args.host_db.exists() else {}
+                source = open_source(args.opencode_db) if args.opencode_db.exists() else None
+                try:
+                    result = backfill_turns(db, source, records, args.projects_root, args.host_db,
+                                            originals_dir=originals, archive_path=archive)
+                finally:
+                    if source is not None:
+                        source.close()
                 if args.json:
                     print(json.dumps(result, indent=2))
                 return 0

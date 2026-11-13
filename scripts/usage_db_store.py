@@ -25,6 +25,7 @@ CALL_COLUMNS = {
     "glm_credits": "REAL", "glm_peak_credits": "REAL", "glm_offpeak_credits": "REAL",
     "api_proxy_usd": "REAL", "source_updated_at": "REAL",
     "phase": "TEXT", "phase_n": "INTEGER", "activity": "TEXT", "segment_id": "TEXT",
+    "model_start": "REAL", "model_end": "REAL",
 }
 SESSION_COLUMNS = {
     "id": "TEXT PRIMARY KEY", "backend": "TEXT", "program_root": "TEXT",
@@ -34,6 +35,8 @@ SESSION_COLUMNS = {
     "billing_account": "TEXT", "billing_epoch": "TEXT", "attribution": "TEXT",
     "title": "TEXT", "metadata": "TEXT", "registry_row": "TEXT", "role_evidence": "TEXT",
     "loaded_context": "INTEGER", "act_kind": "TEXT", "phase_flag": "TEXT",
+    "stamp_v": "INTEGER", "stamp_row": "TEXT", "stamp_row_by": "TEXT", "stamp_launcher": "TEXT",
+    "stamp_program": "TEXT", "stamp_socket": "TEXT",
 }
 REFUSAL_COLUMNS = {
     "id": "TEXT PRIMARY KEY", "timestamp": "REAL NOT NULL", "provider": "TEXT", "account": "TEXT",
@@ -42,13 +45,27 @@ REFUSAL_COLUMNS = {
     "retry_wait_s": "REAL", "seat_failed": "INTEGER", "source": "TEXT", "reason": "TEXT",
     "detail": "TEXT",
 }
+# Per-turn and per-tool-call rows (usage_db_turns): one row per input a session received and per tool call it made.
+TURN_TABLE_SQL = (
+    """CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at REAL NOT NULL,
+        input_id TEXT, kind TEXT NOT NULL, kind_source TEXT NOT NULL, sender TEXT, sender_kind TEXT,
+        absorbed TEXT NOT NULL, leg INTEGER, leg_source TEXT, leg_check TEXT, stamp_row TEXT, source TEXT)""",
+    "CREATE INDEX IF NOT EXISTS turns_session_time ON turns(session_id, at)",
+    """CREATE TABLE IF NOT EXISTS tool_calls (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, call_id TEXT NOT NULL,
+        call_row TEXT, tool TEXT NOT NULL, input TEXT, started_at REAL, ended_at REAL, background INTEGER,
+        run_id TEXT, notice_at REAL, class TEXT, class_rules TEXT, edited_paths TEXT, exit_status TEXT,
+        exit_code INTEGER, source TEXT)""",
+    "CREATE INDEX IF NOT EXISTS tool_calls_session_time ON tool_calls(session_id, started_at)",
+    """CREATE TABLE IF NOT EXISTS turns_ingest_state (session_id TEXT PRIMARY KEY, source TEXT NOT NULL,
+        signature TEXT, built_at REAL, turns INTEGER, tool_calls INTEGER)""",
+)
 
 
 # @beacon[
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Opens only the independent usage ledger, adds any missing call, session and refusal columns including phase and activity, and rebuilds the query views without touching source databases.,
+#   comment=Opens only the independent usage ledger, adds any missing call, session and refusal columns (phase and activity, model start and end, the launch stamp) and the turns and tool_calls tables, and rebuilds the query views without touching source databases.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -89,6 +106,8 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp);
         CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp);
     """)
+    for statement in TURN_TABLE_SQL:
+        db.execute(statement)
     _ensure_columns(db)
     db.execute("DROP VIEW IF EXISTS call_details")
     db.execute("""

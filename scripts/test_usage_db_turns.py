@@ -1,0 +1,357 @@
+"""The ledger's turns and tool_calls (usage_db_turns): kinds from stamps, receipts, the runtime and wording; the leg
+agreement rule; tool-call intervals, background runs and their notices; tt0.4 classes; unknown values stored and
+counted; incremental ingest; sessions.stamp_* and calls.model_start / model_end."""
+from datetime import datetime, timezone
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import usage_db_turns as T  # noqa: E402
+from usage_db_store import connect  # noqa: E402
+
+S0 = 1_794_000_000.0
+NATIVE = "33333333-3333-4333-8333-333333333333"
+SID = "cc-" + NATIVE
+
+
+def iso(at):
+    return datetime.fromtimestamp(S0 + at, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def user(at, text, uuid, **extra):
+    return {"type": "user", "timestamp": iso(at), "uuid": uuid, "message": {"role": "user", "content": text}, **extra}
+
+
+def assistant(at, mid, tools=(), stop="tool_use"):
+    content = [{"type": "tool_use", "id": tid, "name": name, "input": inp} for tid, name, inp in tools]
+    return {"type": "assistant", "timestamp": iso(at), "uuid": mid + "-u",
+            "message": {"id": mid, "model": "claude-opus-5-5", "stop_reason": stop, "content": content}}
+
+
+def result(at, tid, text="ok", error=False, **extra):
+    return {"type": "user", "timestamp": iso(at), "uuid": f"r-{tid}-{at}",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text,
+                                                     "is_error": error}]}, **extra}
+
+
+def queued(at, text, uuid, source, mode=None):
+    attachment = {"type": "queued_command", "prompt": text, "source_uuid": source}
+    if mode:
+        attachment.update(commandMode=mode, origin={"kind": mode})
+    return {"type": "attachment", "timestamp": iso(at), "uuid": uuid, "attachment": attachment}
+
+
+def lines(*records):
+    return [json.dumps(r).encode() + b"\n" for r in records]
+
+
+class FakeStamp:
+    """oc_stamp's reader contract (§3): flat stamp dicts, warnings for unknown values, never raising."""
+    KINDS = ("launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota", "human", "notice")
+
+    @staticmethod
+    def read_send_stamp(source):
+        stamp = source.get("stamp") if "stamp" in source else (source.get("metadata") or {}).get("stamp")
+        if not isinstance(stamp, dict) or "kind" not in stamp:
+            return None
+        return {"v": stamp.get("v"), "kind": stamp["kind"], "sender": stamp.get("sender"),
+                "sender_kind": stamp.get("sender_kind"), "leg": stamp.get("leg"), "socket": stamp.get("socket"),
+                "row": stamp.get("row"), "warnings": [] if stamp["kind"] in FakeStamp.KINDS else ["unknown kind"]}
+
+    @staticmethod
+    def read_launch_stamp(source):
+        labels = source.get("labels") if isinstance(source.get("labels"), dict) else source.get("metadata", source)
+        if not isinstance(labels, dict) or "stamp_v" not in labels:
+            return None
+        return {"v": labels["stamp_v"], **{k: labels.get(k) for k in ("row", "row_by", "leg", "socket", "launcher",
+                                                                      "program")}, "warnings": []}
+
+    @staticmethod
+    def check_kind(kind):
+        return (kind, None) if kind in FakeStamp.KINDS else (kind, f"unknown kind {kind!r}")
+
+
+def stamped(kind, **extra):
+    return {"stamp": {"v": 1, "kind": kind, "sender": "cc-sender", "sender_kind": "conductor", **extra}}
+
+
+class Kinds(unittest.TestCase):
+    def facts(self, records, receipts=None, record=None):
+        with mock.patch.object(T, "oc_stamp", FakeStamp):
+            return T.claude_facts(lines(*records), SID, record or {}, receipts)
+
+    def test_wording_draws_every_kind_for_an_unstamped_session(self):
+        texts = ["You are a QUICK WORKER (session x). Read it.", "Conductor -003 of [ap:ABCDEF] writes: carry on",
+                 "Manager-Session-285 rules: stop here", "Question from worker on [ap:ABCDEF] (not Dan). Which?",
+                 "Dan's question (relayed by Manager-Session-285). Why?",
+                 "continue\nThe previous native turn ended or its process exited.", "something else"]
+        recs = []
+        for n, text in enumerate(texts):
+            recs += [user(n * 10, text, f"u{n}"), assistant(n * 10 + 1, f"m{n}", stop="end_turn")]
+        rows = self.facts(recs)["turns"]
+        self.assertEqual([(r["kind"], r["kind_source"]) for r in rows],
+                         [("launch", "wording"), ("steer", "wording"), ("relay", "wording"), ("question", "wording"),
+                          ("relay", "wording"), ("recovery", "wording"), ("unknown", "wording")])
+        self.assertEqual((rows[1]["sender"], rows[1]["sender_kind"]), ("Conductor -003 of [ap:ABCDEF]", "conductor"))
+        self.assertEqual([r["absorbed"] for r in rows[:2]], ["first", "after-turn"])
+
+    def test_a_manager_conversation_s_plain_input_is_human_and_unknowns_are_counted(self):
+        recs = [user(0, "hello", "a"), assistant(1, "m1", stop="end_turn"), user(5, "next thing", "b")]
+        manager = self.facts(recs, record={"role": "Manager"})
+        self.assertEqual(manager["turns"][1]["kind"], "human")
+        worker = self.facts(recs)
+        self.assertEqual(worker["turns"][1]["kind"], "unknown")
+        self.assertEqual(worker["warnings"]["unknown_kind"], 1)
+
+    def test_stamps_win_over_wording_and_receipt_facts_over_wording(self):
+        recs = [user(0, "Conductor -003 of [ap:ABCDEF] writes: go", "a"), assistant(1, "m1", stop="end_turn"),
+                user(5, "Dan rules: no", "b"), assistant(6, "m2", stop="end_turn"),
+                user(9, "continue", "c")]
+        receipts = {"a": stamped("launch", leg=1, row="IMPL.primary"), "b": stamped("steer"),
+                    "c": {"recovery_id": "r1"}}
+        rows = self.facts(recs, receipts)["turns"]
+        self.assertEqual([(r["kind"], r["kind_source"]) for r in rows],
+                         [("launch", "stamp"), ("steer", "stamp"), ("recovery", "receipt")])
+        self.assertEqual(rows[0]["stamp_row"], "IMPL.primary")
+        self.assertEqual((rows[1]["sender"], rows[1]["sender_kind"]), ("cc-sender", "conductor"))
+
+    def test_an_unknown_stamped_kind_is_stored_as_given_and_counted(self):
+        facts = self.facts([user(0, "x", "a")], {"a": stamped("wave")})
+        self.assertEqual(facts["turns"][0]["kind"], "wave")
+        self.assertEqual(facts["warnings"]["unknown_kind"], 1)
+
+    def test_task_notifications_are_runtime_notices_mid_turn_and_after_turn(self):
+        note = "<task-notification>\n<task-id>bx</task-id>\n<tool-use-id>t1</tool-use-id>\n<status>completed</status>"
+        recs = [user(0, "go", "a"), assistant(1, "m1", [("t1", "Bash", {"command": "pytest -q", "run_in_background": True})]),
+                result(2, "t1", "Command running in background with ID: bx.", toolUseResult={"backgroundTaskId": "bx"}),
+                queued(3, note, "q1", "src1", mode="task-notification"),
+                user(9, note, "n2", origin={"kind": "task-notification"})]
+        rows = self.facts(recs)["turns"]
+        self.assertEqual([(r["kind"], r["kind_source"], r["absorbed"]) for r in rows[1:]],
+                         [("notice", "runtime", "mid-turn"), ("notice", "runtime", "after-turn")])
+        self.assertEqual(rows[1]["input_id"], "src1")
+
+
+class Legs(unittest.TestCase):
+    def facts(self, records, receipts=None):
+        with mock.patch.object(T, "oc_stamp", FakeStamp):
+            return T.claude_facts(lines(*records), SID, {}, receipts)
+
+    def test_unstamped_legs_are_segment_bounds_exactly(self):
+        recs = [user(0, "You are a QUICK WORKER (session x)", "a"), assistant(1, "m1", stop="end_turn"),
+                user(5, "Conductor -003 of [ap:ABCDEF] writes: hi", "b"), assistant(6, "m2", stop="end_turn"),
+                user(9, "FOLLOW-UP from your conductor (session x): leg two", "c"), assistant(10, "m3", stop="end_turn")]
+        rows = self.facts(recs)["turns"]
+        self.assertEqual([r["leg"] for r in rows], [1, 1, 2])
+        self.assertEqual([r["leg_source"] for r in rows], ["wording"] * 3)
+        self.assertEqual([r["leg_check"] for r in rows], [None, None, None])
+        self.assertEqual(rows[2]["kind"], "follow-up")
+
+    def test_the_agreement_rule_flags_each_side_and_keeps_both_starts(self):
+        recs = [user(0, "You are a QUICK WORKER", "a"), assistant(1, "m1", stop="end_turn"),
+                user(5, "FOLLOW-UP from your conductor: leg two", "b"), assistant(6, "m2", stop="end_turn"),
+                user(9, "the next job, read your socket", "c"), assistant(10, "m3", stop="end_turn"),
+                user(14, "Conductor -003 of [ap:ABCDEF] writes: this is a new job", "d"), assistant(15, "m4", stop="end_turn")]
+        receipts = {"a": stamped("launch", leg=1), "b": stamped("follow-up", leg=2), "c": stamped("follow-up", leg=3),
+                    "d": stamped("steer")}
+        facts = self.facts(recs, receipts)
+        rows = facts["turns"]
+        self.assertEqual([r["leg"] for r in rows], [1, 2, 3, 4])
+        self.assertEqual([r["leg_check"] for r in rows], ["agree", "agree", "stamp-only", "wording-only"])
+        self.assertEqual([r["leg_source"] for r in rows], ["both", "both", "stamp", "wording"])
+        self.assertEqual(rows[3]["kind"], "steer")   # a steer is never relabelled a follow-up
+        self.assertEqual((facts["warnings"]["leg_stamp_only"], facts["warnings"]["leg_wording_only"]), (1, 1))
+
+    def test_a_fork_drops_its_copied_base_history(self):
+        recs = [user(0, "base prompt", "a"), assistant(1, "m0", [("t0", "Read", {"file_path": "/x"})]),
+                result(2, "t0"), user(5, f"You are a FORK (session {SID}) of cc-{NATIVE[:-1]}4. Go.", "b"),
+                assistant(6, "m1", [("t1", "Read", {"file_path": "/y"})]), result(7, "t1")]
+        facts = self.facts(recs)
+        self.assertEqual([r["input_id"] for r in facts["turns"]], ["b"])
+        self.assertEqual([c["call_id"] for c in facts["tool_calls"]], ["t1"])
+        self.assertEqual(facts["turns"][0]["kind"], "launch")
+
+
+class ToolCalls(unittest.TestCase):
+    def test_claude_intervals_background_runs_notices_and_exits(self):
+        note = ("<task-notification>\n<task-id>bx</task-id>\n<tool-use-id>t2</tool-use-id>\n<status>completed</status>\n"
+                "<summary>Background command \"tests\" completed (exit code 3)</summary>\n</task-notification>")
+        recs = [user(0, "go", "a"),
+                assistant(1, "m1", [("t1", "Edit", {"file_path": "/r/a.py", "old_string": "x", "new_string": "y"}),
+                                    ("t2", "Bash", {"command": "cd /r && pytest -q", "run_in_background": True})]),
+                result(2, "t1"), result(3, "t2", "Command running in background with ID: bx.",
+                                        toolUseResult={"backgroundTaskId": "bx"}),
+                assistant(4, "m2", [("t3", "Bash", {"command": "false"})]), result(6, "t3", "Exit code 1\n", error=True),
+                queued(30, note, "q", "s", mode="task-notification")]
+        calls = {c["call_id"]: c for c in T.claude_facts(lines(*recs), SID)["tool_calls"]}
+        edit, bg, failed = calls["t1"], calls["t2"], calls["t3"]
+        self.assertEqual((edit["started_at"], edit["ended_at"]), (int((S0 + 1) * 1000), int((S0 + 2) * 1000)))
+        self.assertEqual(json.loads(edit["edited_paths"]), ["/r/a.py"])
+        self.assertEqual((edit["call_row"], edit["exit_status"], edit["background"]), ("claude:m1", "ok", 0))
+        self.assertEqual((bg["background"], bg["run_id"], bg["notice_at"]), (1, "bx", int((S0 + 30) * 1000)))
+        self.assertEqual((bg["exit_status"], bg["exit_code"], bg["class"], bg["class_rules"]), ("error", 3, "tests", "tt0.4"))
+        self.assertEqual(json.loads(bg["input"])["command"], "cd /r && pytest -q")
+        self.assertEqual((failed["exit_status"], failed["exit_code"]), ("error", 1))
+
+    def test_opencode_tool_clocks_background_shell_and_synthetic_notice(self):
+        t0 = int(S0 * 1000)
+        messages = [
+            {"id": "msg_1", "type": "user", "time": {"created": t0}, "text": "You are a QUICK WORKER"},
+            {"id": "msg_2", "type": "assistant", "finish": "tool-calls",
+             "time": {"created": t0 + 10, "streamed": t0 + 500, "completed": t0 + 900},
+             "content": [{"type": "tool", "id": "call_a", "name": "edit",
+                          "state": {"status": "completed", "input": {"filePath": "/r/b.py"},
+                                    "time": {"created": t0 + 400, "ran": t0 + 450, "completed": t0 + 800}}},
+                         {"type": "tool", "id": "call_b", "name": "shell",
+                          "state": {"status": "completed", "input": {"command": "pytest -q", "background": True},
+                                    "metadata": {"shellID": "sh_1"}, "time": None}}]},
+            {"id": "msg_3", "type": "synthetic", "time": {"created": t0 + 60_000},
+             "metadata": {"source": "shell", "shellID": "sh_1", "state": "completed", "exit": 0},
+             "text": '<shell id="sh_1" state="completed" command="pytest -q">'},
+            {"id": "msg_4", "type": "idle", "time": {"created": t0 + 61_000}, "outcome": "succeeded"},
+            {"id": "msg_5", "type": "user", "time": {"created": t0 + 70_000}, "text": "FOLLOW-UP from your conductor"},
+        ]
+        facts = T.opencode_facts("ses_x", {"metadata": {}, "time": {"created": t0}}, messages)
+        calls = {c["call_id"]: c for c in facts["tool_calls"]}
+        self.assertEqual((calls["call_a"]["started_at"], calls["call_a"]["ended_at"]), (t0 + 450, t0 + 800))
+        self.assertEqual(calls["call_a"]["edited_paths"], json.dumps(["/r/b.py"]))
+        bg = calls["call_b"]
+        self.assertEqual((bg["background"], bg["run_id"], bg["notice_at"], bg["exit_code"], bg["exit_status"]),
+                         (1, "sh_1", t0 + 60_000, 0, "ok"))
+        self.assertEqual((bg["started_at"], bg["ended_at"]), (t0 + 500, t0 + 900))
+        rows = facts["turns"]
+        self.assertEqual([(r["kind"], r["absorbed"], r["leg"]) for r in rows],
+                         [("launch", "first", 1), ("notice", "mid-turn", 1), ("follow-up", "after-turn", 2)])
+
+    def test_tt04_classes_strip_wrappers_and_keep_tt03_first(self):
+        classify = T.tool_classes().classify
+        self.assertEqual(classify("Bash", "bash /x/oc_seat.sh wait cc-1 --max 540"), "waiting")
+        self.assertEqual(classify("Bash", "cd /r && python3 -m pytest scripts/test_x.py -q"), "tests")
+        self.assertEqual(classify("Bash", "OMP_NUM_THREADS=1 taskset -c 1 python3 score_run.py"), "replays_experiments")
+        self.assertEqual(classify("Bash", "cd /r && git push origin main"), "builds_deploys")
+        self.assertEqual(classify("Bash", "ls -la"), "other")
+        self.assertEqual(classify("Agent", "{}"), "waiting")
+        self.assertEqual(classify("Read", "pytest"), "other")
+
+    def test_a_long_non_command_string_is_cut_in_the_middle_and_a_command_never(self):
+        command = "echo " + "x" * 20_000
+        kept = json.loads(T.capped({"command": command, "content": "y" * 20_000}))
+        self.assertEqual(kept["command"], command)
+        self.assertLess(len(kept["content"]), 9_000)
+        self.assertIn("chars cut", kept["content"])
+
+
+class Ledger(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = connect(self.root / "ledger.sqlite")
+        self.projects = self.root / "projects" / "slug"
+        self.projects.mkdir(parents=True)
+        self.path = self.projects / f"{NATIVE}.jsonl"
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def write(self, *records, mode="ab"):
+        with self.path.open(mode) as stream:
+            stream.writelines(lines(*records))
+
+    def ingest(self, since=S0 - 60):
+        return T.ingest_turns(self.db, None, {}, self.root / "projects", None, since, S0 + 3600)
+
+    def test_rows_are_written_once_and_rebuilt_only_when_the_source_changes(self):
+        self.write(user(0, "go", "a"), assistant(1, "m1", [("t1", "Bash", {"command": "ls"})]), result(2, "t1"))
+        first = self.ingest()
+        self.assertEqual((first["claude_sessions"], first["turns"], first["tool_calls"]), (1, 1, 1))
+        self.assertEqual(self.ingest(), {})
+        self.write(user(10, "FOLLOW-UP from your conductor", "b"))
+        again = self.ingest()
+        self.assertEqual((again["claude_sessions"], again["turns"]), (1, 2))
+        rows = self.db.execute("SELECT id, kind, leg, source FROM turns ORDER BY at").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(f"{SID}:a", "launch", 1, "live"), (f"{SID}:b", "follow-up", 2, "live")])
+        call = self.db.execute("SELECT id, call_row, started_at, ended_at, class FROM tool_calls").fetchone()
+        self.assertEqual(tuple(call), (f"{SID}:t1", "claude:m1", S0 + 1, S0 + 2, "other"))
+
+    def test_a_never_seen_source_older_than_the_window_waits_for_the_backfill(self):
+        self.write(user(0, "go", "a"))
+        self.assertEqual(self.ingest(since=S0 + 10 * 86400), {})
+        self.assertEqual(T.ingest_turns(self.db, None, {}, self.root / "projects", None, 0, S0 + 3600,
+                                        everything=True)["turns"], 1)
+
+    def test_a_damaged_transcript_line_is_skipped_and_the_build_continues(self):
+        self.write(user(0, "go", "a"))
+        with self.path.open("ab") as stream:
+            stream.write(b"{not json\n")
+        self.write(user(5, "FOLLOW-UP from your conductor", "b"))
+        self.assertEqual(self.ingest()["turns"], 2)
+
+    def test_an_old_ledger_gains_the_new_tables_and_columns_and_keeps_its_rows(self):
+        path = self.root / "old.sqlite"
+        from usage_db_store import CALL_COLUMNS, SESSION_COLUMNS
+        old = sqlite3.connect(path)
+        for table, columns in (("calls", CALL_COLUMNS), ("sessions", SESSION_COLUMNS)):
+            kept = {k: v for k, v in columns.items() if k not in ("model_start", "model_end") and not k.startswith("stamp_")}
+            old.execute(f"CREATE TABLE {table} (" + ",".join(f"{k} {v}" for k, v in kept.items()) + ")")
+        old.execute("INSERT INTO calls(id, session_id, timestamp) VALUES ('claude:x', 'cc-x', 1.0)")
+        old.commit()
+        old.close()
+        db = connect(path)
+        try:
+            self.assertEqual(tuple(db.execute("SELECT id, model_start, model_end FROM calls").fetchone()), ("claude:x", None, None))
+            have = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+            self.assertTrue({"stamp_v", "stamp_row", "stamp_row_by", "stamp_launcher", "stamp_program", "stamp_socket"} <= have)
+            self.assertEqual(db.execute("SELECT count(*) FROM turns").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM tool_calls").fetchone()[0], 0)
+        finally:
+            db.close()
+
+    def test_past_model_clocks_are_filled_from_what_the_ledger_holds(self):
+        self.db.execute("INSERT INTO calls(id, session_id, timestamp, source, streamed_duration_ms, duration_ms) "
+                        "VALUES ('opencode:a', 'ses_a', 100.0, 'opencode', 2500, 4000)")
+        self.db.execute("INSERT INTO calls(id, session_id, timestamp, source) VALUES ('claude:m', 'cc-a', 105.0, 'claude')")
+        self.db.execute("CREATE TABLE IF NOT EXISTS claude_ingest_timings (mid TEXT PRIMARY KEY, sid TEXT, generation INTEGER,"
+                        " requested_at REAL, started_at REAL, ttft_ms REAL, first_output_at REAL, stopped_at REAL,"
+                        " applied INTEGER NOT NULL DEFAULT 0)")
+        self.db.execute("INSERT INTO claude_ingest_timings VALUES ('m', 'a', 1, 100.0, 101.0, NULL, 101.5, 107.0, 1)")
+        self.assertEqual(T.fill_model_clocks(self.db), 2)
+        rows = dict(self.db.execute("SELECT id, model_start || '-' || model_end FROM calls").fetchall())
+        self.assertEqual(rows, {"opencode:a": "100.0-102.5", "claude:m": "100.0-107.0"})
+
+
+class Stamps(unittest.TestCase):
+    def test_classify_sessions_copies_launch_stamps_from_labels_and_metadata(self):
+        from usage_db_sources import classify_sessions
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = connect(Path(tmp.name) / "ledger.sqlite")
+        self.addCleanup(db.close)
+        src = sqlite3.connect(":memory:")
+        src.row_factory = sqlite3.Row
+        src.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, title TEXT, agent TEXT, model TEXT, metadata TEXT,"
+                    " time_created INTEGER, time_updated INTEGER, fork_session_id TEXT, fork_boundary TEXT)")
+        md = {"quick": True, "socket": "[ap:SOCKET]", "stamp_v": 1, "row": "MGR_TOOL.boom", "row_by": "default",
+              "leg": 1, "socket_": None, "launcher": "oc_view.research", "program": None}
+        src.execute("INSERT INTO session_v2 VALUES ('ses_a', NULL, 't', 'quick-x', '{}', ?, 1, 2, NULL, NULL)",
+                    (json.dumps(md),))
+        record = {"execution_id": SID, "native_uuid": NATIVE, "role": "worker", "program": "[ap:PROG01]",
+                  "labels": {"title": "x", "stamp_v": 1, "row": "IMPL.primary", "row_by": "role",
+                             "launcher": "oc_seat.dispatch", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]", "leg": 1}}
+        with mock.patch.object(T, "oc_stamp", FakeStamp):
+            receipt = classify_sessions(db, src, {NATIVE: record})
+        self.assertEqual(receipt["stamped_sessions"], 2)
+        rows = {r[0]: tuple(r)[1:] for r in db.execute(
+            "SELECT id, stamp_v, stamp_row, stamp_row_by, stamp_launcher, stamp_program, stamp_socket FROM sessions")}
+        self.assertEqual(rows["ses_a"], (1, "MGR_TOOL.boom", "default", "oc_view.research", None, "[ap:SOCKET]"))
+        self.assertEqual(rows[SID], (1, "IMPL.primary", "role", "oc_seat.dispatch", "[ap:PROG01]", "[ap:SOCK01]"))
+
+
+if __name__ == "__main__":
+    unittest.main()

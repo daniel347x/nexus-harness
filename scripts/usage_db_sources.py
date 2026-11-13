@@ -127,21 +127,28 @@ def role(session, conductor=False, forked=False, forked_by=0):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; carries the host's pre_pass and seat_base labels, counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
+#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass and seat_base labels, counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
 # ]
 def classify_sessions(db, source, records):
+    from usage_db_turns import launch_stamp
     sessions = []
     forks = {}
+    stamps, warnings = {}, Counter()
     for row in source.execute("SELECT id,parent_id,title,agent,model,metadata,time_created,time_updated,fork_session_id,fork_boundary FROM session_v2"):
         md = decoded(row["metadata"], {}) or {}
         sessions.append({"id": row["id"], "parentID": row["parent_id"], "title": row["title"] or "",
                          "agent": row["agent"], "model": decoded(row["model"], {}), "metadata": md,
                          "time": {"created": row["time_created"], "updated": row["time_updated"]}})
         forks[row["id"]] = (row["fork_session_id"], row["fork_boundary"])
+        if isinstance(md, dict) and "stamp_v" in md:
+            stamps[row["id"]] = launch_stamp(md, warnings)
     for record in records.values():
         s = session_of(record)
         if s.get("id"):
             sessions.append(s)
+            # The launch stamp is in the record's labels, which session_of's projection drops.
+            if "stamp_v" in (record.get("labels") or {}):
+                stamps[s["id"]] = launch_stamp(record, warnings)
             labels = record.get("labels") or {}
             # The shared view projection drops these two labels; the role ladder needs them.
             for key in ("pre_pass", "seat_base"):
@@ -193,15 +200,29 @@ def classify_sessions(db, source, records):
             "socket": md.get("socket"), "fork_parent": fork_parent or md.get("forked_from"),
             "fork_point": fork_point, "title": s.get("title"), "metadata": json.dumps(md),
             "attribution": owner.evidence + ("; " + owner.problem if owner.problem else ""),
-            "role_evidence": role_evidence})
-    return {"sessions_classified": len(sessions), "groups": len(view.groups)}
+            "role_evidence": role_evidence, **_stamp_columns(stamps.get(sid))})
+    result = {"sessions_classified": len(sessions), "groups": len(view.groups)}
+    if stamps:
+        result["stamped_sessions"] = sum(1 for stamp in stamps.values() if stamp)
+    if warnings:
+        result["stamp_warnings"] = dict(warnings)
+    return result
+
+
+def _stamp_columns(stamp):
+    """sessions.stamp_* from a launch stamp read by oc_stamp; none when the session is unstamped (columns stay NULL)."""
+    if not stamp:
+        return {}
+    return {"stamp_v": stamp.get("v"), "stamp_row": stamp.get("row"), "stamp_row_by": stamp.get("row_by"),
+            "stamp_launcher": stamp.get("launcher"), "stamp_program": stamp.get("program"),
+            "stamp_socket": stamp.get("socket")}
 
 
 # @beacon[
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Uses the source time index before set-based JSON extraction; excludes exact fork-copy ids and revisits unsettled calls while upserting one logical provider response per native message, with its first-output (TTFT), stream-end and completion clocks.,
+#   comment=Uses the source time index before set-based JSON extraction; excludes exact fork-copy ids and revisits unsettled calls while upserting one logical provider response per native message, with its first-output (TTFT), stream-end and completion clocks and its model start and end (request start, stream end).,
 # ]
 def ingest_opencode(db, source, since, until):
     key = "opencode:" + str(source.execute("PRAGMA database_list").fetchone()[2])
@@ -264,7 +285,10 @@ def ingest_opencode(db, source, since, until):
                 "streamed_duration_ms": duration("streamed"), "first_output_ms": first_output_ms, "source": "opencode",
                 "response_id": provider_state.get("responseId"), "service_tier": tier,
                 "finish": finish, "error_code": error_code, "source_cost_usd": cost,
-                "usage_known": int(known), "source_updated_at": row["time_updated"] / 1000}
+                "usage_known": int(known), "source_updated_at": row["time_updated"] / 1000,
+                # The round trip's request start and stream end (model work; tools run after the stream).
+                "model_start": start, "model_end": (clock.get("streamed") or completed) / 1000
+                if isinstance(clock.get("streamed") or completed, (int, float)) else None}
             # Billing account and evidence are the build's (ingest_billing), never reset by a revisit.
             # Do not erase service-tier/response enrichment on a later native update.
             if call["response_id"] is None:

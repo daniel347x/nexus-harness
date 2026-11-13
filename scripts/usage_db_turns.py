@@ -1,0 +1,868 @@
+"""Per-turn and per-tool-call rows: the usage ledger's `turns` and `tool_calls`, and History's compact copy.
+
+One reader for every source. A session's facts are computed whole from its transcript (a Claude JSONL, live or in a
+full original), its OpenCode messages (the live database, the API, or a full original) or, last, a History body; the
+ledger writes them as rows, History keeps the same rows in its `facts` side table, and `rows_from_facts` turns that
+copy back into ledger rows with no transcript at all.
+
+- **Kinds** come from the send stamp (`oc_stamp.read_send_stamp`: a Claude host receipt's `stamp`, an OpenCode
+  message's `metadata.stamp`), else a host receipt fact (`recovery_id`), else the runtime (a Claude task notification,
+  an OpenCode synthetic notice), else today's wording (the label grammar of oc_steer and oc_ask, lifted from leg 3's
+  legs_wakes.py). `kind_source` says which.
+- **Legs** are drawn exactly as `calls.segment_id` draws them (oc_telemetry `own_steps` + `segment_bounds` over the
+  same steps), united with stamped `launch` / `follow-up` turns; `leg_check` flags a start only one side marks.
+- **Tool calls** keep the whole input (a shell command whole; any other string value over INPUT_STRING_CAP
+  characters keeps its head and tail), start and end, the background run id and its completion notice, the tt0.4
+  class (`usage_db_tooltime.yaml`), edited paths and exit status.
+
+Nothing refuses: an unknown or missing value is stored as given and counted in `warnings`. Times: the ledger stores
+UTC epoch seconds; facts carry epoch milliseconds (History's rule) and the ledger rows divide by 1000.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections import Counter
+from contextlib import closing
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from oc_claude_view import queued_message
+from oc_telemetry import FOLLOWUP_RX, own_steps, result_text, segment_bounds
+from usage_db_store import TURN_TABLE_SQL
+
+try:  # the shared module Piece A owns; without it every kind falls back to wording
+    import oc_stamp
+except ImportError:  # pragma: no cover - only before oc_stamp.py lands
+    oc_stamp = None
+
+FACTS_VERSION = 1
+TT_VERSION = "tt0.4"
+RULES_PATH = Path(__file__).with_name("usage_db_tooltime.yaml")
+INPUT_STRING_CAP = 8000      # characters of one non-command string value kept whole in a tool input
+OLD_FILE_MARGIN = 3600.0     # a never-seen source older than the build window by more than this waits for backfill
+SHELL_COMMAND_KEYS = ("command", "cmd")
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "edit", "write", "multiedit", "patch", "apply_patch"}
+PATCH_RX = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.M)
+BG_RX = re.compile(r"running in background with ID: (\w+)|moved to the background \(shell ID: (\w+)\)|\b(sh_[0-9A-Za-z]{16,})",
+                   re.I)
+EXIT_RX = re.compile(r"\(exit code (-?\d+)\)|^Exit code (-?\d+)", re.M)
+TAG = lambda name, text: (re.search(rf"<{name}>([^<]*)</{name}>", text or "") or [None, None])[1]  # noqa: E731
+OC_NOTICE_ID = re.compile(r'^<shell id="([^"]+)"(?:[^>]*\bstate="([^"]*)")?')
+
+# The label grammar the sending scripts write (oc_steer LABEL_HEAD / LABEL_TAIL, oc_ask) and the host's own texts,
+# lifted from leg 3's legs_wakes.py; read only for sends that carry no stamp.
+SENDER = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
+          r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+")
+LABEL_RX = re.compile(rf"^(?:(?P<sender>{SENDER}) (?P<verb>writes|asks|rules)(?:, under \[ap:[A-Z0-9]+\])?"
+                      r"|Dan (?P<dan>writes|asks|rules)): ")
+RELAY_TAIL = re.compile(r"\(relayed by (Manager-Session-\d{3,4}(?:-[a-z])?)")
+QUESTION_FROM = re.compile(r"^Question from (.+?) \(not Dan\)")
+DAN_QUESTION = re.compile(r"^Dan's question \(relayed by (Manager-Session-[\w-]+)\)")
+RECOVERY_RX = re.compile(r"^continue\nThe previous native turn ended|^continue\s*$|Transport recovery|"
+                         r"session was interrupted|Continue where you left off", re.I)
+RESTART_RX = re.compile(r"^\s*🔁 ACCOUNT SWITCH NOTICE|^\s*(?:The (?:Claude )?host restarted)", re.I)
+QUOTA_RX = re.compile(r"^\s*(?:⏳|🔋)?\s*(?:QUOTA|Quota) (?:reset|wake|WAKE)")
+NOTICE_RX = re.compile(r"^\s*<task-notification>")
+VERB_KIND = {"rules": "relay", "writes": "steer", "asks": "question"}
+TURN_COLUMNS = ("id", "session_id", "at", "input_id", "kind", "kind_source", "sender", "sender_kind", "absorbed",
+                "leg", "leg_source", "leg_check", "stamp_row", "source")
+TOOL_COLUMNS = ("id", "session_id", "call_id", "call_row", "tool", "input", "started_at", "ended_at", "background",
+                "run_id", "notice_at", "class", "class_rules", "edited_paths", "exit_status", "exit_code", "source")
+def ensure_tables(db):
+    for statement in TURN_TABLE_SQL:
+        db.execute(statement)
+
+
+# ------------------------------------------------------------------------------------------------ tool classes
+
+class ToolClasses:
+    """tt0.4: tt0.3's classes in priority order (first match wins); a shell command tt0.3 leaves in `other` is tried
+    again with its wrappers stripped, then on tt0.4's own additions (leg 5's rule, `leg5_time.v4`)."""
+
+    def __init__(self, path=RULES_PATH):
+        import yaml
+        rules = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        self.shell_tools = set(rules["shell_tools"])
+        self.classes = [(c["id"], set(c.get("tools") or ()), [re.compile(p) for p in c.get("tool_patterns") or ()],
+                         [re.compile(p, re.I) for p in c.get("shell") or ()]) for c in rules["classes"]]
+        self.added = [(c["id"], [re.compile(p, re.I | re.S) for p in c.get("tt04_shell") or ()]) for c in rules["classes"]]
+        self.strip = [re.compile(p, re.I | re.S) for p in rules.get("tt04_prefix_strip") or ()]
+
+    def _tt03(self, name, cmd):
+        shell = name in self.shell_tools
+        for cid, tools, patterns, shells in self.classes:
+            if name in tools or any(p.search(name) for p in patterns):
+                return cid
+            if shell and any(p.search(cmd) for p in shells):
+                return cid
+        return "other"
+
+    def classify(self, name, cmd):
+        name, cmd = name or "", cmd or ""
+        first = self._tt03(name, cmd)
+        if first != "other" or name not in self.shell_tools:
+            return first
+        stripped, previous = cmd, None
+        while previous != stripped:
+            previous = stripped
+            for pattern in self.strip:
+                stripped = pattern.sub("", stripped, count=1)
+        second = self._tt03(name, stripped)
+        if second != "other":
+            return second
+        return next((cid for cid, patterns in self.added if any(p.search(cmd) for p in patterns)), "other")
+
+
+_CLASSES = None
+
+
+def tool_classes():
+    global _CLASSES
+    if _CLASSES is None:
+        _CLASSES = ToolClasses()
+    return _CLASSES
+
+
+# ------------------------------------------------------------------------------------------------ small readers
+
+def iso_ms(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return int(round(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _ms(value):
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def capped(value):
+    """A tool input as JSON text: shell commands whole, any other long string value as head … tail."""
+    def walk(item, key=None):
+        if isinstance(item, dict):
+            return {k: walk(v, k) for k, v in item.items()}
+        if isinstance(item, list):
+            return [walk(v) for v in item]
+        if isinstance(item, str) and key not in SHELL_COMMAND_KEYS and len(item) > INPUT_STRING_CAP:
+            return item[:INPUT_STRING_CAP - 1000] + f"…[{len(item) - INPUT_STRING_CAP + 1000} chars cut]…" + item[-1000:]
+        return item
+    try:
+        return json.dumps(walk(value), ensure_ascii=False, separators=(",", ":"), default=str)
+    except (TypeError, ValueError, RecursionError):
+        return json.dumps(str(value)[:INPUT_STRING_CAP])
+
+
+def command_of(name, value):
+    if isinstance(value, dict):
+        for key in SHELL_COMMAND_KEYS:
+            if isinstance(value.get(key), str):
+                return value[key]
+    return json.dumps(value, ensure_ascii=False, default=str) if value is not None else ""
+
+
+def edited_paths(name, value):
+    if name not in EDIT_TOOLS or not isinstance(value, dict):
+        return None
+    paths = [value[k] for k in ("file_path", "filePath", "notebook_path", "path") if isinstance(value.get(k), str)]
+    for key in ("patchText", "patch_text", "patch", "input"):
+        if isinstance(value.get(key), str):
+            paths += [a or b for a, b in PATCH_RX.findall(value[key])]
+    paths = list(dict.fromkeys(p.strip() for p in paths if p and p.strip()))
+    return json.dumps(paths, ensure_ascii=False) if paths else None
+
+
+def _exit_code(text):
+    found = EXIT_RX.search(text or "")
+    return int(next(g for g in found.groups() if g is not None)) if found else None
+
+
+def _new_call(step, call_id, call_row, name, value, started):
+    return {"step": step, "call_id": str(call_id), "call_row": call_row, "tool": str(name or "unknown"),
+            "raw": value, "started_at": started, "ended_at": None,
+            "background": 1 if isinstance(value, dict) and (value.get("run_in_background") or value.get("background")) else 0,
+            "run_id": None, "notice_at": None, "exit_status": "unknown", "exit_code": None}
+
+
+# ------------------------------------------------------------------------------------------------ parsers
+
+def claude_items(records, *, subagent=False):
+    """Claude records → (steps, turns, calls, notices). Steps are oc_telemetry.ClaudeParser's (so legs agree with
+    calls.segment_id); turns are its user and synthetic steps with their native input ids; calls are tool_use blocks
+    completed by their tool_result; notices are task notifications with their task and tool-use ids."""
+    steps, turns, calls, notices, mids, by_id = [], [], [], [], {}, {}
+    for r in records:
+        if not isinstance(r, dict) or r.get("isMeta") or (r.get("isSidechain") and not subagent):
+            continue
+        kind, at = r.get("type"), iso_ms(r.get("timestamp"))
+        msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+        content = msg.get("content")
+        if kind == "assistant":
+            mid = str(msg.get("id") or r.get("uuid") or len(steps))
+            pos = mids.get(mid)
+            if pos is None:
+                pos = mids[mid] = len(steps)
+                steps.append({"i": pos, "id": mid, "k": "assistant", "t": at or 0})
+            for index, b in enumerate(content if isinstance(content, list) else ()):
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    ident = b.get("id") or f"{r.get('uuid') or mid}:{index}"
+                    if ident not in by_id:
+                        by_id[ident] = _new_call(pos, ident, "claude:" + mid, b.get("name"), b.get("input"), at)
+                        calls.append(by_id[ident])
+        elif kind == "user":
+            blocks = content if isinstance(content, list) else []
+            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if results:
+                use = r.get("toolUseResult") if isinstance(r.get("toolUseResult"), dict) else {}
+                for b in results:
+                    call = by_id.get(b.get("tool_use_id"))
+                    if call is None or call["ended_at"] is not None:
+                        continue
+                    text = result_text(b.get("content"))
+                    call["ended_at"] = at
+                    call["exit_status"] = "error" if b.get("is_error") else "ok"
+                    call["exit_code"] = _exit_code(text[:400]) if b.get("is_error") else None
+                    run = use.get("backgroundTaskId") if len(results) == 1 else None
+                    found = BG_RX.search(text[:600]) if call["background"] or run else None
+                    call["run_id"] = run or (next(g for g in found.groups() if g) if found else None)
+                    if call["run_id"]:
+                        call["background"] = 1
+                continue
+            text = content if isinstance(content, str) else result_text(blocks)
+            origin = r.get("origin") if isinstance(r.get("origin"), dict) else {}
+            notice = origin.get("kind") == "task-notification" or r.get("turnOrigin") == "task_notification"
+            steps.append({"i": len(steps), "k": "synthetic" if notice else "user", "t": at or 0, "text": (text or "")[:2000]})
+            turns.append({"step": steps[-1], "at": at, "input_id": r.get("uuid"), "text": text or "",
+                          "runtime": notice, "absorbed": "after-turn"})
+            if notice or NOTICE_RX.match(text or ""):
+                notices.append(_claude_notice(text, at))
+        else:
+            queued = queued_message(r)
+            if queued:
+                notice = queued["origin"] == "task-notification"
+                steps.append({"i": len(steps), "k": "synthetic" if notice else "user", "t": at or 0,
+                              "text": queued["text"][:2000]})
+                turns.append({"step": steps[-1], "at": at, "input_id": queued["source_uuid"] or r.get("uuid"),
+                              "text": queued["text"], "runtime": notice, "absorbed": "mid-turn", "queued": True})
+                if notice:
+                    notices.append(_claude_notice(queued["text"], at))
+    return steps, turns, calls, notices
+
+
+def _claude_notice(text, at):
+    status = (TAG("status", text) or "").strip() or None
+    return {"at": at, "tool_use_id": (TAG("tool-use-id", text) or "").strip() or None,
+            "run_id": (TAG("task-id", text) or "").strip() or None, "status": status, "exit_code": _exit_code(text)}
+
+
+def opencode_message(row_id, row_type, created, data):
+    """One OpenCode database row in the API's message shape (the data column carries neither id nor type)."""
+    message = dict(data) if isinstance(data, dict) else {}
+    message["id"], message["type"] = row_id, row_type
+    message.setdefault("time", {}).setdefault("created", created)
+    return message
+
+
+def opencode_items(messages):
+    """OpenCode messages (database rows, the API or a full original) → (steps, turns, calls, notices)."""
+    steps, turns, calls, notices, prev_end = [], [], [], [], True
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        typ, clock = str(m.get("type") or "?"), m.get("time") if isinstance(m.get("time"), dict) else {}
+        created = _ms(clock.get("created"))
+        if typ == "assistant":
+            pos = len(steps)
+            steps.append({"i": pos, "id": m.get("id"), "k": "assistant", "t": created or 0})
+            for part in m.get("content") or []:
+                if not isinstance(part, dict) or part.get("type") != "tool":
+                    continue
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                times = state.get("time") if isinstance(state.get("time"), dict) else {}
+                meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+                started = _ms(times.get("ran")) or _ms(times.get("created")) or _ms(clock.get("streamed")) or created
+                call = _new_call(pos, part.get("id") or part.get("callID") or f"{m.get('id')}:{len(calls)}",
+                                 "opencode:" + str(m.get("id")), part.get("name") or part.get("tool"),
+                                 state.get("input"), started)
+                status = state.get("status")
+                call["exit_status"] = {"completed": "ok", "error": "error"}.get(status, "unknown")
+                call["ended_at"] = _ms(times.get("completed")) or (_ms(clock.get("completed")) if status in ("completed", "error") else None)
+                if isinstance(meta.get("exit"), int) and not isinstance(meta.get("exit"), bool):
+                    call["exit_code"] = meta["exit"]
+                if meta.get("shellID"):
+                    call["background"], call["run_id"] = 1, str(meta["shellID"])
+                calls.append(call)
+            prev_end = m.get("finish") not in ("tool-calls",)
+            continue
+        text = m.get("command") if typ == "shell" else m.get("text")
+        text = text if isinstance(text, str) else ""
+        steps.append({"i": len(steps), "id": m.get("id"), "k": typ,
+                      "t": created or 0, "text": (m.get("text") if isinstance(m.get("text"), str) else "")[:2000]})
+        if typ in ("user", "synthetic", "shell"):
+            turns.append({"step": steps[-1], "at": created, "input_id": m.get("id"), "text": text,
+                          "runtime": typ == "synthetic", "absorbed": "after-turn" if prev_end else "mid-turn",
+                          "message": {k: m[k] for k in ("metadata", "info") if k in m}})
+            if typ == "synthetic":
+                meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+                found = OC_NOTICE_ID.match(text)
+                notices.append({"at": created, "tool_use_id": meta.get("callID"),
+                                "run_id": meta.get("shellID") or meta.get("jobID") or (found.group(1) if found else None),
+                                "status": meta.get("state") or (found.group(2) if found else None),
+                                "exit_code": meta.get("exit") if isinstance(meta.get("exit"), int) else None})
+        elif typ == "idle":
+            prev_end = True
+    return steps, turns, calls, notices
+
+
+def body_items(backend, body):
+    """A History body (V1–V3 turns) → the same items: the weakest source (120-character input previews, no clocks
+    but each turn's own, notices only as their kept text)."""
+    steps, turns, calls, notices = [], [], [], []
+    for value in body if isinstance(body, list) else ():
+        if not isinstance(value, dict):
+            continue
+        at = value.get("ts") if isinstance(value.get("ts"), int) else None
+        if value.get("role") == "assistant":
+            pos = len(steps)
+            steps.append({"i": pos, "id": value.get("id"), "k": "assistant", "t": at or 0})
+            for n, tool in enumerate(value.get("tools") or ()):
+                call = _new_call(pos, tool.get("id") or f"{value.get('id') or value.get('seq')}:{n}",
+                                 f"{backend}:{value['id']}" if value.get("id") else None, tool.get("name"),
+                                 {"preview": tool.get("preview")}, at)
+                call["exit_status"] = tool.get("status") if tool.get("status") in ("ok", "error") else "unknown"
+                calls.append(call)
+            continue
+        origin, text = value.get("origin"), value.get("text") or ""
+        runtime = origin in ("task-notification", "synthetic")
+        steps.append({"i": len(steps), "id": value.get("id"),
+                      "k": "synthetic" if runtime else "shell" if origin == "shell" else "user",
+                      "t": at or 0, "text": text[:2000]})
+        turns.append({"step": steps[-1], "at": at, "input_id": value.get("id"), "text": text, "runtime": runtime,
+                      "absorbed": "mid-turn" if origin in ("queued", "steer", "relay") else "after-turn"})
+        if runtime:
+            found = OC_NOTICE_ID.match(text)
+            notices.append(_claude_notice(text, at) if not found else
+                           {"at": at, "tool_use_id": None, "run_id": found.group(1), "status": found.group(2), "exit_code": None})
+    return steps, turns, calls, notices
+
+
+# ------------------------------------------------------------------------------------------------ kinds and legs
+
+def wording_kind(text, *, first, manager):
+    """(kind, sender, sender_kind) from today's wording, for a send that carries no stamp."""
+    text = text or ""
+    if first:
+        return "launch", None, None
+    if NOTICE_RX.match(text):
+        return "notice", "runtime", "runtime"
+    label = LABEL_RX.match(text)
+    if label:
+        if label.group("dan"):
+            relay = RELAY_TAIL.search(text[-400:])
+            sender = relay.group(1) if relay else "Dan"
+            return VERB_KIND[label.group("dan")], sender, "manager" if relay else "human"
+        sender = label.group("sender")
+        return VERB_KIND[label.group("verb")], sender, _sender_kind(sender)
+    asked = DAN_QUESTION.match(text)
+    if asked:
+        return "relay", asked.group(1), "manager"
+    asked = QUESTION_FROM.match(text)
+    if asked:
+        return "question", asked.group(1), _sender_kind(asked.group(1))
+    if FOLLOWUP_RX.search(text[:2000]):
+        return "follow-up", None, None
+    if RECOVERY_RX.search(text[:400]):
+        return "recovery", "host", "host"
+    if RESTART_RX.search(text[:400]):
+        return "restart", "host", "host"
+    if QUOTA_RX.search(text[:400]):
+        return "quota", "host", "host"
+    if manager:
+        return "human", "dan", "human"
+    return "unknown", None, None
+
+
+def _sender_kind(sender):
+    sender = sender or ""
+    for prefix, kind in (("Manager-Session-", "manager"), ("Conductor ", "conductor"), ("worker ", "worker"),
+                         ("lead seat ", "lead seat"), ("helper ", "helper"), ("session ", "session")):
+        if sender.startswith(prefix):
+            return kind
+    return "unknown"
+
+
+def _send_stamp(source, warnings):
+    if oc_stamp is None or not isinstance(source, dict):
+        return None
+    try:
+        stamp = oc_stamp.read_send_stamp(source)
+    except Exception:  # noqa: BLE001 - a stamp the reader cannot take is counted, never fatal
+        warnings["send_stamp_unreadable"] += 1
+        return None
+    if stamp:
+        for _warning in stamp.get("warnings") or ():
+            warnings["send_stamp_warnings"] += 1
+    return stamp if stamp and stamp.get("kind") else None
+
+
+def launch_stamp(source, warnings=None):
+    """The launch stamp of a host record, labels, OpenCode session or metadata (oc_stamp's reader), or None."""
+    if oc_stamp is None or not isinstance(source, dict):
+        return None
+    try:
+        stamp = oc_stamp.read_launch_stamp(source)
+    except Exception:  # noqa: BLE001
+        if warnings is not None:
+            warnings["launch_stamp_unreadable"] += 1
+        return None
+    if stamp and warnings is not None and stamp.get("warnings"):
+        warnings["launch_stamp_warnings"] += len(stamp["warnings"])
+    return stamp
+
+
+def build_facts(items, *, session, receipts=None, manager=False, launch=None):
+    """The rows of one session from its parsed items. `session` is the dict oc_telemetry.own_steps reads (sid,
+    record, created, kind, forked_from); `receipts` maps a Claude input id to its host receipt body."""
+    steps, turns, calls, notices = items
+    warnings, receipts = Counter(), receipts or {}
+    owned = own_steps(session, steps) if steps else []
+    position = {id(step): n for n, step in enumerate(owned)}
+    worded = [a for a, _ in segment_bounds(owned)]
+    rows, stamped_starts, session_stamped = [], set(), False
+    mine = [t for t in turns if id(t["step"]) in position]
+    for ordinal, t in enumerate(mine):
+        pos = position[id(t["step"])]
+        receipt = receipts.get(t["input_id"]) if t["input_id"] else None
+        stamp = _send_stamp(t.get("message") if t.get("message") is not None else receipt, warnings)
+        row = {"ordinal": ordinal, "pos": pos, "at": t["at"], "input_id": t["input_id"],
+               "absorbed": "first" if ordinal == 0 else t["absorbed"], "stamp_row": None}
+        if stamp:
+            session_stamped = True
+            kind = stamp["kind"]
+            if oc_stamp is not None:
+                _value, problem = oc_stamp.check_kind(kind)
+                if problem:
+                    warnings["unknown_kind"] += 1
+            row.update(kind=kind, kind_source="stamp", sender=stamp.get("sender"), sender_kind=stamp.get("sender_kind"),
+                       stamp_row=stamp.get("row"), stamp_leg=stamp.get("leg"))
+            if kind in ("launch", "follow-up"):
+                stamped_starts.add(0 if kind == "launch" else pos)
+        elif isinstance(receipt, dict) and receipt.get("recovery_id"):
+            row.update(kind="recovery", kind_source="receipt", sender="host", sender_kind="host")
+        elif t["runtime"]:
+            row.update(kind="notice", kind_source="runtime", sender="runtime", sender_kind="runtime")
+        else:
+            kind, sender, sender_kind = wording_kind(t["text"], first=ordinal == 0, manager=manager)
+            row.update(kind=kind, kind_source="wording", sender=sender, sender_kind=sender_kind)
+            if kind == "unknown":
+                warnings["unknown_kind"] += 1
+        if row["at"] is None:
+            warnings["turn_without_time"] += 1
+        rows.append(row)
+    starts = sorted(set(worded) | stamped_starts)
+    worded = set(worded)
+    for row in rows:
+        leg = bisect_right(starts, row["pos"])
+        start = starts[leg - 1] if leg else None
+        row["leg"] = leg or None
+        row["leg_source"] = (None if start is None else "both" if start in worded and start in stamped_starts
+                             else "stamp" if start in stamped_starts else "wording")
+        row["leg_check"] = None
+        if session_stamped and row["pos"] in starts and row["pos"] > 0:
+            row["leg_check"] = ("agree" if row["pos"] in worded and row["pos"] in stamped_starts
+                                else "stamp-only" if row["pos"] in stamped_starts else "wording-only")
+            if row["leg_check"] != "agree":
+                warnings["leg_" + row["leg_check"].replace("-", "_")] += 1
+        elif session_stamped and row["pos"] == 0 and row["kind_source"] == "stamp" and row["kind"] == "launch":
+            row["leg_check"] = "agree"
+        if row.get("stamp_leg") is not None and row["stamp_leg"] != row["leg"]:
+            warnings["leg_stamp_mismatch"] += 1
+    owned_steps = {id(step) for step in owned}
+    by_tool, by_run = {}, {}
+    for notice in notices:
+        if notice["tool_use_id"]:
+            by_tool.setdefault(notice["tool_use_id"], notice)
+        if notice["run_id"]:
+            by_run.setdefault(notice["run_id"], notice)
+    classes = tool_classes()
+    tool_rows = []
+    for call in calls:
+        if not 0 <= call["step"] < len(steps) or id(steps[call["step"]]) not in owned_steps:
+            continue
+        notice = by_tool.get(call["call_id"]) or (by_run.get(call["run_id"]) if call["run_id"] else None)
+        exit_status, exit_code = call["exit_status"], call["exit_code"]
+        if notice and call["background"]:
+            code = notice.get("exit_code")
+            exit_code = code if code is not None else exit_code
+            status = (notice.get("status") or "").lower()
+            exit_status = ("error" if status in ("failed", "error", "killed", "timeout") or (code not in (None, 0))
+                           else "ok" if status in ("completed", "succeeded") else exit_status)
+        tool_rows.append({"call_id": call["call_id"], "call_row": call["call_row"], "tool": call["tool"],
+                          "input": capped(call["raw"]), "started_at": call["started_at"], "ended_at": call["ended_at"],
+                          "background": call["background"], "run_id": call["run_id"],
+                          "notice_at": notice["at"] if notice else None,
+                          "class": classes.classify(call["tool"], command_of(call["tool"], call["raw"])),
+                          "class_rules": TT_VERSION, "edited_paths": edited_paths(call["tool"], call["raw"]),
+                          "exit_status": exit_status, "exit_code": exit_code})
+        if call["background"] and not notice:
+            warnings["background_without_notice"] += 1
+    for row in rows:
+        for key in ("pos", "stamp_leg"):
+            row.pop(key, None)
+    return {"v": FACTS_VERSION, "stamp": _plain_stamp(launch), "turns": rows, "tool_calls": tool_rows,
+            "warnings": dict(warnings)}
+
+
+def _plain_stamp(stamp):
+    return {k: stamp.get(k) for k in ("v", "row", "row_by", "leg", "socket", "launcher", "program")} if stamp else None
+
+
+# ------------------------------------------------------------------------------------------------ sources
+
+def claude_records(lines):
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def claude_session(sid, record, *, subagent=False):
+    """The dict own_steps reads for a Claude session (forks drop their copied base history)."""
+    record = record if isinstance(record, dict) else {}
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    launched = record.get("first_launched_at")
+    return {"sid": sid, "backend": "claude", "record": {} if subagent else record,
+            "kind": labels.get("kind") or record.get("role"), "forked_from": None if subagent else record.get("forked_from"),
+            "created": int(launched * 1000) if isinstance(launched, (int, float)) and not subagent else 0}
+
+
+def opencode_session(sid, info):
+    info = info if isinstance(info, dict) else {}
+    md = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+    created = (info.get("time") or {}).get("created") if isinstance(info.get("time"), dict) else info.get("time_created")
+    return {"sid": sid, "backend": "opencode", "kind": md.get("kind"),
+            "forked_from": md.get("forked_from") or md.get("warm_sid"), "created": _ms(created) or 0}
+
+
+def is_manager(backend, record_or_info):
+    value = record_or_info if isinstance(record_or_info, dict) else {}
+    if backend == "claude":
+        return value.get("role") == "Manager"
+    md = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
+    return value.get("agent") in ("manager", "manager-gpt") and not md.get("quick")
+
+
+def claude_facts(lines, sid, record=None, receipts=None, *, subagent=False):
+    """Facts of one Claude transcript (an iterable of JSONL lines, live or from a full original)."""
+    record = record if isinstance(record, dict) else {}
+    items = claude_items(claude_records(lines), subagent=subagent)
+    return build_facts(items, session=claude_session(sid, record, subagent=subagent), receipts=receipts,
+                       manager=not subagent and is_manager("claude", record),
+                       launch=None if subagent else launch_stamp(record))
+
+
+def opencode_facts(sid, info, messages):
+    return build_facts(opencode_items(messages), session=opencode_session(sid, info),
+                       manager=is_manager("opencode", info), launch=launch_stamp(info))
+
+
+def host_receipts(host_db, natives):
+    """{native uuid: {input id: receipt body}} from the host database, read-only; only the facts the turns read."""
+    found = {}
+    natives = sorted({n for n in natives if n})
+    if not natives or host_db is None or not Path(host_db).exists():
+        return found
+    with closing(sqlite3.connect(Path(host_db).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+        db.execute("PRAGMA query_only=ON")
+        for offset in range(0, len(natives), 400):
+            chunk = natives[offset:offset + 400]
+            for sid, mid, stamp, recovery in db.execute(
+                    "SELECT sid, mid, json_extract(body,'$.stamp'), json_extract(body,'$.recovery_id') FROM receipts "
+                    "WHERE sid IN (" + ",".join("?" for _ in chunk) + ")", chunk):
+                body = {}
+                if stamp is not None:
+                    try:
+                        body["stamp"] = json.loads(stamp) if isinstance(stamp, str) else stamp
+                    except ValueError:
+                        body["stamp"] = {"invalid": "unreadable"}
+                if recovery:
+                    body["recovery_id"] = recovery
+                found.setdefault(sid, {})[mid] = body
+    return found
+
+
+# ------------------------------------------------------------------------------------------------ ledger rows
+
+def ledger_rows(session_id, facts, source):
+    """(turn rows, tool-call rows) in the ledger's shape, seconds, from one session's facts (any source)."""
+    seconds = lambda ms: ms / 1000 if isinstance(ms, (int, float)) else None  # noqa: E731
+    turns, used = [], set()
+    previous = 0.0
+    for t in facts.get("turns") or ():
+        ident = f"{session_id}:{t['input_id']}" if t.get("input_id") else None
+        if ident is None or ident in used:
+            ident = f"{session_id}#{t.get('ordinal')}"
+        used.add(ident)
+        at = seconds(t.get("at"))
+        previous = at if at is not None else previous
+        turns.append({"id": ident, "session_id": session_id, "at": previous, "input_id": t.get("input_id"),
+                      "kind": t.get("kind") or "unknown", "kind_source": t.get("kind_source") or "wording",
+                      "sender": t.get("sender"), "sender_kind": t.get("sender_kind"),
+                      "absorbed": t.get("absorbed") or "after-turn", "leg": t.get("leg"),
+                      "leg_source": t.get("leg_source"), "leg_check": t.get("leg_check"),
+                      "stamp_row": t.get("stamp_row"), "source": source})
+    calls = []
+    for c in facts.get("tool_calls") or ():
+        calls.append({"id": f"{session_id}:{c['call_id']}", "session_id": session_id, "call_id": c["call_id"],
+                      "call_row": c.get("call_row"), "tool": c.get("tool") or "unknown", "input": c.get("input"),
+                      "started_at": seconds(c.get("started_at")), "ended_at": seconds(c.get("ended_at")),
+                      "background": c.get("background"), "run_id": c.get("run_id"),
+                      "notice_at": seconds(c.get("notice_at")), "class": c.get("class"),
+                      "class_rules": c.get("class_rules"), "edited_paths": c.get("edited_paths"),
+                      "exit_status": c.get("exit_status"), "exit_code": c.get("exit_code"), "source": source})
+    return turns, calls
+
+
+rows_from_facts = ledger_rows
+
+
+def write_rows(db, session_id, facts, source, signature=None):
+    """Replace one session's turns and tool calls (idempotent) and remember which source and bytes made them."""
+    turns, calls = ledger_rows(session_id, facts, source)
+    db.execute("DELETE FROM turns WHERE session_id=?", (session_id,))
+    db.execute("DELETE FROM tool_calls WHERE session_id=?", (session_id,))
+    db.executemany(f"INSERT OR REPLACE INTO turns({','.join(TURN_COLUMNS)}) VALUES ({','.join('?' * len(TURN_COLUMNS))})",
+                   [tuple(r[c] for c in TURN_COLUMNS) for r in turns])
+    db.executemany(f"INSERT OR REPLACE INTO tool_calls({','.join(TOOL_COLUMNS)}) VALUES ({','.join('?' * len(TOOL_COLUMNS))})",
+                   [tuple(r[c] for c in TOOL_COLUMNS) for r in calls])
+    db.execute("INSERT INTO turns_ingest_state VALUES (?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
+               "source=excluded.source, signature=excluded.signature, built_at=excluded.built_at, "
+               "turns=excluded.turns, tool_calls=excluded.tool_calls",
+               (session_id, source, signature, time.time(), len(turns), len(calls)))
+    return len(turns), len(calls)
+
+
+# @beacon[
+#   id=usage-db-turns@ingest_turns,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tt0.4 class, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
+# ]
+def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False):
+    """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.
+    The caller owns the transaction. Returns counts; warnings are summed by name."""
+    ensure_tables(db)
+    receipt, warnings = Counter(), Counter()
+    state = {row[0]: row[1] for row in db.execute("SELECT session_id, signature FROM turns_ingest_state")}
+    floor = None if everything else since - OLD_FILE_MARGIN
+    projects = Path(projects)
+    by_native = records or {}
+    todo = []
+    if projects.is_dir():
+        files = sorted(set(projects.glob("*/*.jsonl")) | set(projects.glob("*/*/subagents/agent-*.jsonl")))
+        for path in files:
+            child = path.parent.name == "subagents"
+            native = path.parents[1].name if child else path.stem
+            session_id = f"cc-{native}" + (f"/agent-{path.stem.removeprefix('agent-')}" if child else "")
+            try:
+                stat = path.stat()
+            except OSError:
+                warnings["unreadable_sources"] += 1
+                continue
+            signature = f"claude:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+            if state.get(session_id) == signature or (session_id not in state and floor is not None
+                                                       and stat.st_mtime < floor):
+                continue
+            todo.append((path, child, native, session_id, signature))
+    receipts = host_receipts(host_db, {native for _p, child, native, _s, _g in todo if not child}) if todo else {}
+    for path, child, native, session_id, signature in todo:
+        try:
+            with path.open("rb") as stream:
+                facts = claude_facts(stream, session_id, by_native.get(native), receipts.get(native), subagent=child)
+            counted = write_rows(db, session_id, facts, "live", signature)
+            receipt["claude_sessions"] += 1
+            receipt["turns"] += counted[0]
+            receipt["tool_calls"] += counted[1]
+            warnings.update(facts["warnings"])
+        except Exception as error:  # noqa: BLE001 - one odd session never stops the build
+            warnings["session_failures"] += 1
+            receipt["last_failure"] = f"{session_id}: {type(error).__name__}"
+    if source is not None:
+        low = 0 if everything else int((since - OLD_FILE_MARGIN) * 1000)
+        for sid, raw_md, agent, created, updated in source.execute(
+                "SELECT id, metadata, agent, time_created, time_updated FROM session_v2 WHERE time_updated>=?", (low,)):
+            try:
+                count, max_seq, max_tu = source.execute(
+                    "SELECT count(*), coalesce(max(seq),-1), coalesce(max(time_updated),0) FROM session_message "
+                    "WHERE session_id=?", (sid,)).fetchone()
+                signature = f"opencode:{count}:{max_seq}:{max_tu}"
+                if not count or state.get(sid) == signature:
+                    continue
+                try:
+                    md = json.loads(raw_md) if raw_md else {}
+                except ValueError:
+                    md = {}
+                info = {"id": sid, "agent": agent, "metadata": md if isinstance(md, dict) else {},
+                        "time": {"created": created, "updated": updated}}
+                messages = (opencode_message(mid, typ, tc, json.loads(data)) for mid, typ, tc, data in source.execute(
+                    "SELECT id, type, time_created, data FROM session_message WHERE session_id=? "
+                    "ORDER BY seq, time_created, id", (sid,)))
+                facts = opencode_facts(sid, info, messages)
+                counted = write_rows(db, sid, facts, "live", signature)
+                receipt["opencode_sessions"] += 1
+                receipt["turns"] += counted[0]
+                receipt["tool_calls"] += counted[1]
+                warnings.update(facts["warnings"])
+            except Exception as error:  # noqa: BLE001
+                warnings["session_failures"] += 1
+                receipt["last_failure"] = f"{sid}: {type(error).__name__}"
+    receipt = dict(receipt)
+    if warnings:
+        receipt["warnings"] = dict(warnings)
+    return receipt
+
+
+# ------------------------------------------------------------------------------------------------ the backfill
+
+def fill_model_clocks(db):
+    """Past calls' model_start / model_end from what the ledger already holds (OpenCode's own clocks; Claude's
+    call-timing lines); only NULLs are written."""
+    from usage_db_claude import TIMING_COLUMNS, _clocks
+    filled = db.execute("UPDATE calls SET model_start=timestamp, model_end=timestamp+coalesce(streamed_duration_ms,"
+                        "duration_ms)/1000.0 WHERE source='opencode' AND model_start IS NULL").rowcount
+    try:
+        timings = db.execute("SELECT mid," + ",".join(TIMING_COLUMNS) + " FROM claude_ingest_timings").fetchall()
+    except sqlite3.OperationalError:
+        timings = []
+    for mid, *values in timings:
+        clocks = _clocks(*values)
+        if clocks:
+            filled += db.execute("UPDATE calls SET model_start=?, model_end=? WHERE id=? AND model_start IS NULL",
+                                 (clocks["model_start"], clocks["model_end"], "claude:" + mid)).rowcount
+    return filled
+
+
+def original_facts(path):
+    """{session id: facts} from one full original (oc_history.read_original): a Claude original's main and subagent
+    transcripts with its host record, or an OpenCode original's session and messages."""
+    from oc_history import read_original
+    data = read_original(path)
+    manifest = data["manifest"]
+    if manifest["backend"] == "opencode":
+        info = data["info"]
+        return {info["id"]: opencode_facts(info["id"], info, data["messages"])}
+    record, out = data["record"], {}
+    main = manifest["key"].removeprefix("claude:")
+    for name, _witness in data["transcripts"].items():
+        parts = name.split("/")
+        child = "subagents" in parts
+        session_id = main + (f"/agent-{Path(name).stem.removeprefix('agent-')}" if child else "")
+        out[session_id] = claude_facts(data["members"][name].splitlines(), session_id, record, subagent=child)
+    return out
+
+
+def history_facts(con, key, row):
+    """One archived session's facts: its compact copy when History kept one, else read from its body."""
+    try:
+        stored = con.execute("SELECT version, codec, body, sha256 FROM facts WHERE key=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        stored = None
+    if stored is not None:
+        import hashlib
+        import zlib
+        raw = zlib.decompress(stored["body"])
+        if hashlib.sha256(raw).hexdigest() == stored["sha256"]:
+            return json.loads(raw), "history"
+    from oc_history import stored_turns
+    _row, body = stored_turns(con, key, _row=row)
+    backend = row["backend"]
+    try:
+        source = json.loads(row["source_json"]) if row["source_json"] else {}
+    except ValueError:
+        source = {}
+    sid = key.split(":", 1)[1]
+    if backend == "claude":
+        session = claude_session(sid, source, subagent="/agent-" in sid)
+        launch, manager = (None if "/agent-" in sid else launch_stamp(source)), is_manager("claude", source)
+    else:
+        session, launch, manager = opencode_session(sid, source), launch_stamp(source), is_manager("opencode", source)
+    return build_facts(body_items(backend, body), session=session, manager=manager, launch=launch), "history-body"
+
+
+# @beacon[
+#   id=usage-db-turns@backfill_turns,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one-time (re-runnable, idempotent) backfill of turns and tool_calls for past sessions: every live transcript and OpenCode session, then the full originals of sessions with no live source, then History (its compact copy, else its body); source says which. Also fills past calls' model_start/model_end. A session already built is never overwritten by a weaker source; a bad source is counted and skipped.,
+# ]
+def backfill_turns(db, source, records, projects, host_db, *, originals_dir=None, archive_path=None, progress=None):
+    receipt = {"live": ingest_turns(db, source, records, projects, host_db, 0, time.time(), everything=True)}
+    db.commit()
+    done = {row[0] for row in db.execute("SELECT session_id FROM turns_ingest_state")}
+    counts, warnings = Counter(), Counter()
+    if originals_dir and Path(originals_dir).is_dir():
+        for number, path in enumerate(sorted(Path(originals_dir).glob("*/*.tar.gz")), 1):
+            key = path.name.removesuffix(".tar.gz")
+            main = key.split("-", 1)[1] if "-" in key else key
+            if main in done:
+                continue
+            try:
+                for session_id, facts in original_facts(path).items():
+                    if session_id in done:
+                        continue
+                    counted = write_rows(db, session_id, facts, "original", "original:" + path.name)
+                    done.add(session_id)
+                    counts["original_sessions"] += 1
+                    counts["turns"] += counted[0]
+                    counts["tool_calls"] += counted[1]
+                    warnings.update(facts["warnings"])
+            except Exception as error:  # noqa: BLE001 - a damaged original is counted, never fatal
+                warnings["original_failures"] += 1
+                counts["last_original_failure"] = f"{path.name}: {type(error).__name__}"
+            if number % 100 == 0:
+                db.commit()
+                if progress:
+                    progress("originals", number)
+    db.commit()
+    if archive_path and Path(archive_path).exists():
+        from oc_history import open_archive
+        con = open_archive(archive_path, readonly=True)
+        try:
+            rows = con.execute("SELECT * FROM sessions ORDER BY key").fetchall()
+            for number, row in enumerate(rows, 1):
+                session_id = row["key"].split(":", 1)[1]
+                if session_id in done:
+                    continue
+                try:
+                    facts, how = history_facts(con, row["key"], row)
+                    counted = write_rows(db, session_id, facts, "history", "history:" + str(row["archived_at"]))
+                    done.add(session_id)
+                    counts[how.replace("-", "_") + "_sessions"] += 1
+                    counts["turns"] += counted[0]
+                    counts["tool_calls"] += counted[1]
+                    warnings.update(facts.get("warnings") or {})
+                except Exception as error:  # noqa: BLE001
+                    warnings["history_failures"] += 1
+                    counts["last_history_failure"] = f"{row['key']}: {type(error).__name__}"
+                if number % 200 == 0:
+                    db.commit()
+                    if progress:
+                        progress("history", number)
+        finally:
+            con.close()
+    counts["model_clocks_filled"] = fill_model_clocks(db)
+    db.commit()
+    receipt.update(dict(counts))
+    if warnings:
+        receipt["warnings"] = dict(warnings)
+    return receipt
