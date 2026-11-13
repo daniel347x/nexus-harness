@@ -178,6 +178,45 @@ def test_auditors_support_and_recon_take_their_row_from_the_same_read(runtime, c
     assert (written["row"], written["row_by"]) == ("MEASURE_HELPER", "override")
 
 
+@pytest.mark.parametrize("path", ["quick", "quick-claude", "quick-fork"])
+@pytest.mark.parametrize("role,ancestors,row", [
+    ("IMPLEMENTER", UNPLACED, "IMPL.primary"),
+    ("SPEC_AUTHOR", UNPLACED, "SPEC_AUTHOR.write"),
+    ("FINDINGS_AUDITOR", IMPL_AUDIT, "AUDIT_IMPL.findings"),
+    ("FOCUSED_AUDITOR", UNPLACED, "AUDIT_REMED.focused"),
+    ("RECON", UNPLACED, "RECON_FALLBACK"),
+    ("SUPPORT", UNPLACED, "SURVEY.support"),
+    (None, UNPLACED, None),                                       # no declared role: no row, no warning
+])
+def test_a_program_less_quick_worker_stamps_its_declared_role(runtime, capsys, path, role, ancestors, row):
+    """Amendment 2, item 1: a Manager-direct quick worker (no --program) reads its role from its one socket read."""
+    runtime["note"] = f"session_role: {role}\n" if role else "Just do the task.\n"
+    runtime["name"], runtime["ancestors"] = "Some task", ancestors
+    _, written = start_path(runtime, path, program=None)
+    assert written.get("row") == row and written.get("row_by") == ("role" if row else None)
+    assert written.get("program") is None
+    assert "⚠️" not in capsys.readouterr().out                     # a normal launch prints nothing new
+    runtime["stamps"].clear()
+    _, written = start_path(runtime, path, program=None, row="ANALYST.test_runner")
+    assert (written["row"], written["row_by"]) == ("ANALYST.test_runner", "override")
+
+
+def test_a_program_less_failed_read_keeps_todays_title_and_no_row(runtime, monkeypatch, capsys):
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (_ for _ in ()).throw(TimeoutError("slow")))
+    runtime["name"] = "Some task"
+    _, written = start_path(runtime, "quick", program=None)
+    assert written["row"] is None and written["launcher"] == "oc_seat.quick"
+    assert capsys.readouterr().out.count("⚠️") == 0                # today's name-only read still titles it
+
+
+def test_a_program_less_title_is_unchanged_by_the_role_read(runtime, monkeypatch):
+    """The same tail as today's name-only read: socket · task phrase."""
+    runtime["name"], runtime["note"] = "⚡ QUICK · IMPLEMENTER · fix the thing", "session_role: IMPLEMENTER\n"
+    new = oc_seat.socket_title("[ap:SOCKET]", None, agent="a", quick=True, facts={}, role_read=True)
+    old = oc_seat.socket_title("[ap:SOCKET]", None, agent="a", quick=True)
+    assert new == old == "[ap:SOCKET] · implementer · fix the thing"
+
+
 def test_a_failed_ancestry_read_gives_no_row_and_the_launch_goes_ahead(runtime, monkeypatch, capsys):
     monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (_ for _ in ()).throw(TimeoutError("slow")))
     _, written = start_path(runtime, "dispatch")

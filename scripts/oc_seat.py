@@ -669,14 +669,25 @@ class SocketRunNumber:
 #   id=oc-seat@socket_title,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The shared start-time title tail: socket then own role (declared, else the role manual the socket cites)/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
+#   comment=The shared start-time title tail: socket then own role (declared, else the role manual the socket cites)/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. A program-less quick worker (role_read) takes its name and its declared role for the launch row from one silent read (quiet_socket_read), else today's name-only read. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
 # ]
 def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False,
-                 quick: bool = False, run_number: SocketRunNumber | None = None, facts: dict | None = None) -> str:
+                 quick: bool = False, run_number: SocketRunNumber | None = None, facts: dict | None = None,
+                 role_read: bool = False) -> str:
     """Preserve the old socket/role/detail bytes, then optionally stamp this fresh run's stored sequence number.
-    `facts` (a dict, optional) receives the program worker's declared role and remediation marker for its launch row."""
+    `facts` (a dict, optional) receives the declared role, remediation marker and containers for the launch row: a
+    program worker's from its title read; with `role_read`, a program-less quick worker's from one read of its own."""
     if program_worker:
         tail = program_socket_title(socket, title, agent=agent, quick=quick, facts=facts)
+    elif role_read and facts is not None and (read := quiet_socket_read(socket)) is not None:
+        name, note, ancestors = read
+        role = title_role(name, note)
+        facts.update(role=role, remediation=bool(title_in_chain(ancestors) or role == "FOCUSED AUDITOR"),
+                     containers=ancestor_names(ancestors))
+        hint = "" if title is not None else socket_title_hint(name, agent)
+        if title is None and not hint:   # today's line for an empty task phrase, unchanged
+            print(f"⚠️  socket title lookup for {socket} failed (ValueError); keeping the socket-only title", flush=True)
+        tail = (title or socket) if title is not None else (f"{socket} · {hint}" if hint else socket)
     elif title is not None:
         tail = title or socket
     else:
@@ -782,6 +793,19 @@ def title_in_chain(ancestors: str) -> bool:
             if re.match(r"Chain\s+(?:\d+|[A-Z]\w*)\b", name):
                 return True
     return False
+
+
+def quiet_socket_read(socket: str) -> tuple[str, str, str] | None:
+    """A program-less quick worker's one socket read (contract Amendment 2, item 1): program_title_source's name, note
+    head and ancestry, with its notes silenced; None on any failure (the caller falls back to today's name-only read,
+    no row, nothing new printed)."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return program_title_source(socket)
+    except Exception:  # noqa: BLE001 — a launch row is telemetry; it never delays or refuses a launch
+        return None
 
 
 def ancestor_names(ancestors: str) -> list[str]:
@@ -1714,7 +1738,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
     facts: dict = {}
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts)}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper)}".strip()
     meta = {"kind": kind, "quick": True, "program": program, "socket": socket, "agent": agent,
             "model": model_str, "manager_session": manager_session()}
     meta = stamped_metadata(meta, launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
@@ -1822,7 +1846,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     kind = "helper" if helper else "seat"
     who = "helper" if helper else "worker"
     facts: dict = {}
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts)}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper)}".strip()
     labels = {"title": full_title, "kind": kind, "quick": True, "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
     if parent_seat:
@@ -2032,7 +2056,7 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     numbered = seat_number(program, cond, conductor_n)
     prefix = title_prefix(program, numbered) or f"Manager-Session-{manager_session()}"   # no program: the Manager forking itself
     facts: dict = {}
-    full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program), quick=True, run_number=run_number, facts=facts)}"
+    full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program), quick=True, run_number=run_number, facts=facts, role_read=True)}"
     src_model = model_ref_str(src.get("model"))
     meta = {"kind": "seat", "quick": True, "fork": True, "program": program, "socket": socket, "forked_from": source,
             "before": before, "agent": src.get("agent") or "", "model": model or src_model,
