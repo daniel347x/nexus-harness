@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""oc_stamp.py — the launch stamp and the send stamp: what a session is for and what woke it, written at the source.
+
+The shared contract of the launch-stamp program ([ap:CLOD2S]): the launchers and senders write these values (Piece A),
+the usage ledger and History read them back (Piece B). Pure: standard library only, no I/O, never raises on bad input.
+
+  · The LAUNCH STAMP is seven flat keys (LAUNCH_KEYS) in a Claude seat's launch `labels` and in an OpenCode session's
+    `metadata`: `stamp_v` (1), `row` (the codebook row · sub-row code the launcher intends, ROWS), `row_by` (`default` ·
+    `role` · `override`), `leg` (1 at a launch), `socket`, `launcher` (LAUNCHERS) and `program`.
+  · The SEND STAMP is one object (SEND_KEYS) on a message sent into a session: Claude `receipt["stamp"]`, OpenCode
+    `metadata.stamp` on the prompt. `kind` is one of KINDS; `sender` is the caller's session id (or `terminal`, `host`,
+    a script's name), `sender_kind` one of SENDER_KINDS.
+
+Warn, never refuse: a writer returns its stamp with a list of warnings (an unknown row, kind or launcher is kept as
+given; a handle that is not an AP is kept as given); the caller prints at most one ⚠️ line and launches or sends anyway.
+"""
+from __future__ import annotations
+
+import math
+import re
+
+STAMP_VERSION = 1
+LAUNCH_KEYS = ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
+SEND_KEYS = ("v", "kind", "sender", "sender_kind", "leg", "socket", "row")
+
+# Codebook t3's row and sub-row codes (area 3 with the Manager's lock [ap:AU19N4] applied, plus t3 §1's rows that
+# area 3 lacks). FAMILY alone is the code a launcher stamps when it cannot know the sub-row.
+ROWS: dict[str, str] = {
+    "FORKLIFT": "Forklift",
+    "FORKLIFT.seed_launch": "seeds and launches a program",
+    "MGR_TOOL": "Manager tool",
+    "MGR_TOOL.boom": "boom (a program summary for the Manager)",
+    "MGR_TOOL.finder": "finder",
+    "MGR_TOOL.watch": "watch",
+    "MGR_TOOL.status": "story-so-far and status checks",
+    "MGR_TOOL.steer_relay": "steer and relay",
+    "PREPASS": "Pre-pass",
+    "PREPASS.base": "pre-pass base",
+    "PROMPT_AUTHOR": "prompt author",
+    "CONSOLIDATOR": "Consolidator",
+    "CONSOLIDATOR.report": "consolidation report",
+    "CONSOLIDATOR.fan_in": "fan-in of parallel candidates",
+    "SPEC_AUTHOR": "Spec author",
+    "SPEC_AUTHOR.write": "writes a specification",
+    "SPEC_AUTHOR.revise": "revises a specification",
+    "SPEC_AUTHOR.experiment_design": "experiment design",
+    "AUDIT_SPEC": "Specification audit",
+    "AUDIT_SPEC.single": "single auditor",
+    "AUDIT_SPEC.findings": "findings auditor",
+    "AUDIT_SPEC.adjudicator": "adjudicator",
+    "AUDIT_SPEC.strictness": "strictness pass",
+    "AUDIT_IMPL": "Implementation audit",
+    "AUDIT_IMPL.single": "single auditor",
+    "AUDIT_IMPL.findings": "findings auditor",
+    "AUDIT_IMPL.adjudicator": "adjudicator",
+    "AUDIT_IMPL.closure": "closure audit",
+    "AUDIT_REMED": "Remediation audit",
+    "AUDIT_REMED.focused": "focused auditor",
+    "AUDIT_REMED.findings": "findings auditor",
+    "AUDIT_REMED.adjudicator": "adjudicator",
+    "AUDIT_WAVE": "Wave audit",
+    "AUDIT_WAVE.integration": "integration audit",
+    "AUDIT_WAVE.generator": "Waypoint generator",
+    "AUDIT_WAVE.fill_shard": "Waypoint fill shard",
+    "AUDIT_WAVE.verdict_writer": "Waypoint verdict writer",
+    "AUDIT_CONSOL": "Consolidation audit",
+    "AUDIT_CONSOL.single": "single auditor",
+    "AUDIT_OTHER": "Other audit",
+    "AUDIT_OTHER.census": "census",
+    "AUDIT_OTHER.ledger_review": "Ledger review",
+    "AUDIT_OTHER.plan_review": "plan and program reviews",
+    "AUDIT_OTHER.sealed_set": "sealed-set custody",
+    "AUDIT_OTHER.other": "other audit",
+    "IMPL": "Implementer",
+    "IMPL.primary": "builds something new",
+    "IMPL.repair": "fixes a defect, outside a chain",
+    "IMPL.repair_chain": "fixes one chain round's work order",
+    "IMPL.merge": "merges or lands branches",
+    "IMPL.deploy": "deploys, restarts, installs",
+    "IMPL.revise": "revises its own Result",
+    "RESEARCH": "Research",
+    "RESEARCH.measure": "measures or counts",
+    "RESEARCH.design": "design survey",
+    "RESEARCH.evaluate": "evaluates options",
+    "RESEARCH.experiment": "runs a pre-registered experiment",
+    "RESEARCH.ideation": "ideation",
+    "RESEARCH.diagnosis": "diagnosis",
+    "RESEARCH.explain": "explanation for Dan",
+    "RESEARCH.scouting": "outside scouting",
+    "EXPERIMENT_SUBJECT": "Experiment subject",
+    "EXPERIMENT_SUBJECT.replay": "replay run",
+    "EXPERIMENT_SUBJECT.trial": "trial",
+    "EXPERIMENT_SUBJECT.model_check": "model check",
+    "ANALYST": "Analyst",
+    "ANALYST.test_analyst": "test analyst",
+    "ANALYST.test_runner": "test runner and evidence collector",
+    "READER": "Readers and planners",
+    "READER.navigator": "navigator",
+    "READER.planner": "planner",
+    "PROSE": "Prose",
+    "PROSE.prose": "prose for the human",
+    "PROSE.docs": "documentation",
+    "PROSE.presentation": "presentation",
+    "HOUSEKEEPING": "Housekeeping",
+    "HOUSEKEEPING.operations": "machines",
+    "HOUSEKEEPING.curation": "Workflowy and program curation",
+    "SURVEY": "Survey",
+    "SURVEY.support": "support survey (one-off reconnaissance for another seat)",
+    "RECON_FALLBACK": "fallback row",
+    "UNCLEAR": "unclear (reader-only)",
+    # Codebook t3 §1's rows that area 3 lacks.
+    "CONDUCTOR": "Conductor",
+    "MANAGER": "Manager",
+    "MANAGER.native_subagent": "Manager's native subagent (reader-only)",
+    "HELPER": "Helper",
+    "HELPER.quick": "helper of a quick worker",
+    "HELPER.seat": "helper of a program seat, dispatched worker or lead",
+    "HELPER.fork": "helper of a Manager's fork",
+    "HELPER.conductor": "helper of a Conductor",
+    "MEASURE_HELPER": "measurement helper",
+    "NO_NODE": "No node by design",
+    "NO_NODE.tap": "tap",
+    "NO_NODE.probe": "probe",
+    "NO_NODE.warm": "parked warm base",
+}
+READER_ONLY_ROWS = {"UNCLEAR", "MANAGER.native_subagent"}
+
+# The role words a launch already computes for its title (oc_seat.title_role, lower case, spaces) → the default row.
+# Auditors (their family depends on the container), RECON and SUPPORT have none: a reader decides, or --row.
+ROLE_ROWS: dict[str, str] = {
+    "implementer": "IMPL.primary",
+    "spec author": "SPEC_AUTHOR.write",
+    "prompt author": "PROMPT_AUTHOR",
+    "consolidator": "CONSOLIDATOR.report",
+    "consolidation auditor": "AUDIT_CONSOL.single",
+    "test analyst": "ANALYST.test_analyst",
+    "navigator": "READER.navigator",
+    "planner": "READER.planner",
+    "prose worker": "PROSE.prose",
+    "documentation maintainer": "PROSE.docs",
+    "pre pass": "PREPASS.base",
+}
+
+LAUNCHERS: tuple[str, ...] = (
+    "oc_seat.quick", "oc_seat.dispatch", "oc_seat.fork", "oc_seat.fork_self", "oc_seat.forklift", "oc_seat.warm",
+    "oc_launch", "oc_launch.resume", "oc_launch.self_resume", "oc_quick", "oc_view.research", "oc_view.find",
+)
+KINDS: tuple[str, ...] = (
+    "launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota", "human", "notice",
+)
+SENDER_KINDS: tuple[str, ...] = (
+    "manager", "conductor", "worker", "lead seat", "helper", "fork", "session", "unknown",
+    "host", "script", "human", "runtime",
+)
+ROW_BY = ("default", "role", "override")
+
+_AP = re.compile(r"\[?ap:([A-Za-z0-9]{6})\]?", re.I)
+_BARE_AP = re.compile(r"[A-Z0-9]{6}")
+_ROWS_FOLDED = {code.casefold(): code for code in ROWS}
+_KIND_ALIASES = {"followup": "follow-up", "follow_up": "follow-up", "follow up": "follow-up"}
+
+
+def _scalar(value):
+    """A label- and metadata-safe scalar: strings, finite numbers, booleans and None pass; anything else is its str()."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    try:
+        return str(value)[:2000]
+    except Exception:  # noqa: BLE001 — never raise on bad input
+        return "<unprintable>"
+
+
+# @beacon[
+#   id=oc-stamp@ap_handle,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The canonical `[ap:CORE]` form (core upper case) of a program or socket handle, or None for no handle or one that is not an AP; callers keep a non-AP as given, with a warning.,
+# ]
+def ap_handle(value) -> str | None:
+    """`[ap:k7m2qf]`, `ap:K7M2QF` or a bare upper-case six-character core → `[ap:K7M2QF]`; anything else → None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    m = _AP.fullmatch(text)
+    if m:
+        return f"[ap:{m[1].upper()}]"
+    if _BARE_AP.fullmatch(text):
+        return f"[ap:{text}]"
+    return None
+
+
+def check_row(code):
+    """(the canonical code, None) for a known row; (the value as given, a warning) for an unknown one; (None, None)
+    for no row. Case is normalised only to a known code; reader-only rows are known (a writer warns on them itself)."""
+    if code is None:
+        return None, None
+    if not isinstance(code, str):
+        return _scalar(code), f"row {code!r} is not a string"
+    text = code.strip()
+    if not text:
+        return None, None
+    known = _ROWS_FOLDED.get(text.casefold())
+    if known:
+        return known, None
+    return text, f"unknown row {text!r}"
+
+
+def check_kind(kind):
+    """(the canonical kind, None) for one of KINDS or the reader-only `unknown`; (the value as given, a warning)
+    otherwise; (None, None) for no kind."""
+    if kind is None:
+        return None, None
+    if not isinstance(kind, str):
+        return _scalar(kind), f"kind {kind!r} is not a string"
+    text = kind.strip()
+    if not text:
+        return None, None
+    folded = _KIND_ALIASES.get(text.casefold(), text.casefold())
+    if folded in KINDS or folded == "unknown":
+        return folded, None
+    return text, f"unknown kind {text!r}"
+
+
+def _check_handle(name, value, warnings):
+    if value is None or value == "":
+        return None
+    canonical = ap_handle(value)
+    if canonical:
+        return canonical
+    warnings.append(f"{name} {value!r} is not an [ap:…] handle")
+    return _scalar(value)
+
+
+def _check_leg(value, warnings, *, default=None):
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        try:
+            leg = int(value) if not isinstance(value, bool) else None
+        except (TypeError, ValueError, OverflowError):
+            leg = None
+        if leg is not None and leg >= 1 and str(value).strip() == str(leg):
+            return leg
+        warnings.append(f"leg {value!r} is not an integer ≥ 1")
+        return _scalar(value)
+    return value
+
+
+def role_row(role, *, remediation: bool = False) -> str | None:
+    """The default row for a seat's role word (`IMPLEMENTER`, `spec author`, `PRE-PASS` …) through ROLE_ROWS, or None.
+    A remediation implementer is IMPL.repair_chain."""
+    if not isinstance(role, str):
+        return None
+    key = re.sub(r"[\s_-]+", " ", role).strip().casefold()
+    row = ROLE_ROWS.get(key)
+    if row == "IMPL.primary" and remediation:
+        return "IMPL.repair_chain"
+    return row
+
+
+# @beacon[
+#   id=oc-stamp@launch_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The launch stamp a launcher writes into Claude launch labels or OpenCode session metadata: all seven LAUNCH_KEYS, None where unknown (an OpenCode fork must overwrite its base's), plus the warnings to print as one ⚠️ line. An unknown row or launcher, a reader-only row, a non-AP handle: kept as given, warned, never refused.,
+# ]
+def launch_stamp(*, launcher, row=None, row_by=None, program=None, socket=None, leg=1) -> tuple[dict, list[str]]:
+    """Every LAUNCH_KEY, explicit None where unknown, and the warnings. `row_by` defaults to `default` when a row is
+    given without it, and is None when there is no row."""
+    warnings: list[str] = []
+    try:
+        launcher_v = _scalar(launcher.strip() if isinstance(launcher, str) else launcher)
+        if launcher_v not in LAUNCHERS:
+            warnings.append(f"unknown launcher {launcher!r}")
+        row_v, why = check_row(row)
+        if why:
+            warnings.append(why)
+        elif row_v in READER_ONLY_ROWS:
+            warnings.append(f"row {row_v} is reader-only")
+        row_by_v = None
+        if row_v is not None:
+            row_by_v = _scalar(row_by) if row_by is not None else "default"
+            if row_by_v not in ROW_BY:
+                warnings.append(f"unknown row_by {row_by!r}")
+        stamp = {
+            "stamp_v": STAMP_VERSION,
+            "row": row_v,
+            "row_by": row_by_v,
+            "leg": _check_leg(leg, warnings, default=1),
+            "socket": _check_handle("socket", socket, warnings),
+            "launcher": launcher_v,
+            "program": _check_handle("program", program, warnings),
+        }
+        return stamp, warnings
+    except Exception as e:  # noqa: BLE001 — a stamp problem never refuses a launch
+        return ({key: None for key in LAUNCH_KEYS} | {"stamp_v": STAMP_VERSION, "launcher": _scalar(launcher)},
+                warnings + [f"launch stamp failed ({type(e).__name__})"])
+
+
+# @beacon[
+#   id=oc-stamp@send_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The send stamp a script or the host puts on one message into a session ({v, kind, sender, sender_kind} plus leg, socket, row when known; Claude receipt["stamp"], OpenCode metadata.stamp), with its warnings. kind None is a site that cannot classify (readers fall back to wording); an unknown value is kept as given and warned, never refused.,
+# ]
+def send_stamp(*, kind, sender=None, sender_kind=None, leg=None, socket=None, row=None) -> tuple[dict, list[str]]:
+    """`v`, `kind`, `sender`, `sender_kind` always; `leg`, `socket`, `row` only when given. At most 7 scalar keys."""
+    warnings: list[str] = []
+    try:
+        kind_v, why = check_kind(kind)
+        if why:
+            warnings.append(why)
+        elif kind_v == "unknown":
+            warnings.append("kind 'unknown' is reader-only")
+        sender_kind_v = _scalar(sender_kind.strip() if isinstance(sender_kind, str) else sender_kind)
+        if sender_kind_v is not None and sender_kind_v not in SENDER_KINDS:
+            warnings.append(f"unknown sender_kind {sender_kind!r}")
+        stamp = {"v": STAMP_VERSION, "kind": kind_v, "sender": _scalar(sender), "sender_kind": sender_kind_v}
+        if leg is not None:
+            stamp["leg"] = _check_leg(leg, warnings)
+        if socket is not None and socket != "":
+            stamp["socket"] = _check_handle("socket", socket, warnings)
+        row_v, why = check_row(row)
+        if why:
+            warnings.append(why)
+        if row_v is not None:
+            stamp["row"] = row_v
+        return stamp, warnings
+    except Exception as e:  # noqa: BLE001 — a stamp problem never refuses a send
+        return {"v": STAMP_VERSION, "kind": None, "sender": None, "sender_kind": None}, \
+            warnings + [f"send stamp failed ({type(e).__name__})"]
+
+
+def _flat(source) -> dict | None:
+    """The dict holding the launch keys: a host record's `labels`, an OpenCode session's `metadata`, or itself."""
+    if not isinstance(source, dict):
+        return None
+    if "stamp_v" in source:
+        return source
+    for key in ("labels", "metadata"):
+        inner = source.get(key)
+        if isinstance(inner, dict) and "stamp_v" in inner:
+            return inner
+    return None
+
+
+# @beacon[
+#   id=oc-stamp@read_launch_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Reads a launch stamp back from a host record (labels), a labels dict, an OpenCode session (metadata) or a metadata dict: {v, row, row_by, leg, socket, launcher, program, warnings}, or None when unstamped (no stamp_v). Unknown values come back as given, each with a warning.,
+# ]
+def read_launch_stamp(source) -> dict | None:
+    """The stamp as stored, its values checked (never dropped), or None for an unstamped source."""
+    try:
+        flat = _flat(source)
+        if flat is None:
+            return None
+        warnings: list[str] = []
+        v = flat.get("stamp_v")
+        if v != STAMP_VERSION:
+            warnings.append(f"stamp_v {v!r} is not {STAMP_VERSION}")
+        row, why = check_row(flat.get("row"))
+        if why:
+            warnings.append(why)
+        launcher = flat.get("launcher")
+        if launcher is not None and launcher not in LAUNCHERS:
+            warnings.append(f"unknown launcher {launcher!r}")
+        row_by = flat.get("row_by")
+        if row_by is not None and row_by not in ROW_BY:
+            warnings.append(f"unknown row_by {row_by!r}")
+        out = {
+            "v": _scalar(v),
+            "row": row,
+            "row_by": _scalar(row_by),
+            "leg": _check_leg(flat.get("leg"), warnings),
+            "socket": _check_handle("socket", flat.get("socket"), warnings),
+            "launcher": _scalar(launcher),
+            "program": _check_handle("program", flat.get("program"), warnings),
+        }
+        out["warnings"] = warnings
+        return out
+    except Exception as e:  # noqa: BLE001 — a reader never raises on bad input
+        return {key: None for key in ("v", "row", "row_by", "leg", "socket", "launcher", "program")} | {
+            "warnings": [f"launch stamp unreadable ({type(e).__name__})"]}
+
+
+def _send_source(source) -> dict | None:
+    """The stamp object inside a host receipt, an OpenCode message (also under `info`), an inbox item
+    (`payload.metadata.stamp`) or the stamp itself."""
+    if not isinstance(source, dict):
+        return None
+    if "v" in source and "kind" in source:
+        return source
+    stamp = source.get("stamp")
+    if isinstance(stamp, dict):
+        return stamp
+    for holder in (source, source.get("info"), source.get("payload")):
+        if isinstance(holder, dict):
+            meta = holder.get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("stamp"), dict):
+                return meta["stamp"]
+    return None
+
+
+# @beacon[
+#   id=oc-stamp@read_send_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Reads a send stamp back from a host receipt (stamp), an OpenCode message (metadata.stamp, also under info), an inbox item (payload.metadata.stamp) or the stamp itself: {v, kind, sender, sender_kind, leg, socket, row, warnings}, or None when unstamped. The host's {"invalid": reason} comes back with that reason as a warning.,
+# ]
+def read_send_stamp(source) -> dict | None:
+    """The send stamp as stored, its values checked (never dropped), or None for an unstamped message."""
+    try:
+        stamp = _send_source(source)
+        if stamp is None:
+            return None
+        warnings: list[str] = []
+        if "invalid" in stamp and "v" not in stamp:
+            warnings.append(f"stamp invalid at send: {_scalar(stamp.get('invalid'))}")
+        v = stamp.get("v")
+        if v != STAMP_VERSION and "invalid" not in stamp:
+            warnings.append(f"v {v!r} is not {STAMP_VERSION}")
+        kind, why = check_kind(stamp.get("kind"))
+        if why:
+            warnings.append(why)
+        sender_kind = stamp.get("sender_kind")
+        if sender_kind is not None and sender_kind not in SENDER_KINDS:
+            warnings.append(f"unknown sender_kind {sender_kind!r}")
+        row, why = check_row(stamp.get("row"))
+        if why:
+            warnings.append(why)
+        return {
+            "v": _scalar(v),
+            "kind": kind,
+            "sender": _scalar(stamp.get("sender")),
+            "sender_kind": _scalar(sender_kind),
+            "leg": _check_leg(stamp.get("leg"), warnings),
+            "socket": _check_handle("socket", stamp.get("socket"), warnings),
+            "row": row,
+            "warnings": warnings,
+        }
+    except Exception as e:  # noqa: BLE001 — a reader never raises on bad input
+        return {key: None for key in SEND_KEYS} | {"warnings": [f"send stamp unreadable ({type(e).__name__})"]}
+
+
+def warning_line(warnings, what: str = "stamp") -> str | None:
+    """The one ⚠️ line a script prints for a stamp's warnings, or None when there are none."""
+    if not warnings:
+        return None
+    return f"⚠️  {what}: " + "; ".join(str(w) for w in warnings) + " (stamped as given)"

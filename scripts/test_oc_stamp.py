@@ -1,0 +1,200 @@
+"""oc_stamp: the shared launch-stamp and send-stamp module of [ap:CLOD2S] §3.
+
+Pure functions: every writer returns its stamp with warnings and never raises; every reader takes each documented
+source shape and returns None for an unstamped one; unknown values come back as given, with a warning.
+"""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_stamp as S
+
+
+def test_constants_match_the_contract():
+    assert S.STAMP_VERSION == 1
+    assert S.LAUNCH_KEYS == ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
+    assert S.SEND_KEYS == ("v", "kind", "sender", "sender_kind", "leg", "socket", "row")
+    assert S.READER_ONLY_ROWS == {"UNCLEAR", "MANAGER.native_subagent"}
+    assert "unknown" not in S.KINDS
+    assert set(S.KINDS) == {"launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota",
+                            "human", "notice"}
+    for launcher in ("oc_seat.quick", "oc_seat.dispatch", "oc_seat.fork", "oc_seat.fork_self", "oc_seat.forklift",
+                     "oc_seat.warm", "oc_launch", "oc_launch.resume", "oc_launch.self_resume", "oc_quick",
+                     "oc_view.research", "oc_view.find"):
+        assert launcher in S.LAUNCHERS
+    for kind in ("manager", "conductor", "worker", "lead seat", "helper", "session", "unknown", "fork", "host"):
+        assert kind in S.SENDER_KINDS
+
+
+def test_rows_cover_the_lock_and_the_t3_additions():
+    for code in ("FORKLIFT.seed_launch", "MGR_TOOL.status", "AUDIT_OTHER.plan_review", "RESEARCH.diagnosis",
+                 "RESEARCH.explain", "RESEARCH.scouting", "ANALYST.test_runner", "SURVEY.support",
+                 "HOUSEKEEPING.curation", "RECON_FALLBACK", "UNCLEAR", "CONDUCTOR", "MANAGER",
+                 "MANAGER.native_subagent", "HELPER.quick", "HELPER.seat", "HELPER.fork", "HELPER.conductor",
+                 "MEASURE_HELPER", "NO_NODE.tap", "NO_NODE.probe", "NO_NODE.warm", "PREPASS.base", "PROMPT_AUTHOR"):
+        assert code in S.ROWS, code
+    assert "READER.program_review" not in S.ROWS  # P7 rejected it
+    assert S.ROWS["MGR_TOOL.status"] == "story-so-far and status checks"
+    assert S.ROWS["AUDIT_OTHER.plan_review"] == "plan and program reviews"
+    for code in S.ROWS:  # every sub-row's family is itself a code (the family alone when the sub-row is unknown)
+        assert code.split(".")[0] in S.ROWS
+    for row in S.ROLE_ROWS.values():
+        assert row in S.ROWS
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("[ap:K7M2QF]", "[ap:K7M2QF]"), ("[ap:k7m2qf]", "[ap:K7M2QF]"), ("ap:WAMFAU", "[ap:WAMFAU]"),
+    (" [ap:wamfau] ", "[ap:WAMFAU]"), ("WAMFAU", "[ap:WAMFAU]"), ("socket", None), ("", None), (None, None),
+    ("[ap:K7M2]", None), (12, None), ("3f3754e2", None),
+])
+def test_ap_handle(value, expected):
+    assert S.ap_handle(value) == expected
+
+
+def test_check_row_and_kind():
+    assert S.check_row("impl.primary") == ("IMPL.primary", None)
+    assert S.check_row("CONDUCTOR") == ("CONDUCTOR", None)
+    assert S.check_row(None) == (None, None)
+    assert S.check_row("  ") == (None, None)
+    value, why = S.check_row("IMPL.nonsense")
+    assert value == "IMPL.nonsense" and "unknown row" in why
+    assert S.check_row("UNCLEAR") == ("UNCLEAR", None)  # known; a writer warns on reader-only rows itself
+    assert S.check_kind("follow-up") == ("follow-up", None)
+    assert S.check_kind("Follow_Up") == ("follow-up", None)
+    assert S.check_kind("unknown") == ("unknown", None)
+    assert S.check_kind(None) == (None, None)
+    value, why = S.check_kind("wake")
+    assert value == "wake" and "unknown kind" in why
+    value, why = S.check_kind(3)
+    assert value == 3 and why
+
+
+def test_role_row():
+    assert S.role_row("IMPLEMENTER") == "IMPL.primary"
+    assert S.role_row("IMPLEMENTER", remediation=True) == "IMPL.repair_chain"
+    assert S.role_row("SPEC AUTHOR") == "SPEC_AUTHOR.write"
+    assert S.role_row("spec_author") == "SPEC_AUTHOR.write"
+    assert S.role_row("PRE-PASS") == "PREPASS.base"
+    assert S.role_row("FINDINGS AUDITOR") is None
+    assert S.role_row("RECON") is None
+    assert S.role_row(None) is None
+
+
+def test_launch_stamp_writes_every_key_and_no_warning_on_the_normal_case():
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", program="[ap:jzl9ng]", socket="ap:KNFM0Y")
+    assert warnings == []
+    assert stamp == {"stamp_v": 1, "row": None, "row_by": None, "leg": 1, "socket": "[ap:KNFM0Y]",
+                     "launcher": "oc_seat.quick", "program": "[ap:JZL9NG]"}
+    assert tuple(stamp) == S.LAUNCH_KEYS
+    json.dumps(stamp)  # label- and metadata-safe
+
+
+def test_launch_stamp_row_by_defaults_and_overrides():
+    stamp, warnings = S.launch_stamp(launcher="oc_launch", row="CONDUCTOR")
+    assert (stamp["row"], stamp["row_by"], warnings) == ("CONDUCTOR", "default", [])
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.dispatch", row="impl.primary", row_by="role")
+    assert (stamp["row"], stamp["row_by"], warnings) == ("IMPL.primary", "role", [])
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row="MEASURE_HELPER", row_by="override")
+    assert (stamp["row"], stamp["row_by"], warnings) == ("MEASURE_HELPER", "override", [])
+
+
+def test_launch_stamp_warns_and_keeps_unknown_values():
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.nope", row="NOT.a_row", program="Program X",
+                                     socket="3f3754e2", leg=0)
+    assert stamp["launcher"] == "oc_seat.nope"
+    assert stamp["row"] == "NOT.a_row" and stamp["row_by"] == "default"
+    assert stamp["program"] == "Program X" and stamp["socket"] == "3f3754e2"
+    assert stamp["leg"] == 0
+    assert len(warnings) == 5
+    line = S.warning_line(warnings, "launch stamp")
+    assert line.startswith("⚠️") and "\n" not in line
+    assert S.warning_line([]) is None
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row="UNCLEAR")
+    assert stamp["row"] == "UNCLEAR" and any("reader-only" in w for w in warnings)
+
+
+def test_launch_stamp_never_raises_on_bad_input():
+    stamp, warnings = S.launch_stamp(launcher=object(), row=["x"], row_by={}, program=7, socket=float("nan"), leg="x")
+    assert set(stamp) == set(S.LAUNCH_KEYS)
+    assert warnings
+    json.dumps(stamp)
+
+
+def test_send_stamp_shapes():
+    stamp, warnings = S.send_stamp(kind="steer", sender="ses_abc", sender_kind="manager")
+    assert warnings == []
+    assert stamp == {"v": 1, "kind": "steer", "sender": "ses_abc", "sender_kind": "manager"}
+    stamp, warnings = S.send_stamp(kind="follow-up", sender="terminal", sender_kind="unknown", leg=3,
+                                   socket="[ap:knfm0y]", row="ANALYST.test_runner")
+    assert warnings == []
+    assert stamp == {"v": 1, "kind": "follow-up", "sender": "terminal", "sender_kind": "unknown", "leg": 3,
+                     "socket": "[ap:KNFM0Y]", "row": "ANALYST.test_runner"}
+    assert set(stamp) <= set(S.SEND_KEYS)
+
+
+def test_send_stamp_null_kind_is_silent_and_unknowns_warn():
+    stamp, warnings = S.send_stamp(kind=None, sender="host", sender_kind="host")
+    assert stamp["kind"] is None and warnings == []
+    stamp, warnings = S.send_stamp(kind="wake", sender="x", sender_kind="martian", leg="two")
+    assert stamp["kind"] == "wake" and stamp["sender_kind"] == "martian" and stamp["leg"] == "two"
+    assert len(warnings) == 3
+    stamp, warnings = S.send_stamp(kind="unknown")
+    assert stamp["kind"] == "unknown" and warnings
+
+
+def test_read_launch_stamp_from_every_source():
+    stamp, _ = S.launch_stamp(launcher="oc_seat.dispatch", row="IMPL.primary", row_by="role",
+                              program="[ap:JZL9NG]", socket="[ap:KNFM0Y]")
+    expected = {"v": 1, "row": "IMPL.primary", "row_by": "role", "leg": 1, "socket": "[ap:KNFM0Y]",
+                "launcher": "oc_seat.dispatch", "program": "[ap:JZL9NG]", "warnings": []}
+    record = {"id": "cc-1", "labels": {"title": "x", "kind": "worker", **stamp}}
+    session = {"id": "ses_1", "metadata": {"program": "[ap:JZL9NG]", **stamp}}
+    for source in (record, record["labels"], session, session["metadata"]):
+        assert S.read_launch_stamp(source) == expected
+    assert S.read_launch_stamp({"labels": {"title": "x"}}) is None
+    assert S.read_launch_stamp({"metadata": {"program": "[ap:JZL9NG]"}}) is None
+    assert S.read_launch_stamp(None) is None
+    assert S.read_launch_stamp("labels") is None
+
+
+def test_read_launch_stamp_keeps_unknown_values_with_warnings():
+    out = S.read_launch_stamp({"stamp_v": 2, "row": "WHAT.ever", "launcher": "elsewhere", "leg": 1,
+                               "socket": None, "program": None, "row_by": "guess"})
+    assert out["v"] == 2 and out["row"] == "WHAT.ever" and out["launcher"] == "elsewhere"
+    assert out["row_by"] == "guess"
+    assert len(out["warnings"]) == 4
+
+
+def test_read_send_stamp_from_every_source():
+    stamp, _ = S.send_stamp(kind="relay", sender="cc-x", sender_kind="manager")
+    expected = {"v": 1, "kind": "relay", "sender": "cc-x", "sender_kind": "manager", "leg": None, "socket": None,
+                "row": None, "warnings": []}
+    sources = (
+        {"input_id": "u1", "kind": "steer", "stamp": stamp},           # host receipt (its own kind is the method)
+        {"id": "msg_1", "metadata": {"stamp": stamp}},                  # OpenCode message
+        {"info": {"id": "msg_1", "metadata": {"stamp": stamp}}, "parts": []},
+        {"id": "inb_1", "payload": {"metadata": {"stamp": stamp}}},     # pending inbox item
+        stamp,
+    )
+    for source in sources:
+        assert S.read_send_stamp(source) == expected
+    assert S.read_send_stamp({"input_id": "u1", "kind": "steer"}) is None
+    assert S.read_send_stamp({"metadata": {}}) is None
+    assert S.read_send_stamp(None) is None
+
+
+def test_read_send_stamp_invalid_receipt():
+    out = S.read_send_stamp({"stamp": {"invalid": "stamp must be an object"}})
+    assert out["kind"] is None
+    assert out["warnings"] == ["stamp invalid at send: stamp must be an object"]
+
+
+def test_readers_never_raise():
+    class Weird(dict):
+        def get(self, *a, **k):
+            raise RuntimeError("boom")
+    assert S.read_launch_stamp(Weird(stamp_v=1))["warnings"]
+    assert S.read_send_stamp(Weird(v=1, kind="steer"))["warnings"]
