@@ -37,7 +37,7 @@ def dispatched(sid="ses_disp0000000000000001", **md) -> dict:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    e = SimpleNamespace(sessions=[], status={}, sent=[], recorded=[], resumed=[])
+    e = SimpleNamespace(sessions=[], status={}, sent=[], recorded=[], resumed=[], stamps=[])
     monkeypatch.setattr(oc_steer, 'resume_card', lambda root, **kw: e.resumed.append((root, kw)))
 
     async def verified(nnn, source, **k):
@@ -47,8 +47,9 @@ def env(tmp_path, monkeypatch):
         e.recorded.append((a, k))
         return '{"success": true, "ap_id": "STEER1"}'
 
-    def prompt(sid, message, delivery="steer"):
+    def prompt(sid, message, delivery="steer", metadata=None):
         e.sent.append((sid, message, delivery))
+        e.stamps.append((metadata or {}).get("stamp"))
         return 200, {"id": "msg_1"}
 
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: e.sessions)

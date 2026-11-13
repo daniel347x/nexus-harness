@@ -923,6 +923,66 @@ def launch_stamp_for(*, launcher: str, program: str | None = None, socket: str |
     return stamp
 
 
+_SENDER: tuple[str, str] | None = None
+
+
+def stamp_sender() -> tuple[str, str]:
+    """(sender, sender_kind) of this process's caller for its send stamps (contract §1c): one oc_managers.caller_identity
+    read per process, from its own environment (a terminal: `terminal` · `unknown`); never raises."""
+    global _SENDER
+    if _SENDER is None:
+        try:
+            from oc_managers import caller_identity
+            _SENDER = oc_stamp.sender_of(caller_identity())
+        except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops a send
+            _SENDER = ("terminal", "unknown")
+    return _SENDER
+
+
+# @beacon[
+#   id=oc-seat@send_stamp_for,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The send stamp on one message oc_seat sends (launch, or a resume's follow-up with its leg and socket and --row): kind, the caller's own id and kind (stamp_sender), at most one ⚠️ line; OpenCode carries it in the prompt's metadata, Claude only when the host advertises send_stamp.,
+# ]
+def send_stamp_for(kind: str, *, leg: int | None = None, socket: str | None = None, row: str | None = None) -> dict:
+    sender, sender_kind = stamp_sender()
+    stamp, warnings = oc_stamp.send_stamp(kind=kind, sender=sender, sender_kind=sender_kind, leg=leg, socket=socket,
+                                          row=row)
+    if line := oc_stamp.warning_line(warnings, "send stamp"):
+        print(line, flush=True)
+    return stamp
+
+
+def follow_up_leg(sid: str) -> int | None:
+    """A follow-up's leg (contract §2.3): the legs oc_telemetry draws for the session's current history (its loaders,
+    segment_bounds and FOLLOWUP_RX) + 1, so the stamp agrees with the regex by construction. None when unreadable."""
+    try:
+        import oc_telemetry
+        inv = oc_telemetry.Inventory()
+        try:
+            session = inv.get(sid)
+            if session is None:
+                return None
+            steps, _ = oc_telemetry.load_steps(inv, session, use_cache=False)
+        finally:
+            if inv.con is not None:
+                inv.con.close()
+        return len(oc_telemetry.segment_bounds(steps)) + 1
+    except Exception:  # noqa: BLE001 — an unreadable history leaves the leg to the readers' wording fallback
+        return None
+
+
+def follow_up_stamp(sid: str, socket: str, row: str | None = None) -> dict:
+    """`oc_seat resume`'s send stamp: kind follow-up, its leg (one ⚠️ line when it cannot be read; sent anyway), this
+    run's socket and an optional --row."""
+    leg = follow_up_leg(sid)
+    if leg is None:
+        print(f"⚠️  send stamp: the leg of {sid}'s follow-up could not be read from its history; sending without it",
+              flush=True)
+    return send_stamp_for("follow-up", leg=leg, socket=socket, row=row)
+
+
 def manager_fork_stamp(*, forklift: bool, row: str | None = None) -> dict:
     """A Manager fork's launch stamp on either runtime: no socket or program (its result AP stays in `result`); a
     forklift seeds and launches a program (FORKLIFT.seed_launch)."""
@@ -1182,7 +1242,8 @@ def create_base(*, program: str, agent: str, model: str, role: str, maps: list[s
     if conductor:
         meta["conductor_sid"], meta["conductor_n"] = conductor
     title = f"{title_prefix(program, conductor)} ▸ warm · {label or bid}".strip()
-    sid, _ = warm(text, agent, parse_model_ref(model + (f"#{level}" if level else "")), title=title, metadata=meta)
+    sid, _ = warm(text, agent, parse_model_ref(model + (f"#{level}" if level else "")), title=title, metadata=meta,
+                  stamp=send_stamp_for("launch", leg=1))
     with map_lock():
         m = read_map()
         m[bid] = sid
@@ -1376,7 +1437,7 @@ def cmd_fork(a) -> int:
         set_model(sid, parse_model_ref(f"{model}#{want}"))
     prompt = (fork_claude_prompt(sid=sid, base=base, base_socket=md.get("socket"), socket=a.socket, program=program)
               if conversation else seat_prompt(sid=sid, base=base, role=role, program=program, socket=a.socket))
-    send(sid, prompt)
+    send(sid, prompt, stamp=send_stamp_for("launch", leg=1, socket=a.socket))
     if a.no_wait:
         return no_doorbell(sid)
     return rang(sid, do_wait(sid, a.timeout))
@@ -1460,7 +1521,7 @@ def fork_claude(a) -> int:
                               role=record["role"], cwd=record["cwd"], socket=a.socket, program=program, parent=parent,
                               agent=agent, owning_conductor=cond[0] if cond else record.get("owning_conductor"),
                               context_target=a.target, labels=labels, execution_id=eid, on_id=announce,
-                              fork_from=base)
+                              fork_from=base, stamp=send_stamp_for("launch", leg=1, socket=a.socket))
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
@@ -1592,7 +1653,7 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): anthropic/* routes to Claude Code Max, else validate and create in the quick-worker folder with the launch stamp in its metadata (launcher given by the caller; row --row, else the caller's default, else HELPER.<parent kind>, else the declared role); preserve title numbering, wait for Workflowy MCP and print id before sending.,
+#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): an anthropic model routes to Claude Code Max, else validate and create in the quick-worker folder with the launch stamp in its metadata (launcher given by the caller; row --row, else the caller's default, else HELPER.<parent kind>, else the declared role) and a launch send stamp on its first prompt; preserve title numbering, wait for Workflowy MCP and print id before sending.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -1663,7 +1724,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     sid = s["id"]
     print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
           f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
-    send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles))
+    send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles),
+         stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
 
@@ -1769,7 +1831,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                                                   as_said="as your instructions say", map_handles=map_handles),
                               role="helper" if helper else "worker", cwd=QUICK_DIR, socket=socket, program=program,
                               parent=parent_seat, agent=agent, owning_conductor=cond[0] if cond else None,
-                              context_target=target, labels=labels, execution_id=eid, on_id=announce)
+                              context_target=target, labels=labels, execution_id=eid, on_id=announce,
+                              stamp=send_stamp_for("launch", leg=1, socket=socket))
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
@@ -1973,7 +2036,8 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
         set_model(sid, parse_model_ref(model))
         print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
               "on the first call")
-    send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handles=map_handles or []))
+    send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handles=map_handles or []),
+         stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
 
@@ -2624,7 +2688,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
             res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
                                   role="worker", cwd=record["cwd"], socket=None, labels=labels, execution_id=eid,
                                   on_id=announce, fork_from=me, fork_self_binding=binding, host=host,
-                                  precheck=precheck)
+                                  precheck=precheck, stamp=send_stamp_for("launch", leg=1))
     except (SystemExit, oc_backend.SeatError) as e:
         if not started:
             exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
@@ -3084,7 +3148,8 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     sid = s["id"]
     print(f"🚀 {'LEAD SEAT' if lead else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(explicit, agent)}) · "
           f"fresh, no seat base · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
-    send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead))
+    send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead),
+         stamp=send_stamp_for("launch", leg=1, socket=socket))
     return sid
 
 
@@ -3133,7 +3198,7 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
                               prompt=dispatch_prompt(sid=eid, socket=socket, program=program, lead=lead),
                               role="worker", cwd=CAST_CWD, socket=socket, program=program, agent=agent,
                               owning_conductor=cond[0] if cond else None, context_target=target, labels=labels,
-                              execution_id=eid, on_id=announce)
+                              execution_id=eid, on_id=announce, stamp=send_stamp_for("launch", leg=1, socket=socket))
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
@@ -3966,7 +4031,7 @@ def cmd_resume(a) -> int:
     seal_warning((session.get("metadata") or {}).get("program"))
     if variant != prior:
         set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
-    send(a.sid, follow_up_prompt(a.sid, a.socket))
+    send(a.sid, follow_up_prompt(a.sid, a.socket), stamp=follow_up_stamp(a.sid, a.socket, getattr(a, "row", None)))
     level = level_label(variant, agent) if variant else "native default (no variant)"
     print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:
@@ -4011,7 +4076,8 @@ def cmd_resume_claude(a) -> int:
                              "To extend its reading on purpose, pass --extend. Nothing sent.")
         seal_warning(status.get("program") or (status.get("labels") or {}).get("program"))
         oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force,   # prints its own 📨 line
-                            switch=switch if (switch["model"] or switch["effort"]) else None)
+                            switch=switch if (switch["model"] or switch["effort"]) else None,
+                            stamp=follow_up_stamp(eid, a.socket, getattr(a, "row", None)))
         print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
         if a.no_wait:
             return no_doorbell(eid)
@@ -4232,6 +4298,8 @@ def main() -> int:
                    "the follow-up, verified by readback (OpenCode: not implemented yet)")
     r.add_argument("--extend", action="store_true", help="extend a pre-pass's reading on purpose (dispatch "
                    "--pre-pass); author jobs fork it instead")
+    r.add_argument("--row", help="the codebook row of this follow-up's own job (its send stamp; the session's launch "
+                   "row is unchanged): " + ROW_HELP)
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     ca = sub.add_parser("cancel", help="a Claude seat (cc-…) only: cancel its scheduled recovery and close its input "

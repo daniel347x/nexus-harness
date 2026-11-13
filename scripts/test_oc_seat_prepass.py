@@ -102,7 +102,7 @@ def native(monkeypatch):
             raise SystemExit(f"switching {sid} failed")
         sessions[sid]["model"] = copy.deepcopy(ref)
 
-    def send(sid, text):
+    def send(sid, text, stamp=None):
         events.append(("send", sid, text))
         if state.send_error:
             raise SystemExit(f"prompt to {sid} failed")
@@ -189,10 +189,10 @@ def test_only_completed_marked_reading_on_a_distinct_normalized_socket_is_copied
 @pytest.mark.parametrize("variant,switched", [(None, False), ("xhigh", False), ("high", True)])
 def test_first_job_level_order_and_source_identity(native, variant, switched, capsys, monkeypatch):
     original_send = S.send
-    def send(sid, text):
+    def send(sid, text, stamp=None):
         assert sid in capsys.readouterr().out            # announce BEFORE switch/send failure can lose ownership
         assert native.sessions[sid]["model"]["variant"] == (variant or "xhigh")
-        original_send(sid, text)
+        original_send(sid, text, stamp=stamp)
     monkeypatch.setattr(S, "send", send)
     S.cmd_fork(fork_args(variant=variant))
     assert [e[0] for e in native.events] == ["native_fork", "patch", *(["switch"] if switched else []), "send"]

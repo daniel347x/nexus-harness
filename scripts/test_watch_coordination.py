@@ -8,6 +8,7 @@ import oc_managers
 from claude_headless.host import NativeSession
 from claude_headless.store import Store
 from claude_headless.watch_coordination import WatchCoordination, GRACE
+from claude_headless import watch_coordination
 
 
 def run(coro):
@@ -39,7 +40,8 @@ class Lab:
                   'owner': 'host', 'initialized': True, 'state': 'ready', 'number': number}
         self.records[eid] = record
         lock = asyncio.Lock()
-        async def send(mid, submitted, original, *, steer=False, admission_check=None):
+        async def send(mid, submitted, original, *, steer=False, admission_check=None, stamp=None):
+            assert stamp == watch_coordination.NOTICE_STAMP     # the host's own notice, stamped at the source
             async with lock:
                 previous = self.store.get('receipts', eid[3:], mid)
                 if previous:
@@ -308,7 +310,8 @@ def test_real_opencode_transport_retains_exact_id_and_body(monkeypatch, tmp_path
         receipt = await lab.owner.open_code('receipt', note)
         assert receipt['delivered'] and receipt['submitted'] == note['submitted']
     run(scenario())
-    assert calls == [('ses_primary', 'factual notice', {'delivery': 'steer', 'id': 'msg_exact'})]
+    assert calls == [('ses_primary', 'factual notice', {'delivery': 'steer', 'id': 'msg_exact',
+                                                        'metadata': {'stamp': watch_coordination.NOTICE_STAMP}})]
 
 
 def test_sent_primary_return_and_new_generation_get_fresh_obligations(tmp_path):

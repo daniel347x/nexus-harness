@@ -255,9 +255,12 @@ class OpenCode:
 
     def send(self, sid: str, text: str, mid: str) -> str:
         """delivered (durably admitted under our id: an idle session runs it, a busy one takes it at its next step;
-        the first admission of an id wins, so a resend is never a second input) · gone (no such session) · failed."""
+        the first admission of an id wins, so a resend is never a second input) · gone (no such session) · failed.
+        The notice carries its send stamp (kind restart, sender oc_strands) in the prompt's metadata."""
+        import oc_stamp
+        stamp, _ = oc_stamp.send_stamp(kind="restart", sender="oc_strands", sender_kind="script")
         try:
-            code, item = self._prompt(sid, text, delivery="steer", id=mid)
+            code, item = self._prompt(sid, text, delivery="steer", id=mid, metadata={"stamp": stamp})
         except (OSError, urllib.error.URLError, TimeoutError):
             return "failed"
         if code == 404:

@@ -259,7 +259,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
                        "step (the still-running shell itself is omitted); the creating call is identified above.")
         try:
-            mid = send(sid, prompt)
+            mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
         except BaseException:
             print(f"⚠️ fork {sid} exists; its first-input outcome is uncertain. Inspect `oc.sh seat info {sid}`; "
                   "never repeat the creating call.", flush=True)

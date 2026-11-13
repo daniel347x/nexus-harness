@@ -150,10 +150,23 @@ def resolve(handle: str) -> tuple[str, str, str | None, str | None]:
 
 # ----------------------------------------------------------------------------- Claude Code
 
-def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.monotonic, sleep=time.sleep):
+def question_stamp(asking: dict | None) -> dict:
+    """The question's send stamp (contract [ap:CLOD2S] §1c): kind question, sent by the asker (its identity, already
+    read); at most one ⚠️ line, never a refusal."""
+    import oc_stamp
+    sender, sender_kind = oc_stamp.sender_of(asking)
+    stamp, warnings = oc_stamp.send_stamp(kind="question", sender=sender, sender_kind=sender_kind)
+    if line := oc_stamp.warning_line(warnings, "send stamp"):
+        print(line, flush=True)
+    return stamp
+
+
+def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.monotonic, sleep=time.sleep,
+                stamp: dict | None = None):
     """Send the question ONCE through the steer path's host gate → (receipt uuid, state at send, record, notes).
     A turn that begins just before the send refuses it with nothing delivered: the gate is read again (a delivered
-    message is never sent twice). Raises Refused (nothing sent) or SeatError."""
+    message is never sent twice). `stamp` rides on whichever send it takes when the host takes it. Raises Refused
+    (nothing sent) or SeatError."""
     notes: list[str] = []
     record = host.call("state", execution_id=eid, wait=True)
     first, reason = record, ""
@@ -172,13 +185,14 @@ def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.mon
         if verdict != "wait":
             try:
                 if verdict == "steer":
-                    receipt = oc_claude.steer(host, eid, record["generation"], message, budget=3.0, out=notes.append)
+                    receipt = oc_claude.steer(host, eid, record["generation"], message, budget=3.0, out=notes.append,
+                                              stamp=stamp)
                     return receipt["message_uuid"], "mid-turn", record, notes
                 if verdict == "open" and oc_backend.seat_busy({**record, "pending_recovery": None}):
-                    receipt = oc_steer.claude_send(host, eid, "open", record, message, out=notes.append)
+                    receipt = oc_steer.claude_send(host, eid, "open", record, message, out=notes.append, stamp=stamp)
                     return receipt["message_uuid"], "waiting in background", record, notes
                 sent = oc_claude.follow_up(eid, message, host=host, force=True, out=notes.append,
-                                           ready_budget=max(60.0, deadline - clock()))
+                                           ready_budget=max(60.0, deadline - clock()), stamp=stamp)
                 return (sent["message_uuid"], "idle" + (", its process had ended: resumed" if sent["resumed"] else ""),
                         record, notes)
             except SeatError as e:
@@ -294,8 +308,9 @@ def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monoton
 
 # ----------------------------------------------------------------------------- OpenCode
 
-def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
-    """Send the question ONCE (steer delivery: taken at its next step boundary) → (msg_ id, state at send, session)."""
+def send_opencode(sid: str, message: str, *, stamp: dict | None = None) -> tuple[str, str, dict]:
+    """Send the question ONCE (steer delivery: taken at its next step boundary; `stamp` in its metadata) → (msg_ id,
+    state at send, session)."""
     from oc_running import is_manager_session
     try:
         session = oc_session(sid)
@@ -309,7 +324,8 @@ def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
         raise Refused(f"{sid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
     ok, status = oc_status()
     state = ("busy (read at its next step boundary)" if sid in status else "idle") if ok else "status unknown"
-    code, item = oc_prompt(sid, message, delivery="steer")
+    code, item = (oc_prompt(sid, message, delivery="steer", metadata={"stamp": stamp}) if stamp
+                  else oc_prompt(sid, message, delivery="steer"))
     mid = item.get("id") if isinstance(item, dict) else None
     if code != 200 or not mid:
         raise Refused(f"the OpenCode server did not accept the question (HTTP {code}: {str(item)[:200]})")
@@ -707,7 +723,9 @@ def ask(a: argparse.Namespace) -> int:
                 state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
                 verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         else:
-            mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline)
+            mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline,
+                                                    stamp=question_stamp(asking) if oc_claude.host_send_stamps(host)
+                                                    else None)
             sent(mid, state, named_socket or record.get("socket"), record.get("program"))
             verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         title = str((record.get("labels") or {}).get("title") or "")
@@ -731,7 +749,7 @@ def ask(a: argparse.Namespace) -> int:
                 own = (ledger_read(sid, mid) or {}).get("state") == "idle"   # its own turn, by the state at send
                 verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, whole_turn=own)
         else:
-            mid, state, session = send_opencode(sid, compose(question, asking))
+            mid, state, session = send_opencode(sid, compose(question, asking), stamp=question_stamp(asking))
             md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
             sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"))
             verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, whole_turn=state == "idle")

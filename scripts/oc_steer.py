@@ -265,6 +265,30 @@ def identify() -> dict:
     return oc_managers.caller_identity()
 
 
+STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
+"""A composed label's verb → the send kind (contract [ap:CLOD2S] §1c), read off the message this script composed."""
+
+
+# @beacon[
+#   id=oc_steer@steer_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The send stamp of one steer: its kind from the verb of the label this script composed (LABEL_HEAD: rules → relay, writes → steer, asks → question; no label → null), its sender the caller's own identity (who, else one caller_identity read). Carried in OpenCode's prompt metadata and, on a host that advertises send_stamp, on the Claude receipt; a stamp problem prints one ⚠️ line and never stops the steer.,
+# ]
+def steer_stamp(message: str, who: dict | None) -> dict:
+    import oc_stamp
+    m = LABEL_HEAD.match(message or "")
+    kind = STEER_KINDS.get((m.group("kind") or m.group("dan")) if m else None)
+    try:
+        sender, sender_kind = oc_stamp.sender_of(who if who is not None else identify())
+    except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops a steer
+        sender, sender_kind = "terminal", "unknown"
+    stamp, warnings = oc_stamp.send_stamp(kind=kind, sender=sender, sender_kind=sender_kind)
+    if line := oc_stamp.warning_line(warnings, "send stamp"):
+        print(line, flush=True)
+    return stamp
+
+
 def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = None, *, to_worker: bool = False) -> dict:
     """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind} for compose. A Manager
     (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's --asks and
@@ -670,10 +694,10 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 #   id=oc_steer@claude_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver; a lost reply reads the receipt, never resends).,
+#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver, with the caller's send stamp when the host takes it; a lost reply reads the receipt, never resends).,
 # ]
 def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
-                out=print) -> dict:
+                out=print, stamp: dict | None = None) -> dict:
     """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
     model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
     fresh message UUID, observed until Claude echoes it). Raises oc_backend.SeatError."""
@@ -683,7 +707,7 @@ def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, cha
         record = oc_claude.wait_ready(host, eid, out=out)
     if changes:
         record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
-    return oc_claude.deliver(host, eid, record["generation"], message, out=out)
+    return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp)
 
 
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
@@ -825,6 +849,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     deadline = time.monotonic() + args.max
     waited_from = time.monotonic()
+    send_stamp = steer_stamp(message, who) if oc_claude.host_send_stamps(host) else None
     if verdict == "wait":
         print(f"⏳ --queue: held HERE (never in a hidden host queue) until its own turn ends; watching up to "
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
@@ -843,7 +868,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             verdict, reason, record = got
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
         try:
-            receipt = claude_send(host, eid, verdict, record, message, changes=changes)
+            receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp)
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -866,7 +891,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     if verdict == "steer":
         try:
-            receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait)
+            receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait,
+                                      stamp=send_stamp)
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
             print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
@@ -1259,7 +1285,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         print("DRY RUN — nothing sent, nothing written.")
         return 0
 
-    code, item = oc_prompt(sid, message, delivery=delivery)
+    code, item = oc_prompt(sid, message, delivery=delivery, metadata={"stamp": steer_stamp(message, who)})
     mid = item.get("id") if isinstance(item, dict) else None
     print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
     if code != 200 or not mid:

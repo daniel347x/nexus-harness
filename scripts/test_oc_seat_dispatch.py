@@ -75,7 +75,10 @@ def opencode(monkeypatch):
         seen["created"].append(k)
         return 200, {"id": f"ses_fresh{len(seen['created'])}"}
     monkeypatch.setattr(oc_seat, "oc_create_session", create)
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text: seen["sent"].append((sid, text)))
+    def send(sid, text, stamp=None):
+        seen["sent"].append((sid, text))
+        seen.setdefault("stamps", []).append(stamp)
+    monkeypatch.setattr(oc_seat, "send", send)
     return seen
 
 
@@ -345,7 +348,7 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
 
 
 def test_opencode_pre_pass_pins_fast_and_announces_before_send(host, opencode, monkeypatch, capsys):
-    def send(sid, text):
+    def send(sid, text, **k):
         announced = capsys.readouterr().out
         assert sid in announced and "PRE-PASS" in announced and "openai/gpt-6.1-sol-fast" in announced
         opencode["sent"].append((sid, text))
@@ -396,7 +399,7 @@ def test_fork_refuses_a_base_whose_model_is_anthropic_unless_the_switch_says_ope
     monkeypatch.setattr(oc_seat, "conductor_of", lambda p: None)
     monkeypatch.setattr(oc_seat, "manager_session", lambda: "183")
     monkeypatch.setattr(oc_seat, "fork_session", lambda *a, **k: forked.append(a) or "ses_seat")
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text: None)
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: None)
     a = SimpleNamespace(base="sb-x", socket="[ap:S]", parent_seat=None, title=None, no_wait=True, timeout=5,
                         force=False, variant=None, target=None)
     with pytest.raises(SystemExit, match="Start a Claude lead seat fresh"):

@@ -98,7 +98,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(oc_seat, "oc_messages", lambda p: [{"id": "msg_before"}])
     monkeypatch.setattr(oc_seat, "oc_create_session", create)
     monkeypatch.setattr(oc_seat, "fork_session", fork)
-    monkeypatch.setattr(oc_seat, "send", lambda *a: seen["sent"].append(a))
+    monkeypatch.setattr(oc_seat, "send", lambda *a, **k: seen["sent"].append(a))
     monkeypatch.setattr(oc_seat.oc_claude, "new_execution_id", lambda: "cc-00000000-0000-0000-0000-000000000008")
     monkeypatch.setattr(oc_seat.oc_claude, "start", claude)
     composed = {"kind": "test", "text": "offline prompt", "prompt_sha256": "a" * 64}

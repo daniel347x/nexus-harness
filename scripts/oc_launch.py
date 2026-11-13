@@ -498,6 +498,21 @@ def conductor_stamp(program: str, launcher: str) -> dict:
     return stamp
 
 
+def ignition_stamp() -> dict:
+    """The ignition's send stamp (contract §1c): kind launch, leg 1, sent by the caller's own session
+    (oc_managers.caller_identity, one read; a terminal is `terminal`); one ⚠️ line for a stamp problem, never a refusal."""
+    import oc_stamp
+    try:
+        from oc_managers import caller_identity
+        sender, sender_kind = oc_stamp.sender_of(caller_identity())
+    except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops an ignition
+        sender, sender_kind = "terminal", "unknown"
+    stamp, warnings = oc_stamp.send_stamp(kind="launch", sender=sender, sender_kind=sender_kind, leg=1)
+    if line := oc_stamp.warning_line(warnings, "send stamp"):
+        print(line, flush=True)
+    return stamp
+
+
 def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
                             composed: dict, launcher: str = "oc_launch") -> dict:
     """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place),
@@ -988,7 +1003,7 @@ async def run(args: argparse.Namespace) -> int:
                 started = oc_claude.start(model=model_id, effort=args.variant, system_prompt=composed["text"],
                                           prompt=ignition, role="conductor", cwd=CONDUCTOR_CWD, program=program,
                                           agent=CONDUCTOR_AGENT, context_target=args.target, labels=labels,
-                                          execution_id=eid, host=host, on_id=verify_launch)
+                                          execution_id=eid, host=host, on_id=verify_launch, stamp=ignition_stamp())
             except oc_backend.SeatError as e:
                 code = oc_backend.report(e, sys.stdout)
                 if "record" not in launched:
@@ -1043,7 +1058,7 @@ async def run(args: argparse.Namespace) -> int:
             print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
             # ---- 4. ignite → confirm → bind
-            code, item = oc_prompt(sid, ignition)
+            code, item = oc_prompt(sid, ignition, metadata={"stamp": ignition_stamp()})
             mid = item.get("id") if isinstance(item, dict) else None
             print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
             if code != 200 or not mid:

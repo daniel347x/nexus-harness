@@ -127,6 +127,34 @@ def validate_labels(labels):
     return clean
 
 
+# @beacon[
+#   id=opc@validate_stamp,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The send stamp a Send or steer may carry (scripts/oc_stamp.py: {v, kind, sender, sender_kind, leg?, socket?, row?}) checked like labels, by shape only: at most 8 lowercase keys with JSON scalar values. Never a refusal: a bad stamp is kept as {"invalid": reason} on the receipt and the Send goes ahead.,
+# ]
+def validate_stamp(stamp):
+    """None → None; a well-formed stamp → a clean copy; anything else → {'invalid': reason}. Never raises."""
+    if stamp is None:
+        return None
+    if not isinstance(stamp, dict):
+        return {'invalid': 'stamp must be an object'}
+    if len(stamp) > 8:
+        return {'invalid': 'stamp has more than 8 entries'}
+    clean = {}
+    for key, value in stamp.items():
+        if not isinstance(key, str) or not LABEL_KEY.fullmatch(key):
+            return {'invalid': 'stamp keys must be lowercase identifiers'}
+        if isinstance(value, str):
+            if len(value) > 2000:
+                return {'invalid': f'stamp value {key} is longer than 2000 characters'}
+        elif not (value is None or type(value) in (bool, int) or
+                  (type(value) is float and math.isfinite(value))):
+            return {'invalid': f'stamp value {key} is not a string, finite number, boolean or null'}
+        clean[key] = value
+    return clean
+
+
 def released_receipt(receipt):
     """An unfinished input that no longer gates Send: a recovery continue superseded it, a
     reconnect proved its process gone (a new process can never answer it), or an operator released
@@ -1823,12 +1851,13 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-#   comment=One journaled user line per caller UUID, never resent, after Workflowy readiness. An optional internal coordination admission check runs under the command lock after readiness and before receipt admission; ordinary Send, observer retirement and steer semantics stay unchanged.,
+#   comment=One journaled user line per caller UUID, never resent, after Workflowy readiness. An optional internal coordination admission check runs under the command lock after readiness and before receipt admission; the caller's send stamp (validate_stamp; an invalid one kept as {"invalid": …}, never a refusal) is stored as receipt["stamp"]; ordinary Send, observer retirement and steer semantics stay unchanged.,
     # ]
-    async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None):
+    async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None):
         mid = native_id(mid)
         if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
             raise ValueError('nonempty submitted and exact original text required')
+        stamp = validate_stamp(stamp)
         async with self.command_lock:
             previous = self.store.get('receipts', self.sid, mid)
             if previous:
@@ -1892,6 +1921,10 @@ class NativeSession:
                 receipt.update(kind='steer', turn_open_at_send=turn_open, queued=False, delivered=False)
             if recovery_id:
                 receipt['recovery_id'] = recovery_id
+            if stamp is not None:
+                # What kind of message this is (a launch, a follow-up, a steer, a recovery …) and who sent it, as its
+                # sender stamped it: never read from the wording. `kind` above stays the native steer method's.
+                receipt['stamp'] = stamp
             if self.record.get('pending_escalations'):
                 # An escalation is addressed to whoever writes next: Dan for a Manager, the owning
                 # Conductor (or the Manager) for a seat. Their message is the disposition, so open
@@ -3946,6 +3979,9 @@ class Host:
                     # launch accepts fork_self_binding: a Manager forks itself into a worker from inside its own
                     # turn (oc_seat quick --fork-self refuses on a host without it).
                     'manager_fork': 1,
+                    # send/steer accept `stamp` (the sender's kind and identity, kept as receipt["stamp"]); scripts
+                    # send one only to a host advertising this, since an older one refuses an unknown parameter.
+                    'send_stamp': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,

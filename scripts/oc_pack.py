@@ -348,9 +348,10 @@ def fork_session(source_sid: str, title: str, metadata: dict | None = None, befo
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def send(sid: str, text: str) -> str:
-    """Prompt a session, which runs on its own agent and model → the prompt's msg_ id. A refusal stops loudly."""
-    code, item = oc_prompt(sid, text)
+def send(sid: str, text: str, *, stamp: dict | None = None) -> str:
+    """Prompt a session, which runs on its own agent and model → the prompt's msg_ id. A refusal stops loudly. `stamp`
+    (oc_stamp.send_stamp) rides in the prompt's metadata; none sends exactly today's body."""
+    code, item = oc_prompt(sid, text, metadata={"stamp": stamp}) if stamp else oc_prompt(sid, text)
     if code != 200 or not isinstance(item, dict) or not item.get("id"):
         raise SystemExit(f"❌ prompt to {sid} → {code}: {str(item)[:300]}")
     return item["id"]
@@ -413,13 +414,14 @@ def fmt_turn(k: int, m: dict) -> str:
 #   comment=Park a snapshot: a fresh top-level session whose ONLY message is the snapshot; the model replies ACK; every seat forks from it.,
 # ]
 def warm(text: str, agent: str | None, model: dict, *, title: str, metadata: dict | None = None,
-         timeout_s: int = 600) -> tuple[str, dict]:
+         timeout_s: int = 600, stamp: dict | None = None) -> tuple[str, dict]:
     """PARK a snapshot: a fresh session whose only message is `text`; the model replies ACK and the session stays as it
     is. Every seat forks from it, so a fork's prefix is byte-identical by construction and served as a cache READ.
-    `model` is {providerID, id, variant}: the thinking level is part of it, and every fork inherits it.
+    `model` is {providerID, id, variant}: the thinking level is part of it, and every fork inherits it. `stamp` is the
+    snapshot message's send stamp (its prompt metadata, not its text: the prefix stays byte-identical).
     → (session id, token counts of the ACK turn). Keeps no state: the caller records the id."""
     sid = create_session(title, agent=agent, model=model, metadata=metadata)
-    send(sid, text)
+    send(sid, text, stamp=stamp)
     asst = wait_idle(sid, timeout_s)
     if not asst:
         raise SystemExit(f"❌ parked session {sid} ended without an answer — inspect with oc_seat info {sid}")

@@ -400,9 +400,9 @@ def native(tmp_path, monkeypatch):
             raise state["fork_error"]
         return NEW
 
-    def send(sid, prompt):
+    def send(sid, prompt, stamp=None):
         state["events"].append("send")
-        state["sends"].append({"sid": sid, "prompt": prompt})
+        state["sends"].append({"sid": sid, "prompt": prompt, "stamp": stamp})
         if state["send_error"]:
             raise state["send_error"]
         return FIRST

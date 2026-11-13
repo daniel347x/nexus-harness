@@ -334,6 +334,16 @@ def send_stamp(*, kind, sender=None, sender_kind=None, leg=None, socket=None, ro
             warnings + [f"send stamp failed ({type(e).__name__})"]
 
 
+def sender_of(who) -> tuple[str, str]:
+    """(sender, sender_kind) of a send stamp from oc_managers.caller_identity's answer: the caller's own session id,
+    else `terminal`; its kind, written `fork` for a Manager's fork (`fork` true)."""
+    who = who if isinstance(who, dict) else {}
+    sender = who.get("conversation") or "terminal"
+    if who.get("fork"):
+        return sender, "fork"
+    return sender, who.get("kind") or ("manager" if who.get("manager") else "unknown")
+
+
 def claude_labels(stamp: dict) -> dict:
     """A launch stamp in Claude launch-label form: the keys whose value is known. A host record's labels are its own
     (immutable, never inherited from a fork's base), so an absent key reads as None and saves one of the 32 slots;

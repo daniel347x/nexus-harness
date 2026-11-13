@@ -10,6 +10,14 @@ from .manager_notice import bounded_notice, notice_value
 OPERATOR_STATUSES = ('deferred_by_operator', 'cancelled_by_operator')
 
 
+def notice_kind(episode):
+    """The send kind of an episode's notice (scripts/oc_stamp.py KINDS): `quota` for a usage-limit episode, `restart`
+    for the restart and account-switch notices (account_switch, and observer_recovery: the guarded restart/switch
+    lifecycle). Every episode kind today is one of the latter."""
+    kind = str(episode.get('kind') or '')
+    return 'quota' if 'quota' in kind or 'usage' in kind else 'restart'
+
+
 def when(value):
     try:
         stamp = (datetime.fromtimestamp(value) if isinstance(value, (int, float))
@@ -330,7 +338,8 @@ class QuotaWake:
                           generation=session.generation, submission=retained)
                 # The native Send's only pre-admission await is its command lock. Operator control
                 # can stop this private task while it waits there; never cancel reconnect/real work.
-                await session.send(latest['message_uuid'], submitted, submitted, steer=True)
+                await session.send(latest['message_uuid'], submitted, submitted, steer=True,
+                                   stamp={'v': 1, 'kind': notice_kind(latest), 'sender': 'host', 'sender_kind': 'host'})
             admission = asyncio.create_task(admit())
             pending = self.admissions.setdefault(key, set())
             pending.add(admission)

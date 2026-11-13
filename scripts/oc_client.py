@@ -295,12 +295,13 @@ def oc_update_session(sid: str, *, title: str | None = None, metadata: dict | No
 
 
 def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | None = None,
-              *, id: str | None = None) -> tuple[int, Any]:
+              *, id: str | None = None, metadata: dict | None = None) -> tuple[int, Any]:
     """Queue a prompt (always asynchronous); 200 → the inbox item {id: msg_…, payload, delivery}.
     delivery: "steer" (the default: taken at the session's next step boundary, e.g. when a running tool call returns)
     | "queue" (taken only after the current turn ends). An idle session is woken unless resume is False. `id` is a
     caller-chosen native `msg_…` id; the first admission wins upstream without comparing the body, so compare the
-    returned item before acknowledging anything."""
+    returned item before acknowledging anything. `metadata` (the send stamp, {"stamp": {…}}: oc_stamp) is kept on the
+    message; the prompt route accepts it (proved on the running server's /openapi.json, OpenCode 2.2.6)."""
     body: dict[str, Any] = {"text": text}
     if delivery:
         body["delivery"] = delivery
@@ -308,6 +309,8 @@ def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | N
         body["resume"] = resume
     if id:
         body["id"] = id
+    if metadata:
+        body["metadata"] = metadata
     return oc_request("POST", f"/api/session/{sid}/prompt", body)
 
 

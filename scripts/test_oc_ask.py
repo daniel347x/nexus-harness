@@ -32,7 +32,7 @@ def done(text):
 
 @pytest.fixture
 def claude(monkeypatch, tmp_path):
-    env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[], edits=[],
+    env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[], edits=[], stamps=[],
                           asker={"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"})
     host = SimpleNamespace(health={"implemented": ["steer"], "escalations_at_send": "recorded"},
                            call=lambda method, **p: env.record if method == "state" else env.receipts.get(p["message_uuid"]))
@@ -129,8 +129,8 @@ def test_opencode_answer_is_the_first_finished_reply_after_the_question_even_fus
     monkeypatch.setattr(oc_ask, "oc_session", lambda sid: {"id": sid, "agent": "quick-ds41-flash", "title": "probe",
                                                            "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
     monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {"ses_w": "busy"}))
-    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery: claude.sent.append(("prompt", delivery))
-                        or (200, {"id": "msg_Q"}))
+    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery, metadata=None: claude.sent.append(
+        ("prompt", delivery)) or claude.stamps.append(metadata["stamp"]) or (200, {"id": "msg_Q"}))
     monkeypatch.setattr(oc_ask, "confirm_prompt", lambda sid, mid: ("pending", "pending"))
     monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, n: list(reversed(history)))
     code, out = run(capsys, "ses_w", "--file", claude.question)
@@ -423,8 +423,8 @@ def opencode_idle(monkeypatch, claude, history, status=None):
     monkeypatch.setattr(oc_ask, "oc_session", lambda sid: {"id": sid, "agent": "quick-ds41-flash", "title": "probe",
                                                            "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
     monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, dict(status or {})))
-    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery: claude.sent.append(("prompt", delivery))
-                        or (200, {"id": "msg_Q"}))
+    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery, metadata=None: claude.sent.append(
+        ("prompt", delivery)) or claude.stamps.append(metadata["stamp"]) or (200, {"id": "msg_Q"}))
     monkeypatch.setattr(oc_ask, "confirm_prompt", lambda sid, mid: ("pending", "pending"))
     monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, n: list(reversed(history)))
 
