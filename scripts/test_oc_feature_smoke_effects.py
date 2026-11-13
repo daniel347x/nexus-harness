@@ -106,7 +106,7 @@ def test_real_returned_allocation_survives_late_owner_failures(tmp_path, monkeyp
         world.sessions[sid].update(kwargs)
         return 204, None
 
-    def prompt(sid, text):
+    def prompt(sid, text, **kw):    # a launch's first prompt carries its send stamp in `metadata`
         prompts.append(sid)
         return 500, {"error": "fixture first-send failure"}
 
