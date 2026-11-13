@@ -43,8 +43,8 @@ except ImportError:  # pragma: no cover - only before oc_stamp.py lands
 FACTS_VERSION = 1
 # The tool-time class rules, each a vendored file loaded by name; TT_VERSION names the current one (the ONE place
 # to swap rules: add the new file here, point TT_VERSION at it; the next builds re-class stored rows, see reclass).
-TOOLTIME_RULES = {"tt0.4": "usage_db_tooltime_tt04.yaml"}
-TT_VERSION = "tt0.4"
+TOOLTIME_RULES = {"tt0.4": "usage_db_tooltime_tt04.yaml", "tt0.5": "usage_db_tooltime_tt05.yaml"}
+TT_VERSION = "tt0.5"
 # What a wait waits on (waits_on): its own derivation, versioned like the class; bump it when waits_of changes and
 # the next builds (or `usage_db reclass`) re-derive every stored row from its stored input.
 WAITS_VERSION = "w1"
@@ -87,8 +87,9 @@ def ensure_tables(db):
 # ------------------------------------------------------------------------------------------------ tool classes
 
 class ToolClasses:
-    """tt0.4: tt0.3's classes in priority order (first match wins); a shell command tt0.3 leaves in `other` is tried
-    again with its wrappers stripped, then on tt0.4's own additions (leg 5's rule, `leg5_time.v4`)."""
+    """One rules version by name. tt0.4: tt0.3's classes in priority order (first match wins); a shell command tt0.3
+    leaves in `other` is tried again with its wrappers stripped, then on tt0.4's own additions (leg 5's `v4`).
+    tt0.5 (a file with `tt05_waiting_split`): tt0.4's `waiting` split per row (`_split`, leg 6's `split_wait`)."""
 
     def __init__(self, version=TT_VERSION):
         import yaml
@@ -99,6 +100,13 @@ class ToolClasses:
                          [re.compile(p, re.I) for p in c.get("shell") or ()]) for c in rules["classes"]]
         self.added = [(c["id"], [re.compile(p, re.I | re.S) for p in c.get("tt04_shell") or ()]) for c in rules["classes"]]
         self.strip = [re.compile(p, re.I | re.S) for p in rules.get("tt04_prefix_strip") or ()]
+        # tt0.5: `waiting` splits into waiting_agent (idle) and a process wait classed by what its own text runs.
+        split = rules.get("tt05_waiting_split") or {}
+        self.process = [re.compile(p, re.I | re.S) for p in (split.get("process") or {}).values()]
+        self.watch = re.compile(split["watch_script"], re.I) if split.get("watch_script") else None
+        self.names_session = re.compile(split["names_a_session"]) if split.get("names_a_session") else None
+        self.agent_tools = set(split.get("agent_tools") or ())
+        self.link = [cid for cid in rules.get("tt05_link_classes") or () if any(c[0] == cid for c in self.classes)]
 
     def _tt03(self, name, cmd):
         shell = name in self.shell_tools
@@ -110,15 +118,40 @@ class ToolClasses:
         return "other"
 
     def classify(self, name, cmd):
-        name, cmd = name or "", cmd or ""
-        first = self._tt03(name, cmd)
-        if first != "other" or name not in self.shell_tools:
-            return first
+        tt04 = self._tt04(name or "", cmd or "")
+        return self._split(name or "", cmd or "") if tt04 == "waiting" and self.process else tt04
+
+    def _split(self, name, cmd):
+        """tt0.5's waiting split, per row: an agent wait is `waiting_agent`; a process wait takes the work class its
+        own text names (tt05_link_classes), else `waiting_process` (tt05_link's cross-row links are a reader's join)."""
+        if name in self.agent_tools or name not in self.shell_tools:
+            return "waiting_agent"
+        process = any(p.search(cmd) for p in self.process) or (
+            self.watch is not None and self.watch.search(cmd) and not (self.names_session and self.names_session.search(cmd)))
+        if not process:
+            return "waiting_agent"
+        stripped = self._stripped(cmd)
+        for cid, _tools, _patterns, shells in self.classes:
+            if cid in self.link and any(p.search(text) for p in shells for text in (cmd, stripped)):
+                return cid
+        for cid, patterns in self.added:
+            if cid in self.link and any(p.search(cmd) for p in patterns):
+                return cid
+        return "waiting_process"
+
+    def _stripped(self, cmd):
         stripped, previous = cmd, None
         while previous != stripped:
             previous = stripped
             for pattern in self.strip:
                 stripped = pattern.sub("", stripped, count=1)
+        return stripped
+
+    def _tt04(self, name, cmd):
+        first = self._tt03(name, cmd)
+        if first != "other" or name not in self.shell_tools:
+            return first
+        stripped = self._stripped(cmd)
         second = self._tt03(name, stripped)
         if second != "other":
             return second
@@ -787,7 +820,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 #   id=usage-db-turns@ingest_turns,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tt0.4 class, what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
+#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tool-time class (TT_VERSION), what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
 # ]
 def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None):
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.

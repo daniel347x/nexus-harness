@@ -123,8 +123,9 @@ The launch-stamp program ([ap:WAMFAU], contract [ap:CLOD2S]) keeps what each ses
   `wording-only`). Legs are `calls.segment_id`'s, united with stamped starts, so never fewer.
 - **`tool_calls`**, one row per tool call: the whole input as JSON (a shell command whole; another string
   value over 8,000 characters keeps its head and tail), `started_at` / `ended_at`, `background`, `run_id`,
-  `notice_at` (its completion notice), `class` with the rules that classed it (`class_rules`, tt0.4 today,
-  vendored as `scripts/usage_db_tooltime_tt04.yaml`), `waits_on_kind` / `waits_on` (what a wait waits on,
+  `notice_at` (its completion notice), `class` with the rules that classed it (`class_rules`, tt0.5 today:
+  tt0.4's classes with `waiting` split into `waiting_agent`, idle, and a process wait classed by the work its
+  own text names, else `waiting_process`; vendored as `scripts/usage_db_tooltime_tt05.yaml`, tt0.4 beside it), `waits_on_kind` / `waits_on` (what a wait waits on,
   only as the command names it: `session` id or socket, `pid`, a polled `path`, `tmux` target, ssh `host`;
   NULL otherwise), `edited_paths`, `exit_status`, `exit_code`, and `call_row` (the `calls.id` that issued it).
 

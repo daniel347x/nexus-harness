@@ -2544,7 +2544,7 @@ def test_the_compact_copy_keeps_turn_and_tool_rows_beside_an_unchanged_body(arch
         ('launch', 1, 'first'), ('follow-up', 2, 'after-turn')]
     calls = {c['call_id']: c for c in facts['tool_calls']}
     assert json.loads(calls['toolu_1']['input'])['command'] == command      # the whole command, not the preview
-    assert (calls['toolu_1']['class'], calls['toolu_1']['class_rules']) == ('tests', 'tt0.4')
+    assert (calls['toolu_1']['class'], calls['toolu_1']['class_rules']) == ('tests', 'tt0.5')
     assert (calls['toolu_1']['started_at'], calls['toolu_1']['ended_at']) == (1790858100000, 1790858109500)
     assert calls['toolu_2']['edited_paths'] == json.dumps(['/r/a.py'])
     assert (calls['toolu_1']['waits_on_kind'], calls['toolu_1']['waits_on']) == (None, None)   # a test run waits on nothing named
