@@ -1,25 +1,49 @@
 'use strict';
 
-// ❓ Help, on the desktop header and the /m top row: one button ([data-opc-help]) opens one modal with tabs, each tab a
-// list of expanders whose rows are short labelled fields. The content is data (help-content.js, window.opcHelpContent);
-// this file only renders it, so a new tab or entry is a content edit, not code. Escape, Close or the backdrop closes it.
+// ❓ Help, on the desktop header and the /m top row: one button ([data-opc-help]) opens one wide modal. At its top, always,
+// the organizing table (At a glance: three kinds, one rule each, and why). Below it two tabs: the kinds (a table of contents
+// on the left, one section on the right whose expandable rows repeat the table's own columns) and the Glossary. The content
+// is data (help-content.js, window.opcHelpContent); this file only renders it, so a new entry, section or term is a content
+// edit, not code. Escape, Close or the backdrop closes it.
 const managerHelp = (() => {
-  let overlay = null, current = null, opener = null;
+  let overlay = null, opener = null, terms = null, tip = null, pinned = null;
+  const content = () => window.opcHelpContent || {tabs: []};
+  const plain = text => String(text).replace(/[`*]/g, '').trim().toLowerCase();
+  const esc = text => String(text ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 
-  // `code`, **bold** and *italic* on escaped text: the content's only markup. Code spans are set aside first, so bold may
-  // wrap one and an asterisk inside one stays literal.
+  // The Glossary's terms by name and alias, lower-cased: what a [[term]] anywhere in the content points at.
+  function glossary() {
+    if (terms) return terms;
+    terms = new Map();
+    for (const tab of content().tabs || []) for (const group of tab.glossary || []) for (const item of group.terms || [])
+      for (const key of [item.term, ...(item.also || [])]) terms.set(plain(key), item);
+    return terms;
+  }
+
+  // `code`, **bold**, *italic* and [[term]] (or [[term|shown]]: a Glossary term, defined on hover or tap) on escaped text:
+  // the content's only markup. Code spans are set aside first, so bold may wrap one and an asterisk inside one stays literal.
   function inline(text) {
-    const codes = [];
-    return String(text ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]))
-      .replace(/`([^`]+)`/g, (_, code) => `\u0000${codes.push(code) - 1}\u0000`)
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*\s][^*]*)\*/g, '<em>$1</em>')
-      .replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
+    const codes = [], code = s => s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
+    return code(esc(text)
+      .replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`)
+      .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, key, shown) => {
+        const name = plain(key.replace(/\u0000(\d+)\u0000/g, (__, n) => codes[n]).replace(/&(amp|lt|gt|quot);/g, (__, c) => ({amp: '&', lt: '<', gt: '>', quot: '"'}[c])));
+        return glossary().has(name) ? `<span class="opc-help-term" data-term="${esc(name)}">${shown || key}</span>` : shown || key;
+      })
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*\s][^*]*)\*/g, '<em>$1</em>'));
   }
 
   function el(tag, cls, html) {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
     if (html != null) node.innerHTML = html;
+    return node;
+  }
+
+  function button(cls, html, onClick) {
+    const node = el('button', cls, html);
+    node.type = 'button';
+    node.addEventListener('click', onClick);
     return node;
   }
 
@@ -39,41 +63,242 @@ const managerHelp = (() => {
     return out;
   }
 
-  function entry(item) {
-    const box = el('details', 'opc-help-entry');
-    box.open = !!item.open;
-    const head = box.appendChild(el('summary'));
-    head.appendChild(el('span', 'opc-help-name', inline(item.name)));
-    head.appendChild(el('span', 'opc-help-summary', inline(item.summary)));
-    const body = box.appendChild(el('div', 'opc-help-body'));
-    if ((item.fields || []).length) {
+  // {columns, rows: [[cell …] …]}: a plain table; on the phone each cell carries its column's name (data-label).
+  function table(data, cls) {
+    const node = el('table', cls), head = node.appendChild(el('thead')).appendChild(el('tr')), body = node.appendChild(el('tbody'));
+    for (const name of data.columns) head.appendChild(el('th', '', inline(name))).scope = 'col';
+    for (const cells of data.rows) {
+      const row = body.appendChild(el('tr'));
+      cells.forEach((cell, i) => { row.appendChild(el('td', '', inline(cell))).dataset.label = data.columns[i]; });
+    }
+    return node;
+  }
+
+  // The top of the Help: the organizing table and the three reasons beneath it. A row's kind opens its section.
+  function glance(data) {
+    const box = el('div', 'opc-help-glance');
+    box.id = 'opc-help-glance';
+    const node = box.appendChild(table({columns: data.columns, rows: data.rows.map(row => ['', ...row.cells])}, 'opc-help-kinds'));
+    [...node.tBodies[0].rows].forEach((row, i) => {
+      const kind = data.rows[i], cell = el('th', 'opc-help-kind');
+      cell.scope = 'row';
+      row.dataset.section = kind.section;
+      cell.appendChild(button('', inline(kind.kind), () => showSection(kind.section)));
+      cell.appendChild(el('span', '', inline(kind.sub)));
+      row.replaceChild(cell, row.cells[0]);
+    });
+    const why = box.appendChild(el('div', 'opc-help-why'));
+    why.appendChild(el('h3', '', inline(data.whyTitle)));
+    const list = why.appendChild(el('ul'));
+    for (const line of data.why) list.appendChild(el('li', '', inline(line)));
+    return box;
+  }
+
+  // @beacon[
+  //   id=opc-pane@helpEntry,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One expandable row of the ❓ Help from one content entry. Closed: its name (command and tag under it) and the three cells every row answers (the prompt goes in · the long answer lives · what comes back). Open: the brief (why or the trade-off) then the command and the labelled fields then the fine print folded. Its category picks its colour (data-cat).,
+  // ]
+  function entry(item, columns) {
+    const box = el('details', 'opc-help-entry' + (item.small ? ' opc-help-small' : ''));
+    box.id = 'opc-help-e-' + item.id;
+    box.dataset.cat = item.cat || '';
+    const head = box.appendChild(el('summary')), name = head.appendChild(el('span', 'opc-help-name'));
+    name.appendChild(el('span', 'opc-help-label', inline(item.name)));
+    if (item.cmd) name.appendChild(el('span', 'opc-help-cmd', inline('`' + item.cmd + '`')));
+    if (item.tag) name.appendChild(el('span', 'opc-help-tag', inline(item.tag)));
+    [item.in, item.lives, item.back].forEach((text, i) => { head.appendChild(el('span', 'opc-help-cell', inline(text))).dataset.label = columns[i]; });
+    const body = box.appendChild(el('div', 'opc-help-ebody'));
+    if ((item.brief || []).length) {
+      const brief = body.appendChild(el('div', 'opc-help-brief'));
+      brief.dataset.blocks = item.brief.length;
+      for (const part of item.brief) {
+        const block = brief.appendChild(el('section', 'opc-help-block'));
+        if (part.title) block.appendChild(el('h4', '', inline(part.title)));
+        block.appendChild(blocks(part.lines));
+      }
+    }
+    if (item.run || (item.fields || []).length) {
       const grid = body.appendChild(el('dl', 'opc-help-fields'));
-      for (const [label, text] of item.fields) {
+      if (item.run) {
+        grid.appendChild(el('dt', '', 'The command'));
+        const run = grid.appendChild(el('dd')).appendChild(el('pre', 'opc-help-run'));
+        for (const line of item.run) run.appendChild(el('span', line.startsWith('# ') ? 'opc-help-rem' : '', esc(line) + '\n'));
+      }
+      for (const [label, text] of item.fields || []) {
         grid.appendChild(el('dt', '', inline(label)));
         grid.appendChild(el('dd', '', inline(text)));
       }
     }
-    body.appendChild(blocks(item.more));
+    if ((item.fine || []).length) {
+      const fine = body.appendChild(el('details', 'opc-help-fine'));
+      fine.appendChild(el('summary', '', 'Fine print'));
+      fine.appendChild(blocks(item.fine));
+    }
     return box;
   }
 
-  function showTab(id) {
-    const tabs = (window.opcHelpContent || {}).tabs || [];
-    const tab = tabs.find(t => t.id === id) || tabs[0];
+  // One section's page: its definition, then its rows in order: entries, group headings, plain notes, tables, lists.
+  function section(sec, columns) {
+    const page = el('div', 'opc-help-page');
+    page.dataset.section = sec.id;
+    const head = page.appendChild(el('div', 'opc-help-sec-head'));
+    head.appendChild(el('h2', '', inline(sec.title) + (sec.sub ? `<span>${inline(sec.sub)}</span>` : '')));
+    head.appendChild(blocks(sec.lead));
+    if ((sec.cards || []).length) {
+      const cards = head.appendChild(el('div', 'opc-help-cards'));
+      for (const card of sec.cards) {
+        const box = cards.appendChild(el('section', 'opc-help-card'));
+        box.dataset.cat = card.cat || '';
+        box.appendChild(el('h3', '', inline(card.title)));
+        box.appendChild(blocks(card.lines));
+      }
+    }
+    if ((sec.items || []).some(item => item.id)) {
+      const cols = page.appendChild(el('div', 'opc-help-cols'));
+      cols.appendChild(el('span'));
+      for (const name of columns) cols.appendChild(el('span', '', inline(name)));
+    }
+    for (const item of sec.items || []) {
+      if (item.group) {
+        const group = page.appendChild(el('h3', 'opc-help-group', inline(item.group) + (item.sub ? `<span>${inline(item.sub)}</span>` : '')));
+        group.dataset.cat = item.cat || '';
+      } else if (item.note) page.appendChild(el('p', 'opc-help-note', inline(item.note)));
+      else if (item.table) page.appendChild(table(item.table, 'opc-help-table'));
+      else if (item.text) page.appendChild(el('div', 'opc-help-text')).appendChild(blocks(item.text));
+      else if (item.list) {
+        const list = page.appendChild(el('dl', 'opc-help-cases'));
+        for (const [name, text] of item.list) {
+          list.appendChild(el('dt', '', inline(name)));
+          list.appendChild(el('dd', '', inline(text)));
+        }
+      } else page.appendChild(entry(item, columns));
+    }
+    return page;
+  }
+
+  // The kinds tab: the table of contents (sections; the open section lists its entries) and the pages beside it.
+  function kinds(tab) {
+    const pane = el('div', 'opc-help-pane opc-help-kinds-pane'), toc = pane.appendChild(el('nav', 'opc-help-toc')), main = pane.appendChild(el('div', 'opc-help-main'));
+    toc.setAttribute('aria-label', 'Sections');
+    for (const sec of tab.sections) {
+      if (sec.aside && !toc.querySelector('.opc-help-toc-rule')) toc.appendChild(el('div', 'opc-help-toc-rule'));
+      const head = toc.appendChild(button('opc-help-toc-sec' + (sec.aside ? ' opc-help-aside' : ''),
+        `<b>${inline(sec.title)}</b>` + (sec.sub ? `<span>${inline(sec.sub)}</span>` : ''), () => showSection(sec.id)));
+      head.dataset.section = sec.id;
+      const items = toc.appendChild(el('div', 'opc-help-toc-items'));
+      items.dataset.section = sec.id;
+      for (const item of sec.items || []) {
+        if (!item.id) continue;
+        const link = items.appendChild(button('opc-help-toc-item' + (item.small ? ' opc-help-small' : ''), inline(item.toc || item.name), () => showSection(sec.id, item.id)));
+        link.dataset.cat = item.cat || '';
+      }
+      main.appendChild(section(sec, tab.columns || []));
+    }
+    return pane;
+  }
+
+  // The Glossary tab: every term in groups, with a box that narrows them as you type.
+  function glossaryPane(tab) {
+    const pane = el('div', 'opc-help-pane opc-help-glossary'), find = pane.appendChild(el('input', 'opc-help-find'));
+    find.type = 'search';
+    find.placeholder = 'Find a term…';
+    find.setAttribute('aria-label', 'Find a term');
+    if (tab.intro) pane.appendChild(el('p', 'opc-help-gloss-intro', inline(tab.intro)));
+    const groups = pane.appendChild(el('div', 'opc-help-gloss-groups'));
+    for (const group of tab.glossary) {
+      const box = groups.appendChild(el('section', 'opc-help-gloss-group'));
+      box.appendChild(el('h3', '', inline(group.title)));
+      const list = box.appendChild(el('dl'));
+      for (const item of group.terms) {
+        const row = list.appendChild(el('div', 'opc-help-gloss-term'));
+        row.dataset.find = plain([item.term, ...(item.also || []), item.text].join(' '));
+        row.appendChild(el('dt', '', inline(item.term)));
+        row.appendChild(el('dd', '', inline(item.text)));
+      }
+    }
+    const none = pane.appendChild(el('p', 'opc-help-gloss-none', 'No term matches.'));
+    none.hidden = true;
+    find.addEventListener('input', () => {
+      const words = plain(find.value).split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const box of groups.children) {
+        let any = false;
+        for (const row of box.querySelectorAll('.opc-help-gloss-term')) {
+          row.hidden = !words.every(word => row.dataset.find.includes(word));
+          any = any || !row.hidden;
+          shown += row.hidden ? 0 : 1;
+        }
+        box.hidden = !any;
+      }
+      none.hidden = shown > 0;
+    });
+    return pane;
+  }
+
+  // @beacon[
+  //   id=opc-pane@helpShowSection,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Shows one section of the ❓ Help beside its table of contents (managerHelp.show): marks it current and lists its entries in the contents and marks its row in the organizing table. With an entry id it opens that entry and brings it to the top; without one the section starts at its top (in a window that scrolls the Help as one - back under the tabs).,
+  // ]
+  function showSection(id, entryId) {
+    const tab = (content().tabs || []).find(t => t.sections);
     if (!overlay || !tab) return;
-    current = tab.id;
+    const sec = tab.sections.find(s => s.id === id) || tab.sections[0], pane = overlay.querySelector('.opc-help-kinds-pane'), main = pane.querySelector('.opc-help-main');
+    if (pane.hidden) showTab(tab.id);
+    for (const head of pane.querySelectorAll('.opc-help-toc-sec')) head.setAttribute('aria-current', String(head.dataset.section === sec.id));
+    for (const items of pane.querySelectorAll('.opc-help-toc-items')) items.hidden = items.dataset.section !== sec.id;
+    for (const page of main.querySelectorAll('.opc-help-page')) page.hidden = page.dataset.section !== sec.id;
+    for (const row of overlay.querySelectorAll('.opc-help-kinds tr[data-section]')) row.classList.toggle('opc-help-here', row.dataset.section === sec.id);
+    const target = entryId && main.querySelector('#opc-help-e-' + entryId);
+    if (target) {
+      target.open = true;
+      target.scrollIntoView({block: 'start'});
+    } else if (main.scrollHeight > main.clientHeight) main.scrollTop = 0;
+    else {
+      // The Help scrolls as one (a short window, the phone): bring the new section's top back under the tabs.
+      const body = overlay.querySelector('.opc-help-body'), glance = body.querySelector('.opc-help-glance');
+      const top = glance && !glance.hidden ? glance.offsetHeight : 0;
+      if (body.scrollTop > top) body.scrollTop = top;
+    }
+  }
+
+  function showTab(id) {
+    const tabs = content().tabs || [], tab = tabs.find(t => t.id === id) || tabs[0];
+    if (!overlay || !tab) return;
+    hideTip();
     for (const b of overlay.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab.id));
-    const panel = overlay.querySelector('.opc-help-panel');
-    panel.replaceChildren();
-    if (tab.intro) panel.appendChild(el('p', 'opc-help-intro', inline(tab.intro)));
-    for (const item of tab.entries || []) panel.appendChild(entry(item));
-    const checked = (window.opcHelpContent || {}).checked;
-    if (checked) panel.appendChild(el('p', 'opc-help-checked', 'Checked ' + inline(checked)));
-    panel.scrollTop = 0;
+    for (const pane of overlay.querySelectorAll('.opc-help-pane')) pane.hidden = pane.dataset.tab !== tab.id;
+    overlay.querySelector('.opc-help-box').dataset.tab = tab.id;
+  }
+
+  function setGlance(open) {
+    overlay.querySelector('.opc-help-glance').hidden = !open;
+    overlay.querySelector('.opc-help-glance-toggle').setAttribute('aria-expanded', String(open));
+  }
+
+  // A Glossary term's definition beside the term, inside the window; `pin` keeps it until the next tap.
+  function showTip(node, pin) {
+    const item = glossary().get(node.dataset.term);
+    if (!item) return;
+    tip.innerHTML = `<b>${inline(item.term)}</b>${inline(item.text)}`;
+    tip.hidden = false;
+    pinned = pin ? node : null;
+    const at = node.getBoundingClientRect(), width = tip.offsetWidth, height = tip.offsetHeight;
+    const below = at.bottom + 6 + height <= window.innerHeight - 6;
+    tip.style.left = Math.max(6, Math.min(at.left, window.innerWidth - width - 6)) + 'px';
+    tip.style.top = Math.max(6, below ? at.bottom + 6 : at.top - height - 6) + 'px';
+  }
+
+  function hideTip() {
+    if (tip) tip.hidden = true;
+    pinned = null;
   }
 
   function build() {
-    const content = window.opcHelpContent || {tabs: []};
+    const data = content();
     overlay = el('div', 'opc-help-overlay');
     overlay.hidden = true;
     // Its handles are plain text: a tap there opens View behind this modal (handle-links.js), so they stay unlinked.
@@ -83,34 +308,69 @@ const managerHelp = (() => {
     box.setAttribute('aria-modal', 'true');
     box.setAttribute('aria-label', 'Help');
     const bar = box.appendChild(el('div', 'opc-help-bar'));
-    const tabs = bar.appendChild(el('div', 'opc-help-tabs'));
+    bar.appendChild(el('span', 'opc-help-title', '❓ Help'));
+    if (data.glance) {
+      const toggle = bar.appendChild(button('opc-help-glance-toggle', `<b>${inline(data.glance.title)}</b><span>${inline(data.glance.sub)}</span>`,
+        () => setGlance(overlay.querySelector('.opc-help-glance').hidden)));
+      toggle.setAttribute('aria-controls', 'opc-help-glance');
+    }
+    bar.appendChild(button('opc-help-close', 'Close', hideHelp));
+    const body = box.appendChild(el('div', 'opc-help-body'));
+    if (data.glance) body.appendChild(glance(data.glance));
+    const tabs = body.appendChild(el('div', 'opc-help-tabs'));
     tabs.setAttribute('role', 'tablist');
-    for (const tab of content.tabs || []) {
-      const b = tabs.appendChild(el('button', '', inline(tab.title)));
-      b.type = 'button';
+    const panel = body.appendChild(el('div', 'opc-help-panel'));
+    panel.setAttribute('role', 'tabpanel');
+    for (const tab of data.tabs || []) {
+      const b = tabs.appendChild(button('', inline(tab.title), () => showTab(tab.id)));
       b.setAttribute('role', 'tab');
       b.dataset.tab = tab.id;
-      b.addEventListener('click', () => showTab(tab.id));
+      const pane = panel.appendChild(tab.glossary ? glossaryPane(tab) : kinds(tab));
+      pane.dataset.tab = tab.id;
+      if (data.checked) (pane.querySelector('.opc-help-main') || pane).appendChild(el('p', 'opc-help-checked', 'Checked ' + inline(data.checked)));
     }
-    const close = bar.appendChild(el('button', 'opc-help-close', 'Close'));
-    close.type = 'button';
-    close.addEventListener('click', hideHelp);
-    box.appendChild(el('div', 'opc-help-panel')).setAttribute('role', 'tabpanel');
-    overlay.addEventListener('click', e => { if (e.target === overlay) hideHelp(); });
-    overlay.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideHelp(); } });
+    tip = overlay.appendChild(el('div', 'opc-help-tip'));
+    tip.setAttribute('role', 'tooltip');
+    tip.hidden = true;
+    // A tap on a term shows its definition and never folds the row it sits in; a tap anywhere else puts it away.
+    overlay.addEventListener('click', e => {
+      const term = e.target.closest('.opc-help-term');
+      if (term) {
+        e.preventDefault();
+        if (pinned === term) hideTip(); else showTip(term, true);
+      } else {
+        hideTip();
+        if (e.target === overlay) hideHelp();
+      }
+    });
+    overlay.addEventListener('pointerover', e => {
+      const term = e.pointerType === 'mouse' && e.target.closest('.opc-help-term');
+      if (term && !pinned) showTip(term);
+    });
+    overlay.addEventListener('pointerout', e => { if (e.pointerType === 'mouse' && !pinned && e.target.closest('.opc-help-term')) hideTip(); });
+    overlay.addEventListener('scroll', hideTip, true);
+    overlay.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (tip.hidden) hideHelp(); else hideTip();
+    });
     document.body.appendChild(overlay);
+    showTab();
+    showSection();
   }
 
   // @beacon[
   //   id=opc-pane@openHelp,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only), its tabs and expanders rendered fresh at each open, focus on Close; Escape, Close or the backdrop hides it and returns focus to the button.,
+  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, section, open entries), the organizing table at its top shown again at each open, focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
   // ]
   function openHelp(tabId) {
     if (!overlay) build();
     opener = document.activeElement;
-    showTab(tabId || current);
+    if (tabId) showTab(tabId);
+    if (content().glance) setGlance(true);
     overlay.hidden = false;
     document.documentElement.classList.add('opc-help-open');
     for (const b of document.querySelectorAll('[data-opc-help]')) b.setAttribute('aria-expanded', 'true');
@@ -119,6 +379,7 @@ const managerHelp = (() => {
 
   function hideHelp() {
     if (!overlay || overlay.hidden) return;
+    hideTip();
     overlay.hidden = true;
     document.documentElement.classList.remove('opc-help-open');
     for (const b of document.querySelectorAll('[data-opc-help]')) b.setAttribute('aria-expanded', 'false');
@@ -136,6 +397,6 @@ const managerHelp = (() => {
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once: true});
   else mount();
-  return Object.freeze({open: openHelp, hide: hideHelp, mount, isOpen: () => !!overlay && !overlay.hidden});
+  return Object.freeze({open: openHelp, hide: hideHelp, mount, show: showSection, isOpen: () => !!overlay && !overlay.hidden});
 })();
 window.managerHelp = managerHelp;

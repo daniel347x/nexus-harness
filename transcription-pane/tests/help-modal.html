@@ -5,31 +5,77 @@
 // The ❓ Help button and modal (help.js, help-content.js, help.css) on the actual desktop header (index.html + style.css) and
 // the actual /m top row (m.html + m.css + glare.css). No app.js or m.js: the button and modal need neither, and the button
 // row's existing order and the phone views' fit are checked as phone-glare.html and pane-toggles.html check them.
+// The modal: the organizing table on top, the two tabs under it, the table of contents beside one section, the entries'
+// rows and what opens in them, the Glossary and its terms' definitions, on the desktop (wide) and at phone width.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  // ?shot=desk|phone stops there with the Ask entry open, for a Chrome screenshot (chrome --headless=new --screenshot …).
-  const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
+  // ?shot=desk|phone stops with the modal open, for a Chrome screenshot (chrome --headless=new --screenshot …): w and h size
+  // the frame; tab, sec and open (entry ids, comma-separated) choose what shows; fold=1 folds At a glance; term=N shows the
+  // Nth term's definition.
+  const Q=new URLSearchParams(location.search),SHOT=Q.get('shot'),stop=()=>{throw Object.assign(new Error('stopped for a screenshot'),{shot:true});};
   try{
     const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text();
     const [desk,phone,style,mcss,glareCss,glareJs,helpCss,helpJs,contentJs]=await Promise.all(
       ['index.html','m.html','style.css','m.css','glare.css','glare.js','help.css','help.js','help-content.js'].map(read));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const content=new Function('window',contentJs+';return window.opcHelpContent;')({});
-    check('the content is data: tabs of entries, every entry a name and a summary, fields as [label, text] pairs',
-      content.tabs.length>=1&&content.tabs.every(t=>t.id&&t.title&&t.entries.length&&t.entries.every(e=>e.name&&e.summary&&
-        (e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))));
-    const FIVE=['You run','The prompt goes in','The answer is taken from','The answer lands','The doorbell carries'];
-    const gridded=content.tabs[0].entries.filter(e=>(e.fields||[]).length);
-    check('every entry with fields carries the same five, in order (Ask adds who can be asked and who can ask)',gridded.length>=12&&
-      gridded.every(e=>JSON.stringify(e.fields.map(f=>f[0]).filter(l=>FIVE.includes(l)))===JSON.stringify(FIVE)));
-    check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
-      /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
-      /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
     const page=(source,styles,head='')=>source.replace(/<link[^>]+>/g,'').replace(/ *<script src="[^"]+"><\/script>\n?/g,'')
       .replace('</head>',styles.map(s=>'<style>'+s+'</style>').join('')+(head&&'<script>'+safe(head)+'<\/script>')+'</head>')
       .replace('</body>','<script>'+safe(contentJs)+'<\/script><script>'+safe(helpJs)+'<\/script></body>');
     const load=async(frame,html)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=html;await loaded;await sleep(30);return frame.contentWindow;};
+    if(SHOT){
+      const frame=document.getElementById(SHOT==='phone'?'phone':'desk');
+      document.getElementById(SHOT==='phone'?'desk':'phone').style.display='none';document.getElementById('results').style.display='none';
+      if(Q.get('w'))frame.style.width=Q.get('w')+'px';
+      if(Q.get('h'))frame.style.height=Q.get('h')+'px';
+      const w=await load(frame,SHOT==='phone'?page(phone,[mcss,helpCss,glareCss],glareJs):page(desk,[style,helpCss])),d=w.document;
+      w.managerHelp.open(Q.get('tab')||undefined);
+      if(Q.get('sec'))w.managerHelp.show(Q.get('sec'));
+      for(const id of (Q.get('open')||'').split(',').filter(Boolean))w.managerHelp.show(Q.get('sec')||'jobs',id);
+      for(const id of (Q.get('fine')||'').split(',').filter(Boolean))d.querySelector('#opc-help-e-'+id+' .opc-help-fine').open=true;
+      if(Q.get('fold'))d.querySelector('.opc-help-glance-toggle').click();
+      if(Q.get('y'))(d.querySelector(SHOT==='phone'?'.opc-help-body':'.opc-help-pane:not([hidden]) .opc-help-main')||d.querySelector('.opc-help-glossary')).scrollTop=+Q.get('y');
+      if(Q.get('term')){await sleep(400);[...d.querySelectorAll('.opc-help-pane:not([hidden]) .opc-help-page:not([hidden]) .opc-help-term, .opc-help-glossary:not([hidden]) .opc-help-term')][+Q.get('term')].click();}
+      stop();
+    }
+
+    // ---- the content, as data
+    const kinds=content.tabs[0],gloss=content.tabs[1],entriesOf=sec=>sec.items.filter(i=>i.id);
+    const all=kinds.sections.flatMap(entriesOf),ids=all.map(e=>e.id);
+    check('content: the organizing table has its four columns and three kinds, each naming its section',
+      JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
+      content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
+      content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
+    check('content: two tabs, the kinds then the Glossary; the sections match the table\'s rows, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.length===2&&kinds.sections.length>=3&&gloss.id==='glossary'&&
+      kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
+      kinds.sections.slice(3).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
+    check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=18&&new Set(ids).size===ids.length&&
+      all.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])));
+    check('content: Jobs runs workers first, then the forklift, a plain note, the quick program, then inside a program',
+      entriesOf(kinds.sections[0]).map(e=>e.id).join(' ')==='quick-worker subagent fork-worker forklift quick-program program-worker follow-up'&&
+      (()=>{const items=kinds.sections[0].items,at=id=>items.findIndex(i=>i.id===id),note=items.findIndex(i=>i.note);return note>at('forklift')&&note<at('quick-program');})()&&
+      new Set(['quick-worker','subagent','fork-worker'].map(id=>all.find(e=>e.id===id).cat)).size===1&&
+      new Set(['quick-worker','forklift','quick-program','program-worker','follow-up'].map(id=>all.find(e=>e.id===id).cat)).size===5);
+    const entryFields=e=>(e.fields||[]).map(f=>f[0]);
+    check('content: every entry opens to where the long answer lives and what comes back, in the table\'s own words',
+      all.every(e=>entryFields(e).includes('The long answer lives')&&entryFields(e).includes('What comes back')));
+    const terms=new Map(),plain=t=>String(t).replace(/[`*]/g,'').trim().toLowerCase();
+    for(const g of gloss.glossary)for(const t of g.terms)for(const k of [t.term,...(t.also||[])])terms.set(plain(k),t);
+    const texts=[];(function walk(v){if(typeof v==='string')texts.push(v);else if(v&&typeof v==='object')Object.values(v).forEach(walk);})(content);
+    const refs=texts.flatMap(t=>[...t.matchAll(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g)].map(m=>plain(m[1])));
+    const missing=[...new Set(refs.filter(r=>!terms.has(r)))];
+    check('content: every [[term]] used anywhere is in the Glossary ('+refs.length+' uses'+(missing.length?'; missing: '+missing.join(', '):'')+')',refs.length>=30&&!missing.length);
+    check('content: the Glossary defines job and the internal words the entries use',
+      ['job','registry','conductorstate','quick_state','policy','receipt','socket','seat','round','turn','doorbell','anchor point','conductor','program','fork','forklift','boom','steer','delivery confirmation']
+        .every(t=>terms.has(t))&&/worker/.test(terms.get('job').text)&&/program/.test(terms.get('job').text));
+    const closed=all.flatMap(e=>[e.name,e.tag||'',e.in,e.lives,e.back]).join('\n').replace(/\[\[[^\]]*\]\]/g,'');
+    check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
+    check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
+    check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
+      /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
+      /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
 
     // ---- desktop: the header's last element, the existing row untouched
     const dw=await load(document.getElementById('desk'),page(desk,[style,helpCss])),dd=dw.document,$=id=>dd.getElementById(id);
@@ -41,37 +87,133 @@
     check('desktop: Help sits on the header line beside Usage while the accounts are hidden',$('account-usage').hidden&&hb.left>ub.right&&Math.abs(hb.top-ub.top)<4);
     check('desktop: closed until pressed; nothing is built before',!dd.querySelector('.opc-help-overlay')&&help.getAttribute('aria-expanded')==='false');
     help.focus();help.click();await sleep(20);
-    const ov=()=>dd.querySelector('.opc-help-overlay'),panel=()=>ov().querySelector('.opc-help-panel');
-    const tabs=[...ov().querySelectorAll('[role="tab"]')];
-    check('desktop: one press opens the modal: its tab bar ('+tabs.map(t=>t.textContent).join('|')+'), Close focused, the button expanded',
-      !ov().hidden&&tabs.length===content.tabs.length&&tabs[0].getAttribute('aria-selected')==='true'&&tabs[0].textContent===content.tabs[0].title&&
-      dd.activeElement===ov().querySelector('.opc-help-close')&&help.getAttribute('aria-expanded')==='true'&&ov().querySelector('[role="dialog"][aria-modal="true"]'));
-    const entries=()=>[...panel().querySelectorAll('details.opc-help-entry')];
-    check('desktop: one expander per entry, only "At a glance" open; closed, each shows its name and summary',entries().length===content.tabs[0].entries.length&&
-      entries().filter(e=>e.open).length===1&&entries()[0].open&&entries().every(e=>e.querySelector('summary .opc-help-name').textContent&&e.querySelector('summary .opc-help-summary').textContent));
-    const ask=entries().find(e=>/oc\.sh ask/.test(e.querySelector('.opc-help-name').textContent));
-    ask.querySelector('summary').click();await sleep(10);
-    const dts=[...ask.querySelectorAll('dt')].map(x=>x.textContent);
-    check('desktop: Ask opens to its labelled fields as a two-column grid ('+dts.join(' | ')+')',ask.open&&dts.includes('Who can be asked')&&
-      FIVE.every(l=>dts.includes(l))&&(()=>{const [t,d]=[ask.querySelector('dt'),ask.querySelector('dd')].map(n=>n.getBoundingClientRect());return d.left>t.right&&Math.abs(d.top-t.top)<3;})());
-    check('desktop: inline code renders as <code>, and nothing is left as raw backticks or **',ask.querySelector('dd code')&&
-      !/`|\*\*/.test(panel().textContent));
-    shot('desk');
-    const box=ov().querySelector('.opc-help-box').getBoundingClientRect();
-    check('desktop: the modal fits the window, its panel scrolls inside it, the page never widens',box.bottom<=dw.innerHeight+1&&box.right<=dw.innerWidth+1&&
-      panel().scrollHeight>panel().clientHeight&&panel().scrollWidth<=panel().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    const q=(s,root)=>(root||ov()).querySelector(s),qa=(s,root)=>[...(root||ov()).querySelectorAll(s)],ov=()=>dd.querySelector('.opc-help-overlay');
+    const rect=n=>n.getBoundingClientRect(),shown=n=>!!n&&n.getClientRects().length>0;
+    const box=()=>rect(q('.opc-help-box'));
+    check('desktop: one press opens the modal, Close focused, the button expanded',!ov().hidden&&dd.activeElement===q('.opc-help-close')&&
+      help.getAttribute('aria-expanded')==='true'&&q('[role="dialog"][aria-modal="true"]'));
+    check('desktop: the modal is wide: it fills the window but for a margin ('+Math.round(box().width)+' of '+dw.innerWidth+' px wide, '+Math.round(box().height)+' of '+dw.innerHeight+' tall)',
+      box().width>=dw.innerWidth*.94&&box().height>=dw.innerHeight*.94&&box().right<=dw.innerWidth&&box().bottom<=dw.innerHeight&&box().left>=0&&box().top>=0);
+    const glance=()=>q('.opc-help-glance'),tabs=()=>qa('[role="tab"]'),table=()=>q('.opc-help-kinds');
+    check('desktop: the organizing table is the top of the Help, across its whole width, above the tabs',shown(glance())&&rect(glance()).top<rect(q('.opc-help-tabs')).top&&
+      rect(glance()).bottom<=rect(q('.opc-help-tabs')).top+1&&rect(table()).width>=box().width*.95&&rect(glance()).top-box().top<60);
+    check('desktop: its four columns and three kinds, a row to each, the long answer beside what comes back',
+      qa('thead th',table()).map(t=>t.textContent).join('|')===content.glance.columns.join('|')&&
+      qa('tbody tr',table()).map(r=>r.querySelector('th button').textContent).join('|')==='A job|A question or a look|A message'&&
+      qa('tbody tr',table()).every(r=>r.cells.length===4&&rect(r.cells[3]).left>rect(r.cells[2]).right-2&&Math.abs(rect(r.cells[3]).top-rect(r.cells[2]).top)<2));
+    const why=()=>q('.opc-help-why');
+    check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
+      rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
+      /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
+    check('desktop: two tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected',tabs().length===2&&tabs()[0].getAttribute('aria-selected')==='true'&&
+      tabs()[1].textContent==='Glossary'&&tabs()[1].getAttribute('aria-selected')==='false');
+    const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec');
+    const pageOf=id=>q('.opc-help-page[data-section="'+id+'"]'),current=()=>secs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join();
+    check('desktop: below, a table of contents on the left and one section on the right, most of the width ('+Math.round(rect(main()).width/box().width*100)+'%)',
+      shown(toc())&&rect(toc()).right<=rect(main()).left+1&&Math.abs(rect(toc()).top-rect(main()).top)<2&&rect(main()).width>=box().width*.72&&
+      rect(toc()).top>=rect(q('.opc-help-tabs')).bottom-1);
+    check('desktop: the contents list Jobs, Questions or looks, Messages, then Doorbells and Edge cases; Jobs is on show with its entries listed',
+      secs().map(s=>s.querySelector('b').textContent).join('|')==='Jobs|Questions or looks|Messages|Doorbells|Edge cases'&&current()==='jobs'&&
+      qa('.opc-help-toc-items').filter(shown).length===1&&qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item').length===7&&
+      qa('.opc-help-page').filter(shown).length===1&&shown(pageOf('jobs'))&&qa('tbody tr',table())[0].classList.contains('opc-help-here'));
+    const entries=id=>qa('details.opc-help-entry',pageOf(id)),entry=id=>q('#opc-help-e-'+id);
+    const jobs=()=>pageOf('jobs');
+    check('desktop: Jobs opens by saying what a job is, then its two categories, a worker and a program',/A job is work you hand to an agent/.test(q('.opc-help-sec-head',jobs()).textContent)&&
+      qa('.opc-help-card',jobs()).length===2&&/not a program/.test(qa('.opc-help-card',jobs())[0].textContent)&&/forklift/.test(qa('.opc-help-card',jobs())[1].textContent)&&
+      rect(qa('.opc-help-card',jobs())[1]).left>rect(qa('.opc-help-card',jobs())[0]).right);
+    check('desktop: its entries in order, all closed, the plain note between the forklift and the quick program not an expander',
+      entries('jobs').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='quick-worker subagent fork-worker forklift quick-program program-worker follow-up'&&
+      entries('jobs').every(e=>!e.open)&&(()=>{const note=q('.opc-help-note',jobs());return note&&note.tagName==='P'&&/don.t have to forklift/.test(note.textContent)&&
+        (entry('forklift').compareDocumentPosition(note)&4)&&(note.compareDocumentPosition(entry('quick-program'))&4);})());
+    const colour=id=>dw.getComputedStyle(entry(id)).borderLeftColor;
+    check('desktop: a colour to each category: the workers share one; the forklift, the quick program, the program worker and the follow-up each have their own',
+      colour('quick-worker')===colour('fork-worker')&&colour('quick-worker')===colour('subagent')&&
+      new Set(['quick-worker','forklift','quick-program','program-worker','follow-up'].map(colour)).size===5&&
+      dw.getComputedStyle(q('.opc-help-toc-item[data-cat="forklift"]'),'::before').backgroundColor===colour('forklift'));
+    const cols=()=>qa('.opc-help-cols span',jobs()),cells=e=>qa('summary .opc-help-cell',e);
+    check('desktop: closed, a row is its name and the three cells, each under its column (the prompt goes in · the long answer lives · what comes back)',
+      cols().slice(1).map(c=>c.textContent).join('|')===kinds.columns.join('|')&&entries('jobs').every(e=>q('summary .opc-help-label',e).textContent&&cells(e).length===3&&
+        cells(e).every((c,i)=>c.textContent&&Math.abs(rect(c).left-rect(cols()[i+1]).left)<2&&rect(c).left>rect(q('.opc-help-name',e)).right-2)));
+    const qw=entry('quick-worker');
+    q('summary',qw).click();await sleep(10);
+    const dts=qa('.opc-help-fields dt',qw).map(x=>x.textContent);
+    check('desktop: opened, the quick worker gives its trade-off first, then the command and the labelled details ('+dts.join(' | ')+'), the fine print folded',
+      qw.open&&qa('.opc-help-brief .opc-help-block h4',qw).map(h=>h.textContent).join('|')==='What you gain|What it costs'&&
+      rect(q('.opc-help-brief',qw)).bottom<=rect(q('.opc-help-fields',qw)).top+1&&dts[0]==='The command'&&/oc\.sh seat quick/.test(q('.opc-help-run',qw).textContent)&&
+      dts.includes('The long answer lives')&&dts.includes('What comes back')&&q('.opc-help-fine',qw)&&!q('.opc-help-fine',qw).open&&
+      rect(q('.opc-help-fine',qw)).top>=rect(q('.opc-help-fields',qw)).bottom-1&&
+      (()=>{const [t,d]=[q('.opc-help-fields dt',qw),q('.opc-help-fields dd',qw)].map(rect);return d.left>t.right&&Math.abs(d.top-t.top)<3;})());
+    check('desktop: the forklift says why we forklift; the quick program explains the doorbell option and its caveat',
+      /Why we forklift/.test(q('.opc-help-block h4',entry('forklift')).textContent)&&/Good to know/.test(entry('forklift').textContent)&&
+      /--doorbell program/.test(entry('quick-program').textContent)&&/before the work is done/.test(entry('quick-program').textContent));
+    check('desktop: inline code renders as <code>, every [[term]] as a dotted term ('+qa('.opc-help-term').length+'), and nothing is left as raw backticks, ** or [[',q('dd code',qw)&&
+      qa('.opc-help-term').length===refs.length&&!/`|\*\*|\[\[|\]\]/.test(q('.opc-help-box').textContent));
+
+    // ---- a term: its definition beside it, the row left as it was
+    const term=q('summary .opc-help-term',entry('quick-worker')),tip=()=>q('.opc-help-tip');
+    term.click();await sleep(10);
+    check('desktop: a tap on a dotted term ("'+term.textContent+'") shows its definition inside the window and does not fold the row',shown(tip())&&qw.open&&
+      q('b',tip()).textContent.toLowerCase()===term.dataset.term&&tip().textContent.length>40&&rect(tip()).right<=dw.innerWidth&&rect(tip()).bottom<=dw.innerHeight&&rect(tip()).left>=0);
+    q('.opc-help-close').dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('desktop: Escape puts the definition away first and leaves the Help open',!shown(tip())&&!ov().hidden);
+    // (after the term: a scroll puts a definition away)
+    check('desktop: the section scrolls inside the modal, the contents and the table stay; the page never widens',main().scrollHeight>main().clientHeight&&
+      main().scrollWidth<=main().clientWidth+1&&(()=>{const y=rect(glance()).top;main().scrollTop=300;const ok=main().scrollTop>0&&rect(glance()).top===y&&shown(toc());main().scrollTop=0;return ok;})()&&
+      dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+
+    // ---- the table's rows and the contents lead to the sections
+    q('th button',qa('tbody tr',table())[1]).click();await sleep(10);
+    check('desktop: the table\'s second kind opens Questions or looks: its page, its contents, its row marked',current()==='questions'&&shown(pageOf('questions'))&&!shown(jobs())&&
+      qa('tbody tr',table())[1].classList.contains('opc-help-here')&&!qa('tbody tr',table())[0].classList.contains('opc-help-here')&&
+      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom tool-mode named-boom find fork-boom research-boom boom-pane');
+    q('.opc-help-toc-items:not([hidden]) .opc-help-toc-item:nth-child(4)').click();await sleep(10);
+    const tool=entry('tool-mode');
+    check('desktop: an entry named in the contents opens in place, at the top of the section: the boom\'s tool mode, its labels and sizes',tool.open&&
+      Math.abs(rect(tool).top-rect(main()).top)<60&&/assistant message 0/.test(tool.textContent)&&/small.*60K.*medium.*150K.*large.*250K/.test(tool.textContent)&&
+      /inside the question/.test(tool.textContent)&&entries('questions').filter(e=>e.open).length===1);
+    check('desktop: the named-program boom leads with its Conductors\' own words',/Conductors. own words/.test(q('summary',entry('named-boom')).textContent));
+    secs()[2].click();await sleep(10);
+    check('desktop: Messages: the steer and how an agent asks the Manager; what comes back is a delivery confirmation',current()==='messages'&&
+      entries('messages').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='steer steer-manager'&&entries('messages').every(e=>/delivery confirmation/.test(cells(e)[2].textContent))&&
+      main().scrollTop===0&&qa('tbody tr',table())[2].classList.contains('opc-help-here'));
+    secs()[3].click();await sleep(10);
+    check('desktop: Doorbells, out of the way at the end of the contents: a table of the wait, when it rings and what it carries',current()==='doorbells'&&
+      qa('.opc-help-table thead th',pageOf('doorbells')).map(t=>t.textContent).join('|')==='The wait|Rings when|Carries'&&qa('.opc-help-table tbody tr',pageOf('doorbells')).length>=5&&
+      !qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here')));
+    secs()[4].click();await sleep(10);
+    check('desktop: Edge cases, last: named cases, asking a busy agent among them',current()==='edges'&&qa('.opc-help-cases dt',pageOf('edges')).length>=6&&
+      /middle of its work/.test(q('.opc-help-cases dt',pageOf('edges')).textContent));
+
+    // ---- the Glossary
+    tabs()[1].click();await sleep(10);
+    const gp=()=>q('.opc-help-glossary'),gterms=()=>qa('.opc-help-gloss-term',gp()).filter(shown);
+    const count=gloss.glossary.reduce((n,g)=>n+g.terms.length,0);
+    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[1].getAttribute('aria-selected')==='true'&&shown(gp())&&
+      !shown(pane())&&shown(glance())&&gterms().length===count&&count>=40&&qa('.opc-help-gloss-group h3',gp()).length===gloss.glossary.length&&
+      new Set(gterms().map(t=>Math.round(rect(t).left))).size>=2&&gterms().some(t=>q('dt',t).textContent==='Job'));
+    const find=q('.opc-help-find',gp()),type=async v=>{find.value=v;find.dispatchEvent(new dw.Event('input',{bubbles:true}));await sleep(10);};
+    await type('receipt');
+    check('desktop: typing narrows it ("receipt": '+gterms().length+' terms); nothing matching says so; clearing brings every term back',gterms().length>=1&&gterms().length<8&&
+      gterms().some(t=>q('dt',t).textContent==='Receipt')&&(await type('zzzz'),gterms().length===0&&shown(q('.opc-help-gloss-none',gp())))&&(await type(''),gterms().length===count));
+    tabs()[0].click();await sleep(10);
+    check('desktop: back on the first tab, the section and the open entry are as they were left',shown(pane())&&current()==='edges'&&(secs()[1].click(),tool.open));
+
+    // ---- the fold, and closing
+    const toggle=q('.opc-help-glance-toggle'),before=rect(main()).height;
+    toggle.click();await sleep(10);
+    check('desktop: At a glance folds to its name in the bar, and the section takes the room ('+Math.round(before)+' → '+Math.round(rect(main()).height)+' px)',!shown(glance())&&
+      toggle.getAttribute('aria-expanded')==='false'&&/At a glance/.test(toggle.textContent)&&rect(main()).height>before+100);
     check('desktop: handles stay plain text inside it (a tap would open View behind the modal)',ov().hasAttribute('data-opc-no-handles'));
-    ov().querySelector('.opc-help-close').dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    q('.opc-help-close').dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('desktop: Escape closes it and gives focus back to Help',ov().hidden&&dd.activeElement===help&&help.getAttribute('aria-expanded')==='false');
     help.click();await sleep(10);
-    check('desktop: reopened, it opens fresh at the top with the same entries',!ov().hidden&&panel().scrollTop===0&&entries().length===content.tabs[0].entries.length);
+    check('desktop: reopened, the table is back on top, and the place is kept',!ov().hidden&&shown(glance())&&toggle.getAttribute('aria-expanded')==='true'&&current()==='questions'&&tool.open);
     ov().dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
     check('desktop: a click on the backdrop closes it',ov().hidden);
-    help.click();await sleep(10);ov().querySelector('.opc-help-box').dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
+    help.click();await sleep(10);q('.opc-help-box').dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
     check('desktop: a click inside the box leaves it open; Help again closes it',!ov().hidden&&(help.click(),ov().hidden));
 
     // ---- phone: the row's last button, after ☀, every view still in view
-    if(SHOT==='phone')document.getElementById('desk').style.display='none';
     const frame=document.getElementById('phone'),pw=await load(frame,page(phone,[mcss,helpCss,glareCss],glareJs)),pd=pw.document,p=id=>pd.getElementById(id);
     const top=p('m-top'),ph=p('m-help');
     check('phone: ? is the top row\'s last button, right after ☀; the views keep their order',top.lastElementChild===ph&&ph.previousElementSibling===p('m-glare')&&
@@ -82,22 +224,39 @@
         g.left>v.right&&h.left>g.right&&h.width>=40&&h.height>=v.height-1&&Math.abs(h.top-v.top)<1&&h.right<=pd.documentElement.clientWidth+1&&
         pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1;};
     for(const px of [390,375])check('phone: at '+px+' px all five views, ☀ and ? fit one line, none clipped, thumb-tall; the page never widens',await width(px)&&fits());
+    await width(390);
     ph.click();await sleep(20);
-    const pov=pd.querySelector('.opc-help-overlay'),pbox=pov.querySelector('.opc-help-box').getBoundingClientRect(),ppanel=pov.querySelector('.opc-help-panel');
-    check('phone: a tap opens the modal inside the screen, the panel scrolling within it',!pov.hidden&&pbox.left>=0&&pbox.right<=pw.innerWidth+1&&
-      pbox.bottom<=pw.innerHeight+1&&ppanel.scrollHeight>ppanel.clientHeight&&ppanel.scrollWidth<=ppanel.clientWidth+1&&
+    const pov=pd.querySelector('.opc-help-overlay'),pq=s=>pov.querySelector(s),pqa=s=>[...pov.querySelectorAll(s)],pbox=rect(pq('.opc-help-box')),pbody=pq('.opc-help-body');
+    const inside=n=>rect(n).left>=rect(pbody).left-1&&rect(n).right<=rect(pbody).right+1;
+    check('phone: a tap opens the modal inside the screen; it is one scrolling column, never wider than the screen',!pov.hidden&&pbox.left>=0&&pbox.right<=pw.innerWidth+1&&
+      pbox.bottom<=pw.innerHeight+1&&pbody.scrollHeight>pbody.clientHeight&&pbody.scrollWidth<=pbody.clientWidth+1&&
       pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
-    const pask=[...ppanel.querySelectorAll('details.opc-help-entry')].find(e=>/oc\.sh ask/.test(e.querySelector('.opc-help-name').textContent));
+    const prow=pq('.opc-help-kinds tbody tr');
+    check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
+      pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
+      pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pqa('.opc-help-why li').length===3);
+    check('phone: then the two tabs, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===2&&
+      rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set(pqa('.opc-help-toc-sec').map(s=>Math.round(rect(s).top))).size===1&&
+      !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
+    pov.querySelectorAll('.opc-help-toc-sec')[1].click();await sleep(10);
+    const pask=pq('#opc-help-e-ask'),pcells=[...pask.querySelectorAll('summary .opc-help-cell')];
+    check('phone: a closed row stacks its three cells under its name, each with its label',shown(pask)&&rect(pcells[0]).top>=rect(pask.querySelector('.opc-help-name')).bottom-1&&
+      rect(pcells[1]).top>=rect(pcells[0]).bottom-1&&rect(pcells[2]).top>=rect(pcells[1]).bottom-1&&
+      pcells.map(c=>pw.getComputedStyle(c,'::before').content).join('|')==='"The prompt goes in"|"The long answer lives"|"What comes back"'&&pcells.every(inside));
     pask.querySelector('summary').click();await sleep(10);
-    const [t0,d0]=[pask.querySelector('dt'),pask.querySelector('dd')].map(n=>n.getBoundingClientRect());
-    check('phone: at phone width an opened entry stacks each label above its text, nothing wider than the panel',pask.open&&d0.top>=t0.bottom-1&&
-      [...pask.querySelectorAll('dd')].every(n=>n.scrollWidth<=n.clientWidth+1)&&ppanel.scrollWidth<=ppanel.clientWidth+1);
-    if(SHOT==='phone'){pask.scrollIntoView();shot('phone');}
+    const [t0,d0]=[pask.querySelector('.opc-help-fields dt'),pask.querySelector('.opc-help-fields dd')].map(rect);
+    check('phone: an opened entry stacks each label above its text, nothing wider than the screen',pask.open&&d0.top>=t0.bottom-1&&
+      [...pask.querySelectorAll('.opc-help-fields dd, .opc-help-block')].every(n=>n.scrollWidth<=n.clientWidth+1&&inside(n))&&pbody.scrollWidth<=pbody.clientWidth+1);
+    pask.querySelector('summary .opc-help-term').click();await sleep(10);
+    check('phone: a tap on a term shows its definition inside the screen',shown(pq('.opc-help-tip'))&&rect(pq('.opc-help-tip')).left>=0&&rect(pq('.opc-help-tip')).right<=pw.innerWidth+1&&pask.open);
+    pqa('[role="tab"]')[1].click();await sleep(10);
+    check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
+      pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
+    const soft=()=>pw.getComputedStyle(pq('.opc-help-gloss-term dd')).color,dim=soft();
     p('m-glare').click();await sleep(10);
-    check('phone: in ☀ glare the modal and ? follow the page\'s brighter text',pd.documentElement.dataset.glare==='on'&&
-      pw.getComputedStyle(pov.querySelector('.opc-help-summary')).color!=='rgb(184, 194, 212)');
+    check('phone: in ☀ glare the modal follows the page\'s brighter text',pd.documentElement.dataset.glare==='on'&&soft()!==dim&&soft()==='rgb(241, 244, 249)');
     p('m-glare').click();await sleep(10);
-    pov.querySelector('.opc-help-close').click();await sleep(10);
+    pq('.opc-help-close').click();await sleep(10);
     check('phone: Close closes it, ? no longer expanded',pov.hidden&&ph.getAttribute('aria-expanded')==='false');
     frame.style.width='390px';
   } catch(e) { if(e.shot)return; if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }

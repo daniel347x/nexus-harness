@@ -32,10 +32,15 @@ nothing else uses) over a thin rule across the pane, all seven in one line (`.pa
 **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
-at the end of the top row), opens one modal with tabs (`static/help.js`, `help.css`); its content is data, `static/help-content.js`:
-today one tab, *Asking and answers*, one expander per way of sending an agent a question or a job, each with the same labelled
-fields (you run · the prompt goes in · the answer is taken from · the answer lands · the doorbell carries). When an asking mode
-changes, update that file with the other documentation. Activation: a page reload. The tool inspector lives in
+at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
+At its top, always, the organizing table (*At a glance*: a job · a question or a look · a message, each with where the long
+answer lives and what comes back, and why; it folds into the bar and returns at the next open). Under it two tabs. *Jobs ·
+Questions · Messages*: a table of contents beside one section (Jobs, Questions or looks, Messages, then Doorbells and Edge
+cases), whose expandable rows repeat the table's columns (the prompt goes in · the long answer lives · what comes back) and
+open to the reasons, the command, the labelled details and the fine print; a colour names each category of entry. *Glossary*:
+every internal word the entries use, with a box that narrows it; a term is dotted wherever it is used, its definition on hover
+or tap. A short or narrow window scrolls the whole Help as one; the phone gets one column. When a way of handing an agent work,
+asking it or telling it something changes, update that file with the other documentation. Activation: a page reload. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -5345,8 +5350,13 @@ at the place scrolled to, Close, closing with the glance) and the glance in glar
 frame storing nothing; and the pinned Manager family's one-line fold (folded by default, real touch taps showing and folding
 it, the kept choice, its busy count, sideways and iPad-sized frames). `help-modal.html` loads the actual desktop header and
 `/m` top row with `help.js`, `help-content.js` and `help.css`: the button last in each row with the existing order kept, the five
-phone views, ☀ and ? on one line at 390 and 375 px, the modal with its tab and one expander per entry, every gridded entry's five
-fields in order (a grid on the desktop, stacked on the phone), Escape, Close and the backdrop closing it. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
+phone views, ☀ and ? on one line at 390 and 375 px; the content's shape (the table's three kinds and their sections, the Jobs
+order, every entry's three cells and its two table-named fields, every `[[term]]` in the Glossary, no bare internal name in a
+closed row); the wide modal with the organizing table on top, the two tabs, the contents beside one section, a colour to each
+category, rows under their column header, an opened entry (the reasons, the command, the labelled details, the fine print
+folded), a term's definition, the table's rows and the contents leading to sections and entries, Doorbells and Edge cases, the
+Glossary and its filter, the fold, the kept place, Escape, Close and the backdrop; and at phone width one scrolling column (the
+table as cards, the contents as chips, rows and fields stacked, glare). `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
 where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
 keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
 greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
