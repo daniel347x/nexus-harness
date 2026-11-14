@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="/read-aloud.css">
   <link rel="stylesheet" href="/note-editor.css">
   <link rel="stylesheet" href="/reply.css">
+  <link rel="stylesheet" href="/help.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
 </head>
@@ -35,6 +36,8 @@
             <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
           </div>
           <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
+          <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
+          <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
         </header>
         <div id="m-chat-view">
           <section id="m-chat" aria-labelledby="m-title">
@@ -330,5 +333,7 @@
   <script src="/chatgpt-accounts.js"></script>
   <script src="/teams-break.js"></script>
   <script src="/handle-links.js"></script>
+  <script src="/help-content.js"></script>
+  <script src="/help.js"></script>
 </body>
 </html>

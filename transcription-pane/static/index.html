@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="reply.css">
   <link rel="stylesheet" href="diff-view.css">
   <link rel="stylesheet" href="read-aloud.css">
+  <link rel="stylesheet" href="help.css">
 </head>
 <body>
   <header>
@@ -70,6 +71,8 @@
       </details>
     </div>
     </div>
+    <!-- ❓ Help (help.js; content in help-content.js): the header's last button, a modal with tabs. -->
+    <button id="help-open" type="button" class="mini" data-opc-help aria-haspopup="dialog" aria-expanded="false" title="Help: every way to ask an agent, and where its answer comes back">❓ Help</button>
   </header>
 
   <div id="pane-layout">
@@ -317,5 +320,7 @@
   <script src="tool-inspector.js"></script>
   <script src="teams-break.js"></script>
   <script src="handle-links.js"></script>
+  <script src="help-content.js"></script>
+  <script src="help.js"></script>
 </body>
 </html>

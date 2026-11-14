@@ -1,0 +1,107 @@
+<!doctype html><meta charset="utf-8"><title>❓ Help modal — actual desktop and /m markup</title>
+<style>body{margin:0}iframe{border:0;display:block}#desk{width:1400px;height:900px}#phone{width:390px;height:844px}pre{white-space:pre-wrap}</style>
+<iframe id="desk" title="Actual desktop page"></iframe><iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// The ❓ Help button and modal (help.js, help-content.js, help.css) on the actual desktop header (index.html + style.css) and
+// the actual /m top row (m.html + m.css + glare.css). No app.js or m.js: the button and modal need neither, and the button
+// row's existing order and the phone views' fit are checked as phone-glare.html and pane-toggles.html check them.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  // ?shot=desk|phone stops there with the Ask entry open, for a Chrome screenshot (chrome --headless=new --screenshot …).
+  const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
+  try{
+    const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text();
+    const [desk,phone,style,mcss,glareCss,glareJs,helpCss,helpJs,contentJs]=await Promise.all(
+      ['index.html','m.html','style.css','m.css','glare.css','glare.js','help.css','help.js','help-content.js'].map(read));
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script');
+    const content=new Function('window',contentJs+';return window.opcHelpContent;')({});
+    check('the content is data: tabs of entries, every entry a name and a summary, fields as [label, text] pairs',
+      content.tabs.length>=1&&content.tabs.every(t=>t.id&&t.title&&t.entries.length&&t.entries.every(e=>e.name&&e.summary&&
+        (e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))));
+    const FIVE=['You run','The prompt goes in','The answer is taken from','The answer lands','The doorbell carries'];
+    const gridded=content.tabs[0].entries.filter(e=>(e.fields||[]).length);
+    check('every entry with fields carries the same five, in order (Ask adds who can be asked and who can ask)',gridded.length>=12&&
+      gridded.every(e=>JSON.stringify(e.fields.map(f=>f[0]).filter(l=>FIVE.includes(l)))===JSON.stringify(FIVE)));
+    check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
+      /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
+      /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
+    const page=(source,styles,head='')=>source.replace(/<link[^>]+>/g,'').replace(/ *<script src="[^"]+"><\/script>\n?/g,'')
+      .replace('</head>',styles.map(s=>'<style>'+s+'</style>').join('')+(head&&'<script>'+safe(head)+'<\/script>')+'</head>')
+      .replace('</body>','<script>'+safe(contentJs)+'<\/script><script>'+safe(helpJs)+'<\/script></body>');
+    const load=async(frame,html)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=html;await loaded;await sleep(30);return frame.contentWindow;};
+
+    // ---- desktop: the header's last element, the existing row untouched
+    const dw=await load(document.getElementById('desk'),page(desk,[style,helpCss])),dd=dw.document,$=id=>dd.getElementById(id);
+    const header=dd.querySelector('header'),help=$('help-open');
+    check('desktop: ❓ Help is the header\'s last element; Status → Usage → the account group keep their order',header.lastElementChild===help&&
+      $('status-history').nextElementSibling===$('usage-toggle')&&$('usage-toggle').nextElementSibling===$('account-usage')&&
+      $('account-usage').nextElementSibling===help&&help.classList.contains('mini')&&help.textContent.trim()==='❓ Help');
+    const hb=help.getBoundingClientRect(),ub=$('usage-toggle').getBoundingClientRect();
+    check('desktop: Help sits on the header line beside Usage while the accounts are hidden',$('account-usage').hidden&&hb.left>ub.right&&Math.abs(hb.top-ub.top)<4);
+    check('desktop: closed until pressed; nothing is built before',!dd.querySelector('.opc-help-overlay')&&help.getAttribute('aria-expanded')==='false');
+    help.focus();help.click();await sleep(20);
+    const ov=()=>dd.querySelector('.opc-help-overlay'),panel=()=>ov().querySelector('.opc-help-panel');
+    const tabs=[...ov().querySelectorAll('[role="tab"]')];
+    check('desktop: one press opens the modal: its tab bar ('+tabs.map(t=>t.textContent).join('|')+'), Close focused, the button expanded',
+      !ov().hidden&&tabs.length===content.tabs.length&&tabs[0].getAttribute('aria-selected')==='true'&&tabs[0].textContent===content.tabs[0].title&&
+      dd.activeElement===ov().querySelector('.opc-help-close')&&help.getAttribute('aria-expanded')==='true'&&ov().querySelector('[role="dialog"][aria-modal="true"]'));
+    const entries=()=>[...panel().querySelectorAll('details.opc-help-entry')];
+    check('desktop: one expander per entry, only "At a glance" open; closed, each shows its name and summary',entries().length===content.tabs[0].entries.length&&
+      entries().filter(e=>e.open).length===1&&entries()[0].open&&entries().every(e=>e.querySelector('summary .opc-help-name').textContent&&e.querySelector('summary .opc-help-summary').textContent));
+    const ask=entries().find(e=>/oc\.sh ask/.test(e.querySelector('.opc-help-name').textContent));
+    ask.querySelector('summary').click();await sleep(10);
+    const dts=[...ask.querySelectorAll('dt')].map(x=>x.textContent);
+    check('desktop: Ask opens to its labelled fields as a two-column grid ('+dts.join(' | ')+')',ask.open&&dts.includes('Who can be asked')&&
+      FIVE.every(l=>dts.includes(l))&&(()=>{const [t,d]=[ask.querySelector('dt'),ask.querySelector('dd')].map(n=>n.getBoundingClientRect());return d.left>t.right&&Math.abs(d.top-t.top)<3;})());
+    check('desktop: inline code renders as <code>, and nothing is left as raw backticks or **',ask.querySelector('dd code')&&
+      !/`|\*\*/.test(panel().textContent));
+    shot('desk');
+    const box=ov().querySelector('.opc-help-box').getBoundingClientRect();
+    check('desktop: the modal fits the window, its panel scrolls inside it, the page never widens',box.bottom<=dw.innerHeight+1&&box.right<=dw.innerWidth+1&&
+      panel().scrollHeight>panel().clientHeight&&panel().scrollWidth<=panel().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    check('desktop: handles stay plain text inside it (a tap would open View behind the modal)',ov().hasAttribute('data-opc-no-handles'));
+    ov().querySelector('.opc-help-close').dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('desktop: Escape closes it and gives focus back to Help',ov().hidden&&dd.activeElement===help&&help.getAttribute('aria-expanded')==='false');
+    help.click();await sleep(10);
+    check('desktop: reopened, it opens fresh at the top with the same entries',!ov().hidden&&panel().scrollTop===0&&entries().length===content.tabs[0].entries.length);
+    ov().dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
+    check('desktop: a click on the backdrop closes it',ov().hidden);
+    help.click();await sleep(10);ov().querySelector('.opc-help-box').dispatchEvent(new dw.MouseEvent('click',{bubbles:true}));await sleep(10);
+    check('desktop: a click inside the box leaves it open; Help again closes it',!ov().hidden&&(help.click(),ov().hidden));
+
+    // ---- phone: the row's last button, after ☀, every view still in view
+    if(SHOT==='phone')document.getElementById('desk').style.display='none';
+    const frame=document.getElementById('phone'),pw=await load(frame,page(phone,[mcss,helpCss,glareCss],glareJs)),pd=pw.document,p=id=>pd.getElementById(id);
+    const top=p('m-top'),ph=p('m-help');
+    check('phone: ? is the top row\'s last button, right after ☀; the views keep their order',top.lastElementChild===ph&&ph.previousElementSibling===p('m-glare')&&
+      [...p('m-views').children].map(c=>c.textContent).join('|')==='Chat|Programs|★|Context|View'&&ph.getAttribute('aria-label')==='Help');
+    const scrollbar=390-pd.documentElement.clientWidth,width=async px=>{frame.style.width=(px+scrollbar)+'px';await sleep(30);return pd.documentElement.clientWidth===px;};
+    const fits=()=>{const views=p('m-views'),v=views.getBoundingClientRect(),g=p('m-glare').getBoundingClientRect(),h=ph.getBoundingClientRect();
+      return views.scrollWidth<=views.clientWidth+1&&[...views.children].every(c=>c.getBoundingClientRect().right<=v.right+1&&c.scrollWidth<=c.clientWidth+1)&&
+        g.left>v.right&&h.left>g.right&&h.width>=40&&h.height>=v.height-1&&Math.abs(h.top-v.top)<1&&h.right<=pd.documentElement.clientWidth+1&&
+        pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1;};
+    for(const px of [390,375])check('phone: at '+px+' px all five views, ☀ and ? fit one line, none clipped, thumb-tall; the page never widens',await width(px)&&fits());
+    ph.click();await sleep(20);
+    const pov=pd.querySelector('.opc-help-overlay'),pbox=pov.querySelector('.opc-help-box').getBoundingClientRect(),ppanel=pov.querySelector('.opc-help-panel');
+    check('phone: a tap opens the modal inside the screen, the panel scrolling within it',!pov.hidden&&pbox.left>=0&&pbox.right<=pw.innerWidth+1&&
+      pbox.bottom<=pw.innerHeight+1&&ppanel.scrollHeight>ppanel.clientHeight&&ppanel.scrollWidth<=ppanel.clientWidth+1&&
+      pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
+    const pask=[...ppanel.querySelectorAll('details.opc-help-entry')].find(e=>/oc\.sh ask/.test(e.querySelector('.opc-help-name').textContent));
+    pask.querySelector('summary').click();await sleep(10);
+    const [t0,d0]=[pask.querySelector('dt'),pask.querySelector('dd')].map(n=>n.getBoundingClientRect());
+    check('phone: at phone width an opened entry stacks each label above its text, nothing wider than the panel',pask.open&&d0.top>=t0.bottom-1&&
+      [...pask.querySelectorAll('dd')].every(n=>n.scrollWidth<=n.clientWidth+1)&&ppanel.scrollWidth<=ppanel.clientWidth+1);
+    if(SHOT==='phone'){pask.scrollIntoView();shot('phone');}
+    p('m-glare').click();await sleep(10);
+    check('phone: in ☀ glare the modal and ? follow the page\'s brighter text',pd.documentElement.dataset.glare==='on'&&
+      pw.getComputedStyle(pov.querySelector('.opc-help-summary')).color!=='rgb(184, 194, 212)');
+    p('m-glare').click();await sleep(10);
+    pov.querySelector('.opc-help-close').click();await sleep(10);
+    check('phone: Close closes it, ? no longer expanded',pov.hidden&&ph.getAttribute('aria-expanded')==='false');
+    frame.style.width='390px';
+  } catch(e) { if(e.shot)return; if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>
