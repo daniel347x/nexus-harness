@@ -176,6 +176,7 @@ import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot C
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
+from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -198,6 +199,11 @@ _send_lock = threading.Lock()  # serialize pane sends, never block incoming watc
 _observation = (0, None, 0)
 FRESH_SECONDS = 45
 CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
+# Headers Cloudflare's edge adds to what it forwards: such a request is admitted only by the Cloudflare door.
+CLOUDFLARE_EDGE_HEADERS = ("Cf-Access-Jwt-Assertion", "Cf-Connecting-Ip", "Cf-Ray", "Cf-Warp-Tag-Id")
+# Fixed pages a Cloudflare login's cross-site redirect may land on as a top-level document navigation.
+NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs.html", "sessions",
+                              "sessions.html", "glimpse.html"))
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
@@ -810,17 +816,60 @@ def strict_json(raw):
     return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
 
 
-class RemoteOriginPolicy(NamedTuple):
+class CloudflareDoor(NamedTuple):
     origin: str
     authority: str
-    login: str
+    verifier: AccessVerifier
+
+
+class RemoteOriginPolicy(NamedTuple):
+    origin: str | None  # the Tailscale Serve door; all three None when only the Cloudflare door is configured
+    authority: str | None
+    login: str | None
+    cloudflare: CloudflareDoor | None = None
+
+
+def _https_origin(origin):
+    """One configured HTTPS origin's serialized form and Host authority, or ValueError."""
+    if any(c.isspace() or ord(c) < 32 for c in origin) or any(c in origin for c in "\\?#"):
+        raise ValueError("origin must be an HTTPS origin, without whitespace, query or fragment")
+    parsed = urlsplit(origin)
+    host, port = parsed.hostname, parsed.port
+    if (parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None or
+            parsed.path not in ("", "/") or parsed.netloc.endswith(":")):
+        raise ValueError("origin must be HTTPS with a hostname and optional port, not credentials or a path")
+    if ":" in host:
+        ipaddress.IPv6Address(host)
+        if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
+            raise ValueError("origin has an invalid IPv6 authority")
+        authority = "[" + host + "]"
+    else:
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?", host):
+            raise ValueError("origin has an invalid hostname")
+        authority = host
+    if port is not None and port != 443:
+        authority += ":" + str(port)
+    return "https://" + authority, authority
+
+
+def _load_cloudflare_door(config, tailscale_authority):
+    keys = ("origin", "team_domain", "aud", "email")
+    if not isinstance(config, dict) or any(not isinstance(config.get(k), str) or not config[k].strip() for k in keys):
+        raise ValueError("expected an object with nonempty origin, team_domain, aud and email strings")
+    origin, authority = _https_origin(config["origin"])
+    if authority == tailscale_authority:
+        raise ValueError("its origin must differ from the Tailscale origin")
+    team = config["team_domain"].strip().lower().removeprefix("https://").rstrip("/")
+    if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", team):
+        raise ValueError("team_domain must be a hostname such as <team>.cloudflareaccess.com")
+    return CloudflareDoor(origin, authority, AccessVerifier(team, config["aud"].strip(), config["email"].strip()))
 
 
 # @beacon[
 #   id=opc-pane@load_remote_policy,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Startup-only opt-in for one HTTPS Serve origin and exact Tailscale login; absent or empty configuration is OFF, and invalid configuration diagnoses once without preventing loopback startup.,
+#   comment=Startup-only opt-in for two independent remote doors: one HTTPS Serve origin with an exact Tailscale login (origin/login), and an optional Cloudflare Access door (cloudflare: origin/team_domain/aud/email); absent or empty configuration is OFF, and each invalid door diagnoses once and stays OFF without disabling the other or loopback startup.,
 # ]
 def load_remote_policy(path=None):
     """Resolve the WSL pane account's optional remote policy, never write configuration."""
@@ -829,34 +878,31 @@ def load_remote_policy(path=None):
         config = strict_json(path.read_text(encoding="utf-8").strip() or "{}")
         if config == {}:
             return None
-        if (not isinstance(config, dict) or not isinstance(config.get("origin"), str) or
-                not isinstance(config.get("login"), str) or not config["origin"] or not config["login"]):
+        if not isinstance(config, dict):
             raise ValueError("expected an object with nonempty origin and login strings")
-        origin = config["origin"]
-        if any(c.isspace() or ord(c) < 32 for c in origin) or any(c in origin for c in "\\?#"):
-            raise ValueError("origin must be an HTTPS origin, without whitespace, query or fragment")
-        parsed = urlsplit(origin)
-        host, port = parsed.hostname, parsed.port
-        if (parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None or
-                parsed.path not in ("", "/") or parsed.netloc.endswith(":")):
-            raise ValueError("origin must be HTTPS with a hostname and optional port, not credentials or a path")
-        if ":" in host:
-            ipaddress.IPv6Address(host)
-            if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
-                raise ValueError("origin has an invalid IPv6 authority")
-            authority = "[" + host + "]"
-        else:
-            if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?", host):
-                raise ValueError("origin has an invalid hostname")
-            authority = host
-        if port is not None and port != 443:
-            authority += ":" + str(port)
-        return RemoteOriginPolicy("https://" + authority, authority, config["login"])
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError, ValueError) as error:
         print(f"pane remote access OFF: {path}: {error}", file=sys.stderr, flush=True)
         return None
+    tailscale, cloudflare = (None, None, None), None
+    if "cloudflare" not in config or "origin" in config or "login" in config:
+        try:
+            if (not isinstance(config.get("origin"), str) or not isinstance(config.get("login"), str) or
+                    not config["origin"] or not config["login"]):
+                raise ValueError("expected an object with nonempty origin and login strings")
+            tailscale = (*_https_origin(config["origin"]), config["login"])
+        except ValueError as error:
+            door = "Tailscale door" if "cloudflare" in config else "remote access"
+            print(f"pane {door} OFF: {path}: {error}", file=sys.stderr, flush=True)
+    if "cloudflare" in config:
+        try:
+            cloudflare = _load_cloudflare_door(config["cloudflare"], tailscale[1])
+        except (ValueError, ImportError) as error:
+            print(f"pane Cloudflare door OFF: {path}: {error}", file=sys.stderr, flush=True)
+    if tailscale[0] is None and cloudflare is None:
+        return None
+    return RemoteOriginPolicy(*tailscale, cloudflare)
 
 
 DEFAULT_NEXUS_CHECKOUT = pathlib.Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools")
@@ -1974,14 +2020,17 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_origin,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The shared guarded-route decision: unchanged actual-port loopback rules, or exactly one configured HTTPS authority/origin with one exact Serve login and the same fetch-site/header rules; forwarded headers grant nothing.,
+    #   comment=The shared guarded-route decision: unchanged actual-port loopback rules, the Cloudflare door's host (_cloudflare_door), or exactly one configured HTTPS Serve authority/origin with one exact Serve login and the same fetch-site/header rules; forwarded headers grant nothing, and a request carrying Cloudflare edge headers passes only the Cloudflare door.,
     # ]
-    def _claude_origin(self):
+    def _claude_origin(self, page=False):
         port = self.server.server_address[1]
         hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
         host = self.headers.get("Host")
         origin = self.headers.get("Origin")
+        edge = any(self.headers.get(name) is not None for name in CLOUDFLARE_EDGE_HEADERS)
         if host in hosts:
+            if edge:  # a tunnel that rewrites Host to loopback must not inherit loopback trust
+                raise ReaderError(403, "origin", "a Cloudflare-forwarded request must keep the configured Cloudflare Host")
             if (len(self.headers.get_all("Host", [])) != 1 or
                     origin not in (None, "http://" + host) or
                     len(self.headers.get_all("Origin", [])) > 1 or
@@ -1989,6 +2038,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
             return
         policy = getattr(self.server, "remote_origin_policy", None)
+        door = getattr(policy, "cloudflare", None)
+        if door is not None and host == door.authority:
+            return self._cloudflare_door(door, page)
         login = self.headers.get("Tailscale-User-Login")
         if login is not None:
             try:
@@ -1996,12 +2048,43 @@ class Handler(BaseHTTPRequestHandler):
                 login = str(make_header(decode_header(login)))
             except (LookupError, UnicodeError, ValueError):
                 login = None
-        if (policy is None or host != policy.authority or len(self.headers.get_all("Host", [])) != 1 or
+        if (policy is None or edge or policy.authority is None or host != policy.authority or
+                len(self.headers.get_all("Host", [])) != 1 or
                 origin not in (None, policy.origin) or
                 len(self.headers.get_all("Origin", [])) > 1 or
                 self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none") or
                 len(self.headers.get_all("Tailscale-User-Login", [])) != 1 or login != policy.login):
             raise ReaderError(403, "origin", "configured same-origin pane only")
+
+    # @beacon[
+    #   id=opc-pane@Handler._cloudflare_door,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The Cloudflare Access door's admission: one Host, Origin absent or its own, the same fetch-site rule (a GET top-level document navigation to a fixed page may arrive cross-site, as after the Access login redirect), no Tailscale-User-Login, and exactly one Cf-Access-Jwt-Assertion that AccessVerifier accepts.,
+    # ]
+    def _cloudflare_door(self, door, page):
+        origin = self.headers.get("Origin")
+        site = self.headers.get("Sec-Fetch-Site")
+        tokens = self.headers.get_all("Cf-Access-Jwt-Assertion", [])
+        navigation = (page and self.command in ("GET", "HEAD") and origin is None and
+                      self.headers.get("Sec-Fetch-Mode") == "navigate" and
+                      self.headers.get("Sec-Fetch-Dest") == "document")
+        if (len(self.headers.get_all("Host", [])) != 1 or
+                origin not in (None, door.origin) or
+                len(self.headers.get_all("Origin", [])) > 1 or
+                (site not in (None, "same-origin", "none") and not (navigation and site in ("same-site", "cross-site"))) or
+                self.headers.get_all("Tailscale-User-Login", []) or len(tokens) != 1):
+            raise ReaderError(403, "origin", "configured same-origin pane with one Cloudflare Access token only")
+        try:
+            door.verifier.verify(tokens[0])
+        except AccessDenied as error:
+            raise ReaderError(403, "origin", str(error)) from error
+
+    def _cloudflare_bound(self):
+        """True for a request on the Cloudflare door's Host or carrying any Cloudflare edge header."""
+        door = getattr(getattr(self.server, "remote_origin_policy", None), "cloudflare", None)
+        return ((door is not None and door.authority in self.headers.get_all("Host", [])) or
+                any(self.headers.get(name) is not None for name in CLOUDFLARE_EDGE_HEADERS))
 
     def _claude_summary_updates(self, reader, args, result):
         """Append may complete an older visible call. Echo reader-owned metadata only.
@@ -3551,6 +3634,13 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes
     def _route(self):
         path = urlsplit(self.path).path
+        if self._cloudflare_bound():
+            # The Cloudflare door is an all-path gate: nothing on its Host, generic static files
+            # included, is served without a verified Access token, whatever Cloudflare's own setup.
+            try:
+                self._claude_origin(page=path.lstrip("/") in NAVIGATION_PAGES)
+            except ReaderError as e:
+                return self._json(e.code, envelope(status=e.status, error=str(e)))
         counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
         if counted:
             _activity.begin(path)
@@ -4157,7 +4247,7 @@ class Handler(BaseHTTPRequestHandler):
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
         if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html", *GLIMPSE_PAGES):
             try:
-                self._claude_origin()
+                self._claude_origin(page=rel in NAVIGATION_PAGES)
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
             if rel == "sessions":
@@ -4185,6 +4275,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         path = urlsplit(self.path).path
+        if self._cloudflare_bound():
+            return self._json(403, envelope(status="origin", error="the Cloudflare door grants no cross-origin preflight"))
         if path.startswith(("/api/glimpse/", "/nexus-md/")) or path.lstrip("/") in GLIMPSE_PAGES:
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
         if path.startswith(("/files/", "/api/files/")):
@@ -4271,6 +4363,9 @@ def main() -> int:
         nexus_checkout_error = str(error)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     httpd.remote_origin_policy = load_remote_policy()
+    door = getattr(httpd.remote_origin_policy, "cloudflare", None)
+    if door is not None:  # fetch the Access keys now, off the request path; a failure prints one line
+        threading.Thread(target=door.verifier.warm, name="cloudflare-access-keys", daemon=True).start()
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error
     HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes

@@ -4228,6 +4228,34 @@ the PC's CodeNomad page; they are not meeting-computer features. Generic static 
 existing policy; the remote switch is not an all-path firewall, and stopping the Serve mapping removes it entirely.
 Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
 
+### A second remote door: Cloudflare Access (optional; OFF by default)
+
+For when Tailscale itself fails. The same `pane-remote.json` takes an optional `cloudflare` object beside (or
+instead of) the Tailscale `origin`/`login`; each door is validated on its own, so an invalid `cloudflare` object
+leaves only that door OFF, with one startup-log line, and the guarded restart above activates it:
+
+```json
+{"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>",
+ "cloudflare":{"origin":"https://mgr.<your-domain>","team_domain":"<team>.cloudflareaccess.com",
+               "aud":"<the Access application's AUD tag>","email":"<the one email Access lets through>"}}
+```
+
+**Cloudflare must send it:** a Cloudflare Tunnel (`cloudflared`) whose public hostname is that origin's host and whose
+service is `http://127.0.0.1:9911`, keeping the public Host (never set an HTTP Host Header override such as
+`httpHostHeader`: a request Cloudflare forwards is refused on any other Host, loopback included), and a self-hosted
+Access application on exactly that hostname, with an Allow policy for only that email; its AUD tag is on the
+application's overview. Access then adds one `Cf-Access-Jwt-Assertion` to every request it lets through.
+
+On that host **every path**, static files included, needs exactly one such token, checked here (`cloudflare_access.py`):
+RS256 against the team's keys from `https://<team_domain>/cdn-cgi/access/certs` (fetched at startup, cached, refetched
+hourly or on an unknown key id at most every 30 s, 5 s timeout), `aud` containing the AUD tag, `iss` the team domain,
+`exp`/`nbf` within 60 s, and `email` equal to the configured one (case-insensitive). `Cf-Access-Authenticated-User-Email`
+alone grants nothing, and a `Tailscale-User-Login` on this host is refused, as a Cloudflare token is on the Tailscale host.
+Host, Origin and `Sec-Fetch-Site` follow the Serve rules above, with one addition: a GET top-level document navigation to a
+fixed page (`/`, `/m`, `/sessions`, `/glimpse.html` …) may arrive `cross-site`, which is how Access's login redirect lands.
+No preflight is granted. Unreachable keys refuse requests (one log line per outage) and leave Tailscale untouched. On the
+iPhone, open `https://mgr.<your-domain>/m`; a Home Screen copy keeps its own cookies and signs in to Access once itself.
+
 ### Phone Manager page `/m`
 
 **This update needs a guarded pane-server restart, then a phone page reload; neither was
