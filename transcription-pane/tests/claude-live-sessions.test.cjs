@@ -57,7 +57,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     // Its Claude half is answered here (a test's `family` rows, else an empty complete Manager inventory);
     // the paired OpenCode programs read keeps the test's own rows.
     if(familyClaude(url)){familyPending=true;return familyAnswer(url,opts);}
-    if(familyPending && url==='/api/opencode/programs'){familyPending=false;familyRequests.push([url,opts]);const d=await opencode?.(url,url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'complete',observedAt:(clock ?? Date.now())/1000,sessions:[]}));}
+    if(familyPending && url==='/api/opencode/programs?role=Manager'){familyPending=false;familyRequests.push([url,opts]);const d=await opencode?.('/api/opencode/programs',url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'complete',observedAt:(clock ?? Date.now())/1000,sessions:[]}));}
     if(url.startsWith('/api/opencode/')){ocRequests.push(url);const legacy=url.startsWith('/api/opencode/programs?')?'/api/opencode/programs':url;let d=await opencode?.(legacy,url);if(d instanceof Response)return d;if(legacy==='/api/opencode/programs' && d?.status==='complete')d={observedAt:(clock ?? Date.now())/1000,...d};return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
     // Telemetry reads are their own channel too (never counted with the Claude reads): offline unless a test answers.
     if(url.startsWith('/api/telemetry')){teleRequests.push(url);const d=await telemetry?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'telemetry',status:'unavailable',error:'offline fixture',sessions:{}}));}

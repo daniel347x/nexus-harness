@@ -1699,7 +1699,7 @@
     //   id=opc-pane@loadManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence, keeping every numbered family available for sticky browsing and for the always-on-top newest family (inTopSection), including closed siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
+    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence (OpenCode's through programs?role=Manager, its Manager rows alone; a server without it is read whole), keeping every numbered family available for sticky browsing and for the always-on-top newest family (inTopSection), including closed siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
     // ]
     async function loadManagerFamily() {
       if(sidebarOnly || state.archive)return;
@@ -1720,7 +1720,10 @@
           if(current()){state.managerFamilyRows={...(state.managerFamilyRows || previous),claude:rows.filter(isManagerRow)};inventory();}
         } catch(_){/* Keep the last family summaries; ordinary inventory/activity still runs independently. */}})(),
         (async()=>{try {
-          const data=await json('/api/opencode/programs');
+          // Its Manager rows alone (role=Manager), never the whole list; a server without that query answers 400.
+          let data;
+          try {data=await json('/api/opencode/programs?role=Manager');}
+          catch(e) {if(e.code!==400)throw e;data=await json('/api/opencode/programs');}
           if(current() && data.status==='complete' && Array.isArray(data.sessions)){
             state.managerFamilyRows={...(state.managerFamilyRows || previous),opencode:data.sessions.filter(isManagerRow)};inventory();}
         } catch(_){/* An unavailable backend must not hide the other half of the family. */}})()

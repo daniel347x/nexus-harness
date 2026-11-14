@@ -238,7 +238,7 @@ test('clicking any Manager sub-session pins the complete cross-backend family, p
   assert.deepEqual(names(),expected,'a click on -a brings primary, closed -b and unwindowed -c along');
   assert.equal(find(f.el('sessions-pinned'),'selected').length,1,'only the clicked conversation is selected, never the whole family');
   assert.ok(f.requests.some(r=>r.url.includes('role=Manager')),'closed Claude siblings use the existing unwindowed Manager summary read');
-  assert.ok(f.requests.some(r=>r.url==='/api/opencode/programs'),'closed OpenCode siblings use the cached unwindowed inventory');
+  assert.ok(f.requests.some(r=>r.url==='/api/opencode/programs?role=Manager'),'closed OpenCode siblings use the unwindowed inventory\'s Manager rows (role=Manager)');
   assert.doesNotMatch(f.el('sessions-pinned').textContent,/mentioned by a worker/,'family names never confer Manager membership');
   const clickC=find(f.el('sessions-pinned'),'oc-item').find(item=>item.textContent.includes(c.title));
   find(clickC,'session-conversation')[0].onclick();await f.flush();assert.deepEqual(names(),expected,'clicking a different sub-session never changes family order');
@@ -465,8 +465,9 @@ test('the list cadence reads both unwindowed Manager summaries once and the fall
     ocOutside:managerRow('ses_reload220x',{title:'Manager-Session-220',createdAt:1789000000})};
   const f=fixture({claude:[rows.windowed],allClaude:[rows.windowed,rows.outside],programs:[rows.ocWindowed],allPrograms:[rows.ocWindowed,rows.ocOutside]});
   await f.api.list();await f.api.ocList();await f.flush();unfoldSections(f);
-  assert.equal(f.requests.filter(r=>r.url.includes('role=Manager')).length,1,'one full Manager summary read on the list cadence');
-  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs').length,1,'the full OpenCode program inventory is read on the same cadence');
+  assert.equal(f.requests.filter(r=>r.url.startsWith('/api/claude/') && r.url.includes('role=Manager')).length,1,'one full Manager summary read on the list cadence');
+  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs?role=Manager').length,1,'the unwindowed OpenCode Manager rows are read on the same cadence');
+  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs').length,0,'never the whole OpenCode program inventory');
   assert.ok(f.requests.filter(r=>r.url.includes('view=')).every(r=>!r.url.includes('role=Manager')),'the windowed inventory never carries the unwindowed role=Manager read');
   assert.deepEqual(Array.from(f.api.state.inventory,r=>r.sessionLabel),['Manager-Session-216'],'the windowed page still holds only the recent Manager');
   assert.deepEqual(Array.from(f.api.state.oc.rows,r=>r.title),['Manager-Session-218'],'the windowed OpenCode page still holds only its recent Manager');
@@ -476,8 +477,8 @@ test('the list cadence reads both unwindowed Manager summaries once and the fall
   assert.deepEqual(pinned(),['Manager-Session-221'],'the highest numbered Manager, closed and outside the window, is the reload fallback pin');
   assert.match(f.el('sessions-list').textContent,/↑ Manager-Session-221 · pinned at top/);
   const windowed=f.requests.length;await f.api.list();
-  assert.equal(f.requests.filter(r=>r.url.includes('role=Manager')).length,1,'a second list inside the cadence never re-reads the full summaries');
-  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs').length,1,'nor the full OpenCode inventory');
+  assert.equal(f.requests.filter(r=>r.url.startsWith('/api/claude/') && r.url.includes('role=Manager')).length,1,'a second list inside the cadence never re-reads the full summaries');
+  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs?role=Manager').length,1,'nor the OpenCode Manager rows');
   assert.ok(f.requests.length>windowed,'the ordinary windowed inventory still refreshes');
   assert.deepEqual(pinned(),['Manager-Session-221']);
 });

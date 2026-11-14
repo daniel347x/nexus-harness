@@ -46,7 +46,7 @@ function fixture(transport,{embedded=true,opencode,family,storage,script=source}
       // The list cadence's unwindowed Manager summary read is its own lane, never a conversation page nor a
       // windowed inventory read; its paired OpenCode programs read keeps the test's own rows.
       if(familyClaude(url)){familyPending=true;return familyAnswer(url,options);}
-      if(familyPending && url==='/api/opencode/programs'){familyPending=false;familyRequests.push([url,options]);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'complete',sessions:[]}));}
+      if(familyPending && url==='/api/opencode/programs?role=Manager'){familyPending=false;familyRequests.push([url,options]);const d=await opencode?.('/api/opencode/programs');return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'complete',sessions:[]}));}
       // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
       if(url.startsWith('/api/opencode/')){ocRequests.push(url);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
       requests.push([url,options]);

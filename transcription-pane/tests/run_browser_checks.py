@@ -65,9 +65,11 @@ CDP_OBSERVER_MS['view-table-widths'] = 60000
 # 5 s countdowns and its slow first syntheses on both devices; item-stars holds a finger down on ★ entries, half a
 # second a press; rounds-list holds on rows and their ⋯ menus on both devices; rounds-map reads a 660-row conversation
 # from ⤒ First down to its newest on both devices and waits out the phone's polls there; boom-view loads Boom alone and
-# View's actual page twice, then resizes the phone frame through four ⋯ geometries.
+# View's actual page twice, then resizes the phone frame through four ⋯ geometries; phone-viewer keeps Programs hidden
+# behind Chat for 12 s, then waits out the frame's 15 s list cadence on its return.
 VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000, 'boom-view': 40000,
-             'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000}
+             'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000,
+             'phone-viewer': 60000}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',

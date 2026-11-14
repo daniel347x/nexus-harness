@@ -717,7 +717,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the genuine OpenCode Manager rows (kind manager / manager true, never a title) from GET /api/opencode/programs?role=Manager, the list's Manager rows alone (a server without it answers 400 and is read whole), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -741,10 +741,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (claudeError) for (const t of state.managers) if (backendOf(t) === 'claude' && !rows.has(mid(t))) rows.set(mid(t),t);
       // Genuine OpenCode Managers: the same read-only programs inventory Programs shows, filtered by the server's
       // actual manager/manager-gpt authority (an unavailable read never removes the Claude Managers already listed).
+      // Only its Manager rows (role=Manager, a few KB, not the whole multi-megabyte list) on this every-few-seconds
+      // read; a pane server from before that query answers 400 and is read whole until its restart.
       let ocError=null;
       if (ocApi) {
         try {
-          const data=await ocApi.request('programs');
+          let data;
+          try { data=await ocApi.request('programs?role=Manager'); }
+          catch (e) { if (e.status !== 400) throw e; data=await ocApi.request('programs'); }
           if (data.status === 'complete' && Array.isArray(data.sessions)) {
             for (const row of data.sessions) if (ocKnown(row)) rows.set(row.id,{...row,backend:'opencode',sessionId:row.id});
           } else if (data.status === 'unavailable') ocError=data.error || 'OpenCode inventory unavailable';

@@ -1076,7 +1076,9 @@ reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
 boundaries are visible and require Reload/reselect, never spliced offsets.
 
 Endpoints (fixed listener-port loopback or configured Tailscale Serve same-origin policy; strict query/method
-handling; no cross-origin OPTIONS grant; no-store):
+handling; no cross-origin OPTIONS grant; no-store). Every pane `/api/` JSON answer of 1 KB or more goes gzipped
+to a request that accepts gzip (`Handler._send`; the same bytes once decoded, about 7× smaller for the lists);
+the conversation event pages (`/events`), other types and the `/oc/` relay stay uncompressed:
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`, optional `native=0` (host only),
   `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging),
@@ -1095,8 +1097,10 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/claude/turns` — one canonical `uuid`, optional `cwd` lookup hint (same contained
   transcript roots as the glance); the visible host row's `turnFacts`, or null when none is recorded.
   This cosmetic read never confers conversation, Send or control authority.
-- `GET /api/opencode/programs` — only optional `view=week|month|all`; **no query means all**
-  for the phone's Manager chip picker. OpenCode's session list and busy map read server-side
+- `GET /api/opencode/programs` — only optional `view=week|month|all` and `role=Manager`; **no query means all**.
+  `role=Manager` answers the same payload with only its Manager rows (a few KB, not the multi-megabyte list):
+  the phone's Manager chip picker (every few seconds on Chat) and the desktop's Manager-family read use it, and
+  read the whole list only when a pane server from before it answers 400. OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
   whole program sessions with their `program`, freestanding sessions and children without one,
   and display-only `socket` where stamped. No age filter or row cap remains in `program_rows`;

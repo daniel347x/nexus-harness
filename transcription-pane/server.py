@@ -114,6 +114,7 @@ import datetime
 from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
 import glob
+import gzip
 import ipaddress
 import json
 import math
@@ -207,6 +208,9 @@ NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
+# The pane's own JSON answers from this size go gzipped to a request that accepts gzip (the program and
+# session lists are megabytes, read over a phone's cellular link); never a conversation's event pages.
+GZIP_MIN_BYTES = 1024
 _opencode_programs = OpenCodePrograms(universe_state=_session_universe)  # the sidebar's read-only OpenCode program rows and glances
 _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
 _opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens storage until requested
@@ -1899,18 +1903,47 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---- helpers
+    # @beacon[
+    #   id=opc-pane@Handler._send,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The one response writer. A pane /api/ JSON answer of GZIP_MIN_BYTES or more goes gzipped (Content-Encoding gzip, Vary Accept-Encoding) when the request accepts gzip; the decoded bytes are exactly the body. Conversation event pages (any /events route), other types, the /oc/ relay and a request without gzip keep today's identity bytes and headers.,
+    # ]
     def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False):
+        gzipped = self._gzip_accepted(ctype, body)
+        if gzipped:
+            body = gzip.compress(body, compresslevel=6, mtime=0)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if cors:
             self.send_header("Access-Control-Allow-Origin", cors if isinstance(cors, str) else "*")
-            if isinstance(cors, str):
-                self.send_header("Vary", "Origin")
+        vary = ", ".join(name for name, on in (("Origin", bool(cors) and isinstance(cors, str)), ("Accept-Encoding", gzipped)) if on)
+        if vary:
+            self.send_header("Vary", vary)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _gzip_accepted(self, ctype: str, body: bytes) -> bool:
+        """An ordinary pane JSON answer worth compressing, to a request whose Accept-Encoding takes gzip."""
+        route = urlsplit(getattr(self, "path", "") or "").path
+        if (len(body) < GZIP_MIN_BYTES or ctype.split(";")[0].strip().lower() != "application/json"
+                or not route.startswith("/api/") or route.endswith("/events")):
+            return False
+        headers = getattr(self, "headers", None)
+        for item in ((headers.get("Accept-Encoding") if headers is not None else None) or "").split(","):
+            name, _, params = item.partition(";")
+            if name.strip().lower() in ("gzip", "x-gzip"):
+                q = re.search(r"\bq\s*=\s*([0-9.]+)", params)
+                try:
+                    return q is None or float(q.group(1)) > 0
+                except ValueError:
+                    return False
+        return False
 
     # @beacon[
     #   id=opc-pane@Handler._json,
@@ -3350,7 +3383,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
@@ -3457,14 +3490,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/opencode/programs":
                 # The inventory's one selector value. No view (the phone's Manager chip strip,
                 # a Manager picker) keeps the reader's own default, all, so the picker is unchanged.
+                # role=Manager (additive) answers the same payload with only its Manager rows, so a
+                # Manager picker no longer carries the whole list.
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
-                    if (set(q) - {"view"} or any(len(v) != 1 or v[0] not in ("week", "month", "all")
-                                                 for v in q.values())):
+                    if (set(q) - {"view", "role"} or any(len(v) != 1 for v in q.values())
+                            or q.get("view", ["all"])[0] not in ("week", "month", "all")
+                            or q.get("role", ["Manager"])[0] != "Manager"):
                         raise ValueError()
                 except ValueError:
-                    raise ReaderError(400, "schema", "programs takes at most view=week|month|all") from None
-                return self._json(200, programs.programs(**({"view": q["view"][0]} if q else {})))
+                    raise ReaderError(400, "schema", "programs takes at most view=week|month|all and role=Manager") from None
+                result = programs.programs(**({"view": q["view"][0]} if "view" in q else {}))
+                if "role" in q and isinstance(result.get("sessions"), list):
+                    result = {**result, "sessions": [row for row in result["sessions"] if isinstance(row, dict) and (
+                        row.get("kind") == "manager" or row.get("manager") is True or row.get("role") == "Manager")]}
+                return self._json(200, result)
             if path == "/api/opencode/activity":
                 if query:
                     raise ReaderError(400, "schema", "activity takes no query")
