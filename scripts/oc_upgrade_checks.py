@@ -1262,7 +1262,8 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         'status: "completed"',
     ))
     src.need_window(c, "core/src/mcp/client.ts", 'const { McpOAuth } =', "const url = new URL(config.url)", (
-        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory: options.directory })",
+        # 2.2.7 adds an optional OAuth refresh-lock argument after the fields; the fetch path is unchanged.
+        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory: options.directory }",
     ))
     src.need_window(c, "core/src/mcp/client.ts", "callTool: (input) =>", "onClose: (callback)", (
         "client.callTool(", "name: input.name", "arguments: input.args ?? {}", '"ai.opencode/sessionID": input.sessionID',
