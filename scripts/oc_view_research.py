@@ -1420,23 +1420,45 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The ceiling guard's one trim-to-N turn: a child socket under the gatherer's socket with per-item rendered sizes, a follow-up to the same seat, then the re-rendered manifest; any failure raises so the owner drops oldest-first instead.,
+#   comment=The ceiling guard's one trim-to-N turn: a child socket under the gatherer's socket with per-item rendered sizes, a follow-up to the same seat, then the re-rendered manifest; any failure raises so the owner drops oldest-first instead. In tool mode (run["tools"]) the turn covers the whole hand-off (packet selection and outside material, text plus outsideText) in the gatherer's own words (gather, never answer; trim, window or summarize in its dossier; measure again with view_run --measure) and re-renders through render_handoff with the packet the owner froze (research-input.json).,
 # ]
 async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
-    """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence."""
+    """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.
+
+    Tool mode (`run["tools"]`; `bundle` is its render_handoff result): the target covers the whole hand-off (its
+    packet selection and its outside material, "text" plus "outsideText"), the turn is worded for the gatherer's
+    tool-mode job, and the rewritten manifest is rendered again by render_handoff with the frozen packet."""
     sid, socket, manifest = run.get("sessionId"), run.get("gathererSocket"), run.get("manifestPath")
     if not (sid and socket and manifest and wf is not None):
         raise ResearchError("The trim turn needs the gatherer's recorded seat, socket, manifest and a source connection.")
+    tools = isinstance(run.get("tools"), dict)
     log_path = str(pack.host_path(str(run.get("logPath") or Path(str(run["scratch"])) / "gatherer.log")))
-    sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
-             for row in bundle.get("items") or [] if row.get("status") != "missing"]
-    content = "\n\n".join([
-        "Trim your boom selection: the same task and the same manifest file.",
-        f"Your manifest {manifest} rendered {len(bundle.get('text') or ''):,} characters, which with the writer's frame "
-        f"is over its ceiling. Rewrite that manifest so it renders to at most {target_characters:,} characters: drop or "
-        "window the least necessary items and keep the most important evidence. Select, never answer.",
-        "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
-        "Then put a one-line receipt under ## Result in this socket."])
+    if tools:
+        launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
+        handed = len(bundle.get("text") or "") + len(bundle.get("outsideText") or "")
+        sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
+                 f" · {'from the packet' if row.get('packet') else 'outside the packet'}"
+                 for row in bundle.get("items") or [] if row.get("status") not in ("missing", "omitted")]
+        content = "\n\n".join([
+            "Trim your boom hand-off: the same task, the same manifest file and the same dossier.",
+            f"Your manifest {manifest} rendered {handed:,} characters (your packet selection and your outside material "
+            "together), which with the answering agent's frame is over its ceiling. Rewrite that manifest, and your "
+            f"dossier where it is the large part, so the hand-off renders to at most {target_characters:,} characters: "
+            "drop or window the least necessary items, or summarize them in your dossier (labelled as yours, with the "
+            "handles they cover), and keep whole what the question turns on. Gather, never answer.",
+            f"Then measure it again, `bash {launcher} view_run --measure {run['runId']}`, until it fits.",
+            "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
+            "Then put a one-line receipt under ## Result in this socket."])
+    else:
+        sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
+                 for row in bundle.get("items") or [] if row.get("status") != "missing"]
+        content = "\n\n".join([
+            "Trim your boom selection: the same task and the same manifest file.",
+            f"Your manifest {manifest} rendered {len(bundle.get('text') or ''):,} characters, which with the writer's frame "
+            f"is over its ceiling. Rewrite that manifest so it renders to at most {target_characters:,} characters: drop or "
+            "window the least necessary items and keep the most important evidence. Select, never answer.",
+            "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
+            "Then put a one-line receipt under ## Result in this socket."])
     try:
         reply = await wf.call("anchor", "point.capture", {
             "parent_handle": socket, "name": "✂️ Boom trim · " + str(run.get("title") or "program"),
@@ -1462,7 +1484,15 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
         raise
     except (SystemExit, Exception) as error:
         raise ResearchError(f"The trim turn failed: {error}") from error
-    coverage = (bundle.get("coverage") or {}).get("deterministic", bundle.get("coverage"))
-    rendered = await render_manifest(text, wf=wf, name=str(run.get("title") or "Boom research"), coverage=coverage)
+    if tools:
+        frozen = pack.host_path(str(Path(str(run["scratch"])) / "research-input.json"))
+        try:
+            packet = json.loads(frozen.read_text(encoding="utf-8"))["packet"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ResearchError(f"The trim turn's packet is not on disk ({frozen}): {error}") from error
+        rendered = await render_handoff(run, text, packet, wf=wf)
+    else:
+        coverage = (bundle.get("coverage") or {}).get("deterministic", bundle.get("coverage"))
+        rendered = await render_manifest(text, wf=wf, name=str(run.get("title") or "Boom research"), coverage=coverage)
     rendered["trimmed"] = True
     return rendered

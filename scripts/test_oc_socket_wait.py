@@ -141,6 +141,18 @@ def test_typed_research_needs_answer_acknowledgement_and_durable_terminal_fallba
     assert boom_watch(boom_note("research", "ready", "acknowledged"), lambda: None)[0] == 0
 
 
+def test_a_tool_run_s_typed_marker_is_waited_on_like_an_ordinary_one():
+    import oc_view_run as R
+    run = {"runId": "a" * 32, "program": "p", "target": "[ap:PROGRM]", "mode": "tools", "state": "gathering",
+           "sessionId": None}
+    assert W.boom_marker("Pending.\n\n" + R.typed_marker(run))["mode"] == "tools"  # the owner's marker, read back
+    assert boom_watch(boom_note("tools"), lambda: run)[0] == 2
+    assert boom_watch(boom_note("tools"), lambda: {**run, "state": "ready", "localPublished": True})[0] == 0
+    assert boom_watch(boom_note("tools"), lambda: {**run, "state": "failed", "error": "the answering agent failed"})[0] == 4
+    assert boom_watch(boom_note("tools"), lambda: {**run, "mode": "summary", "state": "ready", "localPublished": True})[0] == 5
+    assert W.boom_marker(boom_note("unknown")) is None
+
+
 def test_typed_boom_failed_unknown_and_ordinary_socket_fallthrough():
     failure = {"target": "[ap:PROGRM]", "mode": "summary", "state": "failed", "error": "Writer unavailable"}
     assert boom_watch(boom_note(), lambda: failure)[0] == 4

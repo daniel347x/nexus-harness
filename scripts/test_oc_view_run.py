@@ -1363,3 +1363,429 @@ def test_the_flag_reaches_the_run_record_through_summarize_rows(cache, monkeypat
     S.summarize_rows([row()], window(), structured=True)
     assert [kw["no_chinese"] for kw in seen] == [True, False, True]
     assert seen[0]["research_agent"] == "quick-grok47sub-high"
+
+
+# ------------------------------------------------------------------------- tool mode: the owner (piece 9)
+
+TOOLS = C.tool_numbers(30_000)  # D 30K, S 24K, C 45K tokens: small enough to route a fixture either way
+TOOL_CONFIG = {"mode": "tools", "policy": C.POLICY}
+QUESTION = "Why did unit 3 change its approach, and what does the code do now?"
+INDEX = ("### Other sources\n#### A · What its StageConfiguration names · [ap:STAGE1]\n"
+         "- [ap:SKYVW1] · in this program's records · standing_inputs")
+OUTSIDE = "OUTSIDE BODY: the code does X now; the Conductor said why (its word)."
+
+
+def record(n, size, created):
+    return {"id": f"{n:08x}-0000-4000-8000-000000000000", "handle": f"[ap:REC{n:03d}]", "class": "report",
+            "title": f"Report {n}", "section": "history", "provenance": {"kind": "live"}, "ranges": [[1, 1]],
+            "full": True, "lineCount": 1, "createdAt": created, "modifiedAt": created, "completed": None,
+            "text": f"RECORD {n} " + "h" * size, "order": n}
+
+
+def tool_packet(size=2_000, created=(1001, 1002, 1003)):
+    """A deterministic packet as gather_program shapes it: orientation, history from its items (by UUID), overlays."""
+    items = [record(n, size, at) for n, at in enumerate(created, 1)]
+    history = "\n\n".join(T._render(item) for item in items)
+    return {"program": PROGRAM, "handle": HANDLE, "title": "Meaningful program",
+            "orientation": "### Card Purpose\nA useful result.", "history": history, "overlays": "",
+            "text": "### Card Purpose\nA useful result.\n\n" + history, "items": items,
+            "inventory": [{"id": item["id"]} for item in items],
+            "cut": {"nodes": {item["id"]: {"fingerprint": "f", "incorporated": True, "handle": item["handle"]}
+                              for item in items}},
+            "coverage": {"status": "complete", "missing": [], "omissions": [], "gaps": []}, "registry": [],
+            "purposeFingerprint": "same", "changed": True}
+
+
+def handoff_render(packet_rows=(), outside_rows=((OUTSIDE,),), earlier=()):
+    """A gatherer's tool-mode render shaped like render_handoff's: packet rows (by UUID) and outside rows aligned with
+    their sections, text and outsideText composed by handoff_texts."""
+    from oc_view_research import handoff_texts
+    items, sections = [], []
+    for item in packet_rows:
+        body = item["text"]
+        items.append({"order": len(items) + 1, "kind": "ap", "locator": item["handle"], "status": "rendered",
+                      "characters": len(body), "packet": True, "uuid": item["id"]})
+        sections.append(["ap", item["handle"], body, ""])
+    for (body,) in outside_rows:
+        items.append({"order": len(items) + 1, "kind": "file", "locator": "/scratch/dossier.md", "status": "rendered",
+                      "characters": len(body), "packet": False})
+        sections.append(["file", "/scratch/dossier.md", body, ""])
+    rendered = {"items": items, "sections": sections, "name": "Meaningful program", "opening": "Selected.",
+                "earlier": list(earlier), "gaps": [], "coverage": {"status": "complete", "missing": [], "gaps": []},
+                "usage": {"gatherer": {"sessionId": "ses_gatherer"}}, "sessionId": "ses_gatherer",
+                "gathererSocket": "[ap:GATHER]",
+                "investigator": {"agent": "quick-grok47sub-xhigh", "model": "xai/grok-4.7", "effort": "xhigh",
+                                 "requested": "quick-grok47sub-xhigh", "fallback": False}}
+    rendered["text"], rendered["outsideText"] = handoff_texts(rendered)
+    return rendered
+
+
+ANSWERER = {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh", "sessionId": "cc-answer",
+            "socket": "[ap:ANSWR1]", "toolCalls": 9, "asks": 2, "messages": 3, "completionTurn": False, "seconds": 660,
+            "usage": {"input": 2_000_000, "cacheRead": 100_000, "cacheWrite": 0, "output": 9_000}, "noChinese": False}
+
+
+class ToolBuild:
+    """Fake gatherer, answering agent and index for one tool run, recording what each saw."""
+
+    def __init__(self, packet, rendered=None, *, answer_text="THE ANSWER: unit 3 changed approach because of X.",
+                 answer_status="ready"):
+        self.packet, self.rendered = packet, rendered if rendered is not None else handoff_render()
+        self.answer_text, self.answer_status = answer_text, answer_status
+        self.gathers, self.gatherers, self.prompts, self.answer_runs, self.indexes, self.writes = [], [], [], [], [], []
+
+    async def gather(self, *a, **kw):
+        self.gathers.append(kw)
+        return copy.deepcopy(self.packet)
+
+    async def sources(self, packet, *, wf, members):
+        self.indexes.append({"members": members, "orientation": packet.get("orientation")})
+        return {"text": INDEX, "entries": [{"part": "A", "kind": "handle", "locator": "[ap:SKYVW1]"}],
+                "measure": {"characters": len(INDEX)}}
+
+    async def research(self, run, packet, *, base=None, wf=None, progress=None):
+        scratch = Path(run["scratch"])
+        self.gatherers.append({"route": run.get("route"), "job": run.get("job"), "base": base,
+                               "frozen": json.loads((scratch / "research-input.json").read_text(encoding="utf-8")),
+                               "index": (scratch / "other-sources.md").read_text(encoding="utf-8"),
+                               "thread": copy.deepcopy(run.get("thread")), "plan": run.get("plan"),
+                               "threadFile": run.get("threadFile"), "resume": run.get("resumeGatherer")})
+        await progress(phase="gathering", sessionId="ses_gatherer", gathererSocket="[ap:GATHER]",
+                       manifestPath=str(scratch / "research-manifest.txt"),
+                       gathererInputs={"packetPath": str(scratch / "deterministic-packet.txt"), "job": run.get("job")})
+        return copy.deepcopy(self.rendered)
+
+    async def answer(self, run, prompt, *, wf=None, progress=None):
+        self.prompts.append(prompt)
+        self.answer_runs.append(copy.deepcopy(run))
+        await progress(phase="summarizing", answerAgent="quick-opus55-xhigh")
+        await progress(answerSocket="[ap:ANSWR1]", answerSessionId="cc-answer")
+        if self.answer_status != "ready":
+            return {**S.summary_result("unavailable", model="claude-opus-5-5", effort="xhigh",
+                                       error="Fixture: the answering agent failed"), "answerer": ANSWERER}
+        return {"status": "ready", "error": None, "text": self.answer_text, "seconds": 660,
+                "usage": {"input": 2_000_000, "cacheRead": 100_000, "cacheWrite": 0, "output": 9_000},
+                "model": "claude-opus-5-5", "effort": "xhigh", "account": "personal",
+                "route": {"backend": "claude", "seat": "cc-answer", "launcher": "oc_view.answer"}, "cached": False,
+                "at": 11000, "answerer": ANSWERER}
+
+    def writer(self, *a, **kw):
+        self.writes.append(a)
+        raise AssertionError("the sealed writer is never called in tool mode")
+
+    def owner(self, cache, run, *, quota=None, trim=None):
+        return asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=self.gather, researcher=self.research,
+                                   answerer=self.answer, sources=self.sources, writer=self.writer,
+                                   quota=quota or (lambda: (None, "Fixture quota")), clock=lambda: 11000))
+
+
+@pytest.fixture
+def tools_env(cache, monkeypatch):
+    import oc_view_research
+    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
+    monkeypatch.setattr(R, "_members_now", lambda members: [dict(m, status="idle") for m in members or []])
+    monkeypatch.setattr(R, "_gatherer_asks", lambda sid: 2)
+    trims = []
+
+    async def trim(run, rendered, *, target_characters, **kw):
+        trims.append(target_characters)
+        raise RuntimeError("Fixture: the gatherer could not take the trim turn")
+    monkeypatch.setattr(oc_view_research, "trim_research", trim)
+    return SimpleNamespace(cache=cache, trims=trims)
+
+
+def tool_observe(cache, hint=QUESTION, *, now=10000, start=None, refresh=False, probe=None, combiner=None, **kw):
+    return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
+                     json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []}, refresh=refresh,
+                     probe=probe, combiner=combiner or (lambda *a, **k: []),
+                     start=start or (lambda *a: (os.getpid(), R.process_start(os.getpid()))),
+                     tools=kw.pop("tools", TOOLS), **kw)
+
+
+def seed_tool(cache, hint=QUESTION, *, at=9000, text="THE STORED TOOL ANSWER.", **kw):
+    key = C.account_key(PROGRAM, hint, tools=True)
+    entry = {"program": PROGRAM, "mode": "tools", "hint": hint, "configuration": TOOL_CONFIG,
+             "account": {**account(at, text=text), "model": "claude-opus-5-5", "effort": "xhigh", "answerer": ANSWERER},
+             "investigator": {"agent": "quick-grok47sub-xhigh", "model": "xai/grok-4.7", "effort": "xhigh",
+                              "job": "outside", "asks": 2, "handoffTokens": 31},
+             "build": {"route": "direct", "request": "tools", "tools": {**{k: TOOLS[k] for k in ("size", "budget", "selection", "ceiling")}, "handoff": 31}},
+             "cut": {"nodes": {}}, "deltaCount": 0, "lastFullAt": at, "cardPurpose": R._purpose(row().card), **kw}
+    cache.save_entry(key, entry)
+    return key, entry
+
+
+@pytest.mark.parametrize("size, route, job", [(2_000, "direct", "outside"), (30_000, "gathered", "select")])
+def test_a_tool_run_always_gathers_on_its_route_and_never_calls_the_sealed_writer(tools_env, size, route, job):
+    cache = tools_env.cache
+    seed(cache)  # the standing account: shown meanwhile, never a question's base
+    observed = tool_observe(cache)
+    run = observed["update"]
+    assert (run["mode"], run["configuration"], run["tools"]) == ("tools", TOOL_CONFIG, TOOLS)
+    assert run["key"] == C.account_key(PROGRAM, QUESTION, tools=True) != C.account_key(PROGRAM, QUESTION)
+    packet = tool_packet(size)
+    selected = [] if route == "direct" else packet["items"][:1]
+    build = ToolBuild(packet, handoff_render(selected))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert (result["route"], result["job"], result["kind"]) == (route, job, "full")
+    assert result["plan"]["budgetTokens"] == TOOLS["budget"]
+    assert (result["plan"]["estimatedTokens"] <= TOOLS["budget"]) is (route == "direct")
+    assert build.gathers[0]["earlier_records"] is True and build.gathers[0]["changes_cut"] is None
+    # The gatherer always runs, after the index joined orientation and the packet was frozen for --measure.
+    assert len(build.gatherers) == 1 and build.gatherers[0]["route"] == route and build.gatherers[0]["job"] == job
+    assert build.gatherers[0]["base"] is None and build.gatherers[0]["index"] == INDEX
+    assert build.gatherers[0]["frozen"]["packet"]["orientation"].endswith(INDEX)
+    assert build.indexes[0]["members"] == [] and build.writes == []
+    prompt = build.prompts[0]
+    assert prompt.count(INDEX) == 1 and prompt.index(INDEX) < prompt.index(S.GATHERED_HEAD)
+    assert S.GATHERED_HEAD + "\n" + S.GATHERED_FIRST_LINE in prompt and OUTSIDE in prompt
+    assert prompt.rstrip().endswith(json.dumps(QUESTION, ensure_ascii=True))
+    if route == "direct":
+        assert all(item["text"] in prompt for item in packet["items"])  # the whole packet reaches the answering agent
+    else:
+        assert packet["items"][0]["text"] in prompt and packet["items"][2]["text"] not in prompt
+        assert build.answer_runs[0]["packetPath"].endswith("deterministic-packet.txt")
+    entry = cache.load_entry(run["key"])
+    assert entry["mode"] == "tools" and entry["account"]["text"] == build.answer_text
+    assert entry["build"]["request"] == "tools" and entry["build"]["route"] == route
+    handed = C.opus_tokens(len(build.rendered["text"]) + len(build.rendered["outsideText"]))
+    assert entry["build"]["tools"] == {"size": "30K", "budget": 30_000, "selection": 24_000, "ceiling": 45_000,
+                                       "handoff": handed}
+    assert entry["build"]["answerer"] == ANSWERER and entry["account"]["answerer"] == ANSWERER
+    assert entry["investigator"] == {**build.rendered["investigator"], "job": job, "asks": 2, "handoffTokens": handed}
+    assert result["usage"]["answerer"]["model"] == "claude-opus-5-5" and "sealed" not in result["usage"]
+    # Shown afterwards with its provenance, in text and JSON.
+    shown = tool_observe(cache, now=11001, start=lambda *a: pytest.fail("a stored tool answer starts no build"))
+    lines = S.summary_lines(shown)
+    assert lines[0].startswith("🧰 Answer · claude-opus-5-5:xhigh (quick-opus55-xhigh) on Max · 9 tool calls · 2 asks")
+    assert "cached from" in lines[0] and lines[1].startswith("   Investigated by xai/grok-4.7:xhigh (quick-grok47sub-xhigh)")
+    assert lines[1].endswith(" · gathered outside the packet · 2 asks" if job == "outside" else
+                             " · selected from the packet and gathered outside it · 2 asks")
+    wire = S.summary_wire(shown)
+    assert wire["mode"] == "tools" and wire["build"]["request"] == "tools" and wire["build"]["route"] == route
+    assert wire["build"]["tools"]["ceiling"] == 45_000 and wire["answerer"] == ANSWERER
+    assert wire["investigator"]["job"] == job and wire["investigator"]["asks"] == 2
+    assert wire["update"]["state"] == "ready"
+
+
+def test_a_tool_ceiling_drops_selected_packet_evidence_oldest_record_first_never_the_index_or_outside(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    # Three selected records of 40K characters (the manifest lists the newest first) and the outside hand-off:
+    # far over C (45K tokens, about 99K characters) with the frame.
+    packet = tool_packet(40_000, created=(3000, 2000, 1000))
+    build = ToolBuild(packet, handoff_render(packet["items"], ((OUTSIDE + " " + "o" * 20_000,),)))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    ceiling = result["ceiling"]
+    assert tools_env.trims and "error" in ceiling["trim"]  # 1 · the trim turn first; it failed here
+    assert [row["locator"] for row in ceiling["dropped"]] == ["[ap:REC003]", "[ap:REC002]"]  # 2 · oldest record first
+    assert ceiling["currentCropped"] == 0 and ceiling["earlierDropped"] == [] and ceiling["ceiling"] == 45_000
+    prompt = build.prompts[0]
+    assert C.opus_tokens(prompt) <= TOOLS["ceiling"] == ceiling["ceiling"] and ceiling["after"] <= 45_000
+    assert INDEX in prompt and OUTSIDE + " " + "o" * 20_000 in prompt  # never the index or the outside hand-off
+    assert packet["items"][0]["text"] in prompt and packet["items"][2]["text"] not in prompt
+    assert "were dropped oldest-first to fit the answering agent's ceiling" in prompt
+    assert "Dropped to fit the writer's ceiling: 2" in prompt  # recorded in coverage
+    assert cache.load_entry(run["key"])["build"]["ceiling"]["dropped"] == ceiling["dropped"]
+
+
+def test_a_direct_tool_ceiling_drops_the_packet_s_oldest_history_and_keeps_the_outside_hand_off(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    packet = tool_packet(20_000)  # about 28K tokens: under D, so direct
+    outside = OUTSIDE + " " + "q" * 45_000
+    build = ToolBuild(packet, handoff_render((), ((outside,),)))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == "direct" and [row["handle"] for row in result["ceiling"]["dropped"]] == ["[ap:REC001]"]
+    prompt = build.prompts[0]
+    assert C.opus_tokens(prompt) <= TOOLS["ceiling"] and outside in prompt and INDEX in prompt
+    assert packet["items"][0]["text"] not in prompt and packet["items"][2]["text"] in prompt
+
+
+def test_the_tool_ceiling_s_last_resort_drops_the_oldest_earlier_answer_and_keeps_the_newest(tools_env):
+    cache = tools_env.cache
+    seed(cache)
+    keys = [seed(cache, hint=f"Earlier question {n}?", at=9000 + n,
+                 account=account(9000 + n, text=f"EARLIER ANSWER {n} " + "e" * 40_000))[0] for n in range(3)]
+    observed = tool_observe(cache, "Following up on all three: and then?", combiner=lambda *a, **k: list(keys))
+    run = observed["update"]
+    assert run["thread"]["selected"] == keys and run["thread"]["selectedBy"] == "combiner"
+    build = ToolBuild(tool_packet(500), handoff_render(()))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert result["route"] == "gathered"  # the picks count against the budget
+    assert build.gatherers[0]["threadFile"] and build.gatherers[0]["thread"]["block"] == ""  # all three attached
+    ceiling = result["ceiling"]
+    assert ceiling["dropped"] == [] and ceiling["earlierDropped"] == [keys[0]]  # 4 · the oldest earlier answer
+    prompt = build.prompts[0]
+    assert "EARLIER ANSWER 0 " not in prompt and "EARLIER ANSWER 1 " in prompt and "EARLIER ANSWER 2 " in prompt
+    thread = cache.load_entry(run["key"])["thread"]
+    assert thread["related"] == keys[1:] and [row["key"] for row in thread["attached"]] == keys[1:]
+    assert [row["key"] for row in thread["dropped"]] == [keys[0]] and thread["selectedBy"] == "combiner"
+    assert [row["n"] for row in thread["offered"]] == [1, 2, 3] and all("path" not in row for row in thread["offered"])
+    shown = tool_observe(cache, "Following up on all three: and then?", now=11001,
+                         start=lambda *a: pytest.fail("a stored tool answer starts no build"))
+    assert any("built with 2 earlier question(s)" in line and "(1 older dropped for size)" in line
+               for line in S.summary_lines(shown))
+    wire = S.summary_wire(shown)
+    assert wire["thread"]["selectedBy"] == "combiner" and [row["n"] for row in wire["thread"]["offered"]] == [1, 2, 3]
+
+
+def test_the_gatherer_s_earlier_n_lines_attach_offered_answers_whole(tools_env):
+    cache = tools_env.cache
+    seed(cache)
+    keys = [seed(cache, hint=f"Earlier question {n}?", at=9000 + n,
+                 account=account(9000 + n, text=f"EARLIER ANSWER {n} " + "e" * 60_000))[0] for n in range(3)]
+    run = tool_observe(cache, "And then?", combiner=lambda *a, **k: pytest.fail("past the guard: no call"))["update"]
+    assert run["thread"]["bypass"] is True and run["thread"]["selectedBy"] == "gatherer"
+    build = ToolBuild(tool_packet(500), handoff_render((), earlier=[3]))
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    offered = build.gatherers[0]["thread"]
+    assert offered["block"].startswith("## Earlier questions in Dan's thread: yours to choose")
+    assert all(Path(row["path"]).name == f"{row['n']:02d}.md" for row in offered["offered"])
+    prompt = build.prompts[0]
+    assert ("EARLIER ANSWER 2 " + "e" * 60_000) in prompt and "EARLIER ANSWER 0 " not in prompt
+    thread = cache.load_entry(run["key"])["thread"]
+    assert thread["related"] == [keys[2]] and thread["earlier"] == [3]
+
+
+def test_a_stored_tool_answer_is_never_rebuilt_on_its_own_and_refresh_rebuilds_it(cache):
+    key, entry = seed_tool(cache, at=1000)
+    never = lambda *a: pytest.fail("a stored tool answer starts no build on its own")  # noqa: E731
+    for probe in ({"changed": True}, {"changed": None}, {"changed": True, "purposeChanged": True}):
+        shown = tool_observe(cache, now=100_000, probe=probe, start=never)  # 27.5 hours later, records changed
+        assert shown["cache"]["focusMatched"] and shown["cache"]["action"] == "hit" and shown["update"] is None
+        assert shown["text"].startswith("THE STORED TOOL ANSWER.")
+        assert shown["cache"]["reason"] == "A stored tool answer is never rebuilt on its own; --refresh asks again."
+    cache.save_entry(key, {**entry, "configuration": {**TOOL_CONFIG, "policy": "an-older-policy"}})
+    assert tool_observe(cache, now=100_000, start=never)["update"] is None  # not even for a new collection policy
+    lines = S.summary_lines(tool_observe(cache, now=100_000, start=never))
+    assert "   Answered 27 hours ago; a tool answer is not rebuilt on its own: add --refresh to ask again." in lines
+    assert not any("Answered" in line for line in S.summary_lines(tool_observe(cache, now=4000, start=never)))
+    started = []
+    rebuilt = tool_observe(cache, now=100_000, refresh=True, start=lambda *a: started.append(a) or (os.getpid(), R.process_start(os.getpid())))
+    assert len(started) == 1 and rebuilt["update"]["kind"] == "full" and rebuilt["update"]["refresh"] is True
+    assert rebuilt["text"].startswith("THE STORED TOOL ANSWER.")  # shown meanwhile
+
+
+def test_a_failed_tool_key_waits_its_hour_then_builds(cache):
+    key = C.account_key(PROGRAM, QUESTION, tools=True)
+    cache.save_entry(key, {"program": PROGRAM, "mode": "tools", "hint": QUESTION, "configuration": TOOL_CONFIG,
+                           "attempt": {"state": "failed", "at": 9000, "nextAutomaticAt": 12600, "error": "x"}})
+    assert tool_observe(cache, now=10000, start=lambda *a: pytest.fail("inside the hour"))["update"] is None
+    assert tool_observe(cache, now=12700)["update"]["kind"] == "focus"
+
+
+def test_while_a_tool_answer_builds_the_same_words_ordinary_answer_is_shown_else_the_standing_account(cache):
+    seed(cache)
+    seed(cache, hint="Another question?", at=9500, account=account(9500, text="ANOTHER QUESTION'S ANSWER."))
+    standing = tool_observe(cache)
+    assert standing["cache"]["action"] == "fallback" and standing["cache"]["displayed"] == {"mode": "summary", "hint": None}
+    assert standing["text"].startswith("Showing the standing account; the tool answer to this question is not ready yet.")
+    seed(cache, hint=QUESTION, at=8000, account=account(8000, text="THE SEALED ANSWER TO THESE WORDS."))
+    same = tool_observe(cache, now=10001)
+    assert same["cache"]["displayed"] == {"mode": "summary", "hint": QUESTION} and not same["cache"]["focusMatched"]
+    assert same["text"].startswith("Showing the ordinary answer to these same words (the sealed writer's); the tool "
+                                   "answer to this question is not ready yet.\n\nTHE SEALED ANSWER TO THESE WORDS.")
+    assert same["update"]["runId"] == standing["update"]["runId"]  # the one build is joined, not doubled
+    assert S.summary_lines(same)[0].startswith("🧭 Summary ·")  # the fallback keeps its own provenance
+
+
+def test_a_tool_request_carries_its_choices_outside_the_configuration_so_none_splits_a_key(cache):
+    first = tool_observe(cache, answer_agent="quick-sol61-low", helper_agent="quick-ds41go-flash",
+                         check_model="claude-haiku-5-5:high", combiner_model="claude-opus-5-5:low",
+                         research_agent="quick-grok47sub-xhigh")["update"]
+    assert first["configuration"] == TOOL_CONFIG and first["mode"] == "tools"
+    assert (first["tools"], first["answerAgent"], first["helperAgent"], first["checkModel"], first["combinerModel"],
+            first["researchAgent"]) == (TOOLS, "quick-sol61-low", "quick-ds41go-flash", "claude-haiku-5-5:high",
+                                        "claude-opus-5-5:low", "quick-grok47sub-xhigh")
+    joined = tool_observe(cache, now=10001, tools=C.tool_numbers("large"), answer_agent="quick-opus55-xhigh",
+                          start=lambda *a: pytest.fail("the same key joins the one build"))["update"]
+    assert joined["runId"] == first["runId"]
+    assert R.typed_marker(first).count('"mode": "tools"') == 1
+    assert R.update_wire({**first, "markers": ["[ap:WAITAP]"]})["doorbell"]["target"] == "[ap:WAITAP]"
+    assert tool_observe(cache, "Another question?", mode="tools", tools=None)["update"]["tools"] == C.tool_numbers(None)
+
+
+def test_a_text_caller_of_a_tool_run_gets_a_wait_marker_like_an_ordinary_one(cache):
+    marked = []
+    shown = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=QUESTION, cache=cache, now=10000,
+                      live_reader=lambda *a, **k: {"text": "", "messages": []}, combiner=lambda *a, **k: [],
+                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())), tools=TOOLS,
+                      marker=lambda cache, run: marked.append(run["mode"]) or {**run, "markers": ["[ap:WAITAP]"]})
+    assert marked == ["tools"] and shown["update"]["markers"] == ["[ap:WAITAP]"]
+
+
+def test_an_owner_restarted_mid_answer_collects_its_gatherer_and_answering_seat(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    scratch = cache.scratch / run["runId"]
+    scratch.mkdir(parents=True)
+    packet = {**tool_packet(), "orientation": "### Card Purpose\nA useful result.\n\n" + INDEX}
+    (scratch / "research-input.json").write_text(json.dumps({"packet": packet}), encoding="utf-8")
+    (scratch / "other-sources.md").write_text(INDEX, encoding="utf-8")
+    R._save_run(cache, run, scratch=str(scratch), state="summarizing", route="direct", job="outside",
+                plan={"estimatedTokens": 900}, sessionId="ses_gatherer", gathererSocket="[ap:GATHER]",
+                manifestPath=str(scratch / "research-manifest.txt"), answerSocket="[ap:ANSWR1]",
+                answerSessionId="cc-answer")
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert build.gathers == [] and build.indexes == [] and build.gatherers[0]["resume"] is True
+    assert build.answer_runs[0]["answerSessionId"] == "cc-answer" and build.prompts[0].count(INDEX) == 1
+
+
+def test_the_max_quota_is_checked_only_for_a_claude_answering_agent(tools_env):
+    cache = tools_env.cache
+    refused = []
+    claude = tool_observe(cache)["update"]
+    result = ToolBuild(tool_packet()).owner(cache, claude, quota=lambda: refused.append(1) or ("the Max quota is exhausted", "q"))
+    assert result["state"] == "failed" and result["quotaRefused"] and refused == [1]
+    assert cache.load_entry(claude["key"])["attempt"]["quotaRefused"] is True
+    other = tool_observe(cache, "Another question?", answer_agent="quick-grok47sub-xhigh")["update"]
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, other, quota=lambda: pytest.fail("no Max quota check for an OpenCode answering agent"))
+    assert result["state"] == "ready", result.get("error")
+    assert "not a Claude seat" in (build.answer_runs[0].get("quota") or "")
+
+
+def test_a_failed_answering_agent_fails_the_build_and_waits_its_hour(tools_env):
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    result = ToolBuild(tool_packet(), answer_status="failed").owner(cache, run)
+    assert result["state"] == "failed" and "the answering agent failed" in result["error"]
+    assert result["nextAutomaticAt"] == 11000 + 3600 and result["answerSessionId"] == "cc-answer"
+    assert tool_observe(cache, now=11500, start=lambda *a: pytest.fail("inside the hour"))["update"]["state"] == "failed"
+
+
+def test_the_sealed_boom_keeps_its_packet_without_earlier_records_and_never_starts_tool_agents(cache):
+    seen = []
+
+    async def gather(*a, **kw):
+        seen.append(kw)
+        return bundle()
+    run = requested(cache, json_mode=True)
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: account(11000),
+                                 quota=lambda: (None, "q"), clock=lambda: 11000,
+                                 answerer=lambda *a, **k: pytest.fail("no answering agent for the sealed boom"),
+                                 sources=lambda *a, **k: pytest.fail("no other-sources index for the sealed boom")))
+    assert result["state"] == "ready" and seen[0]["earlier_records"] is False
+    entry = cache.load_entry(run["key"])
+    assert "tools" not in entry["build"] and "answerer" not in entry["build"] and "investigator" not in entry
+    assert not {"tools", "answerAgent", "helperAgent", "checkModel", "combinerModel"} & set(cache.load_run(run["runId"]))
+
+
+def test_members_get_their_liveness_at_build_time(monkeypatch):
+    import oc_claude_view
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {"ses_busy": "busy"}))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "status": {"cc-busy": "busy"}})
+    members = [{"id": "ses_busy"}, {"id": "ses_idle"}, {"id": "cc-busy"}, {"id": "cc-idle"}]
+    assert [m["status"] for m in R._members_now(members)] == ["busy", "idle", "busy", "idle"]
+    assert "status" not in members[0]  # the request's row is left as it was
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (False, {}))
+    monkeypatch.setattr(oc_claude_view, "inventory", lambda: (_ for _ in ()).throw(RuntimeError("no host")))
+    assert all("status" not in m for m in R._members_now(members))  # unknown stays unknown, never idle

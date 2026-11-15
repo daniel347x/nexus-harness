@@ -1152,3 +1152,58 @@ def test_the_sealed_boom_s_brief_is_byte_identical_without_tools(tmp_path, name,
     text = result["prompt"].replace(launcher, "LAUNCHER").replace(str(tmp_path), "SCRATCH")
     assert hashlib.sha256(text.encode()).hexdigest() == SEALED_BRIEF_DIGESTS[name]
     assert "attachment" not in result and "job" not in result
+
+
+def test_the_tool_trim_turn_covers_the_whole_hand_off_in_tool_words_and_re_renders_by_identity(tmp_path, monkeypatch):
+    """Piece 9: the owner's one trim turn in tool mode (the ceiling's step 1) covers the packet selection and the
+    outside material together, never says Select or the writer, asks for a new measure, and renders the rewritten
+    manifest through render_handoff with the packet the owner froze; the sealed turn keeps its exact words."""
+    manifest = tmp_path / "research-manifest.txt"
+    manifest.write_text(f"ap [ap:PKT001]\nfile {tmp_path / 'dossier.md'}\n", encoding="utf-8")
+    packet = tool_bundle()
+    (tmp_path / "research-input.json").write_text(json.dumps({"packet": packet}), encoding="utf-8")
+    seated = dict(sessionId="ses_gatherer", gathererSocket="[ap:GATHER]", manifestPath=str(manifest))
+    resumed, waited, handed, plain = [], [], [], []
+    monkeypatch.setattr(research.seat, "cmd_resume", lambda args: resumed.append(args) or 0)
+    monkeypatch.setattr(research.seat, "wait_any", lambda sid, seconds: waited.append(sid) or 0)
+
+    async def handoff(run, text, frozen, *, wf=None):
+        handed.append((text, frozen))
+        return {"text": "PACKET PART", "outsideText": "OUTSIDE PART", "items": [], "earlier": [], "gaps": []}
+
+    async def rendered(text, **kw):
+        plain.append(text)
+        return {"text": "SEALED PART", "items": []}
+    monkeypatch.setattr(research, "render_handoff", handoff)
+    monkeypatch.setattr(research, "render_manifest", rendered)
+    wf = ToolWF()
+    before = {"text": "P" * 5_000, "outsideText": "O" * 3_000, "items": [
+        {"order": 1, "kind": "ap", "locator": "[ap:PKT001]", "status": "rendered", "characters": 5_000, "packet": True},
+        {"order": 2, "kind": "file", "locator": "/x/dossier.md", "status": "rendered", "characters": 3_000, "packet": False},
+        {"order": 3, "kind": "ap", "locator": "[ap:OLD001]", "status": "omitted", "characters": 0, "packet": True}]}
+    result = asyncio.run(research.trim_research(tool_run(tmp_path, route="gathered", **seated), before,
+                                                target_characters=6_000, wf=wf))
+    content = wf.prompt
+    assert content.startswith("Trim your boom hand-off: the same task, the same manifest file and the same dossier.")
+    assert "rendered 8,000 characters (your packet selection and your outside material together)" in content
+    assert "at most 6,000 characters" in content and "Gather, never answer." in content
+    assert "view_run --measure research-test-run" in content and "answering agent's frame" in content
+    assert "Select, never answer" not in content and "writer" not in content
+    assert "[ap:PKT001] · 5,000 characters · from the packet" in content
+    assert "/x/dossier.md · 3,000 characters · outside the packet" in content and "[ap:OLD001]" not in content
+    assert len(resumed) == 1 and resumed[0].socket == "[ap:GATHER]" and waited == ["ses_gatherer"]
+    assert handed == [(manifest.read_text(encoding="utf-8"), packet)] and plain == []
+    assert result == {"text": "PACKET PART", "outsideText": "OUTSIDE PART", "items": [], "earlier": [], "gaps": [],
+                      "trimmed": True}
+    sealed = ToolWF()
+    asyncio.run(research.trim_research(run_record(tmp_path, **seated), {"text": "S" * 1_000, "items": [
+        {"order": 1, "kind": "ap", "locator": "[ap:X]", "status": "rendered", "characters": 1_000}]},
+        target_characters=500, wf=sealed))
+    assert sealed.prompt == "\n\n".join([
+        "Trim your boom selection: the same task and the same manifest file.",
+        f"Your manifest {manifest} rendered 1,000 characters, which with the writer's frame is over its ceiling. "
+        "Rewrite that manifest so it renders to at most 500 characters: drop or window the least necessary items and "
+        "keep the most important evidence. Select, never answer.",
+        "Rendered sizes, in manifest order:\n- 1: ap [ap:X] · 1,000 characters",
+        "Then put a one-line receipt under ## Result in this socket."])
+    assert len(handed) == 1 and len(plain) == 1

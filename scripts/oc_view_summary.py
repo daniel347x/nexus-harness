@@ -465,12 +465,19 @@ def summary_wire(result: dict | None) -> dict:
         out["update"] = update_wire(result["update"], json_mode=bool(result.get("_json")))
     if isinstance(result.get("investigator"), dict):
         out["investigator"] = result["investigator"]
+    if isinstance(result.get("answerer"), dict):
+        out["answerer"] = result["answerer"]  # a tool answer's answering agent, beside its gatherer ([ap:GMOCN3] §2.4)
     if isinstance(result.get("thread"), dict):
         # A follow-up's account: the earlier questions attached (and any dropped for the cap), oldest first.
         thread = result["thread"]
         out["thread"] = {name: [{"key": row.get("key"), "question": row.get("hint"),
                                  "answeredAt": wire_time(row.get("at"), seconds=True)} for row in thread.get(name) or []]
                          for name in ("attached", "dropped")}
+        if isinstance(thread.get("offered"), list):  # tool mode: the candidates shown, and who selected
+            out["thread"]["offered"] = [{"n": row.get("n"), "key": row.get("key"), "question": row.get("question"),
+                                         "answeredAt": wire_time(row.get("at"), seconds=True),
+                                         "characters": row.get("characters")} for row in thread["offered"]]
+            out["thread"]["selectedBy"] = thread.get("selectedBy")
     return out
 
 
@@ -479,8 +486,43 @@ def _tokens(usage: dict) -> str:
     return f"{total / 1000:.1f}K in / {(usage.get('output_tokens') or 0) / 1000:.1f}K out"
 
 
+def _ago(seconds) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 120:
+        return f"{minutes} minutes"
+    hours = minutes // 60
+    return f"{hours} hours" if hours < 48 else f"{hours // 24} days"
+
+
+def _tool_header(result: dict) -> list[str]:
+    """A tool answer's provenance ([ap:GMOCN3] §7.7): the 🧰 answerer line (`cached from …` for a cached answer, as the
+    🧭 line has it), the gatherer's Investigated by line with its job and asks, and once the shown answer is more than
+    an hour old the age line ([ap:UZA2ED] tweak 2): a stored tool answer is never rebuilt on its own."""
+    from oc_view_answer import answerer_line
+    from oc_view_now import clock
+    from oc_view_research import investigator_line
+    header = answerer_line(result["answerer"])
+    if result.get("cached") and result.get("at"):
+        header += f" · cached from {clock(result['at'] * 1000)}"
+    lines = [header]
+    info = result.get("investigator") if isinstance(result.get("investigator"), dict) else {}
+    investigated = investigator_line(info)
+    if investigated:
+        job = {"outside": "gathered outside the packet",
+               "select": "selected from the packet and gathered outside it"}.get(info.get("job"))
+        asks = info.get("asks")
+        lines.append("   " + investigated + (f" · {job}" if job else "")
+                     + (f" · {asks} ask{'' if asks == 1 else 's'}" if isinstance(asks, int) else ""))
+    cache = result.get("cache") or {}
+    age = cache.get("ageSeconds")
+    if cache.get("focusMatched") and isinstance(age, (int, float)) and age > 3600:
+        lines.append(f"   Answered {_ago(age)} ago; a tool answer is not rebuilt on its own: add --refresh to ask again.")
+    return lines
+
+
 def summary_lines(result: dict) -> list[str]:
-    """Readable display with real account provenance, blank lines and a caller-owned socket wait when available."""
+    """Readable display with real account provenance, blank lines and a caller-owned socket wait when available.
+    A tool answer (its `answerer`) opens with the 🧰 header instead of the 🧭 one (_tool_header)."""
     from oc_view_now import clock
     from oc_view_run import update_wire
     if result.get("status") == "disabled":
@@ -492,12 +534,15 @@ def summary_lines(result: dict) -> list[str]:
         if (result.get("live") or {}).get("text"):
             lines.extend("   " + line for line in result["live"]["text"].split("\n"))
     else:
-        how = f"cached from {clock(result['at'] * 1000)}" if result.get("cached") and result.get("at") else f"{result.get('seconds')} s"
-        lines.append(f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · {_tokens(result.get('usage') or {})}")
-        from oc_view_research import investigator_line
-        investigated = investigator_line(result.get("investigator"))
-        if investigated:
-            lines.append("   " + investigated)
+        if isinstance(result.get("answerer"), dict):
+            lines.extend(_tool_header(result))
+        else:
+            how = f"cached from {clock(result['at'] * 1000)}" if result.get("cached") and result.get("at") else f"{result.get('seconds')} s"
+            lines.append(f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · {_tokens(result.get('usage') or {})}")
+            from oc_view_research import investigator_line
+            investigated = investigator_line(result.get("investigator"))
+            if investigated:
+                lines.append("   " + investigated)
         attached = (result.get("thread") or {}).get("attached") or []
         if attached:
             dropped = len((result.get("thread") or {}).get("dropped") or [])
