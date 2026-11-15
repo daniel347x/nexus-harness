@@ -1028,13 +1028,14 @@ def _names_root(note, root):
     return root["id"].lower() in note.lower() or bool(re.search(rf"(?<![\w-]){root['id'][:8]}(?![\w-])", note, re.I))
 
 
-def _archive_rows(node):
-    """An archive-served scry reports a note-less node's note as None: it is empty, not unread."""
+def _archive_rows(node, served=False):
+    """An archive reports a note-less node's note as None: it is empty, not unread. `served`: the whole reply came
+    from an archive file (every node in it, marked or not)."""
     if isinstance(node, dict):
-        if node.get("_nexus_archive") and node.get("note") is None:
+        if (served or node.get("_nexus_archive")) and node.get("note") is None:
             node["note"] = ""
         for child in node.get("children") or []:
-            _archive_rows(child)
+            _archive_rows(child, served)
 
 
 async def _earlier_records(wf, root, known=()):
@@ -1079,10 +1080,9 @@ async def _earlier_records(wf, root, known=()):
             reply = _json_reply(await wf.call("node", "scry", {"root_handle": dock, "size_limit": 0, "allow_anchor_dock": True,
                                                               "include_archives": True}))
             archived = bool(reply.get("archive_warning"))
-            if archived:
-                _archive_rows(reply.get("root"))
-                for child in reply.get("children") or []:
-                    _archive_rows(child)
+            _archive_rows(reply.get("root"), archived)
+            for child in reply.get("children") or []:
+                _archive_rows(child, archived)
             inventory = inventory_from_scry(reply)
         except Exception as error:  # noqa: BLE001
             if source != "a sibling of the root":

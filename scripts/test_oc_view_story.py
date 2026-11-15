@@ -1123,8 +1123,7 @@ def earlier_dock(number, core, cut, note=EARLIER_NOTE):
     decision = {**node(number + 1, f"OLD{number:03d}", "📦 ⚖️ DECISION · the old route",
                        "We chose the old route; evidence [ap:OUTSDE].", parent=number, tags=["prog-decision--expand"],
                        created=NOW - 90_000), "_nexus_archive": True}
-    folder = {**node(number + 2, f"WRK{number:03d}", "📦 📁 Working notes · earlier", parent=number), "note": None,
-              "_nexus_archive": True}
+    folder = {**node(number + 2, f"WRK{number:03d}", "📦 📁 Working notes · earlier", parent=number), "note": None}
     return [dock, decision, folder]
 
 
