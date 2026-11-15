@@ -1,4 +1,4 @@
-"""Boom accounts, one reusable gathering, and the shared automatic-update policy.
+"""Boom accounts, one reusable gathering, the shared automatic-update policy, and the tool mode's numbers.
 
 All clocks in this module are epoch seconds. Writer/run state transitions belong
 to oc_view_run, not to this store. Cache.touch records a real cache request and
@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 
@@ -44,12 +45,62 @@ MAX_DELTAS = 3
 THREAD_WINDOW = 10
 THREAD_PREVIEW = 1500
 THREAD_CAP_TOKENS = 60_000
+# Tool mode (--tools SIZE): the size is the direct budget D; the gatherer's selection aim is 0.8·D and the
+# answering agent's first message never exceeds the ceiling 1.5·D. The answering seat's context target is the
+# ceiling plus about 150K of working room (some 18 lookups), over its window. A cost knob, never part of a key.
+TOOL_SIZES = {"small": 60_000, "medium": 150_000, "large": 250_000}
+TOOL_DEFAULT_SIZE = "large"
+TOOL_MIN_TOKENS, TOOL_MAX_TOKENS = 30_000, 300_000
+ANSWER_ROOM_TOKENS = 150_000
+ANSWER_WINDOW_TOKENS = 1_000_000
+# A tool-mode follow-up: under the guard (the ten candidates' questions and whole answers) the combiner selects;
+# over it all ten go to the gatherer, each answer over ELIDE_CHARS shown as its head and tail around its path.
+THREAD_GUARD_TOKENS = 80_000
+ELIDE_CHARS = 4_000
+ELIDE_HEAD = 2_500
+ELIDE_TAIL = 1_000
 
 
 def opus_tokens(value):
     """Estimated Opus tokens for a text (or a character count)."""
     count = value if isinstance(value, int) else len(value or "")
     return math.ceil(count / CHARS_PER_TOKEN)
+
+
+# @beacon[
+#   id=oc-view-cache@tool_numbers,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The tool mode's numbers for one --tools SIZE (small 60K, medium 150K, large 250K the default, or a token count from 30K to 300K such as 180K): the direct budget D, the selection aim 0.8·D and the ceiling 1.5·D in tokens, and the answering seat's context target (the ceiling plus 150K of working room over a 1M window); anything else raises ValueError naming the valid forms.,
+# ]
+def tool_numbers(size=None):
+    """{"size", "budget", "selection", "ceiling", "target"} for one --tools SIZE.
+
+    SIZE is small, medium or large (None, the flag without a value, is large), or a token count from 30K to
+    300K: 180K, 180k, 180000 (an int is a count). `size` is the normalized label (large, 180K); the budget D,
+    the selection aim 0.8·D and the ceiling 1.5·D are tokens; `target` is the answering seat's context fraction,
+    (ceiling + ANSWER_ROOM_TOKENS) / ANSWER_WINDOW_TOKENS (for another window, divide by that one instead).
+    Anything else raises ValueError naming the valid forms (an argparse type turns it into the flag's error)."""
+    if size is None:
+        size = TOOL_DEFAULT_SIZE
+    word = size.strip().lower() if isinstance(size, str) else None
+    if word in TOOL_SIZES:
+        label, budget = word, TOOL_SIZES[word]
+    else:
+        if isinstance(size, int) and not isinstance(size, bool):
+            budget = size
+        else:
+            match = re.fullmatch(r"([0-9]+)(k?)", word or "")
+            budget = int(match.group(1)) * (1000 if match.group(2) else 1) if match else None
+        if budget is None or not TOOL_MIN_TOKENS <= budget <= TOOL_MAX_TOKENS:
+            words = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"
+                              for name, tokens in TOOL_SIZES.items())
+            raise ValueError(f"invalid size {size!r}: use {words}, or a token count from {TOOL_MIN_TOKENS // 1000}K "
+                             f"to {TOOL_MAX_TOKENS // 1000}K, written 180K, 180k or 180000")
+        label = f"{budget // 1000}K" if budget % 1000 == 0 else str(budget)
+    ceiling = budget * 3 // 2
+    return {"size": label, "budget": budget, "selection": budget * 4 // 5, "ceiling": ceiling,
+            "target": (ceiling + ANSWER_ROOM_TOKENS) / ANSWER_WINDOW_TOKENS}
 
 
 def normalize_hint(text):
@@ -66,24 +117,50 @@ def effective_hint(text):
     return text if text is not None and text.strip() else None
 
 
-def account_key(program_uuid, hint, thread=None):
+# @beacon[
+#   id=oc-view-cache@account_key,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The one identity of a boom answer: SHA-256 of program and question, plus a follow-up's attached earlier-question keys in order; a tool-mode answer ends with the tools marker (so the ordinary answer to the same words is never a tool question's hit, and the size never splits a key) and its thread may be the bypass's all-offered keys; ordinary keys are byte-identical to before tool mode.,
+# ]
+def account_key(program_uuid, hint, thread=None, tools=False):
     """One account per program x question: full SHA-256 of compact UTF-8 JSON, independent of the
     writer and of how the account is built (direct or gathered). The empty question is the standing key.
     A follow-up's key adds the keys of the earlier questions attached to it, in order, so the same words
-    in another thread never share an answer; with none attached it is the question's own key."""
-    value = [program_uuid, effective_hint(hint)] + ([list(thread)] if thread else [])
+    in another thread never share an answer; with none attached it is the question's own key.
+
+    A tool-mode answer (`tools` truthy: True or the run's tool_numbers) ends with the "tools" marker:
+    [program, question, "tools"] (none attached, or the combiner failed), [program, question, keys, "tools"]
+    (selected), [program, question, {"all": keys}, "tools"] (the bypass: every candidate offered, so the key
+    never depends on what the gatherer later picks). Without it the ordinary answer to the same words would be
+    a hit for a tool question. The size is not part of any key; ordinary keys are unchanged."""
+    if isinstance(thread, dict):
+        if set(thread) != {"all"}:
+            raise ValueError("a bypass thread is {'all': [the offered keys]}")
+        keys = list(thread["all"] or [])
+        attached = [{"all": keys}] if keys else []
+    else:
+        attached = [list(thread)] if thread else []
+    value = [program_uuid, effective_hint(hint)] + attached + (["tools"] if tools else [])
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def earlier_questions(entries, hint, limit=THREAD_WINDOW):
-    """The program's newest stored questions with a usable answer, oldest first, never this question's own
-    words (the same words asked again are the same question, not an earlier one in its thread) and never
-    a standalone question (an agent's `--standalone`, kept out of Dan's thread)."""
+    """The program's newest stored questions with a usable answer, oldest first, one per distinct words: the
+    newest usable answer to them, whichever mode wrote it (an ordinary answer, a tool answer, the same words in
+    another thread). Never this question's own words (the same words asked again are the same question, not an
+    earlier one in its thread) and never a standalone question (an agent's `--standalone`, kept out of Dan's
+    thread); the limit counts distinct words."""
     hint = effective_hint(hint)
-    rows = [{"key": key, "hint": effective_hint(entry.get("hint")), "at": _generation(entry), "entry": entry}
-            for key, entry in entries.items()
-            if _usable(entry) and not entry.get("standalone") and effective_hint(entry.get("hint")) not in (None, hint)]
-    rows.sort(key=lambda row: (row["at"], row["key"]))
+    newest = {}
+    for key, entry in entries.items():
+        words = effective_hint(entry.get("hint"))
+        if not _usable(entry) or entry.get("standalone") or words in (None, hint):
+            continue
+        row = {"key": key, "hint": words, "at": _generation(entry), "entry": entry}
+        if words not in newest or (row["at"], row["key"]) > (newest[words]["at"], newest[words]["key"]):
+            newest[words] = row
+    rows = sorted(newest.values(), key=lambda row: (row["at"], row["key"]))
     return rows[-limit:] if limit else []
 
 
@@ -392,13 +469,29 @@ def full_owed(base, configuration, now=None):
 #   id=oc-view-cache@plan_build,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it the standing account's due update is a gathered delta on its previous account unless a full is owed, and a question (never given a base) is always a fresh gathered full build.,
+#   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it the standing account's due update is a gathered delta on its previous account unless a full is owed, and a question (never given a base) is always a fresh gathered full build. With a tool-mode budget (the size's D) the gatherer always runs and the build is always full: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it.,
 # ]
-def plan_build(action, *, estimated, base, configuration, forced=False, changes_estimated=None, now=None):
+def plan_build(action, *, estimated, base, configuration, forced=False, changes_estimated=None, now=None,
+               budget=None):
     """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
     `forced` is --research (dig now: the gatherer even under the budget);
     `base` is the standing account's previous account (a question has none: always a full build);
-    `changes_estimated` measures the deterministic changes file since the base's cut."""
+    `changes_estimated` measures the deterministic changes file since the base's cut.
+
+    `budget` is tool mode's direct budget D (tool_numbers' "budget"; None: the sealed boom, unchanged). The
+    gatherer always runs and names its job: route "direct" with job "outside" at or under D (the answering agent
+    gets the whole packet; the gatherer brings what lies outside it), route "gathered" with job "select" over it.
+    A tool answer is a question, so the build is always full and never on a base; `forced` plays no part."""
+    if budget is not None:
+        over = estimated is not None and estimated > budget
+        route, job = ("gathered", "select") if over else ("direct", "outside")
+        reason = ("Tool mode: the packet is over the budget; the gatherer selects its evidence for the answering "
+                  "agent and brings what lies outside it." if over else
+                  "Tool mode: the whole packet fits the budget; the answering agent reads all of it, and the "
+                  "gatherer brings what lies outside it.")
+        return {"kind": "full", "route": route, "job": job, "reason": reason, "overBudget": over,
+                "estimatedTokens": estimated, "budgetTokens": budget, "changesEstimatedTokens": changes_estimated}
+    # `forced` is --research's: piece 10 removes it with --research and its callers ([ap:GMOCN3] §12).
     over = forced or (estimated is not None and estimated > BUDGET_TOKENS)
 
     def plan(kind, route, reason):
