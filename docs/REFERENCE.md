@@ -354,11 +354,13 @@ wait again in the background. A waiting call creates no Workflowy marker. A Mana
 final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
 
 **Follow-ups.** Before a question's key is computed, one sealed call in the foreground (`oc_view_run.follow_up`,
-`oc_view_summary.combine_questions`; `--combiner-model`, default `claude-opus-5-5:xhigh`, a minute or a few)
-receives the question and the program's last 10 distinct stored questions (oldest first, each with its newest whole
-answer and its time; never the same words) and returns the ones it follows up on: zero, one or more. The bar: would
-the question be misunderstood, or answered worse, without that earlier question and its answer? Explicit references
-("that", "following up", "as above") always count; topical overlap does not. It selects, never rewrites: the chosen
+`oc_view_summary.combine_questions`; `--combiner-model`, default `claude-opus-5-5:xhigh`, measured at 3–10 s on 5–17K
+tokens) receives the question and the program's last 10 distinct stored questions (oldest first, each with its newest
+whole answer and its time; never the same words) and returns the ones it follows up on: zero, one or more. The bar:
+would the question be misunderstood, or answered worse, without that earlier question and its answer? Explicit
+references ("that", "following up", "as above") always count; topical overlap does not, nor does a shared fact: a
+question that names and explains an event or decision an earlier answer also mentions stands alone, because the
+answering agent reads the same records (`COMBINER_BAR`). It selects, never rewrites: the chosen
 questions and their stored answers are attached whole, oldest first, as *Earlier questions in this thread*, for the
 gatherer and the answering agent; the other candidates reach the gatherer one line each, and it may add one with an
 `earlier N` line. Past 80K tokens across the ten (`THREAD_GUARD_TOKENS`) no call is made: the gatherer gets all ten

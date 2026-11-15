@@ -146,12 +146,17 @@ EASTERN = ZoneInfo("America/New_York")
 COMBINER_SYSTEM = """You link Dan's new question about one AI-agent program to the earlier questions it follows up on.
 You select; you never answer, rewrite or summarize anything."""
 
-# The bar, shared by the combiner and, in tool mode, the gatherer choosing with `earlier N` lines.
+# The bar, shared by the combiner and, in tool mode, the gatherer choosing with `earlier N` lines. The shared-fact
+# sentence matters because the combiner sees only the earlier answers: without it, a fact the new question names and
+# explains itself looks borrowed from the one answer that mentions it ([ap:5AUN6B]: 9 of 10 calls attached one).
 COMBINER_BAR = """Select every earlier question the new question follows up on: one without which the new question
 would be misunderstood, or answered worse. An explicit reference always counts ("that", "it", "the previous
 question", "following up", "as above", "the second one"); a bare reference usually means the most recent question it
 fits. When the new question depends on a question that itself followed up on earlier ones, select those too. Mere
-overlap of topic does not count: a new question understood and answered just as well on its own selects nothing."""
+overlap of topic does not count: a new question understood and answered just as well on its own selects nothing. Nor
+does a shared fact: everything an earlier answer says comes from the program's own records, which the answering agent
+reads too, so a new question that names an event, decision, record or number an earlier answer also mentions, and
+says in its own words what it means, follows up on nothing."""
 
 COMBINER_RULES = COMBINER_BAR + """
 
@@ -206,7 +211,7 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's one small sealed call on Max: the new question plus the earlier questions with their answer times and each answer whole, on its own model and level (default claude-opus-5-5:xhigh, --combiner-model), within a limit scaled with the prompt and level by call_limit; it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count, topical overlap never) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
+#   comment=The question combiner's one small sealed call on Max: the new question plus the earlier questions with their answer times and each answer whole, on its own model and level (default claude-opus-5-5:xhigh, --combiner-model), within a limit scaled with the prompt and level by call_limit; it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count; topical overlap never, nor a fact the new question names and explains itself that an earlier answer also mentions) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
 # ]
 def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None) -> list:
     """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on.

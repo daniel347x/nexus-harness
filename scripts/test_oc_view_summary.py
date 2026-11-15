@@ -214,6 +214,27 @@ def test_combine_questions_sends_whole_answers_in_order_and_selects_by_number():
         S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": "Probably the second one."})
 
 
+def test_the_bar_counts_no_shared_fact_and_reaches_the_combiner_and_the_gatherer_alike():
+    """[ap:5AUN6B] (D4): a question naming a fact it explains itself (MCI's 11-04 delete lag) was attached to the one
+    earlier answer that also mentioned it, 9 calls in 10; with this sentence, 0 in 5, and five true follow-ups kept."""
+    bar = " ".join(S.COMBINER_BAR.split())
+    assert "Mere overlap of topic does not count" in bar
+    assert ("Nor does a shared fact: everything an earlier answer says comes from the program's own records, which the "
+            "answering agent reads too, so a new question that names an event, decision, record or number an earlier "
+            "answer also mentions, and says in its own words what it means, follows up on nothing.") in bar
+    assert bar.index("An explicit reference always counts") < bar.index("Nor does a shared fact")
+    rows = [{"key": "k1", "hint": "How was it archived?", "at": 1.8e9, "entry": stored("x", 0, "A five-minute lag.")}]
+    seen = {}
+
+    def write(system, prompt, model, effort, limit):
+        seen["prompt"] = prompt
+        return {"text": '{"related": []}'}
+    assert S.combine_questions("How does the five-minute lag bear on CF-241?", rows, "claude-opus-5-5", write=write) == []
+    assert S.COMBINER_BAR in seen["prompt"]
+    row = offered_row(1, "How was it archived?", "A five-minute lag.", "/x/earlier/01.md")
+    assert S.COMBINER_BAR in S.elided_block([row]) and S.COMBINER_BAR in S.safety_net_lines([row])
+
+
 def three_big_answers():
     big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
     return big, {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second? é", 1.8e9 + 60, big("TWO")),
@@ -223,7 +244,9 @@ def three_big_answers():
 def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_identical_to_before():
     """[ap:UZA2ED] §4: combine_questions keeps only its whole-answer form and thread_block loses its cap; the sealed
     combiner's knobs (1.5K previews, low effort, 120 s, the 60K cap) are gone. Digests taken on main 5755145 with
-    tool mode's form (preview=None, effort xhigh; thread_block tools=True): the prompt and block are unchanged."""
+    tool mode's form (preview=None, effort xhigh; thread_block tools=True): the prompt and block are unchanged. The
+    prompt's digest moved once since, by the bar's shared-fact sentence alone ([ap:5AUN6B]; the old bar put back
+    gives the old digest 63a4c326…)."""
     import inspect
     import oc_view_cache as C
     assert {"preview"} & set(inspect.signature(S.combine_questions).parameters) == set()
@@ -241,7 +264,7 @@ def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
                                effort="xhigh", write=write) == ["k1"]
     assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
-        "63a4c3261233a166d75fc97739f088f8e6fec45d2b08e6e4336d883363931b5a"
+        "95af4155cb6298a3b5d3137c5e526939d57709706c4e627d688cd4f468181058"
     assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", 540)
     _big, entries = three_big_answers()
     block = S.thread_block(entries, ["k1", "k2", "k3"])
