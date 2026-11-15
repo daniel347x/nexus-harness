@@ -3,6 +3,7 @@
 previous opencode.json kept), which probe log lines fail the config check, and which providers need the proxy.
 Linux only (the script locks with fcntl). Run: python3 -m pytest scripts/test_opencode_server.py -q
 """
+import io
 import json
 import os
 import socket
@@ -10,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -390,6 +392,12 @@ class LifecycleTests(unittest.TestCase):
             return [{'name': 'workflowy', 'status': {'status': 'connected'}}]
         self.stack.enter_context(patch.object(s, 'oc_get', side_effect=get))
         self.stack.enter_context(patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}))
+        # Unit logic never asks the live service for a handoff: today's path unless a test says otherwise.
+        self.handoff = self.stack.enter_context(
+            patch.object(s, 'request_pty_handoff', return_value=(None, 'scratch: no handoff route')))
+        self.publish = self.stack.enter_context(patch.object(s, 'publish_pty_handoff', return_value=None))
+        self.jobs = self.stack.enter_context(patch.object(s, 'running_shell_jobs', return_value={'sh_a'}))
+        self.report = self.stack.enter_context(patch.object(s, 'report_handoff'))
         return self.stack.enter_context(patch.object(s, 'stop_service_warm', create=True))
 
     def test_warm_refuses_named_running_managers_before_install_or_stop(self):
@@ -414,11 +422,190 @@ class LifecycleTests(unittest.TestCase):
         self.reload.assert_not_called()
         self.strands.assert_called_once_with('warm restart')
 
+    def test_warm_handoff_is_asked_before_the_stop_and_published_after_the_service_settings(self):
+        stop = self.warm_setup({})
+        order = []
+        record = {'source': {'pid': 123, 'url': 'http://scratch'}, 'handoff': {}, 'expiresAt': 1}
+        self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (record, 'PTY handoff prepared')
+        self.jobs.side_effect = lambda: order.append('jobs') or {'sh_a', 'sh_b'}
+        stop.side_effect = lambda pid: order.append('stop')
+        self.restart_only['ensure_service_settings'].side_effect = lambda: order.append('settings')
+        self.publish.side_effect = lambda rec: order.append(('publish', rec)) and None
+        self.run.side_effect = lambda *a, **k: order.append('start') or Mock(returncode=0, stdout='ok', stderr='')
+        self.report.side_effect = lambda before: order.append(('report', before))
+        self.strands.side_effect = lambda what: order.append('sweep')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.invoke('--warm'), 0)
+        self.assertEqual(order, [('handoff', 123), 'jobs', 'stop', 'settings', ('publish', record), 'start',
+                                 ('report', {'sh_a', 'sh_b'}), 'sweep'])
+        self.assertIn('Warm path: PTY handoff.', out.getvalue())
+        self.assertIn('the 2 running shell(s)', out.getvalue())
+
+    def test_warm_without_a_handoff_takes_todays_path_and_says_why(self):
+        self.warm_setup({})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.invoke('--warm'), 0)
+        self.publish.assert_not_called()
+        self.jobs.assert_not_called()
+        self.report.assert_not_called()
+        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assertIn('Warm path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled',
+                      out.getvalue())
+        self.strands.assert_called_once_with('warm restart')
+
+    def test_warm_handoff_whose_ticket_cannot_be_published_falls_back(self):
+        self.warm_setup({})
+        self.handoff.return_value = ({'expiresAt': 1}, 'PTY handoff prepared')
+        self.publish.return_value = 'the PTY handoff ticket expired before the start'
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.invoke('--warm'), 0)
+        self.assertIn('Warm path: no PTY handoff (the PTY handoff ticket expired before the start)', out.getvalue())
+        self.report.assert_not_called()
+        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+
     def test_manager_check_only_never_probes_or_installs(self):
         self.warm_setup({})
         self.assertEqual(self.invoke('--check-managers'), 0)
         self.probe.assert_not_called()
         self.assertFalse((self.config / 'plugins').exists())
+
+
+class PtyHandoffTests(unittest.TestCase):
+    """The capability check and the ticket, against a scratch HTTP stand-in for the old service: every way the route
+    can fail is today's path, never a refusal of the restart."""
+
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.state = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)}))
+        self.requests = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            reply = (200, {'handoff': None})
+            delay = 0.0
+
+            def do_POST(self):
+                test.requests.append((self.path, self.headers.get('Authorization')))
+                time.sleep(Handler.delay)
+                code, body = Handler.reply
+                data = json.dumps(body).encode() if not isinstance(body, bytes) else body
+                self.send_response(code)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_):
+                pass
+
+        self.handler = Handler
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+        self.register(pid=123)
+
+    def register(self, **fields):
+        (self.state / 'opencode').mkdir(exist_ok=True)
+        reg = {'id': 'svc-1', 'version': '2.3.0', 'url': self.url, 'pid': 123, 'password': 'pw'} | fields
+        (self.state / 'opencode/service.json').write_text(json.dumps(reg))
+
+    def ticket(self, **fields):
+        return {'directory': '/state/pty/abc', 'instanceID': 'inst', 'ticket': 't0k',
+                'expiresAt': time.time() * 1000 + 120_000} | fields
+
+    def test_a_valid_ticket_becomes_the_clients_sidecar_record(self):
+        ticket = self.ticket()
+        self.handler.reply = (200, {'handoff': ticket})
+        record, why = s.request_pty_handoff(123)
+        self.assertEqual(why, 'PTY handoff prepared')
+        self.assertEqual(record, {'source': {'pid': 123, 'url': self.url, 'id': 'svc-1'}, 'handoff': ticket,
+                                  'expiresAt': ticket['expiresAt']})
+        self.assertEqual(self.requests, [(s.PTY_HANDOFF_ROUTE, 'Basic b3BlbmNvZGU6cHc=')])
+
+    def test_every_failure_of_the_route_is_todays_path_with_a_reason(self):
+        cases = [((404, {'error': 'not found'}), 'offers no PTY handoff (HTTP 404)'),
+                 ((405, b''), 'offers no PTY handoff (HTTP 405)'),
+                 ((503, {'message': 'daemon unavailable'}), 'refused the PTY handoff (HTTP 503: {"message"'),
+                 ((200, {'handoff': None}), 'runs no process daemon'),
+                 ((200, {'data': {}}), 'has no handoff field'),
+                 ((200, b'not json'), 'request failed'),
+                 ((200, {'handoff': self.ticket(expiresAt=1000)}), 'malformed or already expired'),
+                 ((200, {'handoff': self.ticket(ticket=None)}), 'malformed or already expired'),
+                 ((200, {'handoff': self.ticket(expiresAt=True)}), 'malformed or already expired')]
+        for reply, reason in cases:
+            with self.subTest(reply=reply):
+                self.handler.reply = reply
+                record, why = s.request_pty_handoff(123)
+                self.assertIsNone(record)
+                self.assertIn(reason, why)
+
+    def test_a_timeout_and_a_closed_port_fall_back(self):
+        self.handler.delay = 1.0
+        record, why = s.request_pty_handoff(123, timeout=0.2)
+        self.assertIsNone(record)
+        self.assertIn('request failed', why)
+        with socket.socket() as closed:
+            closed.bind(('127.0.0.1', 0))
+            self.register(url=f'http://127.0.0.1:{closed.getsockname()[1]}')
+            record, why = s.request_pty_handoff(123)
+        self.assertIsNone(record)
+        self.assertIn('request failed', why)
+
+    def test_a_registration_naming_another_process_is_never_asked(self):
+        self.register(pid=999)
+        self.assertEqual(s.request_pty_handoff(123), (None, 'the service registration does not name pid 123'))
+        (self.state / 'opencode/service.json').unlink()
+        self.assertIn('registration is unreadable', s.request_pty_handoff(123)[1])
+        self.assertEqual(self.requests, [])
+
+    def test_publish_writes_the_owner_only_sidecar_beside_the_registration(self):
+        record = {'source': {'pid': 123, 'url': self.url}, 'handoff': self.ticket(), 'expiresAt': time.time() * 1000 + 60_000}
+        self.assertIsNone(s.publish_pty_handoff(record))
+        sidecar = self.state / 'opencode/service.json.pty-handoff'
+        self.assertEqual(json.loads(sidecar.read_text()), record)
+        self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in (self.state / 'opencode').iterdir()),
+                         ['service.json', 'service.json.pty-handoff'])
+
+    def test_an_expired_ticket_is_not_published(self):
+        why = s.publish_pty_handoff({'source': {}, 'handoff': self.ticket(), 'expiresAt': time.time() * 1000 - 1})
+        self.assertEqual(why, 'the PTY handoff ticket expired before the start')
+        self.assertFalse((self.state / 'opencode/service.json.pty-handoff').exists())
+
+
+class HandoffReportTests(unittest.TestCase):
+    def report(self, before, listed, wait_s=0):
+        out = io.StringIO()
+        with patch.object(s, 'oc_get', return_value=[{'id': i, 'status': 'running'} for i in listed]), \
+                patch.object(s.time, 'sleep'), redirect_stdout(out):
+            s.report_handoff(before, wait_s=wait_s)
+        return out.getvalue()
+
+    def test_every_handed_shell_listed_again_is_a_full_takeover(self):
+        self.assertIn('took over all 2 running shell(s)', self.report({'sh_a', 'sh_b'}, ['sh_a', 'sh_b', 'sh_c']))
+
+    def test_a_shell_not_listed_again_is_named_and_left_to_the_sweep(self):
+        out = self.report({'sh_a', 'sh_b'}, ['sh_a'])
+        self.assertIn('lists 1 of the 2 shell(s)', out)
+        self.assertIn('not seen again: sh_b', out)
+        self.assertIn('strand sweep notifies any lost', out)
+
+    def test_no_running_shell_says_so(self):
+        self.assertIn('no shell was running at the handoff', self.report(set(), []))
+
+    def test_running_shell_jobs_reads_only_running_shell_jobs(self):
+        jobs = [{'id': 'sh_a', 'status': 'running'}, {'id': 'sh_b', 'status': 'completed'}, 'junk', {'status': 'running'}]
+        with patch.object(s, 'oc_get', return_value=jobs) as get:
+            self.assertEqual(s.running_shell_jobs(), {'sh_a'})
+        get.assert_called_once_with('/api/experimental/job?kind=shell', timeout=15)
+        with patch.object(s, 'oc_get', side_effect=OSError('down')):
+            self.assertEqual(s.running_shell_jobs(), set())
 
 
 class WarmStopTests(unittest.TestCase):

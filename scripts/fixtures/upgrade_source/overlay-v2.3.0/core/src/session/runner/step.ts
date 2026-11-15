@@ -51,6 +51,10 @@
         // Read each tool's exit once all have ended, so what they raised while stopping (a decline, a defect) counts.
         const exits = Exit.isSuccess(joined) ? joined.value : yield* Fiber.awaitAll(fibers)
         const tools = classifyToolExits(exits, toolRuns, Exit.hasInterrupts(joined))
+// ── excerpt · packages/core/src/session/runner/step.ts lines 194–196 · upstream v2.3.0 a6b15d3 ──
+          input.handoffPrepared?.() === true
+        )
+          return yield* Effect.interrupt
 // ── excerpt · packages/core/src/session/runner/step.ts lines 304–320 · upstream v2.3.0 a6b15d3 ──
           if (record.finish && usage && !record.failure)
             yield* bus.publish(SessionEvent.Step.Ended, {

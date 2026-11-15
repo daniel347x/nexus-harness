@@ -47,7 +47,7 @@ REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02")
+              "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02", "WR-03")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -816,6 +816,76 @@ def test_overlay_v2_3_mutation_fails_its_group(tmp_path, rel, old, new, uid):
     output = run_checker(mutated_overlay(tmp_path, rel, old, new)).stdout
     assert row_marks(output)[uid] == "❌", output
     assert rel in output
+
+
+# ───────────────────────────── WR-03: the PTY handoff --warm drives ─────────────────────────────
+
+def wr03_block(output: str) -> str:
+    lines = output.splitlines()
+    at = next(i for i, line in enumerate(lines) if " WR-03 " in line)
+    end = next((i for i in range(at + 1, len(lines)) if re.match(r"^  [✅❌] ", lines[i])), len(lines))
+    return "\n".join(lines[at:end])
+
+
+def test_wr03_passes_with_todays_path_where_shells_run_outside_the_daemon():
+    """2.2.x (the base fixture) runs shells outside its process daemon: no handoff can keep them, which --warm
+    handles by taking today's path, so the row passes and its limit line says so."""
+    output = run_checker(FIXTURE).stdout
+    assert row_marks(output)["WR-03"] == "✅", output
+    assert "outside its process daemon" in wr03_block(output)
+
+
+def test_wr03_checks_the_whole_handoff_where_shells_run_in_the_daemon(tmp_path):
+    output = run_checker(overlaid_fixture(tmp_path / "candidate")).stdout
+    assert row_marks(output)["WR-03"] == "✅", output
+    assert "outside its process daemon" not in wr03_block(output)
+    assert "oc_warm_handoff_check.py" in wr03_block(output)
+
+
+@pytest.mark.parametrize(("rel", "old", "new"), [
+    ("protocol/src/groups/persistent-pty.ts", '"/api/experimental/persistent-pty/handoff"', '"/api/persistent-pty/handoff"'),
+    ("protocol/src/groups/persistent-pty.ts", "Schema.NullOr(PersistentPty.Handoff)", "PersistentPty.Handoff"),
+    ("schema/src/persistent-pty.ts", "ticket: Schema.String", "token: Schema.String"),
+    ("client/src/pty-handoff.ts", 'file + ".pty-handoff", "utf8"', 'file + ".handoff", "utf8"'),
+    ("client/src/pty-handoff.ts", "source: { id: info.id, pid: info.pid, url: info.url },",
+     "source: { pid: info.pid, url: info.url },"),
+    ("client/src/pty-handoff.ts", "OPENCODE_PTY_HANDOFF: handoff == null", "OPENCODE_PTY_TICKET: handoff == null"),
+    ("client/src/effect/service.ts", "PtyHandoff.environment(options.file ?? fallback(), options.env)", "options.env"),
+    ("client/src/service-probe.ts", '"opencode", "service.json")', '"opencode", "server.json")'),
+    ("cli/src/commands/handlers/service/start.ts", "Service.ensure(", "Service.attach("),
+    ("cli/src/server-process.ts", "process.env.OPENCODE_PTY_HANDOFF", "process.env.OPENCODE_PTY_TICKET"),
+    ("cli/src/server-process.ts", "pty: { handoff },", "pty: {},"),
+    ("core/src/persistent-pty/index.ts", "handoffPrepared: () => Date.now() < handoffExpiresAt,", "handoffPrepared: () => false,"),
+    ("core/src/tool/plugin/shell.ts", 'shell.handoffPrepared() ? Effect.void : shell.stop(info.id, "killed")',
+     'shell.stop(info.id, "killed")'),
+    ("core/src/tool/plugin/shell.ts", "shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id)", "jobs.cancel(job.id)"),
+    ("core/src/session/runner/step.ts", "input.handoffPrepared?.() === true", "input.handoffPrepared === undefined"),
+    ("core/src/session/execution/restart.ts", "yield* ShellTool.reattach({\n          shell,",
+     "yield* ShellTool.forget({\n          shell,"),
+    ("core/src/session/execution/restart.ts", "ShellTool.backgroundToolResult(info)", "ShellTool.lostToolResult(info)"),
+])
+def test_wr03_handoff_change_fails_its_group(tmp_path, rel, old, new):
+    output = run_checker(mutated_overlay(tmp_path, rel, old, new)).stdout
+    assert row_marks(output)["WR-03"] == "❌", output
+    assert rel in wr03_block(output)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'", "PTY_HANDOFF_ROUTE = '/api/pty/handoff'"),
+    ("Path(str(service_registration()) + '.pty-handoff')", "Path(str(service_registration()) + '.ticket')"),
+])
+def test_wr03_our_route_and_sidecar_must_match_the_candidate(tmp_path, old, new):
+    repo = tmp_path / "repo"
+    for rel in LOCAL_FILES + ("scripts/opencode_server.py",):
+        dest = repo / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, dest)
+    server = repo / "scripts/opencode_server.py"
+    assert old in server.read_text()
+    server.write_text(server.read_text().replace(old, new, 1))
+    output = run_checker(overlaid_fixture(tmp_path / "candidate"), repo=repo).stdout
+    assert row_marks(output)["WR-03"] == "❌", output
+    assert "scripts/opencode_server.py" in wr03_block(output)
 
 
 # ───────────────────────────── UP-03/UP-04 inert oc_client transport bodies ─────────────────────────────

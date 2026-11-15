@@ -55,19 +55,28 @@ OpenCode process changes while workers run, or the default guarded restart when 
 wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --warm"
 ```
 
-`--warm` runs the same throwaway-server probe and installer, then sends **SIGTERM** to the exact old service and
-waits for its exit, without a drain deadline or escalation. Only after it exits are service settings applied and
-`opencode service start` called. Native `opencode service restart` can escalate to SIGKILL after about five seconds;
-the warm route deliberately does not call it. SIGKILL can leave an old shell alive while the resumed turn repeats
-it. The default guarded restart below is unchanged.
+`--warm` runs the same throwaway-server probe and installer, asks the old service for a **PTY handoff**
+(`POST /api/experimental/persistent-pty/handoff`), then sends **SIGTERM** to the exact old service and waits for its
+exit, without a drain deadline or escalation. Only after it exits are service settings applied, the handoff ticket
+published where `opencode service start` reads it (`~/.local/state/opencode/service.json.pty-handoff`, OpenCode's
+own client format; after the settings, because `opencode service set` deletes it), and `opencode service start`
+called. Native `opencode service restart` can escalate to SIGKILL after about five seconds and never hands off; the
+warm route deliberately does not call it. The default guarded restart below is unchanged.
 
 OpenCode 2 resumes interrupted turns itself at managed-server boot, usually within seconds, with a restart notice
-and up to ten durable attempts per turn. **Shells in flight are cancelled** (`Command cancelled`): a long test run
-may need to be redone. Resume is not an exactly-once guarantee for outside effects; agents inspect what happened
-before repeating work. A resumed step can lack MCP tools until they reconnect. The installed agent instructions
-tell it not to stop: make one short shell wait and look again on the next step. An **idle** session whose
-background shell the restart cancelled is not resumed by OpenCode; the strand sweep wakes it
-([below](#background-shells-across-reloads-and-restarts)).
+and up to ten durable attempts per turn. **With the handoff, shells keep running** (OpenCode 2.3+, which runs local
+shells in its process daemon): the new server claims the daemon (the ticket lasts 120 s), takes back each running
+shell, settles a foreground call of an interrupted turn as moved to the background, and delivers each completion
+notice as usual, an idle owner's included. **Without it** (an older binary, no route, a refused, timed-out or expired
+handoff: the capability is checked, never the version) shells in flight are cancelled (`Command cancelled`), as
+before: a long test run may need to be redone, and an **idle** session whose background shell was cancelled is not
+resumed by OpenCode; the strand sweep wakes it ([below](#background-shells-across-reloads-and-restarts)). One line
+says which path ran (`Warm path: PTY handoff.` or `Warm path: no PTY handoff (‹why›)`), and after the start one more
+whether the new server lists every handed shell. The route is experimental upstream and may change without notice:
+`oc_upgrade.sh --check` flags a move (WR-03), and `scripts/oc_warm_handoff_check.py` proves the handoff on a
+throwaway service (`--fallback` for today's path). Resume is not an exactly-once guarantee for outside effects;
+agents inspect what happened before repeating work. A resumed step can lack MCP tools until they reconnect. The
+installed agent instructions tell it not to stop: make one short shell wait and look again on the next step.
 
 The only session refusal is a **running OpenCode Manager conversation**, named with its session ID and how to go
 on: end that Manager turn and rerun. `manager` and `manager-gpt` are the Manager agents; `manager-quick` is a worker
@@ -223,10 +232,11 @@ worker's background test run is then never woken (11-07 03:37 warm; 11-08 18:45,
 - **Config reload** (`--activate` with a changed `opencode.json`, or any other rebuild of a folder's services): the
   shell is killed with the fiber that would notify; the job settles `cancelled` in OpenCode's live job list
   (`GET /api/experimental/job`) while its durable row still reads `running`, and the owner hears nothing.
-- **Process restart** (`--warm`, the guarded restart, `oc_upgrade.sh`, `oc.sh restart`, a crash): at boot OpenCode
-  admits `Command cancelled because the server restarted` with `resume: false` (`session/execution/restart.ts`:
-  "Restart notices must not revive idle owners"). It waits in the session's inbox (`session_inbox`) for a run that
-  never comes; only sessions that were mid-turn are resumed.
+- **Process restart** (the guarded restart, `oc.sh restart`, a crash, a reboot, or `--warm` and `oc_upgrade.sh`
+  when no PTY handoff ran): at boot OpenCode admits `Command cancelled because the server restarted` with
+  `resume: false` (`session/execution/restart.ts`: "Restart notices must not revive idle owners"). It waits in the
+  session's inbox (`session_inbox`) for a run that never comes; only sessions that were mid-turn are resumed. A
+  `--warm` that hands off keeps the shells, so their own notices arrive and the sweep finds nothing.
 
 **The strand sweep** (`scripts/oc_strands.py`, `oc.sh strands`) finds both from those two records, whatever caused
 them, and sends each owner one labelled notice (`🔁 RESTART NOTICE from the harness's strand sweep … not Dan`)

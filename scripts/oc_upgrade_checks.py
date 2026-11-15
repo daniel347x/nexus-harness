@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-02…UP-18 and WR-01) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-02…UP-18 and WR-01…WR-03) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -1504,6 +1504,68 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
     src.need_in(c, 'core/src/session/sql.ts', ('"session_inbox"', 'payload: text({ mode: "json" })'))
 
 
+# @beacon[
+#   id=opc@upgrade-pty-handoff,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=WR-03 SOURCE guard for the PTY handoff restart_oc_server.sh --warm drives to keep running shells. Where the candidate runs local shells in its process daemon it pins the experimental handoff route and ticket, the sidecar opencode service start reads and passes as OPENCODE_PTY_HANDOFF, the new server's claim, the old server leaving handed shells running, the new one reattaching and notifying them, and our script's matching route and sidecar path. Shells outside the daemon pass with a limit line: --warm then takes today's cancel-and-sweep path.,
+# ]
+def check_pty_handoff(rep: Report, src: SourceTree) -> None:
+    """Qualify the shell-keeping handoff --warm drives; static evidence, not a binary proof."""
+    c = rep.check('WR-03', 'SOURCE', 'a warm restart hands running shells to the new server (PTY handoff)',
+                  'restart_oc_server.sh --warm keeps in-flight shells through the experimental PTY handoff',
+                  'protocol/src/groups/persistent-pty.ts; schema/src/persistent-pty.ts; client/src/pty-handoff.ts; '
+                  'client/src/effect/service.ts; cli/src/server-process.ts; core/src/shell.ts; '
+                  'core/src/tool/plugin/shell.ts; core/src/session/execution/restart.ts',
+                  'the handoff --warm drives moved or changed; review request_pty_handoff and publish_pty_handoff in '
+                  'scripts/opencode_server.py (a refused handoff falls back to cancelling shells, never fails the restart)',
+                  'source checks are not execution; prove it on the new binary with scripts/oc_warm_handoff_check.py')
+    shell = src.read('core/src/shell.ts')
+    if shell is None or 'PersistentPty.Service' not in shell:
+        c.limit = ("this version runs local shells outside its process daemon, so no handoff can keep them: --warm "
+                   "takes today's path (shells cancelled, the strand sweep wakes their owners)")
+        return
+    src.need_in(c, 'core/src/shell.ts', ('const pty = yield* PersistentPty.Service',))
+    # The route our script asks, and the ticket it returns.
+    src.need_in(c, 'protocol/src/groups/persistent-pty.ts', (
+        'HttpApiEndpoint.post("persistentPty.handoff", "/api/experimental/persistent-pty/handoff", {',
+        'success: Schema.Struct({ handoff: Schema.NullOr(PersistentPty.Handoff) }),'))
+    src.need_window(c, 'schema/src/persistent-pty.ts', 'export const Handoff = Schema.Struct({', '})', (
+        'directory: Schema.String', 'instanceID: Schema.String', 'ticket: Schema.String', 'expiresAt: Schema.Number'))
+    src.need_in(c, 'scripts/opencode_server.py', (
+        "PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'",
+        "Path(str(service_registration()) + '.pty-handoff')", "/ 'opencode/service.json'"), root='repo')
+    # The sidecar beside the registration, which `opencode service start` (Service.ensure) passes to the new server.
+    src.need_in(c, 'client/src/pty-handoff.ts', (
+        'await rename(temporary, file + ".pty-handoff")', 'readFile(file + ".pty-handoff", "utf8")',
+        'source: { id: info.id, pid: info.pid, url: info.url },', 'expiresAt: handoff?.expiresAt ?? Date.now() + 30_000,',
+        'record !== undefined && record.expiresAt > Date.now() && (current === undefined || same(record.source, current))',
+        'OPENCODE_PTY_HANDOFF: handoff == null ? undefined : JSON.stringify(handoff)',
+        'return left.id === right.id && left.pid === right.pid && left.url === right.url'))
+    src.need_in(c, 'client/src/service-probe.ts', (
+        'join(process.env["XDG_STATE_HOME"] ?? join(homedir(), ".local", "state"), "opencode", "service.json")',))
+    src.need_in(c, 'client/src/effect/service.ts', (
+        'const env = yield* Effect.tryPromise(() => PtyHandoff.environment(options.file ?? fallback(), options.env))',
+        'return spawnServiceContender(command, args, env)'))
+    src.need_in(c, 'cli/src/commands/handlers/service/start.ts', ('yield* Service.ensure(yield* ServiceConfig.options())',))
+    src.need_in(c, 'cli/src/server-process.ts', (
+        'const inherited = process.env.OPENCODE_PTY_HANDOFF',
+        'Schema.decodeUnknownEffect(Schema.fromJsonString(PersistentPty.Handoff))(inherited)', 'pty: { handoff },'))
+    # The old server leaves handed shells running; the new one takes them back and notifies their owners.
+    src.need_in(c, 'core/src/persistent-pty/index.ts', ('handoffPrepared: () => Date.now() < handoffExpiresAt,',
+                                                       'if (prepared) handoffExpiresAt = prepared.expiresAt'))
+    src.need_in(c, 'core/src/tool/plugin/shell.ts', ('shell.handoffPrepared() ? Effect.void : shell.stop(info.id, "killed")',
+                                                    'shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id)'))
+    src.need_window(c, 'core/src/session/runner/step.ts', 'input.handoffPrepared?.() === true',
+                    'return yield* Effect.interrupt', ())
+    src.need_window(c, 'core/src/session/execution/restart.ts', 'const recoverShellJob = Effect.fnUntraced(function* (',
+                    'const settleBackgroundedCalls', ('yield* shell.get(recovery.shellID)', 'yield* ShellTool.reattach({'))
+    src.need_window(c, 'core/src/session/execution/restart.ts',
+                    'const settleBackgroundedCalls = Effect.fnUntraced(function* (', 'const deliverSubagentSafe', (
+                        'ShellTool.backgroundToolResult(info)',
+                        'yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })'))
+
+
 def run(packages: Path, repo: Path) -> Report:
     src = SourceTree(packages, repo)
     rep = Report()
@@ -1531,6 +1593,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     check_strand_sources(rep, src)
+    check_pty_handoff(rep, src)
     return rep
 
 
