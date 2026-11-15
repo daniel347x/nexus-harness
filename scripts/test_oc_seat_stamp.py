@@ -372,6 +372,28 @@ def test_the_view_seats_pass_their_own_launcher_and_row(runtime):
     assert (written["launcher"], written["row"], written["row_by"]) == ("oc_view.research", "MGR_TOOL.boom", "default")
 
 
+@pytest.mark.parametrize("path", ["quick", "quick-claude", "quick-helper", "quick-claude-helper"])
+@pytest.mark.parametrize("program,boom", [
+    ("[ap:PROG]", {}), (None, {}), (None, {"launcher": "oc_view.research", "default_row": "MGR_TOOL.boom"})])
+def test_an_attachment_changes_no_label_no_launch_stamp_and_no_send_stamp(runtime, capsys, path, program, boom):
+    """The boom's first-message attachment (tool mode, piece 2) only extends the first message: the labels or metadata,
+    the launch stamp, the send stamp and the printed lines are the same with it, without it, and with None or ''."""
+    monkeypatch, sent = runtime["monkeypatch"], []
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: sent.append((text, k.get("stamp"))))
+    claude = oc_seat.oc_claude.start
+    monkeypatch.setattr(oc_seat.oc_claude, "start", lambda **k: sent.append((k["prompt"], k.get("stamp"))) or claude(**k))
+    attachment = "# The material\n" + "one long line of the packet " * 20_000 + "\n"
+    runs = []
+    for extra in ({}, {"attachment": None}, {"attachment": ""}, {"attachment": attachment}):
+        runtime["stamps"].clear()
+        runs.append((start_path(runtime, path, program=program, **boom, **extra), capsys.readouterr().out))
+    assert all(run == runs[0] for run in runs)                           # labels/metadata, stamp, output: unchanged
+    assert oc_stamp.read_launch_stamp(runs[0][0][1])["warnings"] == []
+    (text, stamp), *rest = sent
+    assert rest == [(text, stamp), (text, stamp), (text + "\n\n" + attachment, stamp)]
+    assert stamp["kind"] == "launch" and stamp["socket"] == "[ap:SOCKET]" and "packet" not in runs[-1][1]
+
+
 def test_the_parked_base_and_a_manager_fork():
     stamp = oc_seat.launch_stamp_for(launcher="oc_seat.warm", program="[ap:PROG]", default="NO_NODE.warm")
     assert (stamp["row"], stamp["socket"], stamp["launcher"]) == ("NO_NODE.warm", None, "oc_seat.warm")

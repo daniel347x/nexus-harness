@@ -14,6 +14,7 @@ import oc_backend
 import oc_claude
 import oc_quick
 import oc_seat
+import oc_stamp
 from claude_headless import seat_prompt
 from oc_backend import SeatError
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
@@ -127,6 +128,102 @@ def test_fresh_first_message_names_every_supplied_map(host, monkeypatch, maps, s
     base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False,
                                as_said="as your instructions say" if backend == "claude" else "as your instructions file says")
     assert text == base + " " + sentence
+
+
+# ------------------------------------------------------------------------------------ the first-message attachment
+
+# The boom's attachment at its size (tool mode, contract [ap:547BDB] §1 and §6): about 900K characters, lines far past
+# the 1,900-character wrap the specification's fallback would have used, leading and trailing whitespace, a tab, and
+# non-ASCII text. It must arrive whole and unchanged.
+ATTACHMENT = ("  # The brief\n\tan indented line · ünïcödé ✓ 🧰\n" + "x" * 5_000 + "\n"
+              + ("material line " * 40 + "\n") * 1_600 + "Dan's question, last\n\n")
+
+
+def opencode_start_recorded(monkeypatch) -> tuple[dict, list]:
+    """The OpenCode quick start with session creation and the send recorded: (create's keywords, every text sent)."""
+    created, sent = {}, []
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
+    monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (created.update(k), (200, {"id": "ses_att"}))[1])
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: sent.append(text))
+    return created, sent
+
+
+@pytest.mark.parametrize("maps", [None, ["[ap:MAP001]"], ["[ap:MAP001]", "[ap:MAP002]"]])
+def test_quick_prompt_appends_a_nonblank_attachment_verbatim(maps):
+    for as_said in ("as your instructions file says", "as your instructions say"):
+        kw = dict(sid="ses_x", socket="[ap:S]", program="[ap:P]", helper=False, as_said=as_said, map_handles=maps)
+        base = oc_seat.quick_prompt(**kw)
+        for blank in (None, "", " ", "\n\n", " \t\n"):
+            assert oc_seat.quick_prompt(**kw, attachment=blank) == base       # no attachment: byte-identical
+        assert oc_seat.quick_prompt(**kw, attachment=ATTACHMENT) == base + "\n\n" + ATTACHMENT   # after any map sentence
+
+
+@pytest.mark.parametrize("maps", [None, ["[ap:MAP001]", "[ap:MAP002]"]])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_a_long_attachment_reaches_the_first_message_whole_and_changes_nothing_else(host, monkeypatch, backend, maps):
+    """Both backends through start_quick: with no attachment (absent, None, empty) the first message is byte-identical;
+    with one it is that message, a blank line and the attachment, whole; the session's title, labels or metadata and
+    every other launch field are the same either way, and the attachment is never printed."""
+    created, sent = opencode_start_recorded(monkeypatch)
+    agent = "quick-opus55-high" if backend == "claude" else "quick-ds41-flash"
+    as_said = "as your instructions say" if backend == "claude" else "as your instructions file says"
+    launches = []
+    for attachment in ("absent", None, "", ATTACHMENT):
+        host.records.clear()                                                   # each start finds its socket free
+        extra = {} if attachment == "absent" else {"attachment": attachment}
+        sid, out = run(oc_seat.start_quick, agent=agent, socket="[ap:JOB]", program="[ap:ROOT]", map_handles=maps,
+                       **extra)
+        text = host.sent[-1] if backend == "claude" else sent[-1]
+        base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False, as_said=as_said,
+                                    map_handles=maps)
+        if not maps:
+            assert base == (f"You are a QUICK WORKER (session {sid}) in program [ap:ROOT]. Your socket is [ap:JOB]: "
+                            f"its note is your prompt. Read it in full and follow it, {as_said}.")
+        assert text == (base + "\n\n" + ATTACHMENT if attachment == ATTACHMENT else base)
+        assert "material line" not in out
+        launches.append(dict(host.launched) if backend == "claude" else dict(created))
+    assert all(launch == launches[0] for launch in launches)
+
+
+@pytest.mark.parametrize("shape,agent", [
+    ("answer", "quick-opus55-xhigh"),        # piece 7: the answering agent, Claude by default
+    ("answer", "quick-grok47sub-xhigh"),     # … or an OpenCode agent chosen with --answer-agent
+    ("gatherer", "quick-grok47sub-xhigh"),   # piece 8: the gatherer through oc_view_research._start_one
+])
+def test_the_boom_call_shapes_start_a_programless_seat_with_its_attachment_and_target(host, monkeypatch, shape, agent):
+    """The two calls the tool-mode boom will make (contract [ap:547BDB] §1, specification §6.5): every keyword exists,
+    and the seat carries the target, the boom's launch stamp, no program, and the attachment whole."""
+    created, sent = opencode_start_recorded(monkeypatch)
+    variant = oc_seat.agent_variant(agent)                                   # the gatherer's pins, as research_launch
+    calls = {"answer": dict(program=None, parent_seat=None, lookup_conductor=False, map_handles=[],
+                            launcher="oc_view.answer", default_row="MGR_TOOL.boom", target=0.525),
+             "gatherer": dict(model=f"{oc_seat.agent_model(agent)}#{variant}", variant=variant, program=None,
+                              parent_seat=None, lookup_conductor=False, map_handles=[], title="Boom research · fixture",
+                              launcher="oc_view.research", default_row="MGR_TOOL.boom", target=0.6)}
+    sid, _ = run(oc_seat.start_quick, agent=agent, socket="[ap:BOOM01]", attachment=ATTACHMENT, **calls[shape])
+    claude = oc_seat.seat_backend(agent, None) == "claude"
+    base = oc_seat.quick_prompt(sid=sid, socket="[ap:BOOM01]", program=None, helper=False,
+                                as_said="as your instructions say" if claude else "as your instructions file says")
+    assert (host.sent if claude else sent) == [base + "\n\n" + ATTACHMENT]
+    if claude:
+        fields, target = host.launched["labels"], host.launched["context_target"]
+        assert host.launched["program"] is None and host.launched["role"] == "worker"
+    else:
+        fields, target = created["metadata"], created["metadata"]["context_target"]
+        assert created["metadata"]["program"] is None and created["metadata"]["kind"] == "seat"
+    stamp = oc_stamp.read_launch_stamp(fields)
+    assert target == calls[shape]["target"]
+    assert (stamp["launcher"], stamp["row"], stamp["row_by"], stamp["program"], stamp["socket"]) == (
+        calls[shape]["launcher"], "MGR_TOOL.boom", "default", None, "[ap:BOOM01]")
+
+
+def test_a_non_text_attachment_is_refused_before_anything_starts(host, monkeypatch):
+    monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: pytest.fail("a session was created"))
+    for agent in ("quick-opus55-high", "quick-ds41-flash"):
+        with pytest.raises(SystemExit, match="attachment: text, not bytes: nothing started"):
+            oc_seat.start_quick(agent=agent, socket="[ap:S]", attachment=b"material")
+    assert "launch" not in host.methods()
 
 
 def test_oc_quick_numbers_its_pre_conductor_worker_001_on_both_backends(host, monkeypatch):
