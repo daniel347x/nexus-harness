@@ -51,7 +51,7 @@
       content.tabs.length===2&&kinds.sections.length>=3&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
       kinds.sections.slice(3).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
-    check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=18&&new Set(ids).size===ids.length&&
+    check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=17&&new Set(ids).size===ids.length&&
       all.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])));
     check('content: Jobs runs workers first, then the forklift, a plain note, the quick program, then inside a program',
       entriesOf(kinds.sections[0]).map(e=>e.id).join(' ')==='quick-worker subagent fork-worker forklift quick-program program-worker follow-up'&&
@@ -73,6 +73,15 @@
     const closed=all.flatMap(e=>[e.name,e.tag||'',e.in,e.lives,e.back]).join('\n').replace(/\[\[[^\]]*\]\]/g,'');
     check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
+    const said=id=>JSON.stringify(all.find(e=>e.id===id)),everything=JSON.stringify(content);
+    check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; 15 to 35 minutes; a stored answer asked again only with --refresh; its specification',
+      /gatherer\]\]\*\* \(Grok 4\.7 at xhigh\), always/.test(said('tool-mode'))&&/`outside`/.test(said('tool-mode'))&&/`select`/.test(said('tool-mode'))&&
+      /`large` 250K, the default/.test(said('tool-mode'))&&/15 to 35 minutes/.test(said('tool-mode'))&&/never rebuilt on its own/.test(said('tool-mode'))&&
+      /--refresh/.test(said('tool-mode'))&&/GMOCN3/.test(said('tool-mode')));
+    check('content: --research is gone: no entry, no flag (the gatherer\'s --research-agent stays)',!ids.includes('research-boom')&&!/--research(?!-agent)/.test(everything));
+    check('content: ask never into a turn in progress: refused before anything is sent, --when-idle, every message labelled; no "first reply" anywhere',
+      /refused before anything is sent/.test(said('ask'))&&/--when-idle 300/.test(said('ask'))&&/assistant message final/.test(said('ask'))&&
+      !/first reply|Written along the way/i.test(everything));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -165,7 +174,7 @@
     q('th button',qa('tbody tr',table())[1]).click();await sleep(10);
     check('desktop: the table\'s second kind opens Questions or looks: its page, its contents, its row marked',current()==='questions'&&shown(pageOf('questions'))&&!shown(jobs())&&
       qa('tbody tr',table())[1].classList.contains('opc-help-here')&&!qa('tbody tr',table())[0].classList.contains('opc-help-here')&&
-      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom tool-mode named-boom find fork-boom research-boom boom-pane');
+      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom tool-mode named-boom find fork-boom boom-pane');
     q('.opc-help-toc-items:not([hidden]) .opc-help-toc-item:nth-child(4)').click();await sleep(10);
     const tool=entry('tool-mode');
     check('desktop: an entry named in the contents opens in place, at the top of the section: the boom\'s tool mode, its labels and sizes',tool.open&&
