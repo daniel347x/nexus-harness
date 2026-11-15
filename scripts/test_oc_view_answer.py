@@ -260,6 +260,18 @@ def test_the_brief_by_route_check_model_thread_and_the_no_chinese_rule(tmp_path)
     assert "Gathered for this question" not in plain and "newest Conductor messages" not in plain
 
 
+def test_the_chained_ask_resumes_the_paused_agent_with_force_and_pauses_it_without(tmp_path):
+    """Piece 13's D2 ([ap:H2DCKG]): after the pause and the ask the agent is idle by construction, and a steer to an
+    idle worker is refused without --force, so the resume steer carries it; the pause reaches a running agent."""
+    brief = answering.prepare_answer(run_record(tmp_path), PROMPT, clauses=clauses())["brief"]
+    launcher = str(Path(answering.__file__).resolve().with_name("oc.sh"))
+    pause, resume = brief.split("I am the boom's answering agent", 1)[1].split("; resume it with ", 1)
+    assert f"pause it with `bash {launcher} steer \"[ap:PROG]\" --sid ‹id› --rules --file -` saying *Pause:" in pause
+    assert "--force" not in pause
+    assert resume.startswith(f"`bash {launcher} steer \"[ap:PROG]\" --sid ‹id› --rules --force --file -` saying "
+                             "*Continue your task exactly where you stopped*")
+
+
 def test_an_unreadable_clause_keeps_a_line_saying_so(tmp_path):
     read = asyncio.run(answering.read_clauses(FakeWF(unreadable={"[ap:70F9IK]"})))
     assert [handle for handle, _ in read] == list(answering.CLAUSES)

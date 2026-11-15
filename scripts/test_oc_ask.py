@@ -136,6 +136,20 @@ def test_a_busy_claude_target_is_refused_before_anything_is_sent_with_its_three_
     assert claude.sent[0][1].endswith("\n\nwhat is 17 times 23?")
 
 
+def test_the_retry_line_gives_its_300_s_wait_a_max_with_room_for_the_answer(claude, capsys):
+    """--when-idle waits within --max (piece 13's D3, [ap:H2DCKG]): a busy refusal of a short --max retries with --max
+    raised to 540, and its text states that real bound; a longer --max is kept."""
+    claude.record = dict(MID_TURN)
+    for given, kept in ((120, "540"), (3000, "3000")):
+        code, out = run(capsys, "cc-1", "--max", given, "--file", claude.question)
+        retry = out.splitlines()[1]
+        assert code == 4 and not claude.sent and not claude.recorded
+        assert retry.startswith(f"   wait for its turn to end (up to 300 s, then the answer, {kept} s in all), "
+                                "ready to run: ")
+        argv = shlex.split(retry.split("ready to run: ", 1)[1])[3:]   # after `bash …/oc.sh ask`
+        assert argv[argv.index("--max") + 1] == kept and argv[argv.index("--when-idle") + 1] == "300"
+
+
 def test_a_program_conductor_asked_through_its_root_names_no_relay(claude, capsys, monkeypatch):
     monkeypatch.setattr(oc_ask, "resolve", lambda h: ("cc-1", "the current Conductor of [ap:PROG1]", None, "[ap:PROG1]"))
     claude.record = {**MID_TURN, "role": "conductor", "program": "[ap:PROG1]"}

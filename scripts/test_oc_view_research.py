@@ -872,6 +872,7 @@ def test_the_outside_job_s_brief_and_first_message_carry_the_frame_the_thread_an
                    "the Conductor first, since it holds the program's whole thread",
                    "ask ‹id or \"[ap:TARGET]\"› --max 540 --when-idle 300 --check-answer --check-model "
                    "claude-haiku-5-5:xhigh <<'EOF'", "never pass `--force-context`", "I am the boom's gatherer",
+                   "--rules --force --file -` saying *Continue your task exactly where you stopped*",
                    "Every Q&A you use goes into your dossier verbatim", "**Summaries.**",
                    "labelled as yours, with the handles they cover", "**Gather, never answer.**",
                    f"listed with one `file {tmp_path / 'dossier.md'}` line", "### Summary by the gatherer · ‹what it covers›",

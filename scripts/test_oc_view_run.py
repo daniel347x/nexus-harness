@@ -1540,6 +1540,45 @@ def test_a_tool_run_always_gathers_on_its_route_and_never_calls_the_sealed_write
     assert wire["update"]["state"] == "ready"
 
 
+OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+
+
+def shell_calls(tool, commands):
+    """A gatherer's transcript as its backend's reader returns it: one assistant message per shell call."""
+    return [{"id": f"msg_{n}", "type": "assistant", "time": {"created": n}, "content": [
+        {"type": "tool", "name": tool, "state": {"status": "completed", "input": {"command": command, "timeout": 20000}}}]}
+        for n, command in enumerate(commands)]
+
+
+def test_the_gatherers_asks_are_counted_from_a_claude_transcript(monkeypatch):
+    """The investigator's ask count (piece 13's D1, [ap:H2DCKG]), Claude: a Bash call running `oc.sh ask` is one ask;
+    a look at its --help (alone or in a chained command, as the live gatherers did), a --wait-on that collects an
+    earlier ask and a read of oc_ask.py's code ask nothing."""
+    sid = "cc-15d18cca-9b5c-4ec7-9092-b1a60c330450"
+    transcript = shell_calls("Bash", [
+        f"git -C /tmp/w status -sb && echo \"==== ASK HELP ====\" && {OC_SH} ask --help 2>&1 | head -100",
+        f"{OC_SH} ask \"[ap:PROGRM]\" --max 540 --when-idle 300 --check-answer <<'EOF'\nWhy did unit 3 change?\nEOF",
+        f"{OC_SH} ask --wait-on 5f1c0e2a-1111-2222-3333-444444444444 --max 540",
+        "rg -n 'def ask' /tmp/w/scripts/oc_ask.py"])
+    monkeypatch.setattr("oc_claude_view.messages", lambda eid: transcript if eid == sid else [])
+    assert R._gatherer_asks(sid) == 1
+
+
+def test_the_gatherers_asks_are_counted_from_an_opencode_history(monkeypatch):
+    """The same count on OpenCode, whose shell tool is `shell`, not Bash (it read 0 for every OpenCode gatherer): a
+    question that mentions --wait-on or --help in its heredoc is still an ask; only the ask's own arguments decide."""
+    sid = "ses_e20b28abeffeZmIobLKg2HV1Bc"
+    history = shell_calls("shell", [
+        f"{OC_SH} ask --help 2>&1 | head -100",
+        f"{OC_SH} ask \"[ap:PROGRM]\" --max 540 --when-idle 300 --check-answer --check-model claude-haiku-5-5:xhigh "
+        "<<'EOF'\nI am the boom's gatherer for Dan's question about this program; I only read.\nEOF",
+        f"{OC_SH} ask cc-1 --max 540 --when-idle 300 --check-answer <<'EOF'\nWhat did its --wait-on and --help "
+        "lines print?\nEOF",
+        f"{OC_SH} ask --wait-on msg_1df531e66001BvJJLIp880c0Ex --max 540"])
+    monkeypatch.setattr("oc_common.oc_messages", lambda session: history if session == sid else [])
+    assert R._gatherer_asks(sid) == 2
+
+
 def test_a_tool_ceiling_drops_selected_packet_evidence_oldest_record_first_never_the_index_or_outside(tools_env):
     cache = tools_env.cache
     run = tool_observe(cache)["update"]

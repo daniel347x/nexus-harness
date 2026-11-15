@@ -15,7 +15,8 @@
            Conductor: `Question from worker on [ap:S] (not Dan).`), then the fixed wording ANSWER ([ap:GMOCN3] C.1).
   busy     never into a turn in progress ([ap:GMOCN3] §9, contract [ap:547BDB] §4): an agent whose own turn is open is
            refused before anything is sent (exit 4: `⛔ REFUSED: ‹id› is in the middle of a turn. Nothing sent.`, then
-           the same command with --when-idle 300 ready to run, asking its Conductor to relay, and reading its history).
+           the same command with --when-idle 300 and a --max of at least 540 ready to run, asking its Conductor to
+           relay, and reading its history).
            Idle, or waiting on background tasks with its turn closed (a Conductor in its wait), is askable.
            --when-idle SECONDS polls the gate every 2 s for up to SECONDS (within --max) and sends the moment the turn
            closes. Claude: the steer path's gate (oc_steer.claude_gate: `open` or `resume` sends; anything else is
@@ -97,6 +98,7 @@ LEDGER_DAYS = 30       # how long a sent question's ledger entry is kept for a l
 DOCK_WAIT = 20.0       # seconds the cache-only session-Dock lookup may take before the Q&A goes without it
 RECENT = 40           # OpenCode messages read per look; the whole history only when the question lies further back
 WHEN_IDLE_RETRY = 300  # the --when-idle that the busy refusal's ready-to-run retry line adds
+RETRY_MAX = 540        # that line's least --max: --when-idle waits within --max, so 300 s of waiting plus the answer
 CHECK_EVERY = 300.0    # the answer checker's first look, seconds after the send (the ledger's sent_at), and its rhythm
 CHECK_MODEL = "claude-haiku-5-5:xhigh"   # the checker's default (OC_ASK_CHECK_MODEL, --check-model)
 ANSWER = ("A question only: answer it here, in chat, in a few sentences or more if the question needs them, not in an "
@@ -958,9 +960,15 @@ def unanswered_qa(entry: dict, sid: str, why: str) -> bool:
         return False
 
 
+def retry_max(a: argparse.Namespace) -> float:
+    """The retry line's --max: the asker's own, raised to RETRY_MAX, so its --when-idle wait leaves time for the answer."""
+    return max(a.max, RETRY_MAX)
+
+
 def retry_command(a: argparse.Namespace, question: str | None) -> str:
-    """The asker's own command again with --when-idle WHEN_IDLE_RETRY, complete and ready to run: its target and flags
-    as parsed, the question from its --file, or (given on stdin) saved under SPILL_DIR first and read back by --file."""
+    """The asker's own command again with --when-idle WHEN_IDLE_RETRY and --max retry_max(a), complete and ready to
+    run: its target and flags as parsed, the question from its --file, or (given on stdin) saved under SPILL_DIR first
+    and read back by --file."""
     path = a.file
     if a.file == "-":
         try:
@@ -971,7 +979,7 @@ def retry_command(a: argparse.Namespace, question: str | None) -> str:
             path = str(saved)
         except OSError:
             path = None
-    parts = ([a.target, "--max", f"{a.max:g}"] + (["--no-record"] if a.no_record else [])
+    parts = ([a.target, "--max", f"{retry_max(a):g}"] + (["--no-record"] if a.no_record else [])
              + (["--check-answer"] if a.check_answer else []) + (["--check-model", a.check_model] if a.check_model else [])
              + (["--force-context"] if a.force_context else []) + (["--file", path] if path else [])
              + ["--when-idle", str(WHEN_IDLE_RETRY)])
@@ -981,16 +989,19 @@ def retry_command(a: argparse.Namespace, question: str | None) -> str:
 def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, program: str | None,
                  conductor: bool) -> Refused:
     """The busy refusal (contract [ap:547BDB] §4): `‹id› is in the middle of a turn` (or not taking messages now, and
-    why), then its three ways forward: the same command with --when-idle 300 added, ready to run; asking its Conductor
-    to relay (the chained ask; its Conductor decides whether to pause it); reading its history."""
+    why), then its three ways forward: the same command with --when-idle 300 added and its --max raised to at least
+    540 (the wait happens within --max), ready to run, with the real bound stated; asking its Conductor to relay (the
+    chained ask; its Conductor decides whether to pause it); reading its history."""
     sid = busy.sid
     head = f"{sid} is in the middle of a turn" if busy.turn else f"{sid} is not taking messages now ({busy.why})"
     relay = ("   it is its program's Conductor, so no one relays for it: wait (above) or read its history (below)"
              if conductor else
              f"   or ask its Conductor to relay it (the Conductor decides whether to pause {sid}): {OC_ASK} "
-             f"\"{program or '[ap:PROG]'}\" --max 540 --when-idle {WHEN_IDLE_RETRY}, naming {sid} and the question")
+             f"\"{program or '[ap:PROG]'}\" --max {RETRY_MAX} --when-idle {WHEN_IDLE_RETRY}, naming {sid} and the "
+             "question")
     return Refused(head, after=[
-        f"   wait for its turn to end (up to {WHEN_IDLE_RETRY} s), ready to run: {retry_command(a, question)}",
+        f"   wait for its turn to end (up to {WHEN_IDLE_RETRY} s, then the answer, {retry_max(a):g} s in all), ready to "
+        f"run: {retry_command(a, question)}",
         relay,
         f"   or read its history instead: {OC_SH} peek --sid {sid} --index"])
 
@@ -999,7 +1010,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender, never into a turn in progress: a busy target is refused before anything is sent (exit 4, with the same command plus --when-idle 300 ready to run, its Conductor's relay and its history), or waited for with --when-idle; the context guard first; Claude through the only-if-idle Send on a host advertising it (else the client-side gate), OpenCode with delivery queue and its own msg_ id. The window rule: every assistant text from the question to the end of the turn it opened or the next prompt (a notification is a step), labelled by combined; --check-answer's sealed checker may take the answer sooner. Live-copy refusal before send, a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), the ledger entry (opened_turn, whenIdle, check), then the 💬 Q&A written as waiting; whoever collects the answer fills it in. Exit 0/2/4/5, never restore or resend.,
+#   comment=One question sent once with the true sender, never into a turn in progress: a busy target is refused before anything is sent (exit 4, with the same command plus --when-idle 300 and a --max of at least 540 ready to run, its Conductor's relay and its history), or waited for with --when-idle; the context guard first; Claude through the only-if-idle Send on a host advertising it (else the client-side gate), OpenCode with delivery queue and its own msg_ id. The window rule: every assistant text from the question to the end of the turn it opened or the next prompt (a notification is a step), labelled by combined; --check-answer's sealed checker may take the answer sooner. Live-copy refusal before send, a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), the ledger entry (opened_turn, whenIdle, check), then the 💬 Q&A written as waiting; whoever collects the answer fills it in. Exit 0/2/4/5, never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")

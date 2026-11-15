@@ -64,7 +64,12 @@ DAN_ON_ASKING = ('"whatever the worker is in the program that actually has in it
                  'access to that semantic universe? Well, why not ask those things a question? Just ask them. Let them '
                  'take advantage of the context they have to do your work for you for free. It minimizes the tool '
                  'calls."')
-_ASK_CALL = re.compile(r"oc\.sh\S*\s+ask\b|oc_ask\.py")
+# `oc.sh ask` (or oc_ask.py) being run: at the start of a command, after a separator, or after bash, sh or python;
+# the same path in another command's arguments (rg, sed, cat reading the code) asks nothing.
+_ASK_CALL = re.compile(r"(?:^|[\n;&|(]|\b(?:bash|sh|python3?)\s)\s*[\"']?[^\s\"';&|()]*"
+                       r"(?:oc\.sh[\"']?\s+ask\b|oc_ask\.py\b)")
+_SHELL_OPERATOR = re.compile(r"[|&;<>]")   # where an ask's own arguments end: a pipe, redirect, heredoc, next command
+SHELL_TOOLS = {"bash", "shell"}            # a shell call's tool name, lowercased: Claude Code's Bash, OpenCode's shell
 _HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]")
 
 _clock = time.monotonic   # the seat-cap retry's clock and pause, replaced by the tests' fake clock
@@ -157,7 +162,8 @@ def _quoted(target: str) -> str:
 def chained_ask_request(role: str, *, launcher: str, target: str) -> str:
     """Appendix C.2 of the specification: a boom agent's request that the Conductor pause a running agent, ask it and
     resume it, in its own foreground; `role` is "gatherer" or "answering agent". ‹id›, its row and title, why it is
-    best placed and the question are the asking agent's to fill in."""
+    best placed and the question are the asking agent's to fill in. The resume steer carries --force, which C.2's
+    text lacks: after the pause and the ask the agent is idle, and a steer to an idle worker is refused without it."""
     program = _quoted(target)
     return "\n".join([
         f"> I am the boom's {role} for Dan's question about this program; I only read. I would like to ask ‹id› (‹its "
@@ -168,9 +174,9 @@ def chained_ask_request(role: str, *, launcher: str, target: str) -> str:
         "saying *Pause: finish the tool call in hand, then end your turn with one line saying where you stopped; a "
         f"question comes next, then the word to continue*; wait for it, `bash {launcher} seat wait ‹id› --max 540`; "
         f"ask it, `bash {launcher} ask ‹id› --max 540 --check-answer` with the question in a heredoc; resume it with "
-        f"`bash {launcher} steer {program} --sid ‹id› --rules --file -` saying *Continue your task exactly where you "
-        "stopped*, and re-arm your own background wait on it as usual. Then reply here with its answer verbatim, "
-        "labelled as its words, and add anything you know.",
+        f"`bash {launcher} steer {program} --sid ‹id› --rules --force --file -` saying *Continue your task exactly "
+        "where you stopped*, and re-arm your own background wait on it as usual. Then reply here with its answer "
+        "verbatim, labelled as its words, and add anything you know.",
         ">",
         "> If not: say why, and answer what you can yourself.",
         ">",
@@ -320,10 +326,17 @@ def own_input(messages, marker: str, *, last: bool = False) -> str | None:
 
 
 def _is_ask(tool: dict) -> bool:
-    """A Bash call that asks one of the program's agents (`oc.sh ask`), not a --wait-on that collects one."""
+    """A shell call that asks one of the program's agents (`oc.sh ask` being run), on either backend: Claude Code's
+    `Bash` or OpenCode's `shell`. A --wait-on that collects an earlier ask, --help, or a command that only reads
+    oc_ask.py asks nothing; only the ask's own arguments are read for the flags, so a question that mentions either
+    flag in its heredoc still counts."""
     data = tool.get("input")
     command = str(data.get("command") or "") if isinstance(data, dict) else str(data or "")
-    return str(tool.get("name") or "").lower() == "bash" and bool(_ASK_CALL.search(command)) and "--wait-on" not in command
+    call = _ASK_CALL.search(command)
+    if str(tool.get("name") or "").lower() not in SHELL_TOOLS or not call:
+        return False
+    words = _SHELL_OPERATOR.split(command[call.end():].split("\n", 1)[0], 1)[0].split()
+    return not any(word in ("--help", "-h") or word.split("=", 1)[0] == "--wait-on" for word in words)
 
 
 def seat_usage(messages) -> dict:
