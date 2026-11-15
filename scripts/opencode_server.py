@@ -523,7 +523,8 @@ def publish_pty_handoff(record: dict) -> str | None:
 
 
 def running_shell_jobs() -> set[str]:
-    """The ids of the shell jobs the service runs now (its live job list, as oc_strands reads it); empty if unreadable."""
+    """The ids of the background shell jobs the service runs now (its live job list, as oc_strands reads it; a
+    foreground call in a running turn is not listed there); empty if unreadable."""
     try:
         items = oc_get('/api/experimental/job?kind=shell', timeout=15)
     except Exception:  # noqa: BLE001
@@ -532,10 +533,12 @@ def running_shell_jobs() -> set[str]:
 
 
 def report_handoff(before: set[str], wait_s: float = 30) -> None:
-    """After the start: which shells the old server ran does the new one list again (taken over)? Says so in one line;
-    a shell it does not list either finished during the restart or was lost, and the strand sweep notifies any lost."""
+    """After the start: does the new server list again (taken over) the background shell jobs the old one ran? One
+    line; a job it does not list either finished during the restart or was lost, and the strand sweep notifies any
+    lost. Foreground calls in running turns are handed over too, but no job list shows them."""
     if not before:
-        print('PTY handoff: no shell was running at the handoff.', flush=True)
+        print('PTY handoff: no background shell job was running (foreground shell calls are handed over too; no job '
+              'list shows them).', flush=True)
         return
     deadline, seen = time.monotonic() + wait_s, set()
     while True:
@@ -549,12 +552,12 @@ def report_handoff(before: set[str], wait_s: float = 30) -> None:
             break
         time.sleep(1)
     if seen == before:
-        print(f'PTY handoff: the new server took over all {len(before)} running shell(s).', flush=True)
+        print(f'PTY handoff: the new server took over all {len(before)} background shell job(s).', flush=True)
     else:
         missing = ', '.join(sorted(before - seen))
-        print(f'⚠️  PTY handoff: the new server lists {len(seen)} of the {len(before)} shell(s) that were running; not '
-              f'seen again: {missing} (finished during the restart, or lost: the strand sweep notifies any lost).',
-              flush=True)
+        print(f'⚠️  PTY handoff: the new server lists {len(seen)} of the {len(before)} background shell job(s) that '
+              f'were running; not seen again: {missing} (finished during the restart, or lost: the strand sweep '
+              'notifies any lost).', flush=True)
 
 
 def copy_if_changed(src: Path, dst: Path) -> bool:
@@ -765,8 +768,8 @@ def main() -> int:
             handoff, why = None, failed
         print('Warm restart: proxy untouched; interrupted turns resume automatically at boot.', flush=True)
         if handoff:
-            print(f'Warm path: PTY handoff. The new server takes over the process daemon and the {len(handed)} '
-                  'running shell(s) it holds; they keep running.', flush=True)
+            print(f'Warm path: PTY handoff. The new server takes over the process daemon and every shell it runs '
+                  f'({len(handed)} background job(s) among them); they keep running.', flush=True)
         else:
             print(f'Warm path: no PTY handoff ({why}). In-flight shells are cancelled and may need to be redone; the '
                   'strand sweep wakes their idle owners.', flush=True)

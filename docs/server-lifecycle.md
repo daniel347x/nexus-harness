@@ -72,7 +72,8 @@ handoff: the capability is checked, never the version) shells in flight are canc
 before: a long test run may need to be redone, and an **idle** session whose background shell was cancelled is not
 resumed by OpenCode; the strand sweep wakes it ([below](#background-shells-across-reloads-and-restarts)). One line
 says which path ran (`Warm path: PTY handoff.` or `Warm path: no PTY handoff (‹why›)`), and after the start one more
-whether the new server lists every handed shell. The route is experimental upstream and may change without notice:
+whether the new server lists every handed background shell job (no job list shows a foreground call, though it is
+handed over too). The route is experimental upstream and may change without notice:
 `oc_upgrade.sh --check` flags a move (WR-03), and `scripts/oc_warm_handoff_check.py` proves the handoff on a
 throwaway service (`--fallback` for today's path). Resume is not an exactly-once guarantee for outside effects;
 agents inspect what happened before repeating work. A resumed step can lack MCP tools until they reconnect. The

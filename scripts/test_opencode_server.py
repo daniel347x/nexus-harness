@@ -440,7 +440,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(order, [('handoff', 123), 'jobs', 'stop', 'settings', ('publish', record), 'start',
                                  ('report', {'sh_a', 'sh_b'}), 'sweep'])
         self.assertIn('Warm path: PTY handoff.', out.getvalue())
-        self.assertIn('the 2 running shell(s)', out.getvalue())
+        self.assertIn('(2 background job(s) among them)', out.getvalue())
 
     def test_warm_without_a_handoff_takes_todays_path_and_says_why(self):
         self.warm_setup({})
@@ -588,16 +588,18 @@ class HandoffReportTests(unittest.TestCase):
         return out.getvalue()
 
     def test_every_handed_shell_listed_again_is_a_full_takeover(self):
-        self.assertIn('took over all 2 running shell(s)', self.report({'sh_a', 'sh_b'}, ['sh_a', 'sh_b', 'sh_c']))
+        self.assertIn('took over all 2 background shell job(s)', self.report({'sh_a', 'sh_b'}, ['sh_a', 'sh_b', 'sh_c']))
 
     def test_a_shell_not_listed_again_is_named_and_left_to_the_sweep(self):
         out = self.report({'sh_a', 'sh_b'}, ['sh_a'])
-        self.assertIn('lists 1 of the 2 shell(s)', out)
+        self.assertIn('lists 1 of the 2 background shell job(s)', out)
         self.assertIn('not seen again: sh_b', out)
         self.assertIn('strand sweep notifies any lost', out)
 
-    def test_no_running_shell_says_so(self):
-        self.assertIn('no shell was running at the handoff', self.report(set(), []))
+    def test_no_background_job_says_so_and_that_foreground_calls_are_handed_too(self):
+        out = self.report(set(), [])
+        self.assertIn('no background shell job was running', out)
+        self.assertIn('foreground shell calls are handed over too', out)
 
     def test_running_shell_jobs_reads_only_running_shell_jobs(self):
         jobs = [{'id': 'sh_a', 'status': 'running'}, {'id': 'sh_b', 'status': 'completed'}, 'junk', {'status': 'running'}]

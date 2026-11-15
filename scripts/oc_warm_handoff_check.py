@@ -4,6 +4,7 @@ notice still reaches its idle owner. Runs on a throwaway OpenCode service (its o
 homes, its own port and password); the live service, its config, its proxy and its sessions are never touched.
 
     python3 scripts/oc_warm_handoff_check.py              # the handoff path: the shell must survive and notify
+    python3 scripts/oc_warm_handoff_check.py --foreground # a foreground shell in a running turn (a busy worker's test)
     python3 scripts/oc_warm_handoff_check.py --fallback   # today's path (no handoff), for comparison
     OPENCODE_BIN=/path/to/opencode python3 scripts/oc_warm_handoff_check.py   # another binary (an upgrade candidate)
 
@@ -49,7 +50,7 @@ def flat(content) -> str:
 class FakeModel:
     """One OpenAI chat-completions endpoint: the probe turn gets a background shell call, everything else 'ack'."""
 
-    def __init__(self, port: int, command: str):
+    def __init__(self, port: int, command: str, background: bool = True):
         self.requests: list[dict] = []
         self.command = command
         model = self
@@ -69,8 +70,8 @@ class FakeModel:
                 messages = body.get('messages') or []
                 called = any(m.get('role') == 'tool' or m.get('tool_calls') for m in messages)
                 if 'shell' in tools and not called and any(MARKER in flat(m.get('content')) for m in messages):
-                    args = json.dumps({'command': model.command, 'background': True,
-                                       'description': 'handoff probe sleep'})
+                    args = json.dumps({'command': model.command, 'description': 'handoff probe sleep',
+                                       **({'background': True} if background else {'timeout': 600000})})
                     reply = {'role': 'assistant', 'content': None, 'tool_calls': [
                         {'index': 0, 'id': 'call_probe1', 'type': 'function',
                          'function': {'name': 'shell', 'arguments': args}}]}
@@ -139,6 +140,8 @@ def wait_for(what: str, test, timeout: float, step: float = 0.5):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--fallback', action='store_true', help="today's path: restart without a handoff")
+    parser.add_argument('--foreground', action='store_true',
+                        help='a foreground shell in a running turn instead (a test run inside a busy worker)')
     parser.add_argument('--keep', action='store_true', help='keep the throwaway home')
     parser.add_argument('--port', type=int, default=4111)
     parser.add_argument('--model-port', type=int, default=18911)
@@ -172,7 +175,7 @@ def main() -> int:
     if os.environ.get('OPENCODE_BIN'):
         server.BINARY = Path(os.environ['OPENCODE_BIN'])
     binary = str(server.BINARY)
-    fake = FakeModel(args.model_port, command)
+    fake = FakeModel(args.model_port, command, background=not args.foreground)
     ok = False
     try:
         for key, value in (('port', str(args.port)), ('hostname', '127.0.0.1')):
@@ -189,11 +192,14 @@ def main() -> int:
             raise RuntimeError(f'session create: HTTP {code} {session}')
         sid = session['id']
         oc_prompt(sid, MARKER)
-        shell_pid = int(wait_for('the background shell to start', lambda: pidfile.is_file() and
-                                 pidfile.read_text().strip(), 60))
-        wait_for('the session to go idle', lambda: sid not in (oc_get('/api/session/active') or {}), 60)
-        jobs = server.running_shell_jobs()
-        log(f'session {sid} idle; background shell pid {shell_pid} running; running shell jobs {sorted(jobs)}')
+        shell_pid = int(wait_for('the shell to start', lambda: pidfile.is_file() and pidfile.read_text().strip(), 60))
+        if args.foreground:
+            busy = sid in (oc_get('/api/session/active') or {})
+            log(f'session {sid} {"busy" if busy else "NOT busy"} in a foreground shell call (pid {shell_pid})')
+        else:
+            wait_for('the session to go idle', lambda: sid not in (oc_get('/api/session/active') or {}), 60)
+            log(f'session {sid} idle; background shell pid {shell_pid} running')
+        log(f'running shell jobs {sorted(server.running_shell_jobs())}')
 
         # opencode_server.main()'s warm sequence, step for step.
         t0 = time.monotonic()
