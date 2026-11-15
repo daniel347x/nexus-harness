@@ -465,14 +465,15 @@ window.opcHelpContent = {
             ],
             fields: [
               ['The prompt goes in', 'None.'],
-              ['What it shows', 'One line per program active in the window (48 hours, or `--since`), running ones first, as the compact boom lists them. Each running or needs-you program (with `--all`, every one; or each program named) opens into a block: its line; its records line (SkyView, the newest Briefs, its [[policy|settings]], a quick program\'s job and state, its seal); its 📇 Card (Purpose, Result, Owed); the current Conductor\'s five newest messages, and every message of its newest round, with its latest tool call; the previous Conductor\'s closing turn, ending with its handoff message; and up to eight busy sessions, each with its newest line.'],
+              ['What it shows', 'One line per program active in the window (48 hours, or `--since`), running ones first, as the compact boom lists them. Each running or needs-you program (with `--all`, every one; or each program named) opens into a block: its line; its records line (SkyView, the newest Briefs, its [[policy|settings]], a quick program\'s job and state, its seal; `unknown` when the root note is too big to read cheaply); its 📇 Card (Purpose, Result, Owed: three short fields, printed whole, not the root note); the current Conductor\'s five newest messages, and every message of its newest round, with its latest tool call; the previous Conductor\'s closing turn, ending with its handoff message; and up to eight busy sessions, each with its newest line.'],
               ['Where it comes from', 'The sessions\' own histories (OpenCode\'s database, Claude Code\'s transcripts) and live states, the local Card, seal and star stores, History\'s list of programs, and one read of each shown program\'s root note from the Workflowy daemon\'s cache, never a live read.'],
               ['The long answer lives', 'Only in the output. Nothing is written, cached or pushed to the Markdown modal.'],
-              ['What comes back', 'Those blocks, each message cropped to its first and last 350 characters (the handoff message to 700 and 900). No account, and no last-hour appendix: that belongs to the account.'],
-              ['What it costs', 'A few seconds. No tokens, no quota, no agent woken.'],
+              ['What comes back', 'Those blocks, each message cropped to its first and last 350 characters around a `… [middle cropped] …` mark (the handoff message to 700 and 900): about 1,500 to 2,500 tokens a program, however big the program. No account, and no last-hour appendix: that belongs to the account.'],
+              ['What it costs', 'Seconds (measured: 8 to 10, the session reads). No tokens, no quota, no agent woken.'],
               ['The doorbell', 'Nothing to wait for: it returns in seconds.'],
             ],
             fine: [
+              '- `--no-summary` needs `-v` to mean anything: on the compact list it changes nothing, since that never calls a model.',
               '- `--no-summary` wins over every other account option: beside it, a question, `--tools` or `--refresh` starts nothing.',
               '- The boom\'s own agents (the gatherer, the answering agent) may only look this way: a build asked for by one of them is refused.',
               '- `oc.sh view --json -v --no-summary` gives the same view as one JSON object: each program\'s `detail` holds its records line, its Conductors\' messages and latest tool call and its busy sessions, with `summary.status` `disabled`.',
