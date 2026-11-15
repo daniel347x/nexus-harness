@@ -40,12 +40,10 @@ BUDGET_TOKENS = 300_000
 SELECTION_TOKENS = 450_000
 CEILING_TOKENS = 700_000
 MAX_DELTAS = 3
-# A follow-up: the selector sees the newest stored questions with the start of each answer; the
-# related ones it picks are attached verbatim, oldest dropped first past the cap.
+# A follow-up: the combiner sees the newest stored questions (one per distinct words) with their whole answers;
+# the related ones it picks are attached verbatim.
 THREAD_WINDOW = 10
-THREAD_PREVIEW = 1500
-THREAD_CAP_TOKENS = 60_000
-# Tool mode (--tools SIZE): the size is the direct budget D; the gatherer's selection aim is 0.8·D and the
+# Tool mode (every question; --tools SIZE sets its size): the size is the direct budget D; the gatherer's selection aim is 0.8·D and the
 # answering agent's first message never exceeds the ceiling 1.5·D. The answering seat's context target is the
 # ceiling plus about 150K of working room (some 18 lookups), over its window. A cost knob, never part of a key.
 TOOL_SIZES = {"small": 60_000, "medium": 150_000, "large": 250_000}
@@ -201,12 +199,21 @@ def _generation(entry):
     return _number((entry.get("account") or {}).get("at")) or 0
 
 
-def _fallback(entries):
-    """The newest standing (unhinted) account of any build or earlier mode, else the newest of any kind."""
-    standing = {key: entry for key, entry in entries.items()
-                if _usable(entry) and effective_hint(entry.get("hint")) is None}
-    candidates = standing or {key: entry for key, entry in entries.items() if _usable(entry)}
+def _newest(candidates):
     return max(candidates, key=lambda key: (_generation(candidates[key]), key), default=None)
+
+
+def newest_standing(entries):
+    """The key of the newest usable standing (unhinted) account of any build or earlier mode, or None: what a tool
+    question shows while its answer builds when its words have no ordinary answer ([ap:GMOCN3] §2.3)."""
+    return _newest({key: entry for key, entry in entries.items()
+                    if _usable(entry) and effective_hint(entry.get("hint")) is None})
+
+
+def _fallback(entries):
+    """The newest standing (unhinted) account of any build or earlier mode, else the newest of any kind (what the
+    standing account's own request shows while its first build runs)."""
+    return newest_standing(entries) or _newest({key: entry for key, entry in entries.items() if _usable(entry)})
 
 
 # @beacon[
@@ -388,7 +395,7 @@ class Cache:
 #   id=oc-view-cache@choose_action,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure cadence policy: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget, and a question (no base) is always a fresh full build. Age or messages alone never spend a call.,
+#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) is never updated on its own: request consults this for it only when its answer is missing or failed, or on --refresh, and its build is always a fresh full one. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -398,8 +405,10 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     A `probe` action asks the background owner to establish cheap freshness; it
     is not permission to invent a changed result or start a model full build.
     A `delta` here means "an update is due"; the owner measures the packet and
-    plan_build decides whether it really runs as a delta or as a full rebuild
-    (a question has no base account, so its due update is always a full build).
+    plan_build decides whether it really runs as a delta or as a full rebuild.
+    A question is always a tool question: request never asks this about a usable
+    tool answer (only --refresh rebuilds one), so for a question it decides only a
+    missing answer's first build, a failed key's hour, and --refresh.
     """
     now = time.time() if now is None else now
     entry, probe = entry or {}, probe or {}
@@ -469,17 +478,17 @@ def full_owed(base, configuration, now=None):
 #   id=oc-view-cache@plan_build,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it the standing account's due update is a gathered delta on its previous account unless a full is owed, and a question (never given a base) is always a fresh gathered full build. With a tool-mode budget (the size's D) the gatherer always runs and the build is always full: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it.,
+#   comment=Turns a due build into the one actually run from the measured direct prompt. Without a budget (the sealed writer: the standing account only) at or under 300K always a full direct build from the whole packet, over it a gathered delta on its previous account unless a full is owed. With a tool-mode budget (every question: the size's D) the gatherer always runs and the build is always full, never on a base: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it.,
 # ]
 def plan_build(action, *, estimated, base, configuration, changes_estimated=None, now=None, budget=None):
     """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
-    `base` is the standing account's previous account (a question has none: always a full build);
+    `base` is the standing account's previous account;
     `changes_estimated` measures the deterministic changes file since the base's cut.
 
-    `budget` is tool mode's direct budget D (tool_numbers' "budget"; None: the sealed boom, unchanged). The
-    gatherer always runs and names its job: route "direct" with job "outside" at or under D (the answering agent
-    gets the whole packet; the gatherer brings what lies outside it), route "gathered" with job "select" over it.
-    A tool answer is a question, so the build is always full and never on a base."""
+    `budget` is tool mode's direct budget D (tool_numbers' "budget"; every question is a tool question; None: the
+    sealed writer's standing account, unchanged). The gatherer always runs and names its job: route "direct" with
+    job "outside" at or under D (the answering agent gets the whole packet; the gatherer brings what lies outside
+    it), route "gathered" with job "select" over it. A question's build is always full and never on a base."""
     if budget is not None:
         over = estimated is not None and estimated > budget
         route, job = ("gathered", "select") if over else ("direct", "outside")

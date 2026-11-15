@@ -206,8 +206,9 @@ def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("argv,now", [([], True), (["--since", "6h"], True), (["-v"], True), (["[ap:AAAAAA]", "-v"], True),
-                                      (["-v", "--hint", "Question"], True), (["--hint", "Question"], True),
+                                      (["[ap:AAAAAA]", "-v", "--hint", "Question"], True), (["--hint", "Question"], True),
                                       (["[ap:AAAAAA]", "-v", "--hint", "Question", "--no-summary"], True),
+                                      (["-v", "--hint", "Question", "--no-summary"], True),
                                       (["--records"], True), (["--running"], False), (["[ap:AAAAAA]"], False),
                                       (["--recent", "5"], False), (["--verify-programs"], False)])
 def test_routing(monkeypatch, argv, now):
@@ -226,6 +227,28 @@ def test_routing(monkeypatch, argv, now):
     with pytest.raises(SystemExit):
         oc_view.main(argv)
     assert calls == (["now"] if now else ["classic"])
+
+
+@pytest.mark.parametrize("argv", [["-v", "--hint", "Question"], ["-v", "--json", "--hint-file", "-"],
+                                  ["[ap:AAAAAA]", "[ap:BBBBBB]", "-v", "--hint", "Question"],
+                                  ["[ap:AAAAAA]", "[ap:BBBBBB]", "--tools", "--hint", "Question"]])
+def test_a_question_goes_to_one_program_and_with_none_or_several_refuses_in_one_line(monkeypatch, capsys, argv):
+    """[ap:UZA2ED] §4: a question is a tool question about one program; with no program named, or several, it
+    refuses in one line and nothing runs (with no question, -v still shows every program's standing account)."""
+    import io
+    calls = []
+
+    async def fake_now(args):
+        calls.append(args)
+        return 0
+    monkeypatch.setattr(N, "run_now", fake_now)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Question"))
+    with pytest.raises(SystemExit) as raised:
+        oc_view.main(argv)
+    err = capsys.readouterr().err
+    assert raised.value.code == 2 and not calls and err.count("error:") == 1
+    assert err.strip().splitlines()[-1].endswith(
+        "a question goes to one program: name it; with no question, -v shows every program's standing account")
 
 
 @pytest.mark.parametrize("argv", [["--recent", "5", "-v"], ["--running", "--since", "6h"], ["--full"], ["-v", "--detail"]])

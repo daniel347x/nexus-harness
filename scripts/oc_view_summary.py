@@ -6,7 +6,8 @@ full program body; its only model call is a question's follow-up selector
 research, the shared six-call writer stage and publication. ``oc_view_story``
 owns deterministic chronological evidence; ``oc_view_cache`` owns account and
 gathering identities and the hourly policy. The sealed pane writer is imported
-read-only. Its subscription admission runs only when a generation is needed.
+read-only; it writes the standing account only, since every question is answered
+in tool mode (oc_view_answer). Its subscription admission runs only when a generation is needed.
 
 Stored accounts contain model prose only. The last-hour message appendix is
 composed for each response, not stored or fed back as a model conclusion.
@@ -88,6 +89,8 @@ inspected evidence from a record's claim. Cite decisive APs, files or session-me
 there is no citation-per-paragraph quota. Never invent a plan, handle, acceptance or missing fact.
 """
 
+# A question's rules: no longer the sealed writer's (it writes the standing account only), but pasted verbatim with
+# SYSTEM into tool mode's answering brief (oc_view_answer.prepare_answer, [ap:UZA2ED] tweak 1).
 FOCUS_SYSTEM = """
 The final JSON string is Dan's question or focus. Answer it directly; adapt coverage, length and emphasis while
 retaining purpose, material contrary evidence, current obligations and necessary perspective. Even a request for
@@ -136,9 +139,7 @@ def quota_check() -> tuple[str | None, str]:
     return None, line
 
 
-COMBINER_EFFORT = "low"   # a small classification on the writer's model; latency matters more than depth here
-COMBINER_SECONDS = 120
-# Tool mode's combiner reads whole answers on its own model and level (--combiner-model MODEL[:EFFORT]).
+# The follow-up combiner reads whole answers on its own model and level (--combiner-model MODEL[:EFFORT]).
 TOOL_COMBINER_MODEL = "claude-opus-5-5:xhigh"
 EASTERN = ZoneInfo("America/New_York")
 
@@ -180,8 +181,6 @@ the question's first 200 characters, the answer's size and the path of its whole
 the new question follows up on one of them after all, by the bar below, attach it with one manifest line `earlier N`,
 and the answering agent gets its whole answer."""
 
-_PREVIEW = object()  # combine_questions' default: the sealed boom's preview, oc_view_cache.THREAD_PREVIEW characters
-
 
 def _asked(at) -> str:
     try:
@@ -207,33 +206,26 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's one small sealed call on the boom's existing writer: the new question plus the earlier questions with their answer times and, for the sealed boom, the first 1.5K characters of each answer (the writer's model at low effort, 120 s), for tool mode (preview=None) each answer whole (its own model and level, default claude-opus-5-5:xhigh, a limit scaled with the prompt and level by call_limit); it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count, topical overlap never) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
+#   comment=The question combiner's one small sealed call on Max: the new question plus the earlier questions with their answer times and each answer whole, on its own model and level (default claude-opus-5-5:xhigh, --combiner-model), within a limit scaled with the prompt and level by call_limit; it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count, topical overlap never) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
 # ]
-def combine_questions(hint, candidates, model, *, title=None, effort=COMBINER_EFFORT, write=None, preview=_PREVIEW) -> list:
+def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None) -> list:
     """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on.
 
-    By default each answer shows its first THREAD_PREVIEW characters, within COMBINER_SECONDS (the sealed boom).
-    `preview=None` is tool mode's combiner: every answer whole, within a limit that grows with the prompt and the
-    level as the writer's does (call_limit)."""
-    from oc_view_cache import THREAD_PREVIEW
-    preview = THREAD_PREVIEW if preview is _PREVIEW else preview
+    Every answer is shown whole, within a limit that grows with the prompt and the level as the writer's does
+    (call_limit); `model` and `effort` are the combiner's own (combiner_choice)."""
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
     parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
              "recent earlier questions about it, oldest first, each with the time it was answered and "
-             + ("its stored answer, whole" if preview is None else "the start of its stored answer")
-             + "; then his new question.", COMBINER_RULES]
+             "its stored answer, whole; then his new question.", COMBINER_RULES]
     for number, row in enumerate(candidates, 1):
         followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
         answer = str(row["entry"]["account"].get("text") or "")
-        shown = ("\nAnswer:\n" + answer if preview is None else
-                 "\nAnswer begins:\n" + answer[:preview] + (" …" if len(answer) > preview else ""))
         parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
                      + (f" · it followed up on {', '.join(followed)}" if followed else "")
-                     + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + shown)
+                     + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
     parts.append("### New question\n" + json.dumps(hint, ensure_ascii=False))
     prompt = "\n\n".join(parts)
-    limit = call_limit(prompt, effort) if preview is None else COMBINER_SECONDS
-    reply = (write or _writer().write)(COMBINER_SYSTEM, prompt, model, effort, limit=limit)
+    reply = (write or _writer().write)(COMBINER_SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort))
     match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
     try:
         chosen = json.loads(match.group(0))["related"] if match else None
@@ -254,16 +246,15 @@ def _earlier_section(number, question, at, text, *, label="verbatim") -> str:
 #   id=oc-view-summary@thread_block,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The earlier questions a follow-up attaches to its build, each with its stored answer verbatim, oldest first, under THREAD_HEAD; the sealed boom drops the oldest past its 60K cap (the newest always stays), tool mode (tools=True) drops nothing because the route budget counts them; a question no longer stored is recorded as missing.,
+#   comment=The earlier questions a follow-up attaches to its tool-mode build, each with its stored answer verbatim, oldest first, under THREAD_HEAD, never capped (the route budget counts them; past the ceiling C the owner's last step drops the oldest); a question no longer stored is recorded as missing.,
 # ]
-def thread_block(entries, related, cap=None, *, tools=False) -> dict:
+def thread_block(entries, related) -> dict:
     """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
 
-    Past the cap (THREAD_CAP_TOKENS) the oldest are dropped and recorded; the newest always stays. In tool
-    mode (`tools`) nothing is dropped: the route budget counts them. An earlier question no longer stored is
-    recorded as missing. `text` is "" when nothing is attached."""
-    from oc_view_cache import THREAD_CAP_TOKENS, _usable, effective_hint, opus_tokens
-    cap = THREAD_CAP_TOKENS if cap is None else cap
+    Nothing is dropped here: the route budget counts them, and the owner's ceiling (_tool_ceiling) drops the oldest
+    only as its last step. An earlier question no longer stored is recorded as missing. `text` is "" when nothing
+    is attached; `dropped` is always empty here (the ceiling fills it)."""
+    from oc_view_cache import _usable, effective_hint, opus_tokens
     rows, missing = [], []
     for key in related:
         entry = entries.get(key)
@@ -272,18 +263,9 @@ def thread_block(entries, related, cap=None, *, tools=False) -> dict:
                          "text": entry["account"]["text"]})
         else:
             missing.append(key)
-
-    def section(number, row):
-        return _earlier_section(number, row["hint"], row["at"], row["text"])
-
-    sizes = [opus_tokens(section(0, row)) for row in rows]
-    dropped = []
-    while not tools and len(rows) > 1 and sum(sizes) > cap:
-        row, size = rows.pop(0), sizes.pop(0)
-        dropped.append({"key": row["key"], "hint": row["hint"], "at": row["at"], "tokens": size,
-                        "reason": "Dropped (oldest first) to fit the earlier-questions cap"})
-    text = "\n\n".join([THREAD_HEAD, *(section(n, row) for n, row in enumerate(rows, 1))]) if rows else ""
-    return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": dropped,
+    text = "\n\n".join([THREAD_HEAD, *(_earlier_section(n, row["hint"], row["at"], row["text"])
+                                       for n, row in enumerate(rows, 1))]) if rows else ""
+    return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": [],
             "attached": [{"key": row["key"], "hint": row["hint"], "at": row["at"]} for row in rows]}
 
 
@@ -409,13 +391,13 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One sealed account generation with real model effort account time and usage, its time limit growing with the prompt past 200K estimated tokens and with the level at xhigh and max (call_limit); account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
+#   comment=One sealed generation of the standing account (SYSTEM only: a question is answered in tool mode, never here) with real model effort account time and usage, its time limit growing with the prompt past 200K estimated tokens and with the level at xhigh and max (call_limit); account reuse quota admission and the shared six-call stage belong to the common run owner rather than a prompt-hash cache.,
 # ]
-def summarize_one(prompt: str, model: str, effort: str, *, hint=None) -> dict:
-    """Only useful nonempty output can replace a base account; no old prompt-hash entry is promoted."""
-    system = SYSTEM + FOCUS_SYSTEM if hint and hint.strip() else SYSTEM
+def summarize_one(prompt: str, model: str, effort: str) -> dict:
+    """The standing account's one sealed call. Only useful nonempty output can replace a base account; no old
+    prompt-hash entry is promoted."""
     try:
-        answer = _writer().write(system, prompt, model, effort, limit=call_limit(prompt, effort))
+        answer = _writer().write(SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort))
     except Exception as error:
         return summary_result("unavailable", model=model, effort=effort, error=brief(error, 300))
     text = str(answer.get("text") or "").strip()
@@ -586,7 +568,7 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner and one resolved investigator; --tools (the size's numbers) makes each question a tool question, its answering agent, helper agent and gatherer resolved once here (flag, environment twin, default) under the no-Chinese rule, its check and combiner models passed as given; --standalone and --no-chinese (or OC_VIEW_NO_CHINESE) are passed through for the whole call, observe adding a company-facing program's rule; a waiting caller attaches no marker AP.,
+#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner and one resolved investigator; a question is always a tool question (--tools, or its default size when none is given), its answering agent, helper agent and gatherer resolved once here (flag, environment twin, default) under the no-Chinese rule, its check and combiner models passed as given; with no question it is the standing account on the sealed writer, unchanged; --standalone and --no-chinese (or OC_VIEW_NO_CHINESE) are passed through for the whole call, observe adding a company-facing program's rule; a waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
@@ -594,20 +576,22 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up).
 
-    `tools` (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) asks each row's question in tool mode
-    ([ap:GMOCN3] §2.1, §10): the gatherer defaults to its tool-mode agent, and the answering agent
-    (oc_view_answer.answer_agent_choice) and the helper agent (helper_agent_choice) are resolved once here, flag
-    before environment twin before default, no-Chinese aware; `check_model` and `combiner_model` (MODEL:EFFORT,
-    validated by the caller) ride on the run as given. Without `tools` every call is the sealed boom's, unchanged."""
+    A question (a nonblank `hint`) is always asked in tool mode ([ap:GMOCN3] §2.1, §10; [ap:UZA2ED] §4): `tools`
+    (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) sets its size, the default size when absent;
+    the gatherer defaults to its tool-mode agent, and the answering agent (oc_view_answer.answer_agent_choice) and
+    the helper agent (helper_agent_choice) are resolved once here, flag before environment twin before default,
+    no-Chinese aware; `check_model` and `combiner_model` (MODEL:EFFORT, validated by the caller) ride on the run as
+    given. With no question every call is the standing account's on the sealed writer, unchanged."""
+    from oc_view_cache import effective_hint
     from oc_view_run import observe
     from oc_view_research import helper_agent_choice, no_chinese_requested, research_agent_choice
     model, effort = model_choice(model)
     no_chinese = no_chinese_requested(no_chinese)
     extra = {}
-    if tools:
+    if tools or effective_hint(hint) is not None:
         from oc_view_answer import answer_agent_choice
         from oc_view_cache import tool_numbers
-        extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(None if tools is True else tools),
+        extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(tools if tools and tools is not True else None),
                  "answer_agent": answer_agent_choice(answer_agent, no_chinese=no_chinese),
                  "helper_agent": helper_agent_choice(helper_agent, no_chinese=no_chinese),
                  "check_model": check_model, "combiner_model": combiner_model}

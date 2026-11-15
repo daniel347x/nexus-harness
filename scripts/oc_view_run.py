@@ -3,11 +3,12 @@
 
 Foreground requests claim or join a small local receipt. Preparation and the
 sealed writer run here, with a new process session, DEVNULL stdio and no inherited
-descriptors. Under the budget the writer reads the whole packet (direct); over it a
-gatherer selects (gathered): a delta on the standing account's previous account when its
-update is due, while a question is always built fresh. A follow-up question (follow_up,
-in the foreground) carries its earlier questions and their answers, attached verbatim; in tool
-mode its combiner reads whole answers, or past the guard the gatherer chooses (offer_thread).
+descriptors. The sealed writer builds the standing account only: under the budget it reads
+the whole packet (direct); over it a gatherer selects (gathered), a delta on its previous
+account when its update is due. Every question is a tool run (one boom, look or ask:
+[ap:UZA2ED] §4). A follow-up question (follow_up, in the foreground) carries its earlier
+questions and their answers, attached verbatim: the combiner reads whole answers, or past the
+guard the gatherer chooses (offer_thread).
 Tool mode (a run with ``tools``, mode ``tools``; specification [ap:GMOCN3] §3, §7.7) always runs the
 gatherer on its route (direct, job outside, at or under the size's budget D; gathered, job select,
 over it), after the packet with its earlier records and the other-sources index, then one answering
@@ -173,7 +174,7 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh.,
+#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
             json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
@@ -187,9 +188,12 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
     Tool mode (`tools`: the size's tool_numbers; mode "tools"): the run also carries "tools", "answerAgent",
     "helperAgent", "checkModel" and "combinerModel" (each as requested, None for its default), none of them in
     `configuration`. A usable tool answer under `key` is never rebuilt on its own ([ap:UZA2ED] tweak 2): without
-    `refresh` no run is started for it, however old it is and whatever changed (a failed key still waits its hour)."""
-    from oc_view_cache import _usable, choose_action
+    `refresh` no run is started for it, however old it is and whatever changed (a failed key still waits its hour).
+    A question is always a tool run: one without tool mode is a ValueError, never a sealed build."""
+    from oc_view_cache import _usable, choose_action, effective_hint
     now = time.time() if now is None else now
+    if effective_hint(hint) is not None and not (tools or mode == "tools"):
+        raise ValueError("a question is answered in tool mode: request it with tools (observe does)")
     with cache.lock():
         active = _active(cache, key, configuration, no_chinese=no_chinese)
         if active:
@@ -300,22 +304,22 @@ def _packet_metadata(cache):
 #   id=oc-view-run@follow_up,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's entry point, run in the foreground before the key: the program's last ten stored questions (one per distinct words, never these same words) go to one sealed selector call (combine_questions) only when they changed since these words were last matched in this mode; the sealed boom's combiner sees 1.5K previews on the writer's model; tool mode's sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words and mode (threads.json, words|tools in tool mode) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
+#   comment=The question combiner's entry point, run in the foreground before the key (every question is a tool question): the program's last ten stored questions (one per distinct words, never these same words) go to one sealed selector call (combine_questions) only when they changed since these words were last matched; it sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words (threads.json, words|tools) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
 # ]
-def follow_up(cache, hint, *, model, title=None, now=None, combiner=None, tools=None, combiner_model=None):
-    """Which earlier questions this question follows up on: {"candidates", "related", "questions"} or None.
+def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_model=None):
+    """Which earlier questions this question follows up on: the tool decision, or None (no question, or no
+    earlier question with a usable answer).
 
-    The decision is kept per question's words with the candidates it saw (Cache.save_thread), so a
-    re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
-    answered. A selector failure is {"related": [], "error": ...}, never kept: the question stands alone.
-
-    Tool mode (`tools` truthy: True or the run's tool_numbers) keeps its own decision (key `words|tools`), the
-    record the run carries as run["thread"] (contract [ap:547BDB] §6): "offered" (each candidate's n, key,
-    question, at and answer characters; "path" None until offer_thread writes it in the run's scratch),
-    "selected" (the keys attached, also as "related"), "selectedBy" and "bypass", and "block" (None until
-    offer_thread). Within THREAD_GUARD_TOKENS (the candidates' questions and whole answers) the combiner reads
-    whole answers on `combiner_model` (MODEL[:EFFORT], default TOOL_COMBINER_MODEL; the writer's `model` is not
-    used): "selectedBy" "combiner". Past it no call is made: "bypass" True, "selectedBy" "gatherer".
+    The decision is kept per question's words with the candidates it saw (Cache.save_thread, key `words|tools`),
+    so a re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
+    answered. It is the record the run carries as run["thread"] (contract [ap:547BDB] §6): "candidates",
+    "offered" (each candidate's n, key, question, at and answer characters; "path" None until offer_thread
+    writes it in the run's scratch), "selected" (the keys attached, also as "related", with their "questions"),
+    "selectedBy" and "bypass", and "block" (None until offer_thread). Within THREAD_GUARD_TOKENS (the candidates'
+    questions and whole answers) the combiner reads whole answers on `combiner_model` (MODEL[:EFFORT], default
+    TOOL_COMBINER_MODEL): "selectedBy" "combiner". Past it no call is made: "bypass" True, "selectedBy"
+    "gatherer". A selector failure is {"related": [], "error": ..., "tools": True}, never kept: the question
+    stands alone.
     """
     from oc_view_cache import THREAD_GUARD_TOKENS, account_key, earlier_questions, effective_hint, opus_tokens
     hint = effective_hint(hint)
@@ -324,41 +328,35 @@ def follow_up(cache, hint, *, model, title=None, now=None, combiner=None, tools=
     candidates = earlier_questions(cache.entries(), hint)
     if not candidates:
         return None
-    words, seen = account_key(cache.directory.name, hint) + ("|tools" if tools else ""), [row["key"] for row in candidates]
+    words, seen = account_key(cache.directory.name, hint) + "|tools", [row["key"] for row in candidates]
     saved = cache.load_thread(words)
     if saved and saved.get("candidates") == seen and isinstance(saved.get("related"), list):
         return saved
     if combiner is None:
         from oc_view_summary import combine_questions as combiner
-    offer = {}
-    if tools:
-        answers = [row["entry"]["account"]["text"] for row in candidates]
-        offer = {"tools": True, "guardTokens": opus_tokens(sum(len(row["hint"]) + len(text)
-                                                               for row, text in zip(candidates, answers))),
-                 "offered": [{"n": number, "key": row["key"], "question": row["hint"], "at": row["at"],
-                              "characters": len(text), "path": None}
-                             for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
-    if tools and offer["guardTokens"] > THREAD_GUARD_TOKENS:
+    answers = [row["entry"]["account"]["text"] for row in candidates]
+    offer = {"tools": True, "guardTokens": opus_tokens(sum(len(row["hint"]) + len(text)
+                                                           for row, text in zip(candidates, answers))),
+             "offered": [{"n": number, "key": row["key"], "question": row["hint"], "at": row["at"],
+                          "characters": len(text), "path": None}
+                         for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
+    if offer["guardTokens"] > THREAD_GUARD_TOKENS:
         # Too long for one combiner call: the gatherer chooses from all of them, under the same bar.
         decision = {"candidates": seen, "related": [], "questions": [], **offer, "selected": [],
                     "selectedBy": "gatherer", "bypass": True}
     else:
         try:
-            if tools:
-                from oc_view_summary import combiner_choice
-                name, effort = combiner_choice(combiner_model)
+            from oc_view_summary import combiner_choice
+            name, effort = combiner_choice(combiner_model)
             with writer_slot(cache.directory.parent):
-                chosen = set((combiner(hint, candidates, name, title=title, effort=effort, preview=None) if tools else
-                              combiner(hint, candidates, model, title=title)) or [])
+                chosen = set(combiner(hint, candidates, name, title=title, effort=effort) or [])
         except Exception as error:
-            return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300],
-                    **({"tools": True} if tools else {})}
+            return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300], "tools": True}
         related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
         decision = {"candidates": seen, "related": [row["key"] for row in related],
                     "questions": [row["hint"] for row in related]}
-        if tools:
-            decision.update(offer, selected=decision["related"], selectedBy="combiner", bypass=False,
-                            combinerModel=f"{name}:{effort}")
+        decision.update(offer, selected=decision["related"], selectedBy="combiner", bypass=False,
+                        combinerModel=f"{name}:{effort}")
     try:
         cache.save_thread(words, decision, now=now)
     except OSError:
@@ -434,7 +432,7 @@ def _same_words(entries, hint):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account (program x question, a follow-up's key including the earlier questions follow_up matched) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; the no-Chinese rule (--no-chinese or a company-facing program) makes the investigator (and in tool mode the answering agent and the helpers) non-Chinese and rides on the run; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display. Tool mode (tools=, the size's numbers) keys the answer by follow_up's tool decision (follow_up_key: the picks, the bypass's all ten, or the question alone, with the tools marker), runs as mode tools under {mode: tools, policy}, shows a stored tool answer without any rebuild, and while one builds shows the ordinary answer to the same words, else the standing account.,
+#   comment=Serves the requested account (the standing account, or a question's tool answer under a key including the earlier questions follow_up matched) or a labelled stand-in and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; with no question it is the standing account on the sealed writer, its fallback unchanged; every question is a tool question (one boom, look or ask): keyed by follow_up's tool decision (follow_up_key: the picks, the bypass's all ten, or the question alone, with the tools marker), run as mode tools under {mode: tools, policy}, a stored tool answer shown without any rebuild, and while one builds the ordinary answer to the same words, else the standing account, else no stand-in (never another question's answer); a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; the no-Chinese rule (--no-chinese or a company-facing program) makes the investigator, the answering agent and the helpers non-Chinese and rides on the run; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
@@ -448,13 +446,16 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule, which every
     agent choice on the run (the gatherer; in tool mode the answering agent and the helpers) is checked against.
 
-    Tool mode (`tools`: the size's oc_view_cache.tool_numbers, or mode "tools" for the default size): follow_up
-    makes the tool decision (whole answers on `combiner_model`; past the guard the gatherer chooses), the key is
-    follow_up_key's tool key, and the run is mode "tools" with configuration {mode: tools, policy}, carrying
-    `answer_agent`, `helper_agent`, `check_model` and `combiner_model` beside it (request). A stored tool answer
-    is shown and never rebuilt on its own; while one builds, the ordinary answer to the same words is shown,
-    else the standing account. `model` and `effort` (the sealed writer's) play no part in a tool run."""
-    from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint, tool_numbers
+    With no question this is the standing account: the sealed writer's configuration and its fallback, as always.
+    A question is always a tool question (`tools`: the size's oc_view_cache.tool_numbers, the default size when
+    absent; mode "tools" alone means the same): follow_up makes the tool decision (whole answers on
+    `combiner_model`; past the guard the gatherer chooses), the key is follow_up_key's tool key, and the run is
+    mode "tools" with configuration {mode: tools, policy}, carrying `answer_agent`, `helper_agent`, `check_model`
+    and `combiner_model` beside it (request). A stored tool answer is shown and never rebuilt on its own; while
+    one builds, the ordinary answer to the same words is shown, else the standing account, else nothing but the
+    building line, never another question's answer. `model` and `effort` (the sealed writer's) play no part in a
+    tool run."""
+    from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint, newest_standing, tool_numbers
     from oc_view_research import company_facing, research_agent_choice
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
@@ -463,7 +464,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     standalone = bool(standalone) and hint is not None  # without a question the flag does nothing
     cache = cache or Cache(canonical_program(row.handle))
     no_chinese = bool(no_chinese) or company_facing(cache.directory.name, row.handle)
-    tool = bool(tools) or mode == "tools"
+    tool = bool(tools) or mode == "tools" or hint is not None  # a question is a tool question ([ap:UZA2ED] §4)
     mode = "tools" if tool else "summary"
     if tool:
         tools = tools if isinstance(tools, dict) else tool_numbers(None)
@@ -475,8 +476,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
             answer_agent = answer_agent_choice(answer_agent, no_chinese=True)
             helper_agent = helper_agent_choice(helper_agent, no_chinese=True)
     if tool:
-        thread = (follow_up(cache, hint, model=model, title=getattr(row, "title", None), now=now, combiner=combiner,
-                            tools=tools, combiner_model=combiner_model)
+        thread = (follow_up(cache, hint, title=getattr(row, "title", None), now=now, combiner=combiner,
+                            combiner_model=combiner_model)
                   if hint is not None and not standalone else None)
         related = list((thread or {}).get("related") or [])
         key = follow_up_key(cache.directory.name, hint, thread, tools=True)
@@ -484,17 +485,18 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         # A tool decision rides on the run even with nothing picked: its offer (the safety net, the bypass) is the gatherer's.
         carried = thread if thread and not thread.get("error") and (related or thread.get("tools")) else None
     else:
-        thread =(follow_up(cache, hint, model=model, title=getattr(row, "title", None), now=now, combiner=combiner)
-                  if hint is not None and not standalone else None)
-        related = list((thread or {}).get("related") or [])
-        key = account_key(cache.directory.name, hint, thread=related)
+        # The standing account (no question): the sealed writer's own key and configuration.
+        thread, related, carried = None, [], None
+        key = account_key(cache.directory.name, None)
         configuration = {"model": model, "effort": effort, "policy": POLICY}
-        carried = thread if related else None
     requested = cache.load_entry(key)
     displayed_key, displayed = cache.display(key)
     if tool and displayed_key != key:
-        # While the tool answer builds: the ordinary answer to these same words, else the standing account (§2.3).
-        displayed_key, displayed = _same_words(cache.entries(), hint) or (displayed_key, displayed)
+        # While the tool answer builds: the ordinary answer to these same words, else the standing account, else no
+        # stand-in at all (only the building line): never another question's answer (§2.3).
+        entries = cache.entries()
+        stand_in = newest_standing(entries)
+        displayed_key, displayed = _same_words(entries, hint) or ((stand_in, entries[stand_in]) if stand_in else (None, None))
     meta = cache.load_program() or {}
     live = (live_reader or recent_messages)(row, registry=meta.get("registry"), now=now,
                                            since_account=((displayed or {}).get("account") or {}).get("at"))
@@ -528,8 +530,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
             shown = ("the standing account" if displayed.get("hint") is None else "the answer to another question")
             if (displayed.get("configuration") or {}).get("policy") != POLICY:
                 shown = "an earlier boom's " + ("standing account" if displayed.get("hint") is None else "answer to another question")
-            wanted = ("the tool answer to this question" if tool else
-                      "the answer to this question" if hint is not None else "the current standing account")
+            wanted = "the tool answer to this question" if tool else "the current standing account"
             label = f"Showing {shown}; {wanted} is not ready yet."
             notes.append(label)
         result["text"] = (label + "\n\n" if label else "") + account["text"]
@@ -540,8 +541,10 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     else:
         failed = run and run.get("state") == "failed"
         quota = bool(((requested or {}).get("attempt") or {}).get("quotaRefused"))
+        waiting = ("The tool answer to this question is being prepared in the background; there is no standing "
+                   "account to show meanwhile." if tool else "The first account is being prepared in the background.")
         result = summary_result("skipped" if not failed or quota else "unavailable", model=model, effort=effort,
-                                error=(run.get("error") if failed else "The first account is being prepared in the background."))
+                                error=(run.get("error") if failed else waiting))
     if (thread or {}).get("error"):
         notes.append(f"The follow-up selector was unavailable ({thread['error']}); this question is answered on its own.")
     elif related and not own:
@@ -1236,7 +1239,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         # The earlier questions, before the gatherer: every offered one in the scratch with its block, the combiner's
         # picks whole (both agents read them; the route budget counts them).
         thread = offer_thread(cache, run) if isinstance(run.get("thread"), dict) else None
-        picks = thread_block(cache.entries(), thread.get("selected") or [], tools=True)["text"] if thread else ""
+        picks = thread_block(cache.entries(), thread.get("selected") or [])["text"] if thread else ""
         path = scratch / "earlier-questions.md"
         if picks:
             path.write_text(picks, encoding="utf-8", newline="\n")
@@ -1349,15 +1352,15 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One build: metadata probe, the deterministic packet with the changes since the delta base (the standing account only; a question never takes a base), a follow-up's earlier questions and answers attached (thread_block), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when the standing account's update is due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A tool run builds through _tool_generation instead (the packet with its earlier records, the other-sources index, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and shares the publication tail.,
+#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with the changes since the delta base, the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None):
-    """Measure, route and build one account: the whole packet under the budget, a gatherer's selection over it
-    (a delta on the standing account's previous account when one is due; a question is always a fresh full
-    build), a follow-up's earlier questions attached, never a writer prompt over the ceiling. A tool run
-    (run["tools"]) is generated by _tool_generation (`answerer`, `sources`) and published by the same tail."""
-    from oc_view_cache import account_key, choose_action, opus_tokens, plan_build, _usable
+    """Measure, route and build one account. The standing account: the whole packet under the budget, a gatherer's
+    selection over it (a delta on its previous account when one is due), never a writer prompt over the ceiling.
+    A question is a tool run (run["tools"]), generated by _tool_generation (`answerer`, `sources`) and published
+    by the same tail; a question never reaches the sealed writer."""
+    from oc_view_cache import account_key, choose_action, effective_hint, opus_tokens, plan_build, _usable
     scratch = Path(run["scratch"])
     tool = isinstance(run.get("tools"), dict)
     if run.get("state") == "summarizing" and not load_json(scratch / "generation.json") and not tool:
@@ -1369,23 +1372,8 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
     while True:
         previous = cache.load_entry(run["key"]) or {}
         # Only the standing account builds on a base (its own previous account). A question never
-        # does: it is always a fresh build from the program's records.
+        # does: it is always a fresh tool build from the program's records.
         base = previous if run["key"] == standing_key else {}
-        thread, path = None, scratch / "earlier-questions.md"
-        if tool:
-            pass  # tool mode offers and attaches its earlier questions itself (_tool_generation), whole
-        elif run.get("threadRecord") is not None:
-            # This cycle's block is already written (an owner restart): the gatherer may be reading it.
-            thread = {**run["threadRecord"], "text": path.read_text(encoding="utf-8") if run.get("threadFile") else ""}
-        elif (run.get("thread") or {}).get("related"):
-            # A follow-up: the earlier questions it was matched to, with their stored answers, verbatim.
-            from oc_view_summary import thread_block
-            thread = thread_block(cache.entries(), run["thread"]["related"])
-            if thread["text"]:
-                path.write_text(thread["text"], encoding="utf-8", newline="\n")
-            _save_run(cache, run, threadFile=str(path) if thread["text"] else None,
-                      threadRecord={k: v for k, v in thread.items() if k != "text"})
-        extra = {"thread": thread["text"]} if thread and thread["text"] else {}
         recovered = load_json(scratch / "generation.json")
         if recovered and recovered.get("account", {}).get("text"):
             account, bundle = recovered["account"], recovered["bundle"]
@@ -1397,6 +1385,11 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             if generated is None:
                 return run  # refused before anything ran (the Max quota), recorded like the sealed writer's refusal
             account, bundle, packet = generated
+        elif effective_hint(run.get("hint")) is not None:
+            # A sealed question receipt left from before every question became a tool question ([ap:UZA2ED] §4):
+            # an answer it already generated was published above; a new one is never generated on the sealed writer.
+            raise RuntimeError("A question is answered in tool mode now; this sealed question build was not started. "
+                               "Ask it again: the same command makes it a tool question.")
         else:
             _save_run(cache, run, state="gathering")
             row = _row(run["row"])
@@ -1438,9 +1431,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                         return _no_generation(cache, run, scratch, action.get("reason") or
                                               "No eligible new program records; the known account was reused.", clock)
                     _save_run(cache, run, kind=action["kind"], regather=action.get("regather", False), reason=action.get("reason"))
-                # Measure the direct route (the whole packet, any earlier questions attached, the question) and route by size.
+                # Measure the direct route (the whole packet) and route by size.
                 direct = prompt_builder(packet, card=run["row"].get("card"), prior=None, current=current,
-                                        hint=run.get("hint"), now=clock(), state=run["row"].get("state"), **extra)
+                                        hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
                 changes = packet.get("changes")
                 plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
                                   estimated=opus_tokens(direct), base=base, configuration=run["configuration"],
@@ -1509,7 +1502,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
 
             def build(source, material):
                 return prompt_builder(source, card=run["row"].get("card"), prior=prior, current=material,
-                                      hint=run.get("hint"), now=clock(), state=run["row"].get("state"), **extra)
+                                      hint=run.get("hint"), now=clock(), state=run["row"].get("state"))
 
             prompt, bundle, current = await _within_ceiling(cache, run, bundle, current, build, trim=trim, wf=wf)
             if run["route"] == "gathered":
@@ -1523,7 +1516,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                       estimatedTokens=opus_tokens(prompt))
             def call():
                 with writer_slot(cache.directory.parent):
-                    return writer(prompt, run["configuration"]["model"], run["configuration"]["effort"], hint=run.get("hint"))
+                    return writer(prompt, run["configuration"]["model"], run["configuration"]["effort"])
             account = await asyncio.to_thread(call)
             if account.get("status") != "ready" or not str(account.get("text") or "").strip():
                 raise RuntimeError(account.get("error") or "The account writer returned no useful text.")
@@ -1620,7 +1613,7 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
     as `view_run --measure` composes it for the gatherer and the owner after it: {"bundle", "thread", "gathered",
     "chosen", "threadRecord"} for build_prompt(bundle, …, thread=, gathered=). Direct: the whole packet; gathered:
     the packet's frame with the gatherer's packet selection in place of its history, as the sealed gathered route
-    has it. The thread is every chosen earlier question whole (earlier_keys, thread_block in tool mode); `chosen`
+    has it. The thread is every chosen earlier question whole (earlier_keys, thread_block); `chosen`
     (the owner's ceiling, past its other steps) replaces that choice with the keys still attached."""
     from oc_view_summary import thread_block
     whole = {key: value for key, value in (packet or {}).items() if key != "changes"}
@@ -1632,7 +1625,7 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
     else:
         bundle = whole
     chosen = earlier_keys(run.get("thread"), rendered.get("earlier")) if chosen is None else list(chosen)
-    thread = thread_block(cache.entries(), chosen, tools=True) if chosen else {"text": ""}
+    thread = thread_block(cache.entries(), chosen) if chosen else {"text": ""}
     return {"bundle": bundle, "thread": thread["text"], "gathered": rendered.get("outsideText") or "",
             "chosen": chosen, "threadRecord": {key: value for key, value in thread.items() if key != "text"}}
 

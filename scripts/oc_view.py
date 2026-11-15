@@ -36,24 +36,23 @@ Usage:
                                                 #   standing account (one verbose boom: under ~300K tokens the writer
                                                 #   reads the whole program; over it a gatherer selects; deltas keep
                                                 #   big programs cheap; no writer prompt ever exceeds 700K)
-    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # an account answering a question (its own cache key,
-                                                #   always built fresh); a follow-up ("following up on that …") gets
-                                                #   the earlier questions it refers to attached with their answers
-    oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'  # agents: the question on stdin (quoted heredoc),
-    What needs my decision?                     #   one call returns the finished account; exit 2 prints one
-    EOF                                         #   --wait-on line to run again (never resend the question); a
-                                                #   Manager runs every -v, --tools, --find or --wait boom in the
-                                                #   background (its own foreground wait stops at 30 s); a fork boom
-                                                #   may wait in its own foreground (--wait 540)
-    oc.sh view "[ap:PROG]" -v --tools --hint-file - --wait 3000 <<'EOF'  # tool mode (implies -v): the question
-    Why did unit 3 change its approach, and what does the code do now?  #   answered by agents with tools, about
-    EOF                                         #   15-35 minutes: a gatherer (--research-agent, default
-                                                #   quick-grok47sub-xhigh) always first, then one answering agent
-                                                #   (--answer-agent, default quick-opus55-xhigh) that may look things
-                                                #   up and ask the program's own agents; --tools SIZE: small 60K,
-                                                #   medium 150K, large 250K (the default) or 30K-300K; one program, a
-                                                #   question; --helper-agent, --combiner-model, --check-model; a stored
-                                                #   tool answer is never rebuilt on its own (--refresh asks again)
+    oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'  # a question about one program, on stdin (quoted
+    Why did unit 3 change its approach, and what does the code do now?  #   heredoc): every question is answered in
+    EOF                                         #   tool mode by agents with tools, about 15 minutes (more with
+                                                #   asks): a gatherer (--research-agent, default quick-grok47sub-xhigh)
+                                                #   always first, then one answering agent (--answer-agent, default
+                                                #   quick-opus55-xhigh) that may look things up and ask the program's
+                                                #   own agents; one call returns the finished answer, exit 2 prints one
+                                                #   --wait-on line to run again (never resend the question); a Manager
+                                                #   runs every -v, question, --find or --wait boom in the background
+                                                #   (its own foreground wait stops at 30 s); a fork boom may wait in its
+                                                #   own foreground (--wait 540); a follow-up ("following up on that …")
+                                                #   gets the earlier questions it refers to attached with their answers
+    oc.sh view "[ap:PROG]" -v --tools medium --hint-file - --wait 3000 <<'EOF'  # --tools SIZE (implies -v) sets the
+    What does the code do now?                  #   question's size: small 60K, medium 150K, large 250K (the
+    EOF                                         #   default) or 30K-300K; one program, a question; --helper-agent,
+                                                #   --combiner-model, --check-model; a stored answer is never
+                                                #   rebuilt on its own (--refresh asks again)
     oc.sh view "[ap:PROG]" -v --standalone --hint-file - --wait 540   # an agent's question, kept out of Dan's
                                                 #   follow-up thread: no selector call, never an earlier question
     oc.sh view --wait-on RUN --wait 540         # keep waiting on that build, then show its account
@@ -114,26 +113,28 @@ Running/recent share lean headers and session rows; recent shows active sessions
     Default running makes no Workflowy call.
 
 NOW summaries display the known account (program x question; the empty question is the standing account, the
-fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. It
-measures the whole program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of
-it with the question; over it a Grok gatherer selects the evidence (about 450K tokens, the consolidators' FINALs
-first). A question is always a fresh full build. Only the
-standing account's due update over 300K is a delta (its previous account plus what the gatherer selects from the
-deterministic changes since it); a full rebuild follows a cold key, three deltas, 24 hours, a purpose or policy change,
---refresh, or changes over the budget. A question first passes one small sealed call that picks, from the program's
-last 10 stored questions, those it follows up on; they are attached verbatim with their answers (about 60K tokens at
-most, oldest dropped first) and join its cache key; a --standalone question skips that call and is never offered to
-it. Questions unused for 7 days are swept, so a follow-up sees only that week's. No writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including
-cold keys; --refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
+fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. One
+boom, look or ask: with no question, -v shows the standing account, written by the sealed writer from the program's
+records alone and kept current; a question goes to tool mode (below). The standing account's build measures the whole
+program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of it; over it a Grok
+gatherer selects the evidence (about 450K tokens, the consolidators' FINALs first). Its due update over 300K is a
+delta (its previous account plus what the gatherer selects from the deterministic changes since it); a full rebuild
+follows a cold key, three deltas, 24 hours, a purpose or policy change, --refresh, or changes over the budget. No
+writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including cold keys;
+--refresh deliberately regathers and retries immediately. --no-summary disables all requested work.
 
---tools [SIZE] (tool mode, specification [ap:GMOCN3]) answers one question about one named program with agents that
-use tools instead of the sealed writer: the gatherer always runs (the whole packet goes to the answering agent at or
-under the size's budget D, and the gatherer brings what lies outside it; over D it also selects), then one fresh
-answering agent reads that material, may look further and ask the program's own agents, and answers. Its answer has
-its own key (the question plus the "tools" marker), is shown at once when stored and never rebuilt on its own;
---refresh asks again. The agents and models: --research-agent, --answer-agent, --helper-agent, --combiner-model,
---check-model, each beating its OC_VIEW_* twin. A boom seat itself (the answering agent, the gatherer) only looks:
-any summary build it asks for is refused.
+Every question (--hint, --hint-file; tool mode, specification [ap:GMOCN3]; --tools [SIZE] sets its size) asks one
+named program, with agents that use tools: the gatherer always runs (the whole packet goes to the answering agent at
+or under the size's budget D, and the gatherer brings what lies outside it; over D it also selects), then one fresh
+answering agent reads that material, may look further and ask the program's own agents, and answers. A question
+with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
+first passes one small sealed call that picks, from the program's last 10 stored questions, those it follows up on,
+reading their whole answers; they are attached verbatim with their answers and join its cache key; a --standalone
+question skips that call and is never offered to it. Its answer has its own key (the question plus the "tools"
+marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. Questions unused for 7 days
+are swept, so a follow-up sees only that week's. The agents and models: --research-agent, --answer-agent,
+--helper-agent, --combiner-model, --check-model, each beating its OC_VIEW_* twin. A boom seat itself (the answering
+agent, the gatherer) only looks: any summary build it asks for is refused.
 
 Options:
     --running        server-wide active sessions (also the bare-command default); no histories or modal
@@ -1672,7 +1673,7 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Routes existing selectors plus the one verbose boom: one hint normalization for --hint / --hint-file PATH / --hint-file -, --standalone (an agent's question kept out of Dan's follow-up thread), --tools [SIZE] (tool mode, implying -v: a gatherer then one answering agent with tools; SIZE by tool_numbers, a handle after the flag an invalid size; one named program and a question, else one-line refusals; --summary-model refused beside it; --no-summary wins, nothing runs) with its overrides --answer-agent, --research-agent (the gatherer in both modes), --helper-agent, --combiner-model and --check-model (Claude ids only; each flag beats its OC_VIEW_* twin, and the run records what was used), --no-chinese, --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag, no-Chinese rule, size and overrides, never resent); --research is gone, an ordinary argparse error; a boom seat (launch stamp oc_view.answer or oc_view.research) never starts a summary build, -v --no-summary still allowed; --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
+#   comment=Routes existing selectors plus the one verbose boom, look or ask: with no question -v is the standing account (the sealed writer, --summary-model); one hint normalization for --hint / --hint-file PATH / --hint-file -, and a nonblank question on the verbose path is always a tool question (--tools implied at its default size; --tools [SIZE], implying -v, sets it: a gatherer then one answering agent with tools; SIZE by tool_numbers, a handle after the flag an invalid size), --json -v included; one-line refusals: --tools with no question, a question with no program or several (a question goes to one program), --summary-model beside a question (it names the standing account's writer); --no-summary wins, nothing runs; --standalone (an agent's question kept out of Dan's follow-up thread); the overrides --answer-agent, --research-agent (the gatherer in both modes), --helper-agent, --combiner-model and --check-model (Claude ids only; each flag beats its OC_VIEW_* twin, and the run records what was used), --no-chinese, --refresh, and --wait / --wait-on (a build receipt's program, question, standalone flag, no-Chinese rule, size and overrides, never resent); --research is gone, an ordinary argparse error; a boom seat (launch stamp oc_view.answer or oc_view.research) never starts a summary build, -v --no-summary still allowed; --find QUESTION (or --wait-on find-…) goes to the program search (route_find); named plain JSON retains its existing refusal.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route old modes and additive instant account and tool-mode options without changing classic selectors."""
@@ -1696,36 +1697,36 @@ def main(argv: list[str] | None = None) -> None:
     sizes = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"
                       for name, tokens in TOOL_SIZES.items())
     ap.add_argument("--tools", metavar="SIZE", nargs="?", type=_tool_size, const=tool_numbers(None), default=None,
-                    help="tool mode, implying -v: the question is answered by agents that use tools, about 15-35 "
-                         "minutes, so run it in the background: a gatherer always runs first (it may ask the "
-                         "program's own agents), then one fresh answering agent that may look things up and ask "
-                         f"too. SIZE is {sizes}, or a token count from {TOOL_MIN_TOKENS // 1000}K to "
-                         f"{TOOL_MAX_TOKENS // 1000}K (180K, 180k or 180000): the direct budget D (at or under it "
-                         "the answering agent reads the program's whole packet; over it the gatherer selects, aiming "
-                         "at 0.8 D), the answering agent's first message never over 1.5 D; a cost knob, never part of "
-                         "the question's identity. Needs exactly one named program, given before the flag, and a "
-                         "question (--hint, --hint-file PATH or --hint-file -); not with --summary-model. A stored "
-                         "tool answer is shown at once whatever its size and never rebuilt on its own: --refresh asks "
-                         "again. --no-summary wins: nothing runs")
+                    help="the size of a question's tool mode, implying -v (every question is answered in tool mode, "
+                         "this flag or not: by agents that use tools, about 15 minutes, so run it in the background: "
+                         "a gatherer always runs first (it may ask the program's own agents), then one fresh "
+                         f"answering agent that may look things up and ask too). SIZE is {sizes}, or a token count "
+                         f"from {TOOL_MIN_TOKENS // 1000}K to {TOOL_MAX_TOKENS // 1000}K (180K, 180k or 180000): the "
+                         "direct budget D (at or under it the answering agent reads the program's whole packet; over "
+                         "it the gatherer selects, aiming at 0.8 D), the answering agent's first message never over "
+                         "1.5 D; a cost knob, never part of the question's identity. Needs exactly one named program, "
+                         "given before the flag, and a question (--hint, --hint-file PATH or --hint-file -); not with "
+                         "--summary-model. A stored tool answer is shown at once whatever its size and never rebuilt "
+                         "on its own: --refresh asks again. --no-summary wins: nothing runs")
     ap.add_argument("--answer-agent", metavar="AGENT", default=None,
-                    help="--tools: the answering agent, any registered quick agent (default: OC_VIEW_ANSWER_AGENT, "
-                         "else quick-opus55-xhigh); an unknown name warns and uses the default")
+                    help="a question (tool mode): the answering agent, any registered quick agent (default: "
+                         "OC_VIEW_ANSWER_AGENT, else quick-opus55-xhigh); an unknown name warns and uses the default")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
-                    help="the gatherer, in both modes: builds over the budget, and every --tools build (default: "
-                         "OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-xhigh with --tools, quick-grok47sub-high "
-                         "without); an unknown name warns and uses the default")
+                    help="the gatherer, in both modes: standing-account builds over the budget, and every question "
+                         "(default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-xhigh for a question, "
+                         "quick-grok47sub-high for the standing account); an unknown name warns and uses the default")
     ap.add_argument("--helper-agent", metavar="AGENT", default=None,
-                    help="--tools: the agent for the legwork helpers the gatherer may start (default: "
+                    help="a question (tool mode): the agent for the legwork helpers the gatherer may start (default: "
                          "OC_VIEW_HELPER_AGENT, else quick-ds41go-flash); an unknown name warns and uses the default; "
                          "under the no-Chinese rule always quick-haiku55-high")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
-                    help="--tools: the follow-up combiner, one sealed call on Max that picks the earlier questions a "
-                         "question follows up on: a Claude model id with an optional level (default: "
-                         f"OC_VIEW_COMBINER_MODEL, else {TOOL_COMBINER_MODEL}; an unsuffixed model takes xhigh); "
-                         "anything else refuses")
+                    help="a question (tool mode): the follow-up combiner, one sealed call on Max that picks the "
+                         "earlier questions a question follows up on: a Claude model id with an optional level "
+                         f"(default: OC_VIEW_COMBINER_MODEL, else {TOOL_COMBINER_MODEL}; an unsuffixed model takes "
+                         "xhigh); anything else refuses")
     ap.add_argument("--check-model", metavar="MODEL[:EFFORT]", type=_check_model, default=None,
-                    help="--tools: the answer checker the agents' oc.sh ask calls name (their --check-model): a "
-                         "Claude model id with an optional level (default: OC_VIEW_CHECK_MODEL, else "
+                    help="a question (tool mode): the answer checker the agents' oc.sh ask calls name (their "
+                         "--check-model): a Claude model id with an optional level (default: OC_VIEW_CHECK_MODEL, else "
                          "claude-haiku-5-5:xhigh; an unsuffixed model takes xhigh); anything else refuses")
     ap.add_argument("--no-chinese", action="store_true",
                     help="no Chinese-provider model anywhere in the build (also OC_VIEW_NO_CHINESE=1; automatic for "
@@ -1738,8 +1739,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
                     help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
-                    help=f"-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL}); not with "
-                         "--tools, which never calls the sealed writer (the combiner has --combiner-model)")
+                    help=f"-v: the standing account's writer (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL}); "
+                         "not with a question, which never calls it (the combiner has --combiner-model)")
     ap.add_argument("--find", metavar="QUESTION", default=None,
                     help="find a program (full or quick; live, trimmed or archived) from Dan's description: zero, one or "
                          "a few matches, each a NOW-like row with the commands to look closer; '-' reads the question "
@@ -1752,7 +1753,7 @@ def main(argv: list[str] | None = None) -> None:
                          "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
     hints = ap.add_mutually_exclusive_group()
     hints.add_argument("--hint", metavar="TEXT", default=None,
-                       help="a question (or focus) for the account: one cached account per program x question, always a fresh build; a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v and --tools; no effect without a summary")
+                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, never rebuilt on its own (--refresh asks again); a follow-up attaches the earlier questions it refers to (and their keys join its own); also --json -v; no effect without a summary")
     hints.add_argument("--hint-file", metavar="PATH",
                        help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--standalone", action="store_true",
@@ -1790,8 +1791,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.epilog = ("Accounts publish locally; JSON callers poll the same request, text callers pass --wait (or rerun). Without --wait a text build "
                  "may leave a marker AP for seat wait --socket. Failed/quota-refused keys wait one hour "
                  "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account. "
-                 "A tool answer (--tools) names its answering agent and its gatherer; while it builds, the ordinary answer to the same words, "
-                 "else the standing account, is shown, labelled.")
+                 "A question's answer (tool mode) names its answering agent and its gatherer; while it builds, an older ordinary answer to the same words, "
+                 "else the standing account, is shown, labelled (nothing when neither exists).")
     # --research is gone ([ap:GMOCN3] §12), an ordinary argparse error: argparse would otherwise read it as an
     # abbreviation of --research-agent and take the next argument (often the program) as an agent name.
     if any(arg == "--research" for arg in argv):
@@ -1840,20 +1841,26 @@ def main(argv: list[str] | None = None) -> None:
             args.check_model, args.combiner_model = runs[0].get("checkModel"), runs[0].get("combinerModel")
         args.wait = 540 if args.wait is None else args.wait
         args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
+    from oc_view_cache import effective_hint
+    question = effective_hint(args.hint) is not None
+    if question and args.verbose and args.summary and not args.wait_on and args.tools is None:
+        # One boom, look or ask ([ap:UZA2ED] §4): a question is a tool question, at the default size unless --tools
+        # sets one (the receipt decides on --wait-on).
+        args.tools = tool_numbers(None)
     overrides = [flag for flag, given in (("--answer-agent", args.answer_agent), ("--helper-agent", args.helper_agent),
                                           ("--combiner-model", args.combiner_model),
                                           ("--check-model", args.check_model)) if given is not None]
     if overrides and args.tools is None:
-        ap.error(f"{overrides[0]} belongs to --tools")
+        ap.error(f"{overrides[0]} belongs to a question (tool mode)")
     if args.tools is not None and args.summary and not args.wait_on:
-        # [ap:GMOCN3] §2.1: one named program and a question; the sealed writer's model has no place here.
-        from oc_view_cache import effective_hint
-        if effective_hint(args.hint) is None:
+        # [ap:GMOCN3] §2.1: one named program and a question; the standing account's writer has no place here.
+        if not question:
             ap.error("--tools answers a question: the standing account needs no tools")
         if len(args.program) != 1:
-            ap.error("--tools answers one program at a time")
+            ap.error("a question goes to one program: name it; with no question, -v shows every program's standing account")
         if args.summary_model is not None:
-            ap.error("--summary-model names the sealed writer, which --tools never calls: the combiner has --combiner-model")
+            ap.error("--summary-model names the standing account's writer, which a question never calls: the combiner "
+                     "has --combiner-model")
         from oc_ask import CHECK_MODEL
         # Each sealed call's model: the flag, else its OC_VIEW_* twin, else the default; the run records what was used.
         args.combiner_model = _sealed_model(ap, args.combiner_model, "OC_VIEW_COMBINER_MODEL", _combiner_model,

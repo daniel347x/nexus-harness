@@ -49,7 +49,7 @@ def world(monkeypatch, tmp_path):
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
                            cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
                            completed_accounts={}, summary_notes=[], summary_status=None, observations=[],
-                           tool_observations=[], history={}, roots={}, history_note=None)
+                           tool_observations=[], tool_prompts=[], history={}, roots={}, history_note=None)
 
     def db(where, params):
         data.reads.append((where, params))
@@ -87,7 +87,14 @@ def world(monkeypatch, tmp_path):
             return {**data.completed_accounts[key], "cached": True, "notes": data.summary_notes}
         prompt = S.build_prompt({"handle": row.handle, "title": row.title, "text": "Fixture source evidence", "coverage": {}},
                                 card=row.card, hint=hint, now=N.time.time())
-        result = S.summarize_one(prompt, model, effort, hint=hint)
+        if mode == "tools":
+            # A question is a tool question ([ap:UZA2ED] §4): its answering agent is faked; the sealed writer never sees it.
+            data.tool_prompts.append(prompt)
+            result = {"status": "ready", "error": None, "text": "FOR: Fixture tool answer.", "at": N.time.time(),
+                      "cached": False, "model": "claude-opus-5-5", "effort": "xhigh", "seconds": 60,
+                      "usage": {"input_tokens": 20, "output_tokens": 7}, "mode": "tools"}
+        else:
+            result = S.summarize_one(prompt, model, effort)
         data.completed_accounts[key] = result
         return {**result, "notes": data.summary_notes}
 
@@ -447,12 +454,14 @@ def test_summary_snapshot_age_and_messages_do_not_rewrite_cached_account(world, 
 
 
 @pytest.mark.parametrize("machine", [False, True])
-@pytest.mark.parametrize("programs", [[], ["AAAAAA"]])
 @pytest.mark.parametrize("source", ["inline", "file", "stdin"])
-def test_hint_production_route_focuses_only_the_summary_without_changing_v1(world, capsys, monkeypatch, tmp_path,
-                                                                          machine, programs, source):
+def test_a_question_is_a_tool_question_at_the_default_size_without_changing_v1(world, capsys, monkeypatch, tmp_path,
+                                                                             machine, source):
+    """[ap:UZA2ED] §4, one boom, look or ask: `-v --hint` (or --hint-file) without --tools answers in tool mode at the
+    default size, --json -v included (the App's future question box needs only `hint`); the sealed writer never
+    sees a question, and the frozen v1 envelope is unchanged."""
     populated(world)
-    hint = "What needs my decision?"
+    hint = "Why did unit 3 change its approach?"
     if source == "inline":
         focus = ["--hint", hint]
     elif source == "file":
@@ -462,15 +471,15 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
     else:
         monkeypatch.setattr(sys, "stdin", io.StringIO(hint + "\n\n"))
         focus = ["--hint-file", "-"]
-    argv = (["--json"] if machine else []) + ["-v", *programs, *focus]
+    argv = (["--json"] if machine else []) + ["-v", "AAAAAA", *focus]
     with pytest.raises(SystemExit) as raised:
         V.main(argv)
     output = capsys.readouterr()
-    assert raised.value.code == 0 and len(world.writer_calls) == (1 if programs else 2)
-    for system, prompt, model, effort, limit in world.writer_calls:
-        assert system == S.SYSTEM + S.FOCUS_SYSTEM
-        assert '## Dan\'s summary focus (JSON string)\n"What needs my decision?"' in prompt
-        assert model == "claude-opus-5-5" and effort == "high" and limit == 180
+    assert raised.value.code == 0 and not world.writer_calls
+    assert [(x[0], x[1], x[2]) for x in world.observations] == [("[ap:AAAAAA]", hint, "tools")]
+    assert world.tool_observations[0]["tools"] == C.tool_numbers(None) == C.tool_numbers("large")
+    assert {name: world.tool_observations[0][name] for name in TOOL_DEFAULTS} == TOOL_DEFAULTS
+    assert '## Dan\'s summary focus (JSON string)\n"Why did unit 3 change its approach?"' in world.tool_prompts[0]
     if machine:
         wire = json.loads(output.out)
         assert wire["schemaVersion"] == 1 and output.out.count("\n") == 1
@@ -479,7 +488,20 @@ def test_hint_production_route_focuses_only_the_summary_without_changing_v1(worl
                 assert {"status", "text", "at", "cached", "model", "effort", "seconds", "usage", "error"} <= set(entry["detail"]["summary"])
                 assert entry["detail"]["summary"]["status"] == "ready"
     else:
-        assert "FOR: Fixture purpose." in output.out and "🧭 Summary" in output.out
+        assert "FOR: Fixture tool answer." in output.out
+
+
+def test_a_question_without_tools_takes_its_overrides_and_the_standing_account_keeps_the_sealed_writer(world, capsys):
+    populated(world)
+    code, _err, seen, _wire = tool_view(world, capsys, "-v", "AAAAAA", "--hint", TOOL_Q, "--answer-agent",
+                                        "quick-opus55-max", "--check-model", "claude-haiku-5-5:max")
+    assert code == 0 and seen["tools"] == C.tool_numbers(None) and not world.writer_calls
+    assert (seen["answer_agent"], seen["check_model"]) == ("quick-opus55-max", "claude-haiku-5-5:max")
+    # With no question, -v is the standing account on the sealed writer, exactly as before.
+    code, _err, seen, wire = tool_view(world, capsys, "-v", "AAAAAA", "--summary-model", "claude-opus-5-5:medium")
+    assert code == 0 and seen is None and world.observations[-1][1:3] == (None, "summary")
+    assert [(call[2], call[3]) for call in world.writer_calls] == [("claude-opus-5-5", "medium")]
+    assert world.writer_calls[0][0] == S.SYSTEM and wire["entries"][0]["detail"]["summary"]["effort"] == "medium"
 
 
 @pytest.mark.parametrize("source", ["file", "stdin"])
@@ -506,13 +528,16 @@ def test_file_and_stdin_hints_reuse_the_inline_prompt_and_cache(world, capsys, m
         summaries.append(json.loads(capsys.readouterr().out)["entries"][0]["detail"]["summary"])
     first, cached = summaries
     assert not first["cached"] and cached == {**first, "cached": True}
-    assert len(world.writer_calls) == 1 and len(world.completed_accounts) == 1
-    system, prompt, *_ = world.writer_calls[0]
-    assert system == (S.SYSTEM + S.FOCUS_SYSTEM if expected.strip() else S.SYSTEM)
-    if expected.strip():
+    assert len(world.completed_accounts) == 1
+    if expected.strip():  # a question: one tool question, whichever way its words arrived; never the sealed writer
+        assert not world.writer_calls and len(world.tool_prompts) == 1
+        assert {x[2] for x in world.observations} == {"tools"}
+        prompt = world.tool_prompts[0]
         assert json.loads(prompt.rsplit("\n\n## Dan's summary focus (JSON string)\n", 1)[1]) == expected
-    else:
-        assert "## Dan's summary focus" not in prompt
+    else:  # blank is no question: the standing account, on the sealed writer
+        assert len(world.writer_calls) == 1 and not world.tool_prompts
+        system, prompt, *_ = world.writer_calls[0]
+        assert system == S.SYSTEM and "## Dan's summary focus" not in prompt
 
 
 @pytest.mark.parametrize("options", [[], ["-v", "--no-summary"]])
@@ -608,11 +633,11 @@ def test_hinted_json_and_plain_json_reuse_only_their_own_summaries(world):
     original = build(**options)
     hinted = build(**options, hint="Question A")
     changed_hint = build(**options, hint="Question B")
-    assert len(world.writer_calls) == 3
+    assert len(world.writer_calls) == 1 and len(world.tool_prompts) == 2  # the standing account; two tool questions
     for extra in ({}, {"hint": "Question A"}, {"hint": "Question B"}):
         result = N.snapshot_wire(build(**options, **extra))["entries"][0]["detail"]["summary"]
         assert result["cached"] and result["at"] == NOW
-    assert len(world.writer_calls) == 3
+    assert len(world.writer_calls) == 1 and len(world.tool_prompts) == 2
     assert original.details["[ap:AAAAAA]"].summary["cached"] is False
     assert hinted.details["[ap:AAAAAA]"].summary["cached"] is False
     assert changed_hint.details["[ap:AAAAAA]"].summary["cached"] is False
@@ -812,8 +837,9 @@ def test_wait_returns_the_finished_account_or_exits_2_with_one_wait_on_line(worl
         V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "30"])
     out = capsys.readouterr().out
     assert waited == [([("program-uuid", "run-1")], 30)]
-    assert calls[0] == {"hint": "What now?", "json_mode": True, "refresh": False,  # a waiting caller needs no marker AP
-                        "standalone": False}
+    assert {name: calls[0][name] for name in ("hint", "json_mode", "refresh", "standalone")} == {
+        "hint": "What now?", "json_mode": True, "refresh": False, "standalone": False}  # a waiting caller needs no marker AP
+    assert calls[0]["mode"] == "tools" and calls[0]["tool"]["tools"] == C.tool_numbers(None)  # a question: tool mode
     if finished:
         assert raised.value.code == 0 and len(calls) == 2 and "The finished answer." in out
         assert "--wait-on" not in out
@@ -832,7 +858,8 @@ def test_wait_on_resumes_the_build_without_resending_the_question(world, capsys,
     monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
     with pytest.raises(SystemExit) as raised:
         V.main(["--wait-on", "run-1"])
-    assert raised.value.code == 0 and calls[1]["hint"] == "What now?"
+    # A sealed question's receipt from before (no tool numbers): its second look asks the words in tool mode.
+    assert raised.value.code == 0 and calls[1]["hint"] == "What now?" and calls[1]["mode"] == "tools"
     assert "The finished answer." in capsys.readouterr().out
     with pytest.raises(SystemExit):
         V.main(["--wait-on", "run-1", "AAAAAA"])
@@ -1116,21 +1143,28 @@ def test_tools_reads_its_size_implies_verbose_and_resolves_every_default_once(wo
     assert {name: seen[name] for name in TOOL_DEFAULTS} == TOOL_DEFAULTS and seen["no_chinese"] is False
 
 
+ONE_PROGRAM = "a question goes to one program: name it; with no question, -v shows every program's standing account"
+STANDING_WRITER = ("--summary-model names the standing account's writer, which a question never calls: the combiner "
+                   "has --combiner-model")
+
+
 @pytest.mark.parametrize("argv,message", [
-    (["-v", "--tools", "--hint", "Q"], "--tools answers one program at a time"),
-    (["AAAAAA", "BBBBBB", "--tools", "--hint", "Q"], "--tools answers one program at a time"),
+    (["-v", "--tools", "--hint", "Q"], ONE_PROGRAM),
+    (["AAAAAA", "BBBBBB", "--tools", "--hint", "Q"], ONE_PROGRAM),
+    (["-v", "--hint", "Q"], ONE_PROGRAM),  # [ap:UZA2ED] §4: a question across every program, or several, refuses
+    (["--json", "-v", "AAAAAA", "BBBBBB", "--hint", "Q"], ONE_PROGRAM),
     (["AAAAAA", "--tools"], "--tools answers a question: the standing account needs no tools"),
     (["AAAAAA", "--tools", "--hint", " \t"], "--tools answers a question: the standing account needs no tools"),
     (["--tools", "AAAAAA", "--hint", "Q"], "argument --tools: invalid size 'AAAAAA': use small (60K)"),
     (["-v", "--tools", "[ap:AAAAAA]", "--hint", "Q"], "argument --tools: invalid size '[ap:AAAAAA]'"),
     (["AAAAAA", "--tools", "400K", "--hint", "Q"], "argument --tools: invalid size '400K'"),
-    (["AAAAAA", "--tools", "--hint", "Q", "--summary-model", "claude-opus-5-5:high"],
-     "--summary-model names the sealed writer, which --tools never calls: the combiner has --combiner-model"),
+    (["AAAAAA", "--tools", "--hint", "Q", "--summary-model", "claude-opus-5-5:high"], STANDING_WRITER),
+    (["AAAAAA", "-v", "--hint", "Q", "--summary-model", "claude-opus-5-5:high"], STANDING_WRITER),  # with a question
     (["AAAAAA", "--tools", "--hint", "Q", "--combiner-model", "openai/gpt-6.1-sol"],
      "argument --combiner-model: invalid combiner model"),
     (["AAAAAA", "--tools", "--hint", "Q", "--check-model", "deepseek-v4:max"], "is not a Claude model id"),
-    (["AAAAAA", "-v", "--hint", "Q", "--answer-agent", "quick-opus55-high"], "--answer-agent belongs to --tools"),
-    (["AAAAAA", "-v", "--hint", "Q", "--check-model", "claude-haiku-5-5"], "--check-model belongs to --tools"),
+    (["AAAAAA", "-v", "--answer-agent", "quick-opus55-high"], "--answer-agent belongs to a question (tool mode)"),
+    (["AAAAAA", "-v", "--check-model", "claude-haiku-5-5"], "--check-model belongs to a question (tool mode)"),
 ])
 def test_tools_refusals_are_one_line_and_start_nothing(world, capsys, argv, message):
     populated(world)

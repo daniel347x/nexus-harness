@@ -62,8 +62,7 @@ def test_delta_receives_base_not_live_appendix_and_merges_brand_new_account():
     assert prompt.index("The prior model base") < prompt.index("Report -001") < prompt.index("Current messages")
 
 
-@pytest.mark.parametrize("hint", [None, "", " \n\t", "What remains?"])
-def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeypatch, hint):
+def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeypatch):
     calls = []
     def write(system, prompt, model, effort, limit):
         calls.append((system, prompt, model, effort, limit))
@@ -71,11 +70,24 @@ def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeyp
                 "effort": "high", "account": "fixture", "seconds": 3.2, "usage": {"input_tokens": 10}}
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(S.time, "time", lambda: 123)
-    answer = S.summarize_one("Actual selected sources", "claude-opus-5-5", "medium", hint=hint)
+    answer = S.summarize_one("Actual selected sources", "claude-opus-5-5", "medium")
     assert len(calls) == 1 and calls[0][-1] == S.CALL_SECONDS == 180
-    assert calls[0][0] == S.SYSTEM + (S.FOCUS_SYSTEM if hint and hint.strip() else "")
     assert answer["at"] == 123 and answer["model"] == "actual-writer" and answer["effort"] == "high"
     assert answer["account"] == "fixture" and not answer["cached"]
+
+
+def test_the_sealed_writer_writes_the_standing_account_only(monkeypatch):
+    """[ap:UZA2ED] §4: summarize_one has no question branch (SYSTEM alone, no hint); FOCUS_SYSTEM lives on only in
+    tool mode's answering brief (oc_view_answer.prepare_answer)."""
+    import inspect
+    systems = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, *a, **k: systems.append(system)
+                                                                or {"text": "FOR: ok"}))
+    S.summarize_one("Evidence", "claude-opus-5-5", "high")
+    assert systems == [S.SYSTEM] and "hint" not in inspect.signature(S.summarize_one).parameters
+    with pytest.raises(TypeError):
+        S.summarize_one("Evidence", "claude-opus-5-5", "high", hint="What remains?")
+    assert S.FOCUS_SYSTEM.strip().startswith("The final JSON string is Dan's question or focus.")
 
 
 @pytest.mark.parametrize("effort,seconds", [("medium", 180), ("high", 180), ("xhigh", 540), ("max", 900), (None, 180)])
@@ -153,19 +165,18 @@ def stored(hint, at, text):
     return {"hint": hint, "account": {"status": "ready", "text": text, "at": at}}
 
 
-def test_thread_block_attaches_verbatim_oldest_first_and_drops_oldest_past_the_cap():
-    big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
+def test_thread_block_attaches_verbatim_oldest_first_and_never_caps():
+    big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each, about 68K in all
     entries = {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second?", 1.8e9 + 60, big("TWO")),
                "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
-    block = S.thread_block(entries, ["k1", "k2", "k3"], cap=60_000)
-    assert [row["key"] for row in block["attached"]] == ["k2", "k3"]
-    assert [row["key"] for row in block["dropped"]] == ["k1"] and "oldest first" in block["dropped"][0]["reason"]
-    assert block["dropped"][0]["tokens"] > 20_000 and block["related"] == ["k1", "k2", "k3"]
+    block = S.thread_block(entries, ["k1", "k2", "k3"])
+    assert [row["key"] for row in block["attached"]] == ["k1", "k2", "k3"] and block["dropped"] == []
+    assert block["related"] == ["k1", "k2", "k3"] and block["tokens"] > 60_000  # the old 60K cap is gone
     text = block["text"]
-    assert text.startswith(S.THREAD_HEAD) and "ONE " not in text and big("TWO") in text and big("THREE") in text
-    assert text.index("Earlier question 1") < text.index('"Second?"') < text.index("Earlier question 2") < text.index('"Third?"')
-    # The newest is always kept, however large; a question no longer stored is recorded, not invented.
-    alone = S.thread_block({"k3": entries["k3"]}, ["gone", "k3"], cap=1_000)
+    assert text.startswith(S.THREAD_HEAD) and all(big(tag) in text for tag in ("ONE", "TWO", "THREE"))
+    assert text.index('"First?"') < text.index("Earlier question 2") < text.index('"Second?"') < text.index('"Third?"')
+    # A question no longer stored is recorded, not invented.
+    alone = S.thread_block({"k3": entries["k3"]}, ["gone", "k3"])
     assert [row["key"] for row in alone["attached"]] == ["k3"] and alone["missing"] == ["gone"] and not alone["dropped"]
     assert S.thread_block({}, ["gone"]) == {"text": "", "related": ["gone"], "tokens": 0, "missing": ["gone"],
                                             "dropped": [], "attached": []}
@@ -180,7 +191,7 @@ def test_prompt_places_the_thread_just_before_the_question_and_without_it_is_unc
     assert "Earlier questions" not in S.build_prompt(evidence(), now=1, thread="## Earlier questions in this thread")
 
 
-def test_combine_questions_sends_previews_in_order_and_selects_by_number():
+def test_combine_questions_sends_whole_answers_in_order_and_selects_by_number():
     rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "A" * 2000)},
             {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60,
              "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
@@ -191,9 +202,10 @@ def test_combine_questions_sends_previews_in_order_and_selects_by_number():
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
                                write=write) == ["k2", "k1"]
     prompt = seen["prompt"]
-    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", S.COMBINER_EFFORT, S.COMBINER_SECONDS)
+    # Its default level is xhigh (TOOL_COMBINER_MODEL's), its limit scaled with the prompt (call_limit).
+    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", S.call_limit(prompt, "xhigh"))
     assert "never answer, rewrite or summarize" in seen["system"] and "Mere\noverlap of topic does not count" in prompt
-    assert "A" * 1500 + " …" in prompt and "A" * 1501 not in prompt and "B" * 100 in prompt
+    assert "\nAnswer:\n" + "A" * 2000 + "\n\n" in prompt and "Answer begins" not in prompt and "B" * 100 in prompt
     assert prompt.index('"What happened in leg 2?"') < prompt.index('"Why did it fail?"') < prompt.index("### New question")
     assert "Earlier question 2 · answered 2027-01-15" in prompt and "it followed up on 1" in prompt
     assert prompt.rstrip().endswith(json.dumps("Following up on that, who fixed it?"))
@@ -208,9 +220,16 @@ def three_big_answers():
                  "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
 
 
-def test_the_sealed_combiner_and_the_capped_thread_block_are_byte_identical_to_before_tool_mode():
-    """Digests taken on main 2472867, before tool mode's combiner: the sealed combiner's system prompt and prompt
-    (1.5K previews) on the writer's model at low effort within 120 s, and the thread block under its 60K cap."""
+def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_identical_to_before():
+    """[ap:UZA2ED] §4: combine_questions keeps only its whole-answer form and thread_block loses its cap; the sealed
+    combiner's knobs (1.5K previews, low effort, 120 s, the 60K cap) are gone. Digests taken on main 5755145 with
+    tool mode's form (preview=None, effort xhigh; thread_block tools=True): the prompt and block are unchanged."""
+    import inspect
+    import oc_view_cache as C
+    assert {"preview"} & set(inspect.signature(S.combine_questions).parameters) == set()
+    assert {"cap", "tools"} & set(inspect.signature(S.thread_block).parameters) == set()
+    assert not any(hasattr(S, name) for name in ("COMBINER_EFFORT", "COMBINER_SECONDS", "_PREVIEW"))
+    assert not any(hasattr(C, name) for name in ("THREAD_PREVIEW", "THREAD_CAP_TOKENS"))
     rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "A" * 2000)},
             {"key": "k2", "hint": "Why did it fail?\nAnd é \U0001F4C7?", "at": 1.8e9 + 60,
              "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
@@ -220,15 +239,14 @@ def test_the_sealed_combiner_and_the_capped_thread_block_are_byte_identical_to_b
         seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
         return {"text": '{"related": [1]}'}
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
-                               write=write) == ["k1"]
+                               effort="xhigh", write=write) == ["k1"]
     assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
-        "c808c9791d798a246534311273196a2017e43d718c6e994db6a1263a663669fa"
-    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "low", 120)
+        "63a4c3261233a166d75fc97739f088f8e6fec45d2b08e6e4336d883363931b5a"
+    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", 540)
     _big, entries = three_big_answers()
-    for cap in (60_000, None):
-        block = S.thread_block(entries, ["k1", "k2", "k3"], cap=cap)
-        assert hashlib.sha256(json.dumps(block, sort_keys=True).encode("utf-8")).hexdigest() == \
-            "bc4c46aebc2b90e72f77c0ef06802e88dfc0677eedd16427ef339e8824c82891"
+    block = S.thread_block(entries, ["k1", "k2", "k3"])
+    assert hashlib.sha256(json.dumps(block, sort_keys=True).encode("utf-8")).hexdigest() == \
+        "f41c48241febb5d9126d1e7ba70f6faaf70a93b38cf22e1045efb014cb7ed708"
 
 
 def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its_prompt_and_level():
@@ -240,7 +258,7 @@ def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its
     def write(system, prompt, model, effort, limit):
         seen.append({"system": system, "prompt": prompt, "model": model, "effort": effort, "limit": limit})
         return {"text": '{"related": [1]}'}
-    assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", preview=None, write=write) == ["k1"]
+    assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", write=write) == ["k1"]
     prompt = seen[0]["prompt"]
     assert 'Question: "What happened in leg 2?"\nAnswer:\n' + long + "\n\n### Earlier question 2" in prompt
     assert "Answer begins" not in prompt and "B" * 100 in prompt
@@ -248,10 +266,10 @@ def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its
     assert S.COMBINER_RULES in prompt and seen[0]["system"] == S.COMBINER_SYSTEM  # the same bar and JSON reply
     assert (seen[0]["model"], seen[0]["effort"]) == ("claude-opus-5-5", "xhigh")
     assert seen[0]["limit"] == S.call_limit(prompt, "xhigh") == 3 * S.CALL_SECONDS
-    S.combine_questions("And then?", rows, "claude-opus-5-5", effort="low", preview=None, write=write)
+    S.combine_questions("And then?", rows, "claude-opus-5-5", effort="low", write=write)
     assert seen[1]["limit"] == S.CALL_SECONDS  # its level
     huge = [{**rows[0], "entry": stored("x", 0, "C" * 600_000)}]
-    S.combine_questions("And then?", huge, "claude-opus-5-5", effort="max", preview=None, write=write)
+    S.combine_questions("And then?", huge, "claude-opus-5-5", effort="max", write=write)
     assert seen[2]["limit"] == S.call_limit(seen[2]["prompt"], "max") > 5 * S.CALL_SECONDS  # and its prompt
 
 
@@ -264,15 +282,6 @@ def test_combiner_choice_defaults_to_opus_at_xhigh_and_refuses_anything_but_a_cl
     for bad in ("gpt-6.1", "openai/gpt-6.1:high", "claude-opus-5-5:extreme", "deepseek-v4-flash:max"):
         with pytest.raises(ValueError, match="invalid combiner model"):
             S.combiner_choice(bad)
-
-
-def test_thread_block_is_uncapped_in_tool_mode():
-    big, entries = three_big_answers()
-    block = S.thread_block(entries, ["k1", "k2", "k3"], cap=60_000, tools=True)
-    assert [row["key"] for row in block["attached"]] == ["k1", "k2", "k3"] and block["dropped"] == []
-    assert all(big(tag) in block["text"] for tag in ("ONE", "TWO", "THREE")) and block["tokens"] > 60_000
-    assert S.thread_block(entries, ["k1", "k2", "k3"], tools=True) == block
-    assert S.thread_block(entries, ["gone", "k3"], tools=True)["missing"] == ["gone"]
 
 
 def offered_row(n, question, text, path):

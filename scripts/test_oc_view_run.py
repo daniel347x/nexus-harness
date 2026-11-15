@@ -181,9 +181,9 @@ def test_cross_focus_fallback_and_cold_response_are_truthful(cache):
     result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question",
                        cache=cache, now=10000, json_mode=True, live_reader=lambda *a, **k: live,
                        start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
-    assert result["status"] == "ready" and "Showing the standing account; the answer to this question is not ready yet." in result["text"]
+    assert result["status"] == "ready" and "Showing the standing account; the tool answer to this question is not ready yet." in result["text"]
     assert result["cache"]["displayed"] == {"mode": "summary", "hint": None} and not result["cache"]["focusMatched"]
-    assert result["at"] == 9000 and result["update"]["kind"] == "focus"
+    assert result["at"] == 9000 and result["update"]["kind"] == "focus" and result["update"]["mode"] == "tools"
     other = C.Cache("87654321-1234-1234-1234-123456789abc", root=cache.root, scratch=cache.scratch)
     cold = R.observe(row(), window(), model=CONFIG["model"], effort="high", cache=other, now=10000, json_mode=True,
                      live_reader=lambda *a, **k: live, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
@@ -363,32 +363,47 @@ def test_huge_packet_routes_to_the_gatherer_and_the_writer_never_exceeds_the_cei
     assert stored["mode"] == "deterministic" and "x" * 3_500_000 in stored["text"]
 
 
-def test_a_question_over_budget_never_takes_a_base_and_is_a_full_gathered_build(cache, monkeypatch):
-    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    standing_key, standing = seed(cache, at=10500, lastFullAt=10500,
-                                  account=account(10500, text="THE STANDING ACCOUNT, never a question's base."))
-    run = requested(cache, hint="What happened in the program's first week?", json_mode=True)
-    assert run["key"] != standing_key
-    seen, bases, prompts = [], [], []
-    async def gather(*a, changes_cut=None, **kw):
-        seen.append(changes_cut)
-        return sized_bundle(900_000)
-    async def gatherer(run, packet, *, base=None, **kw):
-        bases.append(base)
-        assert "changes" not in packet
-        return selection(3, 1_000)
-    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, researcher=gatherer,
-                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
-                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
-    assert result["state"] == "ready", result.get("error")
-    assert (result["route"], result["kind"], result["baseKey"]) == ("gathered", "full", None)
-    assert "no base account" in result["plan"]["reason"]
-    assert seen == [None] and bases == [None]
-    assert "THE STANDING ACCOUNT" not in prompts[0] and "Prior model-written base account" not in prompts[0]
-    entry = cache.load_entry(run["key"])
-    assert entry["build"]["kind"] == "full" and entry["build"]["base"] is None and "builtOnStanding" not in entry
-    assert entry["deltaCount"] == 0 and entry["lastFullAt"] == 11000
+def legacy_question_receipt(cache, hint, **extra):
+    """A sealed question's receipt as request wrote it before every question became a tool question."""
+    key = C.account_key(PROGRAM, hint)
+    run = {"schema_version": 1, "runId": "f" * 32, "program": PROGRAM, "target": HANDLE, "title": "Meaningful program",
+           "key": key, "hint": hint, "mode": "summary", "configuration": CONFIG, "kind": "focus", "regather": False,
+           "reason": "The requested account is missing.", "refresh": False, "state": "launching", "row": row_data(),
+           "startedAt": 10000, "finishedAt": None, "result": None, "markers": [], "sessionId": None, "usage": {},
+           "error": None, "nextAutomaticAt": None, "json": True, "researchAgent": None, "previousAt": None, **extra}
+    cache.save_run(run["runId"], run)
+    return run
+
+
+def test_a_sealed_question_is_never_requested_and_a_receipt_left_from_before_is_never_generated(cache):
+    """[ap:UZA2ED] §4: request and _execute never start a sealed build for a question; an answer such a build had
+    already generated is still published (old ordinary answers stay readable)."""
+    standing_key, standing = seed(cache)
+    hint = "What happened in the program's first week?"
+    with pytest.raises(ValueError, match="tool mode"):
+        requested(cache, hint=hint, json_mode=True)
+    assert not cache.runs()
+    run = legacy_question_receipt(cache, hint)
+    writes, gathers = [], []
+
+    async def gather(*a, **kw):
+        gathers.append(kw)
+        return bundle()
+    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: writes.append(a)
+                                 or account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "failed" and "tool mode" in result["error"] and not writes and not gathers
+    assert cache.load_entry(run["key"])["attempt"]["state"] == "failed" and not cache.load_entry(run["key"]).get("account")
     assert cache.load_entry(standing_key)["account"] == standing["account"]
+    # Its answer already generated before the owner stopped: published, never asked again.
+    scratch = cache.scratch / ("e" * 32)
+    scratch.mkdir(parents=True)
+    R.write_json(scratch / "generation.json", {"account": {**account(10500, text="THE SEALED ANSWER."), "runId": "e" * 32},
+                                               "bundle": bundle(), "packet": None, "base": None})
+    old = legacy_question_receipt(cache, "Another question?", runId="e" * 32, scratch=str(scratch), state="summarizing")
+    result = asyncio.run(R.owner(cache, old["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: writes.append(a)
+                                 or account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
+    assert result["state"] == "ready" and not writes and not gathers
+    assert cache.load_entry(old["key"])["account"]["text"] == "THE SEALED ANSWER."
 
 
 def test_the_standing_account_s_due_update_over_budget_is_still_a_delta_on_its_previous_account(cache, monkeypatch):
@@ -486,41 +501,39 @@ def test_every_final_is_in_the_one_measured_total_and_a_direct_writer_reads_them
 
 
 def observe_question(cache, hint, *, combiner, now=10000):
+    """A question as the command asks it now: no `tools` given, and still a tool question ([ap:UZA2ED] §4)."""
     return R.observe(row(), window(), model=CONFIG["model"], effort="high", hint=hint, cache=cache, now=now,
                      json_mode=True, live_reader=lambda *a, **k: {"text": "", "messages": []},
                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=combiner)
 
 
-def build_question(cache, observed):
-    prompts = []
-    run = observed["update"]
-    result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather,
-                                 writer=lambda prompt, *a, **k: prompts.append(prompt) or account(11000),
-                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
+def build_question(cache, observed, *, packet=None):
+    """One tool build of an observed question, with fake gatherer, index and answering agent (tools_env)."""
+    build = ToolBuild(packet or tool_packet(500), handoff_render(()))
+    result = build.owner(cache, observed["update"])
     assert result["state"] == "ready", result.get("error")
-    return result, prompts[0]
+    assert not build.writes  # the sealed writer never sees a question
+    return result, build.prompts[0]
 
 
-def test_zero_related_leaves_the_prompt_and_key_byte_identical_to_no_combiner(cache, tmp_path):
+def test_zero_related_gives_the_question_its_own_tool_key_and_the_decision_rides_on_the_run(cache):
     hint = "What is the program's status?"
     seed(cache)
     seed(cache, hint="What happened in leg 2?", at=9100)
     calls = []
     observed = observe_question(cache, hint, combiner=lambda *a, **k: calls.append(a) or [])
-    assert len(calls) == 1 and observed["update"]["key"] == C.account_key(PROGRAM, hint)
-    assert "thread" not in observed["update"] and "thread" not in observed
-    result, prompt = build_question(cache, observed)
-    alone = C.Cache(PROGRAM, root=tmp_path / "alone", scratch=tmp_path / "alone-scratch")
-    seed(alone)
-    plain = observe_question(alone, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"))
-    _, plain_prompt = build_question(alone, plain)
-    assert prompt == plain_prompt and plain["update"]["key"] == observed["update"]["key"]
-    assert "thread" not in cache.load_entry(result["key"]) and "Earlier questions" not in prompt
+    run = observed["update"]
+    assert len(calls) == 1 and run["key"] == C.account_key(PROGRAM, hint, tools=True) != C.account_key(PROGRAM, hint)
+    assert (run["mode"], run["configuration"], run["tools"]) == ("tools", TOOL_CONFIG, C.tool_numbers(None))
+    # Nothing picked, but the tool decision rides on the run: its safety net is the gatherer's.
+    assert run["thread"]["selected"] == [] and run["thread"]["selectedBy"] == "combiner"
     # The decision is kept: asking again over the same earlier questions makes no call.
-    observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001)
+    again = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001)
+    assert again["update"]["runId"] == run["runId"]
 
 
-def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_order_and_changes_the_key(cache):
+def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_order_and_changes_the_key(tools_env):
+    cache = tools_env.cache
     seed(cache)
     seed(cache, hint="Unrelated: what did the proxy cost?", at=8800, account=account(8800, text="UNRELATED ANSWER."))
     one, _ = seed(cache, hint="What happened in leg 2?", at=9000, account=account(9000, text="Leg 2 failed its audit.\n\nDetails A."))
@@ -532,7 +545,7 @@ def test_related_selection_attaches_earlier_questions_and_answers_verbatim_in_or
     hint = "Following up on that: who fixed the lock?"
     observed = observe_question(cache, hint, combiner=combiner)
     key = observed["update"]["key"]
-    assert key == C.account_key(PROGRAM, hint, thread=[one, two]) != C.account_key(PROGRAM, hint)
+    assert key == C.account_key(PROGRAM, hint, thread=[one, two], tools=True) != C.account_key(PROGRAM, hint, tools=True)
     assert observed["update"]["thread"]["related"] == [one, two] and len(seen[0]) == 3
     assert any("follows up on 2 earlier question(s)" in note for note in observed["notes"])
     result, prompt = build_question(cache, observed)
@@ -561,8 +574,9 @@ def test_the_same_follow_up_words_in_two_threads_get_two_keys(cache):
     second, _ = seed(cache, hint="What is the proxy's backoff?", at=9500)
     thread_b = observe_question(cache, words, combiner=lambda hint, rows, *a, **k: [rows[-1]["key"]], now=10100)
     a, b = thread_a["update"]["key"], thread_b["update"]["key"]
-    assert a == C.account_key(PROGRAM, words, thread=[first]) and b == C.account_key(PROGRAM, words, thread=[second])
-    assert len({a, b, C.account_key(PROGRAM, words)}) == 3
+    assert a == C.account_key(PROGRAM, words, thread=[first], tools=True)
+    assert b == C.account_key(PROGRAM, words, thread=[second], tools=True)
+    assert len({a, b, C.account_key(PROGRAM, words, tools=True)}) == 3
 
 
 def test_an_unavailable_selector_answers_the_question_on_its_own(cache):
@@ -571,9 +585,9 @@ def test_an_unavailable_selector_answers_the_question_on_its_own(cache):
     def broken(*a, **k):
         raise RuntimeError("Max quota exhausted")
     observed = observe_question(cache, "And why?", combiner=broken)
-    assert observed["update"]["key"] == C.account_key(PROGRAM, "And why?") and "thread" not in observed["update"]
+    assert observed["update"]["key"] == C.account_key(PROGRAM, "And why?", tools=True) and "thread" not in observed["update"]
     assert any("selector was unavailable (Max quota exhausted)" in note for note in observed["notes"])
-    assert cache.load_thread(C.account_key(PROGRAM, "And why?")) is None  # a failure is never kept
+    assert cache.load_thread(C.account_key(PROGRAM, "And why?") + "|tools") is None  # a failure is never kept
 
 
 def observe_standalone(cache, hint, *, now=10000):
@@ -583,14 +597,16 @@ def observe_standalone(cache, hint, *, now=10000):
                      combiner=lambda *a, **k: pytest.fail("--standalone makes no selector call"))
 
 
-def test_a_standalone_question_makes_no_selector_call_and_no_later_follow_up_attaches_it(cache):
+def test_a_standalone_question_makes_no_selector_call_and_no_later_follow_up_attaches_it(tools_env):
+    cache = tools_env.cache
     seed(cache)
     dans, _ = seed(cache, hint="What happened in leg 2?", at=9000)
     hint = "Since the cutoff: every accepted result, each with its record."
     observed = observe_standalone(cache, hint)
     key = observed["update"]["key"]
-    assert key == C.account_key(PROGRAM, hint) and observed["update"]["standalone"] is True
-    assert "thread" not in observed["update"] and cache.load_thread(key) is None
+    assert key == C.account_key(PROGRAM, hint, tools=True) and observed["update"]["standalone"] is True
+    assert observed["update"]["mode"] == "tools"  # an agent's --standalone question is a tool question too
+    assert "thread" not in observed["update"] and cache.load_thread(C.account_key(PROGRAM, hint) + "|tools") is None
     result, prompt = build_question(cache, observed)
     assert "Earlier questions" not in prompt and cache.load_entry(key)["standalone"] is True
     assert observe_standalone(cache, hint, now=11001)["cache"]["focusMatched"]  # a re-ask is a hit, still standalone
@@ -616,27 +632,33 @@ def test_a_standalone_account_stays_standalone_only_while_every_ask_was():
 def test_the_same_words_asked_without_standalone_claim_the_account_for_dans_thread(cache):
     seed(cache)
     hint = "What changed since Friday?"
-    key, _ = seed(cache, hint=hint, standalone=True)
-    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"))
+    key, _ = seed_tool(cache, hint=hint, standalone=True)
+    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"),
+                             now=10000)
     assert shown["cache"]["focusMatched"] and "standalone" not in cache.load_entry(key)
     assert [row["key"] for row in C.earlier_questions(cache.entries(), "Another question?")] == [key]
 
 
 def tool_follow_up(cache, hint, *, combiner=None, now=10000, combiner_model=None):
-    return R.follow_up(cache, hint, model=CONFIG["model"], title="Meaningful program", now=now, combiner=combiner,
-                       tools=C.tool_numbers("large"), combiner_model=combiner_model)
+    return R.follow_up(cache, hint, title="Meaningful program", now=now, combiner=combiner,
+                       combiner_model=combiner_model)
 
 
-def test_the_sealed_follow_up_calls_its_combiner_and_keeps_its_decision_as_before(cache):
+def test_follow_up_keeps_only_its_tool_branch(cache):
+    """[ap:UZA2ED] §4: no sealed combiner (1.5K previews on the writer's model) is left: every decision is the tool
+    form, read whole on the combiner's own model and level, and kept under the words' tool key only."""
+    import inspect
+    assert not {"model", "tools"} & set(inspect.signature(R.follow_up).parameters)
     seed(cache)
     one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
     calls = []
-    decision = R.follow_up(cache, "And then?", model="claude-opus-5-5", title="T", now=10000,
+    decision = R.follow_up(cache, "And then?", title="T", now=10000,
                            combiner=lambda *a, **k: calls.append((a[2], k)) or [one])
-    assert calls == [("claude-opus-5-5", {"title": "T"})]  # no preview, no level: the sealed combiner's own
-    assert decision == {"candidates": [one], "related": [one], "questions": ["What happened in leg 2?"]}
-    assert cache.load_thread(C.account_key(PROGRAM, "And then?")) == {**decision, "at": 10000}
-    assert R.follow_up_key(PROGRAM, "And then?", decision) == C.account_key(PROGRAM, "And then?", thread=[one])
+    assert calls == [("claude-opus-5-5", {"title": "T", "effort": "xhigh"})]  # its own model and level, whole answers
+    assert decision["tools"] is True and (decision["selected"], decision["selectedBy"]) == ([one], "combiner")
+    words = C.account_key(PROGRAM, "And then?")
+    assert cache.load_thread(words) is None and cache.load_thread(words + "|tools") == {**decision, "at": 10000}
+    assert R.follow_up_key(PROGRAM, "And then?", decision) == C.account_key(PROGRAM, "And then?", thread=[one], tools=True)
 
 
 def test_a_tool_follow_up_sends_whole_answers_to_its_combiner_and_records_the_offer(cache, monkeypatch):
@@ -651,7 +673,7 @@ def test_a_tool_follow_up_sends_whole_answers_to_its_combiner_and_records_the_of
         return [two]
     thread = tool_follow_up(cache, "Who fixed that lock?", combiner=combiner)
     assert calls == [{"hint": "Who fixed that lock?", "keys": [one, two], "model": "claude-opus-5-5",
-                      "title": "Meaningful program", "effort": "xhigh", "preview": None}]
+                      "title": "Meaningful program", "effort": "xhigh"}]
     assert thread["offered"] == [
         {"n": 1, "key": one, "question": "What happened in leg 2?", "at": 9000, "characters": len(long), "path": None},
         {"n": 2, "key": two, "question": "Why did the audit fail?", "at": 9100, "characters": 15, "path": None}]
@@ -665,8 +687,7 @@ def test_a_tool_follow_up_sends_whole_answers_to_its_combiner_and_records_the_of
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, prompt, model, effort, limit:
                                                               prompts.append((prompt, model, effort, limit))
                                                               or {"text": '{"related": [1]}'}))
-    again = R.follow_up(cache, "And who reviewed the fix?", model="ignored in tool mode", now=10000, tools=True,
-                        combiner_model="claude-opus-5-5:high")
+    again = R.follow_up(cache, "And who reviewed the fix?", now=10000, combiner_model="claude-opus-5-5:high")
     prompt, model, effort, limit = prompts[0]
     assert long in prompt and (model, effort, limit) == ("claude-opus-5-5", "high", S.call_limit(prompt, "high"))
     assert again["selected"] == [one] and again["combinerModel"] == "claude-opus-5-5:high"
@@ -699,31 +720,26 @@ def test_the_tool_guard_is_80k_tokens_over_the_ten_questions_and_whole_answers(c
     assert kept == {**thread, "at": 10000}
 
 
-def test_a_tool_decision_is_kept_per_words_and_mode(cache):
+def test_a_tool_decision_is_kept_per_words(cache):
     seed(cache)
     one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
     hint = "Following up on that: who fixed it?"
     calls = []
 
     def combiner(new, candidates, model, **kw):
-        calls.append("tools" if "preview" in kw else "sealed")
+        calls.append(kw["effort"])
         return [one]
     words = C.account_key(PROGRAM, hint)
     tools = tool_follow_up(cache, hint, combiner=combiner)
-    assert calls == ["tools"] and cache.load_thread(words + "|tools") == {**tools, "at": 10000}
+    assert calls == ["xhigh"] and cache.load_thread(words + "|tools") == {**tools, "at": 10000}
     assert cache.load_thread(words) is None
     assert tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001) == \
         {**tools, "at": 10000}
-    # The same words in the sealed boom make their own call and keep their own decision; neither replaces the other.
-    ordinary = R.follow_up(cache, hint, model=CONFIG["model"], now=10002, combiner=combiner)
-    assert calls == ["tools", "sealed"] and ordinary == {"candidates": [one], "related": [one],
-                                                         "questions": ["What happened in leg 2?"]}
-    assert cache.load_thread(words + "|tools") == {**tools, "at": 10000}
     assert tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("still kept"), now=10003)["tools"] is True
     # Another earlier question answered: the candidates changed, so the combiner is asked again.
     two, _ = seed(cache, hint="Why did the audit fail?", at=9500)
     tool_follow_up(cache, hint, combiner=combiner, now=10004)
-    assert calls == ["tools", "sealed", "tools"]
+    assert calls == ["xhigh", "xhigh"]
 
 
 def test_a_failed_tool_combiner_stands_alone_and_is_never_kept(cache):
@@ -762,7 +778,9 @@ def test_follow_up_key_gives_each_tool_shape_its_own_key():
 
 
 def offered_run(cache, hint, thread):
-    run = requested(cache, hint=hint, thread=thread)
+    run = R.request(cache, key=R.follow_up_key(PROGRAM, hint, thread, tools=True), configuration=TOOL_CONFIG,
+                    row=row_data(), hint=hint, mode="tools", tools=C.tool_numbers(None), thread=thread, now=10000,
+                    start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
     R._save_run(cache, run, scratch=str(cache.scratch / run["runId"]))
     return run, cache.scratch / run["runId"] / "earlier"
 
@@ -1024,18 +1042,17 @@ def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_p
     assert any(verb == "read" and params["node_handle"] == external["name"].split()[0] for _, verb, params in wf.calls)
 
 
-@pytest.mark.parametrize("exception", ["new-focus", "writer-change", "refresh"])
+@pytest.mark.parametrize("exception", ["writer-change", "refresh"])  # a new question is a tool question now
 def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception):
     case = trigger_case(tmp_path, monkeypatch, age=100)
     case.external[0].update(note="Outside material useful to this authorized build.", modified_at=NOW)
-    hint = "A new question" if exception == "new-focus" else None
     effort = "medium" if exception == "writer-change" else "high"
-    _, result, _ = observe_trigger(case, hint=hint, effort=effort, refresh=exception == "refresh")
+    _, result, _ = observe_trigger(case, effort=effort, refresh=exception == "refresh")
     assert result["state"] == "ready" and result["localPublished"] and len(case.calls["writer"]) == 1
     assert "Outside material useful to this authorized build." in case.calls["writer"][0]
-    after = case.cache.load_entry(C.account_key(uid(1), hint))
+    after = case.cache.load_entry(C.account_key(uid(1), None))
     assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
-    assert after["account"]["effort"] == effort and after["hint"] == hint
+    assert after["account"]["effort"] == effort and after["hint"] is None
     assert result["regather"] is (exception == "refresh")
 
 
@@ -1291,9 +1308,18 @@ def test_summarize_rows_resolves_the_tool_agents_and_the_size_once_and_leaves_th
     monkeypatch.setattr(R, "observe", lambda row, window, **kw: seen.append(kw) or {"status": "skipped"})
     for twin in ("OC_VIEW_NO_CHINESE", "OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT"):
         monkeypatch.delenv(twin, raising=False)
-    S.summarize_rows([row(), row()], window(), structured=True, hint="Q")
-    assert set(seen[0]) == SEALED_OBSERVE and seen[0]["mode"] == "summary"  # the sealed boom's call, unchanged
-    assert seen[0]["research_agent"] == "quick-grok47sub-high"
+    S.summarize_rows([row(), row()], window(), structured=True)
+    assert set(seen[0]) == SEALED_OBSERVE and seen[0]["mode"] == "summary"  # the standing account's call, unchanged
+    assert seen[0]["research_agent"] == "quick-grok47sub-high" and seen[0]["hint"] is None
+    seen.clear()
+    # A question without --tools is a tool question at the default size ([ap:UZA2ED] §4).
+    S.summarize_rows([row()], window(), structured=True, hint="Q")
+    assert set(seen[0]) == SEALED_OBSERVE | {"tools", "answer_agent", "helper_agent", "check_model", "combiner_model"}
+    assert (seen[0]["mode"], seen[0]["tools"], seen[0]["research_agent"]) == (
+        "tools", C.tool_numbers(None), "quick-grok47sub-xhigh")
+    seen.clear()
+    S.summarize_rows([row()], window(), structured=True, hint=" \n\t")  # blank is no question
+    assert seen[0]["mode"] == "summary" and set(seen[0]) == SEALED_OBSERVE
     seen.clear()
     S.summarize_rows([row(), row()], window(), structured=True, hint="Q", tools="medium", answer_agent="quick-nonesuch",
                      check_model="claude-haiku-5-5:max", combiner_model="claude-opus-5-5:low")
@@ -1313,7 +1339,8 @@ def test_summarize_rows_resolves_the_tool_agents_and_the_size_once_and_leaves_th
 
 def test_observe_reads_any_other_mode_as_summary_and_a_company_facing_tool_run_checks_every_agent(cache, tmp_path, capsys):
     from oc_view_research import NO_CHINESE_PROGRAMS
-    assert observe_with(cache, hint="Q", mode="research")["update"]["mode"] == "summary"  # --research is gone
+    assert observe_with(cache, mode="research")["update"]["mode"] == "summary"  # --research is gone
+    assert observe_with(cache, hint="Q", mode="research")["update"]["mode"] == "tools"  # a question: tool mode
     swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
     update = observe_with(swarm, hint="Q", tools=C.tool_numbers("small"), answer_agent="quick-glm53sub-max",
                           helper_agent="quick-ds41go-flash", research_agent="quick-glm53sub-high")["update"]
@@ -1703,6 +1730,25 @@ def test_while_a_tool_answer_builds_the_same_words_ordinary_answer_is_shown_else
                                    "answer to this question is not ready yet.\n\nTHE SEALED ANSWER TO THESE WORDS.")
     assert same["update"]["runId"] == standing["update"]["runId"]  # the one build is joined, not doubled
     assert S.summary_lines(same)[0].startswith("🧭 Summary ·")  # the fallback keeps its own provenance
+
+
+def test_with_no_standing_account_a_tool_question_shows_no_stand_in_never_another_question_s_answer(cache):
+    """Piece 13's D5 ([ap:H2DCKG]): while a tool answer builds on a program with no standing account, nothing stands
+    in (only the building line), never the newest answer to another question ([ap:GMOCN3] §2.3, the Help)."""
+    seed(cache, hint="Another question?", at=9500, account=account(9500, text="ANOTHER QUESTION'S ANSWER."))
+    seed_tool(cache, hint="A third question?", at=9600, text="ANOTHER TOOL ANSWER.")
+    shown = tool_observe(cache)
+    assert shown["status"] == "skipped" and shown["text"] is None and shown["cache"]["displayed"] is None
+    assert shown["cache"]["action"] == "pending" and shown["update"]["state"] == "launching"
+    assert "no standing account to show meanwhile" in shown["error"]
+    assert not any("ANOTHER" in line for line in S.summary_lines(shown))
+    # The same words' ordinary answer still stands in.
+    seed(cache, hint=QUESTION, at=8000, account=account(8000, text="THE SEALED ANSWER TO THESE WORDS."))
+    assert tool_observe(cache, now=10001)["text"].startswith("Showing the ordinary answer to these same words")
+    # With no question, the standing account's own request keeps its fallback exactly as before.
+    standing = observe_with(cache)
+    assert standing["text"].startswith("Showing the answer to another question; the current standing account is not "
+                                       "ready yet.\n\nANOTHER TOOL ANSWER.")
 
 
 def test_a_tool_request_carries_its_choices_outside_the_configuration_so_none_splits_a_key(cache):
