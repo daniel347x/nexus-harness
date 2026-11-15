@@ -19,8 +19,8 @@
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
   checked: '2026-11-14 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
-    + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`. '
-    + 'The boom\'s tool mode is written from its specification [ap:GMOCN3], ahead of the last pieces of its build.',
+    + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
+    + 'and the boom\'s tool mode against the built `oc.sh view --tools`.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -477,7 +477,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Each agent and model has its own flag, which wins over its environment twin: `--answer-agent` (`OC_VIEW_ANSWER_AGENT`; default `quick-opus55-xhigh`) · `--research-agent`, the gatherer (`OC_VIEW_RESEARCH_AGENT`; `quick-grok47sub-xhigh`) · `--helper-agent`, the gatherer\'s helpers (`OC_VIEW_HELPER_AGENT`; CAST\'s default, `quick-ds41go-flash`) · `--combiner-model`, the follow-up matcher (`OC_VIEW_COMBINER_MODEL`; `claude-opus-5-5:xhigh`) · `--check-model`, the answer checker in the agents\' asks (`OC_VIEW_CHECK_MODEL`; `claude-haiku-5-5:xhigh`). An unknown agent warns and takes the default; a model that is not Claude is refused.',
-              '- Refused, in one line: `--tools` with no question (the standing account needs no tools), with no program or several (one program at a time), a handle after `--tools` (an invalid size), and `--summary-model` beside it (that names the sealed writer, which tool mode never calls). `--no-summary` wins: nothing runs.',
+              '- Refused, in one line: `--tools` with no question (the standing account needs no tools), with no program or several (one program at a time), a handle after `--tools` (an invalid size), and `--summary-model` beside it (that names the sealed writer, which tool mode never calls). `--answer-agent`, `--helper-agent`, `--combiner-model` and `--check-model` belong to `--tools` and are refused without it. `--no-summary` wins: nothing runs.',
               '- The size is a cost knob, not part of the question: a stored answer is shown whatever size is asked, and names the size it was built at; `--refresh --tools 300K` asks again, bigger. The same words with and without `--tools` are stored apart.',
               '- Follow-ups: your last ten distinct questions about the program, from either kind of boom, are matched against this one by one call on Opus 5.5 at xhigh that reads their whole answers, in the foreground, before anything starts. Past 80K tokens over the ten, the gatherer chooses instead. `--standalone` skips it and keeps the question out of your thread.',
               '- Two sockets appear in the session Dock of the Manager who asked: `🔬 Boom research · ‹program›` (the gatherer\'s) and `🧰 Boom answer · ‹program›` (the answering agent\'s). Each holds its agent\'s brief, and beneath it the 💬 Q&A of every question that agent asked. Neither holds the answer.',
