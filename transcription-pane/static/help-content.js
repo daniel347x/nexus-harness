@@ -450,10 +450,14 @@ window.opcHelpContent = {
             id: 'no-summary-boom', cat: 'boom', name: '📋 No-summary boom', tag: 'the verbose boom without its account: instant, no model', cmd: 'oc.sh view -v --no-summary',
             in: 'Nothing: no question, and no model is called.',
             lives: 'The call\'s output. Nothing is written or kept.',
-            back: 'For each program: its [[📇 Card]], its Conductors\' newest words and latest tool call, its busy sessions. No account.',
+            back: 'For each program: its [[📇 Card]], whole (the very short summary every program keeps), its Conductors\' newest words and latest tool call, its busy sessions. No account.',
             brief: [
+              {title: 'Why so much in so little: the card', lines: [
+                'The heart of each block is the program\'s [[📇 Card]], printed whole: a very short summary that is already built into every program. It has three short fields, kept with `oc.sh card`: **Purpose** (a paragraph), **Result** (a paragraph) and **Owed** (a few one-line items). Each field draws a warning past 700 characters and is refused past 1,400, so the card stays short by design. It is not the program\'s root note, which can run to hundreds of KB (Sample Swarm\'s is about 197 KB). Each paragraph prints as one line, so a line can run to about 1,000 characters.',
+              ]},
               {title: 'What it is', lines: [
                 'The verbose boom with the account left out: everything else it shows, read straight from the sessions and the program\'s own records. No model is called, no agent is started or asked, no account is shown or built. So it comes back in seconds, every time, for every program at once.',
+                'Three ways to boom one program: `-v` adds the [[standing account]], written by a model and cached; a question goes to tool mode; `-v --no-summary` is neither, just the raw recent record, free and instant.',
               ]},
               {title: 'When to use it', lines: [
                 'To see what moved: a check-in every so often (`--since 1h`), or what a Conductor is doing right now, in its own words. For what a program is for, its story so far and what needs you, look at its [[standing account]] (`-v`); for anything else, ask a question (tool mode).',
@@ -468,14 +472,14 @@ window.opcHelpContent = {
               ['What it shows', 'One line per program active in the window (48 hours, or `--since`), running ones first, as the compact boom lists them. Each running or needs-you program (with `--all`, every one; or each program named) opens into a block: its line; its records line (SkyView, the newest Briefs, its [[policy|settings]], a quick program\'s job and state, its seal; `unknown` when the root note is too big to read cheaply); its 📇 Card (Purpose, Result, Owed: three short fields, printed whole, not the root note); the current Conductor\'s five newest messages, and every message of its newest round, with its latest tool call; the previous Conductor\'s closing turn, ending with its handoff message; and up to eight busy sessions, each with its newest line.'],
               ['Where it comes from', 'The sessions\' own histories (OpenCode\'s database, Claude Code\'s transcripts) and live states, the local Card, seal and star stores, History\'s list of programs, and one read of each shown program\'s root note from the Workflowy daemon\'s cache, never a live read.'],
               ['The long answer lives', 'Only in the output. Nothing is written, cached or pushed to the Markdown modal.'],
-              ['What comes back', 'Those blocks, each message cropped to its first and last 350 characters around a `… [middle cropped] …` mark (the handoff message to 700 and 900): about 1,500 to 2,500 tokens a program, however big the program. No account, and no last-hour appendix: that belongs to the account.'],
+              ['What comes back', 'Those blocks, each message cropped to its first and last 350 characters around a `… [middle cropped] …` mark (the handoff message to 700 and 900; a short message prints whole): about 1,500 to 2,500 tokens a program, however big the program. No account, and no last-hour appendix: that belongs to the account.'],
               ['What it costs', 'Seconds (measured: 8 to 10, the session reads). No tokens, no quota, no agent woken.'],
               ['The doorbell', 'Nothing to wait for: it returns in seconds.'],
             ],
             fine: [
               '- `--no-summary` needs `-v` to mean anything: on the compact list it changes nothing, since that never calls a model.',
               '- `--no-summary` wins over every other account option: beside it, a question, `--tools` or `--refresh` starts nothing.',
-              '- The boom\'s own agents (the gatherer, the answering agent) may only look this way: a build asked for by one of them is refused.',
+              '- The boom\'s own agents (the gatherer, the answering agent) may only look this way: a build asked for by one of them is refused, because a summary build from inside one would recurse.',
               '- `oc.sh view --json -v --no-summary` gives the same view as one JSON object: each program\'s `detail` holds its records line, its Conductors\' messages and latest tool call and its busy sessions, with `summary.status` `disabled`.',
               '- Code: `scripts/oc_view_now.py` (`build_now`, `program_detail`, `program_block`).',
             ],

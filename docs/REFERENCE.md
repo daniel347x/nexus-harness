@@ -304,10 +304,20 @@ whoever starts the boom. The writer and the follow-up selector are Claude-only e
 accepts only `claude-…` ids). A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
-the last hour with its Conductors' newest words (about 4 KB each), deterministic and instant: the sessions' own
-histories and states, the local card, seal and star stores, History's program list and one cache-only read of
-each shown root note; no model call, no agent, nothing written or cached (`--json` gives the same detail with
-`summary.status: disabled`).
+the last hour with its Conductors' newest words, deterministic and back in seconds (measured 8–10 s, the local
+reads; no quota): the sessions' own histories and states, the local card, seal and star stores, History's program
+list and one cache-only read of each shown root note; no model call, no agent, nothing written or cached (`--json`
+gives the same detail with `summary.status: disabled`); one named program works the same way. **What carries it is
+the 📇 card, printed whole and short by design:** three fields kept with `oc.sh card` (Purpose and Result a
+paragraph each, Owed a few one-line items; each part warns past 700 characters and is refused past 1,400,
+`program_cards.WARN_CHARS`/`MAX_CHARS`), not the program's root note, which can run to hundreds of KB (Signal
+Swarm's about 197 KB); each paragraph prints as one line, up to about 1,000 characters. Each message is cut to its
+first and last 350 characters around `… [middle cropped] …` (`TEXT_CROP`; a short one prints whole), the previous
+Conductor's handoff final to 700 + 900 (`FINAL_CROP`), and up to eight busy sessions show their newest line
+(`WORKER_LINES`): about 1,500–2,500 tokens a program (5–8 KB measured), whatever the program's size.
+`--no-summary` needs `-v`: the compact list never calls a model, so there it changes nothing. One program can be
+boomed three ways: `-v` adds the standing account (written by a model, cached), a question goes to tool mode, and
+`-v --no-summary` is neither, the raw recent record, free and instant.
 
 **Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find -` reads the question
 from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the
@@ -553,7 +563,8 @@ twin (an unknown agent warns and uses the default; a model that is not a Claude 
 `claude-haiku-5-5:xhigh`). A gatherer refused at its start falls back once to `quick-glm53sub-max`
 (`quick-haiku55-xhigh` under the rule; `OC_VIEW_RESEARCH_FALLBACK`). The Max quota is checked only for a Claude
 answering agent; with every Claude seat taken it waits up to 10 minutes. A boom seat (launcher `oc_view.answer` or
-`oc_view.research`) is refused any summary build; `-v --no-summary` still works.
+`oc_view.research`) is refused any summary build, because a build from inside one would recurse; it looks at a
+program only with `-v --no-summary`.
 
 Publication is local. **JSON creates no Workflowy AP** and exposes null `update.result`/`update.doorbell`; poll
 the same view. Text callers without `--wait` may get a marker-only AP and the existing `seat wait --socket`

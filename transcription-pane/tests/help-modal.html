@@ -98,6 +98,10 @@
       /No model is called, no agent is started or asked/.test(said('no-summary-boom'))&&/-v --since 1h --no-summary/.test(said('no-summary-boom'))&&
       /handoff message/.test(said('no-summary-boom'))&&/never a live read/.test(said('no-summary-boom'))&&/starts nothing/.test(said('no-summary-boom'))&&
       /summary\.status/.test(said('no-summary-boom'))&&/No-summary boom/.test(said('verbose-boom'))&&/raises `--max` to at least 540/.test(said('ask')));
+    check('content: the No-summary boom opens with the card (whole, short by design, not the root note), then the three ways to boom one program; its seats\' rule carries its reason',
+      /the card/.test(all.find(e=>e.id==='no-summary-boom').brief[0].title)&&/not the program's root note, which can run to hundreds of KB/.test(said('no-summary-boom'))&&
+      /`oc\.sh card`/.test(said('no-summary-boom'))&&/refused past 1,400/.test(said('no-summary-boom'))&&/Three ways to boom one program/.test(said('no-summary-boom'))&&
+      /a short message prints whole/.test(said('no-summary-boom'))&&/would recurse/.test(said('no-summary-boom')));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
