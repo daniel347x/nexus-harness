@@ -1132,7 +1132,7 @@ class EarlierWF(FakeWF):
     """The program's own scry, plus archive-served Dock scries and the session Dock's archive-inclusive peek."""
     def __init__(self, rows, docks=(), siblings=()):
         super().__init__(rows)
-        self.docks = {dock[0]["id"]: dock for dock in docks}
+        self.docks = {key: dock for dock in docks for key in (dock[0]["id"], dock[0]["name"].split()[0])}
         self.siblings = list(siblings)
 
     async def call(self, family, verb, params):
@@ -1215,3 +1215,14 @@ def test_a_ledger_dock_that_cannot_be_read_is_a_pending_gap_and_the_packet_still
     assert result["earlierRecords"] == []
     gap = next(item for item in result["coverage"]["missing"] if item.get("class") == "earlier record")
     assert gap["handle"] == uid(990) and gap["pending"] and result["coverage"]["status"] == "partial"
+
+
+def test_earlier_records_named_by_the_root_note_s_own_line_are_read_when_their_title_says_so():
+    rows, _ = earlier_program()
+    rows[0]["note"] = ("Earlier record, cut at -036 (everything before it): [ap:DOCK04], left beside this root's old "
+                       "home in Manager-Session-104.\nEarlier record, misnamed: [ap:NOTDCK].\n\n" + rows[0]["note"])
+    old = earlier_dock(930, "DOCK04", "036", note="A hand-made earlier record.")
+    stray = [{**node(940, "NOTDCK", "📦 A plain node", "Not an earlier record.", parent=500), "_nexus_archive": True}]
+    result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, stray]), earlier_records=True)
+    assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK04]", "the root note")]
+    assert uid(931) in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]

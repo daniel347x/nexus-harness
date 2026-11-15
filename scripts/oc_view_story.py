@@ -1041,7 +1041,7 @@ async def _earlier_records(wf, root, known=()):
     """The program's earlier-record Docks, each scried whole, archive-inclusive: (rows, records, notes, missing).
 
     The cut ledger first (each `cut` receipt names the root and its Dock, wherever the root stood then); then the
-    root's siblings, archive-inclusive, whose title is the root's title plus ` · earlier record, cut at -` and whose
+    root note's own `Earlier record …: [ap:X]` lines (hand-made and older cuts); then the root's siblings, archive-inclusive, whose title is the root's title plus ` · earlier record, cut at -` and whose
     note names the root (a cut the ledger does not hold). Rows are the program's own (in_program); an archive-served
     Dock's rows are marked archived. A Dock the program's own scry already holds (`known`) is not read twice."""
     from oc_archive_cut import ledger_read
@@ -1056,6 +1056,11 @@ async def _earlier_records(wf, root, known=()):
                 and (event.get("root") == root["id"] or root.get("ap_id") and event.get("program") == root["ap_id"])
                 and event["dock"] not in [dock for dock, _ in docks]):
             docks.append((event["dock"], "the cut ledger"))
+    # A hand-made or older cut is named by the root note's own line ("Earlier record, cut at -036 …: [ap:X]"), as
+    # the DECISION audit counted them ([ap:PZKKRS]); its Dock's title must say "earlier record".
+    for line in (root.get("note") or "").splitlines():
+        if re.match(r"^\W*earlier record\b", line, re.I):
+            docks.extend((handle, "the root note") for handle in _references(line) if handle not in [dock for dock, _ in docks])
     base = _plain_title(root.get("title") or root.get("name")).split(" — ", 1)[0]
     if root.get("parent_id") and base:
         try:
@@ -1080,14 +1085,16 @@ async def _earlier_records(wf, root, known=()):
                     _archive_rows(child)
             inventory = inventory_from_scry(reply)
         except Exception as error:  # noqa: BLE001
-            if source == "the cut ledger":
+            if source != "a sibling of the root":
                 missing.append({"handle": dock, "class": "earlier record", "pending": True,
-                                "reason": f"Earlier-record Dock named by the cut ledger unavailable: {error}"})
+                                "reason": f"Earlier-record Dock named by {source} unavailable: {error}"})
             continue
         dock_row = inventory["root"]
         if dock_row["id"] == root["id"] or dock_row["id"] in known or any(record["dock"] == dock_row["id"] for record in records):
             continue
-        if source != "the cut ledger" and not _names_root(dock_row.get("note"), root):
+        if source == "a sibling of the root" and not _names_root(dock_row.get("note"), root):
+            continue
+        if source == "the root note" and "earlier record" not in _plain_title(dock_row.get("title")).lower():
             continue
         for row in inventory["rows"]:
             if archived or row.get("_nexus_archive"):
@@ -1183,7 +1190,7 @@ def _finalize(result, current=None):
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows; earlier_records=True (tool mode) also finds the program's earlier-record Docks (the cut ledger first, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history (result["earlierRecords"]); False keeps the packet byte for byte.,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows; earlier_records=True (tool mode) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history (result["earlierRecords"]); False keeps the packet byte for byte.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
