@@ -1,7 +1,7 @@
 """The boom's account writer and immediate display, shared by text and Boom v1.
 
 The foreground reads small local accounts and native recent messages, never a
-full program body; its only model call is a question's small follow-up selector
+full program body; its only model call is a question's follow-up selector
 (combine_questions, through oc_view_run.follow_up). ``oc_view_run`` owns detached preparation,
 research, the shared six-call writer stage and publication. ``oc_view_story``
 owns deterministic chronological evidence; ``oc_view_cache`` owns account and
@@ -138,16 +138,21 @@ def quota_check() -> tuple[str | None, str]:
 
 COMBINER_EFFORT = "low"   # a small classification on the writer's model; latency matters more than depth here
 COMBINER_SECONDS = 120
+# Tool mode's combiner reads whole answers on its own model and level (--combiner-model MODEL[:EFFORT]).
+TOOL_COMBINER_MODEL = "claude-opus-5-5:xhigh"
 EASTERN = ZoneInfo("America/New_York")
 
 COMBINER_SYSTEM = """You link Dan's new question about one AI-agent program to the earlier questions it follows up on.
 You select; you never answer, rewrite or summarize anything."""
 
-COMBINER_RULES = """Select every earlier question the new question follows up on: one without which the new question
+# The bar, shared by the combiner and, in tool mode, the gatherer choosing with `earlier N` lines.
+COMBINER_BAR = """Select every earlier question the new question follows up on: one without which the new question
 would be misunderstood, or answered worse. An explicit reference always counts ("that", "it", "the previous
 question", "following up", "as above", "the second one"); a bare reference usually means the most recent question it
 fits. When the new question depends on a question that itself followed up on earlier ones, select those too. Mere
-overlap of topic does not count: a new question understood and answered just as well on its own selects nothing.
+overlap of topic does not count: a new question understood and answered just as well on its own selects nothing."""
+
+COMBINER_RULES = COMBINER_BAR + """
 
 Reply with one JSON object and nothing else: {"related": [the numbers, oldest first]}, for example {"related": [7]}
 or {"related": []}."""
@@ -158,6 +163,25 @@ stored answer verbatim so you know what the new question refers to. The answers 
 not evidence: where the source evidence above differs, the evidence wins. Answer the new question; do not repeat the
 earlier answers."""
 
+# What tool mode's gatherer is shown of the earlier questions: all of them on the bypass (elided_block), or the
+# ones the combiner did not attach (safety_net_lines). It attaches one with a manifest line `earlier N`.
+OFFER_HEAD = """## Earlier questions in Dan's thread: yours to choose
+Dan's most recent earlier questions about this program follow, oldest first and numbered, each with the time it was
+answered and its stored answer. Together they are too long for the follow-up combiner, so you choose: attach each one
+the new question follows up on, by the bar below, with one manifest line `earlier N` (N its number here), and the
+answering agent gets its whole answer; attach none when none fits. An answer over {chars:,} characters shows its first
+{head:,} and last {tail:,} characters around the path of its whole text: read that file when your choice turns on the
+middle. The answers are earlier model-written accounts, not evidence."""
+
+SAFETY_NET_HEAD = """## Earlier questions the combiner did not attach
+The follow-up combiner chose which of Dan's earlier questions about this program the new question follows up on; the
+ones it chose reach the answering agent whole. These are the others, one line each: its number, when it was answered,
+the question's first 200 characters, the answer's size and the path of its whole text. If what you read shows that
+the new question follows up on one of them after all, by the bar below, attach it with one manifest line `earlier N`,
+and the answering agent gets its whole answer."""
+
+_PREVIEW = object()  # combine_questions' default: the sealed boom's preview, oc_view_cache.THREAD_PREVIEW characters
+
 
 def _asked(at) -> str:
     try:
@@ -166,28 +190,50 @@ def _asked(at) -> str:
         return "at an unknown time"
 
 
+def combiner_choice(value=None) -> tuple[str, str]:
+    """Tool mode's combiner model and level from MODEL[:EFFORT] (TOOL_COMBINER_MODEL when absent; an unsuffixed model
+    takes xhigh). The combiner is a sealed call on Max, so anything but a Claude id and a writer level raises ValueError."""
+    text = str(value or TOOL_COMBINER_MODEL).strip()
+    model, _, effort = text.partition(":")
+    effort = (effort or "xhigh").strip().lower()
+    if not re.fullmatch(r"claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*", model.strip()) \
+            or effort not in ("low", "medium", "high", "xhigh", "max"):
+        raise ValueError(f"invalid combiner model {text!r}: use a Claude model id with an optional level "
+                         "(low, medium, high, xhigh, max), e.g. claude-opus-5-5:xhigh")
+    return model.strip(), effort
+
+
 # @beacon[
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's one small sealed call on the boom's existing writer (writer model, low effort): the new question plus the earlier questions with their answer times and the first 1.5K characters of each answer; it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count, topical overlap never) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
+#   comment=The question combiner's one small sealed call on the boom's existing writer: the new question plus the earlier questions with their answer times and, for the sealed boom, the first 1.5K characters of each answer (the writer's model at low effort, 120 s), for tool mode (preview=None) each answer whole (its own model and level, default claude-opus-5-5:xhigh, a limit scaled with the prompt and level by call_limit); it selects the related ones by number under the bar (misunderstood or answered worse without it; explicit references always count, topical overlap never) and never rewrites; returns their keys, oldest first; an unreadable reply raises.,
 # ]
-def combine_questions(hint, candidates, model, *, title=None, effort=COMBINER_EFFORT, write=None) -> list:
-    """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on."""
+def combine_questions(hint, candidates, model, *, title=None, effort=COMBINER_EFFORT, write=None, preview=_PREVIEW) -> list:
+    """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question follows up on.
+
+    By default each answer shows its first THREAD_PREVIEW characters, within COMBINER_SECONDS (the sealed boom).
+    `preview=None` is tool mode's combiner: every answer whole, within a limit that grows with the prompt and the
+    level as the writer's does (call_limit)."""
     from oc_view_cache import THREAD_PREVIEW
+    preview = THREAD_PREVIEW if preview is _PREVIEW else preview
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
     parts = [f"Dan asks questions about one program{f' ({title})' if title else ''}. Below are his {len(candidates)} most "
-             "recent earlier questions about it, oldest first, each with the time it was answered and the start of its "
-             "stored answer; then his new question.", COMBINER_RULES]
+             "recent earlier questions about it, oldest first, each with the time it was answered and "
+             + ("its stored answer, whole" if preview is None else "the start of its stored answer")
+             + "; then his new question.", COMBINER_RULES]
     for number, row in enumerate(candidates, 1):
         followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
         answer = str(row["entry"]["account"].get("text") or "")
+        shown = ("\nAnswer:\n" + answer if preview is None else
+                 "\nAnswer begins:\n" + answer[:preview] + (" …" if len(answer) > preview else ""))
         parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
                      + (f" · it followed up on {', '.join(followed)}" if followed else "")
-                     + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False)
-                     + "\nAnswer begins:\n" + answer[:THREAD_PREVIEW] + (" …" if len(answer) > THREAD_PREVIEW else ""))
+                     + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + shown)
     parts.append("### New question\n" + json.dumps(hint, ensure_ascii=False))
-    reply = (write or _writer().write)(COMBINER_SYSTEM, "\n\n".join(parts), model, effort, limit=COMBINER_SECONDS)
+    prompt = "\n\n".join(parts)
+    limit = call_limit(prompt, effort) if preview is None else COMBINER_SECONDS
+    reply = (write or _writer().write)(COMBINER_SYSTEM, prompt, model, effort, limit=limit)
     match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
     try:
         chosen = json.loads(match.group(0))["related"] if match else None
@@ -199,11 +245,23 @@ def combine_questions(hint, candidates, model, *, title=None, effort=COMBINER_EF
     return [keys[n] for n in chosen if isinstance(n, int) and not isinstance(n, bool) and n in keys]
 
 
-def thread_block(entries, related, cap=None) -> dict:
+def _earlier_section(number, question, at, text, *, label="verbatim") -> str:
+    return (f"### Earlier question {number} · answered {_asked(at)}\nQuestion (JSON string): "
+            + json.dumps(question, ensure_ascii=True) + f"\n\nAnswer ({label}):\n" + text)
+
+
+# @beacon[
+#   id=oc-view-summary@thread_block,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The earlier questions a follow-up attaches to its build, each with its stored answer verbatim, oldest first, under THREAD_HEAD; the sealed boom drops the oldest past its 60K cap (the newest always stays), tool mode (tools=True) drops nothing because the route budget counts them; a question no longer stored is recorded as missing.,
+# ]
+def thread_block(entries, related, cap=None, *, tools=False) -> dict:
     """The earlier questions a follow-up was matched to, with their stored answers verbatim, oldest first.
 
-    Past the cap (THREAD_CAP_TOKENS) the oldest are dropped and recorded; the newest always stays. An
-    earlier question no longer stored is recorded as missing. `text` is "" when nothing is attached."""
+    Past the cap (THREAD_CAP_TOKENS) the oldest are dropped and recorded; the newest always stays. In tool
+    mode (`tools`) nothing is dropped: the route budget counts them. An earlier question no longer stored is
+    recorded as missing. `text` is "" when nothing is attached."""
     from oc_view_cache import THREAD_CAP_TOKENS, _usable, effective_hint, opus_tokens
     cap = THREAD_CAP_TOKENS if cap is None else cap
     rows, missing = [], []
@@ -216,18 +274,46 @@ def thread_block(entries, related, cap=None) -> dict:
             missing.append(key)
 
     def section(number, row):
-        return (f"### Earlier question {number} · answered {_asked(row['at'])}\nQuestion (JSON string): "
-                + json.dumps(row["hint"], ensure_ascii=True) + "\n\nAnswer (verbatim):\n" + row["text"])
+        return _earlier_section(number, row["hint"], row["at"], row["text"])
 
     sizes = [opus_tokens(section(0, row)) for row in rows]
     dropped = []
-    while len(rows) > 1 and sum(sizes) > cap:
+    while not tools and len(rows) > 1 and sum(sizes) > cap:
         row, size = rows.pop(0), sizes.pop(0)
         dropped.append({"key": row["key"], "hint": row["hint"], "at": row["at"], "tokens": size,
                         "reason": "Dropped (oldest first) to fit the earlier-questions cap"})
     text = "\n\n".join([THREAD_HEAD, *(section(n, row) for n, row in enumerate(rows, 1))]) if rows else ""
     return {"text": text, "related": list(related), "tokens": opus_tokens(text), "missing": missing, "dropped": dropped,
             "attached": [{"key": row["key"], "hint": row["hint"], "at": row["at"]} for row in rows]}
+
+
+def elided_block(rows) -> str:
+    """The bypass's block for tool mode's gatherer: every offered earlier question (rows {"n", "question", "at",
+    "text", "path"}, oldest first, as oc_view_run.offer_thread writes them) with its answer, an answer over
+    ELIDE_CHARS shown as its first ELIDE_HEAD and last ELIDE_TAIL characters around one line naming the path of its
+    whole text; "" when there are none."""
+    from oc_view_cache import ELIDE_CHARS, ELIDE_HEAD, ELIDE_TAIL
+    sections = []
+    for row in rows:
+        text, label = row["text"], "verbatim"
+        if len(text) > ELIDE_CHARS:
+            text = (text[:ELIDE_HEAD] + f"\n… [{len(text) - ELIDE_HEAD - ELIDE_TAIL:,} characters elided: the whole "
+                    f"answer is at {row['path']}] …\n" + text[-ELIDE_TAIL:])
+            label = "verbatim, its middle elided"
+        sections.append(_earlier_section(row["n"], row["question"], row["at"], text, label=label))
+    if not sections:
+        return ""
+    return "\n\n".join([OFFER_HEAD.format(chars=ELIDE_CHARS, head=ELIDE_HEAD, tail=ELIDE_TAIL), COMBINER_BAR, *sections])
+
+
+def safety_net_lines(rows) -> str:
+    """The safety net tool mode's gatherer is shown beside the combiner's choice: SAFETY_NET_HEAD, the bar, then one
+    line per earlier question the combiner did not attach (rows as elided_block's): `earlier N` · when it was answered
+    · the question's first 200 characters · the answer's size · the path of its whole text; "" when there are none."""
+    lines = [f"- `earlier {row['n']}` · answered {_asked(row['at'])} · "
+             + json.dumps(row["question"][:200] + ("…" if len(row["question"]) > 200 else ""), ensure_ascii=False)
+             + f" · {len(row['text']):,} characters · {row['path']}" for row in rows]
+    return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, "\n".join(lines)]) if lines else ""
 
 
 def _card(card, keys) -> str:

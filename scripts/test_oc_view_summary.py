@@ -1,4 +1,5 @@
 """Story prompt, single sealed writer and additive projections; cache/cadence live in their own owner tests."""
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -199,3 +200,115 @@ def test_combine_questions_sends_previews_in_order_and_selects_by_number():
     assert S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": '{"related": []}'}) == []
     with pytest.raises(ValueError):
         S.combine_questions("New", rows, "m", write=lambda *a, **k: {"text": "Probably the second one."})
+
+
+def three_big_answers():
+    big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
+    return big, {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second? é", 1.8e9 + 60, big("TWO")),
+                 "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
+
+
+def test_the_sealed_combiner_and_the_capped_thread_block_are_byte_identical_to_before_tool_mode():
+    """Digests taken on main 2472867, before tool mode's combiner: the sealed combiner's system prompt and prompt
+    (1.5K previews) on the writer's model at low effort within 120 s, and the thread block under its 60K cap."""
+    rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, "A" * 2000)},
+            {"key": "k2", "hint": "Why did it fail?\nAnd é \U0001F4C7?", "at": 1.8e9 + 60,
+             "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
+    seen = {}
+
+    def write(system, prompt, model, effort, limit):
+        seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
+        return {"text": '{"related": [1]}'}
+    assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
+                               write=write) == ["k1"]
+    assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
+        "c808c9791d798a246534311273196a2017e43d718c6e994db6a1263a663669fa"
+    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "low", 120)
+    _big, entries = three_big_answers()
+    for cap in (60_000, None):
+        block = S.thread_block(entries, ["k1", "k2", "k3"], cap=cap)
+        assert hashlib.sha256(json.dumps(block, sort_keys=True).encode("utf-8")).hexdigest() == \
+            "bc4c46aebc2b90e72f77c0ef06802e88dfc0677eedd16427ef339e8824c82891"
+
+
+def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its_prompt_and_level():
+    long = "A" * 9_000 + " THE END OF THE FIRST ANSWER"
+    rows = [{"key": "k1", "hint": "What happened in leg 2?", "at": 1.8e9, "entry": stored("x", 0, long)},
+            {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60, "entry": stored("y", 0, "B" * 100)}]
+    seen = []
+
+    def write(system, prompt, model, effort, limit):
+        seen.append({"system": system, "prompt": prompt, "model": model, "effort": effort, "limit": limit})
+        return {"text": '{"related": [1]}'}
+    assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", preview=None, write=write) == ["k1"]
+    prompt = seen[0]["prompt"]
+    assert 'Question: "What happened in leg 2?"\nAnswer:\n' + long + "\n\n### Earlier question 2" in prompt
+    assert "Answer begins" not in prompt and "B" * 100 in prompt
+    assert "each with the time it was answered and its stored answer, whole; then his new question." in prompt
+    assert S.COMBINER_RULES in prompt and seen[0]["system"] == S.COMBINER_SYSTEM  # the same bar and JSON reply
+    assert (seen[0]["model"], seen[0]["effort"]) == ("claude-opus-5-5", "xhigh")
+    assert seen[0]["limit"] == S.call_limit(prompt, "xhigh") == 3 * S.CALL_SECONDS
+    S.combine_questions("And then?", rows, "claude-opus-5-5", effort="low", preview=None, write=write)
+    assert seen[1]["limit"] == S.CALL_SECONDS  # its level
+    huge = [{**rows[0], "entry": stored("x", 0, "C" * 600_000)}]
+    S.combine_questions("And then?", huge, "claude-opus-5-5", effort="max", preview=None, write=write)
+    assert seen[2]["limit"] == S.call_limit(seen[2]["prompt"], "max") > 5 * S.CALL_SECONDS  # and its prompt
+
+
+def test_combiner_choice_defaults_to_opus_at_xhigh_and_refuses_anything_but_a_claude_call():
+    assert S.TOOL_COMBINER_MODEL == "claude-opus-5-5:xhigh"
+    assert S.combiner_choice() == S.combiner_choice(None) == ("claude-opus-5-5", "xhigh")
+    assert S.combiner_choice("claude-opus-5-5:low") == ("claude-opus-5-5", "low")
+    assert S.combiner_choice("claude-haiku-5-5") == ("claude-haiku-5-5", "xhigh")  # an unsuffixed model: xhigh
+    assert S.combiner_choice(" claude-sonnet-5-5:MAX ") == ("claude-sonnet-5-5", "max")
+    for bad in ("gpt-6.1", "openai/gpt-6.1:high", "claude-opus-5-5:extreme", "deepseek-v4-flash:max"):
+        with pytest.raises(ValueError, match="invalid combiner model"):
+            S.combiner_choice(bad)
+
+
+def test_thread_block_is_uncapped_in_tool_mode():
+    big, entries = three_big_answers()
+    block = S.thread_block(entries, ["k1", "k2", "k3"], cap=60_000, tools=True)
+    assert [row["key"] for row in block["attached"]] == ["k1", "k2", "k3"] and block["dropped"] == []
+    assert all(big(tag) in block["text"] for tag in ("ONE", "TWO", "THREE")) and block["tokens"] > 60_000
+    assert S.thread_block(entries, ["k1", "k2", "k3"], tools=True) == block
+    assert S.thread_block(entries, ["gone", "k3"], tools=True)["missing"] == ["gone"]
+
+
+def offered_row(n, question, text, path):
+    return {"n": n, "key": f"k{n}", "question": question, "at": 1.8e9 + 60 * n, "characters": len(text),
+            "path": path, "text": text}
+
+
+def test_elided_block_shows_each_long_answer_s_head_and_tail_around_the_path_of_its_whole_text():
+    at_the_line = "W" * 4_000
+    over_it = "a" * 4_001
+    long = "H" * 2_500 + "M" * 1_501 + "T" * 1_000
+    rows = [offered_row(1, "First?", at_the_line, "/x/earlier/01.md"),
+            offered_row(2, "Second?\nTwo lines", long, "/x/earlier/02.md"),
+            offered_row(3, "Third?", over_it, "/x/earlier/03.md")]
+    block = S.elided_block(rows)
+    head = S.OFFER_HEAD.format(chars=4_000, head=2_500, tail=1_000)
+    assert block.startswith(head + "\n\n" + S.COMBINER_BAR + "\n\n### Earlier question 1 · answered ")
+    assert "## Earlier questions in Dan's thread: yours to choose" in head and "`earlier N`" in head
+    assert "4,000" in head and "2,500" in head and "1,000" in head
+    assert 'Question (JSON string): "First?"\n\nAnswer (verbatim):\n' + at_the_line + "\n\n### Earlier question 2" in block
+    assert ('Question (JSON string): "Second?\\nTwo lines"\n\nAnswer (verbatim, its middle elided):\n' + "H" * 2_500
+            + "\n… [1,501 characters elided: the whole answer is at /x/earlier/02.md] …\n" + "T" * 1_000) in block
+    assert "M" * 10 not in block
+    assert block.endswith("a" * 2_500 + "\n… [501 characters elided: the whole answer is at /x/earlier/03.md] …\n"
+                          + "a" * 1_000)
+    assert block.index("Earlier question 1 ·") < block.index("Earlier question 2 ·") < block.index("Earlier question 3 ·")
+    assert S.elided_block([]) == ""
+
+
+def test_safety_net_lines_give_one_line_per_unattached_candidate_with_number_time_question_size_and_path():
+    question = "Q" * 250 + "\nits second line"
+    rows = [offered_row(2, "Short?", "x" * 12_345, "/x/earlier/02.md"),
+            offered_row(5, question, "y" * 10, "/x/earlier/05.md")]
+    text = S.safety_net_lines(rows)
+    assert text.startswith(S.SAFETY_NET_HEAD + "\n\n" + S.COMBINER_BAR + "\n\n")
+    lines = text.split("\n\n")[-1].split("\n")
+    assert lines == [f'- `earlier 2` · answered {S._asked(1.8e9 + 120)} · "Short?" · 12,345 characters · /x/earlier/02.md',
+                     f'- `earlier 5` · answered {S._asked(1.8e9 + 300)} · "{"Q" * 200}…" · 10 characters · /x/earlier/05.md']
+    assert "`earlier N`" in S.SAFETY_NET_HEAD and S.safety_net_lines([]) == ""

@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -665,6 +666,207 @@ def test_the_same_words_asked_without_standalone_claim_the_account_for_dans_thre
     shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"))
     assert shown["cache"]["focusMatched"] and "standalone" not in cache.load_entry(key)
     assert [row["key"] for row in C.earlier_questions(cache.entries(), "Another question?")] == [key]
+
+
+def tool_follow_up(cache, hint, *, combiner=None, now=10000, combiner_model=None):
+    return R.follow_up(cache, hint, model=CONFIG["model"], title="Meaningful program", now=now, combiner=combiner,
+                       tools=C.tool_numbers("large"), combiner_model=combiner_model)
+
+
+def test_the_sealed_follow_up_calls_its_combiner_and_keeps_its_decision_as_before(cache):
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    calls = []
+    decision = R.follow_up(cache, "And then?", model="claude-opus-5-5", title="T", now=10000,
+                           combiner=lambda *a, **k: calls.append((a[2], k)) or [one])
+    assert calls == [("claude-opus-5-5", {"title": "T"})]  # no preview, no level: the sealed combiner's own
+    assert decision == {"candidates": [one], "related": [one], "questions": ["What happened in leg 2?"]}
+    assert cache.load_thread(C.account_key(PROGRAM, "And then?")) == {**decision, "at": 10000}
+    assert R.follow_up_key(PROGRAM, "And then?", decision) == C.account_key(PROGRAM, "And then?", thread=[one])
+
+
+def test_a_tool_follow_up_sends_whole_answers_to_its_combiner_and_records_the_offer(cache, monkeypatch):
+    seed(cache)  # the standing account is never a candidate
+    long = "Leg 2 failed its audit. " + "d" * 6_000 + " THE END"
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000, account=account(9000, text=long))
+    two, _ = seed(cache, hint="Why did the audit fail?", at=9100, account=account(9100, text="A missing lock."))
+    calls = []
+
+    def combiner(hint, candidates, model, **kw):
+        calls.append({"hint": hint, "keys": [row["key"] for row in candidates], "model": model, **kw})
+        return [two]
+    thread = tool_follow_up(cache, "Who fixed that lock?", combiner=combiner)
+    assert calls == [{"hint": "Who fixed that lock?", "keys": [one, two], "model": "claude-opus-5-5",
+                      "title": "Meaningful program", "effort": "xhigh", "preview": None}]
+    assert thread["offered"] == [
+        {"n": 1, "key": one, "question": "What happened in leg 2?", "at": 9000, "characters": len(long), "path": None},
+        {"n": 2, "key": two, "question": "Why did the audit fail?", "at": 9100, "characters": 15, "path": None}]
+    assert (thread["selected"], thread["related"], thread["selectedBy"], thread["bypass"], thread["block"]) == \
+        ([two], [two], "combiner", False, None)
+    assert thread["questions"] == ["Why did the audit fail?"] and thread["combinerModel"] == "claude-opus-5-5:xhigh"
+    assert thread["guardTokens"] == C.opus_tokens(len("What happened in leg 2?") + len(long)
+                                                  + len("Why did the audit fail?") + len("A missing lock."))
+    # End to end through the real combiner: the whole answer reaches the sealed call, on the requested model.
+    prompts = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, prompt, model, effort, limit:
+                                                              prompts.append((prompt, model, effort, limit))
+                                                              or {"text": '{"related": [1]}'}))
+    again = R.follow_up(cache, "And who reviewed the fix?", model="ignored in tool mode", now=10000, tools=True,
+                        combiner_model="claude-opus-5-5:high")
+    prompt, model, effort, limit = prompts[0]
+    assert long in prompt and (model, effort, limit) == ("claude-opus-5-5", "high", S.call_limit(prompt, "high"))
+    assert again["selected"] == [one] and again["combinerModel"] == "claude-opus-5-5:high"
+
+
+@pytest.mark.parametrize("extra, bypass", [(0, False), (1, True)])
+def test_the_tool_guard_is_80k_tokens_over_the_ten_questions_and_whole_answers(cache, extra, bypass):
+    total = 176_000  # characters: exactly the guard's 80K estimated tokens
+    assert C.opus_tokens(total) == C.THREAD_GUARD_TOKENS < C.opus_tokens(total + 1)
+    seed(cache)
+    hints = [f"Earlier question {n:02d}?" for n in range(10)]
+    room = total + extra - sum(map(len, hints))
+    sizes = [room // 10] * 9 + [room - 9 * (room // 10)]
+    keys = [seed(cache, hint=hint, at=9000 + n, account=account(9000 + n, text="a" * size))[0]
+            for n, (hint, size) in enumerate(zip(hints, sizes))]
+    calls = []
+    thread = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: calls.append(a) or [keys[-1]])
+    assert thread["guardTokens"] == C.THREAD_GUARD_TOKENS + extra
+    assert thread["bypass"] is bypass and len(calls) == (0 if bypass else 1)
+    assert [row["key"] for row in thread["offered"]] == keys and [row["n"] for row in thread["offered"]] == list(range(1, 11))
+    if bypass:
+        assert (thread["selected"], thread["related"], thread["selectedBy"]) == ([], [], "gatherer")
+        assert "combinerModel" not in thread
+        assert R.follow_up_key(PROGRAM, "And the eleventh?", thread, tools=True) == \
+            C.account_key(PROGRAM, "And the eleventh?", thread={"all": keys}, tools=True)
+    else:
+        assert (thread["selected"], thread["selectedBy"]) == ([keys[-1]], "combiner")
+    # Kept: a re-ask, a poll or a --wait-on makes no second call and no second measurement.
+    kept = tool_follow_up(cache, "And the eleventh?", combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001)
+    assert kept == {**thread, "at": 10000}
+
+
+def test_a_tool_decision_is_kept_per_words_and_mode(cache):
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+    hint = "Following up on that: who fixed it?"
+    calls = []
+
+    def combiner(new, candidates, model, **kw):
+        calls.append("tools" if "preview" in kw else "sealed")
+        return [one]
+    words = C.account_key(PROGRAM, hint)
+    tools = tool_follow_up(cache, hint, combiner=combiner)
+    assert calls == ["tools"] and cache.load_thread(words + "|tools") == {**tools, "at": 10000}
+    assert cache.load_thread(words) is None
+    assert tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("decision reused"), now=10001) == \
+        {**tools, "at": 10000}
+    # The same words in the sealed boom make their own call and keep their own decision; neither replaces the other.
+    ordinary = R.follow_up(cache, hint, model=CONFIG["model"], now=10002, combiner=combiner)
+    assert calls == ["tools", "sealed"] and ordinary == {"candidates": [one], "related": [one],
+                                                         "questions": ["What happened in leg 2?"]}
+    assert cache.load_thread(words + "|tools") == {**tools, "at": 10000}
+    assert tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("still kept"), now=10003)["tools"] is True
+    # Another earlier question answered: the candidates changed, so the combiner is asked again.
+    two, _ = seed(cache, hint="Why did the audit fail?", at=9500)
+    tool_follow_up(cache, hint, combiner=combiner, now=10004)
+    assert calls == ["tools", "sealed", "tools"]
+
+
+def test_a_failed_tool_combiner_stands_alone_and_is_never_kept(cache):
+    seed(cache)
+    one, _ = seed(cache, hint="What happened in leg 2?", at=9000)
+
+    def broken(*a, **k):
+        raise RuntimeError("Max quota exhausted")
+    thread = tool_follow_up(cache, "And why?", combiner=broken)
+    assert thread == {"candidates": [one], "related": [], "error": "Max quota exhausted", "tools": True}
+    assert cache.load_thread(C.account_key(PROGRAM, "And why?") + "|tools") is None
+    assert R.follow_up_key(PROGRAM, "And why?", thread, tools=True) == C.account_key(PROGRAM, "And why?", tools=True)
+    bad = tool_follow_up(cache, "And why?", combiner=lambda *a, **k: pytest.fail("no call"), combiner_model="gpt-6.1:high")
+    assert "invalid combiner model" in bad["error"] and bad["related"] == [] and bad["tools"] is True
+
+
+def test_follow_up_key_gives_each_tool_shape_its_own_key():
+    hint = "Who fixed it?"
+    ten = [f"k{n}" for n in range(1, 11)]
+    selected = {"tools": True, "related": ["k1", "k2"], "selected": ["k1", "k2"], "bypass": False,
+                "offered": [{"key": key} for key in ten]}
+    bypass = {**selected, "related": [], "selected": [], "bypass": True}
+    picked, offered = R.follow_up_key(PROGRAM, hint, selected, tools=True), R.follow_up_key(PROGRAM, hint, bypass, tools=True)
+    alone = C.account_key(PROGRAM, hint, tools=True)
+    assert picked == C.account_key(PROGRAM, hint, thread=["k1", "k2"], tools=True)
+    assert offered == C.account_key(PROGRAM, hint, thread={"all": ten}, tools=True)
+    assert R.follow_up_key(PROGRAM, hint, None, tools=True) == alone
+    assert R.follow_up_key(PROGRAM, hint, {"related": [], "error": "x", "tools": True}, tools=True) == alone
+    assert R.follow_up_key(PROGRAM, hint, {**selected, "related": [], "selected": []}, tools=True) == alone
+    assert R.follow_up_key(PROGRAM, hint, selected) == picked  # a tool decision never yields an ordinary key
+    ordinary = R.follow_up_key(PROGRAM, hint, {"candidates": ["k1"], "related": ["k1"], "questions": ["Q"]})
+    plain = C.account_key(PROGRAM, hint)
+    assert ordinary == C.account_key(PROGRAM, hint, thread=["k1"])
+    assert R.follow_up_key(PROGRAM, hint, None) == R.follow_up_key(PROGRAM, hint, {"related": [], "error": "x"}) == plain
+    assert len({plain, ordinary, alone, picked, offered}) == 5
+
+
+def offered_run(cache, hint, thread):
+    run = requested(cache, hint=hint, thread=thread)
+    R._save_run(cache, run, scratch=str(cache.scratch / run["runId"]))
+    return run, cache.scratch / run["runId"] / "earlier"
+
+
+def test_offer_thread_writes_the_bypass_s_ten_files_and_its_elided_block(cache):
+    seed(cache)
+    texts = [f"ANSWER {n} " + ("e" * 36_000 if n % 2 else "s" * 100) + f" END {n}" for n in range(10)]
+    keys = [seed(cache, hint=f"Question {n}?", at=9000 + n, account=account(9000 + n, text=text))[0]
+            for n, text in enumerate(texts)]
+    hint = "And the next one?"
+    thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: pytest.fail("over the guard: no call"))
+    assert thread["bypass"] and thread["block"] is None and all(row["path"] is None for row in thread["offered"])
+    run, folder = offered_run(cache, hint, thread)
+    offer = R.offer_thread(cache, run)
+    assert sorted(path.name for path in folder.iterdir()) == [f"{n:02d}.md" for n in range(1, 11)]
+    for n, (key, text) in enumerate(zip(keys, texts), 1):
+        path = folder / f"{n:02d}.md"
+        body = path.read_text(encoding="utf-8")
+        assert body.startswith(f"### Earlier question {n} · answered ") and f'"Question {n - 1}?"' in body
+        assert body.endswith("Answer (verbatim):\n" + text + "\n")
+        assert offer["offered"][n - 1] == {"n": n, "key": key, "question": f"Question {n - 1}?", "at": 9000 + n - 1,
+                                           "characters": len(text), "path": str(path)}
+    block = offer["block"]
+    assert block.startswith("## Earlier questions in Dan's thread: yours to choose")
+    for n, text in enumerate(texts, 1):
+        if len(text) > C.ELIDE_CHARS:
+            assert (text[:C.ELIDE_HEAD] + f"\n… [{len(text) - C.ELIDE_HEAD - C.ELIDE_TAIL:,} characters elided: the whole "
+                    f"answer is at {folder / f'{n:02d}.md'}] …\n" + text[-C.ELIDE_TAIL:]) in block
+        else:
+            assert "Answer (verbatim):\n" + text in block
+    assert (offer["selected"], offer["selectedBy"], offer["bypass"]) == ([], "gatherer", True)
+    assert cache.load_run(run["runId"])["thread"] == offer  # the receipt carries it, for the brief and `earlier N`
+    # Offered once: an owner restarting while the gatherer may be reading the files leaves them as they are.
+    (folder / "01.md").write_text("being read", encoding="utf-8")
+    assert R.offer_thread(cache, run) == offer and (folder / "01.md").read_text(encoding="utf-8") == "being read"
+
+
+def test_offer_thread_gives_the_combiner_s_choice_a_safety_net_of_the_others(cache):
+    seed(cache)
+    keys = [seed(cache, hint=f"Question {n}?", at=9000 + n, account=account(9000 + n, text=f"Answer {n}."))[0]
+            for n in range(4)]
+    hint = "Following up on question 2?"
+    thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: [keys[2]])
+    run, folder = offered_run(cache, hint, thread)
+    shutil.rmtree(cache.account_path(keys[0]).parent)  # swept before the owner offered it
+    offer = R.offer_thread(cache, run)
+    assert offer["offered"][0]["path"] is None and not (folder / "01.md").exists()
+    assert all(Path(row["path"]).read_text(encoding="utf-8").endswith(f"Answer {row['n'] - 1}.\n")
+               for row in offer["offered"][1:])
+    assert offer["block"].startswith(S.SAFETY_NET_HEAD)
+    lines = [line for line in offer["block"].split("\n") if line.startswith("- `earlier ")]
+    assert [line.split("`")[1] for line in lines] == ["earlier 2", "earlier 4"]  # neither the pick nor the swept one
+    assert lines[0].endswith(" · 9 characters · " + str(folder / "02.md")) and '"Question 1?"' in lines[0]
+    assert (offer["selected"], offer["selectedBy"], offer["bypass"]) == ([keys[2]], "combiner", False)
+    # Nothing to offer: a run without a tool thread is left as it is.
+    assert R.offer_thread(cache, {"thread": {"candidates": keys, "related": [keys[2]]}}) == \
+        {"candidates": keys, "related": [keys[2]]}
+    assert R.offer_thread(cache, {}) is None
 
 
 def test_research_cut_reoffers_a_skipped_change_until_incorporated():

@@ -6,7 +6,8 @@ sealed writer run here, with a new process session, DEVNULL stdio and no inherit
 descriptors. Under the budget the writer reads the whole packet (direct); over it a
 gatherer selects (gathered): a delta on the standing account's previous account when its
 update is due, while a question is always built fresh. A follow-up question (follow_up,
-in the foreground) carries its earlier questions and their answers, attached verbatim.
+in the foreground) carries its earlier questions and their answers, attached verbatim; in tool
+mode its combiner reads whole answers, or past the guard the gatherer chooses (offer_thread).
 Publication is local; text callers may attach marker-only APs. An explicit --research
 publishes its exact LF answer file before its compatible cache.
 The existing ``seat wait --socket`` surface reads these same receipts.
@@ -281,41 +282,124 @@ def _packet_metadata(cache):
 #   id=oc-view-run@follow_up,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The question combiner's entry point, run in the foreground before the key: the program's last ten stored questions (never these same words) go to one small sealed selector call (combine_questions) only when they changed since these words were last matched; returns the ordered related earlier questions, whose keys join the follow-up's key, or zero (the question's own key, nothing attached); a failed call answers the question on its own.,
+#   comment=The question combiner's entry point, run in the foreground before the key: the program's last ten stored questions (one per distinct words, never these same words) go to one sealed selector call (combine_questions) only when they changed since these words were last matched in this mode; the sealed boom's combiner sees 1.5K previews on the writer's model; tool mode's sees whole answers on its combiner model (default claude-opus-5-5:xhigh) while the ten questions and answers stay within THREAD_GUARD_TOKENS, and past it no call is made and the gatherer chooses from all ten (offer_thread writes them); the decision is kept per words and mode (threads.json, words|tools in tool mode) and follow_up_key turns it into the answer's key; a failed call answers the question on its own.,
 # ]
-def follow_up(cache, hint, *, model, title=None, now=None, combiner=None):
+def follow_up(cache, hint, *, model, title=None, now=None, combiner=None, tools=None, combiner_model=None):
     """Which earlier questions this question follows up on: {"candidates", "related", "questions"} or None.
 
     The decision is kept per question's words with the candidates it saw (Cache.save_thread), so a
     re-ask, a --wait's second look or a --wait-on reuses it without a call until another question is
     answered. A selector failure is {"related": [], "error": ...}, never kept: the question stands alone.
+
+    Tool mode (`tools` truthy: True or the run's tool_numbers) keeps its own decision (key `words|tools`), the
+    record the run carries as run["thread"] (contract [ap:547BDB] §6): "offered" (each candidate's n, key,
+    question, at and answer characters; "path" None until offer_thread writes it in the run's scratch),
+    "selected" (the keys attached, also as "related"), "selectedBy" and "bypass", and "block" (None until
+    offer_thread). Within THREAD_GUARD_TOKENS (the candidates' questions and whole answers) the combiner reads
+    whole answers on `combiner_model` (MODEL[:EFFORT], default TOOL_COMBINER_MODEL; the writer's `model` is not
+    used): "selectedBy" "combiner". Past it no call is made: "bypass" True, "selectedBy" "gatherer".
     """
-    from oc_view_cache import account_key, earlier_questions, effective_hint
+    from oc_view_cache import THREAD_GUARD_TOKENS, account_key, earlier_questions, effective_hint, opus_tokens
     hint = effective_hint(hint)
     if hint is None:
         return None
     candidates = earlier_questions(cache.entries(), hint)
     if not candidates:
         return None
-    words, seen = account_key(cache.directory.name, hint), [row["key"] for row in candidates]
+    words, seen = account_key(cache.directory.name, hint) + ("|tools" if tools else ""), [row["key"] for row in candidates]
     saved = cache.load_thread(words)
     if saved and saved.get("candidates") == seen and isinstance(saved.get("related"), list):
         return saved
     if combiner is None:
         from oc_view_summary import combine_questions as combiner
-    try:
-        with writer_slot(cache.directory.parent):
-            chosen = set(combiner(hint, candidates, model, title=title) or [])
-    except Exception as error:
-        return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300]}
-    related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
-    decision = {"candidates": seen, "related": [row["key"] for row in related],
-                "questions": [row["hint"] for row in related]}
+    offer = {}
+    if tools:
+        answers = [row["entry"]["account"]["text"] for row in candidates]
+        offer = {"tools": True, "guardTokens": opus_tokens(sum(len(row["hint"]) + len(text)
+                                                               for row, text in zip(candidates, answers))),
+                 "offered": [{"n": number, "key": row["key"], "question": row["hint"], "at": row["at"],
+                              "characters": len(text), "path": None}
+                             for number, (row, text) in enumerate(zip(candidates, answers), 1)], "block": None}
+    if tools and offer["guardTokens"] > THREAD_GUARD_TOKENS:
+        # Too long for one combiner call: the gatherer chooses from all of them, under the same bar.
+        decision = {"candidates": seen, "related": [], "questions": [], **offer, "selected": [],
+                    "selectedBy": "gatherer", "bypass": True}
+    else:
+        try:
+            if tools:
+                from oc_view_summary import combiner_choice
+                name, effort = combiner_choice(combiner_model)
+            with writer_slot(cache.directory.parent):
+                chosen = set((combiner(hint, candidates, name, title=title, effort=effort, preview=None) if tools else
+                              combiner(hint, candidates, model, title=title)) or [])
+        except Exception as error:
+            return {"candidates": seen, "related": [], "error": (str(error) or type(error).__name__)[:300],
+                    **({"tools": True} if tools else {})}
+        related = [row for row in candidates if row["key"] in chosen]  # oldest first, candidates only
+        decision = {"candidates": seen, "related": [row["key"] for row in related],
+                    "questions": [row["hint"] for row in related]}
+        if tools:
+            decision.update(offer, selected=decision["related"], selectedBy="combiner", bypass=False,
+                            combinerModel=f"{name}:{effort}")
     try:
         cache.save_thread(words, decision, now=now)
     except OSError:
         pass  # an unsaved decision only costs the next call its selector
     return decision
+
+
+def follow_up_key(program, hint, thread, *, tools=False):
+    """The answer's key from follow_up's decision (None: no earlier questions, or a --standalone question).
+
+    Ordinary: the combiner's picks join the question's key, as always. Tool mode ([ap:GMOCN3] §11): the picks
+    with the "tools" marker; on the bypass every offered key ({"all": keys}), so the key never depends on what
+    the gatherer later picks; a failed or absent decision is the question's own tool key."""
+    from oc_view_cache import account_key
+    thread = thread or {}
+    if not (tools or thread.get("tools")):
+        return account_key(program, hint, thread=list(thread.get("related") or []))
+    if thread.get("bypass"):
+        return account_key(program, hint, thread={"all": [row["key"] for row in thread.get("offered") or []]}, tools=True)
+    return account_key(program, hint, thread=None if thread.get("error") else list(thread.get("selected") or []),
+                       tools=True)
+
+
+# @beacon[
+#   id=oc-view-run@offer_thread,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Tool mode's earlier questions, offered in the run's scratch before the gatherer starts: every candidate follow_up offered is written whole (its question and stored answer) to earlier/01.md … 10.md and given that path, and run["thread"]["block"] becomes what the gatherer is shown: on the bypass all of them, an answer over 4,000 characters elided to its first 2,500 and last 1,000 around its path (elided_block), otherwise one line for each candidate the combiner did not attach (safety_net_lines); saved on the receipt; a run without a tool thread is left as it is.,
+# ]
+def offer_thread(cache, run):
+    """Fill run["thread"]'s "path"s and "block" in the run's scratch (contract [ap:547BDB] §6) and return it.
+
+    Each offered candidate is written whole to ‹scratch›/earlier/NN.md from the stored entries; one no longer
+    stored keeps "path" None and is left out of the block. Already offered (a block, and every file still there:
+    an owner restarting while the gatherer may be reading them) is returned as it is."""
+    from oc_view_cache import _usable
+    from oc_view_summary import _earlier_section, elided_block, safety_net_lines
+    thread = run.get("thread")
+    if not isinstance(thread, dict) or not isinstance(thread.get("offered"), list):
+        return thread
+    if isinstance(thread.get("block"), str) and all(row.get("path") is None or Path(row["path"]).is_file()
+                                                    for row in thread["offered"]):
+        return thread
+    folder = Path(run["scratch"]) / "earlier"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    entries, offered, rows = cache.entries(), [], []
+    for row in thread["offered"]:
+        entry = entries.get(row["key"])
+        if not _usable(entry):
+            offered.append({**row, "path": None})
+            continue
+        text, path = entry["account"]["text"], folder / f"{row['n']:02d}.md"
+        path.write_text(_earlier_section(row["n"], row["question"], row["at"], text) + "\n", encoding="utf-8", newline="\n")
+        offered.append({**row, "characters": len(text), "path": str(path)})
+        rows.append({**offered[-1], "text": text})
+    selected = set(thread.get("selected") or [])
+    block = elided_block(rows) if thread.get("bypass") else safety_net_lines([row for row in rows if row["key"] not in selected])
+    _save_run(cache, run, thread={**thread, "offered": offered, "block": block})
+    return run["thread"]
 
 
 # @beacon[
