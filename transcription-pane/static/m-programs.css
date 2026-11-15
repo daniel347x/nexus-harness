@@ -48,6 +48,8 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 /* A row with a count keeps that count against the name, with activity after it. */
 .phone-programs .session-item.active .session-name:has(> .session-kids) > .name-text::after { content: none; }
 .phone-programs .session-item .session-meta, .phone-programs .session-item .session-note, .phone-programs .session-item .session-crumb { white-space: normal; overflow-wrap: anywhere; }
+/* The role line (launchLine) wraps whole, like the name: the code and its meaning are never cut. */
+.phone-programs .session-item > .session-open > .launch-row { white-space: normal; overflow-wrap: anywhere; }
 /* The status still wraps in full on the phone; the models and the first/latest times stay whole units. */
 .phone-programs .session-meta.meta-times > .meta-status { display: inline; white-space: normal; }
 /* Telemetry: one line per run under the times, in columns (a row too narrow wraps between moments, still in columns); a tap on it opens its whole account under the row. */

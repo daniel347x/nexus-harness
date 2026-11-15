@@ -77,6 +77,12 @@
   --kids-arrow:#d1ad55; --kids-text:#a3aab6; --kids-fs:10.5px;
   /* a folded run of quiet sessions in the tree (▸ Conductors -001 – -025): bright and plainly a button */
   --run-fold-bg:#222a3a; --run-fold-border:#56688c; --run-fold-text:#c3cfff; --run-fold-hover:#2c3752; --run-fold-fs:12.5px;
+  /* the same bar while open: no frame or fill, a plain header's light grey (the section-heading blue stays top-level only) */
+  --run-fold-open-text:#cdd5e4;
+  /* every entry (program row, Conductor, seat, helper, flat row): a thin orange frame and a shade a step off the page */
+  --entry-border:#c8742f; --entry-bg:#1a1f29;
+  /* the role line under a worker's name: its launch row's code, then the row's meaning */
+  --launch-row-code:#f0a6ca; --launch-row-meaning:#b9a2b1;
   /* top-level sections only: distinct from the white-to-grey age scale and yellow activity */
   --section-heading-color:#a9b8ff; --section-heading-fs:15px; --section-heading-toggle-fs:12px;
   --stub-text:#a39670;
@@ -108,6 +114,8 @@
   --program-meter-text:#a3aab6; --program-meter-block:#91accb; --program-meter-yellow:#c9aa65;
   --program-age-today:#b8bfcb; --program-age-yesterday:#a3aab6; --program-age-recent:#8b93a1; --program-age-old:#7d8594;
 }
+/* The role line in outdoor glare mode (glare.js data-glare on <html>; glare.css brightens every other theme colour). */
+:root[data-glare="on"] { --launch-row-code:#ffc4e2; --launch-row-meaning:#f0dce8; }
 
 /* ------------------------------------------------------------------ page */
 :root { color-scheme:dark; font:var(--fs-base)/1.45 var(--font); background:var(--bg); color:var(--text); }
@@ -396,7 +404,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program-name-end { flex:0 0 auto; max-width:50%; overflow:hidden; white-space:nowrap; direction:rtl; text-align:left; }
 .program-heading-toggle { flex:none; align-self:center; padding:0 5px; font-weight:400; color:var(--side-group); cursor:pointer; }
 .program-heading-toggle[aria-pressed=true] { color:var(--focus); }
-/* First-turn age changes the root name's colour only; the existing meta colour is its floor. */
+/* Days since the program's last activity change the root name's colour only; the existing meta colour is its floor. */
 .program-name-age { color:color-mix(in srgb, var(--program-title), var(--program-name-faded) var(--program-name-fade)); }
 /* One rectangle ABOVE the opaque sticky head: complete on a collapsed root too.
    No layout border, extra outline or click target; the head keeps its sticky/hover rules. */
@@ -457,6 +465,25 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
   border-radius:10px; background:var(--run-fold-bg); color:var(--run-fold-text); font-size:var(--run-fold-fs); font-weight:600; line-height:1.35; cursor:pointer; user-select:none;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 :is(.conductor-fold,.quiet-fold):is(:hover,:focus-visible) { background:var(--run-fold-hover); border-color:var(--run-fold-text); color:var(--text); }
+/* An open bar (▾) is a section header over its run, not a button: no frame or fill and a header's colour, still the
+   target that folds the run again. Only a closed bar (▸) looks like a button, so an open one is never tapped to open. */
+:is(.conductor-fold,.quiet-fold)[aria-expanded=true] { border-color:transparent; background:transparent; color:var(--run-fold-open-text); }
+:is(.conductor-fold,.quiet-fold)[aria-expanded=true]:is(:hover,:focus-visible) { border-color:var(--run-fold-border); background:var(--run-fold-hover); color:var(--text); }
+/* Every entry is its own card: a thin orange frame and a shade a step off the page, a little apart, nested entries too.
+   The frame is an outline, so nothing inside moves; ★ (gold), selected (blue) and an active program's flattened row (tan)
+   recolour it. Run bars and section headings stay unframed by it. */
+.session-item { margin:3px 0; background:var(--entry-bg); outline:1px solid var(--entry-border); outline-offset:-1px; }
+.session-item.selected { outline-color:var(--side-selected-outline); }
+.session-item.in-active-program { box-shadow:none; outline-color:var(--active-outline); }
+.program { margin:3px 0 4px; }
+.program > .program-head:not(:hover) { background:var(--entry-bg); }
+.program-head:not(:focus-visible) { outline:1px solid var(--entry-border); outline-offset:-1px; }
+/* The role line (sessions.js launchLine), an entry's second line: its launch row's code, then the row's meaning; one line
+   on the desktop (whole on hover), beside the action band like the name. The status line under it takes the full width. */
+.session-item > .session-open > .launch-row { display:block; margin-right:calc(var(--row-action-count) * var(--row-action-w) + 3px + var(--row-read-space));
+  font-size:var(--side-meta-fs); line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--launch-row-meaning); }
+.launch-row > .launch-code { font-family:var(--mono); font-size:.95em; font-weight:600; color:var(--launch-row-code); }
+.session-item > .session-open:has(> .launch-row) > .session-meta { margin-right:0; }
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
 /* A session row's inline glance, either backend: 💬 opens it, never the conversation view. */
 .session-item.glancing { background:var(--side-item-hover); }

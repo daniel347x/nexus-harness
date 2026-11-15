@@ -799,6 +799,131 @@ _claude_reader = configured_claude_reader()
 _claude_glance = ClaudeGlance(_claude_reader.history)  # expanded sidebar rows' glances: transcript tails only
 
 
+# @beacon[
+#   id=opc-pane@LaunchRows,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The programs pane's role line: each listed session's launch row, read-only and display only, as the listing's additive launchRow {code, label (oc_stamp.ROWS), source stamp|read}. The session's own launch stamp first (a Claude host record's labels in host.sqlite3, an OpenCode session's metadata in opencode.db, both through oc_stamp.read_launch_stamp), else the usage ledger's session_rows view (a stamped or backfilled read row). Never a title or a guess; every source mode=ro with a short busy bound; a missing file, a failed read or an unknown session adds nothing. Known rows are kept, misses read again after MISS_SECONDS. Writes nothing anywhere.,
+# ]
+class LaunchRows:
+    """Launch rows for listed sessions (``cc-…`` host executions, ``ses_…`` OpenCode sessions), from what the
+    launch-stamp program recorded: the session's own stamp, else the usage ledger. Never raises into a listing."""
+    MISS_SECONDS = 300   # an unknown session is looked up again after five minutes
+    BUSY_MS = 400        # each source's SQLite busy bound
+    KEEP = 20000         # remembered sessions, oldest dropped first
+    IDS = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64}")
+
+    def __init__(self, host_db=None, opencode_db=None, usage_db=None, clock=time.monotonic):
+        self.paths = {"host": host_db, "opencode": opencode_db, "usage": usage_db}
+        self.clock, self.lock = clock, threading.Lock()
+        self.known, self.missed = {}, {}
+
+    def _path(self, name):
+        given = self.paths[name]
+        if given is not None:
+            return pathlib.Path(given)
+        if name == "host":
+            return pathlib.Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
+        if name == "opencode":
+            return pathlib.Path.home() / ".local/share/opencode/opencode.db"
+        from oc_usage_ledger import db_path  # the ledger's one path (OC_USAGE_DB, else its default)
+        return db_path()
+
+    def _read(self, name, sql, ids):
+        """Rows of one read-only SELECT over ``ids`` (in chunks), or [] when the file is absent."""
+        path = self._path(name)
+        if not ids or not path.is_file():
+            return []
+        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=self.BUSY_MS / 1000)
+        try:
+            db.execute(f"PRAGMA busy_timeout = {self.BUSY_MS}")
+            rows = []
+            for start in range(0, len(ids), 500):
+                part = ids[start:start + 500]
+                rows += db.execute(sql.format(marks=",".join("?" * len(part))), part).fetchall()
+            return rows
+        finally:
+            db.close()
+
+    @staticmethod
+    def answer(code, source):
+        import oc_stamp
+        code = code.strip()
+        return {"code": code, "label": oc_stamp.ROWS.get(code), "source": source}
+
+    def _stamped(self, found, sid, text):
+        """The row of one stored launch stamp (labels or metadata JSON), when it has one."""
+        import oc_stamp
+        try:
+            stamp = oc_stamp.read_launch_stamp(json.loads(text) if isinstance(text, str) else None)
+        except ValueError:
+            return
+        row = stamp.get("row") if isinstance(stamp, dict) else None
+        if isinstance(row, str) and row.strip():
+            found[sid] = self.answer(row, "stamp")
+
+    def _lookup(self, ids):
+        """{id: answer} from the sources, and whether every source answered (a failure caches no miss)."""
+        found, complete = {}, True
+        reads = (("host", "SELECT sid, json_extract(record, '$.labels') FROM sessions WHERE sid IN ({marks})",
+                  [i[3:] for i in ids if i.startswith("cc-")], "cc-"),
+                 ("opencode", "SELECT id, metadata FROM session_v2 WHERE id IN ({marks})",
+                  [i for i in ids if i.startswith("ses_")], ""))
+        for name, sql, keys, prefix in reads:
+            try:
+                for sid, text in self._read(name, sql, keys):
+                    self._stamped(found, prefix + sid, text)
+            except (sqlite3.Error, OSError):
+                complete = False
+        rest = [i for i in ids if i not in found]
+        try:
+            for sid, code, source in self._read("usage", "SELECT session_id, row_code, row_source FROM session_rows "
+                                                         "WHERE session_id IN ({marks}) AND row_code IS NOT NULL", rest):
+                if sid not in found and isinstance(code, str) and code.strip():
+                    found[sid] = self.answer(code, "stamp" if source == "stamp" else "read")
+        except (sqlite3.Error, OSError):
+            complete = False
+        return found, complete
+
+    def rows(self, ids):
+        """{id: answer} for the listed ids that have a launch row."""
+        now = self.clock()
+        wanted = [i for i in dict.fromkeys(ids) if isinstance(i, str) and self.IDS.fullmatch(i)]
+        with self.lock:
+            out = {i: self.known[i] for i in wanted if i in self.known}
+            todo = [i for i in wanted if i not in out and now - self.missed.get(i, -math.inf) >= self.MISS_SECONDS]
+        if not todo:
+            return out
+        found, complete = self._lookup(todo)
+        with self.lock:
+            for i in todo:
+                if i in found:
+                    self.known[i] = found[i]
+                    self.missed.pop(i, None)
+                elif complete:
+                    self.missed[i] = now
+            for kept in (self.known, self.missed):
+                for old in list(kept)[:max(0, len(kept) - self.KEEP)]:
+                    del kept[old]
+        out.update(found)
+        return out
+
+    def attach(self, rows, key):
+        """``rows`` with ``launchRow`` added to each row that has one (a new dict; rows without one are unchanged).
+        Additive only: every existing key stays as it was; a failure returns ``rows`` as given."""
+        try:
+            if not isinstance(rows, list):
+                return rows
+            found = self.rows([row.get(key) for row in rows if isinstance(row, dict)])
+            return [{**row, "launchRow": dict(found[row[key]])} if isinstance(row, dict) and row.get(key) in found else row
+                    for row in rows]
+        except Exception:  # noqa: BLE001 — a role line is cosmetic: never fail the listing for it
+            return rows
+
+
+_launch_rows = LaunchRows()  # the programs pane's role line: launch rows read from the stamp and the usage ledger
+
+
 class ToolError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -2197,7 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
+    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. The session inventory's host rows gain an additive launchRow (LaunchRows: the programs pane's role line). Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
     # ]
     def _claude_route(self, path, query):
         """Route independent default choice, Manager controls and viewer reads; skip only departed observation."""
@@ -2338,6 +2463,9 @@ class Handler(BaseHTTPRequestHandler):
                                 if details != "0" or r.get("source") != "host"])
                     except Exception:  # noqa: BLE001
                         pass
+                    if path == "/api/claude/sessions":
+                        # The programs pane's role line: each host row's launch row (LaunchRows), additive and read-only.
+                        result["sessions"] = getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "executionId")
                 if path == "/api/claude/events" and not lean:
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef") and not lean:
@@ -3383,7 +3511,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
@@ -3504,6 +3632,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "role" in q and isinstance(result.get("sessions"), list):
                     result = {**result, "sessions": [row for row in result["sessions"] if isinstance(row, dict) and (
                         row.get("kind") == "manager" or row.get("manager") is True or row.get("role") == "Manager")]}
+                if isinstance(result.get("sessions"), list):
+                    # The programs pane's role line: each row's launch row (LaunchRows), additive and read-only.
+                    result = {**result, "sessions": getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "id")}
                 return self._json(200, result)
             if path == "/api/opencode/activity":
                 if query:

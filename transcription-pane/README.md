@@ -864,6 +864,15 @@ keeping both ends of its name and the smaller metadata/meters hidden; press agai
 heading. This is remembered per program in the existing browser fold preferences, independently
 of its session tree. Desktop and phone share it; sessions and global controls never get it.
 
+**Role line and entry frames.** Every worker, lead seat, helper and quick-worker entry shows its **launch row** on
+the line right under its name (`IMPL.primary · builds something new`: the code in its own colour, the meaning only
+where it says more than the code). The server adds `launchRow {code, label, source}` to the listed rows
+(`server.LaunchRows`, read-only: the session's own launch stamp, host labels or OpenCode metadata, else the usage
+ledger's `session_rows` view, so backfilled history has it too); no recorded row shows nothing. Conductors and
+Managers have none. Every entry, program rows and nested entries alike, sits in a thin orange frame on a slightly
+lighter shade, a little apart; ★, selection and an active program's flattened rows recolour the frame. Desktop and
+phone alike; the role line needs the pane-server restart, the rest a page reload.
+
 **Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
 `--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by
 the same `lineageTree`: each helper under its lead by its immutable `parent_seat` (a Claude lead's OpenCode
@@ -879,12 +888,14 @@ Every full/quick program root, in Running now or its home section, also has thre
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
 count, a yellow duration bar (square-root scale capped at four days, at least 2px of the 18px track
 for a known duration) with a short label (`40m`, `9.3h`, `1.6d`), and age from the start (`today`,
-`1d`–`6d`, then whole weeks; Eastern calendar days). The root name also fades linearly with this
-first-turn age, from today's title colour to the dim gray `#7d8594` (`--program-name-faded`; the second line
+`1d`–`6d`, then whole weeks; Eastern calendar days). The root name fades linearly with the Eastern days since
+the program's **last activity** (any member's latest known moment: a Claude row's host activity or last turn, an
+OpenCode row's update or idle time, else a member's start; a program busy or waiting now is active today), from
+today's title colour to the dim gray `#7d8594` (`--program-name-faded`; the second line
 itself is a step brighter, `#9ba3b1`) at the host's list window
 (`health.list_window_days`, carried on the first inventory page as `listWindowDays`); it stays at
-that readable floor beyond the window. A missing/invalid window or unknown start leaves the name's
-original colour. The age label is unchanged. The dim second line ends with the program's first/latest
+that readable floor beyond the window, so a month-old program still at work stays bright. A missing/invalid window,
+or no known time at all, leaves the name's original colour. The age label still counts from the first turn. The dim second line ends with the program's first/latest
 times in the session rows' parenthetical, `(first … ET · last … ET)`, wrapping the same way (desktop and
 phone; nothing while neither is known), and the root hover starts with them on two lines, keeping its
 old text below. These are recomputed
@@ -893,7 +904,7 @@ estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt
 estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint
 and duration unknown (`—`), including a still-scanning Claude transcript; no partial prefix is presented
 as a short run. Duration ends at the latest turn, never the seal or now, and a later follow-up does
-not reset age or brighten the name. The pane reads health once per fresh host inventory, never per
+not reset age (it brightens the name). The pane reads health once per fresh host inventory, never per
 program or continuation; an older/unavailable health reply disables fading without blocking rows.
 No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
@@ -988,7 +999,9 @@ refold quiet runs. Auto pauses off screen and takes a new baseline on load/retur
 a fresh collapse or a quick flip; its remembered per-program choice stays on. Hand folds/⊞ stand until their own next activity change. Nothing auto-closes under the
 pointer or over the selected conversation; loading/stale/failed activity moves nothing.
 At every tree level, two or more consecutive quiet children fold into one bright bar: **▸ Conductors
--001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). Bars sit one level
+-001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). A closed bar (▸) is a framed
+button; an open one (▾) drops its frame and fill and turns a plain light header colour, so a run already open never
+looks like something to tap open (a tap still folds it). Bars sit one level
 out from their rows, 4px left of the parent name. Active paths, selected/pointer-held rows, rows holding a session
 note and explicit ⊞ roots stay between them; open bars remain available to close. A row with children shows the muted-yellow
 **▸ children/descendants** (`3/41`) tight after its name, inline rather than right-aligned (wrapping as ordinary text on the phone), display only and left out of Copy. Section headings still toggle their
@@ -1096,7 +1109,8 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   reaches every member with no first-N cutoff. Week/month read the host window separately
   from exact-id/program selectors, never `all`. `listWindowDays` is the view's days or null.
   Rows carry display-only
-  `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
+  `displayRole`/`roleSource`, `managerSession`, `hostTwin`, a chosen name's `nameSource` and, where one is
+  recorded, a host row's `launchRow` (`{code, label, source}`, the role line).
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
   `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title); a freestanding quick
   worker or helper carries the same `lineage` without `program`. Rows here and from
@@ -1107,6 +1121,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   transcript roots as the glance); the visible host row's `turnFacts`, or null when none is recorded.
   This cosmetic read never confers conversation, Send or control authority.
 - `GET /api/opencode/programs` — only optional `view=week|month|all` and `role=Manager`; **no query means all**.
+  A row with a recorded launch row carries the additive `launchRow` (as on the Claude list).
   `role=Manager` answers the same payload with only its Manager rows (a few KB, not the multi-megabyte list):
   the phone's Manager chip picker (every few seconds on Chat) and the desktop's Manager-family read use it, and
   read the whole list only when a pane server from before it answers 400. OpenCode's session list and busy map read server-side

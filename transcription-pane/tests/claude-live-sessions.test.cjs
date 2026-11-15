@@ -908,6 +908,36 @@ test('every row keeps its controls in one .session-actions band and every row ha
     assert.equal(find(ocRowItem,'session-copy').length,1);assert.equal(find(ocRowItem,'oc-glance-chip').length,1);assert.equal(find(ocRowItem,'session-rename').length,0);
   }
 });
+test('the role line: a worker\'s launch row is the line right under its name, code then a meaning that adds to it; Managers, Conductors and rows without one show none',async()=>{
+  const launch=(code,label,source='stamp')=>({code,label,source});
+  const manager={...host,sessionRef:'role-manager',uuid:U(240),executionId:cc(240),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-240',
+    cwd:'/r/manager-sessions',liveState:{},launchRow:launch('MANAGER','Manager')};
+  const worker={...host,sessionRef:'role-worker',uuid:U(241),executionId:cc(241),role:'worker',displayRole:'worker',title:'role worker',cwd:'/r/x',
+    launchRow:launch('IMPL.primary','builds something new')};
+  const helper={...host,sessionRef:'role-helper',uuid:U(242),executionId:cc(242),role:'worker',displayRole:'worker',title:'role helper',cwd:'/r/x',
+    launchRow:launch('HELPER.Implementer','helpers of: Implementer','read')};
+  const conductor={...host,sessionRef:'role-conductor',uuid:U(243),executionId:cc(243),role:'conductor',displayRole:'conductor',title:'role conductor',cwd:'/r/x',
+    launchRow:launch('CONDUCTOR','Conductor')};
+  const bare={...host,sessionRef:'role-bare',uuid:U(244),executionId:cc(244),role:'worker',displayRole:'worker',title:'role bare',cwd:'/r/x'};
+  for(const sidebarOnly of [false,true]){
+    const oc=ocRow('roleoc',{program:null,kind:'seat',quick:true,title:'OC role row',launchRow:launch('RESEARCH.evaluate','evaluates options','read')});
+    const f=fixture(sessionsOf(manager,worker,helper,conductor,bare),{sidebarOnly,opencode:()=>ocEnv([oc])});
+    await f.api.list();await f.api.ocList();
+    const rows=[...find(f.el('sessions-pinned'),'session-item'),...find(f.el('sessions-list'),'session-item')];
+    const named=text=>rows.find(row=>find(row,'name-text').some(n=>String(n.textContent).includes(text)));
+    const second=row=>row.children.find(n=>String(n.className).split(' ').includes('session-open')).children[1];
+    for(const [text,code,meaning,source] of [['role worker','IMPL.primary',' · builds something new','From its launch stamp'],
+      ['role helper','HELPER.Implementer',null,'Read from its history'],['OC role row','RESEARCH.evaluate',' · evaluates options','Read from its history']]) {
+      const row=named(text);assert.ok(row,text+' is listed');const line=second(row);
+      assert.equal(line.className,'launch-row',text+': the role line is the second line, right under the name');
+      assert.equal(find(line,'launch-code')[0].textContent,code);
+      assert.deepEqual(find(line,'launch-meaning').map(n=>n.textContent),meaning?[meaning]:[],text+': the meaning only where it says more than the code');
+      assert.match(line.title,new RegExp(code.replace('.','\\.')));assert.match(line.title,new RegExp(source));
+    }
+    for(const text of ['role conductor','role bare'])assert.equal(find(named(text),'launch-row').length,0,text+': no role line');
+    assert.equal(rows.filter(row=>find(row,'launch-row').length).length,3,'only the three workers carry one ('+(sidebarOnly?'phone':'desktop')+')');
+  }
+});
 test('U2.2 setView owns week/month/all queries, stays page-local, and never filters server rows in the browser',async()=>{
   const writes=[],storage={getItem:()=>null,setItem:(key,value)=>writes.push([key,value])};
   const old={...host,sessionRef:'ancient',createdAt:1},f=fixture(sessionsOf(old),{storage,opencode:()=>ocEnv([])});
@@ -2000,7 +2030,7 @@ test('U9.placement: Running now and reopened home roots keep aligned cells after
   f.api.setSidebarHover(false);assert.equal(group('Running now'),undefined);assert.equal(find(group('Quick programs'),'program-head').length,1);assert.equal(find(group('Quick programs'),'session-stub').length,0);
 });
 
-test('U10.fade monotonic: first-turn age fades linearly to the meta-colour floor at the window and never beyond it',async()=>{
+test('U10.fade monotonic: days since the last activity fade linearly to the meta-colour floor at the window and never beyond it',async()=>{
   const now=at('2026-10-17T16:00:00Z');let previous=-1;
   for(const [days,expected] of [[0,0],[1,1/14],[3,3/14],[7,.5],[13,13/14],[14,1],[28,1],[100,1]]) {
     const start=now-days*86400,row=cond(400,'U10AGE',1,{createdAt:start,turnFacts:u9Facts(start,start+60)});
@@ -2023,30 +2053,46 @@ test('U10.fade setting: two host windows change the same first-complete inventor
   }
   assert.ok(f.requests.every(([url])=>url.startsWith('/api/claude/sessions?')),'no per-program or separate browser setting read');
 });
-test('U10.fade first turn: a rare follow-up changes latest and duration but never brightens the program name',async()=>{
+test('U10.fade last activity: a follow-up today brightens a ten-day-old program name, while its age still counts from the first turn',async()=>{
   const now=at('2026-10-17T16:00:00Z'),start=now-10*86400,row=cond(400,'U10OLD',1,{createdAt:start,turnFacts:u9Facts(start,start+300)});
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[row],status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
-  const first=f.api.state.tree.programs[0].facts;assert.equal(first.nameFade,10/14);
+  const first=f.api.state.tree.programs[0].facts;assert.equal(first.nameFade,10/14);assert.equal(first.ageLabel,'1w');
   row.turnFacts=u9Facts(start,now);await f.api.list();const next=f.api.state.tree.programs[0].facts;
-  assert.notEqual(first,next,'fresh aggregate, not a cached fade');assert.equal(next.firstAt,start);assert.equal(next.lastAt,now);assert.equal(next.nameFade,first.nameFade);assert.notEqual(next.duration,first.duration);
+  assert.notEqual(first,next,'fresh aggregate, not a cached fade');assert.equal(next.firstAt,start);assert.equal(next.lastAt,now);assert.notEqual(next.duration,first.duration);
+  assert.equal(next.nameFade,0,'active today: today\'s title colour');assert.equal(next.activeAt,now);assert.equal(next.ageDays,first.ageDays);assert.equal(next.ageLabel,'1w','the age cell is unchanged');
+  assert.equal(find(f.el('sessions-list'),'program-title')[0].children[0].getAttribute('style'),'--program-name-fade:0%');
 });
-test('U10.fade unknown: any unknown or future first turn leaves exactly the inherited name colour, even with a window',async()=>{
-  const now=at('2026-10-17T16:00:00Z');
-  for(const [createdAt,facts] of [[null,undefined],['bad',u9Facts(null,now)],[now+86400,u9Facts(now+86400,now+86460)]]) {
-    const rows=[cond(400,'U10UNK',1,{createdAt:now-86400,turnFacts:u9Facts(now-86400,now)}),seat(401,{program:'U10UNK',kind:'seat',conductorN:1},{createdAt,turnFacts:facts})];
-    // The future-start case is isolated: a known older member would honestly supply the minimum.
-    if(typeof createdAt==='number')rows.shift();
-    const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
-    assert.equal(f.api.state.tree.programs[0].facts.nameFade,null);const name=find(f.el('sessions-list'),'program-title')[0].children[0];
-    assert.equal(name.classList.contains('program-name-age'),false);assert.equal(name.getAttribute('style'),undefined);assert.equal(find(f.el('sessions-list'),'program-meter-age')[0].textContent,'—');
-  }
+test('U10.fade clock: host activity counts before any transcript is read, and a program busy now is active today',async()=>{
+  const now=at('2026-10-17T16:00:00Z'),start=now-10*86400;
+  // A collapsed program's rows carry no turn facts: the host's own last activity (yesterday) is still its last activity.
+  const quiet=cond(400,'U10CLK',1,{createdAt:start,liveState:{last_activity_at:now-86400}});
+  let f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[quiet],status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
+  assert.equal(f.api.state.tree.programs[0].facts.nameFade,1/14);assert.equal(f.api.state.tree.programs[0].facts.ageDays,10);
+  // Busy now: its name is today's colour whatever its stored last turn says; the aggregate keeps its own clock.
+  const busy=cond(401,'U10BSY',1,{createdAt:start,turnFacts:u9Facts(start,start+60),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[busy],status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
+  assert.equal(f.api.state.tree.programs[0].facts.nameFade,10/14);assert.equal(f.api.state.tree.programs[0].active,true);
+  const titles=find(f.el('sessions-list'),'program-title');assert.equal(titles.length,1);assert.equal(titles[0].children[0].getAttribute('style'),'--program-name-fade:0%');
+});
+test('U10.fade unknown: no time at all keeps the inherited colour; an unknown member never hides the others\' latest moment; a future moment is now',async()=>{
+  const now=at('2026-10-17T16:00:00Z'),blank=seat(401,{program:'U10UNK',kind:'seat',conductorN:1},{createdAt:null,turnFacts:undefined});
+  const read=async rows=>{const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false,listWindowDays:14}):undefined);
+    f.setNow(now*1000);await f.api.list();return [f.api.state.tree.programs[0].facts,find(f.el('sessions-list'),'program-title')[0].children[0],find(f.el('sessions-list'),'program-meter-age')[0].textContent];};
+  let [facts,name,age]=await read([blank]);
+  assert.equal(facts.nameFade,null);assert.equal(name.classList.contains('program-name-age'),false);assert.equal(name.getAttribute('style'),undefined);assert.equal(age,'—');
+  [facts,name,age]=await read([cond(400,'U10UNK',1,{createdAt:now-3*86400,turnFacts:u9Facts(now-3*86400,now-86400)}),blank]);
+  assert.equal(facts.nameFade,1/14,'the known member\'s last turn, yesterday');assert.equal(facts.lastAt,null,'the shown last stays unknown');assert.equal(age,'—','an unknown start keeps the age unknown');
+  [facts,name,age]=await read([seat(401,{program:'U10UNK',kind:'seat',conductorN:1},{createdAt:now+86400,turnFacts:u9Facts(now+86400,now+86460)})]);
+  assert.equal(facts.nameFade,0);assert.equal(facts.activeAt,now);assert.equal(name.getAttribute('style'),'--program-name-fade:0%');assert.equal(age,'—');
 });
 test('U10.fade scope: only Running-now and home root names fade on both backends, never member rows or stubs',async()=>{
   const now=at('2026-10-17T16:00:00Z'),start=now-7*86400,quick=cond(400,'U10RUN',1,{createdAt:start,turnFacts:u9Facts(start,start+300),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
   const oc=ocRow('u10home',{program:'U10HOM',kind:'conductor',conductorN:1,quickProgram:false,createdAt:start,updatedAt:start+14.1*3600,idleAt:start+14.1*3600});
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[quick,host],status:'complete',hasMore:false,listWindowDays:14}):undefined,{opencode:()=>({...ocEnv([oc]),windowDays:45})});f.setNow(now*1000);await f.api.list();await f.api.ocList();
-  assert.equal(f.api.state.tree.programs.find(p=>p.core==='U10HOM').facts.nameFade,.5,'OpenCode roots share the host setting, not their separate 45-day filter');
-  for(const title of find(f.el('sessions-list'),'program-title'))assert.equal(title.children[0].getAttribute('style'),'--program-name-fade:50%');
+  // The OpenCode root's last activity (its update, 6 Eastern days ago) over the host setting, not its separate 45-day filter;
+  // the running Claude program is active today.
+  assert.equal(f.api.state.tree.programs.find(p=>p.core==='U10HOM').facts.nameFade,6/14,'OpenCode roots share the host setting, not their separate 45-day filter');
+  assert.deepEqual(find(f.el('sessions-list'),'program-title').map(title=>title.children[0].getAttribute('style')).sort(),['--program-name-fade:0%','--program-name-fade:'+6/14*100+'%']);
   assert.equal(find(f.el('sessions-list'),'program-title').length,2);
   // The host Manager row is this page's remembered fallback pin, so its home stub joins the running program's.
   assert.equal(find(f.el('sessions-list'),'session-stub').length,2);
