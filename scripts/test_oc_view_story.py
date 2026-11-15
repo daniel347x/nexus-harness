@@ -1105,3 +1105,113 @@ def test_a_quick_socket_s_first_result_is_not_a_changed_assignment():
     assert S._hash(prefix) == source["contractFingerprint"]
     rows[1]["note"] = "Build a different thing.\n\n## Result\n\nThe first leg landed.\n"
     assert S.select_sources(rows, {})["purposeFingerprint"] != before["purposeFingerprint"]
+
+
+# ---------------------------------------------------------------------------------------------- earlier records
+
+
+SESSION_DOCK = uid(500)
+EARLIER_NOTE = ("Moved out of [ap:PROG01] at the close of no recorded list (Conductor -003, 2026-11-09), from "
+                "Manager-Session-253: this program's earlier record, part of its history ([ap:IABDLR]).")
+
+
+def earlier_dock(number, core, cut, note=EARLIER_NOTE):
+    """An exported earlier-record Dock as the archives serve it: every node marked 📦 and `_nexus_archive`, a
+    note-less folder's note None."""
+    dock = {**node(number, core, f"📦 Program: understand the whole journey · earlier record, cut at -{cut}", note,
+                   parent=500), "_nexus_archive": True}
+    decision = {**node(number + 1, f"OLD{number:03d}", "📦 ⚖️ DECISION · the old route",
+                       "We chose the old route; evidence [ap:OUTSDE].", parent=number, tags=["prog-decision--expand"],
+                       created=NOW - 90_000), "_nexus_archive": True}
+    folder = {**node(number + 2, f"WRK{number:03d}", "📦 📁 Working notes · earlier", parent=number), "note": None,
+              "_nexus_archive": True}
+    return [dock, decision, folder]
+
+
+class EarlierWF(FakeWF):
+    """The program's own scry, plus archive-served Dock scries and the session Dock's archive-inclusive peek."""
+    def __init__(self, rows, docks=(), siblings=()):
+        super().__init__(rows)
+        self.docks = {dock[0]["id"]: dock for dock in docks}
+        self.siblings = list(siblings)
+
+    async def call(self, family, verb, params):
+        if family == "node" and verb == "scry" and params["root_handle"] in self.docks:
+            self.calls.append((family, verb, params))
+            reply = scry(self.docks[params["root_handle"]])
+            return json.dumps({**reply, "archive_warning": "⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY.", "archived": []})
+        if family == "node" and verb == "scry" and params["root_handle"] != "[ap:PROG01]":
+            self.calls.append((family, verb, params))
+            return json.dumps({"success": False, "error": {"code": "root_not_in_cache", "message": "no such node"}})
+        if family == "anchor" and verb == "dock.peek":
+            self.calls.append((family, verb, params))
+            assert params["dock_handle"] == SESSION_DOCK and params["include_archives"] and params["include_completed"]
+            return json.dumps({"success": True, "rows": [{"uuid": row["id"], "title": row["name"].split(" #")[0],
+                                                          "name": row["name"]} for row in self.siblings]})
+        return await super().call(family, verb, params)
+
+
+def earlier_program():
+    rows, interface = program(2)
+    rows[0]["parent_id"] = SESSION_DOCK
+    return rows, interface
+
+
+def write_ledger(*events):
+    import oc_archive_cut
+    path = oc_archive_cut.ledger_path()   # the conftest's private ledger
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+
+def test_earlier_records_false_keeps_the_packet_byte_for_byte_and_reads_nothing_more():
+    rows, _ = earlier_program()
+    old = earlier_dock(900, "DOCK01", "003")
+    write_ledger({"event": "cut", "program": "[ap:PROG01]", "root": uid(1), "dock": uid(900)})
+    plain, plain_wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old], old[:1]))
+    explicit, explicit_wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old], old[:1]), earlier_records=False)
+    assert explicit["text"] == plain["text"] and explicit["items"] == plain["items"]
+    assert explicit["cut"] == plain["cut"] and "earlierRecords" not in explicit and "earlierRecords" not in plain
+    assert explicit_wf.calls == plain_wf.calls == [("node", "scry", explicit_wf.calls[0][2])]
+
+
+def test_earlier_records_by_the_cut_ledger_join_the_packet_as_the_program_s_own_archived_history():
+    rows, _ = earlier_program()
+    old = earlier_dock(900, "DOCK01", "003")
+    write_ledger({"event": "cut", "program": "[ap:OTHER1]", "root": uid(77), "dock": uid(950)},
+                 {"event": "exported", "dock": uid(900)},
+                 {"event": "cut", "program": "[ap:PROG01]", "root": "", "dock": uid(900), "stopped": True})
+    result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old]), earlier_records=True)
+    assert result["earlierRecords"] == [{"dock": uid(900), "handle": "[ap:DOCK01]", "nodes": 3, "archived": True,
+                                         "title": "Program: understand the whole journey · earlier record, cut at -003",
+                                         "source": "the cut ledger"}]
+    assert result["program"] == uid(1)  # the live root stays the packet's root
+    decision = next(item for item in result["items"] if item["id"] == uid(901))
+    assert decision["class"] == "decision" and decision["section"] == "history"
+    assert decision["provenance"]["kind"] == "archive" and decision["programRecord"]
+    assert result["cut"]["nodes"][uid(902)]["inProgram"]  # the note-less folder is read, as an empty note
+    assert "We chose the old route; evidence [ap:OUTSDE]." in result["text"]
+    assert ("Earlier records read into this packet as the program's own history (its earlier-record Docks, "
+            "archive-inclusive): [ap:DOCK01] cut at -003 (3 nodes, archived, from the cut ledger).") in result["text"]
+    assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]", uid(900)]
+
+
+def test_earlier_records_by_the_sibling_rule_need_the_title_and_a_note_that_names_the_root():
+    rows, _ = earlier_program()
+    old = earlier_dock(900, "DOCK02", "005 · 2026-11-12")
+    decoy = earlier_dock(910, "DOCK03", "006", note="Moved out of [ap:ELSE99]: another program's record.")
+    other = node(920, "OTHERX", "Another program · earlier record, cut at -001", EARLIER_NOTE, parent=500)
+    result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, decoy], [old[0], decoy[0], other]),
+                        earlier_records=True)
+    assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK02]", "a sibling of the root")]
+    assert uid(901) in result["cut"]["nodes"] and uid(911) not in result["cut"]["nodes"]
+    assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]", uid(900), uid(910)]
+
+
+def test_a_ledger_dock_that_cannot_be_read_is_a_pending_gap_and_the_packet_still_builds():
+    rows, _ = earlier_program()
+    write_ledger({"event": "cut", "program": "[ap:PROG01]", "root": uid(1), "dock": uid(990)})
+    result, _ = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows)), earlier_records=True)
+    assert result["earlierRecords"] == []
+    gap = next(item for item in result["coverage"]["missing"] if item.get("class") == "earlier record")
+    assert gap["handle"] == uid(990) and gap["pending"] and result["coverage"]["status"] == "partial"

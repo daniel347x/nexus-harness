@@ -1011,6 +1011,94 @@ def _json_reply_if_object(text):
             raise RuntimeError("Artifact acknowledgement is not an evidence body")
 
 
+EARLIER = " · earlier record, cut at -"
+
+
+def _plain_title(text):
+    """A title without its leading AP-ID, the archives' 📦 marks and trailing tags (peek rows keep the AP-ID)."""
+    text = re.sub(r"^\s*\[ap:[^\]]+\]\s*", "", str(text or ""))
+    return re.sub(r"^(?:📦\s*)+", "", re.sub(r"(?:\s+#[\w-]+)+\s*$", "", text)).strip()
+
+
+def _names_root(note, root):
+    """The earlier-record sentence names the root: its AP-ID, its UUID or its 8-hex segment."""
+    note = note or ""
+    if root.get("ap_id") and root["ap_id"].lower() in note.lower():
+        return True
+    return root["id"].lower() in note.lower() or bool(re.search(rf"(?<![\w-]){root['id'][:8]}(?![\w-])", note, re.I))
+
+
+def _archive_rows(node):
+    """An archive-served scry reports a note-less node's note as None: it is empty, not unread."""
+    if isinstance(node, dict):
+        if node.get("_nexus_archive") and node.get("note") is None:
+            node["note"] = ""
+        for child in node.get("children") or []:
+            _archive_rows(child)
+
+
+async def _earlier_records(wf, root, known=()):
+    """The program's earlier-record Docks, each scried whole, archive-inclusive: (rows, records, notes, missing).
+
+    The cut ledger first (each `cut` receipt names the root and its Dock, wherever the root stood then); then the
+    root's siblings, archive-inclusive, whose title is the root's title plus ` · earlier record, cut at -` and whose
+    note names the root (a cut the ledger does not hold). Rows are the program's own (in_program); an archive-served
+    Dock's rows are marked archived. A Dock the program's own scry already holds (`known`) is not read twice."""
+    from oc_archive_cut import ledger_read
+    docks, notes, missing = [], [], []
+    try:
+        events = ledger_read()
+    except (OSError, UnicodeError) as error:
+        events = []
+        notes.append(f"Earlier records: the cut ledger could not be read ({error}); its siblings alone were checked.")
+    for event in events:
+        if (isinstance(event, dict) and event.get("event") == "cut" and event.get("dock")
+                and (event.get("root") == root["id"] or root.get("ap_id") and event.get("program") == root["ap_id"])
+                and event["dock"] not in [dock for dock, _ in docks]):
+            docks.append((event["dock"], "the cut ledger"))
+    base = _plain_title(root.get("title") or root.get("name")).split(" — ", 1)[0]
+    if root.get("parent_id") and base:
+        try:
+            reply = _json_reply(await wf.call("anchor", "dock.peek", {"dock_handle": root["parent_id"], "detail": "full",
+                                                                       "include_archives": True, "include_completed": True}))
+            for row in reply.get("rows") or [] if isinstance(reply, dict) else []:
+                identifier = row.get("uuid") or row.get("id")
+                if (identifier and identifier != root["id"] and identifier not in [dock for dock, _ in docks]
+                        and _plain_title(row.get("title") or row.get("name")).startswith(base + EARLIER)):
+                    docks.append((identifier, "a sibling of the root"))
+        except Exception as error:  # noqa: BLE001 — the ledger's Docks still stand
+            notes.append(f"Earlier records: the root's siblings could not be listed ({error}).")
+    rows, records = [], []
+    for dock, source in docks:
+        try:
+            reply = _json_reply(await wf.call("node", "scry", {"root_handle": dock, "size_limit": 0, "allow_anchor_dock": True,
+                                                              "include_archives": True}))
+            archived = bool(reply.get("archive_warning"))
+            if archived:
+                _archive_rows(reply.get("root"))
+                for child in reply.get("children") or []:
+                    _archive_rows(child)
+            inventory = inventory_from_scry(reply)
+        except Exception as error:  # noqa: BLE001
+            if source == "the cut ledger":
+                missing.append({"handle": dock, "class": "earlier record", "pending": True,
+                                "reason": f"Earlier-record Dock named by the cut ledger unavailable: {error}"})
+            continue
+        dock_row = inventory["root"]
+        if dock_row["id"] == root["id"] or dock_row["id"] in known or any(record["dock"] == dock_row["id"] for record in records):
+            continue
+        if source != "the cut ledger" and not _names_root(dock_row.get("note"), root):
+            continue
+        for row in inventory["rows"]:
+            if archived or row.get("_nexus_archive"):
+                row["archived"] = True
+        rows.extend(inventory["rows"])
+        records.append({"dock": dock_row["id"], "handle": dock_row.get("ap_id") or dock_row["id"],
+                        "title": _plain_title(dock_row.get("title")), "source": source,
+                        "nodes": len(inventory["rows"]), "archived": archived})
+    return rows, records, notes, missing
+
+
 def _packet_items(packet):
     if not isinstance(packet, dict):
         return []
@@ -1095,10 +1183,10 @@ def _finalize(result, current=None):
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows.,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows; earlier_records=True (tool mode) also finds the program's earlier-record Docks (the cut ledger first, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history (result["earlierRecords"]); False keeps the packet byte for byte.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
-                         regather=False, delta=False, current=None, changes_cut=None):
+                         regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
     """Gather one program with whole large responses; never print on success.
 
     ``current`` may be the owner's already-read current_material dictionary. A
@@ -1108,13 +1196,17 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     size-limited SSE decoder; injected clients must support complete source replies.
     ``changes_cut`` (a base account's cut) adds ``result["changes"]``: the delta
     selection against that cut from the same rows, without current material.
+    ``earlier_records`` (tool mode, specification [ap:GMOCN3] §5.4) adds the
+    earlier-record Docks `oc.sh archive_cut` left beside the root, as the
+    program's own records placed after the root and before its live rows, with
+    ``result["earlierRecords"]`` and one source-qualification line naming them.
     """
     if wf is None:
         from oc_seal import SealClient
         async with SealClient() as client:
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current,
-                                        changes_cut=changes_cut)
+                                        changes_cut=changes_cut, earlier_records=earlier_records)
     missing, rows, interface = [], [], {}
     try:
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
@@ -1133,6 +1225,17 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
             interface = registry_from_note(root.get("note") or "")[0] or {}
         except Exception as root_error:
             missing.append({"handle": program, "class": "program", "reason": str(root_error), "pending": True})
+    earlier, earlier_notes = [], []
+    if earlier_records and rows:
+        known_ids = {row["id"] for row in rows}
+        found, earlier, earlier_notes, gaps = await _earlier_records(wf, rows[0], known_ids)
+        missing.extend(gaps)
+        added = [row for row in found if row["id"] not in known_ids and not known_ids.add(row["id"])]
+        if added:
+            # Earlier records are older history: after the root (which stays first) and before the live rows.
+            rows = [rows[0], *added, *rows[1:]]
+            for order, row in enumerate(rows):
+                row["order"] = order
     index = HandleIndex(rows)
     async def read(handle, order):
         try:
@@ -1159,6 +1262,15 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
     result["gatheringAction"] = _apply_packet(result, packet, regather)
+    if earlier_records:
+        result["earlierRecords"] = earlier
+        if earlier:
+            result["qualifications"].append(
+                "Earlier records read into this packet as the program's own history (its earlier-record Docks, "
+                "archive-inclusive): " + "; ".join(f"{record['handle']} {record['title'].rsplit(' · earlier record, ', 1)[-1]}"
+                                                   f" ({record['nodes']} nodes{', archived' if record['archived'] else ''},"
+                                                   f" from {record['source']})" for record in earlier) + ".")
+        result["qualifications"].extend(earlier_notes)
     if changes_cut is not None:
         changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions)
         changes["handle"] = result["handle"]
