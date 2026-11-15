@@ -74,14 +74,18 @@
     check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
     const said=id=>JSON.stringify(all.find(e=>e.id===id)),everything=JSON.stringify(content);
-    check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; 15 to 35 minutes; a stored answer asked again only with --refresh; its specification',
+    check('content: tool mode as specified: the gatherer always first, with its two jobs; large the default size; about 15 minutes; a stored answer asked again only with --refresh; its specification',
       /gatherer\]\]\*\* \(Grok 4\.7 at xhigh\), always/.test(said('tool-mode'))&&/`outside`/.test(said('tool-mode'))&&/`select`/.test(said('tool-mode'))&&
-      /`large` 250K, the default/.test(said('tool-mode'))&&/15 to 35 minutes/.test(said('tool-mode'))&&/never rebuilt on its own/.test(said('tool-mode'))&&
+      /`large` 250K, the default/.test(said('tool-mode'))&&/About 15 minutes a question/.test(said('tool-mode'))&&/never rebuilt on its own/.test(said('tool-mode'))&&
       /--refresh/.test(said('tool-mode'))&&/GMOCN3/.test(said('tool-mode')));
     check('content: --research is gone: no entry, no flag (the gatherer\'s --research-agent stays)',!ids.includes('research-boom')&&!/--research(?!-agent)/.test(everything));
     check('content: ask never into a turn in progress: refused before anything is sent, --when-idle, every message labelled; no "first reply" anywhere',
       /refused before anything is sent/.test(said('ask'))&&/--when-idle 300/.test(said('ask'))&&/assistant message final/.test(said('ask'))&&
       !/first reply|Written along the way/i.test(everything));
+    check('content: one boom, look or ask: no question shows the standing account, every question goes to tool mode; the stand-in is never another question\'s answer; the cost is measured; nothing left of a sealed answer to a question',
+      /standing account/.test(said('verbose-boom'))&&/goes to tool mode/.test(said('verbose-boom'))&&!/gets an account of its own/.test(everything)&&
+      /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never another question's answer/.test(said('tool-mode'))&&
+      /Measured on real questions/.test(said('tool-mode'))&&!/15 to 35|You ask for it with `--tools`|Estimates, until/.test(everything));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));

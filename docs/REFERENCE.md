@@ -276,9 +276,10 @@ adds each listed program's cache-only records line. `-v` expands every running o
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
 the previous Conductor's whole closing turn (at least its last three messages) ending with its handoff-turn final,
-the busy sessions, and a written account (`scripts/oc_view_summary.py`):
-two or three plain opening sentences (where the program stands, whether anything is blocked, what Dan or the
-Manager must decide, or that nothing needs him), then **FOR → THE STORY SO FAR → STATUS**. The journey and
+the busy sessions, and its **standing account** (`scripts/oc_view_summary.py`), written by the sealed writer from
+the program's records: two or three plain opening sentences (where the program stands, whether anything is
+blocked, what Dan or the Manager must decide, or that nothing needs him, so *what needs my decision?* needs no
+question), then **FOR → THE STORY SO FAR → STATUS**. The journey and
 substantial remaining work precede the leading edge;
 length and Markdown structure grow with relevant developments, not Conductor count or a word quota. Units and
 waves are named by what they mean. The writing habits fit any program, technical or not: the few consequential
@@ -290,10 +291,11 @@ Newer reports, decisions and messages, and the whole Ledger's later
 Curation/dispositions, take precedence over stale card/state/status cells. The stages the work actually reached
 stay distinct (code: implemented, tested, reviewed, accepted, activated; a document or message: drafted, checked,
 reviewed, approved, sent). `--no-summary` disables account display and generation, including
-tool mode; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the sealed writer (default
-`claude-opus-5-5:high`, an unsuffixed model retains medium). `--research-agent AGENT` or
-`OC_VIEW_RESEARCH_AGENT` selects the gatherer for builds over the budget and for every `--tools` build (default
-`quick-grok47sub-high`, Grok 4.7 at high; with `--tools`, `quick-grok47sub-xhigh`); an unknown name warns and uses
+tool mode; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
+writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
+`--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
+budget and for every question (default `quick-grok47sub-high`, Grok 4.7 at high; for a question,
+`quick-grok47sub-xhigh`); an unknown name warns and uses
 the next default, and never refuses. **`--no-chinese`** (or
 `OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
 for company-facing programs (`NO_CHINESE_PROGRAMS` in `oc_view_research.py`, e.g. `rule:no_chinese`),
@@ -320,20 +322,22 @@ question within the hour shows the stored answer (`--refresh` searches again); `
 Receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
 after seven days.
 
-**One verbose boom, with a question every time (empty allowed).** `-v` shows the program's **standing account**
-(the empty question); `--hint "What changed, and what should I try?"` asks a question, and each question has its
-own cached account (one per program × question), always built fresh from the program's records, never on the
-standing account or another answer. The answer adapts the usual three-part account while
-retaining a brief earlier trajectory, material contrary evidence, current obligations and source gaps. Agents pass
-the question on stdin with a quoted heredoc. **A Manager runs every verbose, question or tool-mode boom, `--find`
-and any `--wait`/`--wait-on` in the background** (Claude Code: Bash `run_in_background: true`, `timeout: 3600000`;
+**One verbose boom, look or ask.** `-v` with no question shows the program's **standing account** (the empty
+question): what its records say, kept current, at once. `--hint "What changed, and what should I try?"` asks one
+named program a question, and every question is a tool question (*Tool mode*, below: agents with tools dig,
+about 15 minutes), with its own cached answer (one per program × question) built from the program's records,
+never on the standing account or another answer; a question with no program named, or several, refuses (*a
+question goes to one program: name it; with no question, -v shows every program's standing account*). The answer
+keeps the boom's account rules, a brief earlier trajectory, material contrary evidence, current obligations and
+source gaps included. Agents pass the question on stdin with a quoted heredoc. **A Manager runs every verbose or
+question boom, `--find` and any `--wait`/`--wait-on` in the background** (Claude Code: Bash `run_in_background: true`, `timeout: 3600000`;
 OpenCode: the shell tool's `background: true`) and answers Dan meanwhile: the command's end is its doorbell. Only a
 compact `oc.sh view` (no `-v`) stays in the foreground; it returns in seconds. A fork boom may wait in its own
 foreground (`--wait 540`): it blocks nobody.
 
 ```bash
 oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'
-What needs my decision?
+Why did unit 3 change its approach, and what does the code do now?
 EOF
 ```
 
@@ -349,18 +353,20 @@ finds its call in its Claude transcript or OpenCode history; any other caller wa
 wait again in the background. A waiting call creates no Workflowy marker. A Manager's **fork boom** is optional: the same call from a fork, its
 final LF UTF-8 output appended once, byte-exact (`node.append_note text_file`), to the fork's Result.
 
-**Follow-ups.** Before a question's key is computed, one small sealed call on the writer's model (low effort;
-`oc_view_run.follow_up`, `oc_view_summary.combine_questions`) receives the question and the program's last 10
-stored questions (oldest first, each with its answer time and the first 1.5K characters of its answer; never the
-same words) and returns the ones it follows up on: zero, one or more. The bar: would the question be misunderstood,
-or answered worse, without that earlier question and its answer? Explicit references ("that", "following up", "as
-above") always count; topical overlap does not. It selects, never rewrites: the chosen questions and their stored
-answers are attached verbatim, oldest first, as *Earlier questions in this thread* (about 60K tokens at most, the
-oldest dropped first and recorded), just before the question in the writer's prompt and, on the gathered route, to
-the gatherer as a file; the budget and ceiling count them. Their keys join the follow-up's key in order, so the
-same words in another thread never share an answer; with zero related, key, prompt and build are exactly a plain
-question's. The decision is kept per question's words (`threads.json`) until another question is answered, so a
-re-ask or `--wait-on` makes no new call; a failed call answers the question on its own, with a note. The entry
+**Follow-ups.** Before a question's key is computed, one sealed call in the foreground (`oc_view_run.follow_up`,
+`oc_view_summary.combine_questions`; `--combiner-model`, default `claude-opus-5-5:xhigh`, a minute or a few)
+receives the question and the program's last 10 distinct stored questions (oldest first, each with its newest whole
+answer and its time; never the same words) and returns the ones it follows up on: zero, one or more. The bar: would
+the question be misunderstood, or answered worse, without that earlier question and its answer? Explicit references
+("that", "following up", "as above") always count; topical overlap does not. It selects, never rewrites: the chosen
+questions and their stored answers are attached whole, oldest first, as *Earlier questions in this thread*, for the
+gatherer and the answering agent; the other candidates reach the gatherer one line each, and it may add one with an
+`earlier N` line. Past 80K tokens across the ten (`THREAD_GUARD_TOKENS`) no call is made: the gatherer gets all ten
+(an answer over 4,000 characters elided around its file's path) and picks with `earlier N`. Their keys join the
+follow-up's key in order, so the same words in another thread never share an answer; with zero related, the key is
+a plain question's. The decision is kept per question's words (`threads.json`, `words|tools`) until another
+question is answered, so a re-ask, a poll or `--wait-on` makes no new call; a failed call answers the question on
+its own, with a note. The entry
 records the attached and dropped questions (`thread`), projected additively as `detail.summary.thread`.
 **`--standalone`** (for agents' questions) skips the selector, keeps the plain question's key and stores the entry
 with `standalone: true`, which `earlier_questions` never offers, so an agent's question never joins Dan's thread;
@@ -368,9 +374,10 @@ the same words later asked without it make the account an ordinary one, and a re
 takes an ordinary one back. Without a question the flag does nothing; `--wait-on` takes it from the receipt.
 
 **Immediate display and the common background owner.** A verbose request displays its requested account first,
-or the newest standing account (labelled; an earlier boom version's accounts stay readable as fallbacks), or the
-newest answer to another question. Its generation time, writer and coverage remain those of the account actually
-shown. With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
+else a labelled fallback: for the standing account, the newest standing account (an earlier boom version's accounts
+stay readable) or the newest answer to a question; for a question, an older answer to the same words if one is
+still kept, else the newest standing account (`oc_view_cache.newest_standing`), else none, never another
+question's answer. Its generation time, writer and coverage remain those of the account actually shown. With no account it returns the useful core/card and live messages, `summary.status: skipped` and a pending
 descriptor, not a made-up summary or a wait for the model. Recent messages are collected from the native hour
 set, including relevant handoff Conductors and a quick job's primary worker, deduplicated and chronological, in
 whole rounds: a round the hour touches comes from its opening, even before the hour (at most 400 native rows back
@@ -378,11 +385,11 @@ on OpenCode, said when cut), each message marked *written along the way* or *its
 total display starts at 64 KiB UTF-8 including framing; retain the newest suffix and head/tail excerpts with
 explicit omitted counts. It is not an AP-change dump, a model-input cap or a stored model conclusion.
 
-**Budget, ceiling and route.** The background owner gathers the deterministic packet (one cached scry, seconds),
-composes the direct prompt (the whole packet plus the question) and estimates Opus tokens as characters ÷ 2.2
+**Budget, ceiling and route (the standing account).** The background owner gathers the deterministic packet (one
+cached scry, seconds), composes the direct prompt (the whole packet) and estimates Opus tokens as characters ÷ 2.2
 (characters ÷ 4 undercounts about 1.7×). **At or under 300K** the sealed writer reads all of it: the *direct*
 route, and every build is a full one. **Over 300K** a gatherer selects the evidence: the *gathered* route.
-(Tool mode has its own sizes, below.) **No writer prompt exceeds 700K**: over it, the gatherer gets one "trim to N" turn with its per-item sizes, then selected
+(A question has tool mode's sizes, below.) **No writer prompt exceeds 700K**: over it, the gatherer gets one "trim to N" turn with its per-item sizes, then selected
 evidence is dropped oldest-first (never the maps or SkyView), then the current messages are cropped in the middle;
 every omission is recorded in the prompt's coverage section and on the receipt. Size is never a failure: the
 sealed writer's time limit is 180 s up to 200K estimated prompt tokens and grows in proportion above (about 630 s
@@ -392,8 +399,8 @@ at 700K).
 record) wait inside the key's successful-generation hour; new or incompatible keys and changed
 purpose/SkyView/Brief/assignment are exceptions. New native messages alone, outside AP/file changes and
 saved-query changes are **not** generation triggers; age alone spends nothing; unknown freshness is a free
-metadata probe behind the displayed account. **A question is always a full build** (direct, or gathered with a
-question-led brief), never a delta. Deltas are the **standing account's** alone: when its update is due, under
+metadata probe behind the displayed account. **A question is never a delta:** its tool run starts from the
+packet. Deltas are the **standing account's** alone: when its update is due, under
 the budget it is a full rebuild from the whole packet; over it, a **delta**: its previous account plus what the
 gatherer selects from a deterministic **changes file**, every record changed since that account's cut (plans,
 scopes, Ledger, ConductorState and the root only when they changed). A change offered to a delta but not selected
@@ -407,8 +414,7 @@ account/cut/time/counters but starts a one-hour automatic retry wait. The termin
 visible; even a changed question's configuration/purpose exception does not bypass its own failed-attempt wait.
 Explicit `--refresh` retries immediately. Reading a cached account precedes Max quota admission; unknown quota
 retains the existing warning/attempt behavior, with no account switching or silent provider fallback. One sealed
-tool-free `note_writer.write` call produces an account (a question may add the small follow-up selector call
-first); the existing six writer slots are shared across owners
+tool-free `note_writer.write` call produces a standing account; the existing six writer slots are shared across owners
 and checkouts, not six per process. Preparation and gathering never consume a writer slot. Own account hits avoid
 model/agent work. Native gatherer usage and sealed usage are separate.
 
@@ -442,8 +448,9 @@ outside context does not recursively import unrelated program histories.
 Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
 `gathering.md`/`gathering.json`, `program.json`, `threads.json` (follow-up decisions), small
 `accounts/<full SHA-256 key>/entry.json` and `runs/<run id>/run.json` receipts. The key serializes
-`[canonical program UUID, effective question or null]` as fixed compact UTF-8 JSON, with a third element, the
-attached earlier questions' keys in order, only for a follow-up. The gathering is always the latest
+`[canonical program UUID, effective question or null]` as fixed compact UTF-8 JSON; a question's key adds, in
+order, the attached earlier questions' keys (a follow-up; `{"all": …}` when the gatherer picks) and the `"tools"`
+marker. The gathering is always the latest
 **deterministic packet**, whichever route wrote the account; a gatherer's selection belongs to its account entry
 (`manifest`, `build`). Each entry's `build`
 records the route, kind (full, or delta for the standing account), the request (`summary` or `tools`), the direct estimate, the changes
@@ -457,8 +464,8 @@ follow-up sees only that week's questions). It protects the standing fallback (o
 active owners and waits. The boom's seat sockets (the gatherer's and the answering agent's, with their 💬 Q&As),
 older answer APs, marker APs and native History are not cache garbage.
 
-**The gatherer.** A visible programless quick seat: default `quick-grok47sub-high` (`xai/grok-4.7#high`; in tool
-mode, below, `quick-grok47sub-xhigh`);
+**The standing account's gatherer.** A visible programless quick seat: default `quick-grok47sub-high`
+(`xai/grok-4.7#high`; a question's, below, `quick-grok47sub-xhigh`);
 `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names any registered quick agent, and the model and level come
 from that agent's file. An unknown name warns and uses the next default. A Grok start that refuses before a
 session exists (quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a
@@ -469,10 +476,9 @@ env agent if non-Chinese, else Grok; a Grok refusal falls back to `quick-haiku55
 helpers only on `quick-haiku55-high`, and a helper seen on another provider is named on the account's
 investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
 the caller's Manager Session receipt Dock. It receives the deterministic
-packet file, an identities-only inventory, the current messages, on the standing account's delta the base account
-and the changes file, and on a follow-up the earlier questions, with a **select, never answer** brief (led by the
-question when there is one) and a selection target of about **450K tokens** (`SELECTION_TOKENS`), less only what the
-writer's frame (orientation, current messages, a delta's base, a follow-up's earlier questions) leaves under the 700K
+packet file, an identities-only inventory, the current messages, and on a delta the base account and the changes
+file, with a **select, never answer** brief and a selection target of about **450K tokens** (`SELECTION_TOKENS`),
+less only what the writer's frame (orientation, current messages, a delta's base) leaves under the 700K
 ceiling, never below 60K; past that the ceiling guard's trim order above applies. The brief gives Dan's order of
 evidence: **the FINALs first**, primary and above the Conductor Reports, selected whole (an open scope's current
 PREFIX counts the same); **leg Results secondary**, watched for what only they hold; then Conductor Reports,
@@ -482,21 +488,23 @@ assistant message of each round it looks at. Earlier boom
 accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
 cite, unless the question is about the account itself; a FINAL is the program's own record.
 It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
-code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask` (tool mode's
+code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask` (a question's
 agents ask more widely, below), never steers or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
 weaken seat-base abort-on-error behavior. Read windows/archive labels/query paging and source hashes remain
 provenance. A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
 The displayed account names the gatherer's actual model.
 
-**Tool mode: `--tools [SIZE]`, a question answered by agents that dig** (`oc_view_answer.py`, `oc_view_sources.py`;
-design: [ap:GMOCN3]). `oc.sh view "[ap:PROG]" -v --tools --hint-file - --wait 3000 <<'EOF'` … `EOF` answers one
-question about one program with agents that use tools instead of the sealed writer, in about 15–35 minutes, so a
-Manager runs it in the background; exit 2's `--wait-on` line keeps the size and every choice. `--tools` implies `-v`
-and needs exactly one named program, given before the flag, and a nonblank question. Each refusal is one line:
-*--tools answers a question: the standing account needs no tools*; *--tools answers one program at a time*; a
-handle after the flag is an invalid size, never swallowed; `--summary-model` beside it is refused (*the combiner has
---combiner-model*), as is `--answer-agent`, `--helper-agent`, `--combiner-model` or `--check-model` without
-`--tools`; `--no-summary` wins. SIZE is `small` 60K, `medium` 150K, `large` 250K (the default) or a token count from
+**Tool mode: every question, answered by agents that dig** (`oc_view_answer.py`, `oc_view_sources.py`; design:
+[ap:GMOCN3]). `oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'` … `EOF` answers one question about one
+program with agents that use tools, in about 15 minutes on a small program or a large one, so a Manager runs it in
+the background; exit 2's `--wait-on` line keeps the size and every choice. A nonblank question on the verbose path
+(`--json -v` included) implies `--tools` at its default size; `--tools [SIZE]` sets the size, implies `-v`, and goes
+after the one named program. Each refusal is one line: *a question goes to one program: name it; with no question,
+-v shows every program's standing account*; `--tools` with no question, *--tools answers a question: the standing
+account needs no tools*; a handle after the flag is an invalid size, never swallowed; `--summary-model` beside a
+question, *--summary-model names the standing account's writer, which a question never calls: the combiner has
+--combiner-model*; `--answer-agent`, `--helper-agent`, `--combiner-model` or `--check-model` with no question,
+*… belongs to a question (tool mode)*; `--no-summary` wins. SIZE is `small` 60K, `medium` 150K, `large` 250K (the default) or a token count from
 30K to 300K (`180K`, `180000`): the direct budget D, the selection aim 0.8·D, and the ceiling C = 1.5·D on the
 answering agent's first message. It is a cost knob, never part of the key: a stored answer is shown whatever size
 is asked, and `--refresh --tools 300K` rebuilds it bigger.
@@ -519,18 +527,18 @@ fresh programless **answering agent** (`quick-opus55-xhigh`; launcher `oc_view.a
 worker clauses and the material inline: orientation with the index, the packet or selection, the outside hand-off
 under `## Gathered for this question`, the newest Conductor messages, the thread and the question. It reads
 anything, read-only, and never writes, steers, starts helpers or a summary build; every assistant message of its
-turn is the answer, labelled `*assistant message 0*` … `*assistant message final*` (under 600 characters in all, one
-completion turn follows). Both agents are told to ask the program's agents (the Conductor first;
+turn is the answer, labelled `*assistant message 0*` … `*assistant message final*` when there are several (one
+comes unlabelled; under 600 characters in all, one completion turn follows). Both agents are told to ask the program's agents (the Conductor first;
 `oc.sh ask … --max 540 --when-idle 300 --check-answer`), a running one through its Conductor (a chained ask), each
 answer labelled as that agent's word. Their sockets, `🔬 Boom research · …` and `🧰 Boom answer · …`, go in the
-caller's receipt Dock, each with its brief and its asks' 💬 Q&As; nothing is written inside the program.
+caller's receipt Dock, each with its brief and its asks' 💬 Q&As; inside the program only a chained ask writes, the
+Conductor's own 💬 Q&A under the asked worker's socket.
 
-A tool answer's key adds a `"tools"` marker, so the same words without `--tools` are another key. Its follow-ups
-offer the last 10 distinct stored questions with whole answers to one combiner call (`--combiner-model`, default
-`claude-opus-5-5:xhigh`), or, past 80K tokens across the ten, to the gatherer, which picks with `earlier N`. **A
-stored tool answer is never rebuilt on its own,** whatever changed: only `--refresh` asks again, and past an hour
-its display says how old it is. While one builds, the same words' ordinary answer, else the standing account, is
-shown, labelled. The answer opens `🧰 Answer · ‹model› (‹agent›) on Max · N tool calls · N asks · N min · … in / …
+A question's key adds a `"tools"` marker, so an older ordinary answer to the same words is another key; its
+follow-ups go through the combiner above. **A stored tool answer is never rebuilt on its own,** whatever changed:
+only `--refresh` asks again, and past an hour its display says how old it is. While one builds, the stand-in is
+labelled: an older ordinary answer to the same words if one is still kept, else the standing account, else none.
+The answer opens `🧰 Answer · ‹model› (‹agent›) on Max · N tool calls · N asks · N min · … in / …
 out`, then the gatherer's `Investigated by …` line (its job and asks). Overrides, each flag beating its environment
 twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses): `--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
@@ -693,7 +701,8 @@ including this turn's reading. It retains the native agent, model, thinking leve
 Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
 refuses it. A quick fork worker writes a result AP in the session Dock;
 a **fork boom** is one whose job is the boom (`--title "Boom · ‹what›"`): it takes Dan's hint, or this
-conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` with a quoted heredoc in its own
+conversation as the question, runs `oc.sh view … -v --hint-file - --wait 540` (a tool question about one program,
+about 15 minutes) with a quoted heredoc in its own
 foreground (it blocks nobody; the Manager never waits so), one boom or
 several, redirects each to a file (exit 2: run its `--wait-on` line again), then appends the final output once
 byte-exact to that result AP (`node.append_note` with `text_file`). `--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads,
