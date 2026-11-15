@@ -1069,6 +1069,10 @@ Capacity retries stay unbounded; a usage-limit lockout's retry is ended by the h
 ([halt](#usage-limit-lockout-halted-never-resumed-automatically)).
 Sanitization also removes all `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, injected OAuth/helper/simple/bare/
 fast-mode/provider/model-remap/alternate-config-dir settings and inherited turn/budget caps.
+It also removes the session context of whoever started the host: a Claude Code session's (`CLAUDECODE`,
+`CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`, its messaging socket and token …) or an OpenCode shell's
+(`OPENCODE_SESSION_ID`, `AGENT`, `OPENCODE`, `OPENCODE_TERMINAL`, a stale `OPENCODE_PTY_HANDOFF`), so a host started
+from any agent's shell launches clean sessions; `removed_env_names` in the launch record names them.
 Native model, artifact, transport and managed-policy limits still exist.
 
 Workflowy URL: explicit operator override → `WORKFLOWY_MCP_URL` → dynamic WSL default gateway,

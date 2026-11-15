@@ -467,6 +467,47 @@ def test_parent_claude_context_is_stripped_before_envelope_for_every_launch(tmp_
             assert value not in recorded
 
 
+# The host was started from an OpenCode agent's shell (OpenCode 2.3.0 sets these on it).
+OPENCODE_PARENT_ENVIRONMENT = {
+    "AGENT": "1",
+    "OPENCODE": "1",
+    "OPENCODE_SESSION_ID": "ses_parent-opencode-session-sentinel",
+    "OPENCODE_TERMINAL": "1",
+    "OPENCODE_PTY_HANDOFF": '{"directory":"/stale-handoff-sentinel"}',
+}
+# What such a shell also carries that is not a session's identity: kept.
+OPENCODE_SHELL_KEPT = {"AI_AGENT": "opencode", "TERM": "xterm-256color", "OPENCODE_CONFIG_DIR": "/home/someone/oc"}
+
+
+@pytest.mark.parametrize("mode", ["fresh", "resume", "fork"])
+def test_parent_opencode_context_is_stripped_and_a_resume_from_before_still_resumes(tmp_path, monkeypatch, mode):
+    inherited = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,
+                 **OPENCODE_PARENT_ENVIRONMENT, **OPENCODE_SHELL_KEPT}
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    # The first generation launched before the host stripped OpenCode's names: its record names fewer.
+    with monkeypatch.context() as before:
+        before.setattr(launch, "_PARENT_SESSION_ENV_NAMES", launch._CLAUDE_PARENT_ENV_NAMES)
+        first = build(old, environ=inherited)
+    assert first["env"]["OPENCODE_SESSION_ID"] == OPENCODE_PARENT_ENVIRONMENT["OPENCODE_SESSION_ID"]
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    extra = ({"resume": True, "snapshot_source": str(old)} if mode == "resume" else
+             {"fork_from": SESSION_ID, "native_uuid": FORK_ID, "snapshot_source": str(old)}
+             if mode == "fork" else {})
+    result = build(new, environ=inherited, **extra)
+    assert result["safe"]["removed_env_names"] == sorted({**PARENT_SESSION_ENVIRONMENT, **OPENCODE_PARENT_ENVIRONMENT})
+    assert not (set(OPENCODE_PARENT_ENVIRONMENT) & result["env"].keys())
+    assert {name: result["env"].get(name) for name in OPENCODE_SHELL_KEPT} == OPENCODE_SHELL_KEPT
+    assert result["safe"]["collector_envelope"]["eligible"] is True
+    assert result["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == []
+    if mode != "fresh":  # the stored snapshots carry no environment: a resume or fork reads them unchanged
+        for name in ("prompt.md", "settings.json", "mcp.json"):
+            assert (new / name).read_bytes() == (old / name).read_bytes()
+    recorded = json.dumps(result["safe"]) + "".join(path.read_text() for path in new.iterdir())
+    for value in ("ses_parent-opencode-session-sentinel", "stale-handoff-sentinel"):
+        assert value not in recorded
+
+
 def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path):
     result = build(tmp_path, environ={
         "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,

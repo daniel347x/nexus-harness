@@ -113,16 +113,17 @@ def test_collected_conversation_reconnects_once_for_ten_requests_and_new_reply(t
 
 @pytest.mark.parametrize('unknown_level', [False, True])
 def test_real_launch_from_parent_claude_context_reaches_native_proof_collection(tmp_path, unknown_level):
-    from test_claude_headless_launch import PARENT_SESSION_ENVIRONMENT
+    from test_claude_headless_launch import OPENCODE_PARENT_ENVIRONMENT, PARENT_SESSION_ENVIRONMENT
+    parent = {**PARENT_SESSION_ENVIRONMENT, **OPENCODE_PARENT_ENVIRONMENT}  # a Claude caller's, and an OpenCode shell's
     async def run():
         host, serving, session, clock = await setup(tmp_path, launch_environment={
-            **PARENT_SESSION_ENVIRONMENT, 'WORKFLOWY_MCP_BEARER': 'inert-test-bearer'})
+            **parent, 'WORKFLOWY_MCP_BEARER': 'inert-test-bearer'})
         try:
             assert session.record['launch']['collector_envelope']['eligible'] is True
-            assert session.record['launch']['removed_env_names'] == sorted(PARENT_SESSION_ENVIRONMENT)
+            assert session.record['launch']['removed_env_names'] == sorted(parent)
             spawned_names = {entry.split(b'=', 1)[0] for entry in
                 Path(f'/proc/{session.process.pid}/environ').read_bytes().split(b'\0') if b'=' in entry}
-            assert not ({name.encode() for name in PARENT_SESSION_ENVIRONMENT} & spawned_names)
+            assert not ({name.encode() for name in parent} & spawned_names)
             if unknown_level:
                 session.update(background_level_known=False)
                 clock.value += 10000  # old wall/silence age cannot replace a known task baseline

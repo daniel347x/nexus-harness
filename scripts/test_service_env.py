@@ -33,11 +33,17 @@ def test_drops_exactly_the_session_identity_and_keeps_everything_else():
 
 
 def test_covers_the_claude_hosts_own_list_of_a_sessions_context_and_no_credential():
-    """The names the Claude host strips from each child it starts as the calling session's context, and its binding of
-    a session to its execution: a name the host adds there must be added here too."""
-    host = set(launch._PARENT_SESSION_ENV_NAMES) | {n for n in launch._REMOVED_ENV_NAMES if n.startswith('CC_CONTEXT_')}
+    """The names the Claude host strips from each child it starts as a calling Claude session's context, and its
+    binding of a session to its execution: a name the host adds there must be added here too. The host's other half,
+    an OpenCode caller's context, is OpenCode's own to reset (its shells set AGENT, OPENCODE, OPENCODE_TERMINAL and
+    their session's id; its client sets OPENCODE_PTY_HANDOFF on every start): only the session id is needed here."""
+    host = set(launch._CLAUDE_PARENT_ENV_NAMES) | {n for n in launch._REMOVED_ENV_NAMES if n.startswith('CC_CONTEXT_')}
     assert host <= set(service_env.SESSION_IDENTITY_ENV)
     assert {'AI_AGENT', 'OPENCODE_SESSION_ID'} <= set(service_env.SESSION_IDENTITY_ENV)
+    # Each direction drops the other runtime's session id: an OpenCode name here is one the host strips too.
+    assert {n for n in service_env.SESSION_IDENTITY_ENV if n.startswith('OPENCODE')} <= set(
+        launch._OPENCODE_PARENT_ENV_NAMES)
+    assert launch._PARENT_SESSION_ENV_NAMES == launch._CLAUDE_PARENT_ENV_NAMES + launch._OPENCODE_PARENT_ENV_NAMES
     # Credentials and routing the host removes for its own reasons (a Max login) stay for OpenCode's providers.
     assert not [n for n in service_env.SESSION_IDENTITY_ENV
                 if n.startswith(('ANTHROPIC_', 'OPENAI_', 'WORKFLOWY_', 'XDG_')) or n in ('PATH', 'HOME')]

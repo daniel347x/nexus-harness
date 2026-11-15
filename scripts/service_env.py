@@ -21,7 +21,8 @@ from collections.abc import Mapping
 
 SESSION_IDENTITY_ENV = (
     # A Claude Code session's own context: the names the Claude host strips from every child it starts
-    # (claude_headless/launch.py _PARENT_SESSION_ENV_NAMES) ...
+    # (claude_headless/launch.py _CLAUDE_PARENT_ENV_NAMES; the host's mirror list, _OPENCODE_PARENT_ENV_NAMES,
+    # strips an OpenCode caller's) ...
     'CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH',
     'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_RESUME_SOURCE_ALIVE',
     'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_EFFORT', 'CLAUDE_PID',
