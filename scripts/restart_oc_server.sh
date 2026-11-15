@@ -6,7 +6,8 @@
 # Where OpenCode offers its PTY handoff (2.3+), the shells idle sessions still run (a background test run, an
 # `oc_seat wait`) pass to the new server and keep running; otherwise `opencode service restart` ends them and the strand
 # sweep wakes their owners. One "Restart path:" line says which ran. An unreachable Workflowy MCP daemon only warns:
-# the restart ends "READY WITHOUT WORKFLOWY MCP".
+# the restart ends "READY WITHOUT WORKFLOWY MCP". Every restart starts the service and the proxy without the caller's
+# session identity (scripts/service_env.py): run it from any agent's shell, nothing to strip by hand.
 #   --check   check the candidate config only; install and restart nothing. A foreign plugin that fails to load
 #             is moved aside, as on the restart, so the check is not blocked by one.
 #   --activate   probe, install, reload only changed opencode.json; no session check or service/proxy restart.

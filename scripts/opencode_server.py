@@ -33,7 +33,10 @@ PTY handoff (OpenCode 2.3+, an experimental route), the old server is asked for 
 service settings (port, hostname, UV_PROJECT_ENVIRONMENT) are checked and `opencode service start` hands the process
 daemon, with every shell idle sessions still run, to the new server; otherwise today's path: the settings, then
 `opencode service restart`, which ends those shells (the strand sweep wakes their owners). One line says which path
-ran. The script then waits for a new server process and a connected Workflowy MCP.
+ran. Every service and proxy command runs without the caller's session identity (service_env.py: a Claude Code
+session's CLAUDECODE, CLAUDE_CODE_SESSION_ID, CC_CONTEXT_* …, an OpenCode session's OPENCODE_SESSION_ID), so the new
+server and its shells never carry it; one line names what was dropped. The script then waits for a new server process
+and a connected Workflowy MCP.
 
   --check      the config check alone: installs nothing, restarts nothing. A foreign plugin that fails to load
                is moved aside, as on the restart, so the check is not blocked by one.
@@ -87,6 +90,7 @@ PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
+from service_env import clean_env  # noqa: E402  — the service's and the proxy's environment, minus session identity
 
 
 def http_get(base: str, path: str, password: str, timeout: float = 5):
@@ -618,9 +622,17 @@ def install_files() -> bool:
     return config_changed
 
 
+def service_env() -> dict[str, str]:
+    """The environment of every command that starts, restarts or reconfigures the service, and of the proxy restart:
+    ours without the caller's session identity (service_env.SESSION_IDENTITY_ENV). The new server inherits it under
+    its registered env (SERVICE_ENV), and every OpenCode shell inherits the server's."""
+    return clean_env()[0]
+
+
 def ensure_service_settings() -> None:
-    """Port, hostname and environment of the service, as this machine expects them; set what differs."""
-    out = subprocess.run([str(BINARY), 'service', 'get'], capture_output=True, text=True, timeout=30)
+    """Port, hostname and environment of the service, as this machine expects them; set what differs. Runs in
+    service_env(), like every service command here (`opencode service set` stops the service)."""
+    out = subprocess.run([str(BINARY), 'service', 'get'], capture_output=True, text=True, timeout=30, env=service_env())
     try:
         current = json.loads(out.stdout or '{}')
     except ValueError:
@@ -636,7 +648,8 @@ def ensure_service_settings() -> None:
             if current.get(key) == value:
                 continue
             args = [key, str(value)]
-        r = subprocess.run([str(BINARY), 'service', 'set', *args], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([str(BINARY), 'service', 'set', *args], capture_output=True, text=True, timeout=30,
+                           env=service_env())
         if r.returncode != 0:
             raise RuntimeError(f'opencode service set {" ".join(args)} failed: {(r.stderr or r.stdout).strip()[:300]}')
         print(f'Service setting: {" ".join(args)}', flush=True)
@@ -646,13 +659,14 @@ def restart_proxy(cfg: dict) -> None:
     """The payload proxy ([ap:NN279Q]) must be up before the first model call of any provider routed through it.
     Restart activates current proxy code via the shell's warm handoff and unbounded accepted-call drain.
     Legacy stop/start waits for whole-incarnation release and exact newcomer readiness.
-    Preserve the shell's actual unchanged-or-DOWN outcome on failure; no native session action here."""
+    Preserve the shell's actual unchanged-or-DOWN outcome on failure; no native session action here.
+    The new proxy starts in service_env(), without the caller's session identity."""
     bases = [((p or {}).get('settings') or {}).get('baseURL', '') for p in (cfg.get('providers') or {}).values()]
     proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
     if not proxied:
         return
     proxy_sh = REPO / 'proxy/oc_payload_proxy.sh'
-    r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True)
+    r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True, env=service_env())
     last = (r.stdout or r.stderr).strip().splitlines()
     print(f"Payload proxy ({len(proxied)} provider(s) routed): {last[-1] if last else 'no output'}", flush=True)
     if r.returncode != 0:
@@ -675,13 +689,16 @@ def sweep_strands(what: str) -> None:
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one stop-and-start sequence of both restarts, after the install. Guarded first restarts the proxy (its drain is unbounded, so never inside the 120 s ticket life). Both then ask the old server for a PTY handoff; with a ticket, or always on warm, SIGTERM-only stop, then service settings, then the ticket published last and opencode service start. A guarded restart the handoff is unavailable to takes today's path: settings, then opencode service restart. One path line says which path ran and why. Returns the new pid and the background shell jobs handed over (None without a handoff).,
+#   comment=The one stop-and-start sequence of both restarts, after the install. Guarded first restarts the proxy (its drain is unbounded, so never inside the 120 s ticket life). Both then ask the old server for a PTY handoff; with a ticket, or always on warm, SIGTERM-only stop, then service settings, then the ticket published last and opencode service start. A guarded restart the handoff is unavailable to takes today's path: settings, then opencode service restart. One path line says which path ran and why. Every service and proxy command runs in service_env(), without the caller's session identity (one line names what was dropped, only when something was). Returns the new pid and the background shell jobs handed over (None without a handoff).,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int, set[str] | None]:
     """Stop the service (when one runs) and start it again; wait for the new server process. With a PTY handoff the
     old server's process daemon, and every shell it runs, passes to the new server. → (new pid, the background shell
     jobs handed over, or None when no handoff ran)."""
     label = 'Warm' if warm else 'Restart'
+    if dropped := clean_env()[1]:
+        print(f"Environment: the caller's session identity is not passed to the service or the proxy "
+              f"({', '.join(dropped)}).", flush=True)
     if not warm:
         # Before the handoff is asked: the proxy's accepted-call drain has no deadline, the ticket lives 120 s.
         restart_proxy(cfg)
@@ -710,7 +727,7 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int,
         print(f'{label} path: no PTY handoff ({why}). In-flight shells are cancelled and may need to be redone; the '
               'strand sweep wakes their idle owners.', flush=True)
     verb = 'restart' if old_pid and not stopped else 'start'
-    r = subprocess.run([str(BINARY), 'service', verb], capture_output=True, text=True, timeout=120)
+    r = subprocess.run([str(BINARY), 'service', verb], capture_output=True, text=True, timeout=120, env=service_env())
     if r.returncode != 0:
         raise RuntimeError(f'opencode service {verb} failed: {(r.stderr or r.stdout).strip()[:500]}')
     print(f'opencode service {verb}: {(r.stdout or r.stderr).strip()[:200] or "ok"}', flush=True)

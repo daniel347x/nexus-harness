@@ -23,6 +23,7 @@ import opencode_server as s  # noqa: E402
 import build_manager_gpt_agent  # noqa: E402
 import build_manager_quick_agent  # noqa: E402
 import oc_restart  # noqa: E402
+import service_env  # noqa: E402
 
 
 class InstallTests(unittest.TestCase):
@@ -229,6 +230,71 @@ class ProxyTests(unittest.TestCase):
             self.assertNotIn('every proxied provider would fail', str(error.exception))
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0][-1], 'restart')
+
+
+class CleanEnvironmentTests(unittest.TestCase):
+    """Every command that starts, restarts or reconfigures the service, and the proxy restart, runs without the caller's
+    session identity and with everything else; one line names what was dropped, only when something was."""
+    IDENTITY = {'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'fake-claude-session', 'CC_CONTEXT_EXECUTION_ID': 'cc-fake',
+                'CC_CONTEXT_BINDING': 'fake-binding', 'CLAUDE_CODE_MESSAGING_TOKEN': 'fake-token', 'CLAUDE_PID': '999999',
+                'AI_AGENT': 'claude-code_fake_agent', 'OPENCODE_SESSION_ID': 'ses_fake'}
+    KEPT = {'ANTHROPIC_API_KEY': 'sk-fake', 'OPENAI_API_KEY': 'sk-fake', 'HTTPS_PROXY': 'http://proxy:1',
+            'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '128000', 'UV_PROJECT_ENVIRONMENT': '.venv-caller'}
+    ROUTED = {'providers': {'anthropic': {'settings': {'baseURL': 'http://127.0.0.1:4097/v1'}}}}
+
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(os.environ, {**self.IDENTITY, **self.KEPT}))
+        for name in set(service_env.SESSION_IDENTITY_ENV) - set(self.IDENTITY):  # whatever the runner's shell carries
+            os.environ.pop(name, None)
+        self.calls = []
+
+        def run(cmd, **kwargs):
+            self.calls.append((cmd, kwargs.get('env')))
+            return Mock(returncode=0, stdout='{}' if cmd[-1] == 'get' else 'ok', stderr='')
+        self.stack.enter_context(patch.object(s.subprocess, 'run', side_effect=run))
+        self.stack.enter_context(patch.object(s, 'service_pid', return_value=456))
+        self.stack.enter_context(patch.object(s, 'stop_service_warm'))
+        self.stack.enter_context(patch.object(s, 'running_shell_jobs', return_value=set()))
+        self.stack.enter_context(patch.object(s, 'publish_pty_handoff', return_value=None))
+        self.handoff = self.stack.enter_context(patch.object(s, 'request_pty_handoff'))
+
+    def replace(self, *, warm, ticket):
+        self.calls.clear()
+        self.handoff.return_value = ({'expiresAt': 1}, 'prepared') if ticket else (None, 'scratch: no handoff route')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(s.replace_service(123, warm=warm, cfg=self.ROUTED), (456, set() if ticket else None))
+        return out.getvalue()
+
+    def test_every_service_and_proxy_command_runs_without_the_callers_session_identity(self):
+        for warm, ticket, last in ((False, False, 'restart'), (False, True, 'start'), (True, True, 'start'),
+                                   (True, False, 'start')):
+            with self.subTest(warm=warm, ticket=ticket):
+                out = self.replace(warm=warm, ticket=ticket)
+                commands = [cmd[-1] if cmd[0] == 'bash' else ' '.join(cmd[1:3]) for cmd, _ in self.calls]
+                self.assertEqual(commands, ([] if warm else ['restart']) + ['service get', 'service set', 'service set',
+                                                                             'service set', f'service {last}'])
+                if not warm:
+                    self.assertTrue(self.calls[0][0][1].endswith('proxy/oc_payload_proxy.sh'))
+                for cmd, env in self.calls:
+                    self.assertIsNotNone(env, cmd)
+                    self.assertFalse(set(self.IDENTITY) & set(env), cmd)
+                    self.assertEqual({k: env.get(k) for k in self.KEPT}, self.KEPT, cmd)
+                    self.assertEqual(env.get('PATH'), os.environ.get('PATH'))
+                lines = [line for line in out.splitlines() if line.startswith('Environment:')]
+                self.assertEqual(lines, ["Environment: the caller's session identity is not passed to the service or "
+                                         "the proxy (CLAUDECODE, CLAUDE_CODE_MESSAGING_TOKEN, CLAUDE_CODE_SESSION_ID, "
+                                         "CLAUDE_PID, CC_CONTEXT_EXECUTION_ID, CC_CONTEXT_BINDING, AI_AGENT, "
+                                         "OPENCODE_SESSION_ID)."])
+
+    def test_a_caller_without_session_identity_gets_no_environment_line(self):
+        for name in self.IDENTITY:
+            del os.environ[name]
+        out = self.replace(warm=False, ticket=False)
+        self.assertNotIn('Environment:', out)
+        self.assertTrue(all(env == dict(os.environ) for _, env in self.calls))
 
 
 class LifecycleTests(unittest.TestCase):

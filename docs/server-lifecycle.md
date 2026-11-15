@@ -309,6 +309,17 @@ A Workflowy cache reset is separate and lives in `workflowy-nexus-mcp-tools/scri
 daemon through its own deployment procedure. A planned daemon restart does not itself require replacing
 OpenCode; a changed tool catalog needs the affected client connection/catalog refreshed.
 
+## The service's environment
+
+`opencode service start | restart` starts the new server with the caller's environment, under the service's
+registered env (`opencode service get`; it wins), and every OpenCode shell, terminal and MCP child inherits the
+server's. So every restart (`--warm`, the guarded one, `oc.sh restart`) runs its service commands and the proxy
+restart without the caller's **session identity** (`scripts/service_env.py`, `SESSION_IDENTITY_ENV`): a Claude Code
+session's `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`, messaging socket and token, the Claude host's
+`CC_CONTEXT_*` binding and `AI_AGENT`, and an OpenCode session's `OPENCODE_SESSION_ID`. Everything else is kept:
+credentials, `PATH`, `HOME`, `XDG_*`, proxy settings. One line names what was dropped, only when something was.
+`start_after_reboot.sh` starts the service and the proxy through the same helper. Nothing needs stripping by hand.
+
 ## Claude host: a different warm boundary
 
 The [Claude host](claude-headless-host.md#choose-the-operation) needs one guarded installation restart

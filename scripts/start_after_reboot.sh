@@ -9,6 +9,8 @@
 # Judges each server by its port, not its pid file: after a reboot a stale pid can belong to another process.
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# The proxy and the OpenCode service start without the caller's session identity (an agent's shell may run this).
+CLEAN=(python3 "$HERE/service_env.py")
 
 up() { curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/"; }
 
@@ -31,14 +33,14 @@ else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766 and no connect
 # The payload proxy: every OpenCode provider's baseURL but xai's points at it, so without it those model calls fail.
 # Nothing starts it at boot (the OpenCode restart script restarts it; a reboot does not run that script).
 if up 4097; then echo "Payload proxy: already up (4097)"
-else rm -f "$HOME/.local/state/opencode-payload-proxy/proxy.pid"; bash "$HERE/../proxy/oc_payload_proxy.sh" start; fi
+else rm -f "$HOME/.local/state/opencode-payload-proxy/proxy.pid"; "${CLEAN[@]}" bash "$HERE/../proxy/oc_payload_proxy.sh" start; fi
 
 # The OpenCode service usually comes up by itself at boot, but not always. Its binary is not on a login shell's PATH,
 # so call it by its install path.
 OPENCODE_BIN="$HOME/.opencode/bin/opencode"; [ -x "$OPENCODE_BIN" ] || OPENCODE_BIN="$(command -v opencode || true)"
 if up 4096; then echo "OpenCode service: up (4096)"
 elif [ -n "$OPENCODE_BIN" ]; then
-  "$OPENCODE_BIN" service start >/dev/null 2>&1
+  "${CLEAN[@]}" "$OPENCODE_BIN" service start >/dev/null 2>&1
   for _ in $(seq 1 20); do up 4096 && break; sleep 2; done
   if up 4096; then echo "OpenCode service: started (4096)"
   else echo "OpenCode service: still DOWN (4096) after '$OPENCODE_BIN service start'"; fi
