@@ -23,7 +23,7 @@ def test_constants_match_the_contract():
                             "human", "notice"}
     for launcher in ("oc_seat.quick", "oc_seat.dispatch", "oc_seat.fork", "oc_seat.fork_self", "oc_seat.forklift",
                      "oc_seat.warm", "oc_launch", "oc_launch.resume", "oc_launch.self_resume", "oc_quick",
-                     "oc_view.research", "oc_view.find"):
+                     "oc_view.research", "oc_view.find", "oc_view.answer"):
         assert launcher in S.LAUNCHERS
     for kind in ("manager", "conductor", "worker", "lead seat", "helper", "session", "unknown", "fork", "host"):
         assert kind in S.SENDER_KINDS
