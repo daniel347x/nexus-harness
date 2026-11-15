@@ -677,3 +677,51 @@ def test_claude_target_waits_out_a_host_restart(steer_env, monkeypatch):
     target = oc_steer.claude_target(eid)
     assert target["id"] == eid and target["host"] is fake
     assert seen == {"require_seats": False, "wait": True}
+
+
+# ------------------------------------------------------- only_if_idle passed through (oc_ask's question, piece 5)
+
+class SendOnly:
+    """A host that takes one Send: `health` decides whether it advertises send_only_if_idle; `refuse` is raised."""
+
+    def __init__(self, tmp_path, health, refuse=None):
+        self.socket_path, self.health, self.refuse, self.sends = tmp_path / "h.sock", health, refuse, []
+
+    def call(self, method, *, wait=None, **params):
+        assert method == "send"
+        self.sends.append(params)
+        if self.refuse:
+            raise self.refuse
+        return {"message_uuid": params["mid"], "acknowledged": True}
+
+
+def test_deliver_and_claude_send_pass_only_if_idle_only_to_a_host_that_advertises_it(tmp_path):
+    old, new = SendOnly(tmp_path, {}), SendOnly(tmp_path, {"send_only_if_idle": 1})
+    oc_claude.deliver(old, "cc-1", 1, "q", only_if_idle=True)               # an older host: today's exact call
+    oc_claude.deliver(new, "cc-1", 1, "q")                                  # no parameter: today's exact call
+    oc_steer.claude_send(new, "cc-1", "open", {"generation": 1}, "q", only_if_idle=True, out=lambda *a: None)
+    assert "only_if_idle" not in old.sends[0] and "only_if_idle" not in new.sends[0]
+    assert new.sends[1]["only_if_idle"] is True
+    busy = oc_backend.SeatBusy("❌ Claude host send: SendBusy: busy: own_turn: working on its own turn", "own_turn")
+    with pytest.raises(oc_backend.SeatBusy) as caught:
+        oc_claude.deliver(SendOnly(tmp_path, {"send_only_if_idle": 1}, busy), "cc-1", 1, "q", only_if_idle=True)
+    assert caught.value.reason == "own_turn" and caught.value.exit_code == 4 and "nothing was delivered" in str(caught.value)
+
+
+def test_the_hosts_sendbusy_reply_is_seatbusy_and_every_other_busy_stays_a_seaterror(tmp_path):
+    from claude_headless.client import HostError
+
+    class Refusing:
+        def __init__(self, text):
+            self.text = text
+
+        def call(self, method, **params):
+            raise HostError(self.text)
+    typed = oc_backend.HostConnection(tmp_path / "h.sock", Refusing("SendBusy: busy: wake_due: a wake-up turn is due"))
+    with pytest.raises(oc_backend.SeatBusy) as caught:
+        typed.call("send", execution_id="cc-1")
+    assert caught.value.reason == "wake_due" and isinstance(caught.value, oc_backend.SeatError)
+    plain = oc_backend.HostConnection(tmp_path / "h.sock", Refusing("RuntimeError: busy: native retry unsettled"))
+    with pytest.raises(oc_backend.SeatError) as caught:
+        plain.call("send", execution_id="cc-1")
+    assert not isinstance(caught.value, oc_backend.SeatBusy) and caught.value.exit_code == oc_backend.EXIT_ERROR

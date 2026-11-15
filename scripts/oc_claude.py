@@ -46,7 +46,7 @@ from claude_headless.client import list_all
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
-                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
+                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account,
                         connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_snapshot, report, resolve_claude_id, same_socket, seat_busy, start_lock)
@@ -388,20 +388,23 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for Workflowy tools and a pre-send host gap, then one exact Send UUID carrying the caller's send stamp when the host advertises send_stamp (an older host never sees the parameter); a lost reply queries only that receipt. The existing ack watch keeps its last accepted receipt through fast UNKNOWN laps, never resending or discarding acceptance.,
+#   comment=Waits for Workflowy tools and a pre-send host gap, then one exact Send UUID carrying the caller's send stamp when the host advertises send_stamp (an older host never sees the parameter), and only_if_idle when the caller asks for it and the host advertises send_only_if_idle (its SendBusy refusal raises SeatBusy, nothing delivered); a lost reply queries only that receipt. The existing ack watch keeps its last accepted receipt through fast UNKNOWN laps, never resending or discarding acceptance.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
-             clock: Callable = time.monotonic, stamp: dict | None = None) -> dict:
+             clock: Callable = time.monotonic, stamp: dict | None = None, only_if_idle: bool = False) -> dict:
     # The host repeats the mandatory readiness wait at its own send boundary (pane callers too).
     # Observe first here so callers retain the existing ready budget rather than an opaque IPC wait.
     if (getattr(host, 'health', None) or {}).get('workflowy_readiness'):
         wait_ready(host, eid, out=out, poll=poll, sleep=sleep, clock=clock)
     mid = str(uuid.uuid4())
+    idle_only = {"only_if_idle": True} if only_if_idle and host_sends_only_if_idle(host) else {}
     try:
         receipt = host.call("send", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
-                            wait=True, **stamp_params(host, stamp))
+                            wait=True, **stamp_params(host, stamp), **idle_only)
     except SeatError as e:
+        if isinstance(e, SeatBusy):
+            raise SeatBusy(f"{e}\n   ({eid}: nothing was delivered)", e.reason) from None
         if not e.lost:
             raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
         try:
@@ -433,6 +436,13 @@ def host_send_stamps(host: HostConnection | None) -> bool:
     """The host stores a send stamp on the receipt (health `send_stamp`, from the warm restart after the launch-stamp
     build). A host without it would refuse the unknown parameter (its dispatch passes **params), so nothing sends one."""
     return bool(host is not None and (getattr(host, "health", None) or {}).get("send_stamp"))
+
+
+def host_sends_only_if_idle(host: HostConnection | None) -> bool:
+    """The host's Send takes only_if_idle (health `send_only_if_idle`, from the host build of the boom's tool mode): a
+    typed SendBusy before any write, priority "later", the receipt's opened_turn. An older host would refuse the
+    unknown parameter, so nothing sends it there; oc_ask gates on the client side until the host's restart."""
+    return bool(host is not None and (getattr(host, "health", None) or {}).get("send_only_if_idle"))
 
 
 def stamp_params(host: HostConnection | None, stamp: dict | None) -> dict:
@@ -1244,12 +1254,13 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended resume can complete one proved expired-ticket refusal after observing no new generation, with fresh admission/quota; ambiguous replies query only. Reports the actual login and sends once, with the caller's follow-up send stamp when the host takes it.,
+#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended resume can complete one proved expired-ticket refusal after observing no new generation, with fresh admission/quota; ambiguous replies query only. Reports the actual login and sends once, with the caller's follow-up send stamp when the host takes it, and the caller's only_if_idle passed through to deliver (SeatBusy when the host refuses it).,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
               switch: dict | None = None, switch_why: str = "oc_seat resume", out: Callable = print, ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
-              sleep: Callable = time.sleep, clock: Callable = time.monotonic, stamp: dict | None = None) -> dict:
+              sleep: Callable = time.sleep, clock: Callable = time.monotonic, stamp: dict | None = None,
+              only_if_idle: bool = False) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "resumed", "context", "superseded_recovery"}.
     A still-scheduled automatic recovery is superseded (the follow-up replaces its `continue`); one that is claimed or
     accepted is sending right now, so the follow-up waits for it (exit 2). Open escalations never refuse it: the
@@ -1371,7 +1382,7 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     if changes:
         ready = apply_switch(host, eid, ready, changes, why=switch_why, out=out)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
-                      clock=clock, stamp=stamp)
+                      clock=clock, stamp=stamp, **({"only_if_idle": True} if only_if_idle else {}))
     out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''}"
         f"{', on ' + str(ready.get('requested_model')) + ' · ' + str(ready.get('requested_effort')) if changes else ''})"
         f" · process login: {account_text(process_account(ready))}")

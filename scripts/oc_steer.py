@@ -694,20 +694,22 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 #   id=oc_steer@claude_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver, with the caller's send stamp when the host takes it; a lost reply reads the receipt, never resends).,
+#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver, with the caller's send stamp when the host takes it, and the caller's only_if_idle passed through: oc_ask's question; a lost reply reads the receipt, never resends).,
 # ]
 def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
-                out=print, stamp: dict | None = None) -> dict:
+                out=print, stamp: dict | None = None, only_if_idle: bool = False) -> dict:
     """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
     model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
-    fresh message UUID, observed until Claude echoes it). Raises oc_backend.SeatError."""
+    fresh message UUID, observed until Claude echoes it; `only_if_idle` as oc_claude.deliver takes it). Raises
+    oc_backend.SeatError (oc_backend.SeatBusy when an only-if-idle Send is refused)."""
     if verdict == "resume":
         out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
         host.call("resume", execution_id=eid)
         record = oc_claude.wait_ready(host, eid, out=out)
     if changes:
         record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
-    return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp)
+    return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp,
+                             **({"only_if_idle": True} if only_if_idle else {}))
 
 
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:

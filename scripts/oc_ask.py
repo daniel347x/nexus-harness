@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """oc_ask.py — put one question to any agent and print its answer, in one call.
 
-    oc.sh ask ‹cc-… | ses_… | "[ap:SOCKET]" | "[ap:PROG]"› [--max 540] [--no-record] <<'EOF'
+    oc.sh ask ‹cc-… | ses_… | "[ap:SOCKET]" | "[ap:PROG]"› [--max 540] [--when-idle SECONDS] [--check-answer
+              [--check-model MODEL[:EFFORT]]] [--force-context] [--no-record] <<'EOF'
     ‹the question›
     EOF
     (or --file F)
@@ -11,23 +12,33 @@
            Conductor asks the Manager with `oc.sh steer --manager --asks`). The question opens with who asks, from
            the asker's own session (oc_managers.caller_identity): a Manager, or no session id, `Dan's question
            (relayed by Manager-Session-NNN).`; anyone else `Question from ‹sender› (not Dan).` (a worker asking its
-           Conductor: `Question from worker on [ap:S] (not Dan).`). Both ask for the whole answer in the first reply text.
-  send     ONCE, never resent, never an interrupt. Claude goes through the steer path's host gate (oc_steer.claude_gate):
-           idle, or its process ended → oc_claude.follow_up (resume, quota, stale inputs; a context target is reported,
-           never a refusal); its own turn closed while background tasks run (a Conductor in its wait) →
-           oc_steer.claude_send; mid-turn → oc_claude.steer, read at its next tool step. OpenCode: oc_prompt (steer
-           delivery: taken at its next step boundary) and confirm_prompt.
-  answer   the waiter rule: own turn (the agent was idle, or waiting on background tasks with its turn closed, so the
-           question starts a turn of its own) → EVERY reply text it wrote in that turn, oldest first, the last one
-           marked as the final reply (an answer written beside a tool call, then a short closing line, comes whole).
-           Claude: the transcript's assistant texts after the question's own message (its id is the receipt's
-           message_uuid) up to the receipt's result, else the result alone; OpenCode: once the turn has closed, or the
-           next prompt has arrived. Mid-turn (a steer into its running job) → the first reply after delivery, since
-           what follows it is the job: Claude, the first assistant text in its transcript after the receipt's
-           delivered_at; OpenCode, the first assistant message with text after the question's msg_ whose model output
-           has finished (time.streamed, else completed: never after the agent's next command), whole; an answer fused
-           with the job's end comes whole. A re-wait on OpenCode takes the turn from the ledger's state at send (no
-           ledger: the first reply); a re-wait from History reads the first reply.
+           Conductor: `Question from worker on [ap:S] (not Dan).`), then the fixed wording ANSWER ([ap:GMOCN3] C.1).
+  busy     never into a turn in progress ([ap:GMOCN3] §9, contract [ap:547BDB] §4): an agent whose own turn is open is
+           refused before anything is sent (exit 4: `⛔ REFUSED: ‹id› is in the middle of a turn. Nothing sent.`, then
+           the same command with --when-idle 300 ready to run, asking its Conductor to relay, and reading its history).
+           Idle, or waiting on background tasks with its turn closed (a Conductor in its wait), is askable.
+           --when-idle SECONDS polls the gate every 2 s for up to SECONDS (within --max) and sends the moment the turn
+           closes. Claude: the steer path's gate (oc_steer.claude_gate: `open` or `resume` sends; anything else is
+           busy); on a host advertising send_only_if_idle both sends (oc_claude.follow_up when idle or ended,
+           oc_steer.claude_send when waiting in background) pass only_if_idle, so the host refuses atomically
+           (oc_backend.SeatBusy) and writes the question with priority "later"; an older host gets the ordinary Send
+           behind this client-side gate. OpenCode: busy = listed in /api/session/active; the question goes with delivery
+           "queue" (never taken inside a running turn) under its own msg_ id, a lost reply read back by that id.
+  context  before the send, the target's measured context against its profile (context_guard, [ap:1WSNYO]): at its
+           handoff line one ⚠️ line, then it sends; at its land-by line refused (exit 4) unless --force-context.
+  send     ONCE, never resent, never an interrupt.
+  answer   the window rule: from the question's own message (Claude: the receipt's message_uuid; OpenCode: its msg_
+           in the history, never the send time) to the end of the turn it opened (Claude: the receipt's result;
+           OpenCode: the next idle marker) or the next genuine prompt or steer, whichever comes first; a tool result or
+           a background-task notification inside it is a step, never a boundary. The answer is every assistant text
+           in the window, oldest first, labelled by `combined` (`*assistant message 0*` … `*assistant message final*`).
+           Claude: the transcript's texts up to the receipt's result, the result last (the result alone when the
+           transcript holds nothing more). A re-wait from History reads the first reply.
+  checker  --check-answer: while the window is still open 300 s after the send (the ledger's sent_at), and every 300 s
+           after, and only when the question may have landed in a running turn (opened_turn not true) or a
+           notification arrived inside the window, a small sealed model (check_answer: --check-model,
+           OC_ASK_CHECK_MODEL, default claude-haiku-5-5:xhigh) says whether the agent has finished answering; if so,
+           exactly the replies it names are the answer, with a line pointing at the --wait-on for its later messages.
   print    the moment the question is sent, one flushed line: `📨 sent`, its receipt (msg_ id) and the exact
            `--wait-on` re-attach command. When the answer lands: one header line (who answered, its state, how long it
            took), the answer whole, one footer line. Above SPILL_BYTES the answer goes to a file under oc-scratch/ and
@@ -41,12 +52,15 @@
            (a program root asked) that program's 📁 Working notes or its root, else the asking Manager's session Dock
            (a fork without its Result: its Manager's). A Manager whose Q&A lands inside a program also gets a one-line
            pointer in its session Dock. --no-record turns it all off. No gate-record line: a question changes nothing.
+  ledger   every send writes its entry under ask_dir() (with or without a Q&A): the state at send, sent_at,
+           opened_turn (true · false · null), whenIdle and check ({model, effort} or null), so a --wait-on keeps them.
 
 Every answer names its copy. A gone-live conversation is refused before any send, never restored to ask it;
 --wait-on after trimming reads the existing question by native id and its first non-blank assistant reply from History.
 
-Foreground for an idle agent (Bash timeout 600000 with --max 540); a busy one in a background call (--max 3000).
-Design and build: [ap:TKRX60] (the contract), [ap:WOUQP0]. Doctrine: [ap:UP7YVO] §2.
+In the foreground: Bash timeout 600000 with --max 540 (a busy target is refused at once unless --when-idle).
+Design and build: [ap:TKRX60] (the contract), [ap:WOUQP0]; the tool mode's changes [ap:GMOCN3] §9, [ap:547BDB] §4.
+Doctrine: [ap:UP7YVO] §2.
 """
 from __future__ import annotations
 
@@ -55,6 +69,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -65,14 +80,15 @@ import oc_claude  # noqa: E402
 import oc_claude_view  # noqa: E402
 import oc_doorbell  # noqa: E402
 import oc_steer  # noqa: E402
-from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatError  # noqa: E402
-from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_type,  # noqa: E402
-                       oc_messages, oc_recent_messages, oc_session, prompt_evidence)
-from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, current_conductor, find_yaml_key,  # noqa: E402
-                       load_config, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
-                       read_text_source, run_bounded, today)
+from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatBusy, SeatError  # noqa: E402
+from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_tools,  # noqa: E402
+                       msg_type, new_message_id, oc_messages, oc_recent_messages, oc_session, prompt_evidence)
+from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile, current_conductor,  # noqa: E402
+                       find_yaml_key, load_config, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
+                       profile_target, read_text_source, run_bounded, today)
 
 OC_ASK = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask"
+OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
 SPILL_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/ask")
 SPILL_BYTES = 40_000   # inside both callers' limits: a Claude Code Bash call 128,000 characters, OpenCode's guard 51,200 bytes
 SPILL_HEAD = 4_000     # how much of a spilled answer is printed
@@ -80,19 +96,46 @@ POLL = 2.0
 LEDGER_DAYS = 30       # how long a sent question's ledger entry is kept for a later --wait-on
 DOCK_WAIT = 20.0       # seconds the cache-only session-Dock lookup may take before the Q&A goes without it
 RECENT = 40           # OpenCode messages read per look; the whole history only when the question lies further back
-ANSWER = ("A question only: answer it here, in chat, in a few sentences. Put your whole answer in your first reply "
-          "text, so look up what you need before you write. Then carry on exactly as before; it changes nothing in "
-          "your job.")
+WHEN_IDLE_RETRY = 300  # the --when-idle that the busy refusal's ready-to-run retry line adds
+CHECK_EVERY = 300.0    # the answer checker's first look, seconds after the send (the ledger's sent_at), and its rhythm
+CHECK_MODEL = "claude-haiku-5-5:xhigh"   # the checker's default (OC_ASK_CHECK_MODEL, --check-model)
+ANSWER = ("A question only: answer it here, in chat, in a few sentences or more if the question needs them, not in an "
+          "Anchor Point. It is meant to reach you when you are not busy. If it reaches you in the middle of making "
+          "tool calls, answer it in your very first reply after it, then carry on with the work you were doing. It "
+          "changes nothing in your job.")   # [ap:GMOCN3] Appendix C.1, verbatim
 WORDING = "Dan's question (relayed by {by}). " + ANSWER
 WORDING_FROM = "Question from {sender} (not Dan). " + ANSWER
 HEADS = ("Dan's question (relayed by", "Question from ")   # question_of reads both
 ENDED = ("uncertain", "cancelled", "stale", "withheld")   # receipt states no reply will ever follow
 MANAGER_HINT = ("to ask a Manager, steer it: `oc.sh steer --manager --asks --file q.md` (no number: the Manager on "
                 "duty; it answers by steering you back)")
+CHECK_SYSTEM = ("You decide whether an AI agent has already answered a question it was asked, or is still working "
+                "toward the answer. You select; you never write or rewrite an answer.")   # [ap:GMOCN3] C.3
+CHECK_PROMPT = ("An agent was asked the question below{raced}{notified}. Its replies since the question follow, "
+                "numbered, with what happened between them (a tool call, a notification). Has the agent finished "
+                "answering and moved on to other work, or is it still working on the answer (looking things up, asking "
+                "someone, saying it will report back)? Only when it has clearly finished, name the replies that make "
+                "up its answer. Reply with one JSON object and nothing else: `{{\"verdict\": \"waiting\"}}` or "
+                "`{{\"verdict\": \"answered\", \"messages\": [the numbers, in order]}}`.")   # C.3, verbatim
+CHECK_RACED = "; it reached the agent in the middle of other work"
+CHECK_NOTIFIED = "; since then a notification of other work has arrived"
 
 
 class Refused(Exception):
-    """Nothing was sent, or nothing can be: exit 4."""
+    """Nothing was sent, or nothing can be: exit 4. `after`: the lines printed below the refusal (its ways forward)."""
+
+    def __init__(self, message: str, after: list[str] | None = None):
+        super().__init__(message)
+        self.after = list(after or [])
+
+
+class Busy(Exception):
+    """The target is in a turn of its own (or not taking messages yet) and --when-idle ran out, or was 0: nothing was
+    sent. ask() turns it into the busy refusal, with its three ways forward."""
+
+    def __init__(self, sid: str, why: str, turn: bool = True, *, program: str | None = None, conductor: bool = False):
+        super().__init__(why)
+        self.sid, self.why, self.turn, self.program, self.conductor = sid, why, turn, program, conductor
 
 
 def asker() -> dict:
@@ -161,73 +204,84 @@ def question_stamp(asking: dict | None) -> dict:
     return stamp
 
 
-def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.monotonic, sleep=time.sleep,
-                stamp: dict | None = None):
-    """Send the question ONCE through the steer path's host gate → (receipt uuid, state at send, record, notes).
-    A turn that begins just before the send refuses it with nothing delivered: the gate is read again (a delivered
-    message is never sent twice). `stamp` rides on whichever send it takes when the host takes it. Raises Refused
-    (nothing sent) or SeatError."""
+def waited(state: str, seconds: float, laps: int) -> str:
+    """The state at send, with how long --when-idle waited for the turn to close (nothing when it did not wait)."""
+    return f"{state} (after {seconds:.0f}s of --when-idle)" if laps else state
+
+
+def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: float = 0.0, clock=time.monotonic,
+                sleep=time.sleep, stamp: dict | None = None, check_context=None):
+    """Send the question ONCE, never into a turn in progress → (receipt uuid, state at send, record, notes).
+    The steer path's gate (oc_steer.claude_gate) decides: `open` (idle, or its own turn closed while background tasks
+    run) or `resume` (its process ended) sends; anything else (its own turn open, an input pending, starting, closing,
+    a recovery's `continue` or a native retry in flight) is busy: refused at once (Busy), or with `when_idle` looked at
+    again every POLL seconds for up to that long, within the deadline. On a host advertising send_only_if_idle both
+    sends pass only_if_idle (the host refuses atomically, SeatBusy, and writes the question with priority "later"); an
+    older host gets the ordinary Send behind this client-side gate. A turn that begins between the look and the send
+    is refused with nothing delivered, and counts as busy. `check_context(record)` (the context guard) runs once,
+    before the first send. `stamp` rides on whichever send it takes when the host takes it. Raises Refused, Busy or
+    SeatError; a delivered message is never sent twice."""
     notes: list[str] = []
+    only = oc_claude.host_sends_only_if_idle(host)
+    t0 = clock()
+    until = min(deadline, t0 + max(0.0, when_idle))
     record = host.call("state", execution_id=eid, wait=True)
-    first, reason = record, ""
+    first, reason, turn, checked, laps = record, "", True, False, 0
     while True:
-        verdict = "wait"
         if record is not None:
             if record.get('archived'):
                 raise Refused(gone_refusal(eid, record))
             verdict, reason = oc_steer.claude_gate(record, oc_steer.claude_recovery(host, eid, record),
                                                    steers=oc_claude.host_steers(host),
                                                    records_escalations=oc_claude.host_records_escalations(host))
-        if verdict == "refuse" and (record or {}).get("role") == "Manager":
-            raise Refused(f"{eid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
-        if verdict == "refuse":
-            raise Refused(f"{eid}: {reason}")
-        if verdict != "wait":
-            try:
-                if verdict == "steer":
-                    receipt = oc_claude.steer(host, eid, record["generation"], message, budget=3.0, out=notes.append,
-                                              stamp=stamp)
-                    return receipt["message_uuid"], "mid-turn", record, notes
-                if verdict == "open" and oc_backend.seat_busy({**record, "pending_recovery": None}):
-                    receipt = oc_steer.claude_send(host, eid, "open", record, message, out=notes.append, stamp=stamp)
-                    return receipt["message_uuid"], "waiting in background", record, notes
-                sent = oc_claude.follow_up(eid, message, host=host, force=True, out=notes.append,
-                                           ready_budget=max(60.0, deadline - clock()), stamp=stamp)
-                return (sent["message_uuid"], "idle" + (", its process had ended: resumed" if sent["resumed"] else ""),
-                        record, notes)
-            except SeatError as e:
-                if e.lost or not ("busy" in str(e) or e.exit_code == EXIT_RUNNING):
-                    raise
-                reason = str(e).splitlines()[0][:200]   # nothing was delivered: look at the gate again
-        if clock() >= deadline:
-            raise Refused(f"{eid} is not taking messages: {reason}")
+            if verdict == "refuse" and record.get("role") == "Manager":
+                raise Refused(f"{eid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
+            if verdict == "refuse":
+                raise Refused(f"{eid}: {reason}")
+            turn = verdict == "steer"   # `steer`: its own turn is open; `wait`: starting, closing, a recovery or retry
+            if verdict in ("open", "resume"):
+                if check_context and not checked:
+                    check_context(record)
+                    checked = True
+                try:
+                    if verdict == "open" and oc_backend.seat_busy({**record, "pending_recovery": None}):
+                        receipt = oc_steer.claude_send(host, eid, "open", record, message, out=notes.append,
+                                                       stamp=stamp, **({"only_if_idle": True} if only else {}))
+                        return (receipt["message_uuid"], waited("waiting in background", clock() - t0, laps), record,
+                                notes)
+                    sent = oc_claude.follow_up(eid, message, host=host, force=True, out=notes.append,
+                                               ready_budget=max(60.0, deadline - clock()), stamp=stamp,
+                                               **({"only_if_idle": True} if only else {}))
+                    state = "idle" + (", its process had ended: resumed" if sent["resumed"] else "")
+                    return sent["message_uuid"], waited(state, clock() - t0, laps), record, notes
+                except SeatError as e:
+                    if e.lost or not (isinstance(e, SeatBusy) or "busy" in str(e) or e.exit_code == EXIT_RUNNING):
+                        raise
+                    # Nothing was delivered: a turn began between the look and the send. Busy, like any open turn.
+                    reason, turn = str(e).splitlines()[0][:200], True
+        if clock() >= until:
+            info = record or first or {}
+            raise Busy(eid, reason, turn, program=info.get("program"), conductor=info.get("role") == "conductor")
         sleep(POLL)
+        laps += 1
         try:
             record = host.call("state", execution_id=eid, wait=False) or first
         except SeatError as e:
-            record, reason = None, f"the Claude host does not answer ({str(e).splitlines()[0][:160]})"
+            record, reason, turn = None, f"the Claude host does not answer ({str(e).splitlines()[0][:160]})", False
 
 
 # @beacon[
 #   id=oc_ask@claude_answer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The waiter rule on Claude, one look at the question's receipt: own turn → every reply text of that turn (turn_answer: the transcript's texts after the question's own message, up to the receipt's result, the result last; the result alone when the transcript holds nothing more); mid-turn (a steer) → the first assistant text in the transcript after the receipt's delivered_at, since that turn's own result is the job's end. Ended without a reply → attention; never resends.,
+#   comment=The window rule on Claude, one look at the question's receipt: the question's turn (it opened it; a legacy mid-turn steer receipt, the turn it landed in) ends at the receipt's result, and the answer is every reply text of the window (turn_answer: the transcript's texts after the question's own message, a background-task notification being a step, up to the receipt's result, the result last; the result alone when the transcript holds nothing more), labelled by combined. No first-reply rule. Ended without a reply → attention; never resends.,
 # ]
 def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple[str, str] | None:
-    """One look → ("answered", text) · ("ended" | "attention", why) · None (not yet)."""
+    """One look → ("answered", text) · ("attention", why) · None (the turn on the question is still open)."""
     status = receipt.get("status")
-    if receipt.get("kind") == "steer" and receipt.get("delivered"):
-        since = float(receipt.get("delivered_at") or receipt.get("queued_at") or 0) * 1000
-        for m in read_messages():
-            if msg_type(m) == "assistant" and (m.get("time") or {}).get("created", 0) >= since and msg_text(m).strip():
-                return "answered", msg_text(m).strip()
-        if receipt.get("completed") or status in ENDED:
-            return "ended", "its turn ended with no reply in chat after the question reached it"
-        return None
     if status in ENDED or oc_claude.released(receipt):
         return "attention", f"the question's receipt is {status} before any reply (it was not resent)"
-    if receipt.get("kind") == "steer" or not receipt.get("completed"):
+    if not receipt.get("completed"):
         return None
     result = oc_claude.last_result(receipt) or {}
     text = str(result.get("result") or "").strip()
@@ -238,29 +292,209 @@ def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple
     return ("answered", answer) if answer else ("attention", "its turn ended with no text in chat")
 
 
-def turn_texts(messages: list[dict], mid: str | None) -> list[str]:
-    """Every assistant reply text after the question's own message (by id), oldest first, up to the next prompt or
-    steer (`user`): the agent's whole turn on it. Thinking and tool output are not text. [] if the question is not
-    there (yet)."""
+def cut_window(after: list[dict]) -> tuple[list[dict], str | None]:
+    """The question's window out of the messages after it, oldest first: up to the end of the turn it opened
+    (OpenCode's idle marker) or the next genuine prompt or steer (`user`), whichever comes first → (window, how it
+    ended: "idle" · "prompt" · None while it is open). A tool result or a background-task notification (`synthetic`)
+    inside it is a step, never a boundary (the boom's round rule, oc_view_reports.rounds)."""
+    for n, m in enumerate(after):
+        if msg_type(m) in ("user", "idle"):
+            return after[:n], "idle" if msg_type(m) == "idle" else "prompt"
+    return list(after), None
+
+
+def window_of(messages: list[dict], mid: str | None) -> list[dict] | None:
+    """The question's window (cut_window) out of an oldest-first history, from the question's own message (by id);
+    None while the question is not there (yet)."""
     start = next((n for n, m in enumerate(messages) if mid and m.get("id") == mid), None)
-    if start is None:
-        return []
-    texts = []
-    for m in messages[start + 1:]:
-        if msg_type(m) == "user":
-            break
-        if msg_type(m) == "assistant" and msg_text(m).strip():
-            texts.append(msg_text(m).strip())
-    return texts
+    return None if start is None else cut_window(messages[start + 1:])[0]
 
 
+def turn_texts(messages: list[dict], mid: str | None) -> list[str]:
+    """Every assistant reply text in the question's window (window_of), oldest first: the agent's whole turn on it,
+    through any notification inside it. Thinking and tool output are not text. [] if the question is not there (yet)."""
+    return [msg_text(m).strip() for m in window_of(messages, mid) or []
+            if msg_type(m) == "assistant" and msg_text(m).strip()]
+
+
+def window_steps(window: list[dict]) -> tuple[list[dict], bool]:
+    """The answer checker's view of a window → (steps, notification_seen): each reply text numbered as turn_texts
+    numbers it ({"kind": "reply", "index", "text"}), and what came between (a tool call, a notification)."""
+    steps, seen = [], False
+    for m in window:
+        kind = msg_type(m)
+        if kind == "assistant":
+            text = msg_text(m).strip()
+            if text:
+                steps.append({"kind": "reply", "index": sum(s["kind"] == "reply" for s in steps), "text": text})
+            if msg_tools(m):
+                steps.append({"kind": "tool"})
+        elif kind == "synthetic":
+            seen = True
+            steps.append({"kind": "notification", "text": " ".join(msg_text(m).split())[:300]})
+    return steps, seen
+
+
+# @beacon[
+#   id=oc_ask@combined,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one labelling of an answer's assistant messages, for `ask` and the boom's answering adapter (contract [ap:547BDB] §4): one text as it is; several each under a label line and a blank line, *assistant message 0*, *assistant message 1*, …, the last *assistant message final*, separated by a blank line.,
+# ]
 def combined(texts: list[str]) -> str:
-    """An own-turn answer as one text: a single reply as it is; several oldest first, the earlier ones marked as
-    written along the way and the last as the final reply."""
+    """Every assistant message of an answer as one text, oldest first: a single text as it is; several each preceded
+    by a label line and a blank line, `*assistant message 0*`, `*assistant message 1*`, …, the last
+    `*assistant message final*`, the texts separated by a blank line. Blank texts are dropped."""
     texts = [t.strip() for t in texts if t and t.strip()]
     if len(texts) <= 1:
         return texts[0] if texts else ""
-    return ("*Written along the way:*\n\n" + "\n\n".join(texts[:-1]) + "\n\n---\n\n*Final reply:*\n\n" + texts[-1])
+    labels = [f"*assistant message {n}*" for n in range(len(texts) - 1)] + ["*assistant message final*"]
+    return "\n\n".join(f"{label}\n\n{text}" for label, text in zip(labels, texts))
+
+
+# ----------------------------------------------------------------------------- the answer checker and the context guard
+
+CLAUDE_MODEL = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*")   # = note_writer.MODEL
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")                           # = note_writer.EFFORTS
+
+
+def check_choice(value: str | None) -> tuple[str, str]:
+    """--check-model, else OC_ASK_CHECK_MODEL, else CHECK_MODEL → (model, effort): MODEL[:EFFORT] with a Claude model id
+    (an unsuffixed one at xhigh). Anything else is Refused (exit 4, never argparse's 2, which callers read as "not
+    yet"): the checker is a sealed call on Max."""
+    text = (value or os.environ.get("OC_ASK_CHECK_MODEL") or CHECK_MODEL).strip()
+    model, _, effort = text.partition(":")
+    model, effort = model.strip().removeprefix("anthropic/"), (effort.strip() or "xhigh").lower()
+    if not CLAUDE_MODEL.fullmatch(model) or effort not in CLAUDE_EFFORTS:
+        raise Refused(f"--check-model {text!r} is not a Claude model id with a Claude Code level (MODEL[:EFFORT], for "
+                      f"example {CHECK_MODEL}): the answer checker runs on Max only")
+    return model, effort
+
+
+def checker_gate(opened_turn: bool | None, notification_seen: bool) -> bool:
+    """Whether the answer checker may look at an open window ([ap:GMOCN3] §9.4): the question may have landed in a
+    running turn (opened_turn false, or unknown on an older host), or a notification arrived inside the window."""
+    return (opened_turn is not True
+            or notification_seen)  # Dan's open question 1 ([ap:FQ7MAY] *Left for you*): delete this term for his raced case only
+
+
+# @beacon[
+#   id=oc_ask@check_answer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The answer checker ([ap:GMOCN3] §9.4, prompt C.3): one sealed call through the boom's writer (note_writer.write, no tools, no persistence, on Max; a limit scaled like call_limit) that sees the question and the window's numbered replies with what came between (a tool call, a notification) and only selects: {"verdict": "waiting"} or {"verdict": "answered", "messages": [i, …]} naming replies that exist; any unreadable reply is waiting.,
+# ]
+def check_answer(question: str, steps: list[dict], *, model: str, effort: str, write=None, raced: bool = False,
+                 notified: bool = False, limit: float | None = None) -> dict:
+    """Has the agent finished answering? `steps` are window_steps' (each reply numbered, a tool call or a notification
+    between) → {"verdict": "waiting"} · {"verdict": "answered", "messages": [the reply numbers, in order]}. The model
+    selects, never writes; a reply that cannot be read, or names no reply that exists, is "waiting". `write` is the
+    sealed writer (default the boom's, oc_view_summary._writer().write); its errors propagate."""
+    import oc_view_summary
+    parts = [CHECK_PROMPT.format(raced=CHECK_RACED if raced else "", notified=CHECK_NOTIFIED if notified else ""),
+             "### The question\n" + (question or "").strip()]
+    for step in steps:
+        parts.append(f"### Reply {step['index']}\n{step['text']}" if step["kind"] == "reply" else "[tool call]"
+                     if step["kind"] == "tool" else f"[notification: {step.get('text') or 'a background task ended'}]")
+    prompt = "\n\n".join(parts)
+    reply = (write or oc_view_summary._writer().write)(CHECK_SYSTEM, prompt, model, effort,
+                                                         limit=limit or oc_view_summary.call_limit(prompt, effort))
+    match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
+    try:
+        verdict = json.loads(match.group(0)) if match else None
+    except ValueError:
+        verdict = None
+    replies = {s["index"] for s in steps if s["kind"] == "reply"}
+    chosen = verdict.get("messages") if isinstance(verdict, dict) and verdict.get("verdict") == "answered" else None
+    if isinstance(chosen, list) and chosen and all(type(i) is int and i in replies for i in chosen):
+        return {"verdict": "answered", "messages": sorted(set(chosen))}
+    return {"verdict": "waiting"}
+
+
+def checked_answer(check: dict | None, read_window, opened_turn: bool | None, *, wall=time.time,
+                   room: float = float("inf"), out=print) -> str | None:
+    """--check-answer's look inside one wait: due CHECK_EVERY seconds after the send (`check["sent_at"]`, the ledger's)
+    and every CHECK_EVERY after (`check["slot"]` keeps the rhythm across this call's looks), on an open window
+    (`read_window()`, read only when due), and only through checker_gate. → the answer it names: exactly those replies,
+    relabelled by combined, with the line pointing at the agent's later messages (`check["later"]`, the --wait-on);
+    None to keep waiting (not due, gated, waiting, unreadable, a failed call, or under 20 s left before --max)."""
+    if not check:
+        return None
+    slot = int((wall() - check["sent_at"]) // CHECK_EVERY)
+    if slot < 1 or slot <= check.get("slot", 0) or room < 20:
+        return None
+    check["slot"] = slot
+    try:
+        window = read_window()
+    except Exception:  # noqa: BLE001 - an unreadable history only postpones the look
+        window = None
+    steps, seen = window_steps(window or [])
+    texts = [s["text"] for s in steps if s["kind"] == "reply"]
+    if not texts or not checker_gate(opened_turn, seen):
+        return None
+    import oc_view_summary
+    try:
+        verdict = check_answer(check["question"], steps, model=check["model"], effort=check["effort"],
+                               write=check.get("write"), raced=opened_turn is False, notified=seen,
+                               limit=min(room, oc_view_summary.call_limit(json.dumps(steps), check["effort"])))
+    except Exception as e:  # noqa: BLE001 - the checker only shortens a wait; --max stays the backstop
+        if not check.get("failed"):
+            out(f"⚠️ the answer checker did not run ({str(e).splitlines()[0][:160] if str(e) else type(e).__name__}); "
+                "still waiting for the turn to end")
+        check["failed"] = True
+        return None
+    if verdict.get("verdict") != "answered":
+        return None
+    return (combined([texts[i] for i in verdict["messages"]]) + "\n\n*the agent was still working when this was "
+            f"taken; its later messages: `{check['later']}`*")
+
+
+def context_reading(*, report: dict | None = None, messages: list[dict] | None = None,
+                    model: dict | None = None) -> dict | None:
+    """The target's measured context, the measure context_status uses → {"used", "window", "handoff", "land_by"}, or
+    None when unknown. Claude: the host's context report (oc_claude.context_report). OpenCode: its last completed
+    assistant message's tokens (oc_seat.seat_context) against oc_common.context_profile, the window from the catalog."""
+    if report is not None:
+        window, used = report.get("window_tokens"), report.get("occupancy_tokens")
+        if not report.get("ok") or type(window) is not int or window <= 0 or type(used) is not int:
+            return None
+        profile = report.get("profile") or context_profile(str(report.get("model") or ""))
+    else:
+        import oc_seat
+        mid, provider = (model or {}).get("id"), (model or {}).get("providerID")
+        if not mid:
+            return None
+        used, window, _ = oc_seat.seat_context(messages or [], mid, provider_id=provider)
+        if not used:
+            return None
+        profile = context_profile(mid)
+    return {"used": used, "window": window, "handoff": profile_target(profile, window, worker=False),
+            "land_by": profile_target(profile, window, worker=True)}
+
+
+# @beacon[
+#   id=oc_ask@context_guard,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The context guard before a question is sent ([ap:GMOCN3] §9.6, [ap:1WSNYO]): at or above the target's handoff fraction one ⚠️ line, then it sends; at or above its land-by fraction Refused (exit 4) with Dan's remedy unless --force-context; an unknown reading never refuses.,
+# ]
+def context_guard(sid: str, reading: dict | None, *, force: bool = False, out=print) -> None:
+    """At or above the target's land-by fraction: Refused (exit 4), with Dan's remedy, unless `force` (--force-context)
+    says ask anyway; at or above its handoff fraction: one ⚠️ line, and the question goes. An answer cut off mid-turn is
+    what this protects against. An unknown reading (context_reading None) is no reason to refuse."""
+    if not reading:
+        return
+    fraction = reading["used"] / reading["window"]
+    at = f"{sid} is at {fraction:.0%} of its window"
+    if fraction >= reading["land_by"] and not force:
+        raise Refused(f"{at}, past its land-by line ({reading['land_by']:.0%})", after=[
+            "   An answer could be cut off mid-turn. Dan's remedy: curate what matters from it with the Manager and "
+            "begin a new quick worker; for a program's agent, read its history instead "
+            f"(`oc.sh peek --sid {sid} --index`). --force-context asks it anyway."])
+    if fraction >= reading["handoff"]:
+        out(f"⚠️ {at} ({reading['used']:,} of {reading['window']:,} tokens), at or past its handoff line "
+            f"({reading['handoff']:.0%})" + (": --force-context asks it anyway" if fraction >= reading["land_by"]
+                                             else ": asking anyway"))
 
 
 def turn_answer(read_messages, mid: str | None, final: str) -> str:
@@ -277,12 +511,20 @@ def turn_answer(read_messages, mid: str | None, final: str) -> str:
     return combined(texts + ([final] if final else []))
 
 
+def opened_of(receipt: dict) -> bool | None:
+    """Whether the question opened its own turn, as its receipt says: the only-if-idle Send's opened_turn (None until
+    known, and on an older host's receipt, which never carries it); False for a legacy mid-turn steer receipt."""
+    return False if receipt.get("kind") == "steer" else receipt.get("opened_turn")
+
+
 def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic, sleep=time.sleep,
-                read_messages=None) -> tuple[str, str]:
-    """Look at the question's receipt (one fast host attempt each) until claude_answer decides or the deadline →
-    ("answered", text) · ("attention" | "not yet" | "unknown", why)."""
+                read_messages=None, check: dict | None = None, wall=time.time, out=print,
+                on_opened=None) -> tuple[str, str]:
+    """Look at the question's receipt (one fast host attempt each) until claude_answer decides, the answer checker
+    (`check`, checked_answer) names the answer, or the deadline → ("answered", text) · ("attention" | "not yet" |
+    "unknown", why). `on_opened(value)` hears the receipt's opened_turn once it is known (the ledger keeps it)."""
     read_messages = read_messages or (lambda: oc_claude_view.messages(eid))
-    ended, receipt = 0, {}
+    receipt = {}
     while True:
         gap, got = None, None
         try:
@@ -290,27 +532,38 @@ def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monoton
             got = claude_answer(receipt, read_messages, mid)
         except (SeatError, RuntimeError, OSError) as e:
             gap = str(e).splitlines()[0][:200]
-        if got and got[0] == "ended":   # the transcript may trail the receipt by a moment: look once more
-            ended += 1
-            got = ("attention", got[1]) if ended >= 2 else None
+        opened = opened_of(receipt)
+        if on_opened and opened is not None:
+            on_opened(opened)
         if got:
             return got
+        if receipt and not gap:
+            text = checked_answer(check, lambda: window_of(read_messages(), mid), opened, wall=wall,
+                                  room=deadline - clock(), out=out)
+            if text:
+                return "answered", text
         if clock() >= deadline:
             if gap:
                 return "unknown", f"the question was sent, but its receipt cannot be read now ({gap})"
             if receipt.get("kind") == "steer" and not receipt.get("delivered"):
                 return "not yet", "queued, not yet delivered: it lands when its running command finishes"
             if receipt.get("kind") == "steer":
-                return "not yet", "delivered; no reply in chat yet"
-            return "not yet", "its own turn on the question is still running"
+                return "not yet", "delivered into a running turn, which is still running"
+            return "not yet", "its turn on the question is still running"
         sleep(POLL)
 
 
 # ----------------------------------------------------------------------------- OpenCode
 
-def send_opencode(sid: str, message: str, *, stamp: dict | None = None) -> tuple[str, str, dict]:
-    """Send the question ONCE (steer delivery: taken at its next step boundary; `stamp` in its metadata) → (msg_ id,
-    state at send, session)."""
+def send_opencode(sid: str, message: str, *, deadline: float = float("inf"), when_idle: float = 0.0,
+                  clock=time.monotonic, sleep=time.sleep, stamp: dict | None = None,
+                  check_context=None) -> tuple[str, str, dict]:
+    """Send the question ONCE, never into a turn in progress → (msg_ id, state at send, session). Busy = listed in
+    /api/session/active (a session waiting on its own background shell is not, so it is askable): refused at once
+    (Busy), or with `when_idle` looked at again every POLL seconds for up to that long, within the deadline. The send is
+    delivery "queue" (OpenCode never takes it inside a running turn: it opens a turn of its own), under its own msg_ id
+    chosen first (new_message_id), `stamp` in its metadata; a lost reply is read back by that id (prompt_evidence),
+    never resent. `check_context(session)` (the context guard) runs before the send."""
     from oc_running import is_manager_session
     try:
         session = oc_session(sid)
@@ -322,13 +575,35 @@ def send_opencode(sid: str, message: str, *, stamp: dict | None = None) -> tuple
         raise
     if is_manager_session(session):
         raise Refused(f"{sid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
-    ok, status = oc_status()
-    state = ("busy (read at its next step boundary)" if sid in status else "idle") if ok else "status unknown"
-    code, item = (oc_prompt(sid, message, delivery="steer", metadata={"stamp": stamp}) if stamp
-                  else oc_prompt(sid, message, delivery="steer"))
-    mid = item.get("id") if isinstance(item, dict) else None
-    if code != 200 or not mid:
+    t0, laps = clock(), 0
+    until = min(deadline, t0 + max(0.0, when_idle))
+    while True:
+        ok, status = oc_status()
+        if not ok or sid not in status:   # unreadable: the queue still keeps it out of any running turn
+            break
+        if clock() >= until:
+            md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+            raise Busy(sid, "working on its own turn", program=md.get("program"), conductor=md.get("kind") == "conductor")
+        sleep(POLL)
+        laps += 1
+    state = waited("idle" if ok else "status unknown (queued: it opens a turn of its own)", clock() - t0, laps)
+    if check_context:
+        check_context(session)
+    mid = new_message_id(time.time() * 1000)
+    try:
+        code, item = oc_prompt(sid, message, delivery="queue", id=mid, **({"metadata": {"stamp": stamp}} if stamp
+                                                                           else {}))
+    except OSError as error:   # the reply was lost: the question may be in; read it back by its own id
+        where, _ = prompt_evidence(sid, mid)
+        if where == "missing":
+            raise SeatError(f"❓ UNKNOWN: the server's reply to the question was lost ({str(error)[:120]}), and {mid} "
+                            f"is in neither {sid}'s history nor its inbox; the question was NOT resent",
+                            EXIT_UNKNOWN) from None
+        code, item = 200, {"id": mid}
+    got = item.get("id") if isinstance(item, dict) else None
+    if code != 200 or not got:
         raise Refused(f"the OpenCode server did not accept the question (HTTP {code}: {str(item)[:200]})")
+    mid = got   # the id it was admitted under: ours (an id already admitted is the same input, never a second one)
     where, detail = confirm_prompt(sid, mid)
     if where == "missing":
         raise SeatError(f"❓ UNKNOWN: {detail}; the question was NOT resent", EXIT_UNKNOWN)
@@ -388,14 +663,6 @@ def history_answer(sid, mid):
     return 'attention', f'{label}: question {mid} is not in that copy', '', label
 
 
-def opencode_answer(after: list[dict]) -> dict | None:
-    """The waiter rule on OpenCode: the first assistant message after the question whose text is final, whole. Final =
-    its model output has finished (`time.streamed`), else the step is `completed`: a step that answers and then runs a
-    command is completed only when that command returns, so waiting for `completed` would wait on the agent's job."""
-    return next((m for m in after if msg_type(m) == "assistant" and msg_text(m).strip()
-                 and ((m.get("time") or {}).get("streamed") or (m.get("time") or {}).get("completed"))), None)
-
-
 def opencode_after(sid: str, mid: str) -> tuple[list[dict] | None, list[dict]]:
     """(the messages after the question, oldest first — None while it is pending in the inbox; the newest few)."""
     recent = list(reversed(oc_recent_messages(sid, n=RECENT)))
@@ -412,13 +679,17 @@ def opencode_after(sid: str, mid: str) -> tuple[list[dict] | None, list[dict]]:
     return full[ids.index(mid) + 1:], recent
 
 
-def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
-                  sleep=time.sleep, whole_turn: bool = False) -> tuple[str, str, dict | None]:
-    """Read the history after the question until it holds the answer, or the deadline → (verdict, text or why, the
-    answer message). Mid-turn (default): the first finished reply (opencode_answer). whole_turn (the agent was idle,
-    so the question started its own turn): every reply text of that turn, combined, once the turn has closed or the
-    next prompt has arrived. Pending at the deadline is reported as a possible stall: never resent, never interrupted."""
-    ended, recent, after = 0, [], None
+def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic, sleep=time.sleep,
+                  check: dict | None = None, opened: bool | None = True, wall=time.time,
+                  out=print) -> tuple[str, str, dict | None]:
+    """Read the history after the question until its window has closed, the answer checker (`check`, checked_answer)
+    names the answer, or the deadline → (verdict, text or why, the last reply message). The window (cut_window) starts
+    at the question's own msg_, never at the send time, and runs to the turn's idle marker or the next prompt or steer,
+    a notification inside it being a step; a history with no idle marker closes on a finished last reply while the
+    session is not busy, twice. The answer is every reply text in the window, combined. `opened`: the question opened
+    its own turn (the queue's promise; None for a question sent before it). Pending at the deadline is reported as a
+    possible stall: never resent, never interrupted."""
+    ended, recent, after, window = 0, [], None, []
     while True:
         gap = None
         try:
@@ -427,26 +698,22 @@ def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
             raise
         except Exception as e:  # noqa: BLE001 - the server is restarting or unreachable: look again
             gap = str(e)[:200]
-        reply = []
         if after is not None and not gap:
-            cut = next((n for n, m in enumerate(after) if msg_type(m) == "user"), None) if whole_turn else None
-            reply = after if cut is None else after[:cut]
-            if not whole_turn:
-                answer = opencode_answer(after)
-                if answer:
-                    return "answered", msg_text(answer).strip(), answer
-            last = after[-1] if after else None
-            closed = cut is None and bool(last and (msg_type(last) == "idle"    # OpenCode's end-of-turn marker
-                                                    or msg_type(last) == "assistant"
-                                                    and ((last.get("time") or {}).get("completed") or msg_error(last))))
-            ok, status = oc_status() if closed else (False, {})
-            ended = ended + 1 if closed and ok and sid not in status else 0
-            if cut is not None or ended >= 2:   # the question's turn is over
-                said = [m for m in reply if msg_type(m) == "assistant" and msg_text(m).strip()]
-                if whole_turn and said:
+            window, end = cut_window(after)
+            said = [m for m in window if msg_type(m) == "assistant" and msg_text(m).strip()]
+            last = window[-1] if window else None
+            finished = end is None and bool(last and msg_type(last) == "assistant"
+                                            and ((last.get("time") or {}).get("completed") or msg_error(last)))
+            ok, status = oc_status() if finished else (False, {})
+            ended = ended + 1 if finished and ok and sid not in status else 0
+            if end or ended >= 2:   # the question's turn is over
+                if said:
                     return "answered", combined([msg_text(m) for m in said]), said[-1]
-                error = next((msg_error(m) for m in reversed(reply) if msg_error(m)), "")
+                error = next((msg_error(m) for m in reversed(window) if msg_error(m)), "")
                 return "attention", ("its turn ended with no reply in chat" + (f" ({error[:200]})" if error else "")), None
+            text = checked_answer(check, lambda: window, opened, wall=wall, room=deadline - clock(), out=out)
+            if text:
+                return "answered", text, said[-1] if said else None
         if clock() >= deadline:
             if gap:
                 return "unknown", f"the question was sent, but the OpenCode server does not answer ({gap})", None
@@ -454,8 +721,8 @@ def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
                 newest = (recent[-1].get("time") or {}) if recent else {}
                 at = newest.get("completed") or newest.get("created")
                 since = time.strftime("%H:%M:%S", time.localtime(at / 1000)) if at else "?"
-                return "not yet", f"pending in its inbox, no step boundary since {since}", None
-            if whole_turn and any(msg_type(m) == "assistant" and msg_text(m).strip() for m in reply):
+                return "not yet", f"queued in its inbox behind its running turn, no step boundary since {since}", None
+            if any(msg_type(m) == "assistant" and msg_text(m).strip() for m in window):
                 return "not yet", "replying; its turn on the question is still running", None
             return "not yet", "delivered; no reply in chat yet", None
         sleep(POLL)
@@ -554,13 +821,21 @@ def ledger_save(entry: dict) -> None:
         pass
 
 
-def ledger_read(sid: str, mid: str) -> dict | None:
-    """The entry this question's send wrote, or None (none written, another session's, unreadable)."""
+def ledger_entry(sid: str, mid: str) -> dict | None:
+    """The entry this question's send wrote, with or without a Q&A (its sent_at, opened_turn, whenIdle and check), or
+    None (none written, another session's, unreadable)."""
     try:
         entry = json.loads(ledger_path(mid).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return entry if isinstance(entry, dict) and entry.get("sid") == sid and entry.get("qa") else None
+    return entry if isinstance(entry, dict) and entry.get("sid") == sid else None
+
+
+def ledger_read(sid: str, mid: str) -> dict | None:
+    """The entry this question's send wrote naming its waiting 💬 Q&A, or None (no Q&A, none written, another
+    session's, unreadable)."""
+    entry = ledger_entry(sid, mid)
+    return entry if entry and entry.get("qa") else None
 
 
 def qa_name(question: str) -> str:
@@ -602,17 +877,28 @@ def edit_note(handle: str, note: str) -> None:
         raise RuntimeError(str(reply)[:160])
 
 
+def send_entry(sid: str, mid: str, question: str, state: str, who: dict | None, asked: str,
+               extra: dict | None = None) -> dict:
+    """One sent question's ledger entry before any Q&A: the state at send, sent_at (the answer checker's timer) and
+    `extra` (opened_turn, whenIdle, check)."""
+    return {"sid": sid, "mid": mid, "asked": asked, "sent_at": time.time(), "state": state, "question": question,
+            "asked_by": (who or {}).get("label"), "parent": None, "where": None, "qa": "", "pointer": None,
+            "opened_turn": None, "whenIdle": 0, "check": None, **(extra or {})}
+
+
 def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, socket: str | None,
-            program: str | None, target_program: str | None, rewait: str, asked: str) -> dict:
+            program: str | None, target_program: str | None, rewait: str, asked: str,
+            extra: dict | None = None) -> dict:
     """At send: the 💬 Q&A at qa_home, marked as waiting, with its receipt and re-attach line; when a Manager asks and
     the target belongs to a program (`target_program`), a one-line pointer in the Manager's session Dock, whose
-    uncurated tail never shows a program's inside; the ledger entry → the entry. A failure is one ⚠️ line: the
-    question is already sent, and the answer is then recorded when it lands, as before."""
+    uncurated tail never shows a program's inside; the ledger entry (send_entry, written with or without a Q&A) → the
+    entry. A failure is one ⚠️ line: the question is already sent, and the answer is then recorded when it lands, as
+    before."""
     import oc_managers
-    entry = {"sid": sid, "mid": mid, "asked": asked, "sent_at": time.time(), "state": state, "question": question,
-             "asked_by": (who or {}).get("label"), "parent": None, "where": None, "qa": "", "pointer": None}
+    entry = send_entry(sid, mid, question, state, who, asked, extra)
     parent, where = qa_home(who, socket, program)
     if not parent:
+        ledger_save(entry)
         return entry
     name, waiting = qa_name(question), f"⏳ Not in yet: receipt `{mid}`. Re-attach: `{rewait}`"
     try:
@@ -621,6 +907,7 @@ def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, soc
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ the 💬 Q&A could not be written at send ({str(e)[:160]}); it is recorded when the answer lands",
               flush=True)
+        ledger_save(entry)
         return entry
     if entry["qa"] and target_program and oc_managers.kind_of(who) == "manager":
         dock, dock_where = manager_dock(who)
@@ -632,8 +919,7 @@ def open_qa(sid: str, mid: str, question: str, state: str, who: dict | None, soc
                 entry["pointer_where"] = dock_where
             except Exception as e:  # noqa: BLE001
                 print(f"⚠️ the 💬 Q&A pointer could not be written in {dock_where} ({str(e)[:160]})", flush=True)
-    if entry["qa"]:
-        ledger_save(entry)
+    ledger_save(entry)
     return entry
 
 
@@ -672,11 +958,48 @@ def unanswered_qa(entry: dict, sid: str, why: str) -> bool:
         return False
 
 
+def retry_command(a: argparse.Namespace, question: str | None) -> str:
+    """The asker's own command again with --when-idle WHEN_IDLE_RETRY, complete and ready to run: its target and flags
+    as parsed, the question from its --file, or (given on stdin) saved under SPILL_DIR first and read back by --file."""
+    path = a.file
+    if a.file == "-":
+        try:
+            SPILL_DIR.mkdir(parents=True, exist_ok=True)
+            short = re.sub(r"[^A-Za-z0-9]", "", a.target)[-12:] or "target"
+            saved = SPILL_DIR / f"question-{short}-{time.strftime('%Y%m%d-%H%M%S')}.md"
+            saved.write_text((question or "") + "\n", encoding="utf-8")
+            path = str(saved)
+        except OSError:
+            path = None
+    parts = ([a.target, "--max", f"{a.max:g}"] + (["--no-record"] if a.no_record else [])
+             + (["--check-answer"] if a.check_answer else []) + (["--check-model", a.check_model] if a.check_model else [])
+             + (["--force-context"] if a.force_context else []) + (["--file", path] if path else [])
+             + ["--when-idle", str(WHEN_IDLE_RETRY)])
+    return f"{OC_ASK} {shlex.join(parts)}" + ("" if path else " <<'EOF' … EOF (the same question, on stdin)")
+
+
+def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, program: str | None,
+                 conductor: bool) -> Refused:
+    """The busy refusal (contract [ap:547BDB] §4): `‹id› is in the middle of a turn` (or not taking messages now, and
+    why), then its three ways forward: the same command with --when-idle 300 added, ready to run; asking its Conductor
+    to relay (the chained ask; its Conductor decides whether to pause it); reading its history."""
+    sid = busy.sid
+    head = f"{sid} is in the middle of a turn" if busy.turn else f"{sid} is not taking messages now ({busy.why})"
+    relay = ("   it is its program's Conductor, so no one relays for it: wait (above) or read its history (below)"
+             if conductor else
+             f"   or ask its Conductor to relay it (the Conductor decides whether to pause {sid}): {OC_ASK} "
+             f"\"{program or '[ap:PROG]'}\" --max 540 --when-idle {WHEN_IDLE_RETRY}, naming {sid} and the question")
+    return Refused(head, after=[
+        f"   wait for its turn to end (up to {WHEN_IDLE_RETRY} s), ready to run: {retry_command(a, question)}",
+        relay,
+        f"   or read its history instead: {OC_SH} peek --sid {sid} --index"])
+
+
 # @beacon[
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender and the waiter rule (own turn: every reply text of that turn, the final one last; mid-turn: the first reply), live-copy refusal before send, and a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), then the 💬 Q&A written as waiting (open_qa, plus a Manager's pointer in its session Dock when the target is in a program); whoever collects the answer, this call or a later --wait-on through the ledger, fills that Q&A in. Every answer and Q&A names its copy; the whole-answer spill is unchanged. Exit 0/2/4/5, never restore or resend.,
+#   comment=One question sent once with the true sender, never into a turn in progress: a busy target is refused before anything is sent (exit 4, with the same command plus --when-idle 300 ready to run, its Conductor's relay and its history), or waited for with --when-idle; the context guard first; Claude through the only-if-idle Send on a host advertising it (else the client-side gate), OpenCode with delivery queue and its own msg_ id. The window rule: every assistant text from the question to the end of the turn it opened or the next prompt (a notification is a step), labelled by combined; --check-answer's sealed checker may take the answer sooner. Live-copy refusal before send, a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), the ledger entry (opened_turn, whenIdle, check), then the 💬 Q&A written as waiting; whoever collects the answer fills it in. Exit 0/2/4/5, never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -689,23 +1012,56 @@ def ask(a: argparse.Namespace) -> int:
             question = read_text_source(a.file)
         except SystemExit as e:
             raise Refused(str(e)) from None
+    model, effort = check_choice(a.check_model) if a.check_answer or a.check_model else (None, None)
+    when_idle = max(0.0, a.when_idle or 0.0)
     sid, how, named_socket, program = resolve(a.target)
     asking = asker()
     notes: list[str] = []
     copy = 'live'
     entry = None
+    known: dict = {}   # this question's ledger entry as its send wrote it (a re-wait reads it back)
+
+    def checking() -> bool:
+        return bool(a.check_answer or known.get("check"))
 
     def rewait_of(mid: str) -> str:
-        return f"{OC_ASK} {sid} --wait-on {mid} --max {a.max:.0f}" + (" --no-record" if a.no_record else "")
+        return (f"{OC_ASK} {sid} --wait-on {mid} --max {a.max:.0f}" + (" --no-record" if a.no_record else "")
+                + (" --check-answer" if checking() else "")
+                + (f" --check-model {shlex.quote(a.check_model)}" if a.check_model else ""))
 
-    def sent(mid: str, state: str, socket: str | None, target_program: str | None) -> None:
-        """The question is out: say so at once (a waiter stopped later can be picked up again), then its Q&A."""
-        nonlocal entry
+    def checker(mid: str) -> dict | None:
+        """--check-answer's settings for this wait: the flags, else what the send recorded; the send's own time."""
+        if not checking():
+            return None
+        chosen = (model, effort) if a.check_answer else (known["check"].get("model"), known["check"].get("effort"))
+        return {"question": question or known.get("question") or "", "model": chosen[0], "effort": chosen[1],
+                "sent_at": float(known.get("sent_at") or time.time()), "later": rewait_of(mid)}
+
+    def heard(opened: bool) -> None:
+        """The receipt's opened_turn, once known: the ledger keeps it for a later --wait-on."""
+        if known.get("mid") and known.get("opened_turn") is None:
+            known["opened_turn"] = opened
+            ledger_save(known)
+
+    def sent(mid: str, state: str, socket: str | None, target_program: str | None, opened: bool | None = None) -> None:
+        """The question is out: say so at once (a waiter stopped later can be picked up again), then its ledger entry
+        and its Q&A."""
+        nonlocal entry, known
         print(f"📨 sent to {sid} · was {state} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · "
               f"re-attach: {rewait_of(mid)}", flush=True)
-        if not a.no_record:
+        extra = {"opened_turn": opened, "whenIdle": when_idle,
+                 "check": {"model": model, "effort": effort} if a.check_answer else None}
+        if a.no_record:
+            entry = send_entry(sid, mid, question, state, asking, asked, extra)
+            ledger_save(entry)
+        else:
             entry = open_qa(sid, mid, question, state, asking, socket, program, program or target_program,
-                            rewait_of(mid), asked)
+                            rewait_of(mid), asked, extra)
+        known = entry
+
+    def refused_busy(busy: Busy) -> Refused:
+        return busy_refusal(a, busy, question, program=program or busy.program,
+                            conductor=bool(program) or busy.conductor)
 
     if sid.startswith("cc-"):
         host = oc_claude.connect(require_seats=False, wait=True)
@@ -720,14 +1076,25 @@ def ask(a: argparse.Namespace) -> int:
                 raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
             else:
                 mid, question = a.wait_on, question_of(receipt.get("original") or "")
+                known = ledger_entry(sid, mid) or {}
                 state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
-                verdict, text = wait_claude(host, sid, mid, deadline=deadline)
+                verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
         else:
-            mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline,
-                                                    stamp=question_stamp(asking) if oc_claude.host_send_stamps(host)
-                                                    else None)
+            def guard(record: dict) -> None:
+                try:
+                    reading = context_reading(report=oc_claude.context_report(host, sid, record))
+                except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
+                    reading = None
+                context_guard(sid, reading, force=a.force_context)
+            try:
+                mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline,
+                                                        when_idle=when_idle, check_context=guard,
+                                                        stamp=question_stamp(asking) if oc_claude.host_send_stamps(host)
+                                                        else None)
+            except Busy as busy:
+                raise refused_busy(busy) from None
             sent(mid, state, named_socket or record.get("socket"), record.get("program"))
-            verdict, text = wait_claude(host, sid, mid, deadline=deadline)
+            verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
         title = str((record.get("labels") or {}).get("title") or "")
         who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
         socket = named_socket or record.get("socket")
@@ -746,13 +1113,28 @@ def ask(a: argparse.Namespace) -> int:
                 answer_msg = None
             else:
                 question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
-                own = (ledger_read(sid, mid) or {}).get("state") == "idle"   # its own turn, by the state at send
-                verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, whole_turn=own)
+                known = ledger_entry(sid, mid) or {}
+                # A question sent with the queue opened its own turn (the ledger says so); one sent before it, unknown.
+                verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid),
+                                                          opened=known.get("opened_turn"))
         else:
-            mid, state, session = send_opencode(sid, compose(question, asking), stamp=question_stamp(asking))
+            def guard(session: dict) -> None:
+                try:
+                    reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
+                                              model=session.get("model") or {})
+                except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
+                    reading = None
+                context_guard(sid, reading, force=a.force_context)
+            try:
+                mid, state, session = send_opencode(sid, compose(question, asking), deadline=deadline,
+                                                    when_idle=when_idle, stamp=question_stamp(asking),
+                                                    check_context=guard)
+            except Busy as busy:
+                raise refused_busy(busy) from None
             md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-            sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"))
-            verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, whole_turn=state == "idle")
+            # delivery "queue": OpenCode never takes it inside a running turn, so it opens a turn of its own.
+            sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"), opened=True)
+            verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid), opened=True)
         who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
                                               (session.get("title") or "")[:60]) if bit)
         socket = named_socket or oc_steer.seat_socket(session)
@@ -823,7 +1205,18 @@ def main(argv: list[str] | None = None) -> int:
                                    "program root \"[ap:P]\" (its current Conductor)")
     ap.add_argument("--file", default="-", help="the question in a UTF-8 file (default: stdin, e.g. a heredoc)")
     ap.add_argument("--max", type=float, default=540.0,
-                    help="seconds to wait for the answer (default 540; a busy agent: 3000, in a background call)")
+                    help="seconds to wait in all, for the turn to close (--when-idle) and the answer (default 540)")
+    ap.add_argument("--when-idle", type=float, default=0.0, metavar="SECONDS",
+                    help="a target in the middle of a turn: look again every 2 s for up to SECONDS (within --max) and "
+                         "send the moment its turn closes (default 0: refuse at once, nothing sent)")
+    ap.add_argument("--check-answer", action="store_true",
+                    help="from 5 minutes after the send, every 5 minutes, while the answer's turn is still open and it "
+                         "may have landed in other work: a small sealed model says whether the agent has finished "
+                         "answering, and its answer is taken then")
+    ap.add_argument("--check-model", metavar="MODEL[:EFFORT]",
+                    help=f"the answer checker's Claude model (env OC_ASK_CHECK_MODEL; default {CHECK_MODEL})")
+    ap.add_argument("--force-context", action="store_true",
+                    help="ask a target at or past its land-by context line anyway (refused without it)")
     ap.add_argument("--no-record", action="store_true", help="write no 💬 Q&A node (under the asker's socket, else "
                                                              "a fork's own Result, else the target's socket, else the "
                                                              "asked program's Working notes, else the asking Manager's "
@@ -835,6 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
         return ask(a)
     except Refused as e:
         print(f"⛔ REFUSED: {e}. Nothing sent.")
+        for line in e.after:
+            print(line)
         return EXIT_ATTENTION
     except SeatError as e:
         print(str(e))

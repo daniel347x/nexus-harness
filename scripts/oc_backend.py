@@ -120,6 +120,15 @@ class SeatError(Exception):
         self.lost = lost
 
 
+class SeatBusy(SeatError):
+    """The host refused an only-if-idle Send before writing anything (its typed SendBusy: contract [ap:547BDB] §5):
+    nothing was delivered, exit 4. `reason` is the host's word: own_turn, pending_input, wake_due or retry."""
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message, EXIT_ATTENTION)
+        self.reason = reason
+
+
 def report(error: SeatError, stream=None) -> int:
     """Print a SeatError the way the scripts do and return its exit code (for a script's main)."""
     print(str(error), file=stream or sys.stderr, flush=True)
@@ -380,6 +389,9 @@ class HostConnection:
             raise SeatError(f"❌ Claude host {method}: {e}", EXIT_UNKNOWN, lost=True) from None
         except HostError as e:
             text = str(e)
+            if text.startswith("SendBusy: "):   # an only-if-idle Send refused before any write: `busy: ‹reason›: …`
+                reason = text[len("SendBusy: "):].removeprefix("busy: ").partition(":")[0].strip()
+                raise SeatBusy(f"❌ Claude host {method}: {text}", reason) from None
             raise SeatError(f"❌ Claude host {method}: {text}", EXIT_ERROR, lost="IPC response lost" in text) from None
         except OSError as e:
             raise SeatError(f"❌ Claude host {method}: connection failed mid-call ({type(e).__name__}); the outcome is "

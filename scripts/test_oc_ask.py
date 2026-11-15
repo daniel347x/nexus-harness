@@ -1,12 +1,20 @@
-"""oc_ask (`oc.sh ask`), offline: a scripted Claude host record and receipts, OpenCode's calls patched. Covers the waiter
-rule (own turn → every reply text of that turn, the receipt's result last, on both backends; mid-turn → the first reply
-after delivered_at, not the turn's job-end result; OpenCode mid-turn → the first completed assistant message with text
-after the question's msg_, fused with the job's end), a
-not-yet that re-waits on the same receipt without resending, a Manager refused on both backends, the large-answer
-spill, resolving a socket and a program root, and the 💬 Q&A: the `📨 sent` line, written as waiting at send and filled
-in by whoever collects the answer, its homes (asker's socket, a fork's Result, the target's socket, Working notes, the
-asking Manager's session Dock) and a Manager's pointer."""
+"""oc_ask (`oc.sh ask`), offline: a scripted Claude host record and receipts, OpenCode's calls patched. Covers the
+tool mode's ask ([ap:GMOCN3] §9, contract [ap:547BDB] §4): a busy target refused before anything is sent on each
+backend, with its ready-to-run --when-idle 300 retry, its Conductor's relay and its history; background tasks
+askable; --when-idle sending the moment the turn closes; the only-if-idle Send on a host advertising it and the
+ordinary Send behind the client-side gate on an older one; OpenCode's delivery "queue" under its own msg_ id, a lost
+reply read back by that id; opened_turn kept in the ledger; the window rule (a notification is a step, the window
+anchored at the question's own msg_, ended by the idle marker or the next prompt); the labels; the answer checker's
+gate and five-minute rhythm on a fake clock, its indices assembled verbatim, an unreadable reply waiting; the context
+guard's warning and refusal; the fixed wording. And, as before: a not-yet that re-waits on the same receipt without
+resending, a Manager refused on both backends, the large-answer spill, resolving a socket and a program root, and the
+💬 Q&A: the `📨 sent` line, written as waiting at send and filled in by whoever collects the answer, its homes (asker's
+socket, a fork's Result, the target's socket, Working notes, the asking Manager's session Dock) and a Manager's
+pointer."""
 import asyncio
+import io
+import json
+import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -33,15 +41,39 @@ def done(text):
 @pytest.fixture
 def claude(monkeypatch, tmp_path):
     env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[], edits=[], stamps=[],
-                          asker={"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"})
-    host = SimpleNamespace(health={"implemented": ["steer"], "escalations_at_send": "recorded"},
-                           call=lambda method, **p: env.record if method == "state" else env.receipts.get(p["message_uuid"]))
+                          asker={"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"},
+                          states=[], busy=[], kwargs=[],
+                          context={"ok": False, "reason": "no completed model call yet in this generation"})
+
+    def call(method, **p):
+        if method == "state":   # env.states: the answers before env.record (a turn that closes while --when-idle looks)
+            return env.states.pop(0) if env.states else env.record
+        if method == "get_context_usage":
+            return env.context
+        return env.receipts.get(p["message_uuid"])
+    host = SimpleNamespace(health={"implemented": ["steer"], "escalations_at_send": "recorded"}, call=call)
+    env.host = host
+
+    def follow_up(eid, text, **k):
+        if env.busy:   # a turn that began between the gate's look and the send: refused, nothing delivered
+            raise env.busy.pop(0)
+        env.sent.append(("follow_up", text))
+        env.kwargs.append(k)
+        return {"message_uuid": "m1", "resumed": False}
+
+    def claude_send(host, eid, verdict, record, text, **k):
+        if env.busy:
+            raise env.busy.pop(0)
+        env.sent.append(("claude_send", text))
+        env.kwargs.append(k)
+        return {"message_uuid": "m1"}
     monkeypatch.setattr(oc_claude, "connect", lambda **k: host)
     monkeypatch.setattr(oc_backend, "resolve_claude_id", lambda h, host, **k: h)
-    monkeypatch.setattr(oc_claude, "follow_up", lambda eid, text, **k: env.sent.append(("follow_up", text))
-                        or {"message_uuid": "m1", "resumed": False})
+    monkeypatch.setattr(oc_claude, "follow_up", follow_up)
+    monkeypatch.setattr(oc_steer, "claude_send", claude_send)
     monkeypatch.setattr(oc_claude, "steer", lambda host, eid, gen, text, **k: env.sent.append(("steer", text))
                         or {"message_uuid": "m2"})
+    monkeypatch.setattr(oc_ask, "SPILL_DIR", tmp_path / "spill")
     monkeypatch.setattr(oc_claude, "context_of", lambda eid, host: {"line": "context: 9,000 / 1,000,000 (1%) · measured: x"})
     monkeypatch.setattr(oc_claude_view, "messages", lambda eid: env.transcript)
     monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "250"})
@@ -81,18 +113,110 @@ def test_own_turn_answer_is_the_receipt_result_and_is_recorded(claude, capsys):
     assert next(line for line in lines if line.startswith("💬 cc-1")).endswith(' · live') and ' · live · ' in body
 
 
-def test_mid_turn_answer_is_the_first_reply_after_delivery_not_the_job_end(claude, capsys):
-    claude.record = dict(MID_TURN)
-    claude.receipts["m2"] = {"kind": "steer", "status": "completed", "delivered": True, "delivered_at": 1000.0,
-                             "completed": True, "results": [{"result": "8498461a JOB DONE"}]}
-    say = lambda ms, text: {"type": "assistant", "time": {"created": ms}, "content": [{"type": "text", "text": text}]}
-    claude.transcript = [say(995_000, "Running the first command."),
-                         say(1_003_000, "19 × 21 = 399.\n\nNext step, the second command:"),
-                         say(1_005_000, "8498461a JOB DONE")]
+def test_a_busy_claude_target_is_refused_before_anything_is_sent_with_its_three_ways_forward(claude, capsys,
+                                                                                            monkeypatch, tmp_path):
+    """Never into a turn in progress: no steer, no follow-up, no Q&A; the retry line is the asker's command with
+    --when-idle 300, complete (a heredoc question saved and read back by --file) and ready to run."""
+    claude.record = {**MID_TURN, "program": "[ap:PROG1]"}
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO("what is 17 times 23?".encode())))   # a heredoc
+    code, out = run(capsys, "cc-1", "--max", 540)
+    lines = out.splitlines()
+    assert code == 4 and not claude.sent and not claude.recorded and not claude.edits
+    assert lines[0] == "⛔ REFUSED: cc-1 is in the middle of a turn. Nothing sent."
+    retry, relay, history = lines[1:4]
+    assert "--when-idle 300" in retry and retry.split("ready to run: ", 1)[1].startswith(oc_ask.OC_ASK + " cc-1 ")
+    assert f'{oc_ask.OC_ASK} "[ap:PROG1]" --max 540 --when-idle 300' in relay and "naming cc-1" in relay
+    assert history.endswith("peek --sid cc-1 --index")
+    argv = shlex.split(retry.split("ready to run: ", 1)[1])[3:]   # after `bash …/oc.sh ask`
+    assert argv[argv.index("--file") + 1].startswith(str(tmp_path / "spill"))
+    claude.record = dict(IDLE)                                     # its turn has closed: the line runs as it is
+    claude.receipts["m1"] = done("17 × 23 = 391.")
+    code, out = run(capsys, *argv)
+    assert code == 0 and "17 × 23 = 391." in out and [kind for kind, _ in claude.sent] == ["follow_up"]
+    assert claude.sent[0][1].endswith("\n\nwhat is 17 times 23?")
+
+
+def test_a_program_conductor_asked_through_its_root_names_no_relay(claude, capsys, monkeypatch):
+    monkeypatch.setattr(oc_ask, "resolve", lambda h: ("cc-1", "the current Conductor of [ap:PROG1]", None, "[ap:PROG1]"))
+    claude.record = {**MID_TURN, "role": "conductor", "program": "[ap:PROG1]"}
+    code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
+    assert code == 4 and "no one relays for it" in out and not claude.sent
+    assert f"--file {claude.question} --when-idle 300" in out   # a --file question keeps its own file
+
+
+def test_background_tasks_are_askable_and_the_only_if_idle_send_goes_only_to_a_host_that_has_it(claude, capsys):
+    """Its own turn closed while a background wait runs (a Conductor in its wait): asked now, through claude_send."""
+    claude.record = {**IDLE, "native_session_state": "running", "primary_turn_open": False,
+                     "background_tasks": {"wait": {"task_id": "wait"}}, "background_unsettled": True}
+    claude.receipts["m1"] = done("Reading B.")
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
-    assert code == 0 and [kind for kind, _ in claude.sent] == ["steer"]
-    assert "19 × 21 = 399." in out and "JOB DONE" not in out and "Running the first" not in out
-    assert "was mid-turn" in out and not claude.recorded
+    assert code == 0 and [kind for kind, _ in claude.sent] == ["claude_send"] and "was waiting in background" in out
+    assert "only_if_idle" not in claude.kwargs[0]                 # an older host: the ordinary Send, behind the gate
+    claude.host.health["send_only_if_idle"] = 1
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 0 and claude.kwargs[1]["only_if_idle"] is True
+    claude.record = dict(IDLE)                                     # idle: oc_claude.follow_up, only-if-idle too
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 0 and claude.sent[-1][0] == "follow_up" and claude.kwargs[2]["only_if_idle"] is True
+
+
+def test_when_idle_sends_the_moment_the_turn_closes_and_gives_up_after_its_seconds(claude, capsys):
+    claude.states = [dict(MID_TURN), dict(MID_TURN)]   # two looks mid-turn, then idle
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--when-idle", 30, "--no-record")
+    assert code == 0 and [kind for kind, _ in claude.sent] == ["follow_up"] and "s of --when-idle)" in out
+    claude.record = dict(MID_TURN)                      # it never closes: refused once the seconds are spent
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--when-idle", 0.05, "--no-record")
+    assert code == 4 and "is in the middle of a turn. Nothing sent." in out and len(claude.sent) == 1
+
+
+def test_a_turn_that_begins_between_the_look_and_the_send_is_busy_never_sent_twice(claude, capsys):
+    claude.host.health["send_only_if_idle"] = 1
+    claude.busy = [oc_backend.SeatBusy("❌ Claude host send: SendBusy: busy: wake_due: a background task ended",
+                                       "wake_due")]
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 4 and not claude.sent and "is in the middle of a turn. Nothing sent." in out
+    claude.busy = [oc_backend.SeatBusy("❌ Claude host send: SendBusy: busy: own_turn: working", "own_turn")]
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--when-idle", 30, "--no-record")
+    assert code == 0 and [kind for kind, _ in claude.sent] == ["follow_up"]   # looked again, then sent once
+
+
+def test_the_ledger_keeps_opened_turn_when_idle_and_check(claude, capsys):
+    claude.host.health["send_only_if_idle"] = 1
+    claude.receipts["m1"] = {**done("391."), "only_if_idle": True, "priority": "later", "opened_turn": True}
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--when-idle", 300, "--check-answer")
+    entry = oc_ask.ledger_entry("cc-1", "m1")
+    assert code == 0 and entry["opened_turn"] is True and entry["whenIdle"] == 300
+    assert entry["check"] == {"model": "claude-haiku-5-5", "effort": "xhigh"}
+    assert out.splitlines()[0].endswith("--wait-on m1 --max 540 --check-answer")
+    claude.receipts["m1"] = done("391.")                # an older host's receipt never carries it: null
+    run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert oc_ask.ledger_entry("cc-1", "m1")["opened_turn"] is None and oc_ask.ledger_read("cc-1", "m1") is None
+
+
+@pytest.mark.parametrize("model", ["gpt-6.1", "openai/gpt-6.1:high", "claude-haiku-5-5:turbo"])
+def test_a_check_model_that_is_not_claude_refuses_with_exit_4(claude, capsys, model):
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--check-answer", "--check-model", model)
+    assert code == 4 and "the answer checker runs on Max only" in out and not claude.sent
+
+
+def test_the_context_guard_warns_at_handoff_and_refuses_at_land_by_unless_forced(claude, capsys):
+    report = lambda used: {"ok": True, "occupancy_tokens": used, "window_tokens": 1_000_000,
+                           "profile": {"handoff": 0.6, "land_by": 0.65}, "model": "claude-opus-5-5"}
+    claude.receipts["m1"] = done("391.")
+    claude.context = report(620_000)
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 0 and "⚠️ cc-1 is at 62% of its window" in out and "handoff line (60%): asking anyway" in out
+    claude.context = report(700_000)
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 4 and len(claude.sent) == 1
+    assert out.splitlines()[0] == "⛔ REFUSED: cc-1 is at 70% of its window, past its land-by line (65%). Nothing sent."
+    assert "begin a new quick worker" in out and "oc.sh peek --sid cc-1 --index" in out
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record", "--force-context")
+    assert code == 0 and len(claude.sent) == 2 and "--force-context asks it anyway" in out
+    claude.context = {"ok": False, "reason": "no completed model call yet"}   # unknown: never a refusal
+    assert run(capsys, "cc-1", "--file", claude.question, "--no-record")[0] == 0
 
 
 def test_not_yet_rewaits_on_the_same_receipt_and_never_resends(claude, capsys):
@@ -120,23 +244,87 @@ def test_a_manager_is_refused_on_both_backends(claude, capsys, monkeypatch):
     assert code == 4 and "Manager conversation" in out
 
 
-def test_opencode_answer_is_the_first_finished_reply_after_the_question_even_fused(claude, capsys, monkeypatch):
-    say = lambda mid, text, **t: {"id": mid, "type": "assistant", "content": [{"type": "text", "text": text}],
-                                  "time": {"created": 1, **t}, "tokens": {"input": 10, "cache": {"read": 31_000, "write": 0}}}
-    # Final text = its model output has finished (`streamed`), not the step's `completed`, which waits on its command.
-    history = [say("msg_a", "Earlier work.", completed=2), {"id": "msg_Q", "type": "user", "text": "q"},
-               say("msg_b", "17 × 23 ="), say("msg_c", "17 × 23 = 391.\n\nJOB DONE", streamed=2)]
-    monkeypatch.setattr(oc_ask, "oc_session", lambda sid: {"id": sid, "agent": "quick-ds41-flash", "title": "probe",
-                                                           "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
-    monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {"ses_w": "busy"}))
-    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery, metadata=None: claude.sent.append(
-        ("prompt", delivery)) or claude.stamps.append(metadata["stamp"]) or (200, {"id": "msg_Q"}))
+def opencode_queue(monkeypatch, claude, history, statuses=None, session=None):
+    """An OpenCode target: `history(mid)` builds its history around the question's own msg_ id (the one ask chose);
+    `statuses` are /api/session/active's answers in turn (then idle); every prompt is kept in claude.prompts."""
+    claude.prompts, claude.mid = [], None
+    looks = list(statuses or [])
+    monkeypatch.setattr(oc_ask, "oc_session", lambda sid: session or {
+        "id": sid, "agent": "quick-ds41go-flash", "title": "probe", "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
+    monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, looks.pop(0) if looks else {}))
+
+    def prompt(sid, text, delivery, id=None, metadata=None):
+        claude.prompts.append({"delivery": delivery, "id": id, "metadata": metadata, "text": text})
+        claude.mid = id
+        return 200, {"id": id}
+    monkeypatch.setattr(oc_ask, "oc_prompt", prompt)
     monkeypatch.setattr(oc_ask, "confirm_prompt", lambda sid, mid: ("pending", "pending"))
-    monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, n: list(reversed(history)))
+    monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, n: list(reversed(history(claude.mid))))
+
+
+def tool_part():
+    return {"type": "tool", "name": "Bash", "state": {"status": "completed"}}
+
+
+def test_opencode_queues_under_its_own_id_and_its_window_runs_from_the_question_to_the_idle_marker(claude, capsys,
+                                                                                                  monkeypatch):
+    """Contract §0: the window starts at the question's own msg_, never the send time (the running turn's final
+    reply, written after the send, is that turn's); a notification inside it is a step; the idle marker ends it."""
+    def history(mid):
+        looked = oc_say("msg_b", "Looking it up.", streamed=3, completed=4)
+        looked["content"].append(tool_part())
+        return [oc_say("msg_a", "The running turn's own final reply.", completed=2), {"id": mid, "type": "user"},
+                looked, {"id": "msg_n", "type": "synthetic", "text": "<shell state=completed> its wait ended"},
+                oc_say("msg_c", "17 × 23 = 391.", streamed=5, completed=6), {"id": "msg_i", "type": "idle"},
+                {"id": "msg_w", "type": "synthetic", "text": "a later wake"}, oc_say("msg_d", "Back to the job.")]
+    opencode_queue(monkeypatch, claude, history)
     code, out = run(capsys, "ses_w", "--file", claude.question)
-    assert code == 0 and claude.sent == [("prompt", "steer")]
-    assert "17 × 23 = 391.\n\nJOB DONE" in out and "Earlier work." not in out and "context 31,010 tokens" in out
-    assert claude.recorded[0]["worker_socket"] == "[ap:SOCK2]"
+    sent = claude.prompts[0]
+    assert code == 0 and len(claude.prompts) == 1 and sent["delivery"] == "queue" and sent["id"].startswith("msg_")
+    assert sent["metadata"]["stamp"]["kind"] == "question" and "was idle" in out
+    assert "*assistant message 0*\n\nLooking it up.\n\n*assistant message final*\n\n17 × 23 = 391." in out
+    assert "The running turn's own" not in out and "Back to the job." not in out and "context 31,010 tokens" in out
+    assert claude.recorded[0]["worker_socket"] == "[ap:SOCK2]" and oc_ask.ledger_entry("ses_w", sent["id"])[
+        "opened_turn"] is True
+
+
+def test_a_busy_opencode_target_is_refused_and_when_idle_waits_for_its_turn_to_close(claude, capsys, monkeypatch):
+    history = lambda mid: [{"id": mid, "type": "user"}, oc_say("msg_b", "391.", completed=2), {"id": "i", "type": "idle"}]
+    opencode_queue(monkeypatch, claude, history, statuses=[{"ses_w": "busy"}],
+                   session={"id": "ses_w", "metadata": {"kind": "worker", "program": "[ap:PROG2]"}})
+    code, out = run(capsys, "ses_w", "--file", claude.question)
+    assert code == 4 and not claude.prompts
+    assert out.splitlines()[0] == "⛔ REFUSED: ses_w is in the middle of a turn. Nothing sent."
+    assert "--when-idle 300" in out and '"[ap:PROG2]" --max 540' in out and "peek --sid ses_w --index" in out
+    opencode_queue(monkeypatch, claude, history, statuses=[{"ses_w": "busy"}, {"ses_w": "busy"}])
+    code, out = run(capsys, "ses_w", "--file", claude.question, "--when-idle", 30, "--no-record")
+    assert code == 0 and len(claude.prompts) == 1 and "s of --when-idle)" in out and "391." in out
+
+
+@pytest.mark.parametrize("where,code", [("pending", 0), ("missing", 5)])
+def test_a_lost_opencode_reply_is_read_back_by_its_own_id_and_never_resent(claude, capsys, monkeypatch, where, code):
+    history = lambda mid: [{"id": mid, "type": "user"}, oc_say("msg_b", "391.", completed=2), {"id": "i", "type": "idle"}]
+    opencode_queue(monkeypatch, claude, history)
+    calls, looked = [], []
+
+    def lost(sid, text, delivery, id=None, metadata=None):
+        calls.append(id)
+        claude.mid = id
+        raise ConnectionResetError("the reply was lost")
+    monkeypatch.setattr(oc_ask, "oc_prompt", lost)
+    monkeypatch.setattr(oc_ask, "prompt_evidence", lambda sid, mid: looked.append(mid) or (where, None))
+    got, out = run(capsys, "ses_w", "--file", claude.question, "--no-record")
+    assert got == code and len(calls) == 1 and looked[0] == calls[0]
+    assert ("391." in out) if code == 0 else ("NOT resent" in out and "📨" not in out)
+
+
+def test_the_opencode_context_guard_reads_its_last_completed_reply(claude, capsys, monkeypatch):
+    big = {**oc_say("msg_a", "Earlier.", completed=2), "tokens": {"input": 10, "cache": {"read": 700_000, "write": 0}}}
+    opencode_queue(monkeypatch, claude, lambda mid: [big], session={
+        "id": "ses_w", "model": {"providerID": "deepseek", "id": "deepseek-v4.1"}, "metadata": {"kind": "seat"}})
+    monkeypatch.setattr(oc_seat, "catalog_window", lambda provider, model: 1_000_000)
+    code, out = run(capsys, "ses_w", "--file", claude.question)
+    assert code == 4 and not claude.prompts and "ses_w is at 70% of its window, past its land-by line (65%)" in out
 
 
 def test_a_large_answer_spills_to_a_file_and_prints_its_start(tmp_path, monkeypatch):
@@ -174,12 +362,17 @@ WORKER = oc_managers.identity_of({"conversation": "cc-0a0b0c0d-1111", "backend":
                                   "numbers": []}, {"role": "worker", "program": "[ap:PROG1]", "socket": "[ap:ASKER1]"})
 
 
-def test_both_heads_ask_for_the_answer_first_and_read_back_whole():
+def test_both_heads_carry_the_fixed_wording_and_read_back_whole():
     dan, mine = oc_ask.compose("what is 17 times 23?"), oc_ask.compose("what is 17 times 23?", WORKER)
     assert dan.startswith("Dan's question (relayed by Manager-Session-") or dan.startswith("Dan's question (relayed by the")
     assert mine.startswith("Question from worker on [ap:ASKER1] (not Dan). A question only: answer it here")
+    assert oc_ask.ANSWER == (   # [ap:GMOCN3] Appendix C.1, verbatim
+        "A question only: answer it here, in chat, in a few sentences or more if the question needs them, not in an "
+        "Anchor Point. It is meant to reach you when you are not busy. If it reaches you in the middle of making tool "
+        "calls, answer it in your very first reply after it, then carry on with the work you were doing. It changes "
+        "nothing in your job.")
     for message in (dan, mine):
-        assert "Put your whole answer in your first reply text" in message.split("\n\n")[0]
+        assert message.split("\n\n")[0].endswith(oc_ask.ANSWER)
         assert oc_ask.question_of(message) == "what is 17 times 23?"
     assert oc_ask.question_of("Question from nobody, really") == "Question from nobody, really"
 
@@ -391,11 +584,11 @@ def test_own_turn_answer_keeps_a_long_reply_written_beside_a_tool_call_then_the_
                           "content": [{"type": "text", "text": "Checked: all good."}]}]
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and "17 × 23 = 391, because" in out and "Checked: all good." in out
-    assert out.index("*Written along the way:*") < out.index("17 × 23 = 391") < out.index("*Final reply:*") \
+    assert out.index("*assistant message 0*") < out.index("17 × 23 = 391") < out.index("*assistant message final*") \
         < out.index("Checked: all good.")
     assert "Earlier job text" not in out and "thinking, never" not in out
     handle, body = claude.edits[-1]   # the Q&A carries the whole turn too
-    assert handle == "[ap:QA0001]" and "17 × 23 = 391, because" in body and "*Final reply:*" in body
+    assert handle == "[ap:QA0001]" and "17 × 23 = 391, because" in body and "*assistant message final*" in body
 
 
 def test_own_turn_answer_is_the_result_alone_when_it_is_the_only_text_or_the_transcript_trails(claude, capsys):
@@ -404,10 +597,11 @@ def test_own_turn_answer_is_the_result_alone_when_it_is_the_only_text_or_the_tra
                          {"id": "r1", "type": "assistant", "time": {"created": 2},
                           "content": [{"type": "text", "text": "17 × 23 = 391."}]}]
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
-    assert code == 0 and "17 × 23 = 391." in out and "Final reply" not in out
+    assert code == 0 and "17 × 23 = 391." in out and "assistant message" not in out
     claude.transcript = [{"id": "m1", "type": "user", "text": "q"}, say_with_tool(2, "Looking it up first.")]
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")   # the result not written there yet
-    assert code == 0 and out.index("Looking it up first.") < out.index("*Final reply:*") < out.index("17 × 23 = 391.")
+    assert code == 0 and out.index("Looking it up first.") < out.index("*assistant message final*") \
+        < out.index("17 × 23 = 391.")
 
 
 def test_own_turn_text_after_the_next_prompt_is_never_part_of_the_answer():
@@ -416,14 +610,34 @@ def test_own_turn_text_after_the_next_prompt_is_never_part_of_the_answer():
     assert oc_ask.turn_texts(messages, "q") == ["A."] and oc_ask.turn_texts(messages, "absent") == []
     assert oc_ask.turn_answer(lambda: messages, "q", "A.") == "A."
     assert oc_ask.turn_answer(lambda: (_ for _ in ()).throw(OSError("gone")), "q", "Final.") == "Final."
-    assert oc_ask.combined(["  one ", "", "two"]).startswith("*Written along the way:*\n\none\n\n---")
+
+
+def test_a_notification_inside_the_window_is_a_step_never_a_boundary():
+    """The chained ask (§8.3): the Conductor's own background wait fires inside the turn that is answering."""
+    messages = [{"id": "q", "type": "user", "text": "q"}, say_with_tool(1, "Pausing the worker; asking it now."),
+                {"id": "n1", "type": "synthetic", "text": "task-notification: the wait on the worker ended"},
+                say_with_tool(3, "The worker says: reading B, because the audit said so."),
+                {"id": "q2", "type": "user", "text": "the next prompt"}, say_with_tool(5, "Not the answer.")]
+    assert oc_ask.turn_texts(messages, "q") == ["Pausing the worker; asking it now.",
+                                                "The worker says: reading B, because the audit said so."]
+    steps, seen = oc_ask.window_steps(oc_ask.window_of(messages, "q"))
+    assert seen and [s["kind"] for s in steps] == ["reply", "tool", "notification", "reply", "tool"]
+    assert [s["index"] for s in steps if s["kind"] == "reply"] == [0, 1]
+    assert oc_ask.cut_window([say_with_tool(1, "A."), {"type": "idle"}, say_with_tool(2, "wake")])[1] == "idle"
+
+
+def test_the_labels_one_function_for_ask_and_the_answering_adapter():
+    assert oc_ask.combined(["  only "]) == "only" and oc_ask.combined(["", " "]) == ""
+    assert oc_ask.combined(["one", "", "two"]) == "*assistant message 0*\n\none\n\n*assistant message final*\n\ntwo"
+    assert oc_ask.combined(["a", "b", "c"]) == ("*assistant message 0*\n\na\n\n*assistant message 1*\n\nb\n\n"
+                                                "*assistant message final*\n\nc")
 
 
 def opencode_idle(monkeypatch, claude, history, status=None):
     monkeypatch.setattr(oc_ask, "oc_session", lambda sid: {"id": sid, "agent": "quick-ds41-flash", "title": "probe",
                                                            "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
     monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, dict(status or {})))
-    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery, metadata=None: claude.sent.append(
+    monkeypatch.setattr(oc_ask, "oc_prompt", lambda sid, text, delivery, id=None, metadata=None: claude.sent.append(
         ("prompt", delivery)) or claude.stamps.append(metadata["stamp"]) or (200, {"id": "msg_Q"}))
     monkeypatch.setattr(oc_ask, "confirm_prompt", lambda sid, mid: ("pending", "pending"))
     monkeypatch.setattr(oc_ask, "oc_recent_messages", lambda sid, n: list(reversed(history)))
@@ -440,8 +654,8 @@ def test_opencode_own_turn_answer_is_every_reply_once_the_turn_closes(claude, ca
                oc_say("msg_c", "Done.", streamed=4, completed=5), {"id": "msg_i", "type": "idle"}]
     opencode_idle(monkeypatch, claude, history)   # idle at send: the question starts its own turn
     code, out = run(capsys, "ses_w", "--file", claude.question)
-    assert code == 0 and "was idle" in out and "Earlier work." not in out
-    assert out.index("17 × 23 = 391, worked out in full.") < out.index("*Final reply:*") < out.index("Done.")
+    assert code == 0 and "was idle" in out and "Earlier work." not in out and claude.sent == [("prompt", "queue")]
+    assert out.index("17 × 23 = 391, worked out in full.") < out.index("*assistant message final*") < out.index("Done.")
 
 
 def test_opencode_own_turn_still_replying_at_the_deadline_is_not_yet(claude, capsys, monkeypatch):
@@ -459,3 +673,97 @@ def test_opencode_own_turn_stops_at_the_next_prompt(claude, capsys, monkeypatch)
     opencode_idle(monkeypatch, claude, history)
     code, out = run(capsys, "ses_w", "--file", claude.question, "--no-record")
     assert code == 0 and "The answer." in out and "Next job." not in out
+
+
+# ------------------------------------------------------------------- the answer checker, on a fake clock ([ap:GMOCN3] §9.4)
+
+class FakeClock:
+    """The wait's monotonic clock and the wall clock the checker's timer reads (the ledger's sent_at), together."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def wall(self):
+        return 1_800_000_000.0 + self.now
+
+
+OPEN = {"status": "acknowledged", "acknowledged": True, "completed": False, "results": []}   # its turn still runs
+
+
+def checking(clock, replies, *, receipt=None, transcript=None, deadline=1000.0, sent_ago=0.0):
+    """Wait on one open question with --check-answer; `replies` are the checker model's texts in turn."""
+    calls = []
+
+    def write(system, prompt, model, effort, limit):
+        calls.append({"at": clock.now, "system": system, "prompt": prompt, "model": model, "effort": effort,
+                      "limit": limit})
+        return {"text": replies.pop(0) if replies else '{"verdict": "waiting"}'}
+    transcript = transcript or [{"id": "m1", "type": "user"}, say_with_tool(1, "Here is the answer: 391.", "r1"),
+                                {"id": "n1", "type": "synthetic", "text": "task-notification: a wait ended"},
+                                say_with_tool(2, "Now back to my job.", "r2")]
+    check = {"question": "what is 17 times 23?", "model": "claude-haiku-5-5", "effort": "xhigh",
+             "sent_at": clock.wall() - sent_ago, "later": "LATER-WAIT-ON", "write": write}
+    host = SimpleNamespace(call=lambda method, **p: receipt or OPEN)
+    got = oc_ask.wait_claude(host, "cc-1", "m1", deadline=deadline, clock=clock.clock, sleep=clock.sleep,
+                             read_messages=lambda: transcript, check=check, wall=clock.wall)
+    return got, calls
+
+
+def test_the_checker_looks_first_at_five_minutes_and_takes_exactly_the_replies_it_names():
+    clock = FakeClock()
+    (verdict, text), calls = checking(clock, ['{"verdict": "answered", "messages": [0]}'])
+    assert verdict == "answered" and [c["at"] for c in calls] == [300.0]
+    assert text == ("Here is the answer: 391.\n\n*the agent was still working when this was taken; its later "
+                    "messages: `LATER-WAIT-ON`*")
+    call = calls[0]
+    assert call["system"] == oc_ask.CHECK_SYSTEM and (call["model"], call["effort"]) == ("claude-haiku-5-5", "xhigh")
+    assert call["prompt"].startswith("An agent was asked the question below; since then a notification of other work "
+                                     "has arrived. Its replies since the question follow, numbered")
+    assert ("### The question\nwhat is 17 times 23?\n\n### Reply 0\nHere is the answer: 391.\n\n[tool call]\n\n"
+            "[notification: task-notification: a wait ended]\n\n### Reply 1\nNow back to my job.\n\n[tool call]"
+            ) in call["prompt"]
+    assert '`{"verdict": "waiting"}` or `{"verdict": "answered", "messages": [the numbers, in order]}`' in call["prompt"]
+
+
+def test_the_checker_keeps_its_five_minute_rhythm_and_waits_on_an_unreadable_reply():
+    clock = FakeClock()
+    (verdict, text), calls = checking(clock, ['{"verdict": "waiting"}', "I think it has answered.",
+                                              '{"verdict": "answered", "messages": [7]}',
+                                              '{"verdict": "answered", "messages": [1, 0]}'], deadline=2000.0)
+    assert [c["at"] for c in calls] == [300.0, 600.0, 900.0, 1200.0] and verdict == "answered"
+    assert text.startswith("*assistant message 0*\n\nHere is the answer: 391.\n\n*assistant message final*\n\n"
+                           "Now back to my job.\n\n*the agent was still working")   # in order, relabelled, verbatim
+
+
+def test_the_checker_never_looks_at_a_question_that_opened_its_own_turn_unless_a_notification_came():
+    quiet = [{"id": "m1", "type": "user"}, say_with_tool(1, "Still looking.", "r1")]
+    clock = FakeClock()
+    (verdict, _), calls = checking(clock, ['{"verdict": "answered", "messages": [0]}'], transcript=quiet,
+                                   receipt={**OPEN, "opened_turn": True})
+    assert verdict == "not yet" and calls == []                       # it ends when its turn ends
+    clock = FakeClock()
+    (verdict, _), calls = checking(clock, ['{"verdict": "answered", "messages": [0]}'],
+                                   receipt={**OPEN, "opened_turn": True})
+    assert verdict == "answered" and [c["at"] for c in calls] == [300.0]   # the notification term ([ap:FQ7MAY])
+    clock = FakeClock()
+    (verdict, _), calls = checking(clock, ['{"verdict": "answered", "messages": [0]}'], transcript=quiet,
+                                   receipt={**OPEN, "opened_turn": False})
+    assert verdict == "answered" and "it reached the agent in the middle of other work." in calls[0]["prompt"]
+    assert oc_ask.checker_gate(True, False) is False and oc_ask.checker_gate(None, False) is True
+
+
+def test_a_rewait_keeps_the_rhythm_from_the_ledgers_sent_at_and_an_unreadable_history_waits():
+    clock = FakeClock()
+    _, calls = checking(clock, [], sent_ago=700.0, deadline=500.0)
+    assert [c["at"] for c in calls] == [0.0, 200.0]                    # overdue at once (600 s), then at 900 s
+    clock = FakeClock()
+    assert oc_ask.checked_answer({"sent_at": clock.wall() - 400, "question": "q", "model": "m", "effort": "xhigh",
+                                  "later": "x"}, lambda: (_ for _ in ()).throw(OSError("gone")), None,
+                                 wall=clock.wall) is None
+    assert oc_ask.checked_answer(None, lambda: [], None) is None

@@ -99,6 +99,26 @@ for line in sys.stdin.buffer:
     elif event['type'] == 'user':
         mid = event['uuid']
         text = event['message']['content']
+        if event.get('priority') == 'later':
+            # An only-if-idle Send (priority "later"), in the frame order Claude Code 2.1.300 showed (contract
+            # [ap:547BDB] §0 check 4): its own turn is started -> init -> echo; 'later-joined' plays the raced case, a
+            # turn that opened just before it and took it in (echo first, then started, no init between).
+            if text == 'later-joined':
+                emit({'type': 'system', 'subtype': 'init', 'model': model})
+                emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})
+                emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
+                emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
+            else:
+                emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
+                emit({'type': 'system', 'subtype': 'init', 'model': model})
+                emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})
+                emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
+            emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'success', 'is_error': False,
+                  'terminal_reason': 'completed', 'result': text, 'user_message_uuid': mid,
+                  'user_message_uuids': [mid], 'result_index': 0})
+            emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'completed'})
+            emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+            continue
         if text in ('absorbed-send', 'steer-absorbed'):
             # An ordinary Send can land in the wake/start gap; a steer joins an already-open wake.
             if text == 'absorbed-send':

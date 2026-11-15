@@ -286,6 +286,17 @@ def own_turn_busy(record):
     return None
 
 
+class SendBusy(RuntimeError):
+    """An only-if-idle Send refused before anything was written (NativeSession.send(only_if_idle=True)), with its
+    reason: `own_turn` (own_turn_busy), `pending_input` (an input awaits its result), `wake_due` (native_wake_pending)
+    or `retry` (native_retry_active). Over IPC it is the usual error reply: error `SendBusy`, message
+    `busy: ‹reason›: ‹detail›`."""
+
+    def __init__(self, reason, detail):
+        super().__init__(f'busy: {reason}: {detail}')
+        self.reason = reason
+
+
 def fork_blockers(record, *, self_call=False):
     """Plain-words reasons a base's conversation cannot be forked now (empty = its own turn is closed).
 
@@ -1218,6 +1229,9 @@ class NativeSession:
                 else:
                     receipt['echo_mismatch'] = True
                     self.event('receipt_mismatch', {'message_uuid': mid, 'frame_cursor': cursor})
+                if receipt.get('only_if_idle') and receipt.get('opened_turn') is None:
+                    # Its echo before any primary init that followed its `started` frame: it joined a running turn.
+                    receipt.update(opened_turn=False, opened_turn_cursor=cursor)
                 self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'command_lifecycle':
             mid = event.get('command_uuid') or event.get('user_message_uuid') or event.get('uuid')
@@ -1296,6 +1310,14 @@ class NativeSession:
             self.update(actual_model=event.get('model'), mcp_servers=event.get('mcp_servers'),
                         tools=event.get('tools'), native_init_cursor=cursor)
             self.verify_model_witness(event.get('model'), cursor)
+            for mid in sorted(self.pending):
+                # A primary init after an only-if-idle input's `started` frame and before its replay echo: that input
+                # opened this turn (contract [ap:547BDB] §0 check 4).
+                receipt = self.store.get('receipts', self.sid, mid)
+                if (receipt and receipt.get('only_if_idle') and receipt.get('opened_turn') is None
+                        and receipt.get('started') and not receipt.get('acknowledged')):
+                    receipt.update(opened_turn=True, opened_turn_cursor=cursor)
+                    self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'assistant':
             from .context import input_tokens
             message = event.get('message') or {}
@@ -1851,12 +1873,17 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-#   comment=One journaled user line per caller UUID, never resent, after Workflowy readiness. An optional internal coordination admission check runs under the command lock after readiness and before receipt admission; the caller's send stamp (validate_stamp; an invalid one kept as {"invalid": …}, never a refusal) is stored as receipt["stamp"]; ordinary Send, observer retirement and steer semantics stay unchanged.,
+#   comment=One journaled user line per caller UUID, never resent, after Workflowy readiness. An optional internal coordination admission check runs under the command lock after readiness and before receipt admission; the caller's send stamp (validate_stamp; an invalid one kept as {"invalid": …}, never a refusal) is stored as receipt["stamp"]. only_if_idle=True (a question, oc_ask; never with steer) refuses with the typed SendBusy (own_turn · pending_input · wake_due · retry; background tasks never refuse it) under the same lock before any write, writes the line with priority "later", and records only_if_idle, priority and opened_turn (null until its started/init/echo frame order shows it) on the receipt; without it, ordinary Send, observer retirement and steer semantics stay byte-identical.,
     # ]
-    async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None):
+    async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
+                   only_if_idle=False):
         mid = native_id(mid)
         if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
             raise ValueError('nonempty submitted and exact original text required')
+        if type(only_if_idle) is not bool:
+            raise ValueError('only_if_idle must be a boolean')
+        if only_if_idle and steer:
+            raise ValueError('only_if_idle is a Send that waits for no turn, never a steer')
         stamp = validate_stamp(stamp)
         async with self.command_lock:
             previous = self.store.get('receipts', self.sid, mid)
@@ -1873,6 +1900,18 @@ class NativeSession:
                 raise RuntimeError('native session not initialized and Max-confirmed/ready')
             if self.record.get('stdout_eof'):
                 raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
+            if only_if_idle:
+                # Only if idle (contract [ap:547BDB] §5): refused, typed and before any write, while the session's own
+                # turn is open, an input awaits its result, a wake-up turn is due or a native retry runs. Registered
+                # background tasks never refuse it. The check and the stdin write share this one lock.
+                if busy := own_turn_busy(self.record):
+                    raise SendBusy('own_turn', busy)
+                if self.pending:
+                    raise SendBusy('pending_input', 'an earlier input is still being answered')
+                if self.record.get('native_wake_pending'):
+                    raise SendBusy('wake_due', 'a background task ended; its wake-up turn is due')
+                if self.record.get('native_retry_active'):
+                    raise SendBusy('retry', 'native retry unsettled')
             # A steer is the native queued message (no priority field = "next"): written while the
             # turn runs, Claude Code hands it to the model at its next tool step in the same turn, or
             # it starts the next turn if this one ends first. Only the open turn, and a native retry
@@ -1919,6 +1958,11 @@ class NativeSession:
                 # holds it) and `delivered` (its replay echo, which arrives only when the model
                 # receives it). One result of any origin may name it beside the input whose turn it joined.
                 receipt.update(kind='steer', turn_open_at_send=turn_open, queued=False, delivered=False)
+            if only_if_idle:
+                # Written with priority "later" (piece 0, contract §0 check 3: Claude Code holds it until a turn that
+                # opens in the same instant ends). opened_turn stays null until its frames show the order: true once a
+                # primary init follows its `started` frame before its replay echo, false if the echo comes first.
+                receipt.update(only_if_idle=True, priority='later', opened_turn=None)
             if recovery_id:
                 receipt['recovery_id'] = recovery_id
             if stamp is not None:
@@ -1964,6 +2008,8 @@ class NativeSession:
                 self.clear_quota_halt(mid)
             payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
                        'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
+            if only_if_idle:
+                payload['priority'] = 'later'
             receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
                                                     'user', {'message_uuid': mid})
             self.store.put('receipts', self.sid, receipt, mid)
@@ -3982,6 +4028,9 @@ class Host:
                     # send/steer accept `stamp` (the sender's kind and identity, kept as receipt["stamp"]); scripts
                     # send one only to a host advertising this, since an older one refuses an unknown parameter.
                     'send_stamp': 1,
+                    # send accepts only_if_idle (SendBusy before any write, priority "later", the receipt's opened_turn);
+                    # oc_ask passes it only to a host advertising this, as with send_stamp.
+                    'send_only_if_idle': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,
