@@ -871,7 +871,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or research replacements.,
+#   comment=Builds one shared NOW snapshot (the live rows, then History's names, 📦 trimmed marks and trimmed programs through history_rows) with existing selections records and detail; account observation returns cached perspective and live messages while the common owner handles eligible ordinary or tool-mode replacements (--tools and its overrides passed through to summarize_rows).,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -907,12 +907,17 @@ async def build_now(args) -> NowSnapshot:
         import asyncio
         summaries = await asyncio.to_thread(summarize_rows, targets, window, model=getattr(args, "summary_model", None), records=records,
                                            structured=True, hint=getattr(args, "hint", None),
-                                           research=getattr(args, "research", False), refresh=getattr(args, "refresh", False),
+                                           refresh=getattr(args, "refresh", False),
                                            json_mode=getattr(args, "json", False),
                                            research_agent=getattr(args, "research_agent", None),
                                            wait=getattr(args, "wait", None) is not None,
                                            standalone=getattr(args, "standalone", False),
-                                           no_chinese=getattr(args, "no_chinese", False))
+                                           no_chinese=getattr(args, "no_chinese", False),
+                                           tools=getattr(args, "tools", None),
+                                           answer_agent=getattr(args, "answer_agent", None),
+                                           helper_agent=getattr(args, "helper_agent", None),
+                                           check_model=getattr(args, "check_model", None),
+                                           combiner_model=getattr(args, "combiner_model", None))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))

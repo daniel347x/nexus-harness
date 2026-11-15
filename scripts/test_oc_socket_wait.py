@@ -125,20 +125,18 @@ def test_typed_boom_wait_before_native_allocation_and_ordinary_local_ready():
 
 
 def test_typed_boom_marker_completion_or_gatherer_idle_is_not_success():
-    pending = {"target": "[ap:PROGRM]", "mode": "research", "state": "summarizing", "sessionId": "ses_idle"}
-    code, output = boom_watch(boom_note("research"), lambda: pending)
+    pending = {"target": "[ap:PROGRM]", "mode": "tools", "state": "summarizing", "sessionId": "ses_idle"}
+    code, output = boom_watch(boom_note("tools"), lambda: pending)
     assert code == 2 and "Still pending" in output
     code, output = boom_watch(boom_note("summary", "ready"), lambda: None)
     assert code == 5 and "UNKNOWN" in output
 
 
-def test_typed_research_needs_answer_acknowledgement_and_durable_terminal_fallback():
-    unacknowledged = {"target": "[ap:PROGRM]", "mode": "research", "state": "ready", "localPublished": True}
-    assert boom_watch(boom_note("research"), lambda: unacknowledged)[0] == 2
-    assert boom_watch(boom_note("research"), lambda: {**unacknowledged, "answerAcknowledged": True})[0] == 0
-    assert boom_watch(boom_note("research"), lambda: {**unacknowledged, "state": "failed", "answerAcknowledged": True,
-                                                    "error": "Local cache unavailable"})[0] == 0
-    assert boom_watch(boom_note("research", "ready", "acknowledged"), lambda: None)[0] == 0
+def test_an_old_research_marker_is_no_boom_marker_once_research_is_gone():
+    # [ap:GMOCN3] §12: --research and its answer AP are gone; its old marker is an ordinary socket's text now.
+    note = boom_note("research", "ready", "acknowledged")
+    assert W.boom_marker(note) is None
+    assert W.boom_wait(SOCK, 1, read=lambda: note, register=lambda *a: pytest.fail("not a boom wait")) is None
 
 
 def test_a_tool_run_s_typed_marker_is_waited_on_like_an_ordinary_one():

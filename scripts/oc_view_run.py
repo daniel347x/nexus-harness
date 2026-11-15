@@ -13,8 +13,8 @@ gatherer on its route (direct, job outside, at or under the size's budget D; gat
 over it), after the packet with its earlier records and the other-sources index, then one answering
 agent (oc_view_answer.answer) in place of the sealed writer, its first message never over the
 ceiling C; a stored tool answer is never rebuilt on its own, only by --refresh ([ap:UZA2ED] tweak 2).
-Publication is local; text callers may attach marker-only APs. An explicit --research
-publishes its exact LF answer file before its compatible cache.
+Publication is local; text callers may attach marker-only APs. Old receipts and entries
+with mode ``research`` (the removed --research) stay readable until the sweep takes them.
 The existing ``seat wait --socket`` surface reads these same receipts.
 """
 from __future__ import annotations
@@ -173,7 +173,7 @@ def _failed_entry(cache, run, error, *, quota=False, now=None):
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; the research investigator is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh.,
+#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a usable stored tool answer starts no build at all (no hourly probe or update, whatever changed) unless --refresh.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
             json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
@@ -217,9 +217,9 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                      key=lambda r: r.get("startedAt") or 0, default=None)
         retained = Path((latest or {}).get("scratch") or cache.directory / ".absent") / "generation.json"
         if latest and latest.get("state") == "failed" and not latest.get("localPublished") and retained.is_file():
-            # Reconcile an already generated/published answer locally. This is
-            # not another generation attempt and does not spend quota in the
-            # failed-attempt hour or repeat a research append.
+            # Reconcile an already generated answer locally. This is not
+            # another generation attempt and does not spend quota in the
+            # failed-attempt hour.
             latest.update(state="publishing", error=None, fullOwed=bool(refresh))
             cache.save_run(latest["runId"], latest)
             pid, witness = (start or spawn_owner)(cache, latest)
@@ -275,13 +275,11 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
 
 
 def update_wire(run, *, json_mode=False):
-    """One receipt projection; ordinary JSON never exposes a text caller's marker AP."""
+    """One receipt projection; JSON never exposes a text caller's marker AP."""
     if not run:
         return None
     from oc_view_now import wire_time
-    result = run.get("result")
-    if run.get("mode") in ("summary", "tools"):
-        result = None if json_mode else next(iter(run.get("markers") or []), None)
+    result = None if json_mode else next(iter(run.get("markers") or []), None)
     doorbell = ({"kind": "socket", "target": result,
                  "argv": ["seat", "wait", "--socket", result, "--max", "3000"], "requiresCallerWait": True}
                 if result else None)
@@ -436,7 +434,7 @@ def _same_words(entries, hint):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account (program x question, a follow-up's key including the earlier questions follow_up matched) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; the no-Chinese rule (--no-chinese or a company-facing program) makes the investigator non-Chinese and rides on the run; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display. Tool mode (tools=, the size's numbers) keys the answer by follow_up's tool decision (follow_up_key: the picks, the bypass's all ten, or the question alone, with the tools marker), runs as mode tools under {mode: tools, policy}, shows a stored tool answer without any rebuild, and while one builds shows the ordinary answer to the same words, else the standing account.,
+#   comment=Serves the requested account (program x question, a follow-up's key including the earlier questions follow_up matched) or the labelled standing-account fallback and response-time native messages before quota, copying a stored investigator, build and thread record onto that displayed account; a --standalone question skips the selector and keeps the plain question's key, and the same words asked without it claim that account for Dan's thread; the no-Chinese rule (--no-chinese or a company-facing program) makes the investigator (and in tool mode the answering agent and the helpers) non-Chinese and rides on the run; source bodies and unknown-freshness checks stay behind the detached receipt rather than blocking cached display. Tool mode (tools=, the size's numbers) keys the answer by follow_up's tool decision (follow_up_key: the picks, the bypass's all ten, or the question alone, with the tools marker), runs as mode tools under {mode: tools, policy}, shows a stored tool answer without any rebuild, and while one builds shows the ordinary answer to the same words, else the standing account.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
@@ -444,10 +442,11 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
             check_model=None, combiner_model=None):
     """Foreground account observation. No gathering, research agent or account writer is called here; a
     question may make one small follow-up selector call (follow_up) when earlier questions changed.
-    `mode` is the request ("research" forces the gathered route); it is recorded, never keyed.
+    `mode` is the request, "summary" or "tools" (anything else reads as "summary"); it is recorded, never keyed.
     `standalone` (an agent's question, --standalone) makes no selector call and is stored apart from
     Dan's thread: earlier_questions never offers it. `no_chinese` (--no-chinese), or a company-facing
-    program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule.
+    program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule, which every
+    agent choice on the run (the gatherer; in tool mode the answering agent and the helpers) is checked against.
 
     Tool mode (`tools`: the size's oc_view_cache.tool_numbers, or mode "tools" for the default size): follow_up
     makes the tool decision (whole answers on `combiner_model`; past the guard the gatherer chooses), the key is
@@ -465,10 +464,16 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     cache = cache or Cache(canonical_program(row.handle))
     no_chinese = bool(no_chinese) or company_facing(cache.directory.name, row.handle)
     tool = bool(tools) or mode == "tools"
+    mode = "tools" if tool else "summary"
     if tool:
-        tools, mode = (tools if isinstance(tools, dict) else tool_numbers(None)), "tools"
+        tools = tools if isinstance(tools, dict) else tool_numbers(None)
     if no_chinese:
         research_agent = research_agent_choice(research_agent, no_chinese=True, tools=tool)
+        if tool:  # the run's other agents too, so its receipt records what runs (§10.3)
+            from oc_view_answer import answer_agent_choice
+            from oc_view_research import helper_agent_choice
+            answer_agent = answer_agent_choice(answer_agent, no_chinese=True)
+            helper_agent = helper_agent_choice(helper_agent, no_chinese=True)
     if tool:
         thread = (follow_up(cache, hint, model=model, title=getattr(row, "title", None), now=now, combiner=combiner,
                             tools=tools, combiner_model=combiner_model)
@@ -504,7 +509,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                   **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
                       "check_model": check_model, "combiner_model": combiner_model} if tool else {}))
     # Start ordinary work first. Optional text notification is never its dependency.
-    if not json_mode and mode in ("summary", "tools") and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
+    if not json_mode and run and run.get("kind") != "probe" and run.get("state") not in TERMINAL and not run.get("markers"):
         try:
             run = (marker or attach_marker)(cache, run)
         except Exception as error:
@@ -624,30 +629,15 @@ async def result_parent(wf, run):
 #   id=oc-view-run@capture,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Captures the wait marker or research answer AP; persists the shared canonical invocation key before research capture and recovers only that original effect after owner loss.,
+#   comment=Captures a text caller's wait marker in the caller's Manager Session receipt Dock: a typed boom_view_run marker for seat wait --socket, never the account.,
 # ]
-async def _capture(wf, run, *, ordinary, cache=None):
-    """Persist a canonical invocation identity before the research capture."""
-    saved = run.get("answerCapture") if not ordinary else None
-    parent = await result_parent(wf, run) if not saved else saved["params"]["parent_handle"]
+async def _capture(wf, run):
+    """The wait marker AP: a stub with the typed marker (typed_marker), never an account copy."""
     params = {
-        "parent_handle": parent, "name": ("⏳ Boom wait" if ordinary else "🔬 Boom research") + " · " + (run.get("title") or run["target"]),
-        "content": ("Pending local account update. This marker never contains the account; rerun view after waiting."
-                    if ordinary else "Research account is being prepared. The acknowledged answer will be appended below.")
+        "parent_handle": await result_parent(wf, run), "name": "⏳ Boom wait · " + (run.get("title") or run["target"]),
+        "content": "Pending local account update. This marker never contains the account; rerun view after waiting."
                    + "\n\n" + typed_marker(run), "ap_id": "auto"}
-    if cache is not None and not ordinary:
-        if saved:
-            if not getattr(wf, "_invocation_capable", False):
-                raise RuntimeError("Research answer capture is unconfirmed and receipt recovery is unavailable; it was not repeated.")
-            from workflowy_invocation import arguments, result_text
-            reply = _reply(result_text(await wf._send_tool("anchor", arguments("point.capture", saved["params"], saved["key"], "recover"))))
-        else:
-            from workflowy_invocation import mint_invocation_id
-            saved = {"key": mint_invocation_id(), "params": params}
-            _save_run(cache, run, answerCapture=saved)
-            reply = _reply(await wf.call("anchor", "point.capture", params, invocation_id=saved["key"]))
-    else:
-        reply = _reply(await wf.call("anchor", "point.capture", params))
+    reply = _reply(await wf.call("anchor", "point.capture", params))
     handle = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
     if not handle:
         raise RuntimeError("Capture returned no AP-ID.")
@@ -664,7 +654,7 @@ def attach_marker(cache, run, *, capture=None):
         async def attach():
             from oc_view import Workflowy
             async with Workflowy(lightweight=True) as wf:
-                handle = await _capture(wf, run, ordinary=True)
+                handle = await _capture(wf, run)
                 return handle
         try:
             handle = (capture or (lambda: asyncio.run(attach())))()
@@ -741,48 +731,6 @@ def _save_run(cache, run, **changes):
     run.update(latest)
 
 
-# @beacon[
-#   id=oc-view-run@publish_answer,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Publishes exact LF answer bytes under a persisted canonical invocation key, naming the investigator's actual model when research recorded one; re-entry confirms by readback or recovers the original append without a duplicate write.,
-# ]
-async def publish_answer(cache, run, account, *, wf):
-    """Exact append with a canonical key; re-entry reads back or recovers, never duplicates."""
-    from workflowy_invocation import mint_invocation_id
-    scratch = Path(run["scratch"])
-    output = scratch / "answer.txt"
-    from oc_view_research import investigator_line
-    investigated = investigator_line(run.get("investigator"))
-    header = (f"Written by {account.get('model')}:{account.get('effort')} · generated at {account.get('at')} · "
-              f"account {account.get('account') or 'unknown'}")
-    if investigated:
-        header += "\n" + investigated
-    payload = f"## Boom account · {run['runId']}\n\n{header}\n\n" + account["text"] + "\n"
-    output.write_text(payload.replace("\r\n", "\n").replace("\r", "\n"), encoding="utf-8", newline="\n")
-    expected = output.read_text(encoding="utf-8")
-    if run.get("answerAcknowledged"):
-        return
-    params = {"node_handle": run["result"], "text_file": str(output), "separator": "\n\n"}
-    key = run.get("appendInvocation") or mint_invocation_id()
-    if run.get("appendStarted"):
-        note = await wf.read_note_text(run["result"])
-        if expected in note:
-            _save_run(cache, run, answerAcknowledged=True, publication="readback")
-            return
-        # Query-only recovery is the existing invocation protocol. Missing or
-        # unkeyed evidence is uncertainty, never permission for another append.
-        if not getattr(wf, "_invocation_capable", False):
-            raise RuntimeError("The research append's outcome is unknown; readback did not confirm it and keyed recovery is unavailable.")
-        from workflowy_invocation import arguments, result_text
-        recovered = result_text(await wf._send_tool("node", arguments("append_note", params, key, "recover")))
-        _reply(recovered)
-    else:
-        _save_run(cache, run, appendStarted=True, appendInvocation=key, answerFile=str(output))
-        _reply(await wf.call("node", "append_note", params, invocation_id=key))
-    _save_run(cache, run, answerAcknowledged=True, publication="acknowledged")
-
-
 def _actual_tokens(account):
     usage = (account or {}).get("usage") or {}
     values = [usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
@@ -798,7 +746,7 @@ def _entry_after(run, previous, account, bundle, base=None):
     delta = run["kind"] == "delta"
     plan = run.get("plan") or {}
     numbers = run.get("tools") if isinstance(run.get("tools"), dict) else None
-    build = {"route": run.get("route") or ("gathered" if run.get("mode") == "research" else "direct"),
+    build = {"route": run.get("route") or "direct",
              "kind": run["kind"], "request": run.get("mode"), "reason": run.get("reason"),
              "estimatedTokens": plan.get("estimatedTokens"), "changesEstimatedTokens": plan.get("changesEstimatedTokens"),
              "promptEstimatedTokens": run.get("estimatedTokens"), "actualTokens": _actual_tokens(account),
@@ -842,7 +790,7 @@ def _entry_after(run, previous, account, bundle, base=None):
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering research and writer waits (in tool mode the other-sources index, the gatherer and the answering agent's wait); freshness ownership and local or byte-exact research publication remain unchanged.,
+#   comment=The recoverable detached owner uses the existing fresh-socket large-response HTTP client across gathering and writer waits (in tool mode the other-sources index, the gatherer and the answering agent's wait); freshness ownership and local publication remain unchanged; a failed build records its one-hour retry and completes the text caller's wait marker.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time,
                 answerer=None, sources=None):
@@ -889,14 +837,7 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                 _failed_entry(cache, run, str(error), now=clock())
         except OSError as storage:
             _save_run(cache, run, warning=f"Account failure receipt could not be saved: {storage}")
-        if run.get("mode") in ("summary", "tools"):
-            await complete_markers(cache, run, wf=wf)
-        elif run.get("result") and wf is not None and not run.get("answerAcknowledged"):
-            try:
-                _reply(await wf.call("node", "append_note", {"node_handle": run["result"],
-                      "text": "## Boom update failed\n\n" + str(error) + "\n\n" + typed_marker(run, state="failed")}))
-            except Exception:
-                pass  # The local failure remains authoritative and the answer AP is preserved.
+        await complete_markers(cache, run, wf=wf)
         return run
     finally:
         cache_sweep(root=cache.directory.parent, scratch=getattr(cache, "scratch", None), now=clock())
@@ -1244,12 +1185,12 @@ def _claude_answerer(run) -> bool:
 async def _generation_marker(cache, run, wf):
     """A text caller's optional wait marker, attached only once actual generation is selected (an ordinary or a tool
     run): a metadata-only check creates no notification garbage."""
-    if run["mode"] in ("summary", "tools") and not run.get("json") and not run.get("markers"):
+    if not run.get("json") and not run.get("markers"):
         try:
             with cache.lock("marker-" + run["runId"]):
                 latest = cache.load_run(run["runId"]) or run
                 if not latest.get("markers"):
-                    handle = await _capture(wf, run, ordinary=True)
+                    handle = await _capture(wf, run)
                     _save_run(cache, run, markers=[handle])
         except Exception as error:
             _save_run(cache, run, warning=f"Text wait marker unavailable ({error}); rerun view to poll locally.")
@@ -1324,7 +1265,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         shutil.rmtree(scratch)
         return None
     if not run.get("gathererParent"):
-        _save_run(cache, run, gathererParent=run.get("result") or await result_parent(wf, run))
+        _save_run(cache, run, gathererParent=await result_parent(wf, run))
     if not resuming:
         # view_run --measure reads it on both routes (piece 8): the packet as the answering agent's material starts.
         write_json(scratch / "research-input.json", {"packet": packet, "previous": previous, "base": None})
@@ -1503,7 +1444,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 changes = packet.get("changes")
                 plan = plan_build({"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
                                   estimated=opus_tokens(direct), base=base, configuration=run["configuration"],
-                                  forced=run.get("mode") == "research", now=clock(),
+                                  now=clock(),
                                   changes_estimated=opus_tokens(changes.get("text") or "") if changes else None)
                 _save_run(cache, run, route=plan["route"], kind=plan["kind"], reason=plan["reason"], plan=plan,
                           baseKey=(standing_key if plan["kind"] == "delta" else None))
@@ -1525,11 +1466,8 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 packet.pop("changes", None)
             if run["route"] == "gathered":
                 from oc_view_research import gather_research, trim_research
-                if run["mode"] == "research" and not run.get("result"):
-                    # An explicit --research keeps its byte-exact answer AP.
-                    _save_run(cache, run, result=await _capture(wf, run, ordinary=False, cache=cache))
                 if not run.get("gathererParent"):
-                    _save_run(cache, run, gathererParent=run.get("result") or await result_parent(wf, run))
+                    _save_run(cache, run, gathererParent=await result_parent(wf, run))
                 researcher = researcher or gather_research
                 if not resuming:
                     write_json(scratch / "research-input.json", {"packet": packet, "previous": previous,
@@ -1598,12 +1536,6 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
         _save_run(cache, run, state="publishing", usage={**(run.get("usage") or {}), ("answerer" if tool else "sealed"): {
                   "usage": account.get("usage") or {}, "model": account.get("model"), "effort": account.get("effort"),
                   "account": account.get("account"), "seconds": account.get("seconds")}})
-        if run["mode"] == "research" and run.get("result"):
-            await publish_answer(cache, run, account, wf=wf)
-            if not run.get("terminalMarkerAcknowledged"):
-                _reply(await wf.call("node", "append_note", {"node_handle": run["result"],
-                      "text": "## Boom update ready\n\n" + typed_marker(run, state="ready")}))
-                _save_run(cache, run, terminalMarkerAcknowledged=True)
         with cache.lock():
             current_entry = cache.load_entry(run["key"]) or {}
             old_at = (current_entry.get("account") or {}).get("at") or 0
@@ -1626,8 +1558,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             (scratch / "generation.json").unlink(missing_ok=True)
             (scratch / "research-input.json").unlink(missing_ok=True)
             _save_run(cache, run, kind="full", regather=True, refresh=True, fullOwed=False, previousAt=account["at"],
-                      state="gathering", answerAcknowledged=False, appendStarted=False, appendInvocation=None,
-                      terminalMarkerAcknowledged=False, resumeGatherer=False, sessionId=None, gathererSocket=None,
+                      state="gathering", resumeGatherer=False, sessionId=None, gathererSocket=None,
                       manifestPath=None, gathererInputs=None, route=None, plan=None, baseKey=None, ceiling=None,
                       threadRecord=None, threadFile=None, priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}],
                       # A tool run's next cycle starts its own answering seat: the old one is never collected again

@@ -7,9 +7,8 @@ registry, oc_doorbell, keyed by the socket), and the exit codes 0 done · 2 stil
 (never done) · 1 no such socket · 9 handed over. What the socket names decides how it is watched, the first that
 applies (oc_seat.socket_wait):
 
-0. A typed boom_view_run marker binds to the common local run receipt. Ordinary
-   success requires local cache publication; research requires acknowledged
-   answer publication, with its durable terminal AP as fallback. Neither an
+0. A typed boom_view_run marker binds to the common local run receipt. Success
+   requires local cache publication (an ordinary or a tool answer). Neither an
    idle gatherer nor marker completion alone means ready. No native id is needed.
 1. Sessions on the socket (`oc_seat socket`'s list, both backends): the id wait on the newest one (a busy one first).
 2. An OpenCode `manager-quick` child: a child of an OpenCode Manager session, started since the socket was created,
@@ -123,8 +122,8 @@ def read_socket(handle: str) -> str:
 
 
 def boom_marker(note: str):
-    """The newest owned typed marker (mode summary, research or tools: a tool answer is published locally, as an
-    ordinary one is); ordinary prose and quoted Result headings do not establish readiness."""
+    """The newest owned typed marker (mode summary or tools: a tool answer is published locally, as an ordinary one
+    is); ordinary prose and quoted Result headings do not establish readiness."""
     import json
     import yaml
     found = None
@@ -136,7 +135,7 @@ def boom_marker(note: str):
         marker = value.get("boom_view_run") if isinstance(value, dict) else None
         if (isinstance(marker, dict) and type(marker.get("schema_version")) is int and marker["schema_version"] == 1
                 and re.fullmatch(r"[a-f0-9]{32}", str(marker.get("run_id") or ""))
-                and marker.get("mode") in ("summary", "research", "tools") and isinstance(marker.get("target"), str)):
+                and marker.get("mode") in ("summary", "tools") and isinstance(marker.get("target"), str)):
             found = marker
     return found
 
@@ -162,7 +161,7 @@ def _boom_waiter(marker, add):
 #   id=oc-socket-wait@boom_wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The existing socket wait follows a typed common boom receipt before native allocation; local publication (an ordinary or a tool answer) and acknowledged research answer publication are distinct ready proofs with failed pending unknown and durable research fallback.,
+#   comment=The existing socket wait follows a typed common boom receipt before native allocation; local cache publication (an ordinary or a tool answer) is the one ready proof, with failed pending and unknown states.,
 # ]
 def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="oc_seat.sh", out=print,
               sleep=time.sleep, clock=time.monotonic, poll=LAP_S, register=None):
@@ -196,27 +195,18 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
             if run and (run.get("mode") != marker["mode"] or run.get("target") != marker["target"]):
                 run, error = None, "The local receipt does not match the typed socket."
             if run:
-                if marker["mode"] == "research" and run.get("answerAcknowledged"):
-                    out(f"✅ {canonical(socket)} researched answer was published."
-                        + (f" Local cache warning: {run['error']}" if run.get("error") else " Rerun view without --refresh."))
-                    return 0
                 if run.get("state") == "failed":
                     out(f"⚠️ {canonical(socket)} boom update failed: {run.get('error') or 'needs attention'}")
                     return 4
                 if run.get("state") == "ready" and (run.get("localPublished") or run.get("noGeneration")):
-                    if marker["mode"] in ("summary", "tools") or run.get("answerAcknowledged"):
-                        out(f"✅ {canonical(socket)} boom account ready; rerun view without --refresh to retrieve it.")
-                        return 0
+                    out(f"✅ {canonical(socket)} boom account ready; rerun view without --refresh to retrieve it.")
+                    return 0
                 state = run.get("state") or "launching"
             else:
-                # Research's terminal AP survives regenerable local receipts.
                 try:
                     terminal = boom_marker(read()) or marker
                 except Exception as e:
                     terminal, error = marker, str(e)
-                if terminal.get("mode") == "research" and terminal.get("publication") == "acknowledged" and terminal.get("state") == "ready":
-                    out(f"✅ {canonical(socket)} researched answer was published; the AP is the durable result.")
-                    return 0
                 if terminal.get("state") == "failed":
                     out(f"⚠️ {canonical(socket)} boom update failed: {terminal.get('error') or 'needs attention'}")
                     return 4

@@ -5,6 +5,8 @@ import asyncio
 import copy
 import io
 import json
+import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view as V
+import oc_view_cache as C
 import oc_view_now as N
 import oc_view_summary as S
 import oc_view_run as R
@@ -22,6 +25,9 @@ from test_oc_view_now import Cards, assistant, card, session
 NOW = 1_800_000_000_000
 HOUR = 3_600_000
 REAL_INVENTORY = N.window_inventory
+REAL_OBSERVE = R.observe
+TWINS = ("OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT", "OC_VIEW_COMBINER_MODEL",
+         "OC_VIEW_CHECK_MODEL", "OC_VIEW_NO_CHINESE", "OC_ASK_CHECK_MODEL")
 
 
 def args(**values):
@@ -43,7 +49,7 @@ def world(monkeypatch, tmp_path):
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
                            cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
                            completed_accounts={}, summary_notes=[], summary_status=None, observations=[],
-                           history={}, roots={}, history_note=None)
+                           tool_observations=[], history={}, roots={}, history_note=None)
 
     def db(where, params):
         data.reads.append((where, params))
@@ -68,9 +74,11 @@ def world(monkeypatch, tmp_path):
                 "seconds": 3.2, "usage": {"input_tokens": 10, "output_tokens": 5}}
 
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None, standalone=False, no_chinese=False):
+                research_agent=None, standalone=False, no_chinese=False, **tool):
         """Project pre-completed fake background work; lifecycle behavior is tested in test_oc_view_run."""
         data.observations.append((row.handle, hint, mode, refresh, json_mode, research_agent))
+        if tool:  # --tools: the size's numbers and the overrides, as summarize_rows resolved them
+            data.tool_observations.append({**tool, "research_agent": research_agent, "no_chinese": no_chinese})
         if data.summary_status:
             return S.summary_result(data.summary_status, model=model, effort=effort, error="Fixture account unavailable")
         effective = hint if hint and hint.strip() else None
@@ -108,6 +116,9 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture Max quota"))
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(R, "observe", observe)
+    monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: None)  # no live identity read: not a boom seat
+    for twin in TWINS:
+        monkeypatch.delenv(twin, raising=False)
     return data
 
 
@@ -682,33 +693,42 @@ def test_help_advertises_the_summary_default(capsys):
     assert raised.value.code == 0 and S.DEFAULT_MODEL == "claude-opus-5-5:high"
     assert S.DEFAULT_MODEL in output.out and not output.err
     assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
-    words = " ".join(output.out.split()).replace("quick- grok", "quick-grok")
-    assert "--research" in output.out and "--research-agent" in output.out and "quick-grok47sub-high" in words
+    words = " ".join(output.out.split()).replace("quick- ", "quick-").replace("claude- ", "claude-")  # argparse wraps at -
+    assert "--research-agent" in output.out and "quick-grok47sub-high" in words and "quick-grok47sub-xhigh" in words
+    assert not re.search(r"--research(?!-agent)", output.out)  # [ap:GMOCN3] §12: --research is gone
+    assert "--tools [SIZE]" in output.out and "small (60K), medium (150K), large (250K, the default)" in words
+    for flag in ("--answer-agent AGENT", "--helper-agent AGENT", "--combiner-model MODEL[:EFFORT]",
+                 "--check-model MODEL[:EFFORT]"):
+        assert flag in output.out
+    assert "quick-opus55-xhigh" in words and "claude-opus-5-5:xhigh" in words and "claude-haiku-5-5:xhigh" in words
     assert "--wait SECONDS" in output.out and "--wait-on RUN" in output.out
     assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
     assert "--standalone" in output.out and "follow-up thread" in " ".join(output.out.split())
 
 
-def test_research_implies_verbose_and_preserves_named_any_age_and_order(world, capsys):
+def test_research_is_an_ordinary_argparse_error_never_a_research_agent(world, capsys):
+    """[ap:GMOCN3] §12: no alias and no warning; argparse's own prefix rule would have read it as --research-agent."""
     populated(world)
-    with pytest.raises(SystemExit) as raised:
-        V.main(["--json", "--research", "BBBBBB", "AAAAAA", "--hint", "A real question"])
-    wire = json.loads(capsys.readouterr().out)
-    assert raised.value.code == 0 and wire["schemaVersion"] == 1 and wire["mode"] == "program"
-    assert [e["handle"] for e in wire["entries"]] == ["[ap:BBBBBB]", "[ap:AAAAAA]"]
-    assert all(x[2] == "research" for x in world.observations)
-
-
-@pytest.mark.parametrize("argv", [["--json", "--refresh"], ["--json", "--research", "--no-summary", "AAAAAA"]])
-def test_refresh_compact_and_disabled_research_start_no_hidden_account_work(world, capsys, argv):
-    populated(world)
-    with pytest.raises(SystemExit):
-        V.main(argv)
-    json.loads(capsys.readouterr().out)
+    for argv in (["AAAAAA", "--research"], ["--research", "AAAAAA", "-v", "--hint", "A question"]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(argv)
+        output = capsys.readouterr()
+        assert raised.value.code == 2 and "error: unrecognized arguments: --research" in output.err and not output.out
     assert not world.observations and not world.writer_calls
 
 
-@pytest.mark.parametrize("argv", [["--research", "--running"], ["--research", "--sid", "ses_old"],
+@pytest.mark.parametrize("argv", [["--json", "--refresh"], ["--json", "AAAAAA", "--tools", "--no-summary"],
+                                  ["--json", "-v", "--tools", "--no-summary"]])
+def test_refresh_compact_and_disabled_tools_start_no_hidden_account_work(world, capsys, argv):
+    populated(world)  # --no-summary wins over --tools: nothing runs, and nothing is refused
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    json.loads(capsys.readouterr().out)
+    assert raised.value.code == 0 and not world.observations and not world.writer_calls
+
+
+@pytest.mark.parametrize("argv", [["--tools", "--running"], ["--tools", "--sid", "ses_old"],
+                                  ["AAAAAA", "--tools", "--hint", "Q", "--running"],
                                   ["--refresh", "--recent", "1"], ["--refresh", "AAAAAA"], ["--standalone", "AAAAAA"]])
 def test_new_summary_options_do_not_extend_classic_selectors(world, capsys, argv):
     with pytest.raises(SystemExit) as raised:
@@ -766,9 +786,10 @@ def test_unknown_wire_clocks_are_null(world, value):
 
 def _pending_then_ready(calls):
     def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
-                research_agent=None, standalone=False, no_chinese=False):
+                research_agent=None, standalone=False, no_chinese=False, **tool):
         calls.append({"hint": hint, "json_mode": json_mode, "refresh": refresh, "standalone": standalone,
-                      **({"no_chinese": True} if no_chinese else {})})
+                      **({"no_chinese": True} if no_chinese else {}),
+                      **({"mode": mode, "research_agent": research_agent, "tool": tool} if tool else {})})
         if len(calls) == 1:
             return {**S.summary_result("skipped", model=model, effort=effort,
                                        error="The first account is being prepared in the background."),
@@ -1065,3 +1086,192 @@ def test_a_tool_answer_s_json_carries_its_provenance_beside_the_frozen_fields():
     sealed = S.summary_wire({**result, "mode": "summary", "answerer": None, "build": {"route": "direct"},
                              "thread": {"attached": [], "dropped": []}})
     assert "answerer" not in sealed and set(sealed["thread"]) == {"attached", "dropped"}
+
+
+# ------------------------------------------------------------------------- tool mode: the command (piece 10)
+
+TOOL_Q = "Why did unit 3 change its approach, and what does the code do now?"
+TOOL_DEFAULTS = {"answer_agent": "quick-opus55-xhigh", "research_agent": "quick-grok47sub-xhigh",
+                 "helper_agent": "quick-ds41go-flash", "combiner_model": "claude-opus-5-5:xhigh",
+                 "check_model": "claude-haiku-5-5:xhigh"}
+
+
+def tool_view(world, capsys, *argv):
+    """One tool-mode `oc.sh view --json` call: (exit code, stderr, what observe saw, the parsed envelope or None)."""
+    world.tool_observations.clear()
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json", *argv])
+    output = capsys.readouterr()
+    return (raised.value.code, output.err, world.tool_observations[0] if world.tool_observations else None,
+            json.loads(output.out) if output.out else None)
+
+
+@pytest.mark.parametrize("size,expected", [([], "large"), (["small"], "small"), (["180K"], "180K"), (["180000"], "180K")])
+def test_tools_reads_its_size_implies_verbose_and_resolves_every_default_once(world, capsys, size, expected):
+    populated(world)
+    code, _err, seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", *size, "--hint", TOOL_Q)
+    assert code == 0 and wire["mode"] == "program" and [e["handle"] for e in wire["entries"]] == ["[ap:AAAAAA]"]
+    assert [(x[0], x[1], x[2]) for x in world.observations] == [("[ap:AAAAAA]", TOOL_Q, "tools")]  # -v implied
+    assert seen["tools"] == C.tool_numbers(expected)
+    assert {name: seen[name] for name in TOOL_DEFAULTS} == TOOL_DEFAULTS and seen["no_chinese"] is False
+
+
+@pytest.mark.parametrize("argv,message", [
+    (["-v", "--tools", "--hint", "Q"], "--tools answers one program at a time"),
+    (["AAAAAA", "BBBBBB", "--tools", "--hint", "Q"], "--tools answers one program at a time"),
+    (["AAAAAA", "--tools"], "--tools answers a question: the standing account needs no tools"),
+    (["AAAAAA", "--tools", "--hint", " \t"], "--tools answers a question: the standing account needs no tools"),
+    (["--tools", "AAAAAA", "--hint", "Q"], "argument --tools: invalid size 'AAAAAA': use small (60K)"),
+    (["-v", "--tools", "[ap:AAAAAA]", "--hint", "Q"], "argument --tools: invalid size '[ap:AAAAAA]'"),
+    (["AAAAAA", "--tools", "400K", "--hint", "Q"], "argument --tools: invalid size '400K'"),
+    (["AAAAAA", "--tools", "--hint", "Q", "--summary-model", "claude-opus-5-5:high"],
+     "--summary-model names the sealed writer, which --tools never calls: the combiner has --combiner-model"),
+    (["AAAAAA", "--tools", "--hint", "Q", "--combiner-model", "openai/gpt-6.1-sol"],
+     "argument --combiner-model: invalid combiner model"),
+    (["AAAAAA", "--tools", "--hint", "Q", "--check-model", "deepseek-v4:max"], "is not a Claude model id"),
+    (["AAAAAA", "-v", "--hint", "Q", "--answer-agent", "quick-opus55-high"], "--answer-agent belongs to --tools"),
+    (["AAAAAA", "-v", "--hint", "Q", "--check-model", "claude-haiku-5-5"], "--check-model belongs to --tools"),
+])
+def test_tools_refusals_are_one_line_and_start_nothing(world, capsys, argv, message):
+    populated(world)
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    output = capsys.readouterr()
+    assert raised.value.code == 2 and message in output.err and not output.out
+    assert not world.observations and not world.writer_calls
+
+
+def test_each_override_beats_its_environment_twin_and_the_twin_beats_the_default(world, capsys, monkeypatch):
+    populated(world)
+    for twin, value in (("OC_VIEW_ANSWER_AGENT", "quick-opus55-high"), ("OC_VIEW_RESEARCH_AGENT", "quick-sol61-high"),
+                        ("OC_VIEW_HELPER_AGENT", "quick-haiku55-high"), ("OC_VIEW_COMBINER_MODEL", "claude-opus-5-5:low"),
+                        ("OC_VIEW_CHECK_MODEL", "claude-haiku-5-5")):
+        monkeypatch.setenv(twin, value)
+    _code, _err, twins, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q")
+    assert {name: twins[name] for name in TOOL_DEFAULTS} == {
+        "answer_agent": "quick-opus55-high", "research_agent": "quick-sol61-high", "helper_agent": "quick-haiku55-high",
+        "combiner_model": "claude-opus-5-5:low", "check_model": "claude-haiku-5-5:xhigh"}  # unsuffixed: xhigh
+    _code, _err, flags, _wire = tool_view(
+        world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--answer-agent", "quick-opus55-max", "--research-agent",
+        "quick-grok47sub-high", "--helper-agent", "quick-ds41-flash", "--combiner-model", "claude-sonnet-5-5:high",
+        "--check-model", "claude-haiku-5-5:max")
+    assert {name: flags[name] for name in TOOL_DEFAULTS} == {
+        "answer_agent": "quick-opus55-max", "research_agent": "quick-grok47sub-high", "helper_agent": "quick-ds41-flash",
+        "combiner_model": "claude-sonnet-5-5:high", "check_model": "claude-haiku-5-5:max"}
+    # An unknown agent warns and takes the next default (here its twin), never a refusal.
+    code, err, unknown, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--answer-agent", "quick-nonesuch")
+    assert code == 0 and unknown["answer_agent"] == "quick-opus55-high" and "'quick-nonesuch' is not a registered" in err
+    # A model twin that is not a Claude id refuses, as its flag would; the flag, when given, is all that is read.
+    monkeypatch.setenv("OC_VIEW_COMBINER_MODEL", "openai/gpt-6.1-sol")
+    code, err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q")
+    assert code == 2 and wire is None and "OC_VIEW_COMBINER_MODEL='openai/gpt-6.1-sol': invalid combiner model" in err
+    code, _err, seen, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--combiner-model", "claude-opus-5-5")
+    assert code == 0 and seen["combiner_model"] == "claude-opus-5-5:xhigh"
+
+
+def test_the_no_chinese_rule_resolves_every_tool_agent_once(world, capsys):
+    populated(world)
+    code, err, seen, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--no-chinese",
+                                       "--answer-agent", "quick-glm53sub-max", "--helper-agent", "quick-ds41go-flash",
+                                       "--research-agent", "quick-glm53sub-high")
+    assert code == 0 and seen["no_chinese"] is True and "not allowed under the no-Chinese rule" in err
+    assert (seen["answer_agent"], seen["helper_agent"], seen["research_agent"]) == (
+        "quick-opus55-xhigh", "quick-haiku55-high", "quick-grok47sub-xhigh")
+
+
+def test_wait_on_a_tool_build_keeps_its_size_and_every_override(world, capsys, monkeypatch):
+    populated(world)
+    calls = [None]  # the first observation already happened in the earlier call
+    monkeypatch.setattr(R, "observe", _pending_then_ready(calls))
+    receipt = {"runId": "run-1", "program": "program-uuid", "target": "AAAAAA", "hint": "Q", "mode": "tools",
+               "tools": C.tool_numbers("medium"), "answerAgent": "quick-opus55-max", "helperAgent": "quick-haiku55-high",
+               "checkModel": "claude-haiku-5-5:max", "combinerModel": "claude-opus-5-5:low",
+               "researchAgent": "quick-grok47sub-high"}
+    runs = {"run-1": receipt, "run-2": {**receipt, "runId": "run-2", "mode": "summary", "tools": None}}
+    monkeypatch.setattr(R, "find_run", lambda run_id, **kw: runs[run_id])
+    monkeypatch.setattr(R, "wait_runs", lambda pending, seconds, **kw: [])
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--wait-on", "run-1"])
+    assert raised.value.code == 0 and "The finished answer." in capsys.readouterr().out
+    assert (calls[1]["hint"], calls[1]["mode"], calls[1]["research_agent"]) == ("Q", "tools", "quick-grok47sub-high")
+    assert calls[1]["tool"] == {"tools": C.tool_numbers("medium"), "answer_agent": "quick-opus55-max",
+                                "helper_agent": "quick-haiku55-high", "check_model": "claude-haiku-5-5:max",
+                                "combiner_model": "claude-opus-5-5:low"}
+    with pytest.raises(SystemExit) as raised:  # a tool build and an ordinary one answer different questions
+        V.main(["--wait-on", "run-1", "--wait-on", "run-2"])
+    assert raised.value.code == 2 and "different questions" in capsys.readouterr().err
+
+
+def test_a_boom_seat_never_starts_a_summary_build_but_may_look(world, capsys, monkeypatch):
+    populated(world)
+    monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: "oc_view.answer")
+    for argv in (["-v", "AAAAAA"], ["--json", "-v", "AAAAAA", "--hint", "Q"], ["AAAAAA", "--tools", "--hint", "Q"],
+                 ["-v", "AAAAAA", "--refresh"]):
+        with pytest.raises(SystemExit) as raised:
+            V.main(argv)
+        output = capsys.readouterr()
+        assert raised.value.code == 2 and "the boom's own seat (oc_view.answer)" in output.err and not output.out
+        assert "-v --no-summary" in output.err
+    assert not world.observations and not world.writer_calls
+    with pytest.raises(SystemExit) as raised:  # looking stays allowed
+        V.main(["--json", "-v", "AAAAAA", "--no-summary"])
+    assert raised.value.code == 0 and json.loads(capsys.readouterr().out)["entries"][0]["handle"] == "[ap:AAAAAA]"
+    with pytest.raises(SystemExit) as raised:
+        V.main(["--json"])
+    assert raised.value.code == 0 and json.loads(capsys.readouterr().out)["mode"] == "list" and not world.observations
+
+
+def test_boom_seat_caller_reads_the_callers_own_launch_stamp():
+    def stamp(launcher):
+        return {"stamp_v": 1, "row": "MGR_TOOL.boom", "launcher": launcher}
+    claude = {"CC_CONTEXT_EXECUTION_ID": "cc-00000000-0000-0000-0000-000000000000"}
+    opencode = {"OPENCODE_SESSION_ID": "ses_gatherer"}
+    def own(backend, cid):
+        return {"labels": stamp("oc_view.answer")} if backend == "claude" else {"metadata": stamp("oc_view.research")}
+    assert V.boom_seat_caller(claude, read=own, runtime="claude") == "oc_view.answer"
+    assert V.boom_seat_caller(opencode, read=own, runtime="opencode") == "oc_view.research"
+    for record in ({"labels": stamp("oc_seat.quick")}, {"labels": {"kind": "seat"}}, None):  # another seat · unstamped · unread
+        assert V.boom_seat_caller(claude, read=lambda b, c, record=record: record, runtime="claude") is None
+    def down(backend, cid):
+        raise RuntimeError("the host is restarting")
+    assert V.boom_seat_caller(claude, read=down, runtime="claude") is None
+    assert V.boom_seat_caller({}, read=lambda b, c: pytest.fail("no session id: nothing to read"), runtime="claude") is None
+
+
+def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fallback(world, capsys, monkeypatch, tmp_path):
+    """The command end to end through the real observe and request: one tool build claimed (never an owner started
+    here), its receipt carrying the size and every choice, the JSON naming mode tools with the labelled fallback."""
+    import oc_view_story as T
+    populated(world)
+    program = "12345678-1234-1234-1234-123456789abc"
+    monkeypatch.setattr(R, "observe", REAL_OBSERVE)
+    monkeypatch.setattr(C, "ROOT", tmp_path / "cache")
+    monkeypatch.setattr(C, "SCRATCH", tmp_path / "scratch")
+    monkeypatch.setattr(R, "canonical_program", lambda handle, **kw: program)
+    monkeypatch.setattr(T, "recent_messages", lambda *a, **kw: {"text": "", "messages": []})
+    spawned = []
+    monkeypatch.setattr(R, "spawn_owner", lambda cache, run, **kw: spawned.append(run["runId"]) or (
+        os.getpid(), R.process_start(os.getpid())))
+    store = C.Cache(program)
+    store.save_entry(C.account_key(program, None), {
+        "program": program, "mode": "summary", "hint": None,
+        "configuration": {"model": "claude-opus-5-5", "effort": "high", "policy": C.POLICY},
+        "account": {"status": "ready", "text": "THE STANDING ACCOUNT.", "at": NOW / 1000 - 600, "model": "claude-opus-5-5",
+                    "effort": "high", "seconds": 1, "usage": {}}})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(TOOL_Q + "\n"))
+    code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "small", "--hint-file", "-")
+    summary = wire["entries"][0]["detail"]["summary"]
+    assert code == 0 and summary["mode"] == "tools" and summary["status"] == "ready"
+    assert summary["text"].startswith("Showing the standing account; the tool answer to this question is not ready yet.")
+    assert "THE STANDING ACCOUNT." in summary["text"] and summary["cache"]["action"] == "fallback"
+    assert summary["update"]["state"] == "launching" and summary["update"]["result"] is None
+    run = store.load_run(summary["update"]["runId"])
+    assert spawned == [run["runId"]] and run["key"] == C.account_key(program, TOOL_Q, tools=True)
+    assert (run["mode"], run["configuration"], run["tools"], run["hint"]) == (
+        "tools", {"mode": "tools", "policy": C.POLICY}, C.tool_numbers("small"), TOOL_Q)
+    assert (run["answerAgent"], run["researchAgent"], run["helperAgent"], run["combinerModel"], run["checkModel"]) == (
+        "quick-opus55-xhigh", "quick-grok47sub-xhigh", "quick-ds41go-flash", "claude-opus-5-5:xhigh", "claude-haiku-5-5:xhigh")
+    # The same question at another size joins that one build: the size is a cost knob, never part of the key.
+    code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", TOOL_Q)
+    assert code == 0 and wire["entries"][0]["detail"]["summary"]["update"]["runId"] == run["runId"]
+    assert spawned == [run["runId"]]

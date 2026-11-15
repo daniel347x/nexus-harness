@@ -471,17 +471,15 @@ def full_owed(base, configuration, now=None):
 #   kind=ast,
 #   comment=Turns a due build into the one actually run from the measured direct prompt: at or under the budget always a full direct build from the whole packet; over it the standing account's due update is a gathered delta on its previous account unless a full is owed, and a question (never given a base) is always a fresh gathered full build. With a tool-mode budget (the size's D) the gatherer always runs and the build is always full: route direct with job outside at or under D (the whole packet reaches the answering agent; the gatherer brings what lies outside it), route gathered with job select over it.,
 # ]
-def plan_build(action, *, estimated, base, configuration, forced=False, changes_estimated=None, now=None,
-               budget=None):
+def plan_build(action, *, estimated, base, configuration, changes_estimated=None, now=None, budget=None):
     """Route and kind for one build. `estimated` is the direct prompt in Opus tokens;
-    `forced` is --research (dig now: the gatherer even under the budget);
     `base` is the standing account's previous account (a question has none: always a full build);
     `changes_estimated` measures the deterministic changes file since the base's cut.
 
     `budget` is tool mode's direct budget D (tool_numbers' "budget"; None: the sealed boom, unchanged). The
     gatherer always runs and names its job: route "direct" with job "outside" at or under D (the answering agent
     gets the whole packet; the gatherer brings what lies outside it), route "gathered" with job "select" over it.
-    A tool answer is a question, so the build is always full and never on a base; `forced` plays no part."""
+    A tool answer is a question, so the build is always full and never on a base."""
     if budget is not None:
         over = estimated is not None and estimated > budget
         route, job = ("gathered", "select") if over else ("direct", "outside")
@@ -491,8 +489,7 @@ def plan_build(action, *, estimated, base, configuration, forced=False, changes_
                   "gatherer brings what lies outside it.")
         return {"kind": "full", "route": route, "job": job, "reason": reason, "overBudget": over,
                 "estimatedTokens": estimated, "budgetTokens": budget, "changesEstimatedTokens": changes_estimated}
-    # `forced` is --research's: piece 10 removes it with --research and its callers ([ap:GMOCN3] §12).
-    over = forced or (estimated is not None and estimated > BUDGET_TOKENS)
+    over = estimated is not None and estimated > BUDGET_TOKENS
 
     def plan(kind, route, reason):
         return {"kind": kind, "route": route, "reason": reason, "overBudget": over,
@@ -500,8 +497,7 @@ def plan_build(action, *, estimated, base, configuration, forced=False, changes_
 
     if not over:
         return plan("full", "direct", "The whole packet fits the budget; the writer reads all of it with the question.")
-    why = "--research digs with the gatherer." if forced and not (estimated or 0) > BUDGET_TOKENS else \
-        "The packet is over the budget; the gatherer selects the evidence."
+    why = "The packet is over the budget; the gatherer selects the evidence."
     if (action or {}).get("kind") == "full" or (action or {}).get("regather"):
         return plan("full", "gathered", why + " " + ((action or {}).get("reason") or "A full rebuild is owed."))
     owed = full_owed(base, configuration, now)

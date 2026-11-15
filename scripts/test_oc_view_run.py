@@ -178,7 +178,7 @@ def test_cache_display_precedes_quota_gather_and_writer(cache, monkeypatch):
 def test_cross_focus_fallback_and_cold_response_are_truthful(cache):
     seed(cache)
     live = {"asOf": 10000, "since": 6400, "text": "Live words", "messages": []}
-    result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question", mode="research",
+    result = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="A question",
                        cache=cache, now=10000, json_mode=True, live_reader=lambda *a, **k: live,
                        start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
     assert result["status"] == "ready" and "Showing the standing account; the answer to this question is not ready yet." in result["text"]
@@ -258,68 +258,22 @@ def test_failed_and_quota_attempts_preserve_success_and_wait_an_hour(cache, cold
     assert not wf.calls
 
 
-def test_research_acknowledged_answer_precedes_cache_and_exact_lf_file(cache, monkeypatch):
-    run = requested(cache, mode="research", hint="Question", json_mode=True)
-    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    wf = WF()
-    events = []
-    original = cache.save_entry
-    def save(key, value):
-        assert any(v == "append_note" and "text_file" in p for _, v, p, _ in wf.calls)
-        events.append("cache")
-        original(key, value)
-    monkeypatch.setattr(cache, "save_entry", save)
-    async def research(run, bundle, **kw):
-        assert run["result"] == "[ap:ANSWER]"
-        return {"text": "Selected research source bodies", "items": [], "coverage": bundle["coverage"],
-                "usage": {"gatherer": {"sessionId": "ses_research", "tokens": {"input": 20}}}, "sessionId": "ses_research"}
-    result = run_owner(cache, run, wf=wf, researcher=research)
-    assert result["state"] == "ready" and result["answerAcknowledged"] and events == ["cache"]
-    assert result["usage"]["gatherer"]["sessionId"] == "ses_research" and "sealed" in result["usage"]
-    note = wf.notes["[ap:ANSWER]"]
-    assert account()["text"] in note and "\r" not in note
-    assert note.index(account()["text"]) < note.index("## Boom update ready")
-    assert R.update_wire(result, json_mode=True)["doorbell"]["target"] == "[ap:ANSWER]"
-
-
-def test_lost_append_reply_is_read_back_not_appended_twice(cache):
-    run = requested(cache, mode="research", json_mode=True)
-    run.update(scratch=str(cache.scratch / run["runId"]), result="[ap:ANSWER]")
-    Path(run["scratch"]).mkdir(parents=True)
-    cache.save_run(run["runId"], run)
-    class Lost(WF):
-        async def call(self, *a, **kw):
-            await super().call(*a, **kw)
-            raise RuntimeError("Reply lost after effect")
-    wf = Lost()
-    with pytest.raises(RuntimeError, match="Reply lost"):
-        asyncio.run(R.publish_answer(cache, run, account(), wf=wf))
-    assert run["appendStarted"] and not run.get("answerAcknowledged")
-    asyncio.run(R.publish_answer(cache, run, account(), wf=wf))
-    assert run["answerAcknowledged"] and len(wf.calls) == 1
-
-
-def test_research_answer_survives_cache_publication_failure(cache, monkeypatch):
-    run = requested(cache, mode="research", json_mode=True)
-    run.update(result="[ap:ANSWER]")
-    cache.save_run(run["runId"], run)
-    async def research(run, bundle, **kw):
-        return {"text": bundle["text"], "coverage": bundle["coverage"]}
+def test_a_generated_answer_survives_cache_publication_failure(cache, monkeypatch):
+    run = requested(cache, json_mode=True)
     save_entry = cache.save_entry
     monkeypatch.setattr(cache, "save_entry", lambda *a: (_ for _ in ()).throw(OSError("Fixture storage failure")))
     wf = WF()
-    result = run_owner(cache, run, wf=wf, researcher=research)
-    assert result["state"] == "failed" and result["answerAcknowledged"]
-    assert account()["text"] in wf.notes["[ap:ANSWER]"]
+    result = run_owner(cache, run, wf=wf)
+    assert result["state"] == "failed"
     assert (cache.scratch / run["runId"] / "generation.json").exists()
     monkeypatch.setattr(cache, "save_entry", save_entry)
-    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), mode="research", now=11001,
+    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=11001,
                            start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
     assert recovering["runId"] == run["runId"] and recovering["state"] == "publishing"
     recovered = asyncio.run(R.owner(cache, run["runId"], wf=wf,
                              writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No new sealed call during local reconciliation")), clock=lambda: 11002))
     assert recovered["state"] == "ready" and recovered["localPublished"]
-    assert sum("text_file" in p for _, _, p, _ in wf.calls) == 1
+    assert cache.load_entry(run["key"])["account"]["text"] == account()["text"] and not wf.calls
 
 
 def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(cache, monkeypatch):
@@ -986,10 +940,10 @@ def observe_trigger(case, *, now=NOW, hint=None, refresh=False, effort="high", m
     return observed, result, wf
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("packet", [True, False])
 @pytest.mark.parametrize("missing_metadata", [False, True], ids=["discovery-gap", "unknown-outside-metadata"])
-def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path, monkeypatch, mode, packet, missing_metadata):
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, uuid_reference=missing_metadata)
+def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path, monkeypatch, packet, missing_metadata):
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, uuid_reference=missing_metadata)
     case.external[0].update(note="Revised outside context, with no program record change.", modified_at=NOW)
     unavailable = [uid(90)] if missing_metadata else []
     observed, result, wf = observe_trigger(case, missing_metadata=unavailable)
@@ -999,8 +953,8 @@ def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path,
     after = case.cache.load_entry(case.key)
     assert after == {**case.before, "lastUseAt": NOW}
     assert not wf.effects.calls
-    # Even the research/packet probe must settle unknown program freshness by
-    # body gathering, rather than treating it as an already authorized new focus.
+    # Even the probe, with or without a stored packet, must settle unknown program freshness
+    # by body gathering, rather than treating it as an already authorized new focus.
     assert any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
     direct = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                          delta=True, current=case.current))
@@ -1018,14 +972,13 @@ def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path,
     assert (packet_after["cut"] == case.first["cut"]) if packet else packet_after is None
 
 
-@pytest.mark.parametrize("mode", ["summary", "research"])
-def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_path, monkeypatch, mode):
-    case = trigger_case(tmp_path, monkeypatch, mode=mode)
+def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_path, monkeypatch):
+    case = trigger_case(tmp_path, monkeypatch)
     case.external[0].update(note="Useful revised outside context.", modified_at=NOW)
     _, quiet, _ = observe_trigger(case)
     assert quiet.get("noGeneration") and not case.calls["writer"]
     # Metadata misses the changed reports as well as the outside handle. The
-    # common owner must resolve that uncertainty, in either mode, from bodies.
+    # common owner must resolve that uncertainty from bodies.
     for source in case.rows[-2:]:
         source["note"] += "\nAccumulated program continuation.\n"
         source["modified_at"] = NOW + 10
@@ -1041,27 +994,15 @@ def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_p
     assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
     assert after["cut"]["nodes"][uid(90)]["fingerprint"] != case.before["cut"]["nodes"][uid(90)]["fingerprint"]
     assert after["cut"]["messages"]["msg_new"]["incorporated"]
-    if mode == "research":
-        # Forced gathering: the due update is a delta on the base account.
-        assert (result["route"], result["kind"]) == ("gathered", "delta") and result["answerAcknowledged"]
-        assert after["deltaCount"] == 2 and after["lastFullAt"] == case.before["lastFullAt"]
-        assert case.before["account"]["text"] in prompt and "Prior model-written base account" in prompt
-        assert len(case.calls["research"]) == 1 and case.calls["research"][0]["base"]["account"]
-        changes = case.calls["research"][0]["sources"]["changes"]["text"]
-        assert "Accumulated program continuation." in changes and "Earlier program history." not in changes
-        assert any(item["id"] == uid(90) and item["inProgram"] is False
-                   for item in case.calls["research"][0]["sources"]["inventory"])
-    else:
-        # Under the budget every due update is a full rebuild from the whole packet.
-        assert (result["route"], result["kind"]) == ("direct", "full")
-        assert after["deltaCount"] == 0 and after["lastFullAt"] == NOW + 20
-        assert "Prior model-written base account" not in prompt and "Earlier program history." in prompt
-        assert not case.calls["research"] and not wf.effects.calls
+    # Under the budget every due update is a full rebuild from the whole packet.
+    assert (result["route"], result["kind"]) == ("direct", "full")
+    assert after["deltaCount"] == 0 and after["lastFullAt"] == NOW + 20
+    assert "Prior model-written base account" not in prompt and "Earlier program history." in prompt
+    assert not case.calls["research"] and not wf.effects.calls
 
 
 @pytest.mark.parametrize("kind", ["skyview", "brief", "assignment"])
-@pytest.mark.parametrize("mode", ["summary", "research"])
-def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_path, monkeypatch, kind, mode):
+def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_path, monkeypatch, kind):
     if kind == "assignment":
         rows = [root(policy={"profile": "quick", "job": "[ap:JOB001]"}, quick={"state": "working"})]
         external = node(90, "JOB001", "Original job", "Original contract.\n\n## Result\nEarlier work.\n",
@@ -1070,7 +1011,7 @@ def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_p
         rows, _ = program(1)
         external = rows.pop(1 if kind == "skyview" else 3)
         external["parent_id"] = uid(999)
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, rows=rows, external=[external], age=100)
+    case = trigger_case(tmp_path, monkeypatch, rows=rows, external=[external], age=100)
     external["note"] = external["note"].replace("Original contract.", "Changed assignment contract.") if kind == "assignment" else external["note"] + "\nChanged orientation contract.\n"
     external["modified_at"] = NOW
     _, result, wf = observe_trigger(case)
@@ -1084,9 +1025,8 @@ def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_p
 
 
 @pytest.mark.parametrize("exception", ["new-focus", "writer-change", "refresh"])
-@pytest.mark.parametrize("mode", ["summary", "research"])
-def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception, mode):
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, age=100)
+def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception):
+    case = trigger_case(tmp_path, monkeypatch, age=100)
     case.external[0].update(note="Outside material useful to this authorized build.", modified_at=NOW)
     hint = "A new question" if exception == "new-focus" else None
     effort = "medium" if exception == "writer-change" else "high"
@@ -1116,9 +1056,9 @@ def test_external_purpose_change_does_not_bypass_failed_attempt_hour(tmp_path, m
     assert refreshed["state"] == "ready" and refreshed["regather"] and len(case.calls["writer"]) == 1
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("packet", [True, False])
 @pytest.mark.parametrize("record_kind", ["registry-report", "actual-quick-job-result", "actual-quick-job-partial"])
-def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypatch, mode, packet, record_kind):
+def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypatch, packet, record_kind):
     continuation = "The implementation is integrated and ready for Dan to try."
     if record_kind == "registry-report":
         rows, _ = program(2)
@@ -1129,7 +1069,7 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
         record = node(90, "JOB001", "Actual quick job", "Assignment contract.\n\n## Result\nEarlier work.\n",
                       parent=999, tags=["prog-result"])
         external = [record]
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=external, age=100)
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, rows=rows, external=external, age=100)
     heading = "PARTIAL" if record_kind.endswith("partial") else "Result" if record_kind.endswith("result") else "Dated continuation"
     # Meaningful work happens after the successful cut, while the report is
     # live. Archival follows it; no immutable archive is edited by this fixture.
@@ -1154,12 +1094,12 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
     assert len(case.calls["writer"]) == normal_counts["writer"] + 1
     assert continuation in case.calls["writer"][-1]
     print("DIRECT_PRIMARY_WITNESS " + json.dumps({
-        "record_kind": record_kind, "mode": mode, "packet": packet,
+        "record_kind": record_kind, "packet": packet,
         "normal_counts": normal_counts, "normal_no_generation": normal.get("noGeneration", False),
         "normal_cut_preserved": normal_entry["cut"] == case.before["cut"],
         "explicit_refresh_includes_record": continuation in case.calls["writer"][-1]}, sort_keys=True))
     assert normal_counts["writer"] == normal_counts["quota"] == 1
-    assert normal_counts["research"] == int(mode == "research")
+    assert normal_counts["research"] == 0
     assert normal["state"] == "ready" and normal["localPublished"]
     assert continuation in case.calls["writer"][0]
     assert normal_entry["purposeFingerprint"] == case.before["purposeFingerprint"]
@@ -1169,20 +1109,16 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
     assert version["incorporated"] and version["fingerprint"] != case.before["cut"]["nodes"][record["id"]]["fingerprint"]
     assert version["modifiedAt"] == NOW - 50
     assert any(verb == "read" and params["node_handle"] == record["name"].split()[0] for _, verb, params in wf.calls)
-    if mode == "research":
-        assert (normal["route"], normal["kind"]) == ("gathered", "delta") and normal_entry["deltaCount"] == 2
-        assert normal_entry["lastFullAt"] == case.before["lastFullAt"]
-    else:
-        assert (normal["route"], normal["kind"]) == ("direct", "full") and not normal["regather"]
-        assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
+    assert (normal["route"], normal["kind"]) == ("direct", "full") and not normal["regather"]
+    assert normal_entry["deltaCount"] == 0 and normal_entry["lastFullAt"] == due_at
     if record_kind == "registry-report":
         assert "(archived)" in case.calls["writer"][0]
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
-def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_path, monkeypatch, mode, packet):
+@pytest.mark.parametrize("packet", [True, False])
+def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_path, monkeypatch, packet):
     rows, _ = program(2)
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows)
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, rows=rows)
     record = case.rows.pop()
     record.update(parent_id=uid(888), archived=True, archive_file="fixture-only.json", modified_at=NOW)
     case.external.append(record)
@@ -1196,14 +1132,14 @@ def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_pa
     assert recovered["cut"]["nodes"][record["id"]]["inProgram"] is False
 
 
-@pytest.mark.parametrize("mode,packet", [("summary", True), ("research", True), ("research", False)])
+@pytest.mark.parametrize("packet", [True, False])
 @pytest.mark.parametrize("tag", ["prog-report", "prog-result"])
-def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_path, monkeypatch, mode, packet, tag):
+def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_path, monkeypatch, packet, tag):
     rows, _ = program(1)
     rows[-1]["note"] += "\nNavigator account: [ap:EXTERN]\n"
     external = node(90, "EXTERN", "Another program's record", "Useful outside context, not this program's work.",
                     parent=999, tags=[tag])
-    case = trigger_case(tmp_path, monkeypatch, mode=mode, packet=packet, rows=rows, external=[external])
+    case = trigger_case(tmp_path, monkeypatch, packet=packet, rows=rows, external=[external])
     external.update(note="Changed unrelated record, still useful outside context.", modified_at=NOW)
     _, result, wf = observe_trigger(case)
     assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
@@ -1249,24 +1185,6 @@ def test_owner_loss_during_sealed_call_is_not_a_duplicate_launch(cache):
                                 writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No duplicate writer")), clock=lambda: 11000))
     assert result["state"] == "failed" and "not replayed" in result["error"]
     assert cache.load_entry(key)["account"] == before["account"]
-
-
-def test_answer_capture_owner_loss_recovers_original_invocation_not_another_ap(cache, monkeypatch):
-    run = requested(cache, mode="research", json_mode=True)
-    monkeypatch.setattr(R, "result_parent", lambda *a: asyncio.sleep(0, result="[ap:MGRDOC]"))
-    class CaptureLost(WF):
-        async def call(self, family, verb, params, **kw):
-            await super().call(family, verb, params, **kw)
-            raise RuntimeError("Capture reply lost")
-        async def _send_tool(self, family, arguments):
-            assert family == "anchor" and arguments["params"]["_nexus"]["intent"] == "recover"
-            return {"content": [{"type": "text", "text": '{"success": true, "detail": {"ap_id": "[ap:ANSWER]"}}'}]}
-    wf = CaptureLost()
-    with pytest.raises(RuntimeError, match="Capture reply lost"):
-        asyncio.run(R._capture(wf, run, ordinary=False, cache=cache))
-    assert run["answerCapture"]["key"].startswith("nxi1-")
-    assert asyncio.run(R._capture(wf, run, ordinary=False, cache=cache)) == "[ap:ANSWER]"
-    assert len(wf.calls) == 1
 
 
 def test_detachment_real_pipe_draining_parent_does_not_wait_for_child(tmp_path):
@@ -1363,6 +1281,60 @@ def test_the_flag_reaches_the_run_record_through_summarize_rows(cache, monkeypat
     S.summarize_rows([row()], window(), structured=True)
     assert [kw["no_chinese"] for kw in seen] == [True, False, True]
     assert seen[0]["research_agent"] == "quick-grok47sub-high"
+
+
+SEALED_OBSERVE = {"model", "effort", "hint", "mode", "refresh", "json_mode", "research_agent", "standalone", "no_chinese"}
+
+
+def test_summarize_rows_resolves_the_tool_agents_and_the_size_once_and_leaves_the_sealed_call_as_it_was(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(R, "observe", lambda row, window, **kw: seen.append(kw) or {"status": "skipped"})
+    for twin in ("OC_VIEW_NO_CHINESE", "OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT"):
+        monkeypatch.delenv(twin, raising=False)
+    S.summarize_rows([row(), row()], window(), structured=True, hint="Q")
+    assert set(seen[0]) == SEALED_OBSERVE and seen[0]["mode"] == "summary"  # the sealed boom's call, unchanged
+    assert seen[0]["research_agent"] == "quick-grok47sub-high"
+    seen.clear()
+    S.summarize_rows([row(), row()], window(), structured=True, hint="Q", tools="medium", answer_agent="quick-nonesuch",
+                     check_model="claude-haiku-5-5:max", combiner_model="claude-opus-5-5:low")
+    assert "'quick-nonesuch' is not a registered quick agent" in capsys.readouterr().err  # warned once, not per row
+    assert len(seen) == 2 and seen[0] == seen[1] and set(seen[0]) == SEALED_OBSERVE | {
+        "tools", "answer_agent", "helper_agent", "check_model", "combiner_model"}
+    assert (seen[0]["mode"], seen[0]["tools"]) == ("tools", C.tool_numbers("medium"))
+    assert (seen[0]["answer_agent"], seen[0]["helper_agent"], seen[0]["research_agent"]) == (
+        "quick-opus55-xhigh", "quick-ds41go-flash", "quick-grok47sub-xhigh")
+    assert (seen[0]["check_model"], seen[0]["combiner_model"]) == ("claude-haiku-5-5:max", "claude-opus-5-5:low")
+    seen.clear()
+    S.summarize_rows([row()], window(), structured=True, hint="Q", tools=True, no_chinese=True,
+                     answer_agent="quick-glm53sub-max", helper_agent="quick-ds41go-flash")
+    assert seen[0]["tools"] == C.tool_numbers(None) and seen[0]["no_chinese"] is True
+    assert (seen[0]["answer_agent"], seen[0]["helper_agent"]) == ("quick-opus55-xhigh", "quick-haiku55-high")
+
+
+def test_observe_reads_any_other_mode_as_summary_and_a_company_facing_tool_run_checks_every_agent(cache, tmp_path, capsys):
+    from oc_view_research import NO_CHINESE_PROGRAMS
+    assert observe_with(cache, hint="Q", mode="research")["update"]["mode"] == "summary"  # --research is gone
+    swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    update = observe_with(swarm, hint="Q", tools=C.tool_numbers("small"), answer_agent="quick-glm53sub-max",
+                          helper_agent="quick-ds41go-flash", research_agent="quick-glm53sub-high")["update"]
+    assert update["noChinese"] is True and update["mode"] == "tools"
+    assert (update["answerAgent"], update["helperAgent"], update["researchAgent"]) == (
+        "quick-opus55-xhigh", "quick-haiku55-high", "quick-grok47sub-xhigh")
+    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+
+
+def test_an_old_research_receipt_and_entry_stay_readable(cache):
+    """[ap:GMOCN3] §12: --research is gone; what it left (receipts, entries with mode research) still displays."""
+    old = {"runId": "r" * 32, "mode": "research", "kind": "full", "state": "ready", "result": "[ap:ANSWER]",
+           "markers": [], "usage": {}}
+    assert R.update_wire(old)["result"] is None and R.update_wire(old)["doorbell"] is None  # never its answer AP
+    assert R.update_wire({**old, "markers": ["[ap:WAITAP]"]})["result"] == "[ap:WAITAP]"
+    seed(cache, mode="research")
+    shown = observe_with(cache, probe={"changed": False})
+    assert shown["status"] == "ready" and shown["text"].startswith(account()["text"])
+    assert shown["cache"]["displayed"] == {"mode": "research", "hint": None} and shown["cache"]["focusMatched"]
+    assert R._entry_after({"runId": "x", "program": PROGRAM, "mode": "summary", "kind": "full", "configuration": CONFIG},
+                          {}, account(), {})["build"]["route"] == "direct"
 
 
 # ------------------------------------------------------------------------- tool mode: the owner (piece 9)

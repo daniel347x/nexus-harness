@@ -20,8 +20,8 @@ import oc_view_research as research
 
 def run_record(tmp_path, **changes):
     return {"runId": "research-test-run", "target": "[ap:TARGET]", "program": "01234567-89ab-cdef-0123-456789abcdef",
-            "title": "Gapless handoff", "mode": "research", "hint": None, "kind": "full", "regather": False,
-            "scratch": str(tmp_path), "result": "[ap:ANSWER]", "previous": {},
+            "title": "Gapless handoff", "mode": "summary", "hint": None, "kind": "full", "regather": False,
+            "scratch": str(tmp_path), "result": None, "gathererParent": "[ap:MGRDOC]", "previous": {},
             "configuration": {"model": "sealed-writer", "effort": "high", "policy": "story-v2"}, **changes}
 
 
@@ -109,7 +109,7 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
                          "map_handles": [], "title": "Boom research · Gapless handoff",
                          "launcher": "oc_view.research", "default_row": "MGR_TOOL.boom"}]
     assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
-    assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:ANSWER]",
+    assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:MGRDOC]",
                                                      "name": "🔬 Boom research · Gapless handoff",
                                                      "content": wf.prompt, "ap_id": "auto"})]
     assert result["sessionId"] == "ses_ACTUAL_NATIVE_ID"
@@ -141,7 +141,7 @@ def test_delta_hands_off_the_base_and_the_changes_file_and_can_approve_it_whole(
     assert changes.read_text() == bundle["changes"]["text"]
     assert (tmp_path / "base-account.md").read_text() == "Previous model-written base."
     assert (tmp_path / "deterministic-packet.txt").read_text() == bundle["text"]
-    assert wf.calls[0][2]["parent_handle"] == "[ap:MGRDOC]"  # no answer AP without --research
+    assert wf.calls[0][2]["parent_handle"] == "[ap:MGRDOC]"  # the caller's receipt Dock: there is no answer AP
     assert result["manifest"] == f"file {changes}\n" and result["gatheringAction"] == "approve"
     for phrase in ("Select what the base does not already reflect", "Select, never answer",
                    "plans, scopes, the Ledger and state only when they changed", "not select"):
@@ -543,13 +543,13 @@ def test_native_unknown_never_means_gatherer_or_answer_ready(tmp_path, monkeypat
 
 
 def test_explicit_collect_existing_reuses_recorded_seat_and_manifest_without_rewriting_inputs(tmp_path, monkeypatch):
-    initial = research.prepare_research(run_record(tmp_path, kind="delta", previous={"mode": "research", "hint": None}),
+    initial = research.prepare_research(run_record(tmp_path, kind="delta", previous={"mode": "summary", "hint": None}),
                                         source_bundle(text="Original prepared source bodies.\n"),
                                         packet={"hint": None, "text": "Original previous gathering", "manifest": "ap [ap:OLDAP1]"})
     manifest_file = Path(initial["manifestPath"])
     manifest_file.write_text(f"file {initial['baselinePath']}\n", encoding="utf-8")
     inputs = {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
-    run = run_record(tmp_path, kind="delta", previous={"mode": "research", "hint": None}, resumeGatherer=True,
+    run = run_record(tmp_path, kind="delta", previous={"mode": "summary", "hint": None}, resumeGatherer=True,
                      sessionId="ses_RECORDED", gathererSocket="[ap:EXISTS]", manifestPath=initial["manifestPath"],
                      logPath=initial["logPath"], gathererInputs={key: value for key, value in initial.items() if key != "prompt"})
     monkeypatch.setattr(research, "prepare_research", lambda *a, **kw: pytest.fail("An existing gatherer's inputs must not be rewritten."))

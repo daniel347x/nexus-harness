@@ -1,8 +1,9 @@
-"""The boom's gatherer: visible evidence selection for any build over the budget (or --research), not a run owner.
+"""The boom's gatherer: visible evidence selection for any build over the budget (and every tool-mode build), not a
+run owner.
 
 ``gather_research(run, bundle, packet=None, wf=None, progress=None)`` is the async
-adapter used by oc_view_run. It prepares host-readable inputs, captures a child
-socket below the owner's research answer AP, starts one registered quick seat
+adapter used by oc_view_run. It prepares host-readable inputs, captures its own
+socket in the caller's receipt Dock (gathererParent), starts one registered quick seat
 (default ``quick-grok47sub-high``; model and level come from that agent's file),
 and renders its file manifest through oc_pack. It never writes an
 account, publishes an answer, owns a cache, or decides whether research is due.
@@ -1311,8 +1312,8 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
                           target=None) -> dict:
     """Gather selected actual bodies for oc_view_run's existing render/write tail.
 
-    Only the gatherer child socket is captured here. Account cache, sealed
-    generation, answer-AP publication and terminal readiness belong to the caller.
+    Only the gatherer's own socket is captured here. Account cache, sealed
+    generation, publication and terminal readiness belong to the caller.
     A missing manifest after a stopped gatherer is a failure, never approval.
     Explicit resumeGatherer collects the same recorded seat and leaves all input
     files unchanged. A stale sessionId alone never implies a resume or a new run.

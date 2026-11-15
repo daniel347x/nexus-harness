@@ -586,27 +586,41 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner, --research only forcing the gathered route, and one resolved investigator, --standalone and --no-chinese (or OC_VIEW_NO_CHINESE) are passed through for the whole call, observe adding a company-facing program's rule; a waiting caller attaches no marker AP.,
+#   comment=The immediate summary owner returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner and one resolved investigator; --tools (the size's numbers) makes each question a tool question, its answering agent, helper agent and gatherer resolved once here (flag, environment twin, default) under the no-Chinese rule, its check and combiner models passed as given; --standalone and --no-chinese (or OC_VIEW_NO_CHINESE) are passed through for the whole call, observe adding a company-facing program's rule; a waiting caller attaches no marker AP.,
 # ]
-def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, research=False,
-                   refresh=False, json_mode=False, research_agent=None, wait=False, standalone=False,
-                   no_chinese=False) -> dict:
+def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
+                   json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
+                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
-    small follow-up selector call is the one exception: oc_view_run.follow_up)."""
+    small follow-up selector call is the one exception: oc_view_run.follow_up).
+
+    `tools` (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) asks each row's question in tool mode
+    ([ap:GMOCN3] §2.1, §10): the gatherer defaults to its tool-mode agent, and the answering agent
+    (oc_view_answer.answer_agent_choice) and the helper agent (helper_agent_choice) are resolved once here, flag
+    before environment twin before default, no-Chinese aware; `check_model` and `combiner_model` (MODEL:EFFORT,
+    validated by the caller) ride on the run as given. Without `tools` every call is the sealed boom's, unchanged."""
     from oc_view_run import observe
-    from oc_view_research import no_chinese_requested, research_agent_choice
+    from oc_view_research import helper_agent_choice, no_chinese_requested, research_agent_choice
     model, effort = model_choice(model)
-    # Any build over the budget may need the investigator, so it is resolved once here.
     no_chinese = no_chinese_requested(no_chinese)
-    agent = research_agent_choice(research_agent, no_chinese=no_chinese)
+    extra = {}
+    if tools:
+        from oc_view_answer import answer_agent_choice
+        from oc_view_cache import tool_numbers
+        extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(None if tools is True else tools),
+                 "answer_agent": answer_agent_choice(answer_agent, no_chinese=no_chinese),
+                 "helper_agent": helper_agent_choice(helper_agent, no_chinese=no_chinese),
+                 "check_model": check_model, "combiner_model": combiner_model}
+    # Any build over the budget, and every tool build, may need the investigator, so it is resolved once here.
+    agent = research_agent_choice(research_agent, no_chinese=no_chinese, tools=bool(extra))
     out = {}
     for row in rows:
         try:
             # A caller that waits in this call polls the local receipt: no marker AP.
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
-                                      mode="research" if research else "summary", refresh=refresh,
+                                      mode="tools" if extra else "summary", refresh=refresh,
                                       json_mode=json_mode or wait, research_agent=agent, standalone=standalone,
-                                      no_chinese=no_chinese)
+                                      no_chinese=no_chinese, **extra)
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

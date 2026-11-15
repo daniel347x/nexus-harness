@@ -114,7 +114,7 @@ def test_writer_failure_is_explicit_not_a_core_failure(monkeypatch):
 def test_wire_additions_keep_original_types_and_actual_fallback_clocks():
     result = {"status": "ready", "text": "Earlier base\n\nLive messages", "at": 100, "cached": True,
               "model": "original-writer", "effort": "medium", "seconds": 2, "usage": {}, "error": None,
-              "mode": "research", "cache": {"displayed": {"mode": "summary", "hint": None}, "focusMatched": False,
+              "mode": "summary", "cache": {"displayed": {"mode": "summary", "hint": None}, "focusMatched": False,
                  "watermark": {"conductor": 2, "report": "[ap:REPORT]", "modifiedAt": 90}, "lastFullAt": 100, "gatheringAt": 80},
               "live": {"asOf": 200, "since": 140, "text": "Live messages", "messages": [{"at": 199, "text": "Newest"}]},
               "update": {"runId": "a" * 32, "mode": "summary", "state": "summarizing", "kind": "delta", "startedAt": 190,

@@ -474,9 +474,6 @@ def test_over_budget_due_update_is_a_gathered_delta_on_a_fresh_base():
     plan = vc.plan_build({"kind": "delta"}, estimated=vc.BUDGET_TOKENS + 1, base=base(), configuration=CONFIG,
                          changes_estimated=40_000, now=NOW)
     assert (plan["route"], plan["kind"]) == ("gathered", "delta")
-    forced = vc.plan_build({"kind": "focus"}, estimated=5_000, base=base(), configuration=CONFIG, forced=True,
-                           changes_estimated=1_000, now=NOW)
-    assert (forced["route"], forced["kind"]) == ("gathered", "delta") and "--research" in forced["reason"]
 
 
 @pytest.mark.parametrize("why,kwargs", [
@@ -651,14 +648,13 @@ def test_plan_build_without_a_budget_is_today_s_plan_byte_for_byte():
          '{"kind": "full", "route": "gathered", "reason": "The packet is over the budget; the gatherer selects the '
          'evidence. There is no base account to build on; this is a full build.", "overBudget": true, '
          '"estimatedTokens": 900000, "changesEstimatedTokens": null}'),
-        (dict(action={"kind": "focus"}, estimated=5_000, base={}, changes_estimated=None, forced=True),
-         '{"kind": "full", "route": "gathered", "reason": "--research digs with the gatherer. There is no base account '
-         'to build on; this is a full build.", "overBudget": true, "estimatedTokens": 5000, "changesEstimatedTokens": null}'),
     ]
     for params, expected in cases:
         action = params.pop("action")
         assert json.dumps(vc.plan_build(action, configuration=CONFIG, now=NOW, **params)) == expected
         assert json.dumps(vc.plan_build(action, configuration=CONFIG, now=NOW, budget=None, **params)) == expected
+    with pytest.raises(TypeError):  # --research's forced gather is gone with it ([ap:GMOCN3] §12)
+        vc.plan_build({"kind": "focus"}, estimated=5_000, base={}, configuration=CONFIG, now=NOW, forced=True)
 
 
 def test_access_to_program_b_globally_cleans_abandoned_a_and_protects_fallback(cache):
