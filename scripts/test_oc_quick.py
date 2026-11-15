@@ -209,7 +209,7 @@ class LaunchOrder(unittest.TestCase):
             job = Path(tmp) / "job.md"
             job.write_text("## Task\nthree rows instead of two\n", encoding="utf-8")
             argv = ["oc_quick.py", "--parent", "[ap:DOCK01]", "--title", title, "--job", str(job), "--route", route,
-                    "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", ""] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
+                    "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", "", "--row", "RESEARCH.measure"] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
             with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes"), \
                  patch.object(oc_quick, "check", check), patch.object(oc_quick, "create_home", create_home), \
                  patch.object(oc_quick, "write_root", write_root), \
@@ -373,7 +373,7 @@ class ProjectMaps(unittest.TestCase):
 
     def quick(self, flags, *, dry=True, route="scouted"):
         argv = ["oc_quick.py", "--parent", "[ap:PARENT]", "--title", "maps", "--job", str(self.job),
-                "--route", route, "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", ""] + list(flags)
+                "--route", route, "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", "", "--row", "RESEARCH.measure"] + list(flags)
         if dry:
             argv.append("--dry-run")
         if route == "fork":
@@ -437,10 +437,13 @@ class ProjectMaps(unittest.TestCase):
         _, write, fork = self.quick(["--map", self.A, self.B, "aaaaaaaa"], dry=False, route="fork")
         self.assertEqual(fork.call_args.kwargs["map_handles"], [self.A, self.B])
         self.assertEqual(oc_common.quick_policy(write.call_args.args[1])[0]["maps"], [self.A, self.B])
+        # The job's --row stamps the first worker and is recorded as policy.row for the Conductor's later starts.
+        self.assertEqual(fork.call_args.kwargs["row"], "RESEARCH.measure")
+        self.assertEqual(oc_common.quick_policy(write.call_args.args[1])[0]["row"], "RESEARCH.measure")
 
     def seat(self, flags, *, program=None):
         argv = ["oc_seat.py", "quick", "--fork-from", "ses_mgr", "--before", "msg_boundary",
-                "--socket", "[ap:JOB001]", "--no-wait"] + list(flags)
+                "--socket", "[ap:JOB001]", "--no-wait", "--row", "IMPL.primary"] + list(flags)
         if program:
             argv += ["--program", program]
         with patch.object(sys, "argv", argv), patch.object(oc_seat, "refuse_claude_fork"), \
@@ -710,7 +713,7 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
     job = tmp_path / 'job.md'
     job.write_text('## Task\nnew program\n')
     argv = ['oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'birth', '--job', str(job),
-            '--route', route, '--authority', AUTH, '--purpose', 'Why Dan wants it.', '--board', '[ap:IGNORED]', '--no-map']
+            '--route', route, '--authority', AUTH, '--purpose', 'Why Dan wants it.', '--board', '[ap:IGNORED]', '--no-map', '--row', 'IMPL.primary']
     if route == 'fork':
         argv += ['--fork-from', 'ses_mgr']
     if mode == 'dry':
@@ -804,12 +807,31 @@ def test_bad_purpose_or_owed_refused_before_any_launch_write(tmp_path, monkeypat
     job = tmp_path / 'job.md'
     job.write_text('Do it')
     monkeypatch.setattr(sys, 'argv', ['oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'test',
-                                    '--job', str(job), '--route', 'fresh', '--authority', AUTH, *flags])
+                                    '--job', str(job), '--route', 'fresh', '--authority', AUTH, '--row', 'IMPL.primary', *flags])
     with patch.object(oc_quick, 'check') as check, patch.object(oc_quick, 'check_runtimes') as runtimes:
         with pytest.raises(SystemExit):
             oc_quick.main()
         check.assert_not_called()
         runtimes.assert_not_called()
+
+
+@pytest.mark.parametrize('route', ['fresh', 'scouted'])
+@pytest.mark.parametrize('row,why', [(None, '--row is required here (`oc.sh quick`'),
+                                     ('NOT.a_row', "--row 'NOT.a_row' refused: it is not a codebook row"),
+                                     ('UNCLEAR', "--row 'UNCLEAR' refused: a reader-only row")])
+def test_a_missing_or_unknown_row_is_refused_before_any_read_or_write(tmp_path, monkeypatch, route, row, why):
+    job = tmp_path / 'job.md'
+    job.write_text('Do it')
+    monkeypatch.setattr(sys, 'argv', ['oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'test', '--job', str(job),
+                                      '--route', route, '--authority', AUTH, '--purpose', 'Why Dan wants it.',
+                                      *(['--row', row] if row else [])])
+    with patch.object(oc_quick, 'check') as check, patch.object(oc_quick, 'check_runtimes') as runtimes:
+        with pytest.raises(SystemExit) as refused:
+            oc_quick.main()
+        check.assert_not_called()
+        runtimes.assert_not_called()
+    assert why in str(refused.value) and 'Nothing written.' in str(refused.value)
+    assert '\n  RESEARCH.measure ' in str(refused.value)        # every option, by family
 
 
 def test_write_root_never_reads_or_edits_the_board(monkeypatch):

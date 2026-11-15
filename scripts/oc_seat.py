@@ -32,7 +32,10 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                             → direct native fork of a COMPLETED marked lead pre-pass:
                                                               full settled reading/tools; the NEW socket is its authority
   quick   --agent quick-… --socket "[ap:S]" [--program "[ap:PROG]"] [--parent-seat ses_…|cc-…] [--variant V] [--target F]
-          [--map HANDLE ... | --no-map] [--title T] [--no-wait] [--timeout 540]
+          [--map HANDLE ... | --no-map] [--row CODE] [--title T] [--no-wait] [--timeout 540]
+                                                           (--row, every code: oc.sh stamp --rows; required, as on
+                                                             --fork-from and --fork-self, with no --program, --parent-seat
+                                                             or --helper; an unknown code is refused on every command)
                                                            → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt.
@@ -62,7 +65,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                               and --map names every Project Map the fork cross-checks,
                                                               else the program's maps (--no-map omits them)
   quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M[#V]]
-          [--allow-high-context] --title T [--max 3000]
+          [--allow-high-context] --row CODE --title T [--max 3000]
                                                            → a Manager on either runtime forks ITSELF with ONE background call:
                                                              no socket, no job text; its job is the conversation and its
                                                              result a local AP named first in its final message.
@@ -201,7 +204,7 @@ another Claude model, Opus → Fable 5.2 say, through the same native fork, the 
 the cache is per model, so its first call writes the whole conversation again, said in one line at launch.
 The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own
 host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
-  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --title T`, in the Manager's background
+  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--model anthropic/M] --row CODE --title T`, in the Manager's background
                 (Bash run_in_background: true, timeout: 3600000). No socket or job text: the fork's job is what was
                 asked just before the call, as the conversation states it. The title is a few plain words, its own for
                 each fork, with no $, backticks or backslashes; it names the fork in the sidebar and is the proof's
@@ -226,8 +229,8 @@ not hold (a manager-quick or native subagent), a Manager past MANAGER_FORK_ROOM 
 --allow-high-context forks anyway with one ⚠️ line naming the context), MAX_LIVE_MANAGER_FORKS
 live forks already or a call that already made a fork (both counted inside the seat start lock, including a newly
 launched fork whose first message is still being sent), --socket (there is no socket form), --no-wait, --timeout,
---force or seat flags, a --model that is not anthropic/* (or any --model on an OpenCode Manager), a missing title, or
---doorbell launch|program without --forklift; then the quota guard and seat
+--force or seat flags, a --model that is not anthropic/* (or any --model on an OpenCode Manager), a missing title, a
+missing or unknown --row (the options printed), or --doorbell launch|program without --forklift; then the quota guard and seat
 cap. Fall back to a fresh quick worker with context in its socket, or launch the program yourself. Title
 `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's `Manager-Session-NNN ▸ 🚜 forklift · T`); labels kind fork,
 quick, forked_from, fork_source manager, fork_point call, manager_session, fork_call (its Bash tool_use id), fork_mode
@@ -705,7 +708,8 @@ def socket_title(socket: str, title: str | None, *, agent: str | None, program_w
 def title_role(name: str, note: str) -> str | None:
     """Own top-level dispatch only, never a nested prompt_for's role or arbitrary prompt prose.
 
-    Quick prompts need no dispatch: session_role is a display-only header. Legacy socket-name
+    Quick prompts need no dispatch: their session_role line gives the title's role and, through oc_stamp.ROLE_ROWS,
+    the launch stamp's row (launch_stamp_for). Legacy socket-name
     grammars are a fallback, not a claim that the worker's model or task words establish its role.
     Markers are the role identifier with underscores replaced by spaces, so there is no second roster.
     """
@@ -911,9 +915,18 @@ def claude_parent(handle: str) -> tuple[str, dict]:
 
 # ------------------------------------------------------------------------------------ the launch stamp
 
-ROW_HELP = ("the codebook row this session fills (FAMILY or FAMILY.sub, e.g. ANALYST.test_runner, MEASURE_HELPER; "
-            "oc_stamp.ROWS), stamped as its launch row over the launcher's default; an unknown code is stamped as "
-            "given with one ⚠️ line")
+ROW_HELP = ("the codebook row this session fills (FAMILY or FAMILY.sub, e.g. IMPL.primary, RESEARCH.measure; every "
+            "code: oc.sh stamp --rows), stamped as its launch row over the launcher's default; an unknown or "
+            "reader-only code is refused with the options, before anything starts")
+
+
+def checked_row(row, *, required: bool = False, where: str = "", nothing: str = "Nothing started.") -> str | None:
+    """A launcher's --row through oc_stamp.row_refusal, before anything is created: the canonical code (None for no
+    row), or SystemExit with the refusal and every option. `required` on the Manager's launch forms only."""
+    code, refusal = oc_stamp.row_refusal(row, required=required, where=where, nothing=nothing)
+    if refusal:
+        raise SystemExit(refusal)
+    return code
 
 _HELPER_ROWS: dict[str, str] = {}
 """quick_parent's reading of each parent seat → its helpers' row (helper_row: HELPER.<the parent's t3 row name>, else
@@ -1397,12 +1410,13 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; every launch-stamp key written over the base's copied metadata (oc_seat.fork; --row, else for a helper HELPER.<its --parent-seat's t3 row name> from the read that resolves the parent (helper_row), else HELPER.seat, else the socket's role); announce id then switch before one new-socket authority message.,
+#   comment=`oc_seat fork`: an unknown --row refused first (checked_row); cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; every launch-stamp key written over the base's copied metadata (oc_seat.fork; --row, else for a helper HELPER.<its --parent-seat's t3 row name> from the read that resolves the parent (helper_row), else HELPER.seat, else the socket's role); announce id then switch before one new-socket authority message.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
     A native unspecified level stays unspecified in metadata and announcements, never re-resolved from a cast file.
     """
+    a.row = checked_row(getattr(a, "row", None))
     if oc_backend.is_claude_handle(a.base):
         return fork_claude(a)
     if getattr(a, "model", None):
@@ -2259,7 +2273,7 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
+#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. A forklift's `oc.sh quick` line carries the job's --row. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -2395,7 +2409,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "and, for a full program, its one Board-row insert, plus the clause's one recorded relay of this request. Residue, curation, "
         "other steering and the rest of the Board stay the primary Manager's. If the route calls for a launch, "
         "launch exactly that program, once, in the foreground: "
-        "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number› --purpose \"…\"` (Bash `timeout` 300000), or, for a full program, "
+        "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number› --row ‹CODE› --purpose \"…\"` (Bash `timeout` "
+        "300000; --row is the job's codebook row, e.g. RESEARCH.measure or IMPL.primary, every code: `oc.sh stamp "
+        "--rows`), or, for a full program, "
         "its seed under that Dock, "
         "`oc.sh preflight`, then `oc.sh launch … --seeded --purpose \"…\"`. A good Purpose says for Dan what the program "
         "is for, why he wants it, his words where they carry it and what he said he would do with the result: one paragraph, two at most. "
@@ -2960,7 +2976,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). --row (every route) overrides the launch stamp's row. start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context/model (model: a Claude Manager only). No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). --row (every route) overrides the launch stamp's row and is checked before anything starts (checked_row): an unknown or reader-only code is refused everywhere, a missing one on the Manager's forms (--fork-self with or without --forklift; a fresh or --fork-from start with no --program, --parent-seat or --helper), every option printed. start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -3014,6 +3030,9 @@ def cmd_quick(a) -> int:
         if not (title or "").strip():
             raise SystemExit("❌ --fork-self needs --title \"‹what›\" (a few plain words, its own for each fork). "
                              "Nothing started.")
+        row = checked_row(row, required=True, where=(
+            "`oc.sh seat quick --fork-self --forklift`, a Manager's forklift: its own row is FORKLIFT.seed_launch"
+            if forklift else "`oc.sh seat quick --fork-self`, a Manager's quick fork worker"))
         fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant,
                                   allow_high_context=allow_high_context, model=model, row=row)
         max_s = FORK_WAIT_MAX if maximum is None else maximum
@@ -3037,6 +3056,9 @@ def cmd_quick(a) -> int:
         return fork_doorbell(fork.eid, max_s=max_s, caller=caller)
     if not fork_from and before:
         raise SystemExit("❌ --before belongs to the fork route (--fork-from)")
+    row = checked_row(row, required=not (program or parent_seat or helper), where=(
+        "`oc.sh seat quick --fork-from` with no --program, a Manager's fork worker" if fork_from else
+        "`oc.sh seat quick` with no --program, --parent-seat or --helper, a Manager-direct quick worker"))
     if fork_from:
         if parent_seat or helper:
             raise SystemExit("❌ --fork-from starts a fork worker, never a helper")
@@ -3269,9 +3291,10 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch, after one seal_warning line if the program is sealed now (never a refusal); then wait, or return with --no-wait and the one wake line (a top-level seat sends no completion notice: the caller's own background wait is its doorbell); independent author jobs fork the completed pre-pass.,
+#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch, after an unknown --row is refused (checked_row) and one seal_warning line if the program is sealed now (never a refusal); then wait, or return with --no-wait and the one wake line (a top-level seat sends no completion notice: the caller's own background wait is its doorbell); independent author jobs fork the completed pre-pass.,
 # ]
 def cmd_dispatch(a) -> int:
+    a.row = checked_row(getattr(a, "row", None))
     seal_warning(a.program)
     sid = start_dispatch(agent=a.agent, socket=a.socket, program=a.program, lead=a.lead, title=a.title, model=a.model,
                          variant=a.variant, target=a.target, force=a.force,
@@ -4040,12 +4063,13 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume`: same-session follow-up/context/busy behavior and native level reporting, never a cast-default guess; marked OpenCode pre-passes extend only with --extend (check-only read-only), retaining original socket/identity; warns once (never refuses) when the session's program is sealed now; cc keeps its native owner.,
+#   comment=`oc_seat resume`: an unknown --row (the follow-up's own row) refused first (checked_row, nothing sent); same-session follow-up/context/busy behavior and native level reporting, never a cast-default guess; marked OpenCode pre-passes extend only with --extend (check-only read-only), retaining original socket/identity; warns once (never refuses) when the session's program is sealed now; cc keeps its native owner.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner; --extend deliberately adds background in place and reports the native level,
     including an unspecified native default, rather than rereading a cast file.
     """
+    a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
     if oc_backend.is_claude_handle(a.sid):
         return cmd_resume_claude(a)
     if getattr(a, "model", None):
@@ -4291,7 +4315,8 @@ def main() -> int:
     q.add_argument("--title"); q.add_argument("--no-wait", action="store_true")
     q.add_argument("--timeout", type=int, help="how long to wait for the session (default 540)")
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
-    q.add_argument("--row", help=ROW_HELP)
+    q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
+                   "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
     q.set_defaults(fn=cmd_quick)
     d = sub.add_parser("dispatch", help="FRESH SEATS: start a program worker (or, with --lead, a lead seat with no seat "
                        "base) as a top-level session of its own for a CAST agent on a socket, and send it the one worker "

@@ -85,7 +85,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# first the Manager writes the socket: an Anchor Point whose note is the prompt',
-              'oc.sh seat quick --agent quick-… --socket "[ap:JOB]" --title "‹what›" --no-wait',
+              'oc.sh seat quick --agent quick-… --socket "[ap:JOB]" --row CODE --title "‹what›" --no-wait',
               '# then, in the background, the wait that rings when the worker stops',
               'oc.sh seat wait ‹id› --max 3000',
             ],
@@ -149,7 +149,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# one call, in the background: the call itself is the doorbell',
-              'oc.sh seat quick --fork-self --title "‹what›"',
+              'oc.sh seat quick --fork-self --row CODE --title "‹what›"',
             ],
             fields: [
               ['The prompt goes in', 'No socket and no job text. The job is what was asked just before the call, and `--title` names it. The script finds its own call in the Manager\'s conversation and sends the copy one fixed first message (`You are a FORK …`).'],
@@ -187,7 +187,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# one call, in the background: the call itself is the doorbell',
-              'oc.sh seat quick --fork-self --forklift --title "‹what›"',
+              'oc.sh seat quick --fork-self --forklift --row FORKLIFT.seed_launch --title "‹what›"',
               '# to be woken by the quick program instead of by the launch, add:  --doorbell program',
             ],
             fields: [
@@ -222,7 +222,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# usually run for you by a forklift; the Manager can run it too, in the background',
-              'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route fresh|scouted|fork --authority "…" --purpose "…"',
+              'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route fresh|scouted|fork --row CODE --authority "…" --purpose "…"',
               '# the doorbell is a wait on the Conductor, not on the worker',
               'oc.sh seat wait ‹Conductor id› --max 3000',
             ],
@@ -547,7 +547,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# the Manager, on "fork boom", in the background:',
-              'oc.sh seat quick --fork-self --title "Boom · ‹what›"',
+              'oc.sh seat quick --fork-self --row MGR_TOOL.boom --title "Boom · ‹what›"',
             ],
             fields: [
               ['The prompt goes in', 'No socket. The fork passes your question to the boom on stdin and waits for the answer in its own foreground.'],

@@ -2,7 +2,8 @@
 """oc_stamp.py — the launch stamp and the send stamp: what a session is for and what woke it, written at the source.
 
 The shared contract of the launch-stamp program ([ap:CLOD2S]): the launchers and senders write these values (Piece A),
-the usage ledger and History read them back (Piece B). Pure: standard library only, no I/O, never raises on bad input.
+the usage ledger and History read them back (Piece B). Pure: standard library only, no I/O, never raises on bad input
+(`oc.sh stamp --rows`, main, is the one printer).
 
   · The LAUNCH STAMP is seven flat keys (LAUNCH_KEYS) in a Claude seat's launch `labels` and in an OpenCode session's
     `metadata`: `stamp_v` (1), `row` (the codebook row · sub-row code the launcher intends, ROWS), `row_by` (`default` ·
@@ -11,8 +12,12 @@ the usage ledger and History read them back (Piece B). Pure: standard library on
     `metadata.stamp` on the prompt. `kind` is one of KINDS; `sender` is the caller's session id (or `terminal`, `host`,
     a script's name), `sender_kind` one of SENDER_KINDS.
 
+ROWS is the one list of row codes: the scripts validate `--row` against it, the usage ledger normalizes read rows to
+it, and every other place that needs the codes points here (`oc.sh stamp --rows`, or `beacon.snippet ROWS`).
+
 Warn, never refuse: a writer returns its stamp with a list of warnings (an unknown row, kind or launcher is kept as
 given; a handle that is not an AP is kept as given); the caller prints at most one ⚠️ line and launches or sends anyway.
+The one exception is a launcher's own `--row`, refused before anything is created (row_refusal).
 """
 from __future__ import annotations
 
@@ -51,8 +56,9 @@ T3_ROW_NAMES: dict[str, str] = {
     "RECON_FALLBACK": "Reconnaissance",
 }
 
-# Codebook t3's row and sub-row codes (area 3 with the Manager's lock [ap:AU19N4] applied, plus t3 §1's rows that
-# area 3 lacks). FAMILY alone is the code a launcher stamps when it cannot know the sub-row.
+# The one list of row codes (code → label): codebook t3's rows and sub-rows (area 3 with the Manager's lock [ap:AU19N4]
+# applied, plus t3 §1's rows that area 3 lacks). FAMILY alone is the code a launcher stamps when it cannot know the
+# sub-row. Kept in families, each family's own code first: row_options prints it in this order.
 ROWS: dict[str, str] = {
     "FORKLIFT": "Forklift",
     "FORKLIFT.seed_launch": "seeds and launches a program",
@@ -262,6 +268,55 @@ def check_row(code):
     if known:
         return known, None
     return text, f"unknown row {text!r}"
+
+
+def row_options(*, reader_only: bool = False) -> str:
+    """ROWS for people, one code a line by family: each family's code and label, its sub-rows indented beneath it.
+    Reader-only rows are left out unless `reader_only` (then marked). The one rendering, for `oc.sh stamp --rows` and a
+    refusal's options."""
+    families: dict[str, list[str]] = {}
+    for code in ROWS:
+        if code in READER_ONLY_ROWS and not reader_only:
+            continue
+        families.setdefault(code.split(".", 1)[0], []).append(code)
+    width = max(len(code) for code in ROWS if " " not in code) + 4   # a helper's t3-name code runs past the column
+    lines = []
+    for codes in families.values():
+        for code in codes:
+            indent = "  " if "." in code else ""
+            label = ROWS[code] + ("  (reader-only: never passed)" if code in READER_ONLY_ROWS else "")
+            lines.append(f"{indent}{code:<{max(width - len(indent), len(code) + 2)}}{label}")
+    return "\n".join(lines)
+
+
+# Refusing, not warning. The Field Notes' headless rule is that an unknown value warns, never refuses, unless refusing
+# protects a property you can name; the property here is that every session the Manager starts carries a valid row,
+# which the usage telemetry needs. So a launcher refuses an unknown or reader-only --row wherever it takes one, and a
+# missing one on the Manager's own launch forms (`required`), before anything is created; elsewhere a missing row keeps
+# its default, as before.
+# @beacon[
+#   id=oc-stamp@row_refusal,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The one check of a launcher's --row: (the canonical code, None) when it may be stamped (case folded to a known code; none when not required); (None, the whole refusal) for an unknown or reader-only code, or a missing one where `required` (the Manager's launch forms): what was passed, why it is refused and every option by family (row_options). The caller prints it and starts nothing.,
+# ]
+def row_refusal(row, *, required: bool = False, where: str = "",
+                nothing: str = "Nothing started.") -> tuple[str | None, str | None]:
+    """(code, None) to stamp, or (None, message) to refuse with. `where` names the launch form in a missing-row refusal;
+    `nothing` is the caller's own ending (`Nothing started.`, `Nothing written.`, `Nothing sent.`)."""
+    code, why = check_row(row)
+    if why:
+        reason = f"--row {row!r} refused: it is not a codebook row (oc_stamp.ROWS)."
+    elif code in READER_ONLY_ROWS:
+        reason = f"--row {code!r} refused: a reader-only row, the readers' own label, never stamped at a launch."
+    elif code is None and required:
+        reason = (f"--row is required here{f' ({where})' if where else ''}: every session the Manager starts carries "
+                  "a valid codebook row, which the usage telemetry needs.")
+    else:
+        return code, None
+    return None, (f"❌ {reason} {nothing}\n   Pass --row CODE, the row of this session's own work (FAMILY, or "
+                  "FAMILY.sub when you know it). The options, by family (also `oc.sh stamp --rows`):\n"
+                  + row_options())
 
 
 def check_kind(kind):
@@ -564,3 +619,28 @@ def warning_line(warnings, what: str = "stamp") -> str | None:
     if not warnings:
         return None
     return f"⚠️  {what}: " + "; ".join(str(w) for w in warnings) + " (stamped as given)"
+
+
+# @beacon[
+#   id=oc-stamp@main,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc.sh stamp --rows`: prints ROWS, the one list of row codes, by family with each code's label (row_options; reader-only rows marked), so the codes are read without opening this file.,
+# ]
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="oc.sh stamp", description="The launch stamp's vocabulary. --rows prints every "
+                                 "codebook row a session can be stamped with (oc_stamp.ROWS, the one list): pass one "
+                                 "as --row CODE on oc.sh quick and oc.sh seat quick | dispatch | fork | resume.")
+    ap.add_argument("--rows", action="store_true", help="every row code by family, with its label")
+    args = ap.parse_args(argv)
+    if not args.rows:
+        ap.print_help()
+        return 2
+    print("Codebook rows (oc_stamp.ROWS): pass one as --row CODE. FAMILY alone when the sub-row is not known.\n")
+    print(row_options(reader_only=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

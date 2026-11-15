@@ -239,7 +239,9 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
     if forklift:
         card_changes = (
             ('and its one Board-row insert, plus', 'and, for a full program, its one Board-row insert, plus'),
-            ('--session ‹its number›` (Bash', '--session ‹its number› --purpose "…"` (Bash'),
+            ('--session ‹its number›` (Bash', '--session ‹its number› --row ‹CODE› --purpose "…"` (Bash'),
+            ('`timeout` 300000), or, for a full program', "`timeout` 300000; --row is the job's codebook row, e.g. "
+             'RESEARCH.measure or IMPL.primary, every code: `oc.sh stamp --rows`), or, for a full program'),
             ('`oc.sh launch … --seeded`. Skip', '`oc.sh launch … --seeded --purpose "…"`. A good Purpose says for Dan what the program '
              'is for, why he wants it, his words where they carry it and what he said he would do with the result: one paragraph, two at most. '
              'Write that paragraph once into `--purpose` and repeat it in your final message immediately after the fixed '
@@ -1131,8 +1133,9 @@ NO_SOCKET_FORM = ('❌ --fork-self has no socket form: the fork is this conversa
                   'a fresh Manager Session has the new one. Nothing started.')
 
 
-def quick_argv(*extra, title=TITLE):
-    return ["oc_seat.py", "quick", "--fork-self", *([] if title is None else ["--title", title]), *extra]
+def quick_argv(*extra, title=TITLE, row="IMPL.primary"):
+    return ["oc_seat.py", "quick", "--fork-self", *([] if title is None else ["--title", title]),
+            *([] if row is None else ["--row", row]), *extra]
 
 
 def test_fork_self_takes_no_id_and_no_seat_flags(monkeypatch):

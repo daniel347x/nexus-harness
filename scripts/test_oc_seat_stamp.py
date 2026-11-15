@@ -124,8 +124,13 @@ def test_row_overrides_every_default_and_an_unknown_code_warns_once(runtime, cap
     assert (written["row"], written["row_by"]) == ("ANALYST.test_runner", "override")
     capsys.readouterr()
     runtime["stamps"].clear()
+    if path == "fork":   # a command refuses an unknown --row before anything starts (checked_row); a starter warns
+        with pytest.raises(SystemExit) as refused:
+            start_path(runtime, path, row="NOT.a_row")
+        assert "--row 'NOT.a_row' refused" in str(refused.value) and not runtime["stamps"]
+        return
     _, written = start_path(runtime, path, row="NOT.a_row")
-    assert (written["row"], written["row_by"]) == ("NOT.a_row", "override")      # stamped as given, never refused
+    assert (written["row"], written["row_by"]) == ("NOT.a_row", "override")      # a starter stamps it as given
     warned = [line for line in capsys.readouterr().out.splitlines() if "⚠️" in line]
     assert len(warned) == 1 and "unknown row 'NOT.a_row'" in warned[0]
 
@@ -392,3 +397,92 @@ def test_the_conductor_stamp(flags, launcher, monkeypatch, capsys):
     assert oc_stamp.read_launch_stamp(labels)["row"] == "CONDUCTOR" and "socket" not in labels
     assert len(labels) <= 32
     assert "⚠️" not in capsys.readouterr().out
+
+
+# ---- --row checked at the command line (checked_row): an unknown or reader-only code is refused on every command, a
+# missing one on the Manager's own launch forms, before anything starts; program seats and helpers keep their default.
+
+@pytest.fixture
+def quick_cli(monkeypatch):
+    """cmd_quick with every starter recorded and nothing reached: (run(**flags) → exit, the starts it made)."""
+    calls = []
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **k: calls.append(("start_quick", k)) or "ses_x")
+    monkeypatch.setattr(oc_seat, "start_quick_fork", lambda **k: calls.append(("start_quick_fork", k)) or "ses_x")
+    monkeypatch.setattr(oc_seat, "start_manager_fork", lambda **k: calls.append(("start_manager_fork", k))
+                        or SimpleNamespace(eid="cc-x", background=False))
+    monkeypatch.setattr(oc_seat, "refuse_claude_fork", lambda s: None)
+    monkeypatch.setattr(oc_seat, "resolve_sid", lambda s: s)
+    monkeypatch.setattr(oc_seat, "oc_status", lambda: (True, {}))
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda s: [])
+    monkeypatch.setattr(oc_seat, "fork_before", lambda msgs, before, live: "msg_b")
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda p: None)
+    monkeypatch.setattr(oc_seat, "no_doorbell", lambda sid: 0)
+    monkeypatch.setattr(oc_seat.oc_doorbell, "seat_wake_line", lambda *a, **k: "")
+
+    def run(**flags):
+        return oc_seat.cmd_quick(SimpleNamespace(**{"agent": "quick-opus55-high", "socket": "[ap:JOB001]",
+                                                    "no_map": True, "no_wait": True, **flags}))
+    return run, calls
+
+
+FORK_SELF = {"fork_self": True, "title": "x", "socket": None, "agent": None, "no_map": False, "no_wait": False}
+MANAGER_FORMS = [  # (flags, the starter, the refusal's wording of the form)
+    (FORK_SELF, "start_manager_fork", "`oc.sh seat quick --fork-self`, a Manager's quick fork worker"),
+    ({**FORK_SELF, "forklift": True}, "start_manager_fork", "a Manager's forklift: its own row is FORKLIFT.seed_launch"),
+    ({}, "start_quick", "with no --program, --parent-seat or --helper, a Manager-direct quick worker"),
+    ({"fork_from": "ses_mgr", "agent": None}, "start_quick_fork", "`oc.sh seat quick --fork-from` with no --program"),
+]
+
+
+@pytest.mark.parametrize("flags,starter,where", MANAGER_FORMS)
+def test_a_manager_launch_form_refuses_a_missing_row_before_anything_starts(quick_cli, flags, starter, where):
+    run, calls = quick_cli
+    with pytest.raises(SystemExit) as refused:
+        run(**flags)
+    text = str(refused.value)
+    assert text.startswith("❌ --row is required here") and where in text and "Nothing started." in text
+    assert "\n  IMPL.primary " in text and "\n  RESEARCH.measure " in text and "UNCLEAR" not in text   # the options
+    assert calls == []
+
+
+@pytest.mark.parametrize("flags,starter,where", MANAGER_FORMS)
+def test_a_manager_launch_form_with_a_row_starts_with_its_canonical_code(quick_cli, flags, starter, where):
+    run, calls = quick_cli
+    assert run(**flags, row="research.measure") == 0
+    assert [(name, k["row"]) for name, k in calls] == [(starter, "RESEARCH.measure")]
+
+
+@pytest.mark.parametrize("flags", [{"program": "[ap:PROG]"}, {"parent_seat": "ses_lead"}, {"helper": True},
+                                   {"fork_from": "ses_mgr", "agent": None, "program": "[ap:PROG]"}])
+def test_a_program_seat_or_a_helper_without_a_row_starts_as_before(quick_cli, flags):
+    run, calls = quick_cli
+    assert run(**flags) == 0 and len(calls) == 1 and calls[0][1]["row"] is None
+
+
+@pytest.mark.parametrize("flags", [{"program": "[ap:PROG]"}, {"helper": True}, FORK_SELF])
+@pytest.mark.parametrize("row,why", [("NOT.a_row", "--row 'NOT.a_row' refused: it is not a codebook row"),
+                                     ("UNCLEAR", "--row 'UNCLEAR' refused: a reader-only row")])
+def test_an_unknown_or_reader_only_row_is_refused_on_every_quick_form(quick_cli, flags, row, why):
+    run, calls = quick_cli
+    with pytest.raises(SystemExit) as refused:
+        run(**flags, row=row)
+    assert why in str(refused.value) and calls == []
+
+
+def test_dispatch_and_resume_refuse_only_an_unknown_row(monkeypatch):
+    started = []
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda p: started.append("seal"))
+    monkeypatch.setattr(oc_seat, "start_dispatch", lambda **k: started.append(k["row"]) or "ses_x")
+    monkeypatch.setattr(oc_seat, "no_doorbell", lambda sid: 0)
+    base = dict(agent="sol61-xhigh", socket="[ap:S]", program="[ap:PROG]", lead=False, title=None, model=None,
+                variant=None, target=None, force=False, no_wait=True)
+    with pytest.raises(SystemExit) as refused:
+        oc_seat.cmd_dispatch(SimpleNamespace(**base, row="NOT.a_row"))
+    assert "--row 'NOT.a_row' refused" in str(refused.value) and started == []
+    assert oc_seat.cmd_dispatch(SimpleNamespace(**base)) == 0 and started == ["seal", None]     # no row: as before
+    started.clear()
+    assert oc_seat.cmd_dispatch(SimpleNamespace(**base, row="impl.repair")) == 0 and started == ["seal", "IMPL.repair"]
+    monkeypatch.setattr(oc_seat, "resolve_sid", lambda s: pytest.fail("resume read the session before refusing"))
+    with pytest.raises(SystemExit) as refused:
+        oc_seat.cmd_resume(SimpleNamespace(sid="ses_x", socket="[ap:S]", row="UNCLEAR"))
+    assert "reader-only" in str(refused.value) and "Nothing sent." in str(refused.value)

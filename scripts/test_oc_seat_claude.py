@@ -259,7 +259,7 @@ def test_quota_and_cap_refuse_with_their_exit_codes_before_any_launch(host, monk
         run(oc_seat.start_quick, agent="quick-opus55-high", socket="[ap:NEW]")
     assert e.value.exit_code == oc_backend.EXIT_CAP
     monkeypatch.setattr(oc_seat.sys, "argv", ["oc_seat.py", "quick", "--agent", "quick-opus55-high", "--socket",
-                                              "[ap:NEW]", "--no-wait"])
+                                              "[ap:NEW]", "--no-wait", "--row", "IMPL.primary"])
     assert oc_seat.main() == oc_backend.EXIT_CAP
     assert "launch" not in [m for m, _ in host.calls]
 

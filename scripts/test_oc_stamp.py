@@ -109,6 +109,49 @@ def test_ap_handle(value, expected):
     assert S.ap_handle(value) == expected
 
 
+def test_row_options_lists_every_launch_code_once_by_family():
+    lines = S.row_options().splitlines()
+    listed = [code for code in S.ROWS if code not in S.READER_ONLY_ROWS]
+    assert len(lines) == len(listed)
+    for line, code in zip(lines, listed):   # ROWS order, one code a line, each sub-row indented under its family
+        assert line.strip().startswith(code + " ") and line.rstrip().endswith(S.ROWS[code])
+        assert line.startswith("  ") == ("." in code)
+    full = S.row_options(reader_only=True)
+    assert "UNCLEAR" in full and "reader-only: never passed" in full
+
+
+@pytest.mark.parametrize("row,required,code", [
+    ("IMPL.primary", True, "IMPL.primary"), ("impl.primary", False, "IMPL.primary"), ("research", True, "RESEARCH"),
+    ("HELPER.Conductor", True, "HELPER.Conductor"), (None, False, None), ("  ", False, None),
+])
+def test_row_refusal_passes_a_known_code_or_an_optional_missing_one(row, required, code):
+    assert S.row_refusal(row, required=required) == (code, None)
+
+
+@pytest.mark.parametrize("row,required,why", [
+    ("IMPL.nonsense", False, "--row 'IMPL.nonsense' refused: it is not a codebook row"),
+    ("UNCLEAR", False, "--row 'UNCLEAR' refused: a reader-only row"),
+    ("MANAGER.native_subagent", True, "a reader-only row"),
+    (None, True, "--row is required here (the form): every session the Manager starts carries a valid codebook row"),
+    ("", True, "--row is required here (the form)"),
+    (3, False, "--row 3 refused: it is not a codebook row"),
+])
+def test_row_refusal_says_what_was_passed_why_and_every_option(row, required, why):
+    code, message = S.row_refusal(row, required=required, where="the form", nothing="Nothing written.")
+    assert code is None and message.startswith("❌ ") and why in message
+    head, _, options = message.partition("`oc.sh stamp --rows`):\n")
+    assert "Nothing written." in head and "Pass --row CODE" in head
+    assert options == S.row_options()
+
+
+def test_oc_sh_stamp_rows_prints_the_one_list(capsys):
+    assert S.main(["--rows"]) == 0
+    out = capsys.readouterr().out
+    for code in S.ROWS:
+        assert code in out, code
+    assert S.main([]) == 2
+
+
 def test_check_row_and_kind():
     assert S.check_row("impl.primary") == ("IMPL.primary", None)
     assert S.check_row("CONDUCTOR") == ("CONDUCTOR", None)
