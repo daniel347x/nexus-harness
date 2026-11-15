@@ -26,10 +26,11 @@ kept as `opencode.json.bak-prev-sync`; the installer reports which files changed
 OpenCode 2 watches plugins and agent files: copying them activates them automatically, with no reload. Agent
 updates reach a running session at its next turn. `~/AGENTS.md` reaches new sessions; existing sessions retain
 instructions they already read. A change to **`opencode.json` alone** triggers one `POST /api/location/reload`,
-which activates configuration and rebuilds MCP connections without restarting or stopping running turns. It does
-**end every shell** of each rebuilt folder, at once or when that folder's last running step lets go of it: a
-foreground shell returns `Interaction cancelled because the location shut down`, and a background one ends with no
-notice at all ([below](#background-shells-across-reloads-and-restarts)). An
+which activates configuration and rebuilds MCP connections without restarting or stopping running turns. On
+OpenCode 2.3+, which runs local shells in its process daemon, it **ends no shell**: a background one keeps running
+and its completion notice arrives, and a foreground one finishes in its turn (`scripts/oc_warm_handoff_check.py
+--reload`, with `--foreground` for a busy turn). On 2.2.x it ended every shell of each rebuilt folder, a background
+one with no notice at all ([below](#background-shells-across-reloads-and-restarts)). An
 unchanged config causes no reload, even when other files changed. Immediately after a reload, a step can lack
 MCP tools until they reconnect; this is why plugin/agent-only changes never reload (an agent or plugin hot-load
 replaces only its own state and ends no shell).
@@ -61,7 +62,7 @@ exit, without a drain deadline or escalation. Only after it exits are service se
 published where `opencode service start` reads it (`~/.local/state/opencode/service.json.pty-handoff`, OpenCode's
 own client format; after the settings, because `opencode service set` deletes it), and `opencode service start`
 called. Native `opencode service restart` can escalate to SIGKILL after about five seconds and never hands off; the
-warm route deliberately does not call it. The default guarded restart below is unchanged.
+warm route deliberately does not call it. The default guarded restart below hands shells over the same way.
 
 OpenCode 2 resumes interrupted turns itself at managed-server boot, usually within seconds, with a restart notice
 and up to ten durable attempts per turn. **With the handoff, shells keep running** (OpenCode 2.3+, which runs local
@@ -75,7 +76,7 @@ says which path ran (`Warm path: PTY handoff.` or `Warm path: no PTY handoff (�
 whether the new server lists every handed background shell job (no job list shows a foreground call, though it is
 handed over too). The route is experimental upstream and may change without notice:
 `oc_upgrade.sh --check` flags a move (WR-03), and `scripts/oc_warm_handoff_check.py` proves the handoff on a
-throwaway service (`--fallback` for today's path). Resume is not an exactly-once guarantee for outside effects;
+throwaway service (`--guarded` for the guarded restart, `--fallback` for today's path). Resume is not an exactly-once guarantee for outside effects;
 agents inspect what happened before repeating work. A resumed step can lack MCP tools until they reconnect. The
 installed agent instructions tell it not to stop: make one short shell wait and look again on the next step.
 
@@ -227,17 +228,19 @@ there is no automatic rollback or work replay.
 ## Background shells across reloads and restarts
 
 OpenCode delivers a background shell's completion notice from inside its own process, so whatever ends that process
-or a folder's services ends the shell **and** the notice. A Conductor idle on `oc_seat wait`, an `oc.sh timer`, or a
-worker's background test run is then never woken (11-07 03:37 warm; 11-08 18:45, 19:55, 20:22 config reloads):
+without a handoff (or, on 2.2.x, a folder's services) ends the shell **and** the notice. A Conductor idle on
+`oc_seat wait`, an `oc.sh timer`, or a worker's background test run is then never woken (11-07 03:37 warm; 11-08
+18:45, 19:55, 20:22 config reloads):
 
-- **Config reload** (`--activate` with a changed `opencode.json`, or any other rebuild of a folder's services): the
-  shell is killed with the fiber that would notify; the job settles `cancelled` in OpenCode's live job list
-  (`GET /api/experimental/job`) while its durable row still reads `running`, and the owner hears nothing.
-- **Process restart** (the guarded restart, `oc.sh restart`, a crash, a reboot, or `--warm` and `oc_upgrade.sh`
-  when no PTY handoff ran): at boot OpenCode admits `Command cancelled because the server restarted` with
+- **Config reload, on 2.2.x** (`--activate` with a changed `opencode.json`, or any other rebuild of a folder's
+  services): the shell is killed with the fiber that would notify; the job settles `cancelled` in OpenCode's live job
+  list (`GET /api/experimental/job`) while its durable row still reads `running`, and the owner hears nothing. On
+  2.3+ a reload keeps the shell and its notice.
+- **Process restart** (a crash, a reboot, or any restart when no PTY handoff ran: the guarded restart,
+  `oc.sh restart`, `--warm`, `oc_upgrade.sh`): at boot OpenCode admits `Command cancelled because the server restarted` with
   `resume: false` (`session/execution/restart.ts`: "Restart notices must not revive idle owners"). It waits in the
   session's inbox (`session_inbox`) for a run that never comes; only sessions that were mid-turn are resumed. A
-  `--warm` that hands off keeps the shells, so their own notices arrive and the sweep finds nothing.
+  restart that hands off keeps the shells, so their own notices arrive and the sweep finds nothing.
 
 **The strand sweep** (`scripts/oc_strands.py`, `oc.sh strands`) finds both from those two records, whatever caused
 them, and sends each owner one labelled notice (`🔁 RESTART NOTICE from the harness's strand sweep … not Dan`)
@@ -278,11 +281,20 @@ The script:
    deletes a file. Why home: OpenCode reads `~/AGENTS.md` as a project instruction file for every session located in
    home (every conductor, seat, helper and worker), and never for a session outside it, such as the Manager's in
    `manager-sessions` on `/mnt/e`, whose prompt is the `manager` agent's body (`agents/agent/manager.md`).
-5. Checks the service settings (port 4096, hostname 127.0.0.1, `UV_PROJECT_ENVIRONMENT=.venv-wsl`).
-6. Restarts the payload proxy when a provider routes through it.
-7. Runs `opencode service restart`, then waits for a new server process and a connected Workflowy MCP.
+5. Restarts the payload proxy when a provider routes through it (first: its drain has no deadline, a handoff
+   ticket only 120 s).
+6. Asks the old service for a **PTY handoff**, as `--warm` does. With a ticket: SIGTERM to the old service and a wait
+   for its exit, then the service settings (port 4096, hostname 127.0.0.1, `UV_PROJECT_ENVIRONMENT=.venv-wsl`), the
+   ticket published, and `opencode service start`: every shell idle sessions still run (a Conductor's `oc_seat wait`,
+   a background test run) passes to the new server and keeps running, and its completion notice arrives as usual.
+   Without one (an older binary, no route, a refusal: the capability is checked, never the version), today's path:
+   the settings, then `opencode service restart`, which ends those shells. One line says which ran
+   (`Restart path: PTY handoff.` or `Restart path: no PTY handoff (‹why›)`); `oc.sh restart`'s pop-up shows it.
+7. Waits for a new server process and a connected Workflowy MCP; after a handoff, one line says whether the new
+   server lists every handed background shell job.
 8. Runs the strand sweep once: idle sessions are not "running", so step 3 does not wait for a Conductor idle on an
-   `oc_seat wait`, and the restart cancels that wait ([below](#background-shells-across-reloads-and-restarts)).
+   `oc_seat wait`; a restart without the handoff cancels that wait, and the sweep wakes the Conductor
+   ([below](#background-shells-across-reloads-and-restarts)).
 
 `--check` runs the isolated candidate check without installing or restarting the live service. The same foreign-plugin
 move-aside applies, so a check is not blocked by a plugin that is not ours.

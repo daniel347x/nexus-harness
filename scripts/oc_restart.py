@@ -11,6 +11,10 @@ until no session is running, runs restart_oc_server.sh once, and tells Dan with 
   oc.sh restart --warm             # detached SIGTERM-only replacement; workers keep running until it starts,
                                   # then interrupted turns resume. Only a running OpenCode Manager refuses.
 
+Both hand every running shell (an idle session's background test run or `oc_seat wait`, or a busy turn's command on
+--warm) to the new server where OpenCode offers its PTY handoff (2.3+), and the pop-up names the path that ran;
+without the handoff those shells end and the restart script's strand sweep wakes their idle owners.
+
 Run it as the LAST action of the turn. A detached job survives the restart (verified 161-a). Log: /tmp/opencode/oc_restart.log
 """
 from __future__ import annotations
@@ -38,7 +42,7 @@ def popup(title: str, text: str) -> None:
 #   id=oc-restart@worker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Detached restart caller: default retains the fleet-idle wait; warm calls the SIGTERM-only restart once after the caller can end its turn with no quiet poll or timeout and reports its outcome in the existing popup.,
+#   comment=Detached restart caller: default retains the fleet-idle wait, then runs the guarded restart; warm calls the SIGTERM-only restart once after the caller can end its turn with no quiet poll or timeout. Both restarts hand running shells to the new server where OpenCode offers the PTY handoff; the popup reports the outcome and the path line (handoff or not, and why).,
 # ]
 def worker(timeout: int, warm: bool = False) -> None:
     t0 = time.time()
@@ -60,7 +64,9 @@ def worker(timeout: int, warm: bool = False) -> None:
                        capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
     print(out, flush=True)
-    tail = "\n".join(out.splitlines()[-8:])
+    # Whether running shells were handed over: the path line sits above the READY tail, so it is shown first.
+    path = [line for line in out.splitlines() if line.startswith(("Restart path:", "Warm path:"))]
+    tail = "\n".join(path[-1:] + out.splitlines()[-8:])
     if r.returncode == 0 and "READY WITHOUT WORKFLOWY MCP" in out:
         popup("OpenCode restart: DONE, NO WORKFLOWY",
               f"OpenCode restarted and its agents can be reached, but Workflowy MCP is not connected (its daemon was "

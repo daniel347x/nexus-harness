@@ -350,34 +350,111 @@ class LifecycleTests(unittest.TestCase):
         self.restart_only['service_pid'].return_value = 123
         self.restart_only['oc_status'].side_effect = None
         self.restart_only['oc_status'].return_value = True, {'ses_busy': 'busy'}
+        stop = self.handoff_setup()
         with self.assertRaisesRegex(RuntimeError, r'1 session\(s\) running: ses_busy'):
             self.invoke()
+        self.handoff.assert_not_called()
+        stop.assert_not_called()
         self.probe.assert_called_once_with()
         self.reload.assert_not_called()
         self.run.assert_not_called()
         self.assertFalse((self.config / 'plugins').exists())
 
-    def test_default_restart_keeps_service_proxy_and_readiness_sequence(self):
-        order = []
+    def handoff_setup(self):
+        """Unit logic never asks the live service for a handoff: today's path unless a test says otherwise."""
+        self.handoff = self.stack.enter_context(
+            patch.object(s, 'request_pty_handoff', return_value=(None, 'scratch: no handoff route')))
+        self.publish = self.stack.enter_context(patch.object(s, 'publish_pty_handoff', return_value=None))
+        self.jobs = self.stack.enter_context(patch.object(s, 'running_shell_jobs', return_value={'sh_a'}))
+        self.report = self.stack.enter_context(patch.object(s, 'report_handoff'))
+        return self.stack.enter_context(patch.object(s, 'stop_service_warm', create=True))
+
+    def guarded_setup(self, order):
+        """The guarded (no-flag) restart on an idle service, every step appended to `order`."""
+        stop = self.handoff_setup()
         self.probe.side_effect = lambda: order.append('probe')
         self.restart_only['workflowy_gate'].side_effect = lambda cfg: order.append('daemon')
         self.restart_only['service_pid'].side_effect = [123, 456]
-        self.restart_only['oc_status'].side_effect = lambda: (True, {})
-        for name in ('ensure_service_settings', 'restart_proxy'):
-            self.restart_only[name].side_effect = lambda *args, name=name: order.append(name)
+        self.restart_only['oc_status'].side_effect = lambda: order.append('busy check') or (True, {})
+        self.restart_only['ensure_service_settings'].side_effect = lambda: order.append('settings')
+        self.restart_only['restart_proxy'].side_effect = lambda cfg: order.append('proxy')
+        self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (None, 'scratch: no handoff route')
+        self.jobs.side_effect = lambda: order.append('jobs') or {'sh_a', 'sh_b'}
+        stop.side_effect = lambda pid, label: order.append(('stop', label))
+        self.publish.side_effect = lambda rec: order.append(('publish', rec)) and None
+        self.report.side_effect = lambda before: order.append(('report', before))
+        self.strands.side_effect = lambda what: order.append(('sweep', what))
+        self.run.side_effect = lambda *a, **k: order.append(a[0][-1]) or Mock(returncode=0, stdout='ok', stderr='')
         installed = s.install_files
-        def install():
-            order.append('install')
-            return installed()
-        self.run.side_effect = lambda *args, **kwargs: (order.append('service') or Mock(returncode=0, stdout='ok', stderr=''))
-        with patch.object(s, 'install_files', side_effect=install), \
-                patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}), \
-                patch.object(s, 'oc_get', return_value=[{'name': 'workflowy', 'status': {'status': 'connected'}}]):
-            self.assertEqual(self.invoke(), 0)
-        self.assertEqual(order, ['daemon', 'probe', 'install', 'ensure_service_settings', 'restart_proxy', 'service'])
+        self.stack.enter_context(patch.object(s, 'install_files', side_effect=lambda: order.append('install') or installed()))
+        self.stack.enter_context(patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}))
+        self.stack.enter_context(patch.object(s, 'oc_get', return_value=[{'name': 'workflowy', 'status': {'status': 'connected'}}]))
+        return stop
+
+    def invoke_out(self, *args):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.invoke(*args), 0)
+        return out.getvalue()
+
+    def test_default_restart_without_a_handoff_keeps_todays_service_proxy_and_readiness_sequence(self):
+        order = []
+        stop = self.guarded_setup(order)
+        out = self.invoke_out()
+        self.assertEqual(order, ['daemon', 'probe', 'busy check', 'install', 'proxy', ('handoff', 123), 'settings',
+                                 'restart', ('sweep', 'restart')])
         self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'restart'])
+        stop.assert_not_called()
+        self.assertIn('Restart path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled', out)
+        self.assertNotIn('Warm', out)
         self.reload.assert_not_called()
-        self.strands.assert_called_once_with('restart')
+
+    def test_default_restart_hands_idle_sessions_shells_over_proxy_first_ticket_last(self):
+        order = []
+        self.guarded_setup(order)
+        record = {'source': {'pid': 123, 'url': 'http://scratch'}, 'handoff': {}, 'expiresAt': 1}
+        self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (record, 'PTY handoff prepared')
+        out = self.invoke_out()
+        # The busy refusal still comes first; the proxy restarts before the ticket exists (its drain has no deadline);
+        # our SIGTERM-only stop replaces `service restart`; the ticket is published after the settings, then start.
+        self.assertEqual(order, ['daemon', 'probe', 'busy check', 'install', 'proxy', ('handoff', 123), 'jobs',
+                                 ('stop', 'Restart'), 'settings', ('publish', record), 'start',
+                                 ('report', {'sh_a', 'sh_b'}), ('sweep', 'restart')])
+        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assertIn('Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs '
+                      '(2 background job(s) among them); they keep running.', out)
+        self.assertNotIn('Warm', out)
+
+    def test_default_restart_whose_ticket_cannot_be_published_starts_the_stopped_service_without_it(self):
+        order = []
+        stop = self.guarded_setup(order)
+        self.handoff.side_effect = lambda pid: (({'expiresAt': 1}, 'PTY handoff prepared'))
+        self.publish.side_effect = None
+        self.publish.return_value = 'the PTY handoff ticket expired before the start'
+        out = self.invoke_out()
+        stop.assert_called_once_with(123, 'Restart')
+        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.assertIn('Restart path: no PTY handoff (the PTY handoff ticket expired before the start)', out)
+        self.report.assert_not_called()
+
+    def test_default_restart_whose_proxy_restart_fails_never_asks_for_a_handoff_or_stops(self):
+        order = []
+        stop = self.guarded_setup(order)
+        self.restart_only['restart_proxy'].side_effect = RuntimeError('payload proxy restart failed')
+        with self.assertRaisesRegex(RuntimeError, 'payload proxy restart failed'):
+            self.invoke()
+        self.handoff.assert_not_called()
+        stop.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_default_restart_with_no_service_running_just_starts_it(self):
+        order = []
+        stop = self.guarded_setup(order)
+        self.restart_only['service_pid'].side_effect = [None, 456]
+        out = self.invoke_out()
+        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', 'settings', 'start', ('sweep', 'restart')])
+        stop.assert_not_called()
+        self.assertIn('Restart path: no service was running, so no shell to hand over.', out)
 
     def warm_setup(self, sessions):
         self.restart_only['workflowy_gate'].side_effect = lambda cfg: None
@@ -392,13 +469,7 @@ class LifecycleTests(unittest.TestCase):
             return [{'name': 'workflowy', 'status': {'status': 'connected'}}]
         self.stack.enter_context(patch.object(s, 'oc_get', side_effect=get))
         self.stack.enter_context(patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}))
-        # Unit logic never asks the live service for a handoff: today's path unless a test says otherwise.
-        self.handoff = self.stack.enter_context(
-            patch.object(s, 'request_pty_handoff', return_value=(None, 'scratch: no handoff route')))
-        self.publish = self.stack.enter_context(patch.object(s, 'publish_pty_handoff', return_value=None))
-        self.jobs = self.stack.enter_context(patch.object(s, 'running_shell_jobs', return_value={'sh_a'}))
-        self.report = self.stack.enter_context(patch.object(s, 'report_handoff'))
-        return self.stack.enter_context(patch.object(s, 'stop_service_warm', create=True))
+        return self.handoff_setup()
 
     def test_warm_refuses_named_running_managers_before_install_or_stop(self):
         for agent in ('manager', 'manager-gpt'):
@@ -415,7 +486,7 @@ class LifecycleTests(unittest.TestCase):
                     'ses_seat': {'agent': 'manager', 'metadata': {'kind': 'seat'}}}
         stop = self.warm_setup(sessions)  # idle Manager absent from /active; Claude Managers never appear here
         self.assertEqual(self.invoke('--warm'), 0)
-        stop.assert_called_once_with(123)
+        stop.assert_called_once_with(123, 'Warm')
         self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
         self.restart_only['oc_status'].assert_not_called()
         self.restart_only['restart_proxy'].assert_not_called()
@@ -428,7 +499,7 @@ class LifecycleTests(unittest.TestCase):
         record = {'source': {'pid': 123, 'url': 'http://scratch'}, 'handoff': {}, 'expiresAt': 1}
         self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (record, 'PTY handoff prepared')
         self.jobs.side_effect = lambda: order.append('jobs') or {'sh_a', 'sh_b'}
-        stop.side_effect = lambda pid: order.append('stop')
+        stop.side_effect = lambda pid, label: order.append(('stop', label))
         self.restart_only['ensure_service_settings'].side_effect = lambda: order.append('settings')
         self.publish.side_effect = lambda rec: order.append(('publish', rec)) and None
         self.run.side_effect = lambda *a, **k: order.append('start') or Mock(returncode=0, stdout='ok', stderr='')
@@ -437,7 +508,7 @@ class LifecycleTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(self.invoke('--warm'), 0)
-        self.assertEqual(order, [('handoff', 123), 'jobs', 'stop', 'settings', ('publish', record), 'start',
+        self.assertEqual(order, [('handoff', 123), 'jobs', ('stop', 'Warm'), 'settings', ('publish', record), 'start',
                                  ('report', {'sh_a', 'sh_b'}), 'sweep'])
         self.assertIn('Warm path: PTY handoff.', out.getvalue())
         self.assertIn('(2 background job(s) among them)', out.getvalue())
@@ -689,12 +760,16 @@ class RestartQueueTests(unittest.TestCase):
         self.assertEqual(sleep.call_args_list, [unittest.mock.call(3)])
 
     def test_default_queue_retains_idle_wait_and_plain_restart(self):
-        result = Mock(returncode=0, stdout='READY', stderr='')
+        path = 'Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs'
+        result = Mock(returncode=0, stdout='\n'.join([path] + [f'line {i}' for i in range(12)] + ['READY']), stderr='')
         with patch.object(oc_restart, 'oc_status', side_effect=[(True, {'ses_busy': 'busy'}), (True, {})]), \
-                patch.object(oc_restart.time, 'sleep'), patch.object(oc_restart, 'popup'), \
+                patch.object(oc_restart.time, 'sleep'), patch.object(oc_restart, 'popup') as popup, \
                 patch.object(oc_restart.subprocess, 'run', return_value=result) as run:
             oc_restart.worker(3600)
         self.assertEqual(run.call_args.args[0][-1], str(oc_restart.HERE / 'restart_oc_server.sh'))
+        # The guarded restart's path line (were the shells handed over?) reaches the pop-up above the READY tail.
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE')
+        self.assertIn(path + '\nline 5', popup.call_args.args[1])
 
 
 if __name__ == '__main__':

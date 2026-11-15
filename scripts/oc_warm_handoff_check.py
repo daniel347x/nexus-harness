@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Live check: a warm restart's PTY handoff keeps a session's background shell running, and the shell's completion
-notice still reaches its idle owner. Runs on a throwaway OpenCode service (its own config, data, state and cache
-homes, its own port and password); the live service, its config, its proxy and its sessions are never touched.
+"""Live check: a restart's PTY handoff keeps a session's background shell running, and the shell's completion notice
+still reaches its idle owner. Runs on a throwaway OpenCode service (its own config, data, state and cache homes, its
+own port and password); the live service, its config, its proxy and its sessions are never touched.
 
-    python3 scripts/oc_warm_handoff_check.py              # the handoff path: the shell must survive and notify
+    python3 scripts/oc_warm_handoff_check.py              # --warm's handoff path: the shell must survive and notify
     python3 scripts/oc_warm_handoff_check.py --foreground # a foreground shell in a running turn (a busy worker's test)
-    python3 scripts/oc_warm_handoff_check.py --fallback   # today's path (no handoff), for comparison
+    python3 scripts/oc_warm_handoff_check.py --guarded    # the guarded (no-flag) restart: an idle owner's shell
+    python3 scripts/oc_warm_handoff_check.py --fallback   # today's path (no handoff), for comparison; with --guarded
+                                                          # too (`opencode service restart`)
+    python3 scripts/oc_warm_handoff_check.py --reload     # a config reload (--activate's POST /api/location/reload);
+                                                          # with --foreground, across a busy turn's shell call
     OPENCODE_BIN=/path/to/opencode python3 scripts/oc_warm_handoff_check.py   # another binary (an upgrade candidate)
 
 A fake OpenAI-compatible model served here (no provider, no tokens) answers the first turn with one `shell` call,
 background=true: a sleep that writes a file when it ends. The session then goes idle, waiting for the notice. The
-restart is opencode_server.py's own warm sequence (request_pty_handoff, running_shell_jobs, stop_service_warm,
-ensure_service_settings, publish_pty_handoff, `opencode service start`, report_handoff), aimed at the throwaway
-through XDG_* and OPENCODE_BASE. Pass (handoff): the shell's process lives through the restart, its file is written,
-and the fake model is called again with the shell's completed notice (the idle owner was woken). Prints PASS or FAIL
-and exits 0 or 1; --keep leaves the throwaway home for inspection.
+restart is opencode_server.py's own replace_service (the handoff request, the stop, the settings, the ticket and the
+start, with its path line; the proxy step is a no-op here, as no provider routes through it), then report_handoff,
+aimed at the throwaway through XDG_* and OPENCODE_BASE; --guarded first makes main's busy check. Pass: the shell's
+process lives through the restart or reload, its file is written, and the fake model is called again with the
+shell's completed notice (the idle owner was woken); with --fallback, the shell must end with the old server. Prints
+PASS or FAIL and exits 0 or 1; --keep leaves the throwaway home for inspection.
 """
 from __future__ import annotations
 
@@ -113,6 +118,11 @@ class FakeModel:
                     found.append(text)
         return found
 
+    def tool_results(self, text: str) -> list[str]:
+        """Shell results returned to the turn itself (a foreground call that finished in place) containing `text`."""
+        return [flat(m.get('content')) for body in self.requests for m in body.get('messages') or []
+                if m.get('role') == 'tool' and text in flat(m.get('content'))]
+
 
 def port_free(port: int) -> bool:
     out = subprocess.run(['ss', '-H', '-ltn', f'sport = :{port}'], capture_output=True, text=True, timeout=10)
@@ -142,10 +152,16 @@ def main() -> int:
     parser.add_argument('--fallback', action='store_true', help="today's path: restart without a handoff")
     parser.add_argument('--foreground', action='store_true',
                         help='a foreground shell in a running turn instead (a test run inside a busy worker)')
+    parser.add_argument('--guarded', action='store_true', help='the guarded (no-flag) restart instead of --warm')
+    parser.add_argument('--reload', action='store_true', help='a config reload instead of a restart')
     parser.add_argument('--keep', action='store_true', help='keep the throwaway home')
     parser.add_argument('--port', type=int, default=4111)
     parser.add_argument('--model-port', type=int, default=18911)
     args = parser.parse_args()
+    if args.guarded and args.foreground:
+        parser.error('the guarded restart refuses while a turn runs: --guarded takes no --foreground')
+    if args.reload and (args.guarded or args.fallback):
+        parser.error('--reload restarts nothing: it takes no --guarded or --fallback')
     for port in (args.port, args.model_port):
         if not port_free(port):
             sys.exit(f'port {port} is busy')
@@ -201,27 +217,36 @@ def main() -> int:
             log(f'session {sid} idle; background shell pid {shell_pid} running')
         log(f'running shell jobs {sorted(server.running_shell_jobs())}')
 
-        # opencode_server.main()'s warm sequence, step for step.
         t0 = time.monotonic()
-        record, why = (None, '--fallback') if args.fallback else server.request_pty_handoff(old_pid)
-        handed = server.running_shell_jobs() if record else set()
-        if record:
-            left = (record['expiresAt'] - time.time() * 1000) / 1000
-            log(f'handoff prepared: ticket valid {left:.0f} s, daemon dir {record["handoff"]["directory"]}')
+        if args.reload:
+            from oc_client import oc_call
+            oc_call('POST', '/api/location/reload')  # what --activate does when opencode.json changed
+            log(f'config reload done after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}; running '
+                f'shell jobs {sorted(server.running_shell_jobs())}')
         else:
-            log(f'no handoff: {why}')
-        server.stop_service_warm(old_pid)
-        log(f'old server exited after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
-        server.ensure_service_settings()
-        if record and (failed := server.publish_pty_handoff(record)):
-            log(f'ticket not published: {failed}')
-            record = None
-        started = subprocess.run([binary, 'service', 'start'], capture_output=True, text=True, timeout=120)
-        new_pid = int(wait_for('a new server', lambda: (server.service_pid() or 0) not in (0, old_pid) and
-                               server.service_pid(), 60))
-        log(f'new server pid {new_pid} after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
-        if record:
-            server.report_handoff(handed)
+            if args.guarded:  # opencode_server.main()'s refusal: the guarded restart never runs while a turn runs
+                ok_status, active = server.oc_status()
+                if not ok_status or active:
+                    raise RuntimeError(f'the guarded restart would refuse: sessions running {sorted(active or [])}')
+            asked, stop = server.request_pty_handoff, server.stop_service_warm
+
+            def request(pid):
+                record, why = (None, '--fallback') if args.fallback else asked(pid)
+                if record:
+                    left = (record['expiresAt'] - time.time() * 1000) / 1000
+                    log(f'handoff prepared: ticket valid {left:.0f} s, daemon dir {record["handoff"]["directory"]}')
+                return record, why
+
+            def stopped(pid, label):
+                stop(pid, label)
+                log(f'old server exited after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
+            server.request_pty_handoff, server.stop_service_warm = request, stopped
+            # The real sequence; cfg={} keeps the proxy step a no-op (the fake provider's 127.0.0.1 baseURL would
+            # otherwise restart the LIVE payload proxy).
+            new_pid, handed = server.replace_service(old_pid, warm=not args.guarded, cfg={})
+            log(f'new server pid {new_pid} after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
+            if handed is not None:
+                server.report_handoff(handed)
         survived = alive(shell_pid)
         if args.fallback:
             ok = not survived
@@ -229,14 +254,19 @@ def main() -> int:
         else:
             wait_for('the shell to finish', done.is_file, SLEEP_S + 60)
             log(f'the shell finished and wrote {done.name}')
+            # A background shell's (or a handed-over foreground call's) completed notice; a foreground call that ran
+            # on in its own turn (across a reload) returns its result to that turn instead.
             notice = wait_for('the completion notice to reach the model',
-                              lambda: [n for n in fake.notices() if 'state="completed"' in n], 60)
-            log(f'the idle owner was woken with: {notice[0][:160]!r}')
+                              lambda: [n for n in fake.notices() if 'state="completed"' in n] or (
+                                  fake.tool_results('probe-finished') if args.foreground else []), 60)
+            log(f'the owner was given: {notice[0][:160]!r}')
             ok = survived
         held = [m for m in fake.notices() if 'state="cancelled"' in m]
         if held:
             log(f'cancelled notices the model saw: {len(held)}')
-        print(('PASS' if ok else 'FAIL') + (' (fallback)' if args.fallback else ' (handoff)'), flush=True)
+        mode = ('reload' if args.reload else ('guarded ' if args.guarded else 'warm ') + (
+            'fallback' if args.fallback else 'handoff')) + (', foreground' if args.foreground else '')
+        print(('PASS' if ok else 'FAIL') + f' ({mode})', flush=True)
         return 0 if ok else 1
     except Exception as e:  # noqa: BLE001
         print(f'FAIL: {e}', flush=True)
