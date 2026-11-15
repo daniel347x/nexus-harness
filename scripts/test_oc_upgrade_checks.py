@@ -625,6 +625,7 @@ def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_pa
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
     shutil.copy2(UPGRADE, repo / 'scripts/oc_upgrade.sh')
+    shutil.copy2(REPO / 'scripts/service_env.py', repo / 'scripts/service_env.py')  # the smoke call's clean environment
     log = tmp_path / 'commands.log'
     for name, body in {
         'oc_upgrade_checks.py': 'print("__oc_upgrade_fails__=0")\n',
