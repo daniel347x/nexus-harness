@@ -290,8 +290,9 @@ the work); a program that delivers somewhere Dan or others read says when it las
 Newer reports, decisions and messages, and the whole Ledger's later
 Curation/dispositions, take precedence over stale card/state/status cells. The stages the work actually reached
 stay distinct (code: implemented, tested, reviewed, accepted, activated; a document or message: drafted, checked,
-reviewed, approved, sent). `--no-summary` disables account display and generation, including
-tool mode; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
+reviewed, approved, sent). `--no-summary` leaves the account out: none is shown or built and no
+model or agent runs, a question or tool mode included (every other account option yields to it), while
+`-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
 writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
 budget and for every question (default `quick-grok47sub-high`, Grok 4.7 at high; for a question,
@@ -303,7 +304,10 @@ whoever starts the boom. The writer and the follow-up selector are Claude-only e
 accepts only `claude-…` ids). A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
-the last hour with its Conductors' newest words (about 4 KB each, no summary calls).
+the last hour with its Conductors' newest words (about 4 KB each), deterministic and instant: the sessions' own
+histories and states, the local card, seal and star stores, History's program list and one cache-only read of
+each shown root note; no model call, no agent, nothing written or cached (`--json` gives the same detail with
+`summary.status: disabled`).
 
 **Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find -` reads the question
 from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the

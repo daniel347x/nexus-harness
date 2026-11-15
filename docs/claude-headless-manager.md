@@ -782,6 +782,9 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   `unfreeze`, the next interactive `claude` start updates to the newest release.
 * Every mutating command takes `--dry-run`. Refusals exit 3 and change nothing. Tests:
   `python3 -m pytest scripts/test_claude_version.py -q` (WSL; a scratch HOME, never the live install).
+* **After any update, re-probe the root-search guard in a fresh session** before trusting the new
+  version: a `grep -rn` at a repository root must be refused ([root-search-guard.md](root-search-guard.md),
+  *Is it still working?*: the health read, then the one-command probe).
 
 ## Limitations and what is not claimed
 

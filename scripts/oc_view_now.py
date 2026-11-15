@@ -3,8 +3,9 @@
 `oc.sh view` (bare) lists every program and Manager job with activity inside the window (default 48 hours):
 the running first, then the programs that need Dan (their 📇 card says halted, stuck or kept), then the newest
 finished (a card's Owed follow-ups on the row). `-v` adds, per running or needs-you program, the card's Purpose | Result | Owed, the records pointers,
-the current Conductor's newest assistant messages and latest tool call, the previous Conductor's final message,
-the busy workers and an LLM summary (oc_view_summary; `--no-summary` skips it). `oc.sh view "[ap:PROG]" -v` is
+the current Conductor's newest assistant messages and latest tool call, the previous Conductor's closing turn ending
+with its final message, the busy workers and the program's account (oc_view_summary; `--no-summary` skips it, so no
+model or agent runs: the Manager's check-in, `-v --since 1h --no-summary`). `oc.sh view "[ap:PROG]" -v` is
 the same block for one program, whatever its age.
 
 Sources, all read-only: OpenCode's own database for the session window and the messages (the API when the

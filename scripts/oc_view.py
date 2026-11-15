@@ -29,9 +29,12 @@ Usage:
                                                 #   each: running, then halted/stuck (needs you), then the newest finished
     oc.sh view --since 6h                       # NOW over another window (90m, 6h, 2d)
     oc.sh view -v                               # NOW, rich: per running/needs-you program the 📇 card, the current
-                                                #   Conductor's newest five messages + latest tool call, the previous
-                                                #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
-                                                #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --research-agent AGENT, --all)
+                                                #   Conductor's newest five messages (its newest round whole) + latest
+                                                #   tool call, the previous Conductor's closing turn, busy sessions and
+                                                #   the standing account (oc_view_now, oc_view_summary; --summary-model
+                                                #   MODEL[:EFFORT], --research-agent AGENT, --all)
+    oc.sh view -v --since 1h --no-summary       # the check-in: the same blocks for every program active in the last
+                                                #   hour without the account: no model call, no agent, nothing written
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age: its
                                                 #   standing account (one verbose boom: under ~300K tokens the writer
                                                 #   reads the whole program; over it a gatherer selects; deltas keep
@@ -1688,10 +1691,15 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
                          "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
-                         "messages and latest tool call, the previous Conductor's last three, busy sessions, and an "
-                          "known purpose/story/status account and last-hour messages immediately; eligible replacements run in the background")
+                         "messages (and every one of its newest round) and latest tool call, the previous Conductor's "
+                         "closing turn (at least its last three messages, ending with its handoff final), busy sessions, "
+                         "and the known account (with no question, the standing account) with last-hour messages "
+                         "immediately; eligible replacements run in the background (--no-summary: all but the account)")
     ap.add_argument("--all", action="store_true", help="NOW view: every finished program and idle Manager job too; with -v, a block for each program")
-    ap.add_argument("--no-summary", dest="summary", action="store_false", help="disable account display and generation, --tools included; other summary options do not override this")
+    ap.add_argument("--no-summary", dest="summary", action="store_false",
+                    help="leave the account out: none shown or built, and no model or agent runs (a question and --tools "
+                         "included; other summary options do not override this); -v still shows the rest of each block, "
+                         "at once (the check-in: -v --since 1h --no-summary)")
     ap.add_argument("--refresh", action="store_true",
                     help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary; with --tools, the only way a stored tool answer is rebuilt")
     sizes = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"

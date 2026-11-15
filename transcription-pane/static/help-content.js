@@ -20,7 +20,8 @@
 window.opcHelpContent = {
   checked: '2026-11-14 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
-    + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live.',
+    + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live; '
+    + 'again that evening, the boom\'s two modes, `-v --no-summary` and `ask`, against `oc_view*.py` and `oc_ask.py` as built.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -46,7 +47,7 @@ window.opcHelpContent = {
     why: [
       '**A job:** the agent works through many tool calls, and it was told that the Anchor Point is the answer. So its earlier messages are working notes. They stay in its history (`oc.sh peek`) and nobody collects them. Its last message is a summary, so that is the only one taken.',
       '**A question:** the answer is the chat itself, and it can be split around tool calls. So `ask` takes every reply of the turn.',
-      '**A boom:** the writer makes no tool calls, so its one reply is everything there is. In tool mode (`--tools`) the answering agent may make tool calls to find the answer: a small job *inside* the question, wholly contained by the boom. You still only ask, and the answer still comes back in the output: every reply of that turn.',
+      '**A boom:** with no question, the writer makes no tool calls, so its one reply is everything there is. With a question (tool mode), the answering agent may make tool calls to find the answer: a small job *inside* the question, wholly contained by the boom. You still only ask, and the answer still comes back in the output: every reply of that turn.',
     ],
   },
   tabs: [{
@@ -98,6 +99,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Without `--no-wait` the start itself waits, up to 540 s.',
+              '- `--row CODE` is required when the Manager starts it: what kind of work the session is, for the usage records (`oc.sh stamp --rows` lists every code). A missing or unknown code is refused before anything starts, with every option printed. A helper or a program worker gets its row by default.',
               '- The wait prints the last 1,500 characters of the final message; 20,000 when it is a Manager that waits; `--tail N` sets it.',
               '- The start is refused while another session on the same socket is busy (`--force` overrides).',
               '- A Claude agent (`quick-opus55-…`, `quick-haiku55-…`) runs on Claude Code and gets a `cc-…` id. Any other runs on OpenCode and gets a `ses_…` id.',
@@ -160,6 +162,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Refused for anyone but a Manager; when the Manager is past 65% of its context (`--allow-high-context` forks anyway); and with 12 forks already live.',
+              '- `--row CODE` is required, as for a quick worker; a forklift\'s is `FORKLIFT.seed_launch`, a fork boom\'s `MGR_TOOL.boom`.',
               '- `--variant` sets another thinking level. `--model anthropic/…` (Claude only) sets another model, which costs one full re-read of the conversation. `--doorbell none` rings nothing.',
               '- A fork never forks, and starts no program: only a forklift does. It may start helpers.',
               '- Only a background call is a doorbell. It watches for 3,000 s, then exits 2 and prints the line that re-arms it: `oc.sh seat wait ‹id› --max 3000 --tail 20000`.',
@@ -238,6 +241,7 @@ window.opcHelpContent = {
               '- One primary worker at a time. When a worker stops with more to do, the Conductor starts the next leg on a new socket, up to `--continuations` further workers (10 by default: a backstop against a runaway program, not a work limit).',
               '- When the rest of the work would be better split, or needs the full procedure, the Conductor promotes the program in place, without asking: same root, same contract, same results.',
               '- `--authority` carries your launch words: who asked for it, in which session, and when.',
+              '- `--row CODE` is required: the job\'s kind of work, for the usage records, which the Conductor passes on to the workers it starts.',
               '- A worker asks its Conductor with `oc.sh ask "[ap:PROG]" --when-idle 300` (a Conductor in the middle of a turn is waited for, up to five minutes). The Conductor asks the Manager with `oc.sh steer --manager --asks`.',
               '- A quick program that is done takes no second job: start a new one.',
               '- Code: `scripts/oc_quick.py`; the bell\'s result line is `quick_result` in `scripts/oc_seat.py`; the procedure is ⚡ QUICK PROGRAM [ap:XUWU84].',
@@ -319,8 +323,8 @@ window.opcHelpContent = {
           {cat: 'ask', title: 'Ask: one agent answers', lines: [
             '`oc.sh ask` continues the conversation of one agent that already holds the context: a quick worker, a fork, or an agent inside a program.',
           ]},
-          {cat: 'boom', title: 'A boom: a look at programs, from outside', lines: [
-            '`oc.sh view` reads a program\'s records, or every program\'s, and shows or writes up what it finds. It changes nothing in the program. A written account is kept in the boom\'s cache and shown again while it is still current.',
+          {cat: 'boom', title: 'A boom: look at programs, or ask about one', lines: [
+            '`oc.sh view` reads programs from outside and changes nothing in them. **Look**, with no question: what their records say, at once. **Ask**, with a question about one program: agents with tools dig for the answer, about 15 minutes. The table under *The boom* sets the two side by side.',
           ]},
         ],
         items: [
@@ -359,7 +363,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Refused, with nothing sent: an agent in the middle of a turn (exit 4: `⛔ REFUSED: ‹id› is in the middle of a turn. Nothing sent.`, then the three ways forward); a Manager (Managers are steered: see Messages); a conversation already [[trimmed]] to History; a Claude `manager-quick` child, which has no id to ask; a Claude session the host has lost sight of.',
-              '- `--when-idle SECONDS` looks every 2 s, within `--max`, and sends the moment the turn ends; if it never does, the same refusal.',
+              '- `--when-idle SECONDS` looks every 2 s, within `--max`, and sends the moment the turn ends; if it never does, the same refusal. So the refusal\'s ready-to-run line also raises `--max` to at least 540: up to 300 s for the turn, the rest for the answer. A Conductor has no one to relay for it: wait for it, or read its history.',
               '- An agent near the end of its context: at its handoff line (60% of its window for Claude and most models) one ⚠️ line, then it sends; at its land-by line (65%; 70% for GPT-6, 90% for Grok) it refuses (exit 4), because an answer cut off mid-turn is what this guards against. `--force-context` sends anyway.',
               '- `--check-answer` (the boom\'s agents always pass it): when the question may have landed in a running turn, or other work has come in since, an [[answer checker]] looks every five minutes and takes the answer once the agent has finished it, with a line naming the `--wait-on` for its later messages. `--check-model` chooses its model (default Claude Haiku 5.5 at xhigh).',
               '- A finished Claude agent whose process has ended is resumed, under the same id, to answer.',
@@ -370,7 +374,18 @@ window.opcHelpContent = {
               '- Code: `scripts/oc_ask.py` (`ask`, `send_claude`, `send_opencode`, `combined`, `check_answer`, `context_guard`, `qa_home`).',
             ],
           },
-          {group: 'The boom', sub: 'look at one program, or at all of them', cat: 'boom'},
+          {group: 'The boom', sub: 'look at programs, or ask about one', cat: 'boom'},
+          {table: {
+            columns: ['', 'Look: no question', 'Ask: a question'],
+            rows: [
+              ['The command', '`oc.sh view` (one line a program) · `oc.sh view -v` (each program\'s [[standing account]]) · `-v --no-summary` (the same, without the account)', '`oc.sh view "[ap:PROG]" -v --hint-file -`: exactly one named program. `--tools SIZE` only sets the size.'],
+              ['Who answers', 'The [[sealed writer]]: one Claude call with no tools, on the program\'s own records. With `--no-summary`, no model at all.', '[[Tool mode]]: the [[gatherer]], then a fresh [[answering agent]], both with tools. They read further (the code, session histories) and may ask the program\'s own agents.'],
+              ['Kept current', 'By itself: once a record changes, the next look builds a new account behind the old one, at most once an hour (on a big program, by a delta).', 'Never on its own: a stored answer is shown again as it is. `--refresh` asks again.'],
+              ['How long', 'At once, from the cache. Nobody has to ask: looking is enough.', 'About 15 minutes: run it in the background.'],
+              ['The program', 'Left alone: looking messages none of its sessions. (On a program too big to read whole, the account\'s gatherer may ask its Conductor.)', 'Asked: both agents may ask its agents, and a [[chained ask]] pauses a worker.'],
+            ],
+          }},
+          {note: '**Why two modes.** The standing account is written from the program\'s own records alone, so the boom knows exactly when it goes stale (a record changed) and can keep it current with nobody asking: it is ready the moment you look, for every program. A question gains from what no record holds (the code as it is now, session histories, what the program\'s agents know). An answer drawn from those has no such signal, so it is asked on purpose, takes minutes, and is kept until you ask again.'},
           {
             id: 'compact-boom', cat: 'boom', name: '💥 Compact boom', cmd: 'oc.sh view',
             in: 'Nothing: there is no question.',
@@ -424,10 +439,44 @@ window.opcHelpContent = {
               '- The writer is Claude Opus 5.5 at high by default (`--summary-model`; refused beside a question, which never calls it).',
               '- A cached account shows at once, with the last hour\'s Conductor messages appended, while a new one is built behind it. `--refresh` forces a rebuild.',
               '- Looking again shows the stored account, with no model call, while nothing in the program has changed; changes in its records buy at most one new account an hour.',
-              '- On a program too big to read whole, the gatherer\'s own socket, `🔬 Boom research · ‹program›`, appears in the session Dock of the Manager who asked (in tool mode, at every question). It holds the gatherer\'s brief, never the answer. `--research-agent AGENT` chooses the gatherer (here Grok 4.7 at high); `--no-chinese` keeps every agent to models allowed on company-facing programs.',
+              '- On a program too big to read whole, the gatherer\'s own socket, `🔬 Boom research · ‹program›`, appears in the session Dock of the Manager who asked (in tool mode, at every question). It holds the gatherer\'s brief, never the answer. The gatherer may ask the program\'s current Conductor, and that question is recorded as a 💬 Q&A. `--research-agent AGENT` chooses the gatherer (here Grok 4.7 at high); `--no-chinese` keeps every agent to models allowed on company-facing programs.',
+              '- `--no-summary` leaves the account out: everything else in the block, at once, with no model (the No-summary boom, next).',
               '- A Manager\'s own foreground wait stops at 30 s: it runs every verbose boom in the background.',
               '- Without `--wait`, while an account is still being built, the call makes a `⏳ Boom wait · ‹program›` marker in the Manager\'s session Dock and prints the wait that rings when it is ready. The marker never holds the account: rerun the same view to read it.',
               '- Code: `scripts/oc_view_summary.py` (`summarize_rows`), `scripts/oc_view_run.py` (`observe`).',
+            ],
+          },
+          {
+            id: 'no-summary-boom', cat: 'boom', name: '📋 No-summary boom', tag: 'the verbose boom without its account: instant, no model', cmd: 'oc.sh view -v --no-summary',
+            in: 'Nothing: no question, and no model is called.',
+            lives: 'The call\'s output. Nothing is written or kept.',
+            back: 'For each program: its [[📇 Card]], its Conductors\' newest words and latest tool call, its busy sessions. No account.',
+            brief: [
+              {title: 'What it is', lines: [
+                'The verbose boom with the account left out: everything else it shows, read straight from the sessions and the program\'s own records. No model is called, no agent is started or asked, no account is shown or built. So it comes back in seconds, every time, for every program at once.',
+              ]},
+              {title: 'When to use it', lines: [
+                'To see what moved: a check-in every so often (`--since 1h`), or what a Conductor is doing right now, in its own words. For what a program is for, its story so far and what needs you, look at its [[standing account]] (`-v`); for anything else, ask a question (tool mode).',
+              ]},
+            ],
+            run: [
+              'oc.sh view -v --since 1h --no-summary       # the check-in: every program active in the last hour',
+              'oc.sh view "[ap:PROG]" -v --no-summary      # one program, whatever its age',
+            ],
+            fields: [
+              ['The prompt goes in', 'None.'],
+              ['What it shows', 'One line per program active in the window (48 hours, or `--since`), running ones first, as the compact boom lists them. Each running or needs-you program (with `--all`, every one; or each program named) opens into a block: its line; its records line (SkyView, the newest Briefs, its [[policy|settings]], a quick program\'s job and state, its seal); its 📇 Card (Purpose, Result, Owed); the current Conductor\'s five newest messages, and every message of its newest round, with its latest tool call; the previous Conductor\'s closing turn, ending with its handoff message; and up to eight busy sessions, each with its newest line.'],
+              ['Where it comes from', 'The sessions\' own histories (OpenCode\'s database, Claude Code\'s transcripts) and live states, the local Card, seal and star stores, History\'s list of programs, and one read of each shown program\'s root note from the Workflowy daemon\'s cache, never a live read.'],
+              ['The long answer lives', 'Only in the output. Nothing is written, cached or pushed to the Markdown modal.'],
+              ['What comes back', 'Those blocks, each message cropped to its first and last 350 characters (the handoff message to 700 and 900). No account, and no last-hour appendix: that belongs to the account.'],
+              ['What it costs', 'A few seconds. No tokens, no quota, no agent woken.'],
+              ['The doorbell', 'Nothing to wait for: it returns in seconds.'],
+            ],
+            fine: [
+              '- `--no-summary` wins over every other account option: beside it, a question, `--tools` or `--refresh` starts nothing.',
+              '- The boom\'s own agents (the gatherer, the answering agent) may only look this way: a build asked for by one of them is refused.',
+              '- `oc.sh view --json -v --no-summary` gives the same view as one JSON object: each program\'s `detail` holds its records line, its Conductors\' messages and latest tool call and its busy sessions, with `summary.status` `disabled`.',
+              '- Code: `scripts/oc_view_now.py` (`build_now`, `program_detail`, `program_block`).',
             ],
           },
           {
@@ -444,7 +493,7 @@ window.opcHelpContent = {
               ]},
               {title: 'Who does what', lines: [
                 '- **First the [[gatherer]]** (Grok 4.7 at xhigh), always. When the program fits the size (below), the answering agent gets all of its records, so the gatherer\'s job is what lies outside them (`outside`): the code, session histories, the material the program uses, and answers from the program\'s agents. When the program does not fit, it also selects from the records for your question (`select`). It hands over what bears on the question (records, summaries labelled as its own, the agents\' answers word for word), measured to fit. It never answers.',
-                '- **Then the [[answering agent]]** (Claude Opus 5.5 at xhigh), a fresh one for every question. Its first message already holds the records (whole, or the gatherer\'s selection), the program\'s Purpose, [[SkyView]] and current [[Brief|Briefs]], an [[other-sources index]] of what the program uses outside itself, and the gatherer\'s hand-off. It looks further only where the answer turns on it (Workflowy, the code through [[Project Map|Project Maps]], [[Slice Catalog|Slice Catalogs]] and `beacon.snippet`, files, session histories), only ever reading, and writes by the sealed writer\'s own rules.',
+                '- **Then the [[answering agent]]** (Claude Opus 5.5 at xhigh), a fresh one for every question. Its first message already holds the records (whole, or the gatherer\'s selection; also the earlier-record Docks that archiving cut out of a long program, which the standing account does not read), the program\'s Purpose, [[SkyView]] and current [[Brief|Briefs]], an [[other-sources index]] of what the program uses outside itself, and the gatherer\'s hand-off. It looks further only where the answer turns on it (Workflowy, the code through [[Project Map|Project Maps]], [[Slice Catalog|Slice Catalogs]] and `beacon.snippet`, files, session histories), only ever reading, and writes by the sealed writer\'s own rules.',
               ]},
               {title: 'Asking the program\'s agents', lines: [
                 'Both agents are told to ask: the Conductor first, or the agent that did the work when it clearly knows better, and more than once when that helps. An agent in the middle of its work is never interrupted: the question goes to its Conductor, which decides whether to pause it, asks it, resumes it and replies with its answer (a [[chained ask]]). Every answer is labelled as that agent\'s word.',
@@ -475,7 +524,7 @@ window.opcHelpContent = {
               '- Each agent and model has its own flag, which wins over its environment twin: `--answer-agent` (`OC_VIEW_ANSWER_AGENT`; default `quick-opus55-xhigh`) · `--research-agent`, the gatherer (`OC_VIEW_RESEARCH_AGENT`; `quick-grok47sub-xhigh`) · `--helper-agent`, the gatherer\'s helpers (`OC_VIEW_HELPER_AGENT`; CAST\'s default, `quick-ds41go-flash`) · `--combiner-model`, the follow-up matcher (`OC_VIEW_COMBINER_MODEL`; `claude-opus-5-5:xhigh`) · `--check-model`, the answer checker in the agents\' asks (`OC_VIEW_CHECK_MODEL`; `claude-haiku-5-5:xhigh`). An unknown agent warns and takes the default; a model that is not Claude is refused.',
               '- Refused, in one line: a question with no program named, or several (a question goes to one program), `--tools` with no question (the standing account needs no tools), a handle after `--tools` (an invalid size), and `--summary-model` beside a question (that names the standing account\'s writer, which a question never calls). `--answer-agent`, `--helper-agent`, `--combiner-model` and `--check-model` belong to a question and are refused without one. `--no-summary` wins: nothing runs.',
               '- The size is a cost knob, not part of the question: a stored answer is shown whatever size is asked, and names the size it was built at; `--refresh --tools 300K` asks again, bigger. An older answer to the same words, written without tools, is stored apart and only ever stands in.',
-              '- Follow-ups: your last ten distinct questions about the program, each with its newest answer, are matched against this one by one call on Opus 5.5 at xhigh that reads their whole answers, in the foreground, before anything starts. Past 80K tokens over the ten, the gatherer chooses instead. `--standalone` skips it and keeps the question out of your thread.',
+              '- Follow-ups: your last ten distinct questions about the program, each with its newest answer, are matched against this one by one call on Opus 5.5 at xhigh that reads their whole answers, in the foreground, before anything starts. An earlier question is attached only when this one would be misunderstood or answered worse without it: an explicit reference (*that*, *following up*) always counts; a shared topic does not, nor a fact both mention, since the agents read the same records. Past 80K tokens over the ten, the gatherer chooses instead. `--standalone` skips it and keeps the question out of your thread.',
               '- Two sockets appear in the session Dock of the Manager who asked: `🔬 Boom research · ‹program›` (the gatherer\'s) and `🧰 Boom answer · ‹program›` (the answering agent\'s). Each holds its agent\'s brief, and beneath it the 💬 Q&A of every question that agent asked. Neither holds the answer.',
               '- It changes nothing in the program, and writes only one thing there: a [[chained ask]] leaves the Conductor\'s own 💬 Q&A under the asked worker\'s socket. Its other asks are ordinary asks, recorded outside the program. While one of the program\'s agents answers, the program looks busy (a seal attempted then refuses).',
               '- Start refusals: with every Claude seat taken it waits up to 10 minutes for one; with the Max week at 97% or more it fails, as the sealed writer does, and is retried after an hour. A gatherer refused at its start falls back once to GLM (to Claude Haiku under the no-Chinese rule). The answering agent never switches provider on its own.',
@@ -787,7 +836,7 @@ window.opcHelpContent = {
         {term: 'Slice Catalog', also: ['Slice Catalogs'], text: 'A project\'s list of its code topics, each one a tag that selects the code for it. `beacon.snippet` is the tool that reads one function from the code, live from disk.'},
       ]},
       {title: 'The boom', terms: [
-        {term: 'Boom', text: 'A look at programs from outside: `oc.sh view`. It reads their records and changes nothing in them. Compact: one line per program. Verbose: a program\'s standing account, or the answer to a question. Named-program: one program in its Conductors\' own words.'},
+        {term: 'Boom', text: 'A look at programs from outside: `oc.sh view`. It reads their records and changes nothing in them. Compact: one line per program. Verbose: a program\'s standing account (with `--no-summary`, the same view without it, and no model), or the answer to a question. Named-program: one program in its Conductors\' own words.'},
         {term: 'Standing account', also: ['account'], text: 'What a verbose boom shows about a program when no question is asked: what it is for, the story so far and its status, written from its records by the sealed writer, kept current and shown at once. A question is answered by tool mode instead.'},
         {term: 'Sealed writer', text: 'The one Claude call that writes a program\'s standing account. It has no tools: it reads what it is handed and replies once. A question never calls it.'},
         {term: 'Gatherer', text: 'An agent (Grok 4.7 by default) that works before the answer is written, and never answers itself. For the standing account it runs only when a program is too big to read whole, and selects the evidence. For a question, in tool mode, it always runs, first: it brings what lies outside the program\'s records (code, session histories, answers from the program\'s agents), and selects from the records too when they are over the size.'},

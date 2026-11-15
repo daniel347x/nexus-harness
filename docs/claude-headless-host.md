@@ -875,6 +875,13 @@ A recover or second warm refused during an unfinished operation reports that rec
 effects, service state and status/recover commands. Its own empty effects do not mean the old host
 was never signalled or replaced.
 
+A queued warm restart can be refused for minutes as **Claude account/host transition in
+progress** (`transition_lock`: a launch or an account step holds the host's transition lock). That
+refusal comes before any stop and is safe to retry, so the queued job retries every 15 s
+(`--interval`) for up to an hour (`--timeout`) and goes through by itself once the lock settles:
+once, right after a `claude install`, it took about ten minutes. Poll `--status`; never queue
+another.
+
 Host-code changes normally use `--warm`. A Claude Code binary update alone needs no host
 restart: future processes use it and the automatic binary probe chooses channels or pipes.
 Prompts, settings, role and MCP changes reach a generation only through a new process, not

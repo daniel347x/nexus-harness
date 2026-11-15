@@ -86,6 +86,18 @@
       /standing account/.test(said('verbose-boom'))&&/goes to tool mode/.test(said('verbose-boom'))&&!/gets an account of its own/.test(everything)&&
       /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never another question's answer/.test(said('tool-mode'))&&
       /Measured on real questions/.test(said('tool-mode'))&&!/15 to 35|You ask for it with `--tools`|Estimates, until/.test(everything));
+    const boomItems=kinds.sections[1].items,boomTable=(boomItems.find(i=>i.table)||{}).table;
+    check('content: the boom\'s two modes side by side under its heading: look (no question, the sealed writer, kept current by itself, at once) and ask (one program, tool mode, never rebuilt on its own, about 15 minutes), then why there are two',
+      !!boomTable&&boomItems.indexOf(boomItems.find(i=>i.table))===boomItems.findIndex(i=>i.group==='The boom')+1&&
+      /^Look: no question$/.test(boomTable.columns[1])&&/^Ask: a question$/.test(boomTable.columns[2])&&boomTable.rows.every(r=>r.length===3&&r.every(Boolean))&&
+      /sealed writer/.test(JSON.stringify(boomTable))&&/By itself/.test(JSON.stringify(boomTable))&&/Never on its own/.test(JSON.stringify(boomTable))&&
+      /About 15 minutes/.test(JSON.stringify(boomTable))&&/--no-summary/.test(JSON.stringify(boomTable))&&
+      /Why two modes/.test((boomItems[boomItems.indexOf(boomItems.find(i=>i.table))+1]||{}).note||'')&&
+      /With a question \(tool mode\)/.test(content.glance.why[2])&&!/In tool mode \(`--tools`\)/.test(everything));
+    check('content: -v --no-summary has its own entry: no model and no agent, the check-in recipe, what it shows and from where, --no-summary winning over a question',
+      /No model is called, no agent is started or asked/.test(said('no-summary-boom'))&&/-v --since 1h --no-summary/.test(said('no-summary-boom'))&&
+      /handoff message/.test(said('no-summary-boom'))&&/never a live read/.test(said('no-summary-boom'))&&/starts nothing/.test(said('no-summary-boom'))&&
+      /summary\.status/.test(said('no-summary-boom'))&&/No-summary boom/.test(said('verbose-boom'))&&/raises `--max` to at least 540/.test(said('ask')));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -178,8 +190,9 @@
     q('th button',qa('tbody tr',table())[1]).click();await sleep(10);
     check('desktop: the table\'s second kind opens Questions or looks: its page, its contents, its row marked',current()==='questions'&&shown(pageOf('questions'))&&!shown(jobs())&&
       qa('tbody tr',table())[1].classList.contains('opc-help-here')&&!qa('tbody tr',table())[0].classList.contains('opc-help-here')&&
-      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom tool-mode named-boom find fork-boom boom-pane');
-    q('.opc-help-toc-items:not([hidden]) .opc-help-toc-item:nth-child(4)').click();await sleep(10);
+      entries('questions').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='ask compact-boom verbose-boom no-summary-boom tool-mode named-boom find fork-boom boom-pane'&&
+      shown(q('.opc-help-table',pageOf('questions')))&&q('.opc-help-table',pageOf('questions')).compareDocumentPosition(entry('compact-boom'))&4);
+    q('.opc-help-toc-items:not([hidden]) .opc-help-toc-item:nth-child(5)').click();await sleep(10);
     const tool=entry('tool-mode');
     check('desktop: an entry named in the contents opens in place, at the top of the section: the boom\'s tool mode, its labels and sizes',tool.open&&
       Math.abs(rect(tool).top-rect(main()).top)<60&&/assistant message 0/.test(tool.textContent)&&/small.*60K.*medium.*150K.*large.*250K/.test(tool.textContent)&&
