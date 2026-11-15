@@ -45,7 +45,7 @@
         const joined = yield* restore(Fiber.awaitAll(toolRuns.map((run) => run.fiber))).pipe(Effect.exit)
         if (Exit.isFailure(joined)) yield* interruptTools
         const tools = classifyToolExits(joined, toolRuns)
-// ── excerpt · packages/core/src/session/runner/step.ts lines 259–280 · upstream v2.2.6 dc2ffcf ──
+// ── excerpt · packages/core/src/session/runner/step.ts lines 259–282 · upstream v2.2.6 dc2ffcf ──
           if (record.finish && usage && !record.failure)
             yield* bus.publish(SessionEvent.Step.Ended, {
               sessionID: input.sessionID,
@@ -68,3 +68,5 @@
           !tools.interrupted
         )
           return Outcome.Continue({ error: llmError, decision: retry })
+
+        if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)

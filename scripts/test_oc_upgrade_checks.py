@@ -9,8 +9,11 @@ Evidence classes:
     reads in every SOURCE locus the contract names (each excerpt's header line gives its upstream line range), plus a
     small projection of v2.0.24's protocol/openapi.json (the checked operations and component shapes are copied
     verbatim, while unchecked deep members and unused response codes are trimmed; the checked shapes hold in v2.2.6).
-    `test_matches_the_installed_upstream_clone` runs the same checker against a real clone when one is installed, so
+    `test_matches_the_installed_upstream_clone` runs the same checker against each real clone that is installed, so
     the full document is covered where it exists.
+  · scripts/fixtures/upgrade_source/overlay-v2.3.0/ holds verbatim v2.3.0 excerpts (regen_upgrade_fixture.py --out
+    --only) of the six loci 2.3.0 wrote another way (model-request, oauth, execution, step, restart, job); laid over
+    the candidate fixture they prove the checker accepts both shapes, and their mutations fail the same groups.
   · No test fetches, installs, upgrades, restarts or launches anything. The bash tests use a throwaway HOME with a
     fake candidate clone and a git stub that logs and FAILS if it is called at all: a complete clone must need no
     acquisition, and a clone missing packages/ai/src must fail honestly instead of being checked partially.
@@ -36,9 +39,11 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "scripts" / "fixtures" / "upgrade_source" / "candidate"
+OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
-REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.2.6/packages")
+REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
+                  for v in ("2.2.6", "2.2.7", "2.3.0")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
@@ -118,6 +123,22 @@ def mutated_source(tmp_path: Path, rel: str, old: str, new: str) -> Path:
     path = packages / rel
     text = path.read_text()
     assert old in text, f"fixture drift: `{old}` is not in {rel}"
+    path.write_text(text.replace(old, new, 1))
+    return packages
+
+
+def overlaid_fixture(dest: Path) -> Path:
+    """The candidate fixture with the v2.3.0 overlay laid over it; returns its packages/ directory."""
+    packages = copy_fixture(dest)
+    shutil.copytree(OVERLAY_2_3, packages, dirs_exist_ok=True)
+    return packages
+
+
+def mutated_overlay(tmp_path: Path, rel: str, old: str, new: str) -> Path:
+    packages = overlaid_fixture(tmp_path / "candidate")
+    path = packages / rel
+    text = path.read_text()
+    assert old in text, f"overlay drift: `{old}` is not in {rel}"
     path.write_text(text.replace(old, new, 1))
     return packages
 
@@ -756,12 +777,45 @@ def test_bash_reused_clone_adds_the_ai_sparse_set(tmp_path):
     assert not any(line.startswith("clone") for line in log.splitlines()), "a reusable clone must not be re-cloned"
 
 
-@pytest.mark.skipif(not (REAL_UPSTREAM / "protocol/openapi.json").exists(),
-                    reason="no upstream v2.2.6 clone installed; the committed fixture still covers the checks")
-def test_matches_the_installed_upstream_clone():
-    result = run_checker(REAL_UPSTREAM)
+@pytest.mark.parametrize("upstream", REAL_UPSTREAMS, ids=lambda path: path.parent.name)
+def test_matches_the_installed_upstream_clone(upstream):
+    if not (upstream / "protocol/openapi.json").exists():
+        pytest.skip(f"no upstream {upstream.parent.name} clone installed; the committed fixtures still cover the checks")
+    result = run_checker(upstream)
     assert result.returncode == 0, result.stderr
     assert failure_count(result.stdout) == 0, result.stdout
+
+
+# ───────────────────────────── the v2.3.0 shapes (overlay) ─────────────────────────────
+
+def test_overlay_v2_3_contract_is_green(tmp_path):
+    """2.3.0 wrote six loci another way (pattern moves, behaviour unchanged): both shapes pass."""
+    result = run_checker(overlaid_fixture(tmp_path / "candidate"))
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0, result.stdout
+    assert set(row_marks(result.stdout)) == set(ALL_GROUPS)
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "uid"), [
+    ("core/src/session/model-request.ts", "toLLMMessages([message], input.model.ref, providerMetadataKey)",
+     "toLLMMessages([], input.model.ref, providerMetadataKey)", "UP-08"),
+    ("core/src/session/model-request.ts", "tools: Array.from(hooked,", "tools: Array.from(given,", "UP-08"),
+    ("core/src/mcp/oauth.ts", "fetch(url, { ...init, timeout: false } as BunFetchRequestInit)",
+     "fetch(url, init as BunFetchRequestInit)", "UP-14"),
+    ("core/src/mcp/oauth.ts", "try: () => send(url, init)", "try: () => globalThis.fetch(url, init)", "UP-14"),
+    ("core/src/session/execution.ts", "{ sessionID, error: outcome.error }", "{ error: outcome.error }", "UP-16"),
+    ("core/src/session/execution.ts", "yield* publishTerminal(bus, sessionID, outcome, settlement.commit)",
+     "yield* Effect.void", "UP-16"),
+    ("core/src/session/runner/step.ts", "native: record.finish.native,", "native: undefined,", "UP-16"),
+    ("core/src/session/execution/restart.ts", "            prepareResume,\n",
+     "            () => Effect.succeed(true),\n", "WR-01"),
+    ("core/src/session/execution/restart.ts", "yield* execution.resume(sessionID)", "yield* Effect.void", "WR-01"),
+    ("core/src/job.ts", 'if (status !== "cancelled" && !job.settling', "if (!job.settling", "WR-02"),
+])
+def test_overlay_v2_3_mutation_fails_its_group(tmp_path, rel, old, new, uid):
+    output = run_checker(mutated_overlay(tmp_path, rel, old, new)).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output
 
 
 # ───────────────────────────── UP-03/UP-04 inert oc_client transport bodies ─────────────────────────────
