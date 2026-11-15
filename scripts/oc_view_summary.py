@@ -328,6 +328,11 @@ def _card(card, keys) -> str:
 
 
 COVERAGE_EXAMPLES = 5
+# Tool mode: where the gatherer's outside hand-off lands in the answering agent's material (contract [ap:547BDB] §2).
+GATHERED_HEAD = "## Gathered for this question"
+GATHERED_FIRST_LINE = ("What the gatherer brought from outside the packet for this question: records whole or windowed, "
+                       "its own labelled summaries, and the answers it got from the program's agents (each that agent's "
+                       "word).")
 
 
 def coverage_text(coverage) -> str:
@@ -358,12 +363,14 @@ def coverage_text(coverage) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last.,
+#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last; in tool mode the gatherer's outside hand-off (gathered=, render_manifest's outsideText) goes after the packet or selection and the card's result/owed, before the current execution and the newest Conductor messages, under exactly ## Gathered for this question with its fixed first line.,
 # ]
 def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None,
-                 thread=None) -> str:
+                 thread=None, gathered=None) -> str:
     """One long source-labelled user message; selection belongs to the collector, not a final string crop.
-    `thread` is a follow-up's earlier-questions block, placed just before the question; absent, nothing changes."""
+    `thread` is a follow-up's earlier-questions block, placed just before the question; absent, nothing changes.
+    `gathered` (tool mode: the gatherer's outside material, render_manifest's outsideText) goes after the packet or
+    selection and the card's Result/Owed, under GATHERED_HEAD and its first line; None or blank changes nothing."""
     parts = [f"# Program {bundle.get('handle') or bundle.get('program')} · {bundle.get('title') or ''}",
              "## Bundle map\nChronological source evidence; source event clocks are retained. Newer evidence outranks stale snapshots.",
              _card(card, ("purpose",)) if "### Card Purpose" not in (bundle.get("orientation") or bundle.get("text") or "") else ""]
@@ -377,6 +384,8 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
         parts.append(bundle.get("text") or "(No source body was available; see the coverage notices.)")
     if "### Card Result/Owed" not in (bundle.get("overlays") or bundle.get("text") or ""):
         parts.append(_card(card, ("result", "owed")))
+    if gathered and str(gathered).strip():
+        parts.append(GATHERED_HEAD + "\n" + GATHERED_FIRST_LINE + "\n\n" + str(gathered))
     if state:
         parts.append("## Current observed execution (not acceptance)\n" + state)
     material = current if current is not None else bundle.get("current") or bundle.get("currentText")

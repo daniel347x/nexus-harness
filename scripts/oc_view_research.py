@@ -22,6 +22,15 @@ Native launch/wait chatter goes only to the owned log. A wait's
 540-second observation window is rearmed on exit 2 without a total research
 deadline. Native idle is not account/publication readiness.
 
+Tool mode (``run["tools"]``, the run's tool_numbers; specification [ap:GMOCN3] §6) gives the
+gatherer its own brief (prepare_research's tool form: the job by route, outside or select; the
+frame, the earlier questions and the question inline in its first message; asking the program's
+agents; the dossier and ``earlier N``; ``view_run --measure``), its own default and start fallback
+(``quick-grok47sub-xhigh``; ``quick-glm53sub-max``, under the rule ``quick-haiku55-xhigh``,
+OC_VIEW_RESEARCH_FALLBACK), and renders its manifest by node identity into packet evidence
+(``text``) and outside material (``outsideText``) through render_handoff, the render the owner
+and ``view_run --measure`` share.
+
 Packet dictionaries carry self-contained text plus hint, manifest, items,
 coverage and dependencies. Saved manifest files may have a sibling
 ``<file>.provenance.json`` recording source/query parameters, windows, clocks,
@@ -61,6 +70,19 @@ NO_CHINESE_PROGRAMS = {"SWSMP1": "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"}  # Samp
 NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
 NO_CHINESE_FALLBACK = "quick-haiku55-high"  # a Grok start refusal under the rule; CAST's company-facing helper
 NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai")
+# Tool mode's gatherer ([ap:GMOCN3] §6.4, §10): its default (research_agent_choice(tools=True); the sealed boom keeps
+# DEFAULT_RESEARCH_AGENT) and its one start fallback (research_fallback), GLM's highest level and, under the rule, Haiku.
+TOOL_RESEARCH_AGENT = "quick-grok47sub-xhigh"
+TOOL_START_FALLBACK = "quick-glm53sub-max"
+TOOL_NO_CHINESE_FALLBACK = "quick-haiku55-xhigh"
+RESEARCH_FALLBACK_ENV = "OC_VIEW_RESEARCH_FALLBACK"
+# The tool-mode gatherer's legwork helpers: CAST's helper default; under the no-Chinese rule NO_CHINESE_FALLBACK only.
+DEFAULT_HELPER_AGENT = "quick-ds41go-flash"
+HELPER_AGENT_ENV = "OC_VIEW_HELPER_AGENT"
+ALREADY_IN_PACKET = "already in the packet"     # a packet record on the direct route: left out of the hand-off
+NO_SUCH_EARLIER = "no such earlier question"    # an `earlier N` the run did not offer
+OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in its order; gaps and qualifications are "
+                   "not empty sources.")
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
 _START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b")
@@ -120,35 +142,68 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolves the research investigator from an explicit name, OC_VIEW_RESEARCH_AGENT or quick-grok47sub-high; an unknown name warns and uses the default, never refuses; under the no-Chinese rule a Chinese-provider choice warns and becomes a non-Chinese default.,
+#   comment=Resolves the research investigator from an explicit name, OC_VIEW_RESEARCH_AGENT or the built-in default (the sealed boom quick-grok47sub-high, tool mode quick-grok47sub-xhigh with tools=True: the one place --research-agent's default lives); an unknown name warns and uses the default, never refuses; under the no-Chinese rule a Chinese-provider choice warns and becomes a non-Chinese default.,
 # ]
-def research_agent_choice(value=None, *, no_chinese=False) -> str:
-    """The investigator for this research call. A missing name is the env, then the built-in default.
+def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
+    """The investigator for this research call. A missing name is the env, then the built-in default:
+    DEFAULT_RESEARCH_AGENT, or TOOL_RESEARCH_AGENT in tool mode (`tools` truthy).
 
     An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else
     Grok). This never raises: a headless boom must not stop because a flag was mistyped. Under the
     no-Chinese rule a Chinese-provider (non-allow-listed) choice warns too and becomes the env agent
     when that is non-Chinese, else Grok.
     """
+    default = TOOL_RESEARCH_AGENT if tools else DEFAULT_RESEARCH_AGENT
     explicit = (value or "").strip() if value is not None else ""
     env = (os.environ.get(RESEARCH_AGENT_ENV) or "").strip()
     if explicit and _registered_quick(explicit):
         agent = explicit
     elif explicit:
-        agent = env if _registered_quick(env) else DEFAULT_RESEARCH_AGENT
+        agent = env if _registered_quick(env) else default
         print(f"⚠️  research agent {explicit!r} is not a registered quick agent; using {agent}", file=sys.stderr)
     elif env and _registered_quick(env):
         agent = env
     else:
         if env:
-            print(f"⚠️  research agent {env!r} is not a registered quick agent; using {DEFAULT_RESEARCH_AGENT}",
+            print(f"⚠️  research agent {env!r} is not a registered quick agent; using {default}",
                   file=sys.stderr)
-        agent = DEFAULT_RESEARCH_AGENT
+        agent = default
     if no_chinese and not non_chinese_agent(agent):
-        safe = env if non_chinese_agent(env) else DEFAULT_RESEARCH_AGENT
+        safe = env if non_chinese_agent(env) else default
         print(f"⚠️  research agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
         agent = safe
     return agent
+
+
+def research_fallback(*, no_chinese=False) -> str:
+    """Tool mode's one start fallback for a Grok gatherer refused before a session exists: OC_VIEW_RESEARCH_FALLBACK
+    when it names a registered quick agent (allowed under the rule), else quick-glm53sub-max, or under the no-Chinese
+    rule quick-haiku55-xhigh. The sealed boom keeps _launch_gatherer's own GROK_START_FALLBACK / NO_CHINESE_FALLBACK."""
+    default = TOOL_NO_CHINESE_FALLBACK if no_chinese else TOOL_START_FALLBACK
+    env = (os.environ.get(RESEARCH_FALLBACK_ENV) or "").strip()
+    if not env:
+        return default
+    if not _registered_quick(env) or (no_chinese and not non_chinese_agent(env)):
+        print(f"⚠️  research fallback {env!r} is not a registered quick agent"
+              + (" allowed under the no-Chinese rule" if no_chinese and _registered_quick(env) else "")
+              + f"; using {default}", file=sys.stderr)
+        return default
+    return env
+
+
+def helper_agent_choice(value=None, *, no_chinese=False) -> str:
+    """The tool-mode gatherer's legwork helper: an explicit name (--helper-agent), else OC_VIEW_HELPER_AGENT, else
+    CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
+    is always NO_CHINESE_FALLBACK (quick-haiku55-high), whatever was asked."""
+    if no_chinese:
+        return NO_CHINESE_FALLBACK
+    for name, source in ((value, "helper agent"), (os.environ.get(HELPER_AGENT_ENV), "helper agent")):
+        name = (name or "").strip()
+        if name and _registered_quick(name):
+            return name
+        if name:
+            print(f"⚠️  {source} {name!r} is not a registered quick agent; using the next default", file=sys.stderr)
+    return DEFAULT_HELPER_AGENT
 
 
 def research_launch(agent: str) -> dict:
@@ -249,6 +304,55 @@ def _crop(text, width) -> str:
     return text if len(text) <= width else text[:width - 1].rstrip() + "…"
 
 
+READ_EVERY_MESSAGE = ("Read every assistant message of each round you look at, not only the round's final one: an agent "
+                      "often writes its answer beside a tool call and then ends the round with a one-line final message. "
+                      "That holds for the current context file, a native session history and `oc.sh peek` alike; helpers "
+                      "may do that reading.")
+
+
+def _finals_paragraphs(bundle: dict) -> list[str]:
+    """The brief's evidence order (FINALs first) and, when there are any, the consolidators' records listed whole."""
+    finals = final_lines(bundle)
+    out = ["Evidence, in Dan's order. FINALs first: a FINAL is a consolidator's record of a closed scope (a chain, "
+           "unit or wave), the result of a consolidator dedicatedly gathering what matters most and carrying it "
+           "forward. FINALs are primary evidence, among the most important records in a program and more "
+           "important than the Conductor Reports: read them before anything else and select them whole (with no "
+           "question, every one; for a question, every one that bears on it, and when in doubt include it; on a "
+           "delta, those new or changed since the base). A scope still open has no FINAL yet: its current PREFIX "
+           "is the same consolidator's record so far and counts the same way. Leg Results are secondary: "
+           "intermediate results that may hold targeted information that never made it into the FINALs or the "
+           "Conductor Reports, so pay close attention to them whenever the question may be asking something "
+           "found only there: search them, and select the ones that bear on it, whole. Conductor Reports, "
+           "decisions and the Ledger keep their place after the FINALs: the journey around and between the "
+           "closed scopes, the rulings and the open obligations."
+           + ("" if finals else " This program has no FINAL or PREFIX yet.")]
+    if finals:
+        kinds = [final.get("kind") for final in bundle.get("consolidations") or []]
+        counts = [f"{count} {name}" for count, name in (
+            (kinds.count("FINAL"), "FINAL" if kinds.count("FINAL") == 1 else "FINALs"),
+            (kinds.count("PREFIX"), "current PREFIX" if kinds.count("PREFIX") == 1 else "current PREFIXes"),
+            (kinds.count("history summary"), "current history summary" if kinds.count("history summary") == 1
+             else "current history summaries")) if count]
+        out.append(f"The consolidators' records: {', '.join(counts)}, each in the deterministic packet whole, in history "
+                   "order, under its `### consolidation` heading with its handle; `ap HANDLE` hands one over whole. "
+                   "Every one:\n" + "\n".join(finals))
+    return out
+
+
+def _legs_paragraphs(bundle: dict) -> list[str]:
+    """The brief's leg Results, secondary but watched, every leg listed; none when the program has no legs."""
+    legs = leg_lines(bundle)
+    if not legs:
+        return []
+    results = sum(leg.get("status") == "result" for leg in bundle.get("legs") or [])
+    return [f"Leg Results (secondary, but watched): {results} of the program's {len(legs)} legs have a Result, "
+            "and each of those is in the deterministic packet, whole, in history order, under its `### leg` (a quick program's: "
+            "`### quick_leg`) heading with its handle. They are available material for your selection: "
+            "`render node read {\"node_handle\": \"HANDLE\", \"start_line\": FIRST, \"end_line\": LAST}` "
+            "hands over one Result alone, `ap HANDLE` its whole socket, prompt included. Every leg:\n"
+            + "\n".join(legs)]
+
+
 # @beacon[
 #   id=oc-view-research@leg_lines,
 #   slice_labels=opc-boom,
@@ -312,9 +416,10 @@ def final_lines(bundle: dict) -> list[str]:
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its select-never-answer brief, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and the leg Results each listed as available material (final_lines, leg_lines), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its brief. The sealed boom's is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and the leg Results each listed as available material (final_lines, leg_lines), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it; select: today's selection order plus the same outside work), the frame, the earlier questions and the question inline in the first message (the attachment), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
 # ]
-def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None) -> dict:
+def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None,
+                     tools: dict | None = None) -> dict:
     """Write this run's input files and return the gatherer's authoritative prompt.
 
     `bundle` is the fresh deterministic packet (everything the collector selects,
@@ -326,7 +431,13 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     which the writer also receives. There is exactly one output manifest path.
     `packet` (an older stored gathering) is accepted for compatibility and unused:
     the fresh deterministic packet supersedes it.
+
+    `tools` (tool mode: the run's tool_numbers, optionally with "route" and "job", else the run's) returns the
+    tool-mode brief instead (_prepare_tool_research), with the first message's "attachment"; without it every byte
+    of the sealed boom's brief and files is as it was.
     """
+    if tools:
+        return _prepare_tool_research(run, bundle, tools)
     from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, SELECTION_TOKENS, opus_tokens
     scratch = pack.host_path(str(run["scratch"]))
     if not scratch.is_absolute():
@@ -395,43 +506,9 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
                       "answers, verbatim, oldest first (the writer receives it too). Read it first: it says what the new "
                       "question refers to. Select for the new question read in that light; a follow-up often needs more "
                       "depth on what an earlier answer only touched.")
-    finals = final_lines(bundle)
-    prompt.append("Evidence, in Dan's order. FINALs first: a FINAL is a consolidator's record of a closed scope (a chain, "
-                  "unit or wave), the result of a consolidator dedicatedly gathering what matters most and carrying it "
-                  "forward. FINALs are primary evidence, among the most important records in a program and more "
-                  "important than the Conductor Reports: read them before anything else and select them whole (with no "
-                  "question, every one; for a question, every one that bears on it, and when in doubt include it; on a "
-                  "delta, those new or changed since the base). A scope still open has no FINAL yet: its current PREFIX "
-                  "is the same consolidator's record so far and counts the same way. Leg Results are secondary: "
-                  "intermediate results that may hold targeted information that never made it into the FINALs or the "
-                  "Conductor Reports, so pay close attention to them whenever the question may be asking something "
-                  "found only there: search them, and select the ones that bear on it, whole. Conductor Reports, "
-                  "decisions and the Ledger keep their place after the FINALs: the journey around and between the "
-                  "closed scopes, the rulings and the open obligations."
-                  + ("" if finals else " This program has no FINAL or PREFIX yet."))
-    if finals:
-        kinds = [final.get("kind") for final in bundle.get("consolidations") or []]
-        counts = [f"{count} {name}" for count, name in (
-            (kinds.count("FINAL"), "FINAL" if kinds.count("FINAL") == 1 else "FINALs"),
-            (kinds.count("PREFIX"), "current PREFIX" if kinds.count("PREFIX") == 1 else "current PREFIXes"),
-            (kinds.count("history summary"), "current history summary" if kinds.count("history summary") == 1
-             else "current history summaries")) if count]
-        prompt.append(f"The consolidators' records: {', '.join(counts)}, each in the deterministic packet whole, in history "
-                      "order, under its `### consolidation` heading with its handle; `ap HANDLE` hands one over whole. "
-                      "Every one:\n" + "\n".join(finals))
-    prompt.append("Read every assistant message of each round you look at, not only the round's final one: an agent "
-                  "often writes its answer beside a tool call and then ends the round with a one-line final message. "
-                  "That holds for the current context file, a native session history and `oc.sh peek` alike; helpers "
-                  "may do that reading.")
-    legs = leg_lines(bundle)
-    if legs:
-        results = sum(leg.get("status") == "result" for leg in bundle.get("legs") or [])
-        prompt.append(f"Leg Results (secondary, but watched): {results} of the program's {len(legs)} legs have a Result, "
-                      "and each of those is in the deterministic packet, whole, in history order, under its `### leg` (a quick program's: "
-                      "`### quick_leg`) heading with its handle. They are available material for your selection: "
-                      "`render node read {\"node_handle\": \"HANDLE\", \"start_line\": FIRST, \"end_line\": LAST}` "
-                      "hands over one Result alone, `ap HANDLE` its whole socket, prompt included. Every leg:\n"
-                      + "\n".join(legs))
+    prompt += _finals_paragraphs(bundle)
+    prompt.append(READ_EVERY_MESSAGE)
+    prompt += _legs_paragraphs(bundle)
     prompt += [
         f"Budget: your selection should render to about {aim_chars:,} characters (about {aim:,} Opus tokens at "
         f"{CHARS_PER_TOKEN} characters per token); the writer adds orientation, current messages"
@@ -476,6 +553,193 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
             "baselinePath": packet_path, "packetPath": packet_path, "inventoryPath": inventory_path,
             "currentPath": current_path, "basePath": base_path, "changesPath": changes_path,
             "delta": delta, "aimCharacters": aim_chars, "logPath": str(scratch / "gatherer.log")}
+
+
+def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
+    """prepare_research's tool form (specification [ap:GMOCN3] §6, Appendix B, [ap:UZA2ED] tweak 3; contract
+    [ap:547BDB] §0, §2): the same input files, the brief (the socket's note), and the first message's attachment
+    (the brief, the frame, the earlier questions, the question last). A tool answer is a question: never a delta."""
+    from oc_view_answer import DAN_ON_ASKING, chained_ask_request
+    from oc_view_cache import CHARS_PER_TOKEN, opus_tokens
+    from oc_view_summary import THREAD_HEAD
+    scratch = pack.host_path(str(run["scratch"]))
+    if not scratch.is_absolute():
+        raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
+    scratch.mkdir(parents=True, exist_ok=True)
+    manifest_path, dossier_path = str(scratch / "research-manifest.txt"), str(scratch / "dossier.md")
+    packet_path = _write(scratch / "deterministic-packet.txt", str(bundle.get("text") or ""))
+    _write(Path(packet_path + ".provenance.json"), _json(_source_catalog(bundle)))
+    inventory_path = _write(scratch / "fresh-identities.json",
+                            _json(_identities_only(bundle.get("inventory", bundle.get("items", [])))))
+    current = bundle.get("currentText") or bundle.get("current") or ""
+    current = current if isinstance(current, str) else _json(current)
+    current_path = _write(scratch / "current-context.txt", current)
+    route = tools.get("route") or run.get("route") or "direct"
+    job = tools.get("job") or run.get("job") or ("select" if route == "gathered" else "outside")
+    ceiling, selection = int(tools["ceiling"]), int(tools["selection"])
+    thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
+    picks = pack.host_path(str(run["threadFile"])).read_text(encoding="utf-8") if run.get("threadFile") else ""
+    picks = picks[len(THREAD_HEAD):].lstrip("\n") if picks.startswith(THREAD_HEAD) else picks
+    block = str(thread.get("block") or "")
+    orientation = str(bundle.get("orientation") or "")
+    question = json.dumps(run.get("hint"), ensure_ascii=True)
+    frame = opus_tokens(orientation) + opus_tokens(picks) + opus_tokens(current) + opus_tokens(question)
+    if route == "gathered":
+        packet_tokens = None
+        room = max(0, ceiling - frame)
+        aim = max(selection // 2, min(selection, room))  # the selection aim S, never below S/2 at the edge
+    else:
+        packet_tokens = (run.get("plan") or {}).get("estimatedTokens")
+        if not isinstance(packet_tokens, int):
+            packet_tokens = opus_tokens(str(bundle.get("text") or "")) + opus_tokens(picks) + opus_tokens(question)
+        room = aim = max(0, ceiling - packet_tokens)       # H = C - P: the outside hand-off's room
+    no_chinese = run_no_chinese(run)
+    title = str(run.get("title") or run.get("target") or run.get("program") or "program")
+    target = str(run.get("target") or run.get("program"))
+    asked = f'"{target}"' if re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", target) else shlex.quote(target)
+    launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
+    check = f" --check-model {shlex.quote(str(run['checkModel']))}" if run.get("checkModel") else ""
+    ask_flags = f"--max 540 --when-idle 300 --check-answer{check}"
+    sources = scratch / "other-sources.json"
+    earlier_files = [row["path"] for row in thread.get("offered") or [] if row.get("path")]
+
+    files = [f"- the deterministic packet: every program record the collector selects, whole, in source order: "
+             f"{packet_path} (its sources, windows and cut are in the .provenance.json beside it);",
+             f"- the identities-only inventory of every candidate record: {inventory_path};",
+             "- the newest current Conductor/primary-worker context, in whole rounds, each message marked written along "
+             f"the way or its round's final reply (the answering agent receives it anyway): {current_path};"]
+    if sources.is_file():
+        files.append(f"- the other-sources index as data (each entry with its fields, notes and qualifiers): {sources};")
+    if earlier_files:
+        files.append(f"- every offered earlier question with its whole answer: {earlier_files[0]}"
+                     + (f" … {earlier_files[-1]}" if len(earlier_files) > 1 else "") + ";")
+    files.append(f"- the manifest you write: {manifest_path}; your dossier: {dossier_path}.")
+    prompt = [
+        "You are a QUICK WORKER gathering for the boom's tool mode. An answering agent with tools answers Dan's question "
+        "from what you hand over; you gather, you never answer.",
+        f"Target: {title} ({target}). Run: {run['runId']}. Route: {route}; your job: {job}.",
+        f"Output manifest: {manifest_path}",
+        "Your first message holds, below this brief, the frame (the card's Purpose, the SkyView, the current Briefs and "
+        "the other-sources index: what the program uses outside itself, its sessions, the references its decisions "
+        "name), " + ("the earlier questions, " if picks or block else "") + "and Dan's question, last; you need not "
+        "read your socket, which holds this brief. The rest is at these paths:\n" + "\n".join(files)]
+    if job == "outside":
+        prompt.append(f"Your job: the program's whole deterministic packet goes to the answering agent as it is (about "
+                      f"{packet_tokens:,} tokens with the frame): do not select from it. Your job is what lies outside "
+                      "it: the items the other-sources index names, the code (through the Project Map, the Slice Catalog "
+                      "and `beacon.snippet`), session histories, and the program's agents, by asking. Hand over what "
+                      "bears on the question. A record of the packet needs no manifest line (the owner leaves it out, "
+                      "already in the packet): name it by handle in your dossier when it matters.")
+    else:
+        prompt.append("Your job: the packet is over the direct budget, so the answering agent reads your selection from "
+                      "it, not the whole packet. Dan's question leads this selection. Select from the packet the records "
+                      "that answer it, wherever they sit in the program's history (early records as readily as recent "
+                      "ones), whole where they matter, plus enough of the program's journey for perspective; and do the "
+                      "same outside work: the items the other-sources index names, the code (through the Project Map, "
+                      "the Slice Catalog and `beacon.snippet`), session histories, and the program's agents, by asking.")
+        prompt += _finals_paragraphs(bundle)
+    prompt.append(READ_EVERY_MESSAGE + f" Session histories: `bash {launcher} peek --sid ‹id› --index`, then `--at N`; "
+                  f"`bash {launcher} search --grep …`.")
+    if job != "outside":
+        prompt += _legs_paragraphs(bundle)
+    prompt += [
+        f"**Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask whenever one of the program's agents is "
+        "likely to know: the Conductor first, since it holds the program's whole thread; the agent that did the work "
+        "directly (a leg's worker, a RECON, an auditor: the sessions index shows them) when it clearly holds the better "
+        "answer. Ask more than once when that helps: one specific question per ask, with handles. An idle agent "
+        "directly, with the command below, in the foreground; on exit 2 run its printed `--wait-on` line again, in the "
+        "foreground, never resending; exit 4 means it is busy (its refusal prints the retry) or near its context "
+        "limit: ask its Conductor to relay, or read its history; never pass `--force-context`. A running agent: "
+        "through its Conductor, with the request at the end of this brief. A trimmed agent can only be read. Label "
+        "every answer as that agent's word, not checked evidence, and check what can be checked. Every Q&A you use "
+        "goes into your dossier verbatim, so the answering agent never asks it again. Each ask records its 💬 Q&A "
+        "under your own socket, outside the program; waking an agent costs it a cold prompt cache once, and the "
+        "program looks busy while it answers: both are accepted.\n\n"
+        f"How to ask, the question in a quoted heredoc:\n```\nbash {launcher} ask ‹id or {asked}› {ask_flags} "
+        "<<'EOF'\n‹the question›\nEOF\n```",
+        "**Summaries.** You may hand over your own summaries of what you read, labelled as yours, with the handles they "
+        "cover; never in place of a record the question turns on: hand that over whole.",
+        "**Gather, never answer.** You never draft the answer: hand over records whole, your labelled summaries and "
+        "the Q&As. You publish no account and write no answer AP. After saving the manifest, put a short receipt under "
+        "## Result in your own socket.",
+        f"**The hand-off.** One manifest at {manifest_path}, in the oc_pack grammar below, in the order the answering "
+        f"agent should read it; your dossier at {dossier_path}, listed with one `file {dossier_path}` line. The dossier "
+        "holds your summaries, each under `### Summary by the gatherer · ‹what it covers›` with a next line `Covers: "
+        "‹handles›`, then every Q&A you used, each under `### Q&A · ‹agent id› (‹its row›) · ‹asked at›`: the "
+        "question, then `oc.sh ask`'s output verbatim. "
+        + ("An earlier question you attach takes one line `earlier N`, N its number in the list below this brief." if block
+           else "`earlier N` attaches an earlier question of Dan's thread; this question has none to offer."),
+        f"**The budget, measured.** The answering agent's first message may not exceed about {ceiling:,} tokens (C); "
+        + (f"without your hand-off it is about {packet_tokens:,}, so your hand-off has about {room:,} tokens (about "
+           f"{int(room * CHARS_PER_TOKEN):,} characters at {CHARS_PER_TOKEN} characters a token). "
+           if job == "outside" else
+           f"its frame (orientation, the current context, the earlier questions and the question) is about {frame:,}, so "
+           f"your selection and your outside material together have about {room:,} tokens; your selection should render "
+           f"to about {int(aim * CHARS_PER_TOKEN):,} characters (about {aim:,} tokens at {CHARS_PER_TOKEN} characters a "
+           "token). ")
+        + f"After writing the manifest, run `bash {launcher} view_run --measure {run['runId']}`: it renders your "
+        "manifest exactly as the owner will and prints the hand-off's size, the whole first message against C, the "
+        "room left and any gaps (exit 0: it fits; 1: over, its last line says by how much; 2: the run or the manifest "
+        "cannot be read). Trim or summarize until it fits, then measure again. Aim at what the question needs, not at "
+        "the room.",
+        "Read-only sources are unrestricted: APs anywhere, archived handles and line windows, reports/sockets, saved "
+        "searches/sifts/estates, Project Maps/documentation, repository files/code, native session histories and useful "
+        "references. Follow maps and slices for mapped code; distinguish primary snippets from named worktree bytes "
+        "and record observed revisions/hashes when consequential. Outside evidence is allowed when it improves context. "
+        + ("No web lookups: this program is company-facing." if no_chinese else
+           "Web lookups: only public references, never with program content in the query."),
+        "No steers, rulings, direction, acceptance or changes to the target's work: a chained ask is a question to the "
+        "Conductor, which decides.",
+        "Write only your own scratch artifacts, own socket receipt, permitted helper artifacts and recorded Q&A. "
+        + ("No Chinese model may run for this target (the no-Chinese rule). Start a helper only as "
+           f"{NO_CHINESE_FALLBACK}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
+           "usual helper default says. " if no_chinese else
+           f"Legwork helpers are welcome for wide reading: start them with `--agent "
+           f"{helper_agent_choice(run.get('helperAgent'))}` (CAST's outage fallbacks if it fails to start). ")
+        + "Never write target/source/code records, move archives, refresh map/cache, restart a service or open a "
+        "visible browser.",
+        "The manifest's grammar is oc_pack's: ap HANDLE for a whole note; file ABSOLUTE_PATH for saved actual material; "
+        "render FAMILY VERB JSON for a read or exact line window; map/skyview/dock/estate/symbol/text/note also retain "
+        "their existing meanings; `earlier N` is the boom's own line for an earlier question. One-based "
+        "start_line/end_line are inclusive; offset/limit are zero-based skip/count. Whole APs must not be silent guard "
+        "excerpts. Records of the packet and outside material are told apart by node identity, never by title.",
+        "For archived descendants of a live subtree, use an archive-inclusive generic render, not the archive-unaware "
+        "ap subtree shortcut. Preserve archive labels, source line numbers, clocks, selected/omitted reasons and gaps.",
+        "Save search/sift/estate/render reports out of band, then include their actual text with file. A render with "
+        "output_file returns an acknowledgement, NOT a source body. node.search has no output_file. Preserve query, "
+        "scope, exact parameters and page completeness, paging when completeness matters. A <saved file>.provenance.json "
+        "sidecar can carry these facts, source windows/clocks/archive origin and coverage/dependencies for the renderer.",
+        "Earlier boom accounts and answer APs, fork Results, and Navigator or other human-readable accounts are "
+        "commentary: hand over the records they cite, not them, unless the question is about the account itself. A "
+        "FINAL or PREFIX is not commentary: it is the program's own record.",
+        f"**A running agent, through its Conductor.** Ask the Conductor (`bash {launcher} ask {asked} {ask_flags}`, the "
+        "request in the heredoc) with this request, the ‹…› filled in:\n\n"
+        + chained_ask_request("gatherer", launcher=launcher, target=target),
+    ]
+    brief = "\n\n".join(prompt) + "\n"
+    parts = [brief.rstrip("\n"), "# The frame\nThe program's orientation, whole, as the answering agent gets it: the "
+             "card's Purpose, the SkyView, the current Briefs and the other-sources index.\n\n"
+             + (orientation or "(This program's packet carries no orientation.)")]
+    if picks or block:
+        earlier = ["# The earlier questions\nDan's question follows up on earlier questions in his thread: they say "
+                   "what the new question refers to, so read them first and gather for the new question read in that "
+                   "light; a follow-up often needs more depth on what an earlier answer only touched."]
+        if picks:
+            earlier.append("## Attached already\nThe follow-up combiner attached these, oldest first, each with its "
+                           "stored answer verbatim; the answering agent gets them whole (no `earlier` line needed). The "
+                           "answers are earlier model-written accounts, not evidence.\n\n" + picks.strip("\n"))
+        if block:
+            earlier.append(block)
+        parts.append("\n\n".join(earlier))
+    parts.append("# Dan's question (JSON string)\n" + question)
+    attachment = "\n\n".join(parts) + "\n"
+    attachment_path = _write(scratch / "gatherer-first-message.md", attachment)
+    return {"prompt": brief, "attachment": attachment, "attachmentPath": attachment_path, "manifestPath": manifest_path,
+            "dossierPath": dossier_path, "baselinePath": packet_path, "packetPath": packet_path,
+            "inventoryPath": inventory_path, "currentPath": current_path, "basePath": None, "changesPath": None,
+            "delta": False, "route": route, "job": job, "ceilingTokens": ceiling, "packetTokens": packet_tokens,
+            "frameTokens": frame, "roomTokens": room, "aimTokens": aim, "aimCharacters": int(aim * CHARS_PER_TOKEN),
+            "logPath": str(scratch / "gatherer.log")}
 
 
 async def _notify(progress, **updates):
@@ -654,23 +918,179 @@ def _file_facts(path: str, rendered: str) -> dict:
     return facts
 
 
+def lift_earlier(manifest: str) -> tuple[str, list[str]]:
+    """Split the boom-local `earlier N` lines out of a manifest before oc_pack reads it (contract [ap:547BDB] §2):
+    (the rest, line for line, and each `earlier` line's argument in the order written). A `note` written just before
+    an `earlier` line belongs to it and goes with it; lines inside a `note … end` block are never lifted. A manifest
+    without `earlier` lines comes back exactly as it was."""
+    kept, lifted, pending, in_note = [], [], [], False
+    for raw in manifest.splitlines():
+        line = raw.strip()
+        kind, _, rest = line.partition(" ")
+        if in_note:
+            pending.append(raw)
+            in_note = line.lower() != "end"
+        elif not line or line.startswith("#"):
+            (pending if pending else kept).append(raw)
+        elif kind.lower() == "note":
+            pending.append(raw)
+            in_note = not rest.strip()
+        elif kind.lower() == "earlier":
+            lifted.append(rest.strip())
+            pending = []
+        else:
+            kept.extend(pending)
+            kept.append(raw)
+            pending = []
+    if not lifted:
+        return manifest, []
+    return "\n".join(kept + pending) + "\n", lifted
+
+
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def packet_records(packet) -> dict:
+    """The packet's records by full UUID, render_manifest's `packet_handles`: {uuid: {"handle", "ranges",
+    "lineCount", "full"}} from the deterministic packet's items (every record whose text it carries, with the
+    note lines it carries)."""
+    records = {}
+    for item in (packet or {}).get("items") or []:
+        uuid = str(item.get("id") or "").lower()
+        if not _UUID.fullmatch(uuid):
+            continue
+        record = records.setdefault(uuid, {"handle": item.get("handle"), "ranges": [], "lineCount": item.get("lineCount"),
+                                           "full": False})
+        record["ranges"] += [list(window) for window in item.get("ranges") or []]
+        record["full"] = record["full"] or bool(item.get("full"))
+    return records
+
+
+def _note_read(kind, locator):
+    """(node handle, first line, last line or None) for a manifest item that reads one note, whole or a window;
+    None for anything else (a subtree, a search, a render, a symbol, a file, text)."""
+    if kind == "ap":
+        parts = locator.split()
+        return (parts[0], 1, None) if len(parts) == 1 else None
+    match = re.match(r"^(\S+)\s+(\S+)\s+(\{.*\})\s*$", locator) if kind == "render" else None
+    if not match or (match.group(1), match.group(2)) not in (("node", "read"), ("anchor", "point.read")):
+        return None
+    try:
+        params = json.loads(match.group(3))
+    except ValueError:
+        return None
+    handle = params.get("node_handle") if isinstance(params, dict) else None
+    if not isinstance(handle, str) or not handle.strip() or params.get("size_only") or params.get("output_file"):
+        return None
+    try:
+        if "start_line" in params or "end_line" in params:
+            first = int(params.get("start_line") or 1)
+            return handle.strip(), first, int(params["end_line"]) if params.get("end_line") else None
+        if "offset" in params or "limit" in params:
+            first = int(params.get("offset") or 0) + 1
+            return handle.strip(), first, first - 1 + int(params["limit"]) if params.get("limit") else None
+    except (TypeError, ValueError):
+        return None
+    return handle.strip(), 1, None
+
+
+def _covered(record, first, last) -> bool:
+    """Whether the packet carries note lines first..last (last None: to the note's end) of this record."""
+    if record.get("full"):
+        return True
+    last = record.get("lineCount") if last is None else last
+    if not isinstance(last, int):
+        return False
+    merged = []
+    for start, end in sorted((int(a), int(b)) for a, b in record.get("ranges") or []):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return any(start <= first and last <= end for start, end in merged)
+
+
+async def _identity(wf, handle, packet, known):
+    """The full UUID of `handle` when it is a packet record's (its UUID, its own handle, or the resolver's answer),
+    else None: by node identity, never by title. `known` caches the resolver's answers for one render."""
+    value = handle.strip().strip('"').strip("'")
+    if value.lower() in packet:
+        return value.lower()
+    for uuid, record in packet.items():
+        if str(record.get("handle") or "").strip().upper() == value.upper():
+            return uuid
+    if value not in known:
+        known[value] = None
+        try:
+            reply = json.loads(await wf.call("node", "resolve", {"node_handle": value})) if wf is not None else {}
+            candidates = reply.get("candidates") or []
+            known[value] = str(reply.get("resolved_uuid") or reply.get("uuid") or
+                               (candidates[0].get("uuid") if len(candidates) == 1 else "") or "").lower() or None
+        except Exception:  # noqa: BLE001 - an unresolved handle is outside material, rendered (and gapped) as such
+            known[value] = None
+    return known[value] if known[value] in packet else None
+
+
+def handoff_texts(rendered: dict) -> tuple[str, str]:
+    """(text, outsideText) composed from a tool-mode render's aligned `sections` and `items`: the packet records it
+    holds (never one left out or dropped) and the outside material, each in manifest order; "" for an empty side.
+    The owner recomposes with it after a ceiling drop (which takes only rows marked packet)."""
+    sections, items = rendered.get("sections") or [], rendered.get("items") or []
+    inside = [tuple(section) for section, row in zip(sections, items)
+              if row.get("packet") and row.get("status") not in ("omitted", "dropped")]
+    outside = [tuple(section) for section, row in zip(sections, items)
+               if not row.get("packet") and row.get("status") != "dropped"]
+    name = rendered.get("name") or "Boom research"
+    return (pack.compose(name, inside, rendered.get("opening") or "") if inside else "",
+            pack.compose(name + " · gathered outside the packet", outside, OUTSIDE_OPENING) if outside else "")
+
+
 # @beacon[
 #   id=oc-view-research@render_manifest,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Renders ordered oc_pack evidence bodies with whole-note reads and per-item gaps while preserving windows archives saved-query provenance and file hashes.,
+#   comment=Renders ordered oc_pack evidence bodies with whole-note reads and per-item gaps while preserving windows archives saved-query provenance and file hashes; first lifts the boom-local earlier N lines (returned in order, an unknown N a gap) so oc_pack and seat bases stay untouched; with packet_handles (tool mode) marks each item packet or outside by node identity (the resolver, never a title; a window the packet does not carry is outside), returns outsideText beside the packet records' text, and on the direct route leaves a packet item out with the gap reason already in the packet.,
 # ]
-async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research", coverage=None) -> dict:
+async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research", coverage=None, packet_handles=None,
+                          offered=None, direct=False, packet_files=()) -> dict:
     """parse_manifest → per-item render_items → compose, without a parked seat.
 
     Research alone continues after item SystemExit/Exception. oc_pack itself is
     unchanged and still aborts a seat-base build on an item error. File-output
     acknowledgements are gaps, never implicitly loaded files or source bodies.
+
+    `earlier N` lines are lifted out first (lift_earlier) and returned as "earlier", the numbers `offered` (the
+    run's thread["offered"]) holds with a stored answer, in order, without duplicates; any other is a gap. The reply
+    also carries "gaps" (every gap of this hand-off) and "outsideText" ("" without `packet_handles`).
+
+    `packet_handles` (tool mode: packet_records(packet), or plain UUIDs) marks every item "packet" True when it reads
+    a note, whole or a window, that the packet carries (or names one of `packet_files`, the packet's own file), else
+    False; "text" is then the packet records only and "outsideText" the rest, both in manifest order (handoff_texts),
+    and with `direct` a packet item is not rendered at all: status "omitted", gap reason "already in the packet".
     """
+    body, lifted = lift_earlier(manifest)
     try:
-        parsed = pack.parse_manifest(manifest, full=True)
+        parsed = (pack.parse_manifest(body, full=True) if not lifted or body.strip() else
+                  {"maps": [], "skyview": None, "skyview_note": "", "items": []})
     except (SystemExit, Exception) as error:
         raise ResearchError(f"Research manifest could not be parsed: {error}", manifest=manifest) from error
+    stored = {row.get("n"): row for row in offered or [] if isinstance(row, dict)}
+    earlier, earlier_gaps, left_out = [], [], []
+    for argument in lifted:
+        number = int(argument) if re.fullmatch(r"[0-9]+", argument) else None
+        if number in earlier:
+            continue
+        if number in stored and stored[number].get("path"):
+            earlier.append(number)
+        else:
+            earlier_gaps.append({"kind": "earlier", "locator": number if number is not None else argument,
+                               "reason": NO_SUCH_EARLIER if number not in stored else
+                               "that earlier question's answer is no longer stored"})
+    tool = packet_handles is not None
+    packet = ({str(key).lower(): value for key, value in packet_handles.items()} if isinstance(packet_handles, dict)
+              else {str(key).lower(): {"full": True} for key in packet_handles or []})
+    packet_paths = {str(pack.host_path(str(path))) for path in packet_files or ()}
+    known = {}
     ordered = [("ap", handle, "Project Map") for handle in parsed["maps"]]
     if parsed["skyview"]:
         ordered.append(("ap", parsed["skyview"], parsed["skyview_note"] or "SkyView"))
@@ -691,6 +1111,20 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
             reads = _ResearchReads(wf)
             row = {"order": order, "kind": kind, "locator": locator, "note": note, "status": "rendered",
                    **({"orientation": True} if order <= orienting else {})}
+            if tool:
+                read = _note_read(kind, locator)
+                uuid = await _identity(wf, read[0], packet, known) if read else None
+                row["packet"] = bool(uuid and _covered(packet[uuid], read[1], read[2])) or (
+                    kind == "file" and str(pack.host_path(locator)) in packet_paths)
+                if uuid:
+                    row["uuid"] = uuid
+                if direct and row["packet"]:
+                    row.update(status="omitted", reason=ALREADY_IN_PACKET, characters=0, bytes=0, estimatedTokens=0,
+                               calls=[], windows=[], full=False)
+                    left_out.append({"order": order, "kind": kind, "locator": locator, "reason": ALREADY_IN_PACKET})
+                    sections.append(("packet", locator, "", note))
+                    items.append(row)
+                    continue
             try:
                 rendered = await pack.render_items([item], wf=reads)
                 section = rendered[0]
@@ -747,7 +1181,10 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
         if owned is not None and wf is not None:
             await owned.__aexit__(None, None, None)
     opening = "Selected research evidence in source order; gaps and qualifications are not empty sources."
-    text = pack.compose(name, sections, opening)
+    if tool:
+        text, outside = handoff_texts({"sections": sections, "items": items, "name": name, "opening": opening})
+    else:
+        text, outside = pack.compose(name, sections, opening), ""
     merged = copy.deepcopy(coverage or {})
     merged["deterministic"] = copy.deepcopy(coverage or {})
     merged["sourceCoverages"] = copy.deepcopy(file_coverages)
@@ -763,18 +1200,37 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
     merged["trimmed"] = bool(merged.get("trimmed") or merged["omissions"] or
                              any(source.get("trimmed") for source in file_coverages) or
                              any(row["windows"] or row["status"] == "partial" for row in items))
+    handoff = text + outside
     merged.update(status="partial" if gaps or merged.get("status") == "partial" or merged["missing"] or
                   any(source.get("status") == "partial" for source in file_coverages) else "complete",
-                  characters=len(text), bytes=len(text.encode("utf-8")), estimatedTokens=math.ceil(len(text) / 4),
-                  selectedItems=sum(row["status"] != "missing" for row in items), candidateItems=len(items),
+                  characters=len(handoff), bytes=len(handoff.encode("utf-8")), estimatedTokens=math.ceil(len(handoff) / 4),
+                  selectedItems=sum(row["status"] not in ("missing", "omitted") for row in items), candidateItems=len(items),
                   selectedCharacters=sum(row["characters"] for row in items), selectedBytes=sum(row["bytes"] for row in items),
                   items=[{key: value for key, value in row.items() if key not in ("calls", "file")} for row in items])
     return {"text": text, "items": items, "coverage": merged, "dependencies": dependencies, "manifest": manifest,
-            "sections": [list(section) for section in sections], "name": name, "opening": opening}
+            "sections": [list(section) for section in sections], "name": name, "opening": opening,
+            "outsideText": outside, "earlier": earlier,
+            "gaps": sorted(gaps + left_out, key=lambda gap: gap["order"]) + earlier_gaps}
+
+
+async def render_handoff(run: dict, manifest: str, packet: dict, *, wf=None) -> dict:
+    """The tool-mode render of the gatherer's manifest: the one the owner makes after the gatherer and
+    `oc.sh view_run --measure` makes before it finishes, so the two cannot differ. Identity from the packet's records
+    (packet_records), the packet's own file, the run's offered earlier questions (thread["offered"]), and its route
+    (direct: packet records left out, already in the packet)."""
+    scratch = pack.host_path(str(run["scratch"]))
+    return await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
+                                 coverage=(packet or {}).get("coverage"), packet_handles=packet_records(packet),
+                                 offered=(run.get("thread") or {}).get("offered") or [],
+                                 direct=run.get("route") == "direct",
+                                 packet_files=[str(scratch / "deterministic-packet.txt")])
 
 
 def _gathering_action(run, prepared, items):
-    """How the selection relates to the deterministic hand-off: whole files approved or a selection."""
+    """How the selection relates to the deterministic hand-off: whole files approved or a selection (tool mode: the
+    gatherer's job, outside or select)."""
+    if prepared.get("job"):
+        return prepared["job"]
     evidence = [row for row in items if row["kind"] != "text" and row["status"] != "missing"]
     whole = {prepared.get("packetPath"), prepared.get("changesPath")} - {None}
     if evidence and all(row["kind"] == "file" and row["locator"] in whole for row in evidence):
@@ -782,16 +1238,19 @@ def _gathering_action(run, prepared, items):
     return "delta-select" if prepared.get("delta") else "select"
 
 
-def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known, no_chinese=False):
-    """Start the chosen seat. A Grok refusal before any session id falls back once to GLM, never to GPT;
-    under the no-Chinese rule to Haiku instead, and no launch whose model is not allow-listed ever starts."""
+def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known, no_chinese=False, fallback=None,
+                     attachment=None, target=None):
+    """Start the chosen seat. A Grok refusal before any session id falls back once, never to GPT: to `fallback`
+    when given (tool mode: research_fallback), else the sealed boom's GLM, under the no-Chinese rule its Haiku; no
+    launch whose model is not allow-listed ever starts. `attachment` and `target` reach the seat (_start_one)."""
     requested = agent
-    fallback = NO_CHINESE_FALLBACK if no_chinese else GROK_START_FALLBACK
+    fallback = fallback or (NO_CHINESE_FALLBACK if no_chinese else GROK_START_FALLBACK)
 
     def start(launch):
         if no_chinese and not non_chinese_model(launch["model"]):
             raise SystemExit(f"{launch['agent']} ({launch['model']}) is not allowed under the no-Chinese rule; not started")
-        return _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated)
+        return _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated,
+                          attachment=attachment, target=target)
 
     launch = research_launch(agent)
     try:
@@ -815,13 +1274,17 @@ def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known
     return sid, launch
 
 
-def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom"):
+def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
+               attachment=None, target=None):
     """One boom seat through oc_seat.start_quick: the gatherer (its launch stamp oc_view.research · MGR_TOOL.boom), or
-    the finder (oc_view_find passes oc_view.find · MGR_TOOL.finder)."""
+    the finder (oc_view_find passes oc_view.find · MGR_TOOL.finder). An `attachment` (the tool-mode gatherer's brief,
+    frame and question) and a context `target` are passed by name only when given, so a start without them is
+    exactly as before."""
+    extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
     return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
                        model=launch["model"], variant=launch["variant"], program=None, parent_seat=None,
                        lookup_conductor=False, map_handles=[], title=title, launcher=launcher,
-                       default_row=default_row)
+                       default_row=default_row, **extra)
 
 
 def _existing_inputs(run: dict) -> dict:
@@ -842,9 +1305,10 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT; under the no-Chinese rule, the run's or the program's, a Chinese choice becomes Grok, the fallback is Haiku and a helper on a Chinese model is flagged on the investigator) for a full or delta selection, then returns its rendered manifest, native usage and investigator provenance without writing an account.,
+#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT; under the no-Chinese rule, the run's or the program's, a Chinese choice becomes Grok, the fallback is Haiku and a helper on a Chinese model is flagged on the investigator) for a full or delta selection, then returns its rendered manifest, native usage and investigator provenance without writing an account. In tool mode (run["tools"]) it passes the tool brief's attachment (frame, earlier questions, question) and any seat target through to the start, defaults to quick-grok47sub-xhigh with the tool fallback (research_fallback), and renders by identity (render_handoff: text, outsideText, earlier, gaps).,
 # ]
-async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None) -> dict:
+async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
+                          target=None) -> dict:
     """Gather selected actual bodies for oc_view_run's existing render/write tail.
 
     Only the gatherer child socket is captured here. Account cache, sealed
@@ -857,10 +1321,15 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
     A Grok start that refuses before a session exists falls back once to GLM.
     The no-Chinese rule (run_no_chinese: the run record's or the program's) is
     applied here again, whoever requested the run: no Chinese model starts.
+    Tool mode (`run["tools"]`, the run's tool_numbers, with its route and job)
+    writes the tool brief, starts the seat with its first-message attachment and
+    `target` (a context fraction; None: the agent's own profile), falls back by
+    research_fallback, and renders through render_handoff.
     """
     no_chinese = run_no_chinese(run)
+    tools = run.get("tools") if isinstance(run.get("tools"), dict) else None
     resuming = run.get("resumeGatherer") is True
-    prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, base=base)
+    prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, base=base, tools=tools)
     recovery = {key: prepared[key] for key in ("manifestPath", "logPath", "baselinePath", "packetPath")}
     recovery.update(runId=run["runId"], result=run.get("result"), resumeGatherer=resuming,
                     sessionId=run["sessionId"] if resuming else None,
@@ -885,7 +1354,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
             recovery["gathererSocket"] = socket
         await _notify(progress, phase="gathering", gathererSocket=socket,
                       manifestPath=prepared["manifestPath"], logPath=prepared["logPath"],
-                      gathererInputs={key: value for key, value in prepared.items() if key != "prompt"})
+                      gathererInputs={key: value for key, value in prepared.items() if key not in ("prompt", "attachment")})
         loop = asyncio.get_running_loop()
 
         def allocated(sid):
@@ -895,9 +1364,11 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         launch = None
         if not resuming:
             sid, launch = await asyncio.to_thread(
-                _launch_gatherer, research_agent_choice(run.get("researchAgent"), no_chinese=no_chinese), socket=socket,
-                title="Boom research · " + str(run.get("title") or "program"), log_path=prepared["logPath"],
-                allocated=allocated, session_known=lambda: recovery.get("sessionId"), no_chinese=no_chinese)
+                _launch_gatherer, research_agent_choice(run.get("researchAgent"), no_chinese=no_chinese, tools=tools),
+                socket=socket, title="Boom research · " + str(run.get("title") or "program"), log_path=prepared["logPath"],
+                allocated=allocated, session_known=lambda: recovery.get("sessionId"), no_chinese=no_chinese,
+                **({"fallback": research_fallback(no_chinese=no_chinese), "attachment": prepared.get("attachment"),
+                    "target": target} if tools else {}))
             recovery["investigator"] = investigator_of(launch)
             await _notify(progress, investigator=recovery["investigator"])
         if recovery["sessionId"] != sid:
@@ -922,8 +1393,9 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         manifest = manifest_file.read_text(encoding="utf-8")
         await _notify(progress, phase="rendering", sessionId=sid, usage=usage,
                       investigator=recovery.get("investigator"))
-        rendered = await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
-                                         coverage=bundle.get("coverage"))
+        rendered = (await render_handoff(run, manifest, bundle, wf=wf) if tools else
+                    await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
+                                          coverage=bundle.get("coverage")))
         action = _gathering_action(run, prepared, rendered["items"])
         await _notify(progress, phase="rendering", gatheringAction=action)
         rendered.update(usage=usage, sessionId=sid, gathererSocket=socket,

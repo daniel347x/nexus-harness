@@ -1258,15 +1258,150 @@ def wait_runs(pending, seconds, *, root=None, sleep=time.sleep, clock=time.monot
         sleep(min(2.0, max(0.0, deadline - clock())))
 
 
+def earlier_keys(thread, numbers) -> list:
+    """The earlier questions a tool answer attaches: the combiner's picks (thread["selected"]) plus the gatherer's
+    `earlier N` lines (render_manifest's "earlier", numbers into thread["offered"]), in offered order, oldest first."""
+    thread = thread if isinstance(thread, dict) else {}
+    offered = [row for row in thread.get("offered") or [] if isinstance(row, dict) and row.get("key")]
+    numbers = set(numbers or [])
+    wanted = set(thread.get("selected") or []) | {row["key"] for row in offered if row.get("n") in numbers}
+    keys = [row["key"] for row in offered if row["key"] in wanted]
+    return keys + [key for key in thread.get("selected") or [] if key not in keys]
+
+
+def tool_material(cache, run, packet, rendered) -> dict:
+    """The answering agent's material for a tool run, from the packet and the gatherer's render (render_handoff),
+    as `view_run --measure` composes it for the gatherer and the owner after it: {"bundle", "thread", "gathered",
+    "chosen", "threadRecord"} for build_prompt(bundle, …, thread=, gathered=). Direct: the whole packet; gathered:
+    the packet's frame with the gatherer's packet selection in place of its history, as the sealed gathered route
+    has it. The thread is every chosen earlier question whole (earlier_keys, thread_block in tool mode)."""
+    from oc_view_summary import thread_block
+    whole = {key: value for key, value in (packet or {}).items() if key != "changes"}
+    if run.get("route") == "gathered":
+        orientation = whole.get("orientation") or ""
+        if orientation and orientation in (rendered.get("text") or ""):
+            orientation = ""
+        bundle = {**whole, **rendered, "orientation": orientation, "history": "", "overlays": ""}
+    else:
+        bundle = whole
+    chosen = earlier_keys(run.get("thread"), rendered.get("earlier"))
+    thread = thread_block(cache.entries(), chosen, tools=True) if chosen else {"text": ""}
+    return {"bundle": bundle, "thread": thread["text"], "gathered": rendered.get("outsideText") or "",
+            "chosen": chosen, "threadRecord": {key: value for key, value in thread.items() if key != "text"}}
+
+
+async def _answer_overhead(run, prompt, wf):
+    """The answering seat's fixed overhead around the material (piece 7's brief and the three clauses, read live),
+    in tokens, for --measure's informational line; None when it cannot be had. The brief is composed in a throwaway
+    folder, so the run's own scratch is never written (Conductor -001's ruling: not counted against C)."""
+    import tempfile
+    from oc_view_cache import opus_tokens
+    try:
+        from oc_view_answer import prepare_answer, read_clauses
+        clauses = await read_clauses(wf)
+        with tempfile.TemporaryDirectory(prefix="boom-measure-") as folder:
+            made = prepare_answer({**run, "scratch": folder}, prompt, clauses=clauses)
+        return opus_tokens(max(0, len(made["attachment"]) - len(prompt)))
+    except Exception:  # noqa: BLE001 - an informational line only
+        return None
+
+
+# @beacon[
+#   id=oc-view-run@measure,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=oc.sh view_run --measure RUN, the tool-mode gatherer's check before it finishes: reads the run receipt, the packet the owner froze (research-input.json) and the gatherer's manifest, renders it exactly as the owner will (render_handoff), composes the answering agent's first message (tool_material, build_prompt with thread and gathered) and prints the hand-off's size, the whole first message against C, the room left and every gap, one line each; exit 0 fits, 1 over (the last line says by how much), 2 the run, its packet or its manifest missing or unparseable.,
+# ]
+async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[str]]:
+    """(exit code, lines) for `oc.sh view_run --measure RUN` (contract [ap:547BDB] §2). It reads what the owner leaves
+    for a tool run: ‹cache›/‹program›/runs/RUN/run.json (scratch, tools, route, thread, hint, row, manifestPath),
+    ‹scratch›/research-input.json {"packet": …} and the manifest (manifestPath, else ‹scratch›/research-manifest.txt)."""
+    from oc_view_cache import CHARS_PER_TOKEN, Cache, ROOT, opus_tokens
+    from oc_view_research import ResearchError, render_handoff
+    from oc_view_summary import build_prompt
+    root = Path(root or ROOT)
+    run = find_run(run_id, root=root)
+    if not run:
+        return 2, [f"❌ No boom run {run_id} under {root}: nothing to measure."]
+    numbers = run.get("tools") if isinstance(run.get("tools"), dict) else {}
+    if not numbers.get("ceiling") or not run.get("scratch"):
+        return 2, [f"❌ Run {run_id} is not a tool-mode run with a scratch folder: nothing to measure."]
+    scratch = Path(run["scratch"])
+    packet = (load_json(scratch / "research-input.json") or {}).get("packet")
+    if not isinstance(packet, dict):
+        return 2, [f"❌ Run {run_id}'s packet is not on disk ({scratch / 'research-input.json'}): nothing to measure."]
+    path = Path(str(run.get("manifestPath") or scratch / "research-manifest.txt"))
+    try:
+        manifest = path.read_text(encoding="utf-8")
+    except OSError:
+        manifest = ""
+    if not manifest.strip():
+        return 2, [f"❌ The manifest {path} is missing or empty: write it, then measure again."]
+    try:
+        rendered = await render_handoff(run, manifest, packet, wf=wf)
+    except ResearchError as error:
+        return 2, [f"❌ {error}"]
+    material = tool_material(Cache(run["program"], root=root), run, packet, rendered)
+    row = run.get("row") or {}
+    prompt = build_prompt(material["bundle"], card=row.get("card"), prior=None, current=None, hint=run.get("hint"),
+                          now=time.time() if now is None else now, state=row.get("state"),
+                          thread=material["thread"] or None, gathered=material["gathered"] or None)
+    ceiling, tokens = int(numbers["ceiling"]), opus_tokens(prompt)
+    rows = rendered.get("items") or []
+    handoff = len(rendered.get("text") or "") + len(rendered.get("outsideText") or "")
+    counts = [f"{sum(not r.get('packet') and r['status'] != 'missing' for r in rows)} from outside the packet",
+              f"{sum(bool(r.get('packet')) and r['status'] not in ('missing', 'omitted') for r in rows)} from the packet",
+              f"{sum(r['status'] == 'omitted' for r in rows)} left out as already in the packet"]
+    earlier = rendered.get("earlier") or []
+    lines = [f"Hand-off: {handoff:,} characters rendered, about {opus_tokens(handoff):,} tokens ({', '.join(counts)}"
+             + (f"; earlier {', '.join(map(str, earlier))}" if earlier else "") + ").",
+             f"First message: about {tokens:,} of {ceiling:,} tokens (C, this size's ceiling; {len(prompt):,} characters).",
+             f"Room left: about {ceiling - tokens:,} tokens ({int((ceiling - tokens) * CHARS_PER_TOKEN):,} characters)."
+             if tokens <= ceiling else "Room left: none."]
+    overhead = await _answer_overhead(run, prompt, wf) if wf is not None else None
+    if overhead is not None:
+        lines.append(f"Answering brief and clauses: about {overhead:,} tokens, not counted against the ceiling.")
+    gaps = rendered.get("gaps") or []
+    lines += [f"Gap: {gap.get('kind')} {gap.get('locator')}: {gap.get('reason')}" for gap in gaps] or ["Gaps: none."]
+    if tokens > ceiling:
+        over = tokens - ceiling
+        lines.append(f"Over by about {over:,} tokens ({int(over * CHARS_PER_TOKEN):,} characters): trim or summarize "
+                     "your hand-off, then measure again.")
+        return 1, lines
+    return 0, lines
+
+
 def main(argv=None):
-    """Internal launcher route, not another public boom/research command."""
+    """Internal launcher route, not another public boom/research command; `--measure RUN` is the tool-mode
+    gatherer's own check of its hand-off (measure)."""
+    import sys
     from oc_view_cache import Cache, ROOT, SCRATCH
-    parser = argparse.ArgumentParser(description="Internal detached boom owner")
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--run", required=True)
+    parser = argparse.ArgumentParser(description="Internal detached boom owner; --measure RUN measures a tool-mode "
+                                                 "gatherer's hand-off against the answering agent's ceiling")
+    parser.add_argument("--program")
+    parser.add_argument("--run")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--scratch", type=Path, default=SCRATCH)
+    parser.add_argument("--measure", metavar="RUN", help="render RUN's gatherer manifest as the owner will and print "
+                        "its size against the ceiling C (exit 0 fits, 1 over, 2 missing or unparseable)")
     args = parser.parse_args(argv)
+    if args.measure:
+        async def measured():
+            try:
+                from oc_seal import SealClient
+                client = SealClient()
+                wf = await client.__aenter__()
+            except Exception:  # noqa: BLE001 - no daemon: the items that need Workflowy become gaps
+                return await measure(args.measure, root=args.root)
+            try:
+                return await measure(args.measure, root=args.root, wf=wf)
+            finally:
+                await client.__aexit__(None, None, None)
+        code, lines = asyncio.run(measured())
+        print("\n".join(lines), file=sys.stderr if code == 2 else sys.stdout)
+        return code
+    if not (args.program and args.run):
+        parser.error("the following arguments are required: --program, --run")
     cache = Cache(args.program, root=args.root, scratch=args.scratch)
     result = asyncio.run(owner(cache, args.run))
     return 0 if result and result.get("state") == "ready" else 1

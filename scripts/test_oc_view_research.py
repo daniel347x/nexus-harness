@@ -801,3 +801,354 @@ def test_a_helper_on_a_chinese_model_under_the_rule_is_shown_on_the_investigator
     result = asyncio.run(research.gather_research(run_record(tmp_path, noChinese=True), source_bundle(), wf=wf))
     assert result["investigator"]["chineseHelpers"] == ["ses_DS_HELPER"]
     assert "⚠️ yet a helper ran on a Chinese model: ses_DS_HELPER" in research.investigator_line(result["investigator"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Tool mode (piece 8 of the tool-mode build; specification [ap:GMOCN3] §6, Appendix B, [ap:UZA2ED] tweak 3;
+# contract [ap:547BDB] §0, §2): the gatherer's brief and first message, earlier N, packet versus outside, the
+# fallback by mode and `oc.sh view_run --measure`.
+
+TOOLS = {"size": "large", "budget": 250_000, "selection": 200_000, "ceiling": 375_000, "target": 0.525}
+PKT_UUID = "11111111-2222-3333-4444-555555555555"
+WIN_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+OUT_UUID = "99999999-8888-7777-6666-555555555555"
+TWIN_UUID = "77777777-6666-5555-4444-333333333333"
+ORIENTATION = ("### Card Purpose\n\nWhy the program exists.\n\n### skyview · [ap:SKY001] · The SkyView\nThe SkyView body."
+               "\n\n### Other sources\n#### A · The StageConfiguration\n- Project Map · [ap:MAP001]")
+
+
+def tool_run(tmp_path, *, route="direct", **changes):
+    return run_record(tmp_path, mode="tools", hint="Why did unit 3 change its approach?", tools=dict(TOOLS),
+                      route=route, job="outside" if route == "direct" else "select",
+                      plan={"estimatedTokens": 120_000}, gathererParent="[ap:MGRDOC]", **changes)
+
+
+def tool_bundle(**changes):
+    items = [{"id": PKT_UUID, "handle": "[ap:PKT001]", "class": "report", "text": "Packet report", "ranges": [[1, 40]],
+              "lineCount": 40, "full": True},
+             {"id": WIN_UUID, "handle": WIN_UUID, "class": "leg", "text": "Leg Result", "ranges": [[22, 131]],
+              "lineCount": 131, "full": False}]
+    return source_bundle(orientation=ORIENTATION, items=items, history="Report body.", overlays="Whole Ledger.",
+                         **changes)
+
+
+class ToolWF(FakeWF):
+    """FakeWF with the resolver: `uuids` maps a handle to the node's full UUID (absent: unresolvable)."""
+
+    def __init__(self, replies=None, uuids=None):
+        super().__init__(replies)
+        self.uuids = uuids or {}
+
+    async def call(self, family, verb, params=None):
+        if (family, verb) == ("node", "resolve"):
+            self.calls.append((family, verb, dict(params or {})))
+            uuid = self.uuids.get(params["node_handle"])
+            return json.dumps({"success": True, "resolved_uuid": uuid} if uuid else {"success": False, "candidates": []})
+        return await super().call(family, verb, params)
+
+
+def offered_thread(tmp_path, *, block="## Earlier questions in Dan's thread: yours to choose\n- `earlier 1` · answered"):
+    path = tmp_path / "earlier" / "01.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("Earlier answer one, whole.", encoding="utf-8")
+    return {"offered": [{"n": 1, "key": "k1", "question": "Earlier one?", "at": 1, "characters": 26, "path": str(path)},
+                        {"n": 2, "key": "k2", "question": "Earlier two?", "at": 2, "characters": 9, "path": None}],
+            "selected": [], "selectedBy": "combiner", "bypass": False, "block": block}
+
+
+def test_the_outside_job_s_brief_and_first_message_carry_the_frame_the_thread_and_the_question(tmp_path):
+    from oc_view_answer import DAN_ON_ASKING
+    from oc_view_summary import THREAD_HEAD
+    picks = tmp_path / "earlier-questions.md"
+    picks.write_text(THREAD_HEAD + "\n\n### Earlier question 1 · answered then\nQuestion (JSON string): \"Before?\"\n\n"
+                     "Answer (verbatim):\nThe picked answer, whole.", encoding="utf-8")
+    run = tool_run(tmp_path, threadFile=str(picks), thread=offered_thread(tmp_path), checkModel="claude-haiku-5-5:xhigh")
+    prepared = research.prepare_research(run, tool_bundle(), tools=TOOLS)
+    brief, attachment = prepared["prompt"], prepared["attachment"]
+    assert brief.startswith("You are a QUICK WORKER gathering for the boom's tool mode. An answering agent with tools "
+                            "answers Dan's question from what you hand over; you gather, you never answer.")
+    for phrase in ("Route: direct; your job: outside", "do not select from it", "(about 120,000 tokens with the frame)",
+                   "the items the other-sources index names", "already in the packet", DAN_ON_ASKING,
+                   "the Conductor first, since it holds the program's whole thread",
+                   "ask ‹id or \"[ap:TARGET]\"› --max 540 --when-idle 300 --check-answer --check-model "
+                   "claude-haiku-5-5:xhigh <<'EOF'", "never pass `--force-context`", "I am the boom's gatherer",
+                   "Every Q&A you use goes into your dossier verbatim", "**Summaries.**",
+                   "labelled as yours, with the handles they cover", "**Gather, never answer.**",
+                   f"listed with one `file {tmp_path / 'dossier.md'}` line", "### Summary by the gatherer · ‹what it covers›",
+                   "`Covers: ‹handles›`", "### Q&A · ‹agent id› (‹its row›) · ‹asked at›", "`earlier N`",
+                   "may not exceed about 375,000 tokens (C); without your hand-off it is about 120,000, so your hand-off "
+                   "has about 255,000 tokens", "view_run --measure research-test-run", "Aim at what the question needs",
+                   "`--agent quick-ds41go-flash`", "Web lookups: only public references",
+                   f"the other-sources index", str(tmp_path / "earlier" / "01.md")):
+        assert phrase in brief, phrase
+    # Tweak 3 and §8.2: no sealed selection rule, no "ONLY the current Conductor", no writer anywhere in the brief.
+    for gone in ("Select, never answer", "ONLY the current Conductor", "FINALs first", "Effective question"):
+        assert gone not in brief, gone
+    assert "writer" not in brief.lower()
+    assert prepared["aimCharacters"] == int(255_000 * 2.2) and prepared["roomTokens"] == 255_000
+    assert (prepared["route"], prepared["job"], prepared["packetTokens"]) == ("direct", "outside", 120_000)
+    # The first message: the brief, then the frame whole, the earlier questions, and the question last.
+    assert attachment.startswith(brief.rstrip("\n") + "\n\n# The frame\n") and ORIENTATION in attachment
+    assert "The SkyView body." not in brief and THREAD_HEAD.splitlines()[0] not in attachment
+    order = [attachment.index(marker) for marker in ("# The frame", "# The earlier questions", "The picked answer, whole.",
+                                                     "`earlier 1` · answered", "# Dan's question (JSON string)")]
+    assert order == sorted(order)
+    assert attachment.endswith('# Dan\'s question (JSON string)\n"Why did unit 3 change its approach?"\n')
+    assert Path(prepared["attachmentPath"]).read_text(encoding="utf-8") == attachment
+    assert "writer" not in attachment.split("# The frame")[0].lower()
+
+
+def test_the_select_job_keeps_today_s_evidence_order_and_aims_at_s_never_below_half(tmp_path):
+    legs = [{"id": "l1", "handle": "[ap:LEG001]", "title": "⚖️ RESULT · U47 · Leg 1", "class": "leg", "unit": None,
+             "leg": "Leg 1", "status": "result", "conductor": 7, "lines": [5, 9], "lineCount": 9, "characters": 900}]
+    small = research.prepare_research(tool_run(tmp_path / "small", route="gathered"),
+                                      tool_bundle(consolidations=FINALS, legs=legs), tools=TOOLS)
+    brief = small["prompt"]
+    for phrase in ("Route: gathered; your job: select", "Dan's question leads this selection", "and do the same outside "
+                   "work", "FINALs first", "The consolidators' records: 2 FINALs, 1 current PREFIX",
+                   "Leg Results (secondary, but watched)", "your selection should render to about 440,000 characters "
+                   "(about 200,000 tokens", "your selection and your outside material together have about"):
+        assert phrase in brief, phrase
+    assert "writer" not in brief.lower() and "Select, never answer" not in brief
+    assert small["aimTokens"] == 200_000
+    # At the edge the room under C sets the aim, never below S / 2 (100K here).
+    edge = research.prepare_research(tool_run(tmp_path / "edge", route="gathered"),
+                                     tool_bundle(currentText="m" * int(250_000 * 2.2)), tools=TOOLS)
+    assert 100_000 < edge["aimTokens"] == edge["roomTokens"] < 200_000
+    floor = research.prepare_research(tool_run(tmp_path / "floor", route="gathered"),
+                                      tool_bundle(currentText="m" * int(330_000 * 2.2)), tools=TOOLS)
+    assert floor["aimTokens"] == 100_000 and floor["roomTokens"] < 100_000
+
+
+def test_the_tool_brief_under_the_no_chinese_rule_names_only_haiku_helpers_and_no_web(tmp_path):
+    brief = research.prepare_research(tool_run(tmp_path, noChinese=True, helperAgent="quick-ds41go-flash"),
+                                      tool_bundle(), tools=TOOLS)["prompt"]
+    assert f"Start a helper only as {research.NO_CHINESE_FALLBACK}, never DeepSeek, GLM" in brief
+    assert "quick-ds41go-flash" not in brief and "No web lookups: this program is company-facing." in brief
+    assert research.helper_agent_choice("quick-ds41go-flash", no_chinese=True) == "quick-haiku55-high"
+    assert research.helper_agent_choice("quick-sol61-high") == "quick-sol61-high"
+    assert research.helper_agent_choice(None) == research.DEFAULT_HELPER_AGENT
+
+
+def test_earlier_lines_are_lifted_before_oc_pack_returned_in_order_and_an_unknown_number_is_a_gap(tmp_path):
+    saved = tmp_path / "saved.txt"
+    saved.write_text("Saved body.", encoding="utf-8")
+    manifest = (f"note why it matters\nearlier 1\ntext First\nearlier 7\nearlier 1\nearlier 2\n"
+                f"note\nearlier 3 is only words inside a note block\nend\nfile {saved}\nearlier three\n")
+    assert research.lift_earlier("ap [ap:A]\nnote x\nfile /f\n") == ("ap [ap:A]\nnote x\nfile /f\n", [])
+    rest, lifted = research.lift_earlier(manifest)
+    assert lifted == ["1", "7", "1", "2", "three"] and "earlier 3 is only words" in rest and "why it matters" not in rest
+    result = asyncio.run(research.render_manifest(manifest, wf=FakeWF(), packet_handles={},
+                                                  offered=offered_thread(tmp_path)["offered"]))
+    assert result["earlier"] == [1]
+    assert [(row["kind"], row["locator"], row["note"]) for row in result["items"]] == [
+        ("text", "First", ""), ("file", str(saved), "earlier 3 is only words inside a note block")]
+    assert [gap for gap in result["gaps"] if gap["kind"] == "earlier"] == [
+        {"kind": "earlier", "locator": 7, "reason": "no such earlier question"},
+        {"kind": "earlier", "locator": 2, "reason": "that earlier question's answer is no longer stored"},
+        {"kind": "earlier", "locator": "three", "reason": "no such earlier question"}]
+    assert result["coverage"]["status"] == "complete"  # a wrong number is the hand-off's gap, not the evidence's
+    only = asyncio.run(research.render_manifest("earlier 1\n", wf=FakeWF(), packet_handles={},
+                                                offered=offered_thread(tmp_path)["offered"]))
+    assert only["earlier"] == [1] and only["items"] == [] and only["text"] == only["outsideText"] == ""
+    # The sealed boom: the line no longer breaks its manifest, and nothing else changes.
+    sealed = asyncio.run(research.render_manifest(f"earlier 1\nfile {saved}\n"))
+    assert "packet" not in sealed["items"][0] and sealed["outsideText"] == "" and "Saved body." in sealed["text"]
+    assert sealed["gaps"] == [{"kind": "earlier", "locator": 1, "reason": "no such earlier question"}]
+
+
+def identity_case(tmp_path, *, direct):
+    wf = ToolWF({"[ap:OUT001]": "[name: not editable] [ap:OUT001] Outside record\n\nOutside body.",
+                 "[ap:TWIN01]": "[name: not editable] [ap:TWIN01] Packet report\n\nA twin's body under the packet's title.",
+                 "[ap:PKT001]": "[name: not editable] [ap:PKT001] Packet report\n\nPacket body.",
+                 "11111111": "[name: not editable] [ap:PKT001] Packet report\n\nPacket body by its short handle.",
+                 "aaaaaaaa": "30 | Leg Result line"},
+                {"[ap:OUT001]": OUT_UUID, "[ap:TWIN01]": TWIN_UUID, "11111111": PKT_UUID, "aaaaaaaa": WIN_UUID})
+    inside = json.dumps({"node_handle": "aaaaaaaa", "start_line": 30, "end_line": 60})
+    beyond = json.dumps({"node_handle": "aaaaaaaa", "start_line": 1, "end_line": 21})
+    packet_file = tmp_path / "deterministic-packet.txt"
+    packet_file.write_text("The whole packet.", encoding="utf-8")
+    manifest = (f"ap [ap:PKT001]\nap [ap:OUT001]\nap 11111111\nrender node read {inside}\nrender node read {beyond}\n"
+                f"ap [ap:TWIN01]\nfile {packet_file}\n")
+    result = asyncio.run(research.render_manifest(manifest, wf=wf, packet_handles=research.packet_records(tool_bundle()),
+                                                  direct=direct, packet_files=[str(packet_file)]))
+    return wf, result
+
+
+def test_packet_records_and_outside_material_are_told_apart_by_node_identity_never_by_title(tmp_path):
+    wf, gathered = identity_case(tmp_path, direct=False)
+    assert [row["packet"] for row in gathered["items"]] == [True, False, True, True, False, False, True]
+    assert all(row["status"] == "rendered" for row in gathered["items"])
+    assert "Packet body." in gathered["text"] and "Packet body by its short handle." in gathered["text"]
+    assert "Outside body." in gathered["outsideText"] and "A twin's body" in gathered["outsideText"]
+    assert "Outside body." not in gathered["text"] and "Packet body." not in gathered["outsideText"]
+    assert gathered["outsideText"].index("Outside body.") < gathered["outsideText"].index("A twin's body")
+    assert research.handoff_texts(gathered) == (gathered["text"], gathered["outsideText"])
+    assert gathered["coverage"]["characters"] == len(gathered["text"]) + len(gathered["outsideText"])
+    # The direct route: a packet record is already in the answering agent's material: never read, left out, a gap.
+    wf, direct = identity_case(tmp_path, direct=True)
+    assert [row["status"] for row in direct["items"]] == ["omitted", "rendered", "omitted", "omitted", "rendered",
+                                                           "rendered", "omitted"]
+    assert direct["text"] == "" and "Outside body." in direct["outsideText"] and "Packet body" not in direct["outsideText"]
+    assert [gap["locator"] for gap in direct["gaps"] if gap["reason"] == "already in the packet"] == [
+        "[ap:PKT001]", "11111111", direct["items"][3]["locator"], str(tmp_path / "deterministic-packet.txt")]
+    reads = [params.get("node_handle") for family, verb, params in wf.calls if verb == "read"]
+    assert "[ap:PKT001]" not in reads and "11111111" not in reads and "[ap:OUT001]" in reads
+    assert direct["coverage"]["status"] == "complete" and direct["coverage"]["selectedItems"] == 3
+
+
+def test_the_tool_gatherer_starts_with_its_attachment_and_target_and_renders_by_identity(tmp_path, monkeypatch):
+    wf = ToolWF(uuids={"[ap:OUT001]": OUT_UUID})
+    run = tool_run(tmp_path, thread=offered_thread(tmp_path))
+    launches, _, _ = fake_native(monkeypatch, wf, "ap [ap:PKT001]\nap [ap:OUT001]\nearlier 1\n")
+    events = []
+    result = asyncio.run(research.gather_research(run, tool_bundle(), wf=wf, target=0.6,
+                                                  progress=lambda **kw: events.append(kw)))
+    prepared = research.prepare_research(tool_run(tmp_path / "again", thread=offered_thread(tmp_path)), tool_bundle(),
+                                         tools=TOOLS)
+    assert launches[0]["agent"] == research.TOOL_RESEARCH_AGENT == "quick-grok47sub-xhigh"
+    assert launches[0]["target"] == 0.6 and launches[0]["attachment"].startswith(wf.prompt.rstrip("\n") + "\n\n# The frame")
+    assert launches[0]["attachment"].replace(str(tmp_path / "again"), str(tmp_path)) == prepared["attachment"].replace(
+        str(tmp_path / "again"), str(tmp_path))
+    assert wf.prompt.startswith("You are a QUICK WORKER gathering for the boom's tool mode") and "# The frame" not in wf.prompt
+    inputs = next(event["gathererInputs"] for event in events if "gathererInputs" in event)
+    assert "attachment" not in inputs and "prompt" not in inputs and inputs["job"] == "outside"
+    assert result["earlier"] == [1] and "Actual source body." in result["outsideText"] and result["text"] == ""
+    assert result["gatheringAction"] == "outside" and result["items"][0]["status"] == "omitted"
+
+
+def test_the_start_fallback_and_the_default_follow_the_mode(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
+    monkeypatch.delenv(research.RESEARCH_FALLBACK_ENV, raising=False)
+    assert research.research_agent_choice(None, tools=True) == "quick-grok47sub-xhigh"
+    assert research.research_agent_choice(None) == "quick-grok47sub-high"  # the sealed boom keeps its gatherer
+    assert research.research_agent_choice("quick-glm53sub-high", no_chinese=True, tools=True) == "quick-grok47sub-xhigh"
+    started = []
+
+    def start_one(launch, **kwargs):
+        started.append((launch["agent"], kwargs.get("attachment"), kwargs.get("target")))
+        if "grok" in launch["agent"]:
+            raise SystemExit("creating the quick session → 429: weekly pool exhausted")
+        return "ses_FALLBACK"
+
+    monkeypatch.setattr(research, "_start_one", start_one)
+
+    def launch(**kwargs):
+        started.clear()
+        sid, facts = research._launch_gatherer("quick-grok47sub-xhigh", socket="[ap:G]", title="t", log_path=tmp_path / "l",
+                                               allocated=None, session_known=lambda: None, attachment="A", target=0.5,
+                                               **kwargs)
+        return [agent for agent, _, _ in started], facts
+
+    assert research.research_fallback() == "quick-glm53sub-max"
+    assert research.research_fallback(no_chinese=True) == "quick-haiku55-xhigh"
+    agents, facts = launch(fallback=research.research_fallback())
+    assert agents == ["quick-grok47sub-xhigh", "quick-glm53sub-max"] and facts["fallback"] is True
+    assert started[-1][1:] == ("A", 0.5)
+    agents, facts = launch(fallback=research.research_fallback(no_chinese=True), no_chinese=True)
+    assert agents == ["quick-grok47sub-xhigh", "quick-haiku55-xhigh"] and facts["noChinese"] is True
+    monkeypatch.setenv(research.RESEARCH_FALLBACK_ENV, "quick-sol61-high")
+    assert research.research_fallback() == "quick-sol61-high"
+    monkeypatch.setenv(research.RESEARCH_FALLBACK_ENV, "quick-glm53sub-high")
+    assert research.research_fallback(no_chinese=True) == "quick-haiku55-xhigh"
+    assert "no-Chinese rule" in capsys.readouterr().err
+    # The sealed boom ignores the environment twin and keeps its own fallback.
+    agents, _ = launch()
+    assert agents == ["quick-grok47sub-xhigh", research.GROK_START_FALLBACK]
+
+
+def measure_case(tmp_path, *, manifest, ceiling=375_000, route="direct", packet=True):
+    import oc_view_cache
+    root, scratch = tmp_path / "root", tmp_path / "scratch"
+    scratch.mkdir(parents=True)
+    program = "01234567-89ab-cdef-0123-456789abcdef"
+    cache = oc_view_cache.Cache(program, root=root)
+    cache.save_entry("k1", {"hint": "Earlier one?", "account": {"text": "Earlier answer one, whole.", "at": 1},
+                            "configuration": {"policy": "x"}})
+    thread = offered_thread(scratch)
+    if packet:
+        (scratch / "research-input.json").write_text(json.dumps({"packet": tool_bundle()}), encoding="utf-8")
+    (scratch / "dossier.md").write_text("### Summary by the gatherer · unit 3\nCovers: [ap:OUT001]\nIt changed.",
+                                        encoding="utf-8")
+    (scratch / "research-manifest.txt").write_text(manifest.replace("DOSSIER", str(scratch / "dossier.md")),
+                                                   encoding="utf-8")
+    cache.save_run("run-1", {"scratch": str(scratch), "tools": {**TOOLS, "ceiling": ceiling}, "route": route,
+                             "hint": "Why did unit 3 change?", "row": {"card": None, "state": None}, "thread": thread,
+                             "manifestPath": str(scratch / "research-manifest.txt"), "title": "Fixture"})
+    return root, cache
+
+
+def test_measure_prints_the_hand_off_the_first_message_against_c_the_room_and_the_gaps(tmp_path):
+    import oc_view_run
+    from oc_view_cache import opus_tokens
+    from oc_view_summary import GATHERED_HEAD, build_prompt
+    root, cache = measure_case(tmp_path, manifest="file DOSSIER\nearlier 1\nap [ap:PKT001]\nearlier 9\n")
+    code, lines = asyncio.run(oc_view_run.measure("run-1", root=root, wf=ToolWF(), now=5))
+    assert code == 0, lines
+    assert lines[0].startswith("Hand-off: ") and ("(1 from outside the packet, 0 from the packet, 1 left out as already "
+                                                  "in the packet; earlier 1)") in lines[0]
+    run = cache.load_run("run-1")
+    rendered = asyncio.run(research.render_handoff(run, (tmp_path / "scratch" / "research-manifest.txt").read_text(),
+                                                   tool_bundle(), wf=ToolWF()))
+    material = oc_view_run.tool_material(cache, run, tool_bundle(), rendered)
+    assert material["chosen"] == ["k1"] and "Earlier answer one, whole." in material["thread"]
+    prompt = build_prompt(material["bundle"], hint=run["hint"], now=5, thread=material["thread"],
+                          gathered=material["gathered"])
+    assert GATHERED_HEAD in prompt and "It changed." in prompt.split(GATHERED_HEAD)[1]
+    assert lines[1] == f"First message: about {opus_tokens(prompt):,} of 375,000 tokens (C, this size's ceiling; " \
+                       f"{len(prompt):,} characters)."
+    assert lines[2].startswith(f"Room left: about {375_000 - opus_tokens(prompt):,} tokens")
+    assert lines[3].startswith("Answering brief and clauses: about ") and lines[3].endswith(
+        " tokens, not counted against the ceiling.")  # Conductor -001's ruling: informational, never against C
+    assert lines[4:] == ["Gap: ap [ap:PKT001]: already in the packet", "Gap: earlier 9: no such earlier question"]
+
+
+def test_measure_exits_1_over_the_ceiling_and_2_when_the_run_packet_or_manifest_is_missing(tmp_path, monkeypatch, capsys):
+    import oc_seal
+    import oc_view_run
+    root, _ = measure_case(tmp_path / "over", manifest="file DOSSIER\n", ceiling=100)
+    code, lines = asyncio.run(oc_view_run.measure("run-1", root=root, wf=ToolWF()))
+    assert code == 1 and lines[2] == "Room left: none." and lines[-1].startswith("Over by about ")
+    assert lines[-1].endswith("trim or summarize your hand-off, then measure again.")
+    assert asyncio.run(oc_view_run.measure("no-such-run", root=root))[0] == 2
+    root, _ = measure_case(tmp_path / "nopacket", manifest="file DOSSIER\n", packet=False)
+    code, lines = asyncio.run(oc_view_run.measure("run-1", root=root))
+    assert code == 2 and "packet is not on disk" in lines[0]
+    root, _ = measure_case(tmp_path / "empty", manifest=" \n")
+    assert asyncio.run(oc_view_run.measure("run-1", root=root))[0] == 2
+    root, _ = measure_case(tmp_path / "bad", manifest="an-invented-item [ap:X]\n")
+    code, lines = asyncio.run(oc_view_run.measure("run-1", root=root))
+    assert code == 2 and "could not be parsed" in lines[0]
+    # The command itself (oc.sh view_run --measure RUN): the fit on stdout, a refusal on stderr; no daemon needed here.
+    monkeypatch.setattr(oc_seal, "SealClient", lambda: (_ for _ in ()).throw(OSError("no daemon in tests")))
+    root, _ = measure_case(tmp_path / "cli", manifest="file DOSSIER\n")
+    assert oc_view_run.main(["--measure", "run-1", "--root", str(root)]) == 0
+    out = capsys.readouterr()
+    assert out.out.startswith("Hand-off: ") and "Gaps: none." in out.out and out.err == ""
+    assert oc_view_run.main(["--measure", "absent", "--root", str(root)]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith("❌ No boom run absent")
+    with pytest.raises(SystemExit):
+        oc_view_run.main(["--root", str(root)])  # the owner's route still needs --program and --run
+
+
+SEALED_BRIEF_DIGESTS = {  # taken on main 8665960, before tool mode's brief: the sealed boom's brief stays byte for byte
+    "plain": "c0ab22c8eae6da0bcc96e8d9e9bdad5285e66099bb5316b4dfdeffb850608685",
+    "question": "6a271b9920f90e5a3be64b88f4d8ccb491c1adc857a7fc2541c73149eeb80822",
+    "finals": "e8364ff8279f3c763cd6f3c2ce54f3df0c815b0405a242a96a118bff557bee45",
+    "delta": "1764b36cd8b5d311a9d3c06d9d71fb5aa56f2988aeac649aef27c53abaa079ac",
+    "nochinese": "4b2f079e839ebc2ad52e34bb0cc4fa2be6c89cecc7274f2e2095760f0a68b7a1",
+}
+
+
+@pytest.mark.parametrize("name,run_changes,bundle_changes,base", [
+    ("plain", {}, {}, None), ("question", {"hint": "Q?", "kind": "full"}, {}, None),
+    ("finals", {"hint": None}, {"consolidations": FINALS}, None),
+    ("delta", {"kind": "delta"}, {"consolidations": FINALS, "changes": changes_bundle()}, {"account": {"text": "Base."}}),
+    ("nochinese", {"noChinese": True, "hint": "Why?"}, {}, None)])
+def test_the_sealed_boom_s_brief_is_byte_identical_without_tools(tmp_path, name, run_changes, bundle_changes, base):
+    result = research.prepare_research(run_record(tmp_path, **run_changes), source_bundle(**bundle_changes), base=base)
+    launcher = str(Path(research.__file__).resolve().with_name("oc.sh"))
+    text = result["prompt"].replace(launcher, "LAUNCHER").replace(str(tmp_path), "SCRATCH")
+    assert hashlib.sha256(text.encode()).hexdigest() == SEALED_BRIEF_DIGESTS[name]
+    assert "attachment" not in result and "job" not in result

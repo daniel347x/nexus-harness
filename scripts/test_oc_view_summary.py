@@ -312,3 +312,27 @@ def test_safety_net_lines_give_one_line_per_unattached_candidate_with_number_tim
     assert lines == [f'- `earlier 2` · answered {S._asked(1.8e9 + 120)} · "Short?" · 12,345 characters · /x/earlier/02.md',
                      f'- `earlier 5` · answered {S._asked(1.8e9 + 300)} · "{"Q" * 200}…" · 10 characters · /x/earlier/05.md']
     assert "`earlier N`" in S.SAFETY_NET_HEAD and S.safety_net_lines([]) == ""
+
+
+def test_tool_mode_gathered_lands_after_the_packet_and_result_owed_before_the_newest_messages():
+    """build_prompt(gathered=): the gatherer's outside hand-off (contract [ap:547BDB] §2), piece 8."""
+    card = {"purpose": {"text": "Why it exists.", "at": 1}, "result": {"text": "Old HALT", "at": 2}}
+    common = dict(card=card, current={"text": "The current Conductor resolved it."}, hint="Why?", now=123,
+                  state="running; 1 session(s) busy now", thread="## Earlier questions in this thread\nOne.")
+    prompt = S.build_prompt(evidence(), gathered="Outside body: the code now.", **common)
+    part = S.GATHERED_HEAD + "\n" + S.GATHERED_FIRST_LINE + "\n\nOutside body: the code now."
+    assert S.GATHERED_HEAD == "## Gathered for this question" and prompt.count(S.GATHERED_HEAD) == 1
+    assert S.GATHERED_FIRST_LINE == ("What the gatherer brought from outside the packet for this question: records "
+                                     "whole or windowed, its own labelled summaries, and the answers it got from the "
+                                     "program's agents (each that agent's word).")
+    assert "\n\n" + part + "\n\n" in prompt
+    offsets = [prompt.index(x) for x in ("Report -001", "Whole Ledger", "Old HALT", S.GATHERED_HEAD,
+                                         "## Current observed execution", "The current Conductor resolved it.",
+                                         "## Source coverage", "Now: 123", "## Earlier questions", "## Dan's summary focus")]
+    assert offsets == sorted(offsets)
+    # Without it (None, empty or blank) the prompt is byte-identical to today's.
+    plain = S.build_prompt(evidence(), **common)
+    assert S.build_prompt(evidence(), gathered=None, **common) == plain == S.build_prompt(evidence(), gathered=" \n", **common)
+    assert prompt.replace(part + "\n\n", "") == plain
+    assert hashlib.sha256(S.build_prompt(evidence(), card=card, hint=None, now=1).encode()).hexdigest() == hashlib.sha256(
+        S.build_prompt(evidence(), card=card, hint=None, now=1, gathered=None).encode()).hexdigest()
