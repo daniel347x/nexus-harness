@@ -7,8 +7,10 @@ socket in the caller's receipt Dock (gathererParent), starts one registered quic
 (default ``quick-grok47sub-high``; model and level come from that agent's file),
 and renders its file manifest through oc_pack. It never writes an
 account, publishes an answer, owns a cache, or decides whether research is due.
-The caller still supplies orientation, the prior model account, current material
-and the effective hint to the one sealed writer. Under the no-Chinese rule (the
+Its first message carries the frame inline (frame_part: the packet's
+orientation, the card whole, the SkyView and the current Briefs, as the writer
+gets them). The caller still supplies orientation, the prior model
+account, current material and the effective hint to the one sealed writer. Under the no-Chinese rule (the
 run's --no-chinese, or a company-facing program in NO_CHINESE_PROGRAMS) no
 Chinese-provider model starts: a Grok refusal falls back to Haiku, not GLM.
 
@@ -413,11 +415,24 @@ def final_lines(bundle: dict) -> list[str]:
     return lines
 
 
+FRAME_CARD = "the card whole, its Result and Owed a dated snapshot"
+
+
+def frame_part(orientation: str, *, tools: bool) -> str:
+    """The frame as every gatherer's first message carries it, after the brief: the packet's orientation whole
+    (oc_view_story.frame_text: the card whole, the SkyView and the current Briefs; in tool mode with the other-sources
+    index appended), exactly as the writer or the answering agent gets it."""
+    reader, rest = (("the answering agent", "the SkyView, the current Briefs and the other-sources index") if tools else
+                    ("the writer", "the SkyView and the current Briefs"))
+    return (f"# The frame\nThe program's orientation, whole, as {reader} gets it: {FRAME_CARD}; {rest}.\n\n"
+            + (orientation or "(This program's packet carries no orientation.)"))
+
+
 # @beacon[
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers) and its brief. The sealed boom's is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and the leg Results each listed as available material (final_lines, leg_lines), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it; select: today's selection order plus the same outside work), the frame, the earlier questions and the question inline in the first message (the attachment), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers), its brief, and its first message's attachment (the frame inline: frame_part over the packet's orientation, the card whole, the SkyView and the current Briefs, as the writer gets them; the brief itself unchanged in its socket). The sealed boom's is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and the leg Results each listed as available material (final_lines, leg_lines), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it; select: today's selection order plus the same outside work), the frame, the earlier questions and the question inline in the first message (the attachment), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None,
                      tools: dict | None = None) -> dict:
@@ -433,9 +448,12 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     `packet` (an older stored gathering) is accepted for compatibility and unused:
     the fresh deterministic packet supersedes it.
 
+    Both forms return the first message's "attachment" (written beside the other files), so every gatherer reads
+    inline the same frame (frame_part) the writer or the answering agent gets: here the frame alone, after the line
+    naming the socket, whose note (this brief) is byte for byte as before.
     `tools` (tool mode: the run's tool_numbers, optionally with "route" and "job", else the run's) returns the
-    tool-mode brief instead (_prepare_tool_research), with the first message's "attachment"; without it every byte
-    of the sealed boom's brief and files is as it was.
+    tool-mode brief instead (_prepare_tool_research), whose attachment is the brief, the frame, the earlier questions
+    and the question.
     """
     if tools:
         return _prepare_tool_research(run, bundle, tools)
@@ -550,7 +568,11 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "Optimize elapsed time without weakening evidence.",
         "Effective question (JSON, null means none: the program's standing account): " + json.dumps(run.get("hint"), ensure_ascii=True),
     ]
-    return {"prompt": "\n\n".join(prompt) + "\n", "manifestPath": manifest_path,
+    brief = "\n\n".join(prompt) + "\n"
+    # The frame inline, after the line naming its socket (whose note, this brief, it reads as before).
+    attachment = frame_part(str(bundle.get("orientation") or ""), tools=False) + "\n"
+    attachment_path = _write(scratch / "gatherer-first-message.md", attachment)
+    return {"prompt": brief, "attachment": attachment, "attachmentPath": attachment_path, "manifestPath": manifest_path,
             "baselinePath": packet_path, "packetPath": packet_path, "inventoryPath": inventory_path,
             "currentPath": current_path, "basePath": base_path, "changesPath": changes_path,
             "delta": delta, "aimCharacters": aim_chars, "logPath": str(scratch / "gatherer.log")}
@@ -620,7 +642,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "from what you hand over; you gather, you never answer.",
         f"Target: {title} ({target}). Run: {run['runId']}. Route: {route}; your job: {job}.",
         f"Output manifest: {manifest_path}",
-        "Your first message holds, below this brief, the frame (the card's Purpose, the SkyView, the current Briefs and "
+        f"Your first message holds, below this brief, the frame ({FRAME_CARD}; the SkyView, the current Briefs and "
         "the other-sources index: what the program uses outside itself, its sessions, the references its decisions "
         "name), " + ("the earlier questions, " if picks or block else "") + "and Dan's question, last; you need not "
         "read your socket, which holds this brief. The rest is at these paths:\n" + "\n".join(files)]
@@ -718,9 +740,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         + chained_ask_request("gatherer", launcher=launcher, target=target),
     ]
     brief = "\n\n".join(prompt) + "\n"
-    parts = [brief.rstrip("\n"), "# The frame\nThe program's orientation, whole, as the answering agent gets it: the "
-             "card's Purpose, the SkyView, the current Briefs and the other-sources index.\n\n"
-             + (orientation or "(This program's packet carries no orientation.)")]
+    parts = [brief.rstrip("\n"), frame_part(orientation, tools=True)]
     if picks or block:
         earlier = ["# The earlier questions\nDan's question follows up on earlier questions in his thread: they say "
                    "what the new question refers to, so read them first and gather for the new question read in that "
@@ -1278,9 +1298,9 @@ def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
                attachment=None, target=None):
     """One boom seat through oc_seat.start_quick: the gatherer (its launch stamp oc_view.research · MGR_TOOL.boom), or
-    the finder (oc_view_find passes oc_view.find · MGR_TOOL.finder). An `attachment` (the tool-mode gatherer's brief,
-    frame and question) and a context `target` are passed by name only when given, so a start without them is
-    exactly as before."""
+    the finder (oc_view_find passes oc_view.find · MGR_TOOL.finder). An `attachment` (a gatherer's frame; in tool
+    mode with its brief, the earlier questions and the question) and a context `target` are passed by name only when
+    given, so a start without them (the finder's) is exactly as before."""
     extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
     return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
                        model=launch["model"], variant=launch["variant"], program=None, parent_seat=None,
@@ -1306,7 +1326,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT; under the no-Chinese rule, the run's or the program's, a Chinese choice becomes Grok, the fallback is Haiku and a helper on a Chinese model is flagged on the investigator) for a full or delta selection, then returns its rendered manifest, native usage and investigator provenance without writing an account. In tool mode (run["tools"]) it passes the tool brief's attachment (frame, earlier questions, question) and any seat target through to the start, defaults to quick-grok47sub-xhigh with the tool fallback (research_fallback), and renders by identity (render_handoff: text, outsideText, earlier, gaps).,
+#   comment=Starts or explicitly recollects one visible programless quick gatherer seat (default Grok 4.7; a Grok start refusal falls back once to GLM, never to GPT; under the no-Chinese rule, the run's or the program's, a Chinese choice becomes Grok, the fallback is Haiku and a helper on a Chinese model is flagged on the investigator) for a full or delta selection, its first message carrying the frame inline (prepare_research's attachment), then returns its rendered manifest, native usage and investigator provenance without writing an account. In tool mode (run["tools"]) the attachment also holds the earlier questions and the question, and any seat target passes through to the start, defaults to quick-grok47sub-xhigh with the tool fallback (research_fallback), and renders by identity (render_handoff: text, outsideText, earlier, gaps).,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:
@@ -1322,8 +1342,9 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
     A Grok start that refuses before a session exists falls back once to GLM.
     The no-Chinese rule (run_no_chinese: the run record's or the program's) is
     applied here again, whoever requested the run: no Chinese model starts.
+    Every start carries its first-message attachment (the frame inline).
     Tool mode (`run["tools"]`, the run's tool_numbers, with its route and job)
-    writes the tool brief, starts the seat with its first-message attachment and
+    writes the tool brief, starts the seat with its attachment and
     `target` (a context fraction; None: the agent's own profile), falls back by
     research_fallback, and renders through render_handoff.
     """
@@ -1368,8 +1389,8 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
                 _launch_gatherer, research_agent_choice(run.get("researchAgent"), no_chinese=no_chinese, tools=tools),
                 socket=socket, title="Boom research · " + str(run.get("title") or "program"), log_path=prepared["logPath"],
                 allocated=allocated, session_known=lambda: recovery.get("sessionId"), no_chinese=no_chinese,
-                **({"fallback": research_fallback(no_chinese=no_chinese), "attachment": prepared.get("attachment"),
-                    "target": target} if tools else {}))
+                attachment=prepared.get("attachment"),
+                **({"fallback": research_fallback(no_chinese=no_chinese), "target": target} if tools else {}))
             recovery["investigator"] = investigator_of(launch)
             await _notify(progress, investigator=recovery["investigator"])
         if recovery["sessionId"] != sid:

@@ -1005,6 +1005,28 @@ def _drop_oldest(bundle, excess, *, direct, tools=False, created=None):
     return dropped
 
 
+def _fit_frame(cache, run, packet, ceiling):
+    """Specification [ap:GMOCN3] §4 on a packet the owner just gathered: a frame over half of `ceiling` (estimated
+    tokens: tool mode's C, or the sealed writer's CEILING_TOKENS) is shaped by oc_view_story.fit_frame; what it did is
+    on the receipt (`frameFit`) and in the packet's coverage. Within the limit nothing changes; returns the record."""
+    from oc_view_cache import CHARS_PER_TOKEN
+    from oc_view_story import fit_frame
+    if not packet.get("orientation"):
+        return None
+    packet["orientation"], record = fit_frame(packet, run["row"].get("card"), int(ceiling / 2 * CHARS_PER_TOKEN))
+    if record:
+        why = "the frame was over half this build's ceiling, so the packet's file alone carries it whole"
+        coverage = packet.setdefault("coverage", {})
+        coverage["trimmed"] = True
+        coverage.setdefault("omissions", []).extend(
+            [{"handle": handle, "class": "brief", "reason": f"A current Brief by reference in the frame: {why}"}
+             for handle in record["byReference"]]
+            + [{"handle": row["handle"], "class": row["class"], "reason": f"Cropped head and tail in the frame "
+                f"({row['elidedCharacters']:,} characters elided): {why}"} for row in record["cropped"]])
+        _save_run(cache, run, frameFit=record)
+    return record
+
+
 # @beacon[
 #   id=oc-view-run@within_ceiling,
 #   slice_labels=opc-boom,
@@ -1203,7 +1225,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One tool-mode generation in the owner: the packet with its earlier-record Docks (earlier_records=True), the other-sources index appended to orientation and kept in the scratch, the earlier questions offered (offer_thread) and the combiner's picks attached whole, P measured and routed by the size's budget D (direct, job outside; gathered, job select), the Max quota checked only for a Claude answering agent, research-input.json frozen on both routes, then always the gatherer (its asks and hand-off on the investigator), the answering agent's material composed (tool_material) and kept under the ceiling C (_within_ceiling's tool order), and the answering agent (oc_view_answer.answer) in place of the sealed writer; an owner restarted mid-build recollects the same gatherer and the same answering seat.,
+#   comment=One tool-mode generation in the owner: the packet with its earlier-record Docks (earlier_records=True), its frame (the card whole, SkyView, current Briefs) fitted to C/2 by §4's fallback (_fit_frame), the other-sources index appended to orientation and kept in the scratch, the earlier questions offered (offer_thread) and the combiner's picks attached whole, P measured and routed by the size's budget D (direct, job outside; gathered, job select), the Max quota checked only for a Claude answering agent, research-input.json frozen on both routes, then always the gatherer (its asks and hand-off on the investigator), the answering agent's material composed (tool_material) and kept under the ceiling C (_within_ceiling's tool order), and the answering agent (oc_view_answer.answer) in place of the sealed writer; an owner restarted mid-build recollects the same gatherer and the same answering seat.,
 # ]
 async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
                            prompt_builder, clock, previous):
@@ -1229,6 +1251,9 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
                               previous_cut=previous.get("cut"), packet=None, regather=run.get("regather", False),
                               delta=False, current=current, changes_cut=None, earlier_records=True)
         packet.pop("changes", None)
+        # §4: a frame (the card, SkyView, current Briefs) over C / 2 sends the other Briefs by reference and crops the
+        # newest, then the SkyView; the packet's file keeps them whole, and the index below is never cropped.
+        _fit_frame(cache, run, packet, numbers["ceiling"])
         # The other-sources index joins orientation before P is measured, and stays in the scratch (contract §3).
         if sources is None:
             from oc_view_sources import other_sources as sources
@@ -1352,7 +1377,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with the changes since the delta base, the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
+#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with the changes since the delta base (its frame, the card whole with the SkyView and current Briefs, fitted to half the 700K ceiling by §4's fallback, _fit_frame), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None):
@@ -1360,7 +1385,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
     selection over it (a delta on its previous account when one is due), never a writer prompt over the ceiling.
     A question is a tool run (run["tools"]), generated by _tool_generation (`answerer`, `sources`) and published
     by the same tail; a question never reaches the sealed writer."""
-    from oc_view_cache import account_key, choose_action, effective_hint, opus_tokens, plan_build, _usable
+    from oc_view_cache import CEILING_TOKENS, account_key, choose_action, effective_hint, opus_tokens, plan_build, _usable
     scratch = Path(run["scratch"])
     tool = isinstance(run.get("tools"), dict)
     if run.get("state") == "summarizing" and not load_json(scratch / "generation.json") and not tool:
@@ -1422,6 +1447,8 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                                       previous_cut=previous.get("cut"), packet=None, regather=run.get("regather", False),
                                       delta=False, current=current, changes_cut=base.get("cut") if _usable(base) else None,
                                       earlier_records=False)  # Dan's open question 2 ([ap:FQ7MAY] *Left for you*): True gives the standing account its earlier-record Docks too
+                # §4, as tool mode has it: a frame over half the writer's ceiling sends the other Briefs by reference.
+                _fit_frame(cache, run, packet, CEILING_TOKENS)
                 purpose_changed = bool(previous.get("purposeFingerprint") and packet.get("purposeFingerprint") != previous["purposeFingerprint"])
                 if run["kind"] in ("probe", "delta") or purpose_changed and not run.get("regather"):
                     action = choose_action(previous, run["configuration"], probe={"changed": packet.get("changed"),

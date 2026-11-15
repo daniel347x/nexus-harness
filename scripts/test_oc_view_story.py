@@ -469,6 +469,96 @@ def test_purpose_fingerprint_ignores_card_stamps_and_appended_quick_result_not_a
     assert first["purposeFingerprint"] != S.select_sources(rows, {}, card={"purpose": {"text": "Perspective."}})["purposeFingerprint"]
 
 
+CARD = {"purpose": {"text": "Keep the proxy's handoff gapless.", "at": NOW - 9000, "by": "Manager-Session-290", "rev": 1},
+        "result": {"text": "Unit 2 landed; the soak is still open.", "at": NOW - 3000, "by": "Conductor -003",
+                   "state": "running"},
+        "owed": {"items": ["Dan: choose the soak length", "Manager: send the restart message"], "at": NOW - 3000,
+                 "by": "Conductor -003"}}
+CARD_PARTS = ("Keep the proxy's handoff gapless.", "Unit 2 landed; the soak is still open.",
+              "- Dan: choose the soak length", "- Manager: send the restart message")
+
+
+def test_the_whole_card_heads_the_frame_in_the_packet_and_on_the_direct_prompt():
+    """The 📇 card's Purpose, Result and both Owed items reach the packet (its orientation: the frame every gatherer
+    reads inline; and its file) and the direct writer's prompt whole, once each, the Result and Owed under the dated
+    snapshot label, ahead of the SkyView and the current Briefs. (On 429a0ad Owed was lost on both.)"""
+    import oc_view_summary as W
+    rows, interface = program(3)
+    packet = S.select_sources(rows, interface, card=CARD)
+    prompt = W.build_prompt(packet, card=CARD, current="Current tip", now=NOW)
+    snapshot = (f"### Card Result/Owed (dated snapshot)\n\nResult · {S._clock(NOW - 3000)} · Conductor -003:\n"
+                f"Unit 2 landed; the soak is still open.\n\nOwed · {S._clock(NOW - 3000)} · Conductor -003:\n"
+                "- Dan: choose the soak length\n- Manager: send the restart message")
+    assert packet["orientation"].startswith(f"### Card Purpose\n\nPurpose · {S._clock(NOW - 9000)} · "
+                                            f"Manager-Session-290:\nKeep the proxy's handoff gapless.\n\n{snapshot}\n\n")
+    assert "Card Result/Owed" not in packet["overlays"]
+    for text in (packet["orientation"], packet["text"], prompt):
+        for part in CARD_PARTS:
+            assert text.count(part) == 1, part
+    for text in (packet["text"], prompt):
+        order = [text.index(marker) for marker in ("Keep the proxy's handoff", "- Manager: send the restart", "Dan wants "
+                                                   "perspective", "Explain what remains", "REPORT BODY 1")]
+        assert order == sorted(order)
+    assert packet["measurements"]["card"]["selected"]["items"] == 1
+    # The two other shapes the card takes: Owed none (a Result with nothing owed), and Owed without a Result.
+    none = S.select_sources(rows, interface, card={**CARD, "owed": {"items": [], "at": NOW, "by": "Conductor -003"}})
+    assert f"Owed · {S._clock(NOW)} · Conductor -003:\nnone" in none["orientation"]
+    owed_only = {key: value for key, value in CARD.items() if key != "result"}
+    alone = S.select_sources(rows, interface, card=owed_only)
+    assert "### Card Result/Owed (dated snapshot)\n\nOwed · " in alone["orientation"] and "Unit 2 landed" not in alone["text"]
+    assert W.build_prompt(alone, card=owed_only, now=NOW).count("- Dan: choose the soak length") == 1
+
+
+def test_build_prompt_renders_a_card_part_the_bundle_lacks_with_the_same_renderer_at_the_frame():
+    """A bundle that carries no card (a gatherer's selection whose packet frame was not attached) gets the missing
+    parts from the one card renderer, in the frame's place; a part the bundle already carries is never repeated."""
+    import oc_view_summary as W
+    bare = {"handle": "[ap:PROG01]", "title": "Program", "orientation": "### skyview · [ap:SKY001] · SkyView\nBody.",
+            "history": "History.", "overlays": "Ledger."}
+    prompt = W.build_prompt(bare, card=CARD, now=NOW)
+    assert S.card_frame(CARD) in prompt and prompt.index(S.card_frame(CARD)) < prompt.index("### skyview")
+    for part in CARD_PARTS:
+        assert prompt.count(part) == 1, part
+    carried = {**bare, "orientation": S.frame_text(CARD, []) + "\n\n" + bare["orientation"]}
+    assert W.build_prompt(carried, card=CARD, now=NOW).count("- Dan: choose the soak length") == 1
+    gathered = {**bare, "orientation": "", "history": "", "overlays": "", "text": "## Orientation\n\n" + S.frame_text(CARD, [])}
+    assert W.build_prompt(gathered, card=CARD, now=NOW).count("Keep the proxy's handoff gapless.") == 1
+
+
+def test_an_extraordinarily_long_frame_sends_older_briefs_by_reference_then_crops_the_newest_brief_then_the_skyview():
+    """Specification [ap:GMOCN3] §4 (fit_frame): within its limit the frame is untouched; over it, every current Brief
+    but the newest becomes one reference line (handle, for -NNN, rev, size), then the newest Brief and then the
+    SkyView are cropped head and tail around one line naming the whole text; the card stays whole, and the packet's
+    items (its file) keep every text whole."""
+    rows, interface = program(3)
+    rows[1]["note"] = "S" * 30_000
+    rows[2].update(name="[ap:BRIEF1] First Brief · rev 2", note="A" * 40_000, created_at=NOW - 6000)
+    rows[3].update(note="B" * 20_000 + "MIDDLE" + "C" * 30_000, created_at=NOW - 3000)
+    packet = S.select_sources(rows, interface, card=CARD)
+    whole = packet["orientation"]
+    assert S.fit_frame(packet, CARD, len(whole)) == (whole, None)
+    # 1 · the older current Brief by reference is enough.
+    text, record = S.fit_frame(packet, CARD, 90_000)
+    assert record["byReference"] == ["[ap:BRIEF1]"] and record["cropped"] == [] and len(text) <= 90_000
+    assert ("### brief · [ap:BRIEF1] · First Brief · rev 2 · by reference here\n- [ap:BRIEF1] · for -003 · rev 2 · "
+            "40,000 characters: a current Brief, not inline because the frame was over its limit; read it with "
+            "node.read offset/limit.") in text
+    assert "A" * 100 not in text and "S" * 30_000 in text and "MIDDLE" in text
+    # 2 · then the newest Brief, head and tail around the handle line; the SkyView stays whole.
+    text, record = S.fit_frame(packet, CARD, 60_000)
+    assert [row["handle"] for row in record["cropped"]] == ["[ap:BRIEF2]"] and len(text) <= 60_000
+    assert "characters elided: the whole text is [ap:BRIEF2]; read it with node.read offset/limit] …" in text
+    assert "MIDDLE" not in text and "B" * 1000 in text and "C" * 1000 in text and "S" * 30_000 in text
+    assert "its head and tail here, the middle elided" in text
+    # 3 · then the SkyView too; the card stays whole and first.
+    text, record = S.fit_frame(packet, CARD, 20_000)
+    assert [row["handle"] for row in record["cropped"]] == ["[ap:BRIEF2]", "[ap:SKY001]"] and len(text) <= 20_000
+    assert text.startswith(S.card_frame(CARD)) and all(text.count(part) == 1 for part in CARD_PARTS)
+    assert "the whole text is [ap:SKY001]" in text and record["beforeCharacters"] == len(whole) > record["afterCharacters"]
+    assert packet["orientation"] == whole
+    assert [len(item["text"]) for item in packet["items"] if item["section"] == "orientation"] == [30_000, 40_000, 50_006]
+
+
 def test_background_gather_is_one_complete_cached_program_read_with_no_unchanged_report_gets():
     rows, interface = program(12)
     result, wf = gather(rows)

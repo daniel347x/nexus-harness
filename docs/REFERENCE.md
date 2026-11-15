@@ -407,7 +407,8 @@ cached scry, seconds), composes the direct prompt (the whole packet) and estimat
 route, and every build is a full one. **Over 300K** a gatherer selects the evidence: the *gathered* route.
 (A question has tool mode's sizes, below.) **No writer prompt exceeds 700K**: over it, the gatherer gets one "trim to N" turn with its per-item sizes, then selected
 evidence is dropped oldest-first (never the maps or SkyView), then the current messages are cropped in the middle;
-every omission is recorded in the prompt's coverage section and on the receipt. Size is never a failure: the
+every omission is recorded in the prompt's coverage section and on the receipt. A frame (the card, SkyView and
+current Briefs) over half the ceiling is shaped first, as in tool mode below. Size is never a failure: the
 sealed writer's time limit is 180 s up to 200K estimated prompt tokens and grows in proportion above (about 630 s
 at 700K).
 
@@ -491,9 +492,10 @@ allow-listed providers start (`anthropic`, `openai`, `xai`): a Chinese `--resear
 env agent if non-Chinese, else Grok; a Grok refusal falls back to `quick-haiku55-high`, not GLM; the brief allows
 helpers only on `quick-haiku55-high`, and a helper seen on another provider is named on the account's
 investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
-the caller's Manager Session receipt Dock. It receives the deterministic
-packet file, an identities-only inventory, the current messages, and on a delta the base account and the changes
-file, with a **select, never answer** brief and a selection target of about **450K tokens** (`SELECTION_TOKENS`),
+the caller's Manager Session receipt Dock. It receives the frame inline in its first message (the 📇 card whole,
+its Result and Owed a dated snapshot, then the SkyView and the current Briefs, as the writer gets them), the
+deterministic packet file, an identities-only inventory, the current messages, and on a delta the base account and
+the changes file, with a **select, never answer** brief and a selection target of about **450K tokens** (`SELECTION_TOKENS`),
 less only what the writer's frame (orientation, current messages, a delta's base) leaves under the 700K
 ceiling, never below 60K; past that the ceiling guard's trim order above applies. The brief gives Dan's order of
 evidence: **the FINALs first**, primary and above the Conductor Reports, selected whole (an open scope's current
@@ -534,7 +536,10 @@ answering agent and the gatherer brings what lies outside it (the index's items,
 program's agents' answers); over D (route `gathered`, job `select`) it also selects packet evidence, FINALs first.
 It hands over one manifest, its `dossier.md` (its labelled summaries, every Q&A it used verbatim) and boom-local
 `earlier N` lines (an earlier question it picks, lifted out before oc_pack parses the rest), and measures the result
-before it finishes with `oc.sh view_run --measure RUN` (exit 0 fits, 1 over, 2 the run or manifest missing). The
+before it finishes with `oc.sh view_run --measure RUN` (exit 0 fits, 1 over, 2 the run or manifest missing). An
+extraordinarily long frame, over C ÷ 2 before the index joins it, is shaped first ([ap:GMOCN3] §4): every current
+Brief but the newest goes by reference, then the newest Brief and the SkyView are cropped head and tail around a line
+naming the whole text; the card and the index are never cropped, and the packet's file keeps every text whole. The
 ceiling is the safety net: one trim turn, oldest-first drops of selected packet evidence (gathered) or the packet's
 oldest history (direct), never orientation, the index or the outside hand-off, then the middle crop of the current
 messages, then the oldest attached earlier answer; still over C, the build fails with a one-line reason. Then one

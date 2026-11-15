@@ -1567,6 +1567,36 @@ def test_a_tool_run_always_gathers_on_its_route_and_never_calls_the_sealed_write
     assert wire["update"]["state"] == "ready"
 
 
+def orientation_item(n, kind, size, created, title):
+    return {**record(n, size, created), "class": kind, "section": "orientation", "title": title, "conductor": 4,
+            "handle": f"[ap:ORI{n:03d}]", "text": f"{kind.upper()} {n} " + "o" * size}
+
+
+def test_a_tool_run_fits_an_extraordinarily_long_frame_to_half_its_ceiling_before_the_index_joins_it(tools_env):
+    """§4 in the owner (_fit_frame): a frame over C / 2 sends the older current Brief by reference before the index is
+    appended, so the index, the card and the newest Brief reach the gatherer and the answering agent; the receipt and
+    the coverage record it."""
+    cache = tools_env.cache
+    run = tool_observe(cache)["update"]
+    packet = tool_packet()
+    frame = [orientation_item(51, "skyview", 9_000, 900, "SkyView"),
+             orientation_item(52, "brief", 25_000, 901, "Older current Brief · rev 4"),
+             orientation_item(53, "brief", 20_000, 902, "Newest current Brief")]
+    packet["items"] = frame + packet["items"]
+    packet["orientation"] = T.frame_text(row().card, frame)
+    assert len(packet["orientation"]) > int(TOOLS["ceiling"] / 2 * C.CHARS_PER_TOKEN)
+    build = ToolBuild(packet)
+    result = build.owner(cache, run)
+    assert result["state"] == "ready", result.get("error")
+    assert result["frameFit"]["byReference"] == ["[ap:ORI052]"] and result["frameFit"]["cropped"] == []
+    shaped = build.gatherers[0]["frozen"]["packet"]["orientation"]
+    assert shaped.endswith("\n\n" + INDEX) and build.indexes[0]["orientation"] + "\n\n" + INDEX == shaped
+    assert shaped.startswith("### Card Purpose\n\n") and "- [ap:ORI052] · for -004 · rev 4 · " in shaped
+    assert "BRIEF 52 " not in shaped and "BRIEF 53 " + "o" * 20_000 in shaped and "SKYVIEW 51 " + "o" * 9_000 in shaped
+    prompt = build.prompts[0]
+    assert prompt.count(INDEX) == 1 and "BRIEF 52 " not in prompt and "A current Brief by reference in the frame" in prompt
+
+
 OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
 
 

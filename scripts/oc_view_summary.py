@@ -303,17 +303,6 @@ def safety_net_lines(rows) -> str:
     return "\n\n".join([SAFETY_NET_HEAD, COMBINER_BAR, "\n".join(lines)]) if lines else ""
 
 
-def _card(card, keys) -> str:
-    parts = []
-    for key in keys:
-        value = (card or {}).get(key)
-        if not value:
-            continue
-        body = "\n".join(f"- {x}" for x in value.get("items") or []) if key == "owed" else value.get("text") or ""
-        parts.append(f"### Card {key.title()} · source time {value.get('at')} · {value.get('by') or '?'}\n{body}")
-    return "\n\n".join(parts)
-
-
 COVERAGE_EXAMPLES = 5
 # Tool mode: where the gatherer's outside hand-off lands in the answering agent's material (contract [ap:547BDB] §2).
 GATHERED_HEAD = "## Gathered for this question"
@@ -350,17 +339,23 @@ def coverage_text(coverage) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; stable purpose and history precede overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last; in tool mode the gatherer's outside hand-off (gathered=, render_manifest's outsideText) goes after the packet or selection and the card's result/owed, before the current execution and the newest Conductor messages, under exactly ## Gathered for this question with its fixed first line.,
+#   comment=Composes measured chronological sources or the standing account's prior-base delta without head-cropping; the frame first (the packet's orientation, oc_view_story.frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView and current Briefs; a card part the bundle carries nowhere is rendered there by the same card renderer, card_frame), then history, overlays and the newest material with a compact coverage section, Now, a follow-up's earlier questions and answers (thread_block) and the exact JSON hint last; in tool mode the gatherer's outside hand-off (gathered=, render_manifest's outsideText) goes after the packet or selection, before the current execution and the newest Conductor messages, under exactly ## Gathered for this question with its fixed first line.,
 # ]
 def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None, now=None, state=None,
                  thread=None, gathered=None) -> str:
     """One long source-labelled user message; selection belongs to the collector, not a final string crop.
+    The frame comes first: the bundle's orientation, whose head is the whole card (select_sources' frame_text); a card
+    part the bundle carries nowhere (its orientation, overlays or selected text) is rendered there by card_frame.
     `thread` is a follow-up's earlier-questions block, placed just before the question; absent, nothing changes.
     `gathered` (tool mode: the gatherer's outside material, render_manifest's outsideText) goes after the packet or
-    selection and the card's Result/Owed, under GATHERED_HEAD and its first line; None or blank changes nothing."""
+    selection, under GATHERED_HEAD and its first line; None or blank changes nothing."""
+    from oc_view_story import CARD_PURPOSE_HEAD, CARD_SNAPSHOT_HEAD, card_frame
+    carried = "\n".join(str(bundle.get(key) or "") for key in ("orientation", "overlays", "text"))
+    missing = (("purpose",) if CARD_PURPOSE_HEAD not in carried else ()) + (
+        ("result", "owed") if CARD_SNAPSHOT_HEAD not in carried else ())
     parts = [f"# Program {bundle.get('handle') or bundle.get('program')} · {bundle.get('title') or ''}",
              "## Bundle map\nChronological source evidence; source event clocks are retained. Newer evidence outranks stale snapshots.",
-             _card(card, ("purpose",)) if "### Card Purpose" not in (bundle.get("orientation") or bundle.get("text") or "") else ""]
+             card_frame(card, missing)]
     if bundle.get("orientation"):
         parts.append(bundle["orientation"])
     if prior:
@@ -369,8 +364,6 @@ def build_prompt(bundle: dict, *, card=None, prior=None, current=None, hint=None
         parts.extend([bundle.get("history") or "", bundle.get("overlays") or ""])
     else:
         parts.append(bundle.get("text") or "(No source body was available; see the coverage notices.)")
-    if "### Card Result/Owed" not in (bundle.get("overlays") or bundle.get("text") or ""):
-        parts.append(_card(card, ("result", "owed")))
     if gathered and str(gathered).strip():
         parts.append(GATHERED_HEAD + "\n" + GATHERED_FIRST_LINE + "\n\n" + str(gathered))
     if state:

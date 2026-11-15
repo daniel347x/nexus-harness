@@ -254,7 +254,8 @@ def _item(row, kind, section, *, ranges=None, number=None, attribution=None, pri
 def _render(item):
     archive = " (archived)" if item["provenance"]["kind"] == "archive" else ""
     lines = ", ".join(f"{a}–{b}" for a, b in item["ranges"])
-    where = "whole self note" if item["full"] else f"selected self-note lines {lines} of {item['lineCount']}"
+    where = ("its head and tail here, the middle elided" if item.get("cropped") else
+             "whole self note" if item["full"] else f"selected self-note lines {lines} of {item['lineCount']}")
     author = (f" · Conductor -{item['conductor']:03d}" if item.get("conductor") is not None else "")
     if item.get("attribution"):
         author += f" · {item['attribution']}"
@@ -422,17 +423,116 @@ def _class(row):
     return "working"
 
 
-def _card_text(card, keys):
+CARD_PURPOSE_HEAD = "### Card Purpose"
+CARD_SNAPSHOT_HEAD = "### Card Result/Owed (dated snapshot)"
+
+
+# @beacon[
+#   id=oc-view-story@card_text,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The one renderer of the 📇 card's parts for every boom reader (the packet's frame and build_prompt's fallback alike): each present part as `Key · ‹UTC clock› · ‹by›:` then its text; Owed (the card's items list) one `- item` line each, or `none` when the card owes nothing.,
+# ]
+def card_text(card, keys):
+    """The card's parts in `keys` order (program_cards' local projection: Purpose and Result carry `text`, Owed a list
+    of `items`). A part the card lacks is left out; an Owed with no items says `none`, as the card's note does."""
     out = []
     for key in keys:
         part = (card or {}).get(key)
         if not part:
             continue
-        text = part.get("text") if isinstance(part, dict) else str(part)
+        if not isinstance(part, dict):
+            text = str(part)
+        elif key == "owed" and "items" in part:
+            text = "\n".join(f"- {item}" for item in part.get("items") or []) or "none"
+        else:
+            text = part.get("text")
         if text:
             stamp = f" · {_clock(_seconds(part.get('at')))} · {part.get('by') or 'unknown author'}" if isinstance(part, dict) else ""
             out.append(f"{key.title()}{stamp}:\n{text}")
     return "\n\n".join(out)
+
+
+def card_frame(card, keys=("purpose", "result", "owed")) -> str:
+    """The card's head of the frame: its Purpose under CARD_PURPOSE_HEAD, then its Result and Owed under
+    CARD_SNAPSHOT_HEAD (the dated snapshot the writer's rules qualify); each section only when the card has it."""
+    sections = []
+    if "purpose" in keys and (purpose := card_text(card, ("purpose",))):
+        sections.append(f"{CARD_PURPOSE_HEAD}\n\n{purpose}")
+    if snapshot := card_text(card, tuple(key for key in ("result", "owed") if key in keys)):
+        sections.append(f"{CARD_SNAPSHOT_HEAD}\n\n{snapshot}")
+    return "\n\n".join(sections)
+
+
+def _frame_item(item):
+    """One orientation item as the frame shows it: whole (_render), cropped head and tail (fit_frame's crop), or a
+    current Brief by reference (fit_frame's first step)."""
+    if not item.get("byReference"):
+        return _render(item)
+    rev = re.search(r"\brev\s*(\d+)\b", str(item.get("title") or ""), re.I)
+    facts = [str(item["handle"])]
+    if item.get("conductor") is not None:
+        facts.append(f"for -{item['conductor']:03d}")
+    if rev:
+        facts.append(f"rev {rev.group(1)}")
+    facts.append(f"{len(item.get('text') or ''):,} characters")
+    return (f"### {item['class']} · {item['handle']} · {item['title']} · by reference here\n"
+            f"- {' · '.join(facts)}: a current Brief, not inline because the frame was over its limit; read it with "
+            "node.read offset/limit.")
+
+
+# @beacon[
+#   id=oc-view-story@frame_text,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The one frame builder: the orientation every boom reader gets first (the direct and gathered writer through build_prompt, the standing and delta gatherer and the tool gatherer inline in their first message, the answering agent), the 📇 card whole (its Purpose, then its Result and Owed as a dated snapshot, card_frame) and then the SkyView, the current Briefs and a quick program's assignment whole; tool mode appends its other-sources index after it, and fit_frame is its long-frame fallback.,
+# ]
+def frame_text(card, items) -> str:
+    """The packet's `orientation`: card_frame(card), then each orientation item (select_sources' selected SkyView,
+    current Briefs and quick assignment, in their selected order) whole, or as fit_frame shaped it."""
+    return "\n\n".join(part for part in (card_frame(card), *(_frame_item(item) for item in items)) if part)
+
+
+FRAME_FLOOR = 4_000  # the least fit_frame keeps of a cropped Brief or SkyView, head and tail
+
+
+# @beacon[
+#   id=oc-view-story@fit_frame,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Specification [ap:GMOCN3] §4's fallback for an extraordinarily long frame (the card, SkyView, current Briefs and quick assignment over the caller's limit, half its ceiling): every current Brief but the newest becomes one reference line (handle, for -NNN, rev, size), then the newest Brief and then the SkyView are cropped head and tail around one line naming the whole text's handle; the card and the assignment stay whole, the index (appended later) is never cropped; within the limit the orientation is returned untouched.,
+# ]
+def fit_frame(packet, card, limit_characters):
+    """→ (orientation, record): the packet's orientation within `limit_characters` where §4 can bring it there, and
+    what it did ({"limitCharacters", "beforeCharacters", "afterCharacters", "byReference", "cropped"}), or the
+    orientation untouched and None. The packet's items and its file keep every text whole; only the frame changes."""
+    orientation = str((packet or {}).get("orientation") or "")
+    if len(orientation) <= limit_characters:
+        return orientation, None
+    items = [dict(item) for item in (packet or {}).get("items") or [] if item.get("section") == "orientation"]
+    briefs = [item for item in items if item.get("class") == "brief"]
+    newest = max(briefs, key=lambda item: (item.get("createdAt") or 0, item.get("order") or 0)) if briefs else None
+    record = {"limitCharacters": limit_characters, "beforeCharacters": len(orientation), "byReference": [], "cropped": []}
+    for item in briefs:
+        if item is not newest:
+            item["byReference"] = True
+            record["byReference"].append(item["handle"])
+    text = frame_text(card, items)
+    for item in [newest, *(item for item in items if item.get("class") == "skyview")]:
+        body = str((item or {}).get("text") or "")
+        if item is None or len(text) <= limit_characters or len(body) <= FRAME_FLOOR:
+            continue
+        keep = max(FRAME_FLOOR, len(body) - (len(text) - limit_characters) - 200)
+        if keep >= len(body):
+            continue
+        head = keep * 2 // 3
+        line = (f"\n… [{len(body) - keep:,} characters elided: the whole text is {item['handle']}; read it with "
+                "node.read offset/limit] …\n")
+        item.update(text=body[:head] + line + body[len(body) - (keep - head):], cropped=True)
+        record["cropped"].append({"handle": item["handle"], "class": item["class"], "elidedCharacters": len(body) - keep})
+        text = frame_text(card, items)
+    record["afterCharacters"] = len(text)
+    return text, record
 
 
 def _leg_list(sockets, candidates, selected, index, classes, root, *, ordered=False):
@@ -499,7 +599,7 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the gatherer's brief names; a delta carries only records changed since the base cut (orientation and overlays only when they changed) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the gatherer's brief names; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
@@ -817,10 +917,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     purpose_fingerprint = _hash([purpose_card, [(item["id"], item["class"], _contract_text(item)) for item in orientation]])
     sections = {name: "\n\n".join(_render(item) for item in selected if item["section"] == name)
                 for name in section_order}
-    if purpose := _card_text(card, ("purpose",)):
-        sections["orientation"] = "### Card Purpose\n\n" + purpose + ("\n\n" + sections["orientation"] if sections["orientation"] else "")
-    if card_overlay := _card_text(card, ("result", "owed")):
-        sections["overlays"] += ("\n\n" if sections["overlays"] else "") + "### Card Result/Owed (dated snapshot)\n\n" + card_overlay
+    # The frame every reader gets first (frame_text): the card whole, its Result and Owed a dated snapshot, then the
+    # SkyView, the current Briefs and a quick assignment. A delta's frame is the card and its changed orientation.
+    sections["orientation"] = frame_text(card, [item for item in selected if item["section"] == "orientation"])
+    card_overlay = card_text(card, ("result", "owed"))
     reported = [entry for entry in registry if entry.get("report")]
     highest = max(reported, key=lambda entry: entry["number"], default=None)
     report_versions = {}
@@ -853,7 +953,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                          "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if policy.get("profile") == "quick" else None,
             "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications,
             "legs": legs, "consolidations": finals, **sections}
-    result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(_card_text(card, ("purpose",)))}
+    result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(card_text(card, ("purpose",)))}
                                              for key in ("candidate", "selected")}
     if card:
         for key in ("candidate", "selected"):
@@ -1144,7 +1244,8 @@ def _finalize(result, current=None):
     for error in current.get("errors") or []:
         result["coverage"]["missing"].append({"class": "messages", "reason": str(error), "pending": True})
     heading = f"# Program evidence · {result.get('handle') or 'unknown'} · {result.get('title') or 'unknown title'}\n"
-    mapping = ("Source order: purpose/SkyView/current Briefs; oldest-first registry reports, decisions, the consolidators' "
+    mapping = ("Source order: the card (its Purpose, then its Result/Owed as a dated snapshot)/SkyView/current Briefs; "
+               "oldest-first registry reports, decisions, the consolidators' "
                "FINALs (and an open scope's current PREFIX) and leg Results; "
                "current plan/state/whole Ledger; current Conductor/primary-worker material, in whole rounds. "
                "Source order is not authority: newer evidence and later Ledger dispositions can supersede stale snapshots.")

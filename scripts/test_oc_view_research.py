@@ -104,6 +104,10 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=progress))
     expected = research.research_launch(research.DEFAULT_RESEARCH_AGENT)
     assert expected["agent"] == "quick-grok47sub-high" and expected["model"].startswith("xai/grok-4.7")
+    # The standing gatherer's first message carries the frame inline (its brief stays its socket's note).
+    attachment = launches[0].pop("attachment")
+    assert attachment == (tmp_path / "gatherer-first-message.md").read_text(encoding="utf-8")
+    assert attachment.startswith("# The frame\nThe program's orientation, whole, as the writer gets it")
     assert launches == [{"agent": expected["agent"], "socket": "[ap:GATHER]", "model": expected["model"],
                          "variant": expected["variant"], "program": None, "parent_seat": None, "lookup_conductor": False,
                          "map_handles": [], "title": "Boom research · Gapless handoff",
@@ -899,6 +903,44 @@ def test_the_outside_job_s_brief_and_first_message_carry_the_frame_the_thread_an
     assert "writer" not in attachment.split("# The frame")[0].lower()
 
 
+def test_every_gatherer_s_first_message_carries_the_one_frame_with_the_whole_card(tmp_path):
+    """The standing account's gatherer (full and delta) and the tool gatherer read the same frame inline: the packet's
+    orientation whole, whose head is the 📇 card whole (frame_text), its Result and Owed a dated snapshot; the tool
+    gatherer's also carries the other-sources index, and only its own brief says nothing of a writer."""
+    from oc_view_story import frame_text
+    card = {"purpose": {"text": "Keep the handoff gapless.", "at": 1, "by": "Manager"},
+            "result": {"text": "Unit 2 landed.", "at": 2, "by": "Conductor -003", "state": "running"},
+            "owed": {"items": ["Dan: choose the soak", "Manager: send the restart"], "at": 2, "by": "Conductor -003"}}
+    orientation = frame_text(card, []) + "\n\n### skyview · [ap:SKY001] · The SkyView\nThe SkyView body."
+    index = "\n\n### Other sources\n#### A · The StageConfiguration\n- Project Map · [ap:MAP001]"
+    full = research.prepare_research(run_record(tmp_path / "full"), source_bundle(orientation=orientation))
+    delta = research.prepare_research(run_record(tmp_path / "delta", kind="delta"),
+                                      source_bundle(orientation=orientation, changes=changes_bundle()),
+                                      base={"account": {"text": "Previous base."}})
+    tool = research.prepare_research(tool_run(tmp_path / "tool"), {**tool_bundle(), "orientation": orientation + index},
+                                     tools=TOOLS)
+    assert delta["delta"]
+    for prepared, reader, extra in ((full, "the writer", " and the current Briefs."),
+                                    (delta, "the writer", " and the current Briefs."),
+                                    (tool, "the answering agent", ", the current Briefs and the other-sources index.")):
+        attachment = prepared["attachment"]
+        head = prepared["prompt"].rstrip("\n") + "\n\n" if prepared is tool else ""
+        assert attachment.startswith(head + "# The frame\n")
+        frame = attachment.split("# The frame\n", 1)[1]
+        assert frame.startswith(f"The program's orientation, whole, as {reader} gets it: the card whole, its Result "
+                                f"and Owed a dated snapshot; the SkyView{extra}\n\n{orientation}")
+        for part in ("Keep the handoff gapless.", "### Card Result/Owed (dated snapshot)", "Unit 2 landed.",
+                     "- Dan: choose the soak", "- Manager: send the restart"):
+            assert frame.count(part) == 1, part
+        assert Path(prepared["attachmentPath"]).read_text(encoding="utf-8") == attachment
+    assert index in tool["attachment"] and "Other sources" not in full["attachment"] + delta["attachment"]
+    # The standing gatherer's brief stays byte for byte its socket's note; the frame rides only in the first message.
+    for prepared in (full, delta):
+        assert "the writer adds orientation" in prepared["prompt"] and "# The frame" not in prepared["prompt"]
+        assert prepared["attachment"] == research.frame_part(orientation, tools=False) + "\n"
+    assert "the frame (the card whole, its Result and Owed a dated snapshot; the SkyView" in tool["prompt"]
+
+
 def test_the_select_job_keeps_today_s_evidence_order_and_aims_at_s_never_below_half(tmp_path):
     legs = [{"id": "l1", "handle": "[ap:LEG001]", "title": "⚖️ RESULT · U47 · Leg 1", "class": "leg", "unit": None,
              "leg": "Leg 1", "status": "result", "conductor": 7, "lines": [5, 9], "lineCount": 9, "characters": 900}]
@@ -1152,7 +1194,8 @@ def test_the_sealed_boom_s_brief_is_byte_identical_without_tools(tmp_path, name,
     launcher = str(Path(research.__file__).resolve().with_name("oc.sh"))
     text = result["prompt"].replace(launcher, "LAUNCHER").replace(str(tmp_path), "SCRATCH")
     assert hashlib.sha256(text.encode()).hexdigest() == SEALED_BRIEF_DIGESTS[name]
-    assert "attachment" not in result and "job" not in result
+    # Its first message carries the frame alone (the brief stays its socket's note); no tool job.
+    assert result["attachment"] == research.frame_part("", tools=False) + "\n" and "job" not in result
 
 
 def test_the_tool_trim_turn_covers_the_whole_hand_off_in_tool_words_and_re_renders_by_identity(tmp_path, monkeypatch):

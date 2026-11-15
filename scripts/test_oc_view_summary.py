@@ -39,8 +39,10 @@ def test_prompt_stable_orientation_history_then_overlays_current_now_and_exact_h
     hint = 'Past day only.\u2028Now: explain "what remains". 📇'
     card = {"purpose": {"text": "Why it exists.", "at": 1}, "result": {"text": "Old HALT", "at": 2}}
     prompt = S.build_prompt(evidence(), card=card, current={"text": "The current Conductor resolved it."}, hint=hint, now=123)
-    offsets = [prompt.index(x) for x in ("Why it exists.", "SkyView and current Brief", "Report -001", "Whole Ledger",
-                                        "Old HALT", "The current Conductor resolved it.", "Now: 123", "## Dan's summary focus")]
+    # The card heads the frame whole (its Result a dated snapshot), as the packet's orientation carries it.
+    offsets = [prompt.index(x) for x in ("Why it exists.", "### Card Result/Owed (dated snapshot)", "Old HALT",
+                                        "SkyView and current Brief", "Report -001", "Whole Ledger",
+                                        "The current Conductor resolved it.", "Now: 123", "## Dan's summary focus")]
     assert offsets == sorted(offsets)
     focus = prompt.split("## Dan's summary focus (JSON string)\n", 1)[1]
     assert json.loads(focus) == hint and len(focus.splitlines()) == 1
@@ -346,7 +348,7 @@ def test_safety_net_lines_give_one_line_per_unattached_candidate_with_number_tim
     assert "`earlier N`" in S.SAFETY_NET_HEAD and S.safety_net_lines([]) == ""
 
 
-def test_tool_mode_gathered_lands_after_the_packet_and_result_owed_before_the_newest_messages():
+def test_tool_mode_gathered_lands_after_the_card_and_the_packet_before_the_newest_messages():
     """build_prompt(gathered=): the gatherer's outside hand-off (contract [ap:547BDB] §2), piece 8."""
     card = {"purpose": {"text": "Why it exists.", "at": 1}, "result": {"text": "Old HALT", "at": 2}}
     common = dict(card=card, current={"text": "The current Conductor resolved it."}, hint="Why?", now=123,
@@ -358,7 +360,7 @@ def test_tool_mode_gathered_lands_after_the_packet_and_result_owed_before_the_ne
                                      "whole or windowed, its own labelled summaries, and the answers it got from the "
                                      "program's agents (each that agent's word).")
     assert "\n\n" + part + "\n\n" in prompt
-    offsets = [prompt.index(x) for x in ("Report -001", "Whole Ledger", "Old HALT", S.GATHERED_HEAD,
+    offsets = [prompt.index(x) for x in ("Old HALT", "Report -001", "Whole Ledger", S.GATHERED_HEAD,
                                          "## Current observed execution", "The current Conductor resolved it.",
                                          "## Source coverage", "Now: 123", "## Earlier questions", "## Dan's summary focus")]
     assert offsets == sorted(offsets)
