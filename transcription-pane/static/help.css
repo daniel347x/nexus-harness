@@ -223,8 +223,9 @@
   .opc-help-why h3 { padding: 0 0 3px; }
   .opc-help-why ul { padding-left: 18px; }
   .opc-help-why li { font-size: 14px; }
-  .opc-help-tabs { padding: 6px 8px 0; }
-  .opc-help-tabs button { padding: 7px 12px 8px; }
+  /* More tabs than the screen is wide: the row scrolls sideways, like the contents under it. */
+  .opc-help-tabs { padding: 6px 8px 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .opc-help-tabs button { flex: none; padding: 7px 10px 8px; }
   .opc-help-pane { display: block; }
   .opc-help-toc { position: static; display: flex; gap: 6px; max-height: none; overflow-x: auto; scrollbar-width: none; padding: 8px 9px; border-bottom: 1px solid var(--h-line); }
   .opc-help-toc-items, .opc-help-toc-rule { display: none; }
