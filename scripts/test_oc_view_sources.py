@@ -430,33 +430,45 @@ def build(wf=None):
     return asyncio.run(V.other_sources(airlock_packet(), wf=wf, members=index_members(), usage_db=None)), wf
 
 
-def test_the_index_text_has_its_three_parts_and_its_twin_entries_and_measure():
+def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_index_only_part_b():
     result, wf = build()
-    text = result["text"]
-    assert text.startswith("### Other sources\n")
-    assert "\n#### A · What its StageConfiguration names · [ap:SC0001]\n" in text
-    assert "\n#### B · The program's sessions\n" in text
-    assert "\n#### C · References named only in this program's DECISIONs\n\n" + V.HEAD_LINE_C + "\n" in text
-    assert text.count("- `cast`: the agent, model and level each role runs on") == 1
-    assert "- [ap:SV0001] · in this program's records\n  - `standing_inputs`" in text
+    text, block = result["text"], result["references"]["text"]
+    assert text.startswith("### Other sources\n") and "\n#### B · The program's sessions\n" in text
+    assert "#### A ·" not in text and "#### C" not in text and V.DECISIONS_HEAD not in text  # never listed twice
+    assert block.startswith(V.REFERENCES_HEAD + "\n\n" + V.REFERENCES_INTRO + "\n\n")
+    assert "\n#### A · What its StageConfiguration names · [ap:SC0001]\n" in block
+    assert "\n" + V.DECISIONS_HEAD + "\n\n" + V.decisions_head_line() + "\n" in block
+    assert block.count("- `cast`: the agent, model and level each role runs on") == 1
+    assert "- [ap:SV0001] · in this program's records\n  - `standing_inputs`" in block
     assert "- [ap:GDR001] · 📋 Worker Clause · STANDING RULE\n  - `standing_worker_clauses` (roles: all · load: before)\n" \
-           "  - `required_conductor_worker_clauses`: every sample program: the standing rule" in text
-    assert f"- `{REPO}` · sample-sandbox-prototype · " in text
-    assert "- [ap:SS0001] · title unavailable" in text
+           "  - `required_conductor_worker_clauses`: every sample program: the standing rule" in block
+    assert f"- `{REPO}` · sample-sandbox-prototype · " in block
+    assert "- [ap:SS0001] · title unavailable" in block
     # a live title that begins with 📦 keeps it; an archived one is marked and loses the archive's own 📦
-    assert "- [ap:H7FOFB] · 📦 Worker Clause · SEATS THROUGH THE PACKAGE MANAGER" in text
-    assert "📦 archived · 🔎 Worker Clause · RECON REPORT · [ap:8ANYJC] — named by DECISION [ap:DC0001]" in text
+    assert "- [ap:H7FOFB] · 📦 Worker Clause · SEATS THROUGH THE PACKAGE MANAGER" in block
+    assert '- DECISION [ap:DC0001] "' in block and "→ [ap:8ANYJC], [ap:DDXU5A]\n" in block
+    assert "→ [ap:FUQ5BQ], `/mnt/c/tmp/dbn-airlock/recon`" in block
     assert "- cc-11adeaf6-1280-4c40-98d3-dbcd756aa5db · CONDUCTOR Conductor · claude-opus-5-5#xhigh · live idle · -001" in text
     assert "- ses_impl · IMPL.primary builds something new · quick-sol61-xhigh · live busy · socket [ap:UOHDPH]" in text
     measure = result["measure"]
     assert measure["characters"] == len(text) and measure["estimatedTokens"] == -(-len(text) * 10 // 22)
-    assert measure["items"] == {"A": 21, "B": 2, "C": 4} and set(measure["parts"]) == {"A", "B", "C"}
+    assert measure["items"] == {"B": 2} and set(measure["parts"]) == {"B"}
+    assert result["references"]["measure"]["items"] == {"A": 21, "decisions": 2, "references": 4}
+    assert result["references"]["measure"]["characters"] == len(block)
     assert {row["part"] for row in result["entries"]} == {"A", "B", "C"}
     assert all(set(row) == {"part", "kind", "locator", "title", "fields", "owned", "archived", "exists", "decision"}
                for row in result["entries"])
     # one batched render (plus the root and one archive check per 📦 title); nothing re-reads the StageConfiguration
     verbs = [(family, verb) for family, verb, _ in wf.calls]
     assert verbs.count(("lightning_rod", "render_nodes")) == 1 and verbs.count(("node", "ancestors")) == 3
+
+
+def test_the_standing_gatherer_s_references_block_is_the_tool_mode_block_byte_for_byte():
+    tool, _ = build()
+    alone = asyncio.run(V.references(airlock_packet(), wf=IndexWF(), packet_path="/x/deterministic-packet.txt"))
+    assert alone["text"].replace("the packet file, /x/deterministic-packet.txt", "the packet file") == \
+        tool["references"]["text"]
+    assert alone["entries"] == tool["references"]["entries"] and alone["decisions"] == tool["references"]["decisions"]
 
 
 def test_part_c_names_only_outside_references_first_decision_first_with_paths():
@@ -487,8 +499,8 @@ def test_a_failed_title_read_leaves_handles_and_a_note_never_an_exception():
                 return json.dumps({"success": False, "error": {"message": "daemon restarting"}})
             return await super().call(family, verb, params)
     result, _ = build(Broken())
-    assert "- [ap:GDR001] · title unavailable" in result["text"]
-    assert result["text"].rstrip().endswith("the batched read failed (daemon restarting).")
+    assert "- [ap:GDR001] · title unavailable" in result["references"]["text"]
+    assert result["references"]["text"].rstrip().endswith("the batched read failed (daemon restarting).")
 
 
 def test_parse_render_matches_ap_handles_hex_segments_and_full_uuids_and_skips_unresolved():
@@ -518,6 +530,51 @@ def test_a_quick_program_index_takes_part_a_from_its_policy_block():
                     f"- `{symbol}`" for symbol in params["symbols"])
             return await super().call(family, verb, params)
     result = asyncio.run(V.other_sources(packet, wf=Quiet(), members=[], usage_db=None))
-    assert "#### A · What its root note's `policy:` block names (this quick program's StageConfiguration)" in result["text"]
-    assert "- `route`:\n  - fresh" in result["text"] and "- `job`: the job" in result["text"]
+    block = result["references"]["text"]
+    assert "#### A · What its root note's `policy:` block names (this quick program's StageConfiguration)" in block
+    assert "- `route`:\n  - fresh" in block and "- `job`: the job" in block
     assert "- No sessions are known for this program." in result["text"]
+
+
+def test_walk_keeps_a_slice_group_name_and_a_tags_root_parcel_as_written():
+    note = ("```yaml\nstage_configuration:\n  standing_estates:\n    - group: CARTOGRAPHER DOCS\n      note: the docs\n"
+            "    - tags: [opc-boom, opc-basic]\n      root: 25a49a99\n      read: headings\n"
+            "    - dock: '[ap:DOCK01]'\n```\n")
+    parsed = V.stage_entries(note)
+    rows = [(entry["kind"], entry["locator"]) for entry in parsed["entries"]]
+    assert rows == [("group", "CARTOGRAPHER DOCS"), ("parcel", '{"tags": ["opc-boom", "opc-basic"], "root": "25a49a99"}'),
+                    ("handle", "[ap:DOCK01]")]  # the parcel's root is not a second entry
+    assert parsed["entries"][1]["qualifiers"] == {"read": "headings"} and parsed["entries"][0]["note"] == "the docs"
+    group = {"kind": "group", "locator": "CARTOGRAPHER DOCS"}
+    parcel = {"kind": "parcel", "locator": rows[1][1]}
+    assert V._item_text(group) == "slice group `CARTOGRAPHER DOCS`"
+    assert V._item_text(parcel) == 'parcel `{"tags": ["opc-boom", "opc-basic"], "root": "25a49a99"}`'
+
+
+def test_curated_decisions_keep_only_references_the_packet_neither_carries_nor_names():
+    ids = {n: f"{n}{n}{n}{n}{n}{n}{n}{n}-0000-4000-8000-00000000000{n}" for n in (1, 2, 3, 9)}
+    items = [{"id": ids[1], "handle": "[ap:PROG01]", "title": "Program", "class": "program", "section": "overlays",
+              "text": "Named elsewhere: [ap:NAMED1]."},
+             {"id": ids[2], "handle": "[ap:DEC001]", "title": "⚖️ DECISION · one", "class": "decision",
+              "section": "history", "text": "Uses [ap:NAMED1], [ap:NEW001], [ap:PROG01], [ap:OMIT01] and `/mnt/e/x/y.py`."},
+             {"id": ids[3], "handle": "[ap:DEC002]", "title": "⚖️ DECISION · two", "class": "decision",
+              "section": "history", "text": "Again [ap:NEW001]; and [ap:LISTED]."}]
+    owned = {"[ap:PROG01]": ids[1], "[ap:DEC001]": ids[2], "[ap:DEC002]": ids[3], "[ap:OMIT01]": ids[9]}
+
+    def identify(locator):
+        return "path:" + locator if "/" in locator else "node:" + owned[locator] if locator in owned else None
+
+    def forms(identity):
+        if isinstance(identity, tuple):
+            return {identity[1]}
+        kind, _, value = identity.partition(":")
+        if kind == "node":
+            return {value, value[:8]} | {handle for handle, uuid in owned.items() if uuid == value}
+        return {value}
+
+    entries = V.curated_decisions({"items": items}, identify=identify, forms=forms, known={"[ap:LISTED]"})
+    assert [(entry["decision"]["handle"], [ref["locator"] for ref in entry["references"]]) for entry in entries] == [
+        ("[ap:DEC001]", ["[ap:NEW001]", "[ap:OMIT01]", "/mnt/e/x/y.py"])]  # rendered, named, listed and repeats gone
+    text = V._decisions_text(entries, "/p/deterministic-packet.txt", 2)
+    assert '- DECISION [ap:DEC001] "⚖️ DECISION · one" → [ap:NEW001], [ap:OMIT01], `/mnt/e/x/y.py`' in text
+    assert "with `rg -n` in the packet file, /p/deterministic-packet.txt." in text

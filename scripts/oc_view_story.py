@@ -39,7 +39,7 @@ from oc_common import registry_from_note
 from oc_view import _record_briefs, _record_handle, _record_number, extract_yaml_block
 
 
-POLICY = "boom-story-v3-3"
+POLICY = "boom-story-v3-4"
 SMALL_TOKENS = 32_000
 STORY_TOKENS = 100_000
 LARGE_TOKENS = 300_000
@@ -60,8 +60,13 @@ CONSOLIDATION_KIND = re.compile(r"\b(FINAL|PREFIX)\b")
 CONSOLIDATION_FORM = re.compile(r"\b(SELECT|SYNTHESIZE)\b")
 CONSOLIDATION_STATUS = re.compile(r"\b(accepted|DRAFT|PARTIAL|HOLD)\b")
 COVERS = re.compile(r"\bcovers\s+(.+?)\s+·\s+rev\b", re.I)
+# Dan's Authorization of a program, by its title: `✅ Authorization ·`, `🔏 AUTHORIZATION —`, `📜 Authorization ·`.
+AUTHORIZATION_TITLE = re.compile(r"^\W*authori[sz]ation\b", re.I)
 CLASSES = ("purpose", "skyview", "brief", "assignment", "report", "decision", "plan", "scope",
-           "ledger", "state", "human", "working", "quick_leg", "leg", "consolidation", "program", "messages", "card")
+           "ledger", "state", "human", "working", "quick_leg", "leg", "consolidation", "program", "messages", "card",
+           "stage", "authorization")
+# A block's id in the packet file (B0001 …, the changes file C0001 …): the first field of its own `###` heading.
+BLOCK_HEADING = re.compile(r"^### ([BC]\d{4}) · ", re.M)
 
 
 def _get(value, key, default=None):
@@ -236,6 +241,16 @@ def _body(note, ranges):
     return "\n".join("".join(lines[start - 1:end]) for start, end in ranges)
 
 
+def _origin(row):
+    """Where a block's node came from (the table of contents' group headings): the program's own tree ("live"), one
+    of its earlier-record Docks (gather_program's `earlier_record` mark: its handle, archived or not), or outside the
+    program, read by reference."""
+    earlier = row.get("earlier_record")
+    if isinstance(earlier, dict):
+        return {"kind": "earlier", "handle": earlier.get("handle"), "archived": bool(earlier.get("archived"))}
+    return {"kind": "live" if row.get("in_program", True) else "outside"}
+
+
 def _item(row, kind, section, *, ranges=None, number=None, attribution=None, priority=0, eligible=True, reason=None):
     note = row.get("note")
     line_count = len(note.splitlines()) if isinstance(note, str) else 0
@@ -248,10 +263,13 @@ def _item(row, kind, section, *, ranges=None, number=None, attribution=None, pri
             "attribution": attribution, "ranges": [list(window) for window in ranges], "lineCount": line_count,
             "full": ranges == [(1, line_count)], "original": _measure(note or ""),
             "fingerprint": _version(row)["fingerprint"], "text": _body(note, ranges) if isinstance(note, str) else None,
-            "priority": priority, "eligible": eligible, "reason": reason, "inProgram": row.get("in_program", True)}
+            "priority": priority, "eligible": eligible, "reason": reason, "inProgram": row.get("in_program", True),
+            "origin": _origin(row)}
 
 
 def _render(item):
+    """One packet block: `### ‹block id› · ‹class› · ‹handle› · ‹title› …` (the id, select_sources' B0001 …, first
+    when the item has one), its Source line, then its note text or windows."""
     archive = " (archived)" if item["provenance"]["kind"] == "archive" else ""
     lines = ", ".join(f"{a}–{b}" for a, b in item["ranges"])
     where = ("its head and tail here, the middle elided" if item.get("cropped") else
@@ -259,7 +277,8 @@ def _render(item):
     author = (f" · Conductor -{item['conductor']:03d}" if item.get("conductor") is not None else "")
     if item.get("attribution"):
         author += f" · {item['attribution']}"
-    return (f"### {item['class']} · {item['handle']} · {item['title']}{archive}{author}\n"
+    block = f"{item['block']} · " if item.get("block") else ""
+    return (f"### {block}{item['class']} · {item['handle']} · {item['title']}{archive}{author}\n"
             f"Source: {item['id']} · parent: {item.get('parent') or 'none'} · {where} · "
             f"created: {_clock(item['createdAt'])} · modified: {_clock(item['modifiedAt'])} · "
             f"completed: {item.get('completed')}\n\n{item['text'] or ''}")
@@ -412,6 +431,8 @@ def _class(row):
         return "consolidation"
     if re.search(r"\bSkyView\b", title, re.I):
         return "skyview"
+    if AUTHORIZATION_TITLE.search(title):
+        return "authorization"  # Dan's Authorization: guaranteed history (select_sources), never a soft working note
     if _block(note, "conductor_state") or re.search(r"^\W*ConductorState\b", title, re.I):
         return "state"
     if re.search(r"^\W*(?:program\s+)?Ledger\b", title, re.I):
@@ -476,7 +497,8 @@ def _frame_item(item):
     if rev:
         facts.append(f"rev {rev.group(1)}")
     facts.append(f"{len(item.get('text') or ''):,} characters")
-    return (f"### {item['class']} · {item['handle']} · {item['title']} · by reference here\n"
+    block = f"{item['block']} · " if item.get("block") else ""
+    return (f"### {block}{item['class']} · {item['handle']} · {item['title']} · by reference here\n"
             f"- {' · '.join(facts)}: a current Brief, not inline because the frame was over its limit; read it with "
             "node.read offset/limit.")
 
@@ -599,9 +621,9 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the gatherer's brief names; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct.,
 # ]
-def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None):
+def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B"):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
 
     This is the public fixture seam. No hint, clock, I/O, native-session survival
@@ -614,6 +636,13 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     current PREFIX) are priority 0 like its reports: never dropped by the soft
     target, and counted in the measured packet. ``legs`` lists every leg and
     ``consolidations`` every FINAL and current PREFIX.
+
+    The current record overlays are the program's live ones: a plan, scope, Ledger or ConductorState from an
+    earlier-record Dock, an archive or outside the program (or a completed plan or scope) is history, labelled not
+    current; the one live ConductorState is the root's direct child carrying that record, every other copy soft
+    history. The seed's StageConfiguration is a guaranteed overlay, Dan's Authorization guaranteed history. Each
+    selected item gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the
+    first field of its heading.
     """
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
     interface = interface.get("program_interface", interface) if isinstance(interface, dict) else {}
@@ -640,6 +669,30 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     current_briefs = set(newest.get("briefs") or [])
     skyview = _record_handle(seed.get("skyview"))
+    stage_handle = _record_handle(seed.get("stage_configuration"))
+    seed_ids = {hit["id"] for key in ("master_spec", "masterspec", "ledger", "conductor_state")
+                if (handle := _record_handle(seed.get(key))) and (hit := index.resolve(handle))}
+    # The one live ConductorState: the root's direct child carrying a `conductor_state` record (oc_archive_cut's and
+    # oc_archive_inventory's rule), else the seed's, else a root child titled so. Every other one is a copy.
+    children = [row for row in rows if root and row.get("parent_id") == root["id"]]
+    live_state = next((row["id"] for row in children if _block(row.get("note"), "conductor_state")),
+                      next((identifier for identifier in seed_ids if classes.get(identifier) == "state"),
+                           next((row["id"] for row in children if classes.get(row["id"]) == "state"), None)))
+    # Read by reference, a record is current only when the seed or the live ConductorState declares it.
+    live_record = _block(index.rows[live_state].get("note"), "conductor_state") if live_state in index.rows else {}
+    declared = seed_ids | {hit["id"] for key in ("master_spec", "ledger") for handle in _references(live_record.get(key))
+                           if (hit := index.resolve(handle))}
+
+    def not_current(row):
+        """Why a plan, scope, Ledger or ConductorState row is not a current record overlay, or None when it is."""
+        kind = classes[row["id"]]
+        if kind == "state" and row["id"] != live_state:
+            return "ConductorState copy (not current)"
+        if row.get("earlier_record") or _archived(row) or not row.get("in_program", True) and row["id"] not in declared:
+            return f"earlier {'Ledger' if kind == 'ledger' else kind} (not current)"
+        if kind in ("plan", "scope") and row.get("completed"):
+            return f"completed {kind} (not current)"
+        return None
     report_ids, brief_numbers, report_references = {}, defaultdict(list), defaultdict(list)
     for entry in registry:
         for handle in entry["briefs"]:
@@ -695,6 +748,12 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         classes[job["id"]] = "quick_leg"
     elif job_handle:
         reference(job_handle, "assignment", "orientation")
+    # The program's StageConfiguration, by the seed's identity (as Part A and oc_preflight find it): a guaranteed
+    # overlay, never orientation, so the frame does not grow. A quick program's seed names its own root: skipped.
+    stage_row = index.resolve(stage_handle) if stage_handle else None
+    if stage_handle and not (root and stage_row and stage_row["id"] == root["id"]):
+        reference(stage_handle, "stage", "overlays",
+                  attribution="the program's StageConfiguration: its configuration and the references it names")
 
     # Historical Briefs are deduplicated across the complete numeric registry.
     for entry in registry:
@@ -712,6 +771,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         elif classes[row["id"]] == "decision":
             number, attribution = _decision_owner(row, registry, index, sessions, report_references)
             add(row, "decision", "history", number=number, attribution=attribution)
+        elif classes[row["id"]] == "authorization":
+            number, attribution = _decision_owner(row, registry, index, sessions, report_references)
+            add(row, "authorization", "history", number=number, attribution="Dan's Authorization · " + attribution)
 
     # Existing quick legs are a history before promotion too. PARTIAL and its
     # resumed Result are one self note, not an invented extra leg or wave.
@@ -757,9 +819,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                 "history summary": "the quick program's current history summary"}[record["kind"]]
         add(row, "consolidation", "history", number=number, attribution=f"{what} · scope: {where} · {attribution}")
 
-    primary_rows =[row for row in rows if classes[row["id"]] in {"report", "decision", "state", "plan", "scope", "quick_leg",
-                                                                  "consolidation"}
-                    or root and row["id"] == root["id"]]
+    primary_rows = [row for row in rows if classes[row["id"]] in {"report", "decision", "plan", "scope", "quick_leg",
+                                                                   "consolidation", "stage", "authorization"}
+                    or row["id"] == live_state or root and row["id"] == root["id"]]
     referenced = {hit["id"] for row in primary_rows for handle in _references(row.get("note")) if (hit := index.resolve(handle))}
     # Explicit human accounts, including cited Navigator accounts, have meaning
     # ordinary worker children need not have. Keep only one newest unlinked
@@ -785,6 +847,18 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             add(row, "working", "history", priority=3, eligible=False, reason=superseded[identifier])
         elif root and identifier == root["id"]:
             add(row, "program", "overlays")
+        elif kind in {"plan", "scope", "ledger", "state"} and (why := not_current(row)):
+            # Not a current record: history, in its Conductor's interval. A ConductorState copy (verbatim, pruned
+            # history, an earlier record's) is soft, kept when there is room; an earlier plan, scope or Ledger stays
+            # guaranteed, labelled not current.
+            number, interval = _interval_owner(row, registry, sessions)
+            why = f"{why} · {interval}" if number is not None else why
+            if kind == "state":
+                add(row, kind, "history", number=number, attribution=why, priority=2 if identifier in referenced else 3,
+                    reason="A ConductorState copy: the live one is the root's direct child carrying that record")
+            else:
+                add(row, kind, "history", ranges=_windows(row.get("note") or "", plan=kind in {"plan", "scope"}),
+                    number=number, attribution=why)
         elif kind in {"plan", "scope", "ledger", "state"}:
             add(row, kind, "overlays", ranges=_windows(row.get("note") or "", plan=kind in {"plan", "scope"}),
                 attribution="current plan/scope overlay" if kind in {"plan", "scope"} else None)
@@ -878,7 +952,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
             total += size
 
     section_order = {"orientation": 0, "history": 1, "overlays": 2}
-    type_order = {"brief": 0, "report": 1, "decision": 2, "leg": 2, "consolidation": 2, "human": 3, "working": 4}
+    type_order = {"brief": 0, "report": 1, "decision": 2, "authorization": 2, "leg": 2, "consolidation": 2, "human": 3,
+                  "working": 4}
     selected.sort(key=lambda item: (section_order[item["section"]],
                                    -2 if item["class"] == "quick_leg" else item["conductor"] if item["conductor"] is not None else (math.inf if registry and item["section"] == "history" else -1),
                                    type_order.get(item["class"], 0), item["createdAt"] if item["createdAt"] is not None else math.inf,
@@ -887,6 +962,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     ordered_legs = sorted((selected[position] for position in leg_positions), key=lambda item: (item["order"], item["id"]))
     for position, item in zip(leg_positions, ordered_legs):
         selected[position] = item
+    # Block ids in packet order, the first field of each block's heading (_render): the table of contents (packet_toc)
+    # and `rg -n '^### B[0-9]{4} · '` find every block by it. The changes file's are C… (block_prefix).
+    for number, item in enumerate(selected, 1):
+        item["block"] = f"{block_prefix}{number:04d}"
     # Preserve an incorporated unchanged version on a delta; metadata alone does
     # not magically incorporate unread or deliberately omitted sources.
     for identifier, version in versions.items():
@@ -983,15 +1062,15 @@ def _json_reply(reply):
 #   id=oc-view-story@required_references,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Follows durable program references and explanation chains including directly recovered registry reports; retains outside context without recursively collecting unrelated programs or doctrine graphs.,
+#   comment=Follows only the program's own records outside its inventory, by explicit ownership: the seed's records, the registry's Briefs and reports, the quick job, and the quick_state or conductor_state pointers (active_socket, result, results, record, master_spec, ledger) of the program's own notes; a link a note merely names is never read, so the packet renders the program's own material only.,
 # ]
 def _required_references(rows, interface):
-    """Expand program evidence and linked explanations, not every outside history.
+    """The program's own records outside its observed inventory, by explicit ownership only.
 
-    Explicit seed/registry/actual-job records remain primary even when moved or
-    archived outside discovery. Other outside records are context, not roots of
-    another recursive program gathering. Human explanation chains still follow
-    their labelled Navigator/account/working-note links.
+    Explicit seed/registry/actual-job records (and the state pointers of the
+    program's own records) remain primary even when moved or archived outside
+    discovery. A link a note only names is never followed: outside material is
+    not the program's, so it is never rendered into the packet.
     """
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     out = []
@@ -1004,31 +1083,24 @@ def _required_references(rows, interface):
             out.append(entry["report"])
     root_note = rows[0].get("note") or "" if rows else ""
     root_policy = _block(root_note, "policy")
-    quick_history = bool(root_policy.get("job") or _block(root_note, "quick_state") or root_policy.get("profile") == "quick")
     if job := _record_handle(root_policy.get("job")):
         out.append(job)
     index = HandleIndex(rows)
     primary_ids = {match for handle in out for match in index.candidates(handle)}
-    report_ids = {match for entry in _normal_registry(interface) if entry.get("report")
-                  for match in index.candidates(entry["report"])}
-    job_ids = set(index.candidates(job)) if job else set()
     for row in rows:
-        kind = "report" if row["id"] in report_ids else "quick_leg" if row["id"] in job_ids else _class(row)
-        if row.get("in_program", True) is False and row["id"] not in primary_ids and kind != "human":
+        if row.get("in_program", True) is False and row["id"] not in primary_ids:
             continue
         note = row.get("note") or ""
         policy = _block(note, "policy")
         if handle := _record_handle(policy.get("job")):
             out.append(handle)
         state = _block(note, "quick_state") or _block(note, "conductor_state")
-        for key in ("active_socket", "result", "record", "master_spec", "ledger"):
+        for key in ("active_socket", "result", "results", "record", "master_spec", "ledger"):
             out.extend(_references(state.get(key)))
-        # Follow labelled explanations/working notes, not every vault link in
-        # every worker prompt. In-program references need no additional GET.
-        if kind in {"report", "decision", "state", "plan", "scope", "consolidation", "human"} or kind == "quick_leg" and quick_history:
-            for line in note.splitlines():
-                if re.search(r"for the human|navigator|working notes?|\baccount\b|\bBrief\b|SkyView|MasterSpec|\bLedger\b", line, re.I):
-                    out.extend(_references(line))
+    # Only the program's own records, by explicit ownership (the seed, the registry, the quick job, its state's
+    # pointers). A link a note merely names (a Navigator or human account, a Brief or SkyView elsewhere) is never read
+    # into the packet: the packet renders the program's own material only (Dan, 2026-11-16); what the configuration
+    # and the DECISIONs name outside it reaches the gatherers as reference lines (oc_view_sources.references).
     return list(dict.fromkeys(out))
 
 
@@ -1196,9 +1268,11 @@ async def _earlier_records(wf, root, known=()):
             continue
         if source == "the root note" and "earlier record" not in _plain_title(dock_row.get("title")).lower():
             continue
+        mark = {"dock": dock_row["id"], "handle": dock_row.get("ap_id") or dock_row["id"], "archived": archived}
         for row in inventory["rows"]:
             if archived or row.get("_nexus_archive"):
                 row["archived"] = True
+            row["earlier_record"] = mark  # select_sources: never a current overlay; packet_toc: the block's origin
         rows.extend(inventory["rows"])
         records.append({"dock": dock_row["id"], "handle": dock_row.get("ap_id") or dock_row["id"],
                         "title": _plain_title(dock_row.get("title")), "source": source,
@@ -1287,11 +1361,240 @@ def _finalize(result, current=None):
     return result
 
 
+TOC_BUDGET = 132_000        # the table's characters inline in a gatherer's first message (about 60K Opus tokens)
+TOC_TITLE = 128             # a block's title is cropped here in the table,
+TOC_DECISION_TITLE = 256    # a DECISION's here (most DECISION titles run past 128)
+TOC_CONVENTIONS = (
+    "The table of contents (after the frame in your first message; whole, every line, in packet-toc.md beside the "
+    "packet) lists every block of the packet file, one line each: `‹id› L‹first›-‹last› ‹size› ‹kind› ‹handle› "
+    "‹title›`, under one heading per section and Conductor saying where its blocks came from (live: the program's tree; "
+    "an earlier-record Dock, 📦 when archived; by reference: a record of the program's own outside its tree); a size is "
+    "in characters, a 📦 before the title an archived node, "
+    "`DECISION+` a DECISION the DECISIONs list names. An id (B0001 …) is this run's packet file's block id, the first "
+    "field of the block's own `### B0001 · ` heading: use it to find a block, never as a manifest locator (a manifest "
+    "keeps `ap HANDLE` and `render node read` windows) and never outside this run. Lines are 1-based, as `sed -n` and "
+    "`rg -n` print them (OpenCode's read tool counts its offset differently); a folded or collapsed group's lines are "
+    "in packet-toc.md; `rg -n '^### B[0-9]{4} · '` lists exactly the blocks.")
+
+
+def _lf(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _toc_size(characters):
+    return str(characters) if characters < 1000 else f"{characters / 1000:.1f}K" if characters < 1_000_000 else \
+        f"{characters / 1_000_000:.2f}M"
+
+
+def _toc_kind(item, finals):
+    """The table's kind word for one block, from its class, section and attribution."""
+    kind, attribution = item["class"], str(item.get("attribution") or "")
+    if "(not current)" in attribution:
+        word = attribution.split(" (not current)", 1)[0]
+    elif kind == "consolidation":
+        word = {"PREFIX": "current PREFIX", "history summary": "history summary"}.get(
+            (finals.get(item["id"]) or {}).get("kind"), "FINAL")
+    elif kind == "working":
+        word = "leg prompt" if str(item.get("reason") or "").startswith("A leg socket") else "working note"
+    else:
+        word = {"skyview": "SkyView", "brief": "current Brief", "assignment": "quick assignment", "decision": "DECISION",
+                "authorization": "Authorization", "leg": "leg Result", "quick_leg": "quick leg", "human": "human account",
+                "ledger": "Ledger", "state": "ConductorState", "program": "program root", "stage": "StageConfiguration"
+                }.get(kind, kind)
+        if kind in ("brief", "skyview") and item["section"] != "orientation":
+            word = "old " + ("Brief" if kind == "brief" else "SkyView")
+    return word + (" (windows)" if not item.get("full") and kind != "leg" else "")
+
+
+def _toc_facts(item, finals, legs):
+    """What the table adds after a block's title: a FINAL's or PREFIX's scope, a leg Result's leg, unit and note lines,
+    and for the StageConfiguration and the program root the configuration they carry (item 10, Dan, 2026-11-16)."""
+    kind, out = item["class"], []
+    if kind == "consolidation" and (final := finals.get(item["id"])):
+        scope = final.get("scope") or {}
+        out.append(f'scope "{_crop(scope.get("title"), 60)}" {scope.get("handle")}' if scope else
+                   "the whole program" if final.get("scopeKnown", True) else "its scope as its title names it")
+    elif kind in ("leg", "quick_leg") and (leg := legs.get(item["id"])):
+        unit = leg.get("unit") or {}
+        out.append(" · ".join(part for part in (
+            leg.get("leg"), f'unit "{_crop(unit.get("title"), 60)}" {unit.get("handle")}' if unit else None) if part))
+        if kind == "leg" and leg.get("lines"):
+            out.append(f"note lines {leg['lines'][0]}–{leg['lines'][1]} of {leg.get('lineCount')}")
+    elif kind == "stage":
+        out.append("the program's configuration and the references it names")
+    elif kind == "program":
+        blocks = [key for key in ("program_interface", "policy", "quick_state")
+                  if re.search(rf"^\s*{key}\s*:", item.get("text") or "", re.M)]
+        if "policy" in blocks or "quick_state" in blocks:
+            out.append("the quick program's configuration and its references: " + ", ".join(blocks))
+        elif blocks:
+            out.append("program_interface: the seed and the Conductor registry")
+    return " · ".join(part for part in out if part)
+
+
+def _toc_origin(origin):
+    if origin.get("kind") == "earlier":
+        return f"{origin.get('handle')}{' 📦' if origin.get('archived') else ''}"
+    return "live" if origin.get("kind") == "live" else "by reference"
+
+
+# @beacon[
+#   id=oc-view-story@packet_toc,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The gatherer's table of contents of the packet file, built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget (soft lines folded into their group's heading, largest first, then the largest groups collapsed, never the orientation), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
+# ]
+def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=()) -> dict:
+    """→ {"text" (the whole table, for packet-toc.md), "inline" (within `budget` characters), "entries", "measure"}.
+
+    `text` is exactly what the packet file holds (default: the bundle's text with its line feeds normalized, as
+    oc_view_research._write writes it); `path` and `toc_path` are named in the table's head; `listed` holds the ids
+    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`)."""
+    text = _lf(str(bundle.get("text") or "")) if text is None else text
+    finals = {final.get("id"): final for final in bundle.get("consolidations") or []}
+    legs = {leg.get("id"): leg for leg in bundle.get("legs") or []}
+    listed, registry = set(listed or ()), bool(bundle.get("registry"))
+    seen = {"position": 0, "line": 1}
+
+    def line_at(position):  # positions only grow: one pass over the text in all
+        seen["line"] += text.count("\n", seen["position"], position)
+        seen["position"] = position
+        return seen["line"]
+
+    entries, missing, cursor = [], [], 0
+    spine = text.find("\n## Registry spine\n")
+    spine_line = line_at(spine + 1) if spine >= 0 else None
+    for item in bundle.get("items") or []:
+        if not item.get("block") or not isinstance(item.get("text"), str):
+            continue
+        rendered = _lf(_render(item))
+        position = text.find(rendered, cursor)
+        if position < 0:
+            missing.append(item["block"])
+            continue
+        first = line_at(position)
+        last = first + rendered.count("\n") - (1 if rendered.endswith("\n") else 0)
+        cursor = position + len(rendered)
+        if item["class"] == "decision":
+            width = TOC_DECISION_TITLE
+        else:
+            width = TOC_TITLE
+        handle = item["handle"] if str(item["handle"]).startswith("[ap:") else str(item["id"])[:8]
+        kind = _toc_kind(item, finals) + ("+" if item["class"] == "decision" and item["id"] in listed else "")
+        archived = "📦 " if item["provenance"]["kind"] == "archive" else ""
+        facts = _toc_facts(item, finals, legs)
+        line = (f"{item['block']} L{first}-{last} {_toc_size(len(rendered))} {kind} {handle} {archived}"
+                f"{_crop(item['title'], width)}" + (f" · {facts}" if facts else ""))
+        section, number = item["section"], item.get("conductor")
+        group = (("orientation",) if section == "orientation" else ("overlays",) if section == "overlays" else
+                 ("history", number) if number is not None else ("history", None, _toc_origin(item["origin"])))
+        entries.append({"block": item["block"], "first": first, "last": last, "characters": len(rendered),
+                        "kind": kind.rstrip("+").replace(" (windows)", ""), "handle": handle, "line": line,
+                        "group": group, "origin": _toc_origin(item["origin"]),
+                        "soft": item["class"] in ("human", "working") or item.get("priority", 0) >= 2})
+    end = line_at(len(text)) - (1 if text.endswith("\n") else 0)
+    head = [f"# The packet's table of contents · {len(entries)} blocks · {end:,} lines · {len(text):,} characters"
+            + (f" · {path}" if path else "")]
+    if toc_path:
+        head.append(f"The whole table, every line (folded and collapsed groups included): {toc_path}")
+    if spine_line is not None:
+        stop = text.find("\n\n## ", spine + 1)
+        rows = len(bundle.get("registry") or [])
+        head.append(f"## Registry spine · L{spine_line}-{text.count(chr(10), 0, stop) + 1 if stop >= 0 else spine_line}"
+                    f" · {rows} Conductor{'s' if rows != 1 else ''}")
+    groups = []
+    for entry in entries:
+        if not groups or groups[-1]["key"] != entry["group"]:
+            groups.append({"key": entry["group"], "entries": []})
+        groups[-1]["entries"].append(entry)
+    for group in groups:
+        rows, key = group["entries"], group["key"]
+        kinds, origins = defaultdict(int), defaultdict(int)
+        for entry in rows:
+            kinds[entry["kind"]] += 1
+            origins[entry["origin"]] += 1
+        name = ("Orientation · the frame, inline in your first message" if key[0] == "orientation" else
+                "Current plan and record overlays" if key[0] == "overlays" else
+                f"History · Conductor -{key[1]:03d}" if key[1] is not None else
+                "History · no Conductor named" if registry else "History")
+        where = (next(iter(origins)) if len(origins) == 1 else
+                 ", ".join(f"{origin} ×{count}" for origin, count in sorted(origins.items(), key=lambda pair: -pair[1])))
+        span = rows[0]["block"] + (f"–{rows[-1]['block']}" if len(rows) > 1 else "")
+        group["heading"] = (f"## {name} · {span} · L{rows[0]['first']}-{rows[-1]['last']} · {len(rows)} block"
+                            f"{'s' if len(rows) != 1 else ''} · {_toc_size(sum(entry['characters'] for entry in rows))} · "
+                            + ", ".join(f"{count} {kind}" for kind, count in
+                                        sorted(kinds.items(), key=lambda pair: (-pair[1], pair[0])))
+                            + f" · from {where}")
+    tail = []
+    current = text.find("\n\n## Current Conductor/primary-worker material\n\n", cursor)
+    qualifications = text.rfind("\n\n## Source qualifications\n\n")
+    if current >= 0:
+        stop = qualifications if qualifications > current else len(text)
+        tail.append(f"## Current Conductor/primary-worker material · L{text.count(chr(10), 0, current) + 3}-"
+                    f"{text.count(chr(10), 0, stop) + 1} · {_toc_size(stop - current)}")
+    if qualifications >= cursor and qualifications > current:
+        start = text.count("\n", 0, qualifications) + 3
+        tail.append(f"## Source qualifications · L{start}-{end} · {end - start:,} lines: omissions, windows and pending "
+                    "reads, one line each")
+    strays = []
+    if entries:
+        firsts = {entry["first"] for entry in entries}
+        pattern = re.compile(rf"^### {re.escape(entries[0]['block'][0])}\d{{4}} · ", re.M)
+        strays = [line for match in pattern.finditer(text) if (line := text.count("\n", 0, match.start()) + 1) not in firsts]
+    if missing:
+        tail.append(f"⚠ {len(missing)} block(s) not found in the file as rendered: {', '.join(missing[:20])}")
+    if strays:
+        tail.append(f"⚠ {len(strays)} line(s) inside notes begin like a block heading (they are not blocks): "
+                    + ", ".join(f"L{line}" for line in strays[:20]))
+
+    def compose(fold=(), collapse=()):
+        out = list(head)
+        for position, group in enumerate(groups):
+            out.append(group["heading"])
+            if position in collapse:
+                out.append(f"(collapsed: its {len(group['entries'])} lines are in the table file"
+                           + (f", {toc_path}" if toc_path else "") + ")")
+                continue
+            folded = [entry for entry in group["entries"] if position in fold and entry["soft"]]
+            if folded:
+                counts = defaultdict(int)
+                for entry in folded:
+                    counts[entry["kind"]] += 1
+                out.append("(folded: " + ", ".join(f"{count} {kind}" for kind, count in
+                                                   sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
+                           + ": their lines are in the table file)")
+            out.extend(entry["line"] for entry in group["entries"] if entry not in folded)
+        return "\n".join(out + tail) + "\n"
+
+    full = compose()
+    inline, fold, collapse = full, set(), set()
+    movable = [position for position, group in enumerate(groups) if group["key"][0] != "orientation"]
+    while len(inline) > budget:
+        # Fold first: the soft lines (human accounts, working notes and every soft block) of the group with the most.
+        sizes = {position: sum(len(entry["line"]) + 1 for entry in groups[position]["entries"] if entry["soft"])
+                 for position in movable if position not in fold}
+        sizes = {position: size for position, size in sizes.items() if size}
+        if sizes:
+            fold.add(max(sizes, key=lambda position: (sizes[position], -position)))
+        else:
+            sizes = {position: sum(len(entry["line"]) + 1 for entry in groups[position]["entries"])
+                     for position in movable if position not in collapse}
+            if not sizes:
+                break
+            collapse.add(max(sizes, key=lambda position: (sizes[position], -position)))
+        inline = compose(fold, collapse)
+    for entry in entries:
+        entry.pop("soft", None)
+    return {"text": full, "inline": inline, "entries": entries,
+            "measure": {"blocks": len(entries), "characters": len(full), "inlineCharacters": len(inline),
+                        "folded": len(fold), "collapsed": len(collapse), "missing": missing, "strays": strays}}
+
+
 # @beacon[
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows; earlier_records=True (tool mode) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history (result["earlierRecords"]); False keeps the packet byte for byte.,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
@@ -1380,7 +1683,8 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                                                    f" from {record['source']})" for record in earlier) + ".")
         result["qualifications"].extend(earlier_notes)
     if changes_cut is not None:
-        changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions)
+        changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions,
+                                 block_prefix="C")
         changes["handle"] = result["handle"]
         changes["coverage"]["missing"].extend(missing)
         result["changes"] = _finalize(changes)

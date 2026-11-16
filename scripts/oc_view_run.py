@@ -934,13 +934,14 @@ def _no_generation(cache, run, scratch, reason, clock, **extra):
     return run
 
 
-def _drop_oldest(bundle, excess, *, direct, tools=False, created=None):
+def _drop_oldest(bundle, excess, *, direct, tools=False, created=None, keep=()):
     """Drop selected evidence oldest-first (never orientation) until `excess` characters are gone; recorded.
 
     `tools` (tool mode's gathered route; `bundle` is the gatherer's tool-mode render, render_handoff's): only the packet
     evidence it selected (rows marked packet) is dropped, its oldest record first (`created`: {uuid: createdAt} from
     the packet), never its outside material (rows not marked packet, outsideText) or orientation; text and outsideText
-    are recomposed (handoff_texts)."""
+    are recomposed (handoff_texts). In tool mode a DECISION is never dropped (Dan's open call 2): on the direct route
+    by its class, on the gathered route by `keep` (the packet's DECISION uuids)."""
     from oc_view_story import _render
     dropped, freed = [], 0
     if tools and not direct:
@@ -949,7 +950,7 @@ def _drop_oldest(bundle, excess, *, direct, tools=False, created=None):
         created = created or {}
         candidates = sorted((position for position, row in enumerate(items)
                              if position < len(sections) and row.get("packet") and not row.get("orientation")
-                             and row.get("status") in ("rendered", "partial")),
+                             and row.get("status") in ("rendered", "partial") and row.get("uuid") not in keep),
                             key=lambda position: (created.get(items[position].get("uuid")) or 0, position))
         for position in candidates:
             if freed >= excess:
@@ -968,7 +969,7 @@ def _drop_oldest(bundle, excess, *, direct, tools=False, created=None):
         return dropped
     if direct:
         items = list(bundle.get("items") or [])
-        for item in sorted((i for i in items if i.get("section") == "history"),
+        for item in sorted((i for i in items if i.get("section") == "history" and not (tools and i.get("class") == "decision")),
                            key=lambda i: (i.get("createdAt") if i.get("createdAt") is not None else 0, i.get("order", 0))):
             if freed >= excess:
                 break
@@ -1005,6 +1006,18 @@ def _drop_oldest(bundle, excess, *, direct, tools=False, created=None):
     return dropped
 
 
+async def _standing_references(packet, wf, scratch):
+    """The standing account's gatherer's references block (oc_view_sources.references), or an empty block with the
+    reason when it cannot be built: it never fails a build."""
+    try:
+        from oc_view_sources import references
+        block = await references(packet, wf=wf, packet_path=str(scratch / "deterministic-packet.txt"))
+        (scratch / "references.md").write_text(block["text"], encoding="utf-8", newline="\n")
+        return {key: block[key] for key in ("text", "decisions", "measure")}
+    except Exception as error:  # noqa: BLE001 - the gatherer still has the packet and its table
+        return {"text": "", "decisions": [], "error": str(error) or type(error).__name__}
+
+
 def _fit_frame(cache, run, packet, ceiling):
     """Specification [ap:GMOCN3] §4 on a packet the owner just gathered: a frame over half of `ceiling` (estimated
     tokens: tool mode's C, or the sealed writer's CEILING_TOKENS) is shaped by oc_view_story.fit_frame; what it did is
@@ -1031,7 +1044,7 @@ def _fit_frame(cache, run, packet, ceiling):
 #   id=oc-view-run@within_ceiling,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The ceiling guard before every writer or answering-agent call (the sealed writer's 700K, or a tool size's C): one trim-to-N turn for the gatherer, then oldest-first drops of selected evidence (never orientation), then a middle crop of current messages; in tool mode the trim covers the whole hand-off, the drops take only selected packet evidence (gathered) or the packet's oldest history (direct), never the other-sources index or the outside hand-off, and the last resort drops the oldest attached earlier answer, the newest always kept; every omission recorded in coverage and on the receipt; never calls the writer or the answering agent over the ceiling.,
+#   comment=The ceiling guard before every writer or answering-agent call (the sealed writer's 700K, or a tool size's C): one trim-to-N turn for the gatherer, then oldest-first drops of selected evidence (never orientation), then a middle crop of current messages; in tool mode the trim covers the whole hand-off, the drops take only selected packet evidence (gathered) or the packet's oldest history (direct), never a DECISION (Dan's open call 2), the references block, the other-sources index or the outside hand-off, and the last resort drops the oldest attached earlier answer, the newest always kept; every omission recorded in coverage and on the receipt; never calls the writer or the answering agent over the ceiling.,
 # ]
 async def _within_ceiling(cache, run, bundle, current, build, *, trim=None, wf=None, progress=None, ceiling=None,
                           handoff=None):
@@ -1091,6 +1104,8 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
     from oc_view_story import _crop_message
     ceiling = int(ceiling or (run.get("tools") or {}).get("ceiling"))
     created = {str(item.get("id") or "").lower(): item.get("createdAt") for item in handoff["packet"].get("items") or []}
+    decisions = {str(item.get("id") or "").lower() for item in handoff["packet"].get("items") or []
+                 if item.get("class") == "decision"}  # never dropped in tool mode (Dan's open call 2)
     omitted = {"evidence": [], "earlier": []}
 
     def compose():
@@ -1124,11 +1139,12 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
         # 2 · oldest first: the gatherer's selected packet evidence (gathered), or the packet's oldest history (direct).
         if run.get("route") == "direct":
             packet = {**handoff["packet"]}
-            record["dropped"] = _drop_oldest(packet, len(prompt) - limit, direct=True)
+            record["dropped"] = _drop_oldest(packet, len(prompt) - limit, direct=True, tools=True)
             handoff["packet"] = packet
         else:
             rendered = {**handoff["rendered"]}
-            record["dropped"] = _drop_oldest(rendered, len(prompt) - limit, direct=False, tools=True, created=created)
+            record["dropped"] = _drop_oldest(rendered, len(prompt) - limit, direct=False, tools=True, created=created,
+                                             keep=decisions)
             handoff["rendered"] = rendered
         omitted["evidence"] = record["dropped"]
         prompt, bundle = compose()
@@ -1225,7 +1241,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One tool-mode generation in the owner: the packet with its earlier-record Docks (earlier_records=True), its frame (the card whole, SkyView, current Briefs) fitted to C/2 by §4's fallback (_fit_frame), the other-sources index appended to orientation and kept in the scratch, the earlier questions offered (offer_thread) and the combiner's picks attached whole, P measured and routed by the size's budget D (direct, job outside; gathered, job select), the Max quota checked only for a Claude answering agent, research-input.json frozen on both routes, then always the gatherer (its asks and hand-off on the investigator), the answering agent's material composed (tool_material) and kept under the ceiling C (_within_ceiling's tool order), and the answering agent (oc_view_answer.answer) in place of the sealed writer; an owner restarted mid-build recollects the same gatherer and the same answering seat.,
+#   comment=One tool-mode generation in the owner: the packet with its earlier-record Docks (earlier_records=True), its frame (the card whole, SkyView, current Briefs) fitted to C/2 by §4's fallback (_fit_frame), then the references block (Part A and the curated DECISIONs) and the other-sources index (Part B) appended to orientation (other_sources, both kept in the scratch), the earlier questions offered (offer_thread) and the combiner's picks attached whole, P measured and routed by the size's budget D (direct, job outside; gathered, job select), the Max quota checked only for a Claude answering agent, research-input.json frozen on both routes, then always the gatherer (its asks and hand-off on the investigator), the answering agent's material composed (tool_material) and kept under the ceiling C (_within_ceiling's tool order), and the answering agent (oc_view_answer.answer) in place of the sealed writer; an owner restarted mid-build recollects the same gatherer and the same answering seat.,
 # ]
 async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
                            prompt_builder, clock, previous):
@@ -1257,10 +1273,18 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         # The other-sources index joins orientation before P is measured, and stays in the scratch (contract §3).
         if sources is None:
             from oc_view_sources import other_sources as sources
-        index = await sources(packet, wf=wf, members=_members_now(run["row"].get("members")))
+        index = await sources(packet, wf=wf, members=_members_now(run["row"].get("members")),
+                              packet_path=str(scratch / "deterministic-packet.txt"))
+        block = index.get("references") if isinstance(index.get("references"), dict) else {}
+        if block.get("text"):
+            packet["references"] = {key: block.get(key) for key in ("text", "decisions", "measure")}
+            (scratch / "references.md").write_text(block["text"], encoding="utf-8", newline="\n")
         (scratch / "other-sources.md").write_text(index["text"], encoding="utf-8", newline="\n")
         write_json(scratch / "other-sources.json", {"entries": index.get("entries") or [], "measure": index.get("measure") or {}})
-        packet["orientation"] = "\n\n".join(part for part in (packet.get("orientation"), index["text"]) if part)
+        # The frame, then the references block (Part A and the curated DECISIONs), then the index (Part B): the
+        # gatherer and the answering agent read them inline, never cropped (fit_frame ran before).
+        packet["orientation"] = "\n\n".join(part for part in (packet.get("orientation"), block.get("text"), index["text"])
+                                            if part)
         # The earlier questions, before the gatherer: every offered one in the scratch with its block, the combiner's
         # picks whole (both agents read them; the route budget counts them).
         thread = offer_thread(cache, run) if isinstance(run.get("thread"), dict) else None
@@ -1377,7 +1401,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with the changes since the delta base (its frame, the card whole with the SkyView and current Briefs, fitted to half the 700K ceiling by §4's fallback, _fit_frame), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
+#   comment=One build. The standing account on the sealed writer: metadata probe, the deterministic packet with its earlier-record Docks (Dan's ruling 1) and the changes since the delta base (its frame, the card whole with the SkyView and current Briefs, fitted to half the 700K ceiling by §4's fallback, _fit_frame), the measured direct prompt routed by plan_build (whole packet under the 300K budget; gatherer selection over it, a delta when its update is due, its gatherer alone given the references block, _standing_references), the ceiling guard, the sealed writer, and publication with the deterministic packet as the shared gathering. A question is always a tool run, built through _tool_generation (the packet with its earlier records, the other-sources index, a follow-up's earlier questions whole, the gatherer on its route, the ceiling C, the answering agent; the sealed writer never called) and sharing the publication tail; a sealed question run left from before (no tools) is never generated, only an answer it already generated is published.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None):
@@ -1446,7 +1470,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                 packet = await gather(run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
                                       previous_cut=previous.get("cut"), packet=None, regather=run.get("regather", False),
                                       delta=False, current=current, changes_cut=base.get("cut") if _usable(base) else None,
-                                      earlier_records=False)  # Dan's open question 2 ([ap:FQ7MAY] *Left for you*): True gives the standing account its earlier-record Docks too
+                                      earlier_records=True)  # Dan's ruling 1 ([ap:FAALZ9]): the earlier-record Docks too
                 # §4, as tool mode has it: a frame over half the writer's ceiling sends the other Briefs by reference.
                 _fit_frame(cache, run, packet, CEILING_TOKENS)
                 purpose_changed = bool(previous.get("purposeFingerprint") and packet.get("purposeFingerprint") != previous["purposeFingerprint"])
@@ -1490,6 +1514,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                     _save_run(cache, run, gathererParent=await result_parent(wf, run))
                 researcher = researcher or gather_research
                 if not resuming:
+                    # The references block for the gatherer alone (Part A and the curated DECISIONs, Dan 2026-11-15/16):
+                    # on the packet as data, never in its orientation, so the writer's input stays byte for byte.
+                    packet["references"] = await _standing_references(packet, wf, scratch)
                     write_json(scratch / "research-input.json", {"packet": packet, "previous": previous,
                                                                  "base": base if delta else None})
                 async def progress(**changes):

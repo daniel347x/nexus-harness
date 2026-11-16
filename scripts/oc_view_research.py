@@ -317,8 +317,9 @@ READ_EVERY_MESSAGE = ("Read every assistant message of each round you look at, n
 
 
 def _finals_paragraphs(bundle: dict) -> list[str]:
-    """The brief's evidence order (FINALs first) and, when there are any, the consolidators' records listed whole."""
-    finals = final_lines(bundle)
+    """The brief's evidence order (FINALs first) and, when there are any, how many consolidators' records the packet
+    holds: the table of contents lists every one (packet_toc), so the brief no longer repeats them."""
+    finals = bundle.get("consolidations") or []
     out = ["Evidence, in Dan's order. FINALs first: a FINAL is a consolidator's record of a closed scope (a chain, "
            "unit or wave), the result of a consolidator dedicatedly gathering what matters most and carrying it "
            "forward. FINALs are primary evidence, among the most important records in a program and more "
@@ -333,89 +334,39 @@ def _finals_paragraphs(bundle: dict) -> list[str]:
            "closed scopes, the rulings and the open obligations."
            + ("" if finals else " This program has no FINAL or PREFIX yet.")]
     if finals:
-        kinds = [final.get("kind") for final in bundle.get("consolidations") or []]
+        kinds = [final.get("kind") for final in finals]
         counts = [f"{count} {name}" for count, name in (
             (kinds.count("FINAL"), "FINAL" if kinds.count("FINAL") == 1 else "FINALs"),
             (kinds.count("PREFIX"), "current PREFIX" if kinds.count("PREFIX") == 1 else "current PREFIXes"),
             (kinds.count("history summary"), "current history summary" if kinds.count("history summary") == 1
              else "current history summaries")) if count]
+        unread = [str(final.get("handle")) for final in finals if not final.get("read")]
         out.append(f"The consolidators' records: {', '.join(counts)}, each in the deterministic packet whole, in history "
-                   "order, under its `### consolidation` heading with its handle; `ap HANDLE` hands one over whole. "
-                   "Every one:\n" + "\n".join(finals))
+                   "order, under its `### ‹id› · consolidation` heading with its handle; `ap HANDLE` hands one over "
+                   "whole. The table of contents lists every one (kind FINAL, current PREFIX or history summary) with "
+                   "its scope." + (f" Not readable, so not in the packet: {', '.join(unread)}." if unread else ""))
     return out
 
 
 def _legs_paragraphs(bundle: dict) -> list[str]:
-    """The brief's leg Results, secondary but watched, every leg listed; none when the program has no legs."""
-    legs = leg_lines(bundle)
+    """The brief's leg Results, secondary but watched; the table of contents lists every one with its leg, unit and
+    note lines (packet_toc), so the brief keeps only the legs that have no block: one count line. None without legs."""
+    legs = bundle.get("legs") or []
     if not legs:
         return []
-    results = sum(leg.get("status") == "result" for leg in bundle.get("legs") or [])
-    return [f"Leg Results (secondary, but watched): {results} of the program's {len(legs)} legs have a Result, "
-            "and each of those is in the deterministic packet, whole, in history order, under its `### leg` (a quick program's: "
-            "`### quick_leg`) heading with its handle. They are available material for your selection: "
-            "`render node read {\"node_handle\": \"HANDLE\", \"start_line\": FIRST, \"end_line\": LAST}` "
-            "hands over one Result alone, `ap HANDLE` its whole socket, prompt included. Every leg:\n"
-            + "\n".join(legs)]
-
-
-# @beacon[
-#   id=oc-view-research@leg_lines,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=The gatherer brief's described list of every leg Result (the packet's legs, oc_view_story.select_sources): one line each with its handle, leg, unit, Conductor, the note lines its Result section spans and its size in the packet, marked as that leg's Result built deterministically; a socket with no Result yet or unread is named so, and on a delta a leg that changed since the base is marked.,
-# ]
-def leg_lines(bundle: dict) -> list[str]:
-    """One line per leg of the program, in history order, for the gatherer's brief."""
-    changed = {item.get("id") for item in (bundle.get("changes") or {}).get("items") or []
-               if item.get("class") in ("leg", "quick_leg")}
-    lines = []
-    for leg in bundle.get("legs") or []:
-        unit = leg.get("unit") or {}
-        where = f'unit "{_crop(unit.get("title"), 90)}" {unit.get("handle")}' if unit else "directly under the program"
-        who = f" · Conductor -{leg['conductor']:03d}" if isinstance(leg.get("conductor"), int) else ""
-        if leg.get("status") == "result":
-            first, last = (leg.get("lines") or [None, None])[:2]
-            what = (f"this leg's Result, built deterministically from its socket (note lines {first}–{last} of "
-                    f"{leg.get('lineCount')}), whole in the packet ({leg.get('characters') or 0:,} characters)")
-            if leg.get("id") in changed:
-                what += "; changed since the base, so in the changes file too"
-        elif leg.get("status") == "no Result yet":
-            what = "no Result section yet: its socket holds only the prompt"
-        else:
-            what = "its socket could not be read"
-        lines.append(f'- {leg.get("handle")} · {leg.get("leg")} · {where}{who} · {what} · "{_crop(leg.get("title"), 140)}"')
-    return lines
-
-
-# @beacon[
-#   id=oc-view-research@final_lines,
-#   slice_labels=opc-boom,
-#   kind=ast,
-#   comment=The gatherer brief's described list of the consolidators' records (the packet's consolidations, oc_view_story.select_sources), listed the way leg_lines lists the leg Results: one line each with its handle, FINAL or current PREFIX, form and state, its scope, Conductor and size in the packet, marked whole in the packet; an unread note is named so, and on a delta a record new or changed since the base is marked.,
-# ]
-def final_lines(bundle: dict) -> list[str]:
-    """One line per FINAL (and each open scope's current PREFIX), in history order, for the gatherer's brief."""
-    changed = {item.get("id") for item in (bundle.get("changes") or {}).get("items") or []
-               if item.get("class") == "consolidation"}
-    lines = []
-    for final in bundle.get("consolidations") or []:
-        scope = final.get("scope") or {}
-        where = (f'scope "{_crop(scope.get("title"), 90)}" {scope.get("handle")}' if scope else
-                 "the whole program" if final.get("scopeKnown", True) else "its scope as its title names it")
-        who = f" · Conductor -{final['conductor']:03d}" if isinstance(final.get("conductor"), int) else ""
-        kind = {"PREFIX": "current PREFIX (its scope has no FINAL yet)",
-                "history summary": "current history summary (this quick program's consolidator)"}.get(final.get("kind"), "FINAL")
-        how = " · ".join(str(part) for part in (final.get("form"), final.get("state")) if part)
-        if final.get("read"):
-            what = f"whole in the packet ({final.get('characters') or 0:,} characters)"
-            if final.get("id") in changed:
-                what += "; new or changed since the base, so in the changes file too"
-        else:
-            what = "its note could not be read"
-        lines.append(f'- {final.get("handle")} · {kind}{" · " + how if how else ""} · {where}{who} · {what} · '
-                     f'"{_crop(final.get("title"), 140)}"')
-    return lines
+    results = sum(leg.get("status") == "result" for leg in legs)
+    others = [leg for leg in legs if leg.get("status") != "result"]
+    text = (f"Leg Results (secondary, but watched): {results} of the program's {len(legs)} legs have a Result, and each "
+            "of those is in the deterministic packet, whole, in history order, under its `### ‹id› · leg` (a quick "
+            "program's: `### ‹id› · quick_leg`) heading with its handle; the table of contents lists every one (kind "
+            "`leg Result`) with its leg, unit and note lines. They are available material for your selection: "
+            "`render node read {\"node_handle\": \"HANDLE\", \"start_line\": FIRST, \"end_line\": LAST}` with its "
+            "note lines hands over one Result alone, `ap HANDLE` its whole socket, prompt included.")
+    if others:
+        shown = ", ".join(str(leg.get("handle")) for leg in others[:30]) + (" …" if len(others) > 30 else "")
+        text += (f" {len(others)} leg{'s have' if len(others) != 1 else ' has'} no Result yet (its socket holds only "
+                 f"the prompt) or could not be read, so no Result block: {shown}.")
+    return [text]
 
 
 FRAME_CARD = "the card whole, its Result and Owed a dated snapshot"
@@ -423,19 +374,47 @@ FRAME_CARD = "the card whole, its Result and Owed a dated snapshot"
 
 def frame_part(orientation: str, *, tools: bool) -> str:
     """The frame as every gatherer's first message carries it, after the brief: the packet's orientation whole
-    (oc_view_story.frame_text: the card whole, the SkyView and the current Briefs; in tool mode with the other-sources
-    index appended), exactly as the writer or the answering agent gets it."""
-    reader, rest = (("the answering agent", "the SkyView, the current Briefs and the other-sources index") if tools else
-                    ("the writer", "the SkyView and the current Briefs"))
+    (oc_view_story.frame_text: the card whole, the SkyView and the current Briefs; in tool mode with the references
+    block and the other-sources index appended), exactly as the writer or the answering agent gets it."""
+    reader, rest = (("the answering agent", "the SkyView, the current Briefs, then the references block (what the "
+                     "program's configuration and its DECISIONs name) and the other-sources index (its sessions)")
+                    if tools else ("the writer", "the SkyView and the current Briefs"))
     return (f"# The frame\nThe program's orientation, whole, as {reader} gets it: {FRAME_CARD}; {rest}.\n\n"
             + (orientation or "(This program's packet carries no orientation.)"))
+
+
+# Tool mode's outside job: a packet at most this long goes inline too, after the frame, the references and the table of
+# contents (Dan, 2026-11-16; about 120K Opus tokens, so the gatherer's first message stays near 200K of Grok's 500K).
+INLINE_PACKET_CHARACTERS = 264_000
+SYMBOL_LINE = ("A `symbol NAME` line is beacon.snippet's guarded call (its header with the file and lines, numbered "
+               "lines, the head and tail past 64 lines); on the same line it may pass `start_line=N end_line=M` (a "
+               "window), `limit=N`, `max_lines=0` (the whole body), and `file_path=PATH` when the name is ambiguous.")
+
+
+def references_part(text: str) -> str:
+    """The references block as the standing account's gatherer's first message carries it, after the frame (tool mode
+    has it inside the orientation, for its answering agent too)."""
+    return ("# The references\nBeside the frame, for you alone: the writer never gets them. Reference lines only, never "
+            "the records themselves.\n\n" + text.strip("\n"))
+
+
+def _toc(bundle: dict, scratch: Path, packet_text: str, packet_path: str) -> dict:
+    """The table of contents of exactly the packet file just written (oc_view_story.packet_toc), its whole form
+    written to packet-toc.md beside it; the inline form goes into the first message."""
+    from oc_view_story import packet_toc
+    toc_path = str(scratch / "packet-toc.md")
+    references = bundle.get("references") if isinstance(bundle.get("references"), dict) else {}
+    toc = packet_toc(bundle, text=packet_text, path=packet_path, toc_path=toc_path,
+                     listed=references.get("decisions") or ())
+    _write(Path(toc_path), toc["text"])
+    return {**toc, "path": toc_path}
 
 
 # @beacon[
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers), its brief, and its first message's attachment (the frame inline: frame_part over the packet's orientation, the card whole, the SkyView and the current Briefs, as the writer gets them; the brief itself unchanged in its socket). The sealed boom's is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and the leg Results each listed as available material (final_lines, leg_lines), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it; select: today's selection order plus the same outside work), the frame, the earlier questions and the question inline in the first message (the attachment), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
+#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers), the packet's table of contents (packet_toc, built from exactly the text written; whole in packet-toc.md), its brief, and its first message's attachment: the frame inline (frame_part over the packet's orientation, the card whole, the SkyView and the current Briefs, as the writer gets them), then for the gatherer alone the references block (Part A and the curated DECISIONs, oc_view_sources.references; never the writer's) and the inline table of contents. The sealed boom's brief is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and leg Results counted and found through the table (a leg with no Result one count line), the table's conventions (TOC_CONVENTIONS), the symbol line's arguments (SYMBOL_LINE), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it, and a packet of at most INLINE_PACKET_CHARACTERS also inline under # The packet, byte for byte the file; select: today's selection order plus the same outside work), the frame with the references block and the index, the table of contents, the earlier questions and the question inline in the first message (the attachment), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None,
                      tools: dict | None = None) -> dict:
@@ -461,14 +440,18 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     if tools:
         return _prepare_tool_research(run, bundle, tools)
     from oc_view_cache import CEILING_TOKENS, CHARS_PER_TOKEN, SELECTION_TOKENS, opus_tokens
+    from oc_view_story import TOC_CONVENTIONS
     scratch = pack.host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
     manifest_path = str(scratch / "research-manifest.txt")
     delta = run.get("kind") == "delta" and isinstance(base, dict) and isinstance(base.get("account"), dict)
-    packet_path = _write(scratch / "deterministic-packet.txt", str(bundle.get("text") or ""))
+    packet_text = _lf(str(bundle.get("text") or ""))
+    packet_path = _write(scratch / "deterministic-packet.txt", packet_text)
     _write(Path(packet_path + ".provenance.json"), _json(_source_catalog(bundle)))
+    toc = _toc(bundle, scratch, packet_text, packet_path)
+    references = str((bundle.get("references") or {}).get("text") or "") if isinstance(bundle.get("references"), dict) else ""
     inventory = bundle.get("inventory", bundle.get("items", []))
     inventory_path = _write(scratch / "fresh-identities.json", _json(_identities_only(inventory)))
     current = bundle.get("currentText") or bundle.get("current") or ""
@@ -506,6 +489,12 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         f"Fresh identities-only inventory of every candidate record: {inventory_path}",
         f"Newest current Conductor/primary-worker context, in whole rounds, each message marked written along the way "
         f"or its round's final reply (the writer receives it anyway): {current_path}",
+        "Your first message carries the frame inline, as the writer gets it, then "
+        + ("the references block (every Anchor Point, Dock, slice group, parcel and file path the program's "
+           "StageConfiguration, or a quick program's `policy:` block, names, and each DECISION that brings in a reference "
+           "the packet neither carries nor names: reference lines only, which the writer never sees, so hand over with "
+           "`ap`, `dock` or `estate` lines what the account needs), then " if references else "")
+        + "the packet's table of contents.",
     ]
     if delta:
         prompt += [
@@ -531,6 +520,7 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     prompt += _finals_paragraphs(bundle)
     prompt.append(READ_EVERY_MESSAGE)
     prompt += _legs_paragraphs(bundle)
+    prompt.append(TOC_CONVENTIONS)
     prompt += [
         f"Budget: your selection should render to about {aim_chars:,} characters (about {aim:,} Opus tokens at "
         f"{CHARS_PER_TOKEN} characters per token); the writer adds orientation, current messages"
@@ -555,7 +545,8 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "The hand-off is the one UTF-8 manifest file above, using existing oc_pack grammar in chronological source order: "
         "ap HANDLE for a whole note; file ABSOLUTE_PATH for saved actual material; render FAMILY VERB JSON for a read "
         "or exact line window; map/skyview/dock/estate/symbol/text/note also retain their existing meanings. One-based "
-        "start_line/end_line are inclusive; offset/limit are zero-based skip/count. Whole APs must not be silent guard excerpts.",
+        "start_line/end_line are inclusive; offset/limit are zero-based skip/count. Whole APs must not be silent guard "
+        "excerpts. " + SYMBOL_LINE,
         "For archived descendants of a live subtree, use an archive-inclusive generic render, not the archive-unaware "
         "ap subtree shortcut. Preserve archive labels, source line numbers, clocks, selected/omitted reasons and gaps.",
         "Save search/sift/estate/render reports out of band, then include their actual text with file. A render with "
@@ -572,10 +563,16 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "Effective question (JSON, null means none: the program's standing account): " + json.dumps(run.get("hint"), ensure_ascii=True),
     ]
     brief = "\n\n".join(prompt) + "\n"
-    # The frame inline, after the line naming its socket (whose note, this brief, it reads as before).
-    attachment = frame_part(str(bundle.get("orientation") or ""), tools=False) + "\n"
+    # The frame inline, after the line naming its socket (whose note, this brief, it reads); then, for the gatherer
+    # alone, the references block and the table of contents. The writer's input never holds either.
+    parts = [frame_part(str(bundle.get("orientation") or ""), tools=False)]
+    if references:
+        parts.append(references_part(references))
+    parts.append(toc["inline"].strip("\n"))
+    attachment = "\n\n".join(parts) + "\n"
     attachment_path = _write(scratch / "gatherer-first-message.md", attachment)
     return {"prompt": brief, "attachment": attachment, "attachmentPath": attachment_path, "manifestPath": manifest_path,
+            "tocPath": toc["path"], "toc": toc["measure"],
             "baselinePath": packet_path, "packetPath": packet_path, "inventoryPath": inventory_path,
             "currentPath": current_path, "basePath": base_path, "changesPath": changes_path,
             "delta": delta, "aimCharacters": aim_chars, "logPath": str(scratch / "gatherer.log")}
@@ -587,14 +584,17 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     (the brief, the frame, the earlier questions, the question last). A tool answer is a question: never a delta."""
     from oc_view_answer import DAN_ON_ASKING, chained_ask_request
     from oc_view_cache import CHARS_PER_TOKEN, opus_tokens
+    from oc_view_story import TOC_CONVENTIONS
     from oc_view_summary import THREAD_HEAD
     scratch = pack.host_path(str(run["scratch"]))
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
     manifest_path, dossier_path = str(scratch / "research-manifest.txt"), str(scratch / "dossier.md")
-    packet_path = _write(scratch / "deterministic-packet.txt", str(bundle.get("text") or ""))
+    packet_text = _lf(str(bundle.get("text") or ""))
+    packet_path = _write(scratch / "deterministic-packet.txt", packet_text)
     _write(Path(packet_path + ".provenance.json"), _json(_source_catalog(bundle)))
+    toc = _toc(bundle, scratch, packet_text, packet_path)
     inventory_path = _write(scratch / "fresh-identities.json",
                             _json(_identities_only(bundle.get("inventory", bundle.get("items", [])))))
     current = bundle.get("currentText") or bundle.get("current") or ""
@@ -602,6 +602,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     current_path = _write(scratch / "current-context.txt", current)
     route = tools.get("route") or run.get("route") or "direct"
     job = tools.get("job") or run.get("job") or ("select" if route == "gathered" else "outside")
+    # Dan (2026-11-16): on the outside job a small packet goes inline too, the same bytes as the file; never on select.
+    inline_packet = job == "outside" and len(packet_text) <= INLINE_PACKET_CHARACTERS
     ceiling, selection = int(tools["ceiling"]), int(tools["selection"])
     thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
     picks = pack.host_path(str(run["threadFile"])).read_text(encoding="utf-8") if run.get("threadFile") else ""
@@ -645,17 +647,24 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "from what you hand over; you gather, you never answer.",
         f"Target: {title} ({target}). Run: {run['runId']}. Route: {route}; your job: {job}.",
         f"Output manifest: {manifest_path}",
-        f"Your first message holds, below this brief, the frame ({FRAME_CARD}; the SkyView, the current Briefs and "
-        "the other-sources index: what the program uses outside itself, its sessions, the references its decisions "
-        "name), " + ("the earlier questions, " if picks or block else "") + "and Dan's question, last; you need not "
-        "read your socket, which holds this brief. The rest is at these paths:\n" + "\n".join(files)]
+        f"Your first message holds, below this brief, the frame ({FRAME_CARD}; the SkyView and the current Briefs), "
+        "then the references block (every Anchor Point, Dock, slice group, parcel and file path the program's "
+        "StageConfiguration, or a quick program's `policy:` block, names, and each DECISION that brings in a reference "
+        "the packet neither carries nor names: reference lines only) and the other-sources index (the program's "
+        "sessions), as the answering agent gets them; then the packet's table of contents, "
+        + ("the whole packet, " if inline_packet else "") + ("the earlier questions, " if picks or block else "")
+        + "and Dan's question, last; you need not read your socket, which holds this brief. The rest is at these "
+        "paths:\n" + "\n".join(files)]
     if job == "outside":
         prompt.append(f"Your job: the program's whole deterministic packet goes to the answering agent as it is (about "
                       f"{packet_tokens:,} tokens with the frame): do not select from it. Your job is what lies outside "
                       "it: the items the other-sources index names, the code (through the Project Map, the Slice Catalog "
                       "and `beacon.snippet`), session histories, and the program's agents, by asking. Hand over what "
                       "bears on the question. A record of the packet needs no manifest line (the owner leaves it out, "
-                      "already in the packet): name it by handle in your dossier when it matters.")
+                      "already in the packet): name it by handle in your dossier when it matters."
+                      + (" The whole packet is also inline in your first message, under `# The packet` after the table "
+                         "of contents: the same bytes as the file, so the table's ids and lines index both; read it "
+                         "there, with no tool reads." if inline_packet else ""))
     else:
         prompt.append("Your job: the packet is over the direct budget, so the answering agent reads your selection from "
                       "it, not the whole packet. Dan's question leads this selection. Select from the packet the records "
@@ -668,6 +677,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
                   f"`bash {launcher} search --grep …`.")
     if job != "outside":
         prompt += _legs_paragraphs(bundle)
+    prompt.append(TOC_CONVENTIONS)
     prompt += [
         f"**Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask whenever one of the program's agents is "
         "likely to know: the Conductor first, since it holds the program's whole thread; the agent that did the work "
@@ -728,7 +738,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "render FAMILY VERB JSON for a read or exact line window; map/skyview/dock/estate/symbol/text/note also retain "
         "their existing meanings; `earlier N` is the boom's own line for an earlier question. One-based "
         "start_line/end_line are inclusive; offset/limit are zero-based skip/count. Whole APs must not be silent guard "
-        "excerpts. Records of the packet and outside material are told apart by node identity, never by title.",
+        "excerpts. Records of the packet and outside material are told apart by node identity, never by title. "
+        + SYMBOL_LINE,
         "For archived descendants of a live subtree, use an archive-inclusive generic render, not the archive-unaware "
         "ap subtree shortcut. Preserve archive labels, source line numbers, clocks, selected/omitted reasons and gaps.",
         "Save search/sift/estate/render reports out of band, then include their actual text with file. A render with "
@@ -743,7 +754,10 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         + chained_ask_request("gatherer", launcher=launcher, target=target),
     ]
     brief = "\n\n".join(prompt) + "\n"
-    parts = [brief.rstrip("\n"), frame_part(orientation, tools=True)]
+    parts = [brief.rstrip("\n"), frame_part(orientation, tools=True), toc["inline"].strip("\n")]
+    if inline_packet:
+        parts.append("# The packet\nThe deterministic packet, whole: the same bytes as " + packet_path + ".\n\n"
+                     + packet_text.strip("\n"))
     if picks or block:
         earlier = ["# The earlier questions\nDan's question follows up on earlier questions in his thread: they say "
                    "what the new question refers to, so read them first and gather for the new question read in that "
@@ -759,6 +773,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     attachment = "\n\n".join(parts) + "\n"
     attachment_path = _write(scratch / "gatherer-first-message.md", attachment)
     return {"prompt": brief, "attachment": attachment, "attachmentPath": attachment_path, "manifestPath": manifest_path,
+            "tocPath": toc["path"], "toc": toc["measure"], "packetInline": inline_packet,
             "dossierPath": dossier_path, "baselinePath": packet_path, "packetPath": packet_path,
             "inventoryPath": inventory_path, "currentPath": current_path, "basePath": None, "changesPath": None,
             "delta": False, "route": route, "job": job, "ceilingTokens": ceiling, "packetTokens": packet_tokens,

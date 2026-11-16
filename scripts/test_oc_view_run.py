@@ -971,21 +971,17 @@ def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path,
     after = case.cache.load_entry(case.key)
     assert after == {**case.before, "lastUseAt": NOW}
     assert not wf.effects.calls
-    # Even the probe, with or without a stored packet, must settle unknown program freshness
-    # by body gathering, rather than treating it as an already authorized new focus.
-    assert any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
+    # The outside account is never in the cut (the packet renders the program's own material only), so the
+    # metadata probe settles freshness alone: no body gathering, with or without a stored packet.
+    assert not any(verb == "scry" and params.get("size_limit") == 0 for _, verb, params in wf.calls)
     direct = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                          delta=True, current=case.current))
     changed = [identifier for identifier, version in direct["cut"]["nodes"].items()
                if T._different(case.before["cut"]["nodes"].get(identifier), version)]
-    assert changed == [uid(90)] and direct["changed"] is False
-    version = direct["cut"]["nodes"][uid(90)]
-    assert version["inProgram"] is False and version["incorporated"]
-    assert case.external[0]["note"] in direct["text"]
-    if missing_metadata:
-        assert version["modifiedAt"] is None and version["parent"] is None
-    else:
-        assert version["modifiedAt"] == NOW and version["parent"] == uid(999)
+    # The packet renders the program's own material only (Dan, 2026-11-16): the account its note merely names is
+    # never read, so its change is no change at all.
+    assert changed == [] and direct["changed"] is False and uid(90) not in direct["cut"]["nodes"]
+    assert case.external[0]["note"] not in direct["text"]
     packet_after = case.cache.load_gathering()
     assert (packet_after["cut"] == case.first["cut"]) if packet else packet_after is None
 
@@ -1006,11 +1002,10 @@ def test_program_update_after_outside_only_probe_keeps_accumulated_context(tmp_p
     assert len(case.calls["writer"]) == len(case.calls["quota"]) == 1
     prompt = case.calls["writer"][0]
     assert prompt.count("Accumulated program continuation.") == 2
-    assert "Useful revised outside context." in prompt and case.current["text"] in prompt
+    assert "Useful revised outside context." not in prompt and case.current["text"] in prompt  # never read
     after = case.cache.load_entry(case.key)
     assert after["account"]["at"] == NOW + 20
-    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
-    assert after["cut"]["nodes"][uid(90)]["fingerprint"] != case.before["cut"]["nodes"][uid(90)]["fingerprint"]
+    assert uid(90) not in after["cut"]["nodes"]
     assert after["cut"]["messages"]["msg_new"]["incorporated"]
     # Under the budget every due update is a full rebuild from the whole packet.
     assert (result["route"], result["kind"]) == ("direct", "full")
@@ -1043,15 +1038,15 @@ def test_external_orientation_contract_uses_real_purpose_probe_inside_hour(tmp_p
 
 
 @pytest.mark.parametrize("exception", ["writer-change", "refresh"])  # a new question is a tool question now
-def test_authorized_builds_can_use_changed_outside_context(tmp_path, monkeypatch, exception):
+def test_authorized_builds_never_read_outside_context_into_the_packet(tmp_path, monkeypatch, exception):
     case = trigger_case(tmp_path, monkeypatch, age=100)
-    case.external[0].update(note="Outside material useful to this authorized build.", modified_at=NOW)
+    case.external[0].update(note="Outside material a program note only names.", modified_at=NOW)
     effort = "medium" if exception == "writer-change" else "high"
     _, result, _ = observe_trigger(case, effort=effort, refresh=exception == "refresh")
     assert result["state"] == "ready" and result["localPublished"] and len(case.calls["writer"]) == 1
-    assert "Outside material useful to this authorized build." in case.calls["writer"][0]
+    assert "Outside material a program note only names." not in case.calls["writer"][0]
     after = case.cache.load_entry(C.account_key(uid(1), None))
-    assert after["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert uid(90) not in after["cut"]["nodes"]
     assert after["account"]["effort"] == effort and after["hint"] is None
     assert result["regather"] is (exception == "refresh")
 
@@ -1163,9 +1158,8 @@ def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_p
     assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
     gathered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                            delta=True, current=case.current))
-    assert gathered["changed"] is False and external["note"] in gathered["text"]
-    assert gathered["cut"]["nodes"][uid(90)]["programRecord"] is False
-    assert gathered["cut"]["nodes"][uid(90)]["inProgram"] is False
+    assert gathered["changed"] is False and external["note"] not in gathered["text"]
+    assert uid(90) not in gathered["cut"]["nodes"]  # only named, so never read: not the program's own
 
 
 def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
@@ -1437,7 +1431,7 @@ class ToolBuild:
         self.gathers.append(kw)
         return copy.deepcopy(self.packet)
 
-    async def sources(self, packet, *, wf, members):
+    async def sources(self, packet, *, wf, members, **kwargs):
         self.indexes.append({"members": members, "orientation": packet.get("orientation")})
         return {"text": INDEX, "entries": [{"part": "A", "kind": "handle", "locator": "[ap:SKYVW1]"}],
                 "measure": {"characters": len(INDEX)}}
@@ -1848,7 +1842,7 @@ def test_a_failed_answering_agent_fails_the_build_and_waits_its_hour(tools_env):
     assert tool_observe(cache, now=11500, start=lambda *a: pytest.fail("inside the hour"))["update"]["state"] == "failed"
 
 
-def test_the_sealed_boom_keeps_its_packet_without_earlier_records_and_never_starts_tool_agents(cache):
+def test_the_sealed_boom_reads_its_earlier_records_and_never_starts_tool_agents(cache):
     seen = []
 
     async def gather(*a, **kw):
@@ -1859,7 +1853,7 @@ def test_the_sealed_boom_keeps_its_packet_without_earlier_records_and_never_star
                                  quota=lambda: (None, "q"), clock=lambda: 11000,
                                  answerer=lambda *a, **k: pytest.fail("no answering agent for the sealed boom"),
                                  sources=lambda *a, **k: pytest.fail("no other-sources index for the sealed boom")))
-    assert result["state"] == "ready" and seen[0]["earlier_records"] is False
+    assert result["state"] == "ready" and seen[0]["earlier_records"] is True  # Dan's ruling 1 ([ap:FAALZ9])
     entry = cache.load_entry(run["key"])
     assert "tools" not in entry["build"] and "answerer" not in entry["build"] and "investigator" not in entry
     assert not {"tools", "answerAgent", "helperAgent", "checkModel", "combinerModel"} & set(cache.load_run(run["runId"]))
@@ -1876,3 +1870,25 @@ def test_members_get_their_liveness_at_build_time(monkeypatch):
     monkeypatch.setattr(oc_client, "oc_status", lambda: (False, {}))
     monkeypatch.setattr(oc_claude_view, "inventory", lambda: (_ for _ in ()).throw(RuntimeError("no host")))
     assert all("status" not in m for m in R._members_now(members))  # unknown stays unknown, never idle
+
+
+def test_tool_mode_s_ceiling_never_drops_a_decision_and_the_sealed_writer_s_drops_stay_as_they_were():
+    """Dan's open call 2: tool mode's oldest-first drop at the ceiling C never takes a DECISION (the direct route by
+    its class, the gathered route by the packet's DECISION uuids); the standing account's drop is unchanged."""
+    def item(number, kind):
+        row = {"id": f"{number}{number}{number}{number}{number}{number}{number}{number}-0000-4000-8000-000000000000",
+               "name": f"[ap:N{number:05d}] {kind} {number}", "title": f"{kind} {number}", "parent_id": None,
+               "note": "x" * 1000, "created_at": number, "modified_at": number, "completed": False, "order": number}
+        return T._item(row, kind, "history")
+    items = [item(1, "decision"), item(2, "report"), item(3, "report")]
+    tool = R._drop_oldest({"items": list(items), "cut": {"nodes": {}}}, 1500, direct=True, tools=True)
+    assert [row["class"] for row in tool] == ["report", "report"]
+    sealed = R._drop_oldest({"items": list(items), "cut": {"nodes": {}}}, 1500, direct=True)
+    assert [row["class"] for row in sealed] == ["decision", "report"]
+    rendered = {"sections": [("ap", "[ap:A]", "a" * 1000, ""), ("ap", "[ap:B]", "b" * 1000, "")], "name": "Boom",
+                "opening": "Selected.", "items": [{"packet": True, "uuid": "u1", "status": "rendered", "locator": "[ap:A]",
+                                                   "kind": "ap"},
+                                                  {"packet": True, "uuid": "u2", "status": "rendered", "locator": "[ap:B]",
+                                                   "kind": "ap"}]}
+    dropped = R._drop_oldest(rendered, 500, direct=False, tools=True, created={"u1": 1, "u2": 2}, keep={"u1"})
+    assert [row["locator"] for row in dropped] == ["[ap:B]"]

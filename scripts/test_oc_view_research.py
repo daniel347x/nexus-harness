@@ -16,6 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view_research as research
+import oc_view_story as S
 
 
 def run_record(tmp_path, **changes):
@@ -210,7 +211,7 @@ def test_prompt_allows_useful_supplement_outside_sources_and_recorded_questions_
     assert prompt.index("Select, never answer") < prompt.index("Earlier boom accounts and answer APs")
 
 
-def test_the_brief_lists_every_leg_result_and_says_to_read_every_message_of_a_round(tmp_path):
+def test_the_brief_counts_leg_results_points_to_the_table_and_says_to_read_every_message_of_a_round(tmp_path):
     legs = [{"id": "l1", "handle": "[ap:LEG001]", "title": "⚖️ RESULT · U57 stage 0 · Leg 1 · done", "class": "leg",
              "unit": {"handle": "[ap:UNIT57]", "title": "📁 Unit U57 · First navigation"}, "leg": "Leg 1",
              "status": "result", "conductor": 50, "lines": [22, 131], "lineCount": 131, "characters": 24_000,
@@ -224,20 +225,13 @@ def test_the_brief_lists_every_leg_result_and_says_to_read_every_message_of_a_ro
     assert "beside a tool call" in prompt and "helpers may do that reading" in prompt
     assert "in whole rounds, each message marked written along the way or its round's final reply" in prompt
     assert "Leg Results (secondary, but watched): 1 of the program's 2 legs have a Result" in prompt
-    lines = prompt.splitlines()
-    first = next(line for line in lines if line.startswith("- [ap:LEG001]"))
-    assert 'Leg 1 · unit "📁 Unit U57 · First navigation" [ap:UNIT57] · Conductor -050' in first
-    assert "this leg's Result, built deterministically from its socket (note lines 22–131 of 131)" in first
-    assert "whole in the packet (24,000 characters)" in first and "changes file" not in first
-    second = next(line for line in lines if line.startswith("- [ap:LEG002]"))
-    assert "directly under the program" in second and "no Result section yet" in second
-    assert prompt.index("Leg Results (secondary") < prompt.index("Budget:")
+    assert "the table of contents lists every one (kind `leg Result`) with its leg, unit and note lines" in prompt
+    assert "1 leg has no Result yet (its socket holds only the prompt) or could not be read, so no Result block: " \
+           "[ap:LEG002]." in prompt
+    assert not any(line.startswith("- [ap:LEG00") for line in prompt.splitlines())  # no second listing
+    assert prompt.index("Leg Results (secondary") < prompt.index(S.TOC_CONVENTIONS) < prompt.index("Budget:")
     provenance = json.loads(Path(result["packetPath"] + ".provenance.json").read_text())
     assert [leg["handle"] for leg in provenance["legs"]] == ["[ap:LEG001]", "[ap:LEG002]"]
-    delta = research.prepare_research(run_record(tmp_path / "delta", kind="delta"),
-                                      source_bundle(legs=legs, changes=changes_bundle(items=[{"id": "l1", "class": "leg"}])),
-                                      base={"account": {"text": "Previous model-written base."}})
-    assert "changed since the base, so in the changes file too" in delta["prompt"]
     assert "Leg Results (" not in research.prepare_research(run_record(tmp_path / "none"), source_bundle())["prompt"]
 
 
@@ -277,15 +271,9 @@ def test_the_brief_puts_finals_first_lists_every_final_and_keeps_leg_results_sec
         assert "the FINALs first, then whole Conductor Reports, decisions and the Ledger" in prompt
     else:
         assert "Dan's question leads this selection" in prompt
-    lines = prompt.splitlines()
-    first = next(line for line in lines if line.startswith("- [ap:FINAL1]"))
-    assert first.startswith('- [ap:FINAL1] · FINAL · SYNTHESIZE · accepted · scope "📁 Unit U47 · Desktop session-name '
-                            'family drop-down" [ap:UNIT47] · Conductor -008 · whole in the packet (46,351 characters)')
-    assert first.endswith('"⚖️ CONSOLIDATION · accepted · FINAL · covers U47 · rev 1 · SYNTHESIZE"')
-    second = next(line for line in lines if line.startswith("- [ap:PRE053]"))
-    assert "current PREFIX (its scope has no FINAL yet) · SYNTHESIZE · DRAFT · the whole program" in second
-    third = next(line for line in lines if line.startswith("- [ap:FINAL3]"))
-    assert "its scope as its title names it · Conductor -117 · its note could not be read" in third
+    assert "The table of contents lists every one (kind FINAL, current PREFIX or history summary) with its scope. " \
+           "Not readable, so not in the packet: [ap:FINAL3]." in prompt
+    assert not any(line.startswith("- [ap:FINAL") or line.startswith("- [ap:PRE") for line in prompt.splitlines())
     order = [prompt.index(marker) for marker in ("FINALs first:", "The consolidators' records:", "Read every assistant message",
                                                   "Leg Results (secondary", "Budget:")]
     assert order == sorted(order)
@@ -298,9 +286,8 @@ def test_a_delta_marks_a_final_new_since_the_base_and_a_program_without_finals_s
                                       source_bundle(consolidations=FINALS,
                                                     changes=changes_bundle(items=[{"id": "f1", "class": "consolidation"}])),
                                       base={"account": {"text": "Previous model-written base."}})
-    first = next(line for line in delta["prompt"].splitlines() if line.startswith("- [ap:FINAL1]"))
-    assert first.split(" · \"")[0].endswith("new or changed since the base, so in the changes file too")
     assert "on a delta, those new or changed since the base" in delta["prompt"]
+    assert "The consolidators' records: 2 FINALs, 1 current PREFIX" in delta["prompt"]
     none = research.prepare_research(run_record(tmp_path / "none"), source_bundle())["prompt"]
     assert "This program has no FINAL or PREFIX yet." in none and "The consolidators' records:" not in none
 
@@ -952,7 +939,9 @@ def test_every_gatherer_s_first_message_carries_the_one_frame_with_the_whole_car
     assert delta["delta"]
     for prepared, reader, extra in ((full, "the writer", " and the current Briefs."),
                                     (delta, "the writer", " and the current Briefs."),
-                                    (tool, "the answering agent", ", the current Briefs and the other-sources index.")):
+                                    (tool, "the answering agent", ", the current Briefs, then the references block (what "
+                                     "the program's configuration and its DECISIONs name) and the other-sources index "
+                                     "(its sessions).")):
         attachment = prepared["attachment"]
         head = prepared["prompt"].rstrip("\n") + "\n\n" if prepared is tool else ""
         assert attachment.startswith(head + "# The frame\n")
@@ -967,7 +956,8 @@ def test_every_gatherer_s_first_message_carries_the_one_frame_with_the_whole_car
     # The standing gatherer's brief stays byte for byte its socket's note; the frame rides only in the first message.
     for prepared in (full, delta):
         assert "the writer adds orientation" in prepared["prompt"] and "# The frame" not in prepared["prompt"]
-        assert prepared["attachment"] == research.frame_part(orientation, tools=False) + "\n"
+        assert prepared["attachment"].startswith(research.frame_part(orientation, tools=False)
+                                                 + "\n\n# The packet's table of contents")
     assert "the frame (the card whole, its Result and Owed a dated snapshot; the SkyView" in tool["prompt"]
 
 
@@ -1205,12 +1195,13 @@ def test_measure_exits_1_over_the_ceiling_and_2_when_the_run_packet_or_manifest_
         oc_view_run.main(["--root", str(root)])  # the owner's route still needs --program and --run
 
 
-SEALED_BRIEF_DIGESTS = {  # taken on main 8665960, before tool mode's brief: the sealed boom's brief stays byte for byte
-    "plain": "c0ab22c8eae6da0bcc96e8d9e9bdad5285e66099bb5316b4dfdeffb850608685",
-    "question": "6a271b9920f90e5a3be64b88f4d8ccb491c1adc857a7fc2541c73149eeb80822",
-    "finals": "e8364ff8279f3c763cd6f3c2ce54f3df0c815b0405a242a96a118bff557bee45",
-    "delta": "1764b36cd8b5d311a9d3c06d9d71fb5aa56f2988aeac649aef27c53abaa079ac",
-    "nochinese": "4b2f079e839ebc2ad52e34bb0cc4fa2be6c89cecc7274f2e2095760f0a68b7a1",
+SEALED_BRIEF_DIGESTS = {  # retaken by the boom input changes (the table of contents' conventions, the symbol line, the
+    # first message's sentence, the FINAL and leg lists moved into the table): the sealed boom's brief stays byte for byte
+    "plain": "b35b58eea478361268ef57f3f95c10edab9c523305972ac6b7499045860c66c4",
+    "question": "0ddc6bba869e82d77e751a9f925fcb2f8c993410f421b1403b3c1bdd7ec913a7",
+    "finals": "2eb96b1ded44ecd8e6fd1e077296333091d6c8dcca83e51a45ff2201c33658ac",
+    "delta": "e29178252d32cfca785678dcb3cc84ed91875829540be5a2e6fdcb1861b96f7a",
+    "nochinese": "764f09e70af67692728c7632f33ed2f07496e25a6ef2378dc807a9dfa46dff82",
 }
 
 
@@ -1224,8 +1215,9 @@ def test_the_sealed_boom_s_brief_is_byte_identical_without_tools(tmp_path, name,
     launcher = str(Path(research.__file__).resolve().with_name("oc.sh"))
     text = result["prompt"].replace(launcher, "LAUNCHER").replace(str(tmp_path), "SCRATCH")
     assert hashlib.sha256(text.encode()).hexdigest() == SEALED_BRIEF_DIGESTS[name]
-    # Its first message carries the frame alone (the brief stays its socket's note); no tool job.
-    assert result["attachment"] == research.frame_part("", tools=False) + "\n" and "job" not in result
+    # Its first message carries the frame, then the table of contents (the brief stays its socket's note); no tool job.
+    assert result["attachment"].startswith(research.frame_part("", tools=False) + "\n\n# The packet's table of contents")
+    assert "job" not in result
 
 
 def test_the_tool_trim_turn_covers_the_whole_hand_off_in_tool_words_and_re_renders_by_identity(tmp_path, monkeypatch):
@@ -1281,3 +1273,59 @@ def test_the_tool_trim_turn_covers_the_whole_hand_off_in_tool_words_and_re_rende
         "Rendered sizes, in manifest order:\n- 1: ap [ap:X] · 1,000 characters",
         "Then put a one-line receipt under ## Result in this socket."])
     assert len(handed) == 1 and len(plain) == 1
+
+
+# ------------------------------------------------ the boom input changes: the table, the references, the inline packet
+
+
+def toc_bundle():
+    from test_oc_view_story import CARD, toc_program
+    rows, interface = toc_program()
+    bundle = S.select_sources(rows, interface, card=CARD)
+    decision = next(item for item in bundle["items"] if item["class"] == "decision")
+    bundle["references"] = {"text": "### References: what the program's configuration and its DECISIONs name\n\n"
+                                    f'- DECISION {decision["handle"]} "x" → [ap:OUT002]\n', "decisions": [decision["id"]]}
+    return bundle, decision
+
+
+def test_the_standing_gatherer_gets_the_references_then_the_table_of_exactly_the_packet_file(tmp_path):
+    from oc_view_summary import build_prompt
+    from test_oc_view_story import CARD, NOW
+    bundle, decision = toc_bundle()
+    prepared = research.prepare_research(run_record(tmp_path), bundle)
+    packet_file = Path(prepared["packetPath"]).read_text(encoding="utf-8")
+    expect = S.packet_toc(bundle, text=packet_file, path=prepared["packetPath"], toc_path=prepared["tocPath"],
+                          listed=[decision["id"]])
+    assert prepared["tocPath"] == str(Path(prepared["packetPath"]).with_name("packet-toc.md"))
+    assert Path(prepared["tocPath"]).read_text(encoding="utf-8") == expect["text"]
+    attachment = prepared["attachment"]
+    assert attachment.startswith(research.frame_part(bundle["orientation"], tools=False) + "\n\n# The references\n")
+    assert attachment.index("# The references\n") < attachment.index("# The packet's table of contents")
+    assert attachment.endswith(expect["inline"]) and f"DECISION+ {decision['handle']} " in attachment
+    assert S.TOC_CONVENTIONS in prepared["prompt"] and research.SYMBOL_LINE in prepared["prompt"]
+    assert "then the references block (every Anchor Point, Dock, slice group" in prepared["prompt"]
+    # The standing writer's input never holds either list, nor the table: byte for byte as without them.
+    plain = {key: value for key, value in bundle.items() if key != "references"}
+    assert build_prompt(bundle, card=CARD, now=NOW) == build_prompt(plain, card=CARD, now=NOW)
+    assert "### References:" not in build_prompt(bundle, card=CARD, now=NOW)
+
+
+def test_the_outside_gatherer_gets_a_small_packet_inline_byte_for_byte_and_the_select_job_never(tmp_path, monkeypatch):
+    bundle, _ = toc_bundle()
+    outside = research.prepare_research(tool_run(tmp_path / "outside"), bundle, tools={**TOOLS, "job": "outside"})
+    packet_file = Path(outside["packetPath"]).read_text(encoding="utf-8")
+    attachment = outside["attachment"]
+    head = f"# The packet\nThe deterministic packet, whole: the same bytes as {outside['packetPath']}.\n\n"
+    assert outside["packetInline"] and head + packet_file.strip("\n") + "\n\n" in attachment
+    order = [attachment.index(marker) for marker in ("# The frame\n", "# The packet's table of contents", head,
+                                                     "# Dan's question (JSON string)")]
+    assert order == sorted(order) and Path(outside["tocPath"]).is_file()
+    assert "The whole packet is also inline in your first message, under `# The packet`" in outside["prompt"]
+    assert S.TOC_CONVENTIONS in outside["prompt"] and research.SYMBOL_LINE in outside["prompt"]
+    select = research.prepare_research(tool_run(tmp_path / "select", route="gathered"), bundle,
+                                       tools={**TOOLS, "route": "gathered", "job": "select"})
+    assert not select["packetInline"] and "# The packet\n" not in select["attachment"]
+    assert "# The packet's table of contents" in select["attachment"]
+    monkeypatch.setattr(research, "INLINE_PACKET_CHARACTERS", len(packet_file) - 1)
+    large = research.prepare_research(tool_run(tmp_path / "large"), bundle, tools={**TOOLS, "job": "outside"})
+    assert not large["packetInline"] and "# The packet\n" not in large["attachment"]

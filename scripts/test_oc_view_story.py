@@ -540,7 +540,7 @@ def test_an_extraordinarily_long_frame_sends_older_briefs_by_reference_then_crop
     # 1 · the older current Brief by reference is enough.
     text, record = S.fit_frame(packet, CARD, 90_000)
     assert record["byReference"] == ["[ap:BRIEF1]"] and record["cropped"] == [] and len(text) <= 90_000
-    assert ("### brief · [ap:BRIEF1] · First Brief · rev 2 · by reference here\n- [ap:BRIEF1] · for -003 · rev 2 · "
+    assert ("### B0002 · brief · [ap:BRIEF1] · First Brief · rev 2 · by reference here\n- [ap:BRIEF1] · for -003 · rev 2 · "
             "40,000 characters: a current Brief, not inline because the frame was over its limit; read it with "
             "node.read offset/limit.") in text
     assert "A" * 100 not in text and "S" * 30_000 in text and "MIDDLE" in text
@@ -633,7 +633,9 @@ def test_cached_reference_wrong_identity_does_not_substitute_for_missing_canonic
     assert any(verb == "read" for _, verb, _ in wf.calls)
 
 
-def test_missing_archived_report_follows_its_linked_human_and_navigator_explanations():
+def test_missing_archived_report_is_recovered_but_the_explanations_it_only_names_are_never_read():
+    """The packet renders the program's own material only (Dan, 2026-11-16): an archived registry report outside the
+    tree is read by its registry handle, but a human or Navigator account its note merely names is not read."""
     rows, interface = program(2)
     archived = rows.pop()
     archived.update(archived=True, archive_path="fixture.json", parent_id=uid(888))
@@ -643,29 +645,28 @@ def test_missing_archived_report_follows_its_linked_human_and_navigator_explanat
     navigator = node(21, "NAV001", "Navigator account", "The reason the repair changed direction.",
                      tags=["prog-human"], archived=True)
     result, wf = gather(rows, wf=FakeWF(rows, external=[archived, human, navigator]))
-    assert "A useful explanation." in result["text"]
-    assert "The reason the repair changed direction." in result["text"]
-    assert all(item["provenance"]["kind"] == "archive" for item in result["items"] if item["id"] in {uid(20), uid(21)})
+    assert "A useful explanation." not in result["text"]
+    assert "The reason the repair changed direction." not in result["text"]
+    assert any(item["id"] == archived["id"] and item["provenance"]["kind"] == "archive" for item in result["items"])
     reads = [params["node_handle"] for family, verb, params in wf.calls if (family, verb) == ("node", "read")]
-    assert reads == ["[ap:RP0002]", "[ap:HUMAN1]", "[ap:NAV001]"]
+    assert reads == ["[ap:RP0002]"]
 
 
-def test_outside_context_does_not_recursively_import_another_program_history():
+def test_outside_context_a_record_names_is_never_read_into_the_packet():
     rows, _ = program(2)
     rows[-1]["note"] += "\nWorking notes: [ap:OTHER1]\n"
     outside = node(80, "OTHER1", "Another program's report", "Context that remains available.\nFor the human: [ap:OTHER2]\n",
                    tags=["prog-report"])
     other_human = node(81, "OTHER2", "Other human", "Not this program's explanatory chain.", tags=["prog-human"])
     result, wf = gather(rows, wf=FakeWF(rows, external=[outside, other_human]))
-    assert "Context that remains available." in result["text"]
-    assert uid(80) in result["cut"]["nodes"]
-    assert not result["cut"]["nodes"][uid(80)]["programRecord"]
-    assert not any(params.get("node_handle") == "[ap:OTHER2]" or params.get("root_handle") == "[ap:OTHER2]"
-                   for _, _, params in wf.calls)
+    assert "Context that remains available." not in result["text"]
+    assert uid(80) not in result["cut"]["nodes"]
+    assert not any(params.get("node_handle") in ("[ap:OTHER1]", "[ap:OTHER2]")
+                   or params.get("root_handle") in ("[ap:OTHER1]", "[ap:OTHER2]") for _, _, params in wf.calls)
     assert result["coverage"]["status"] == "complete"
 
 
-def test_directly_recovered_untagged_registry_report_still_follows_human_explanations():
+def test_directly_recovered_untagged_registry_report_is_rendered_without_the_explanations_it_names():
     rows, _ = program(2)
     archived = rows.pop()
     archived.update(archived=True, parent_id=uid(888))
@@ -673,7 +674,8 @@ def test_directly_recovered_untagged_registry_report_still_follows_human_explana
     archived["note"] += "\nFor the human: [ap:HUMAN1]\n"
     human = node(80, "HUMAN1", "Historical explanation", "Why this report changed the plan.", tags=["prog-human"], archived=True)
     result, _ = gather(rows, wf=FakeWF(rows, external=[archived, human]))
-    assert "Why this report changed the plan." in result["text"]
+    assert "Why this report changed the plan." not in result["text"]
+    assert "For the human: [ap:HUMAN1]" in result["text"]
     assert result["cut"]["nodes"][archived["id"]]["programRecord"]
 
 
@@ -1315,3 +1317,129 @@ def test_earlier_records_named_by_the_root_note_s_own_line_are_read_when_their_t
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, stray]), earlier_records=True)
     assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK04]", "the root note")]
     assert uid(931) in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]
+
+
+# ------------------------------------------------- the boom input changes: three packet fixes, block ids, the table
+
+
+def test_block_ids_head_every_block_in_packet_order_and_the_changes_file_has_its_own_prefix():
+    rows, interface = program(3)
+    packet = S.select_sources(rows, interface, card=CARD)
+    assert [item["block"] for item in packet["items"]] == [f"B{n:04d}" for n in range(1, len(packet["items"]) + 1)]
+    assert all(S._render(item).startswith(f"### {item['block']} · {item['class']} · ") for item in packet["items"])
+    headings = [line for line in packet["text"].splitlines() if S.BLOCK_HEADING.match(line + "\n")]
+    assert [line.split(" · ")[0][4:] for line in headings] == [item["block"] for item in packet["items"]]
+    changed = deepcopy(rows)
+    changed[-1]["note"] += "A new line.\n"
+    delta = S.select_sources(changed, interface, card=CARD, previous_cut=packet["cut"], delta=True, block_prefix="C")
+    assert delta["items"] and all(item["block"].startswith("C") for item in delta["items"])
+
+
+def test_earlier_archived_outside_and_completed_plans_and_scopes_are_history_labelled_not_current():
+    rows, interface = program(2)
+    rows += [node(30, "WAVE01", "Wave 1 · the live scope", "The scope now.", tags=["prog-scope"]),
+             node(31, "WAVE02", "Wave 2 · archived", "An archived scope.", tags=["prog-scope"], archived=True),
+             node(32, "WAVE03", "Wave 3 · closed", "A finished scope.", tags=["prog-scope"], completed=True),
+             {**node(33, "WAVE04", "Wave 4 · cut", "An earlier record's scope.", tags=["prog-scope"]),
+              "earlier_record": {"dock": uid(900), "handle": "[ap:DOCK01]", "archived": True}}]
+    packet = S.select_sources(rows, interface, card=CARD)
+    by = {item["id"]: item for item in packet["items"]}
+    assert by[uid(30)]["section"] == "overlays" and by[uid(30)]["attribution"] == "current plan/scope overlay"
+    for number, label in ((31, "earlier scope (not current)"), (32, "completed scope (not current)"),
+                          (33, "earlier scope (not current)")):
+        assert by[uid(number)]["section"] == "history" and by[uid(number)]["attribution"].startswith(label)
+        assert by[uid(number)]["priority"] == 0  # still guaranteed, only no longer called current
+    assert by[uid(33)]["origin"] == {"kind": "earlier", "handle": "[ap:DOCK01]", "archived": True}
+
+
+def test_only_the_root_s_direct_child_conductor_state_is_live_and_every_copy_is_soft_history():
+    rows, interface = program(2)
+    state = "```yaml\nconductor_state:\n  active_socket: '[ap:RP0002]'\n```\n"
+    rows += [node(40, "STATE1", "⚙️ ConductorState", state),
+             node(41, "STATE2", "ConductorState v12 verbatim", state, parent=40),
+             node(42, "STATE3", "📁 history · lines pruned from v9", state, parent=40)]
+    packet = S.select_sources(rows, interface, card=CARD)
+    by = {item["id"]: item for item in packet["items"]}
+    assert by[uid(40)]["section"] == "overlays" and by[uid(40)]["class"] == "state"
+    for number in (41, 42):
+        assert by[uid(number)]["section"] == "history" and by[uid(number)]["priority"] >= 2
+        assert by[uid(number)]["attribution"].startswith("ConductorState copy (not current)")
+
+
+def test_the_seed_stage_configuration_is_a_guaranteed_overlay_and_dans_authorization_guaranteed_history():
+    rows, interface = program(2)
+    interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
+    rows[0] = root(interface)
+    filler = [node(200 + n, f"WK{n:04d}", f"Working note {n}", "w" * 30_000) for n in range(20)]
+    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+             node(51, "AUTH01", "✅ Authorization · Dan approves the program", "Go."),
+             node(52, "AUTH02", "🔏 AUTHORIZATION — the second wave", "Go again."), *filler]
+    packet = S.select_sources(rows, interface, card=CARD)
+    by = {item["id"]: item for item in packet["items"]}
+    assert by[uid(50)]["class"] == "stage" and by[uid(50)]["section"] == "overlays" and by[uid(50)]["priority"] == 0
+    for number in (51, 52):
+        assert by[uid(number)]["class"] == "authorization" and by[uid(number)]["section"] == "history"
+        assert by[uid(number)]["priority"] == 0
+    assert any(row["class"] == "working" for row in packet["coverage"]["omissions"])  # the soft target did bite
+
+
+def toc_program():
+    rows, interface = program(3)
+    interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
+    rows[0] = root(interface)
+    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+             node(60, "DEC001", "⚖️ DECISION · " + "a long reason " * 20, "We chose [ap:OUT002].",
+                  tags=["prog-decision"], created=NOW - 9500),
+             *(node(300 + n, f"HU{n:04d}", f"🗣️ For the human · {n}", "h" * 200, parent=101, tags=["prog-human"])
+               for n in range(40))]
+    return rows, interface
+
+
+def test_packet_toc_lists_each_block_once_at_its_heading_line_and_names_the_sections():
+    rows, interface = toc_program()
+    packet = S.select_sources(rows, interface, card=CARD)
+    toc = S.packet_toc(packet, listed={uid(60)})
+    lines = S._lf(packet["text"]).split("\n")
+    assert [entry["block"] for entry in toc["entries"]] == [item["block"] for item in packet["items"]]
+    for entry in toc["entries"]:
+        assert lines[entry["first"] - 1].startswith(f"### {entry['block']} · ")
+        assert entry["line"].startswith(f"{entry['block']} L{entry['first']}-{entry['last']} ")
+        assert toc["text"].count(entry["line"] + "\n") == 1
+    assert toc["measure"]["missing"] == [] and toc["measure"]["strays"] == []
+    assert "\n## Registry spine · L" in toc["text"]
+    assert ("\n## Source qualifications · L" in toc["text"]) == ("\n## Source qualifications\n" in packet["text"])
+    stage = next(entry["line"] for entry in toc["entries"] if entry["handle"] == "[ap:STAGE1]")
+    assert " StageConfiguration [ap:STAGE1] " in stage and stage.endswith(
+        " · the program's configuration and the references it names")
+    decision = next(entry["line"] for entry in toc["entries"] if entry["handle"] == "[ap:DEC001]")
+    assert " DECISION+ [ap:DEC001] " in decision and len(decision.split("[ap:DEC001] ", 1)[1]) == S.TOC_DECISION_TITLE
+    assert toc["inline"] == toc["text"]
+
+
+def test_packet_toc_walk_back_folds_soft_lines_then_collapses_groups_within_budget_never_the_orientation():
+    rows, interface = toc_program()
+    packet = S.select_sources(rows, interface, card=CARD)
+    toc = S.packet_toc(packet, toc_path="/x/packet-toc.md")
+    folded = S.packet_toc(packet, budget=len(toc["text"]) - 2_000)
+    assert len(folded["inline"]) <= len(toc["text"]) - 2_000 and "(folded: " in folded["inline"]
+    assert folded["text"] == toc["text"] and folded["measure"]["collapsed"] == 0
+    tight = S.packet_toc(packet, budget=1_500, toc_path="/x/packet-toc.md")
+    assert len(tight["inline"]) <= 1_500 or tight["measure"]["collapsed"] == sum(
+        1 for _ in {entry["group"] for entry in tight["entries"] if entry["group"][0] != "orientation"})
+    assert "(collapsed: its " in tight["inline"] and "/x/packet-toc.md" in tight["inline"]
+    for entry in tight["entries"]:
+        if entry["group"][0] == "orientation":
+            assert entry["line"] in tight["inline"]
+
+
+def test_packet_toc_names_the_quick_root_note_s_configuration_blocks():
+    policy = {"profile": "quick", "job": "[ap:JOB001]"}
+    quick = {"result": "[ap:JOB001]"}
+    rows = [root({"sessions": [], "seed": {"stage_configuration": "[ap:PROG01]"}}, policy=policy, quick=quick),
+            node(2, "JOB001", "⚡ QUICK · the job", "Do it.\n\n## Result\nDone.\n", tags=["prog-result"])]
+    packet = S.select_sources(rows, {}, card=CARD)
+    assert not any(item["class"] == "stage" for item in packet["items"])  # the seed names the root itself
+    toc = S.packet_toc(packet)
+    line = next(entry["line"] for entry in toc["entries"] if entry["handle"] == "[ap:PROG01]")
+    assert line.endswith(" · the quick program's configuration and its references: program_interface, policy, "
+                         "quick_state")

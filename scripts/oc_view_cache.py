@@ -22,7 +22,7 @@ import time
 import mark_files
 
 
-POLICY = "boom-one-r6"
+POLICY = "boom-one-r7"
 ROOT = Path.home() / ".local/state/opencode-companion/view-summaries/v2"
 SCRATCH = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-research")
 HOUR = 3600

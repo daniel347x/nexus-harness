@@ -1,18 +1,24 @@
-"""The other-sources index of the boom's tool mode: what a program uses outside itself, who its agents are, and what
-its decisions point to, built by script (specification [ap:GMOCN3] §5, contract [ap:547BDB] §3).
+"""The boom's references block and tool mode's other-sources index: what a program's configuration and its DECISIONs
+name, and who its agents are, built by script (specification [ap:GMOCN3] §5, contract [ap:547BDB] §3; the boom input
+changes, Dan 2026-11-15/16).
 
-``other_sources(packet, wf=, members=)`` returns ``{"text", "entries", "measure"}``: Markdown that begins
-``### Other sources``, its JSON twin (one row per entry) and its size. Deterministic for the same inputs and never
-trimmed: the owner writes it to the run's scratch and appends ``text`` to the packet's orientation.
+``references(packet, wf=, packet_path=)`` returns the always-read references block every gatherer and tool mode's
+answering agent get beside the frame (never the standing account's writer): ``{"text", "entries", "decisions",
+"measure"}``, Markdown that begins ``### References: …``.
 
   A · the items the program's StageConfiguration names (a quick program: its root note's ``policy:`` block), one
-      consolidated entry per item with every field it appears in, that entry's note and its qualifiers;
-  B · the program's sessions: every live one, the newest 20 Conductors, the newest 30 others, one count line;
-  C · the outside references named only in DECISIONs, one compact line each, the first naming decision first.
+      consolidated entry per item with every field it appears in, that entry's note and its qualifiers (handles,
+      paths, slice-group names and ``{"tags", "root"}`` parcels);
+  the curated DECISION list · each DECISION that names a reference the packet neither carries nor names elsewhere,
+      with only those references (curated_decisions over decision_references).
 
-The parsers (stage_entries, policy_entries, decision_references, consolidate) are pure; session_lines reads only the
-usage database (read-only, two-second bound). other_sources makes the Workflowy reads: the StageConfiguration when
-the packet does not carry it whole (found as oc_preflight finds it), one batched headings-only title read
+``other_sources(packet, wf=, members=)`` is tool mode's: the same block (``references``) from the same reads, and the
+index ``text`` that begins ``### Other sources``: B · the program's sessions (every live one, the newest 20
+Conductors, the newest 30 others, one count line). Deterministic for the same inputs and never trimmed.
+
+The parsers (stage_entries, policy_entries, decision_references, curated_decisions, consolidate) are pure;
+session_lines reads only the usage database (read-only, two-second bound). The Workflowy reads: the StageConfiguration
+when the packet does not carry it whole (found as oc_preflight finds it), one batched headings-only title read
 (lightning_rod.render_nodes, archive-inclusive, scoped to the Workflowy root so an unresolved handle is listed rather
 than failing the batch) and, for a title the render marks 📦, one ancestry read to tell an archived node from a live
 title that begins with 📦.
@@ -93,8 +99,6 @@ METRICS = re.compile(r"\s+▸\S+(?:\s+·\s+\w+:\S+)*\s*$")
 TAGS = re.compile(r"(?:\s+#[\w-]+)+\s*$")
 ARCHIVE_MARK = re.compile(r"^📦\s*")
 BANNER = "⚠️⚠️⚠️ ARCHIVED NODE"
-HEAD_LINE_C = ("References named only in this program's DECISIONs: things a decision mentioned (an input, a work "
-               "target, evidence, a destination), not standing instructions. Read one when the question turns on it.")
 _DEFAULT = object()
 
 
@@ -175,9 +179,20 @@ def _walk(value, path, entries, base, context=None):
     if isinstance(value, dict):
         note = value.get("note") if isinstance(value.get("note"), str) and value["note"].strip() else None
         qualifiers = {key: value[key] for key in QUALIFIERS if value.get(key) not in (None, "", [], {})}
+        taken = set()
+        if isinstance(value.get("tags"), list) and value.get("root") not in (None, "", []):
+            # A {"tags": […], "root": …} parcel is one entry, printed as written: its tags are the point.
+            parcel = {"tags": [str(tag) for tag in value["tags"]], "root": _handle(value["root"]) or value["root"]}
+            entries.append({"locator": json.dumps(parcel, ensure_ascii=False), "kind": "parcel", "path": path,
+                            "note": note, "qualifiers": qualifiers})
+            taken |= {"tags", "root"}
+        if isinstance(value.get("group"), str) and value["group"].strip():
+            entries.append({"locator": value["group"].strip(), "kind": "group", "path": f"{path}.group" if path else "group",
+                            "note": note, "qualifiers": qualifiers})  # a slice group, by its name
+            taken.add("group")
         for key, child in value.items():
             key = str(key)
-            if key in SKIP_KEYS or key in QUALIFIERS or re.search(r"removed|superseded", key, re.I):
+            if key in taken or key in SKIP_KEYS or key in QUALIFIERS or re.search(r"removed|superseded", key, re.I):
                 continue
             _walk(child, f"{path}.{key}" if path else key, entries, base, (note, qualifiers))
         return
@@ -330,7 +345,7 @@ def _decision_candidates(text, base=None):
 #   id=oc-view-sources@decision_references,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Part C of the other-sources index: walks every DECISION in history order (title and whole note, prose and fences alike) for bracketed handles, resolving UUIDs, 8-hex segments and bare cores, and slash-bearing paths; drops the program's own nodes by identity and anything already in Part A or the orientation; the first naming decision introduces each reference; bare filenames and unresolved UUID-shaped strings are skipped.,
+#   comment=The DECISION reference parser behind the curated DECISION list (curated_decisions): walks every DECISION in history order (title and whole note, prose and fences alike) for bracketed handles, resolving UUIDs, 8-hex segments and bare cores, and slash-bearing paths; drops what its owned and known tests name (the list passes no owned test and a known test of everything the packet carries or names and Part A lists); the first naming decision introduces each reference; bare filenames and unresolved UUID-shaped strings are skipped.,
 # ]
 def decision_references(items, *, owned, known, identify=None, base=None):
     """Part C's references, one per item, the first naming decision first.
@@ -693,6 +708,10 @@ def _qualifier_text(qualifiers):
 
 def _item_text(row):
     locator = row["locator"]
+    if row["kind"] == "group":
+        return f"slice group `{locator}`"
+    if row["kind"] == "parcel":
+        return f"parcel `{locator}`"
     if row["kind"] == "path":
         exists = "on disk" if row["exists"] else "not on disk" if row["exists"] is False else "relative, place unknown"
         return f"`{locator}` · {row['title']} · {exists}"
@@ -741,38 +760,90 @@ def _part_b(lines):
     return "\n".join(out).rstrip()
 
 
-def _part_c(rows):
-    out = ["#### C · References named only in this program's DECISIONs", "", HEAD_LINE_C, ""]
-    for row in rows:
-        decision = row["decision"] or {}
-        if row["kind"] == "path":
-            exists = "on disk" if row["exists"] else "not on disk" if row["exists"] is False else "relative"
-            what = f"{row['title']} ({exists}) · `{row['locator']}`"
-        else:
-            title = row["title"] or "title unavailable"
-            what = f"{'📦 archived · ' if row['archived'] else ''}{title} · {row['locator']}"
-        out.append(f'- {what} — named by DECISION {decision.get("handle") or "?"} "{_crop(decision.get("title"))}"')
-    if not rows:
-        out.append("- None: every reference its DECISIONs name is in Part A, the orientation or the program's own records.")
-    return "\n".join(out).rstrip()
+DECISIONS_HEAD = "#### DECISIONs that bring in new references"
+
+
+def decisions_head_line(packet_path=None):
+    """The curated DECISION list's head line: what it is, and where a reference it leaves out can be found."""
+    where = f"the packet file, {packet_path}" if packet_path else "the packet file"
+    return ("Each line is one of this program's DECISIONs that names an Anchor Point or file path the deterministic "
+            "packet neither carries nor names anywhere else (nor lists above): the DECISION's handle and name, then "
+            "only those new references. Every DECISION is whole in the packet, and every other reference a DECISION "
+            f"names is already in the packet, carried or named in another block: one not in front of you can be found "
+            f"with `rg -n` in {where}.")
+
+
+def _spellings(locator, kind):
+    """The spellings a reference is matched by: a bracketed handle as written, a UUID or 8-hex lower-case, a path."""
+    return {locator if kind in ("ap", "bare", "path") else locator.lower()}
 
 
 # @beacon[
-#   id=oc-view-sources@other_sources,
+#   id=oc-view-sources@curated_decisions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The tool mode's other-sources index for one packet (gather_program with earlier_records=True): Part A from the StageConfiguration (found as oc_preflight finds it, read whole from the packet or through wf) or a quick program's policy: block, one consolidated entry per item; Part B the sessions (session_lines); Part C the DECISION-only references; one batched headings-only, archive-inclusive title read (render_nodes scoped to the Workflowy root, titles cropped at 180, 📦 confirmed by one ancestry read) → {text, entries, measure}, byte-identical for the same inputs.,
+#   comment=Dan's curated DECISION list, Part C regrouped by DECISION (decision_references, no new parser): each DECISION in history order with only the references it names that the packet neither carries (a block's own node) nor names in any other block (one more _decision_candidates pass over the non-DECISION blocks) and that Part A does not list; a program's own node the packet omits and nothing else names counts as new; matched by spelling, 8-hex segment and UUID; only DECISIONs with at least one.,
 # ]
-async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None):
-    """The other-sources index for one packet: {"text", "entries", "measure"} (contract [ap:547BDB] §3).
+def curated_decisions(packet, *, identify, forms, known=(), base=None) -> list:
+    """Dan's curated DECISION list ([ap:821M2R], [ap:6JMN0Y]), Part C regrouped by DECISION: the packet's DECISIONs in
+    history order, each with only the references it names that are new: not carried by the packet (a block's own
+    node), not named in any other block (one more _decision_candidates pass over the non-DECISION blocks), not in
+    `known` (spellings already listed, Part A's), and not introduced by an earlier DECISION. A program's own node the
+    packet omits and no other block names counts as new. `identify(locator)` → identity or None (decision_references'),
+    `forms(identity)` → its spellings (handle, UUID, 8-hex segment, path). → [{"decision": {id, handle, title},
+    "references": [{locator, kind, identity}]}], only DECISIONs with at least one."""
+    items = [item for item in (packet or {}).get("items") or [] if isinstance(item.get("text"), str)]
+    named = set(known)
+    for item in items:
+        named |= forms("node:" + str(item.get("id") or ""))
+        if item.get("class") == "decision":
+            continue
+        for locator, kind in _decision_candidates(f"{item.get('title') or ''}\n{item.get('text') or ''}", base):
+            named |= _spellings(locator, kind)
+            if (identity := identify(locator)) is not None:
+                named |= forms(identity)
+    decisions = [item for item in items if item.get("class") == "decision"]
+    found = decision_references(decisions, owned=lambda identity: False,
+                                known=lambda identity: bool(forms(identity) & named), identify=identify, base=base)
+    out, by = [], {}
+    for reference in found:
+        key = reference["decision"]["id"]
+        if key not in by:
+            by[key] = {"decision": reference["decision"], "references": []}
+            out.append(by[key])
+        by[key]["references"].append({name: reference[name] for name in ("locator", "kind", "identity")})
+    return out
 
-    ``packet`` is ``gather_program(…, earlier_records=True)``'s result; ``members`` the program's sessions as the NOW
-    snapshot holds them (session_lines). ``usage_db`` overrides the usage database's path (None skips it); ``now``
-    (Unix seconds) is the reference for Part B's "active within a day". Never trimmed; never raises for a read that
-    fails: the part says what is missing instead."""
-    notes = []
+
+def _decisions_text(entries, packet_path=None, decisions=0):
+    out = [DECISIONS_HEAD, "", decisions_head_line(packet_path), ""]
+    for entry in entries:
+        decision = entry["decision"]
+        refs = ", ".join(f"`{ref['locator']}`" if ref["kind"] == "path" else ref["locator"] for ref in entry["references"])
+        out.append(f'- DECISION {decision.get("handle") or "?"} "{_crop(decision.get("title"), 128)}" → {refs}')
+    if not entries:
+        out.append(f"- None: every reference this program's {decisions} DECISION{'s' if decisions != 1 else ''} name "
+                   "is already in the packet or listed above.")
+    return "\n".join(out).rstrip()
+
+
+REFERENCES_HEAD = "### References: what the program's configuration and its DECISIONs name"
+REFERENCES_INTRO = ("*Built by script from the program's own records, never interpreted, and never the records "
+                    "themselves: (A) every Anchor Point, Dock, slice group, parcel and file path its StageConfiguration "
+                    "(a quick program: its root note's `policy:` block) names, and the DECISIONs that bring in a "
+                    "reference the packet neither carries nor names. Each entry only points: read one when the "
+                    "question turns on it (node.read; a Dock with anchor.dock.peek; a slice group or parcel with "
+                    "glimpse estate); a gatherer hands one over with an `ap`, `dock` or `estate` manifest line.*")
+
+
+async def _reference_parts(packet, wf, notes):
+    """The reads and parses the references block shares with the other-sources index: Part A's source (the
+    StageConfiguration as oc_preflight finds it, or a quick program's `policy:` block), one batched headings-only title
+    read of the outside handles Part A, the orientation and the DECISIONs name, Part A's rows and the curated DECISION
+    entries. → {"parsed", "stageHandle", "partA", "decisions", "decisionCount", "resolved"}."""
     rows = _packet_rows(packet)
     index = HandleIndex(rows)
+    by_id = {row["id"]: row for row in rows}
     owned_rows = {row["id"]: row for row in rows if row["inProgram"]}
     parsed, stage_handle = await _stage_source(packet, wf, index, notes)
     base = parsed.get("workingDirectory")
@@ -797,6 +868,7 @@ async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None):
             symbols.append(locator)
     symbols = list(dict.fromkeys(symbols))
     resolved = await _titles(wf, symbols, (packet or {}).get("program") or (packet or {}).get("handle"), notes)
+    aps = {value["short"]: value["ap"] for value in resolved.values() if value.get("ap")}
 
     def identify(locator):
         if "/" in locator:
@@ -808,12 +880,26 @@ async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None):
             return "short:" + resolved[locator]["short"]
         return None
 
+    def forms(identity):
+        if isinstance(identity, tuple):
+            return {identity[1]}  # an unresolved bracketed handle, by its spelling
+        kind, _, value = str(identity).partition(":")
+        if kind == "node":
+            row = by_id.get(value) or {}
+            return {value, value[:8]} | ({row["ap_id"]} if row.get("ap_id") else set())
+        if kind == "short":
+            return {value} | ({f"[ap:{aps[value].upper()}]"} if aps.get(value) else set())
+        return {value} if kind == "path" else {str(identity)}
+
     titles = {}
     for entry in parsed["entries"]:
         locator = entry["locator"]
         if entry["kind"] == "path":
             titles[locator] = {"identity": "path:" + locator, "title": os.path.basename(locator) or locator,
                                "exists": os.path.exists(locator) if locator.startswith("/") else None}
+            continue
+        if entry["kind"] in ("group", "parcel"):
+            titles[locator] = {"identity": f"{entry['kind']}:{locator}", "title": None, "exists": None}
             continue
         identity = identify(locator)
         info = resolved.get(locator) or {}
@@ -828,43 +914,86 @@ async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None):
                    "archived": False, "exists": None, "decision": None}
             part_a_rows.append(row)
         row["fields"].append({"path": line["field"], "note": line["text"], "qualifiers": {}})
+    # Part A's references are listed in the same block: a DECISION naming one brings nothing new.
+    listed = set()
+    for entry in parsed["entries"]:
+        identity = titles[entry["locator"]]["identity"]
+        listed |= forms(identity) if identity else {entry["locator"]}
+    entries = curated_decisions(packet, identify=identify, forms=forms, known=listed, base=base)
+    return {"parsed": parsed, "stageHandle": stage_handle, "partA": part_a_rows, "decisions": entries,
+            "decisionCount": len(decisions), "resolved": resolved}
 
-    known = {titles[entry["locator"]]["identity"] or ("unresolved", entry["locator"]) for entry in parsed["entries"]}
-    known |= {identity for item in orientation if (identity := identify(item.get("handle") or item.get("id") or ""))}
-    owned = {_identity_key(row) for row in owned_rows.values()}
-    references = decision_references(decisions, owned=owned, known=known, identify=identify, base=base)
-    part_c_rows = []
-    for reference in references:
-        locator = reference["locator"]
-        info = resolved.get(locator) or {}
-        path = reference["kind"] == "path"
-        part_c_rows.append({"part": "C", "kind": reference["kind"], "locator": locator,
-                            "title": (os.path.basename(locator) or locator) if path else
-                            (_crop(info["title"]) if info.get("title") else None),
-                            "fields": [], "owned": False, "archived": bool(info.get("archived")),
-                            "exists": (os.path.exists(locator) if locator.startswith("/") else None) if path else None,
-                            "decision": {"handle": reference["decision"]["handle"],
-                                         "title": _crop(reference["decision"]["title"])}})
 
+def _references_block(parts, notes, packet_path=None):
+    """The references block's text, entries (Part A's rows and one row per new reference, part "C") and measure."""
+    part_a = _part_a(parts["parsed"], parts["stageHandle"], parts["partA"])
+    blocks = [REFERENCES_HEAD, REFERENCES_INTRO, part_a]
+    if parts["decisionCount"]:
+        blocks.append(_decisions_text(parts["decisions"], packet_path, parts["decisionCount"]))
+    if notes:
+        blocks.append("Notes: " + " ".join(dict.fromkeys(notes)))
+    text = "\n\n".join(blocks) + "\n"
+    resolved = parts["resolved"]
+    rows_c = [{"part": "C", "kind": "path" if ref["kind"] == "path" else "handle", "locator": ref["locator"],
+               "title": (os.path.basename(ref["locator"]) or ref["locator"]) if ref["kind"] == "path" else
+               (_crop(resolved[ref["locator"]]["title"]) if (resolved.get(ref["locator"]) or {}).get("title") else None),
+               "fields": [], "owned": False, "archived": bool((resolved.get(ref["locator"]) or {}).get("archived")),
+               "exists": None, "decision": {"handle": entry["decision"].get("handle"),
+                                            "title": _crop(entry["decision"].get("title"))}}
+              for entry in parts["decisions"] for ref in entry["references"]]
+    from oc_view_cache import opus_tokens
+    return {"text": text, "entries": parts["partA"] + rows_c,
+            "decisions": [entry["decision"].get("id") for entry in parts["decisions"]],
+            "measure": {"characters": len(text), "estimatedTokens": opus_tokens(text),
+                        "parts": {"A": len(part_a), "decisions": len(text) - len(part_a)},
+                        "items": {"A": sum(row["kind"] in ("handle", "path", "group", "parcel") for row in parts["partA"]),
+                                  "decisions": len(parts["decisions"]), "references": len(rows_c)}}}
+
+
+# @beacon[
+#   id=oc-view-sources@references,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The always-read references block every gatherer and tool mode's answering agent get beside the frame, never the standing account's writer (Dan, 2026-11-15/16): Part A (every Anchor Point, Dock, slice group, tags/root parcel and file path the StageConfiguration or a quick program's policy: block names, with one batched title read) and the curated DECISION list (curated_decisions: each DECISION with only the references it names that the packet neither carries nor names and Part A does not list; bare locators, its head line naming the packet file for rg -n); reference lines only, never a record's text → {text, entries, decisions, measure}; the standing account's gatherer gets it through prepare_research, tool mode through other_sources.,
+# ]
+async def references(packet, *, wf, packet_path=None) -> dict:
+    """The references block for one packet (the standing account's gatherer; tool mode builds it in other_sources from
+    the same reads): {"text", "entries", "decisions" (the listed DECISIONs' ids), "measure"}. Never raises for a read
+    that fails: its notes say what is missing."""
+    notes = []
+    parts = await _reference_parts(packet, wf, notes)
+    return _references_block(parts, notes, packet_path)
+
+
+# @beacon[
+#   id=oc-view-sources@other_sources,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The tool mode's other-sources index for one packet (gather_program with earlier_records=True): Part B the program's sessions (session_lines), after the frame and the references block it builds from the same reads (Part A from the StageConfiguration, found as oc_preflight finds it, or a quick program's policy: block, one consolidated entry per item; the curated DECISION list in Part C's place: _reference_parts, one batched headings-only, archive-inclusive title read, titles cropped at 180, 📦 confirmed by one ancestry read) → {text (the index: Part B), references (the block), entries (A, B and C rows), measure}, byte-identical for the same inputs; neither part is ever listed twice.,
+# ]
+async def other_sources(packet, *, wf, members, usage_db=_DEFAULT, now=None, packet_path=None):
+    """The other-sources index for one packet, and the references block beside it (contract [ap:547BDB] §3; the
+    boom input changes): {"text" (the index: Part B), "references" (references' result), "entries", "measure"}.
+
+    ``packet`` is ``gather_program(…, earlier_records=True)``'s result; ``members`` the program's sessions as the NOW
+    snapshot holds them (session_lines). ``usage_db`` overrides the usage database's path (None skips it); ``now``
+    (Unix seconds) is the reference for Part B's "active within a day". Never trimmed; never raises for a read that
+    fails: the part says what is missing instead."""
+    notes = []
+    parts = await _reference_parts(packet, wf, notes)
+    block = _references_block(parts, notes, packet_path)
     sessions = session_lines(members, (packet or {}).get("registry") or [],
                              usage_db=_default_usage_db() if usage_db is _DEFAULT else usage_db, now=now,
                              program=(packet or {}).get("handle"))
-    part_a = _part_a(parsed, stage_handle, part_a_rows)
     part_b = _part_b(sessions["lines"])
-    part_c = _part_c(part_c_rows)
-    intro = ("*Built by script from this program's own records, never interpreted: what it uses outside itself (A), "
-             "who its agents are (B), and what its DECISIONs point to (C). Each item is named, not read: read one when "
-             "the question turns on it.*")
-    blocks = ["### Other sources", intro, part_a, part_b, part_c]
-    if notes:
-        blocks.append("Index notes: " + " ".join(dict.fromkeys(notes)))
-    text = "\n\n".join(blocks) + "\n"
+    intro = ("*Built by script from this program's own records, never interpreted: who its agents are (B). What its "
+             "configuration and its DECISIONs name outside it is in the references block above.*")
+    text = "\n\n".join(["### Other sources", intro, part_b]) + "\n"
     from oc_view_cache import opus_tokens
-    measure = {"characters": len(text), "estimatedTokens": opus_tokens(text),
-               "parts": {"A": len(part_a), "B": len(part_b), "C": len(part_c)},
-               "items": {"A": sum(row["kind"] in ("handle", "path") for row in part_a_rows),
-                         "B": sum(row["kind"] == "session" for row in sessions["rows"]), "C": len(part_c_rows)}}
-    return {"text": text, "entries": part_a_rows + sessions["rows"] + part_c_rows, "measure": measure}
+    measure = {"characters": len(text), "estimatedTokens": opus_tokens(text), "parts": {"B": len(part_b)},
+               "items": {"B": sum(row["kind"] == "session" for row in sessions["rows"])},
+               "references": block["measure"]}
+    return {"text": text, "references": block, "entries": block["entries"] + sessions["rows"], "measure": measure}
 
 
 def _default_usage_db():
