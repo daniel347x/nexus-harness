@@ -658,7 +658,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     if job == "outside":
         prompt.append(f"Your job: the program's whole deterministic packet goes to the answering agent as it is (about "
                       f"{packet_tokens:,} tokens with the frame): do not select from it. Your job is what lies outside "
-                      "it: the items the other-sources index names, the code (through the Project Map, the Slice Catalog "
+                      "it: the items the references block and the other-sources index name, the code (through the Project Map, the Slice Catalog "
                       "and `beacon.snippet`), session histories, and the program's agents, by asking. Hand over what "
                       "bears on the question. A record of the packet needs no manifest line (the owner leaves it out, "
                       "already in the packet): name it by handle in your dossier when it matters."
@@ -670,7 +670,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
                       "it, not the whole packet. Dan's question leads this selection. Select from the packet the records "
                       "that answer it, wherever they sit in the program's history (early records as readily as recent "
                       "ones), whole where they matter, plus enough of the program's journey for perspective; and do the "
-                      "same outside work: the items the other-sources index names, the code (through the Project Map, "
+                      "same outside work: the items the references block and the other-sources index name, the code (through the Project Map, "
                       "the Slice Catalog and `beacon.snippet`), session histories, and the program's agents, by asking.")
         prompt += _finals_paragraphs(bundle)
     prompt.append(READ_EVERY_MESSAGE + f" Session histories: `bash {launcher} peek --sid ‹id› --index`, then `--at N`; "

@@ -889,7 +889,7 @@ def test_the_outside_job_s_brief_and_first_message_carry_the_frame_the_thread_an
     assert brief.startswith("You are a QUICK WORKER gathering for the boom's tool mode. An answering agent with tools "
                             "answers Dan's question from what you hand over; you gather, you never answer.")
     for phrase in ("Route: direct; your job: outside", "do not select from it", "(about 120,000 tokens with the frame)",
-                   "the items the other-sources index names", "already in the packet", DAN_ON_ASKING,
+                   "the items the references block and the other-sources index name", "already in the packet", DAN_ON_ASKING,
                    "the Conductor first, since it holds the program's whole thread",
                    "ask ‹id or \"[ap:TARGET]\"› --max 540 --when-idle 300 --check-answer --check-model "
                    "claude-haiku-5-5:xhigh <<'EOF'", "never pass `--force-context`", "I am the boom's gatherer",
