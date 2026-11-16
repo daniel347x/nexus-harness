@@ -450,6 +450,38 @@ def program_accounts(p, windows):
     return {w["account"] for w in windows if routes & {w["pool"], w["account"]}}
 
 
+# @beacon[
+#   id=oc-allocator-loop@active_accounts,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Scopes line hysteresis to observed running accounts and explicitly selected seats; admitted alternatives never change a program's lines.,
+# ]
+def active_accounts(p, windows):
+    """Accounts actually running or selected, not every account Dan admits."""
+    accounts = {w["account"] for w in windows if
+                set(p.get("running_accounts", [])) & {w["pool"], w["account"]}}
+    current = p.get("current", {})
+    groups = [(name, chosen, None) for name, chosen in current.get("seats", {}).items()]
+    groups += [(p["role_overrides"][role]["ladder"], chosen, p["role_overrides"][role])
+               for role, chosen in (current.get("role_seats") or {}).items()
+               if role in p.get("role_overrides", {})]
+    for ladder, chosen, block in groups:
+        for assigned in chosen if isinstance(chosen, list) else [chosen]:
+            routes = [s for s in routes_for(p, ladder, windows, block)
+                      if s["seat"] == assigned.get("seat")]
+            explicit = assigned.get("account")
+            if explicit:
+                accounts.add(explicit)
+                continue
+            candidates = {s["account"] for s in routes if s.get("account") and (
+                not current.get("logins", {}).get(s["account"].split(":")[0]) or
+                s["account"] == s["account"].split(":")[0] + ":" +
+                current["logins"][s["account"].split(":")[0]])}
+            if len(candidates) == 1:
+                accounts.update(candidates)
+    return accounts
+
+
 def window_ahead(w, now, aim):
     width = w.get("seconds")
     if not dated(w) or not width or width <= 0 or w.get("basis") != "measured":
@@ -477,9 +509,10 @@ def landing(w, now):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured pauses and one-step throttle rules and exposes hard-cap accounts for login decisions; Start uses the shared percent landing range and watch only blocks starts or increases.,
+#   comment=Applies measured pauses and active-account line hysteresis and exposes hard-cap accounts for login decisions; Start uses two unfilled looks and watch blocks starts or increases.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
+    """Apply the six rules; admitted but unused pools are not throttle inputs."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -568,8 +601,9 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 if reached:
                     rule.update(pause="cap", until=None, why=f"Dan's {pool} cap is reached; needs you")
         if not rule.get("pause"):
+            binding_accounts = active_accounts(p, windows)
             delta = [credit.get(w["id"], 0) - baseline.get(w["id"], 0)
-                     for w in windows if dated(w) and w["account"] in accounts
+                     for w in windows if dated(w) and w["account"] in binding_accounts
                      and saved.get("credit_rates", {}).get(w["id"], 0) > 0]
             if delta and min(delta) <= -cfg["throttle_hours"]:
                 rule.update(lines=max(1, lines - 1),
@@ -856,9 +890,10 @@ def removal_only_choices(p, removed):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fits one program transactionally across native rooms; Claude and ChatGPT summaries choose fresh positive-work logins by earliest expiry while other advisory pool fields stay unchanged.,
+#   comment=Fits admitted seats with patience and native room and summarizes fresh positive-work logins by expiry; a forecast fallback never revives a stale running zero.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
+    """Fit a start or refit without inventing a forecast-based running pause."""
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
     removed = forbidden_assignments(p, p["current"])
@@ -1042,7 +1077,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
     elif p["state"] == "running":
         # Lack of forecast room, price or solver permission is not a fifth pauser.
         row.update(lines=(p["rule"]["lines"] if p.get("hold_lines") is not None else
-                          min(p["rule"]["lines"], p["current"]["lines"])),
+                          min(p["rule"]["lines"], max(1, p["current"]["lines"]))),
                    seats=copy.deepcopy(p["current"]["seats"]),
                    role_seats=copy.deepcopy(p["current"].get("role_seats") or {}),
                    logins=copy.deepcopy(p["current"].get("logins") or {}),
@@ -1315,7 +1350,14 @@ def seat_choices(value):
             for seat in (selected if isinstance(selected, list) else [selected])}
 
 
+# @beacon[
+#   id=oc-allocator-loop@keep_stable,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Keeps seat stand and payback separate from measured line rules; a stale running zero cannot turn a seat hold into a pause.,
+# ]
 def keep_stable(row, p, cfg, now):
+    """Hold a seat change without turning an obsolete running zero into a pause."""
     current = p["current"]
     if forbidden_assignments(p, current):
         return row
@@ -1328,7 +1370,8 @@ def keep_stable(row, p, cfg, now):
         gain = seat_value(row, p, cfg["seat_stand_hours"]) - (
             0 if forced else seat_value(current, p, cfg["seat_stand_hours"]))
         if (stand and not forced) or gain <= cfg["kappa_line_hours"]:
-            row["lines"] = min(row["lines"], current["lines"])
+            row["lines"] = min(row["lines"], max(1, current["lines"]) if
+                               p["state"] == "running" else current["lines"])
             row.update(seats=copy.deepcopy(current["seats"]), audit_level=current["audit_level"])
             row["seats"] = fit_line_counts(row["seats"], row["lines"])
             row["role_seats"] = copy.deepcopy(current.get("role_seats") or {})
@@ -1863,9 +1906,10 @@ def observed_seat(row):
 #   id=oc-allocator-loop@observe,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds current seats and account facts from the running envelope while consuming the landed line counter; pending intentions and known pauses or halts are preserved.,
+#   comment=Seeds seats and accounts from the running envelope and repairs an impossible running zero from positive primary observations; deliberate zero states and positive ceilings stand.,
 # ]
 def observe(programs, running, state, counts=None):
+    """Repair only stale running zero counts, never a deliberate zero or ceiling."""
     rows = running.get("sessions", [])
     counts = counts or {}
     for p in programs["programs"]:
@@ -1887,9 +1931,10 @@ def observe(programs, running, state, counts=None):
                 if ":" in account:
                     pool, login = account.split(":", 1)
                     saved.setdefault("logins", {})[pool] = login
-        if "lines" not in saved:
+        if "lines" not in saved or (saved.get("state") == "running" and
+                                   saved["lines"] == 0 and observed > 0):
             saved["lines"] = observed
-        if "state" not in saved or saved["state"] not in {"halted", "paused"}:
+        if "state" not in saved or saved["state"] not in {"halted", "paused", "held"}:
             saved["state"] = "running" if mine or saved.get("started_root") or saved.get("state") == "running" else "queued"
         if p.get("hold") and not mine:
             saved["state"] = "held"

@@ -500,7 +500,8 @@ def test_throttle_threshold_and_one_step(fixture, delta, lines):
     state = seeded(fixture, running=True)
     saved = state["programs"]["[ap:EXAMPLE]"]
     wid = fixture["windows"][0]["id"]
-    saved.update(lines=2, credit_hours={wid: delta}, credit_at_last_change={wid: 0}, credit_rates={wid: 1})
+    saved.update(lines=2, running_accounts=["chatgpt:personal"],
+                 credit_hours={wid: delta}, credit_at_last_change={wid: 0}, credit_rates={wid: 1})
     p, _ = problem(fixture, state)
     assert p["programs"][0]["rule"]["lines"] == lines
 
@@ -510,7 +511,8 @@ def test_throttle_hysteresis_and_dans_hold(fixture):
     state = seeded(fixture, running=True)
     saved = state["programs"]["[ap:EXAMPLE]"]
     wid = fixture["windows"][0]["id"]
-    saved.update(lines=2, credit_hours={wid: -8}, credit_at_last_change={wid: -4}, credit_rates={wid: 1})
+    saved.update(lines=2, running_accounts=["chatgpt:personal"],
+                 credit_hours={wid: -8}, credit_at_last_change={wid: -4}, credit_rates={wid: 1})
     p, _ = problem(fixture, state)
     assert p["programs"][0]["rule"]["lines"] == 1
     saved.update(lines=1, credit_at_last_change={wid: -8})
@@ -519,6 +521,119 @@ def test_throttle_hysteresis_and_dans_hold(fixture):
     fixture["programs"]["programs"][0]["hold_lines"] = 2
     p, _ = problem(fixture, state)
     assert p["programs"][0]["rule"]["lines"] == 2
+
+
+@pytest.mark.parametrize("alternative_delta", [-8, 8])
+def test_unused_pool_never_changes_lines(fixture, alternative_delta):
+    free_preferred(fixture)
+    state = seeded(fixture, running=True)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    used, unused = (w["id"] for w in fixture["windows"])
+    saved.update(lines=2, running_accounts=["chatgpt:personal"],
+                 credit_hours={used: 0, unused: alternative_delta},
+                 credit_at_last_change={used: 0, unused: 0},
+                 credit_rates={used: 1, unused: 1})
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["rule"]["lines"] == 2
+    # An unused account cannot withhold a real gain on the chosen account either.
+    saved["credit_hours"][used] = 4
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["rule"]["lines"] == 3
+    saved["credit_hours"][used] = -4
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["rule"]["lines"] == 1
+
+
+def test_unused_cash_day_cannot_throttle_chatgpt_share_spender(fixture):
+    free_preferred(fixture)
+    start = fixture["now"]
+    fixture["windows"][0].update(used=0, resets_at=start + 7 * 86400)
+    cash = copy.deepcopy(fixture["windows"][0])
+    cash.update(id="openrouter:main/cash_day", account="openrouter:main", pool="openrouter",
+                kind="cash_day", seconds=86400, resets_at=start + 8 * 3600, used=0,
+                limit=20, unit="usd")
+    fixture["windows"].append(cash)
+    p = fixture["programs"]["programs"][0]
+    p["ladders"]["implementers"]["seats"].append(
+        {"agent": "cash-alternative", "seat": "glm-5.3@max", "q": .8, "tier": "acceptable",
+         "routes": [{"agent": "cash-alternative", "pool": "openrouter:main"}]})
+    state = seeded(fixture, running=True)
+    saved = state["programs"][p["key"]]
+    saved.update(lines=2, running_accounts=["chatgpt:personal"])
+    pr, _ = problem(fixture, state)
+    for w in pr["windows"]:
+        rate = p["share"] * max(0, loop.line_rate(w, start, .95) or 0)
+        if rate:
+            saved.setdefault("credit_rates", {})[w["id"]] = rate
+            saved.setdefault("credit_units", {})[w["id"]] = 16 * rate
+            saved.setdefault("credit_hours", {})[w["id"]] = 16
+    saved["credit_at_last_change"] = copy.deepcopy(saved["credit_hours"])
+    fixture["now"] += 5 * 3600
+    pr = loop.build_problem(fixture["windows"], fixture["programs"], fixture["prices"],
+                            state, fixture["now"])
+    wid = fixture["windows"][0]["id"]
+    rate = p["share"] * loop.line_rate(pr["windows"][0], fixture["now"], .95)
+    loop.update_credits(pr, state, {p["key"]: {wid: 5 * rate}}, since=start)
+    assert saved["credit_hours"][cash["id"]] == pytest.approx(11)
+    loop.apply_rules(pr, state)
+    assert pr["programs"][0]["rule"]["lines"] == 2
+
+
+def test_no_active_bucket_cannot_raise_from_admission_only(fixture):
+    state = seeded(free_preferred(fixture), running=True)
+    wid = fixture["windows"][0]["id"]
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=[], credit_hours={wid: 8}, credit_rates={wid: 1})
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["rule"]["lines"] == 2
+
+
+def daemon_snapshot():
+    return json.loads(FIXTURE.with_name("daemon-zero-base.json").read_text())
+
+
+def test_recorded_daemon_zero_base_never_becomes_zero_at_seat_stand(fixture):
+    snapshot = daemon_snapshot()
+    pr, _ = problem(free_preferred(fixture), seeded(fixture, running=True))
+    p = pr["programs"][0]
+    p.update(current=snapshot["current"], state=snapshot["state"], rule=snapshot["rule"])
+    row = loop.row_template(p)
+    row["seats"] = {"implementers": [
+        {"agent": "sol61-max", "seat": "gpt-6.1-sol@max", "lines": 1}]}
+    row["why"] = "preferred seats fit"
+    loop.keep_stable(row, p, pr["language"]["defaults"], snapshot["now"])
+    assert row["state"] == "running" and row["lines"] > 0
+
+
+@pytest.mark.parametrize("state_name,lines,expected", [
+    ("running", 0, 2), ("running", 1, 1),
+    ("paused", 0, 0), ("halted", 0, 0), ("held", 0, 0),
+])
+def test_observation_repairs_only_impossible_running_zero(fixture, state_name, lines, expected):
+    snapshot = daemon_snapshot()
+    compiled = fixture["programs"]["programs"][0]
+    compiled.update(key=snapshot["key"], program=snapshot["key"])
+    state = loop.initial_state()
+    state["programs"][snapshot["key"]] = {
+        **copy.deepcopy(snapshot["current"]), "state": state_name, "lines": lines}
+    running = {"sessions": [
+        {"sid": f"glm-{i}", "program": snapshot["key"], "seat_role": "implementer",
+         "model": "glm-5.3", "thinking_level": "max", "pool": "zai:main"}
+        for i in range(snapshot["observed_lines"])]}
+    loop.observe(fixture["programs"], running, state)
+    assert state["programs"][snapshot["key"]]["lines"] == expected
+    if state_name in {"paused", "halted", "held"}:
+        assert state["programs"][snapshot["key"]]["state"] == state_name
+
+
+def test_forecast_fallback_keeps_running_positive_with_old_zero(fixture):
+    state = seeded(free_preferred(fixture), running=True)
+    state["programs"]["[ap:EXAMPLE]"]["lines"] = 0
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    p["credit_hours"] = {w["id"]: -1 for w in pr["windows"]}
+    row = loop.fill_program(pr, p, loop.FillRoom(pr))
+    assert row["state"] == "running" and row["lines"] > 0
 
 
 @pytest.mark.parametrize("hours,old,pauses", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
