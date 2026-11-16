@@ -734,6 +734,49 @@ def test_fill_room_seeds_every_running_cost_and_replaces_refit(fixture):
     assert room.counts["chatgpt"] == 2
 
 
+@pytest.mark.parametrize("chosen_pool,expected", [("zai", 2), ("chatgpt", 1)])
+def test_watch_clamps_only_chosen_or_candidate_account(fixture, chosen_pool, expected):
+    free_preferred(fixture)
+    watched = copy.deepcopy(fixture["windows"][0])
+    watched.update(id="chatgpt:personal/5h", kind="rolling_5h", resets_at=None,
+                   seconds=18000, used=90)
+    fixture["windows"].append(watched)
+    compiled = fixture["programs"]["programs"][0]
+    compiled.update(hold_lines=2, hard=True)
+    chosen = compiled["ladders"]["implementers"]["seats"][1 if chosen_pool == "zai" else 0]
+    state = seeded(fixture, running=True)
+    state["programs"][compiled["key"]].update(
+        seats={"implementers": [{**chosen, "lines": 1}]},
+        logins={chosen_pool: "main" if chosen_pool == "zai" else "personal"},
+        running_accounts=["zai:main" if chosen_pool == "zai" else "chatgpt:personal"])
+    # Force the current-seat fallback, including unmeasured rolling-window price.
+    # The watch must still hold an increase there, but not on an unused route.
+    if chosen_pool == "chatgpt":
+        compiled["ladders"]["implementers"]["seats"] = [chosen]
+    pr, _ = problem(fixture, state)
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert row["state"] == "running" and row["lines"] == expected
+    assert row["seats"]["implementers"][0]["seat"] == chosen["seat"]
+
+
+def test_unused_watch_does_not_bypass_seat_stand(fixture):
+    free_preferred(fixture)
+    watched = copy.deepcopy(fixture["windows"][0])
+    watched.update(id="chatgpt:personal/5h", kind="rolling_5h", resets_at=None,
+                   seconds=18000, used=90)
+    fixture["windows"].append(watched)
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    p = pr["programs"][0]
+    p["current"].update(seats={"implementers": [
+        {"agent": "glm53sub-max", "seat": "glm-5.3@max", "lines": 1}]},
+        logins={"zai": "main"}, since=fixture["now"] - 60)
+    row = loop.row_template(p)
+    row["seats"] = {"implementers": [
+        {"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 1}]}
+    loop.keep_stable(row, p, pr["language"]["defaults"], fixture["now"])
+    assert row["seats"] == p["current"]["seats"]
+
+
 @pytest.mark.parametrize("hours,old,pauses", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
 def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
     free_preferred(fixture)

@@ -454,18 +454,21 @@ def program_accounts(p, windows):
 #   id=oc-allocator-loop@active_accounts,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Scopes line hysteresis to observed running accounts and explicitly selected seats; admitted alternatives never change a program's lines.,
+#   comment=Resolves observed accounts and selected-seat login facts for hysteresis and watch; admitted alternatives and retired ladder keys never become active accounts.,
 # ]
 def active_accounts(p, windows):
-    """Accounts actually running or selected, not every account Dan admits."""
-    accounts = {w["account"] for w in windows if
-                set(p.get("running_accounts", [])) & {w["pool"], w["account"]}}
+    """Resolve actual account and login facts, ignoring unknown historical ladders."""
+    observed = set(p.get("running_accounts", []))
+    accounts = {account for account in observed if ":" in account}
+    accounts.update(w["account"] for w in windows if observed & {w["pool"], w["account"]})
     current = p.get("current", {})
     groups = [(name, chosen, None) for name, chosen in current.get("seats", {}).items()]
     groups += [(p["role_overrides"][role]["ladder"], chosen, p["role_overrides"][role])
                for role, chosen in (current.get("role_seats") or {}).items()
                if role in p.get("role_overrides", {})]
     for ladder, chosen, block in groups:
+        if block is None and ladder not in p.get("ladders", {}):
+            continue
         for assigned in chosen if isinstance(chosen, list) else [chosen]:
             routes = [s for s in routes_for(p, ladder, windows, block)
                       if s["seat"] == assigned.get("seat")]
@@ -473,10 +476,18 @@ def active_accounts(p, windows):
             if explicit:
                 accounts.add(explicit)
                 continue
-            candidates = {s["account"] for s in routes if s.get("account") and (
-                not current.get("logins", {}).get(s["account"].split(":")[0]) or
-                s["account"] == s["account"].split(":")[0] + ":" +
-                current["logins"][s["account"].split(":")[0]])}
+            candidates = set()
+            for route in routes:
+                account = route.get("account")
+                if not account:
+                    continue
+                pool = account.split(":")[0]
+                login = current.get("logins", {}).get(pool)
+                if login:
+                    if ":" not in account or account == f"{pool}:{login}":
+                        candidates.add(f"{pool}:{login}")
+                elif ":" in account:
+                    candidates.add(account)
             if len(candidates) == 1:
                 accounts.update(candidates)
     return accounts
@@ -509,10 +520,10 @@ def landing(w, now):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured pauses and active-account line hysteresis and exposes hard-cap accounts for login decisions; Start uses two unfilled looks and watch blocks starts or increases.,
+#   comment=Applies measured pauses and active-account hysteresis with two unfilled looks for Start; watch stays account-local in the fill and hard-cap accounts feed login decisions.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Apply the six rules; admitted but unused pools are not throttle inputs."""
+    """Apply rules without making an admitted alternative a program-wide clamp."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -613,8 +624,6 @@ def apply_rules(problem, state, *, hard_accounts=None):
                             why=f"its bucket gained {cfg['throttle_hours']} h of pace since the last lines change")
             if p.get("hold_lines") is not None:
                 rule.update(lines=p["hold_lines"], why="Dan holds these lines")
-            if accounts & watch:
-                rule["lines"] = min(rule["lines"], lines) if lines else 0
             rule["lines"] = min(rule["lines"], p["max_lines"])
             rule["start_pools"] = sorted(a for a in accounts if a not in watch | hard and
                                          state["pools"].get(a, {}).get("unfilled_looks", 0) >= 2)
@@ -936,13 +945,14 @@ def removal_only_choices(p, removed):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces only this program's seeded commitment while fitting seats with patience and native room; fresh positive-work logins stay separate and forecast fallback preserves running work.,
+#   comment=Replaces this program's seeded commitment with admitted seats and native room; watch constrains chosen accounts and forecast fallback preserves running work without a watched increase.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
     """Replace this entry without releasing any surviving neighbor's work."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
+    current_watch = active_accounts(p, problem["windows"]) & set(rule.get("watch", []))
     removed = forbidden_assignments(p, p["current"])
     if removed:
         p = removal_only_choices(p, removed)
@@ -961,7 +971,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
         row.update(state="held", lines=0, why="Dan holds its place in the queue; it is not started or resumed")
         return row
     if (p.get("pinned_until") and p["pinned_until"] > now and p.get("pinned_allocation") and
-            not rule.get("watch") and not rule.get("hard") and not removed):
+            not current_watch and not rule.get("hard") and not removed):
         row.update({k: copy.deepcopy(p["pinned_allocation"][k]) for k in
                     ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
                     if k in p["pinned_allocation"]})
@@ -1133,6 +1143,9 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                    why="its running allocation stands; a forecast or missing price never pauses it")
         if p["rule"].get("why"):
             row["why"] = p["rule"]["why"] + "; its cast stands"
+        if current_watch and row["lines"] > max(1, p["current"]["lines"]):
+            row["lines"] = min(row["lines"], max(1, p["current"]["lines"]))
+            row["why"] += "; its chosen account is on window watch; no increase there"
         row["seats"] = fit_line_counts(row["seats"], row["lines"])
         reserve_current(room, p, row)
     else:
@@ -1403,16 +1416,17 @@ def seat_choices(value):
 #   id=oc-allocator-loop@keep_stable,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps seat stand and payback separate from measured line rules; a stale running zero cannot turn a seat hold into a pause.,
+#   comment=Keeps seat stand and payback separate from line rules; only a chosen account's watch forces a change and a stale running zero never creates a pause.,
 # ]
 def keep_stable(row, p, cfg, now):
-    """Hold a seat change without turning an obsolete running zero into a pause."""
+    """Hold seat changes unless a chosen account is watched, not an unused one."""
     current = p["current"]
     if forbidden_assignments(p, current):
         return row
     changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
                bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
-    forced = row["state"] == "paused" or p["rule"].get("hard") or p["rule"].get("watch")
+    forced = (row["state"] == "paused" or p["rule"].get("hard") or
+              active_accounts(p, []) & set(p["rule"].get("watch", [])))
     if changed and current.get("seats") and row["state"] == "running":
         since = current.get("since")
         stand = number(since) and now - since < cfg["seat_stand_hours"] * 3600
