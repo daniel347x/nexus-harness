@@ -4,6 +4,7 @@ import importlib
 import json
 from pathlib import Path
 import sys
+import types
 
 import pytest
 
@@ -157,6 +158,175 @@ def test_publish_delegates_the_complete_local_file(home, monkeypatch, look, caps
     monkeypatch.setattr(module(), "_invoke", publish)
     assert module().main(["status", "--publish"]) == 0
     assert capsys.readouterr().out.endswith("published the cockpit\n")
+
+
+def snapshot(home):
+    return {str(p.relative_to(home)): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in home.rglob("*") if p.is_file()}
+
+
+def saved_record(home, look):
+    program = {"key": "[ap:VIEW]", "program": "[ap:VIEW]", "words": "Conversation view",
+               "class": "ordinary", "care": "flexible", "prices": {"recorded": {"value": 1}},
+               "options": [], "rule": {"lines": 2}, "current": {"lines": 2}, "ladders": {},
+               "credit_hours": {"chatgpt:personal/weekly": 3}}
+    record = {"allocation": look, "paragraph": look["dry_run_paragraph"],
+              "compiled_programs": {"schema": "allocator-programs/1", "programs": [program]},
+              "problem": {"schema": "seat-allocation-problem/2", "now": look["look"], "programs": [program],
+                          "windows": [{"id": "chatgpt:personal/weekly", "limit": 100, "used": 6,
+                                       "unit": "points", "basis": "stale", "resets_at": 1795300000}]},
+              "context": {"now": look["look"], "windows": [], "rates": [{"label": "prior"}],
+                          "multipliers": {"[ap:VIEW]|chatgpt:personal": {"value": 1, "label": "measured"}},
+                          "seed": 1, "runs": 200, "horizon_hours": 168},
+              "statements": {"schema": "allocator-statements/1",
+                             "programs": {"[ap:VIEW]": {"policy": {"class": "ordinary", "care": "flexible"}}}}}
+    path = home / "looks" / "fixture.json"
+    path.write_text(json.dumps(record))
+    return record
+
+
+def forbid_commands(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("a read-only explanation called a launcher command")
+    monkeypatch.setattr(module(), "_invoke", forbidden)
+
+
+def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
+    saved_record(home, look)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    assert snapshot(home) == before
+    text = capsys.readouterr().out
+    assert "care flexible" in text and "6 more points" in text
+    assert "Reading at" in text and "stale" in text
+    assert "chatgpt:personal/weekly" in text
+    assert "measured" not in text
+
+
+def gates(monkeypatch, look, seen):
+    def compile_programs(statements, cast, agents_dir):
+        seen["statements"] = copy.deepcopy(statements)
+        return {"programs": [{"program": "[ap:VIEW]", "key": "[ap:VIEW]", "words": "Conversation view",
+                              **statements["programs"]["[ap:VIEW]"]["policy"],
+                              "ladders": {"implementers": {"seats": [{"agent": "glm53sub-max"}]}}}]}
+    compiler = types.SimpleNamespace(LANGUAGE={"classes": {"important": {}}, "care": {"open": {}}},
+                                     compile_programs=compile_programs, care_value=lambda v: (v, 2))
+    def option_ratios(program, context):
+        return {"prices": {"recorded": {"value": 999}, "new seat": {"value": 2, "label": "unmeasured"}},
+                "options": [], "speed": {}}
+    def price(plan, context):
+        seen.setdefault("plans", []).append(copy.deepcopy(plan))
+        assert context == seen["original"]["context"]
+        return {"schema": "allocator-price-tag/1", "figures": {"finish": {"median": 1795100000,
+                "p90": 1795300000, "label": "prior"}, "work": {"deferred_line_hours":
+                {"value": 2, "label": "prior"}, "lost_line_hours": {"value": 0, "label": "measured"}}},
+                "fits_now": {"fits": True}}
+    def decide(problem):
+        seen["problem"] = copy.deepcopy(problem)
+        result = copy.deepcopy(look)
+        result["programs"][0]["lines"] = problem["programs"][0]["rule"]["lines"]
+        return result
+    evaluator = types.SimpleNamespace(option_ratios=option_ratios, price=price)
+    solver = types.SimpleNamespace(greedy_fill=decide, solve=decide)
+    for name, value in (("oc_allocator_compile", compiler), ("oc_allocator_price", evaluator),
+                        ("oc_allocator_loop", solver), ("oc_allocator_plan", solver)):
+        monkeypatch.setitem(sys.modules, name, value)
+
+
+@pytest.mark.parametrize("change", ["lines=3", "care=open", "class=important"])
+@pytest.mark.parametrize("decider", ["greedy", "solver"])
+def test_what_if_uses_recorded_inputs_without_writes(home, monkeypatch, look, capsys, change, decider):
+    look["decider"] = decider
+    record = saved_record(home, look)
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", change]) == 0
+    assert snapshot(home) == before
+    problem = seen["problem"]
+    assert problem["windows"] == record["problem"]["windows"]
+    assert problem["now"] == record["problem"]["now"]
+    assert problem["programs"][0]["prices"]["recorded"] == {"value": 1}
+    assert problem["programs"][0]["credit_hours"] == record["problem"]["programs"][0]["credit_hours"]
+    if change == "lines=3":
+        assert problem["programs"][0]["hold_lines"] == 3
+        assert problem["programs"][0]["rule"]["lines"] == 3
+        assert "statements" not in seen
+    else:
+        field, value = change.split("=")
+        expected = copy.deepcopy(record["statements"])
+        expected["programs"]["[ap:VIEW]"]["policy"][field] = value
+        assert seen["statements"] == expected
+        assert problem["programs"][0]["prices"]["new seat"]["label"] == "unmeasured"
+        assert problem["programs"][0]["ladders"]["implementers"]["seats"][0]["agent"] == "glm53sub-max"
+    assert len(seen["plans"]) == 2
+    text = capsys.readouterr().out
+    assert "nothing changed" in text and "As recorded:" in text and "What if:" in text
+    assert "line-hours deferred" in text and "line-hours lost" in text
+    assert "finishes ~" in text
+
+
+def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, look):
+    record = saved_record(home, look)
+    sibling = copy.deepcopy(record["problem"])
+    sibling["windows"][0]["used"] = 17
+    (home / "looks" / "fixture.problem.json").write_text(json.dumps(sibling))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
+    assert seen["problem"]["windows"][0]["used"] == 17
+
+
+@pytest.mark.parametrize("field", ["care", "class"])
+def test_old_look_without_statements_does_not_claim_new_care(home, monkeypatch, look, capsys, field):
+    record = saved_record(home, look)
+    del record["statements"]
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", f"{field}=open"]) == 2
+    assert snapshot(home) == before
+    assert f"did not keep the statements needed for {field}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [
+    (["pin", "[ap:VIEW]", "implementers"], ["pin", "[ap:VIEW]", "implementers"]),
+    (["pin", "[ap:VIEW]", "prompt author", "off"], ["pin", "[ap:VIEW]", "prompt author", "off"]),
+    (["never", "glm53sub-max", "audits"], ["never", "glm53sub-max", "audits"]),
+    (["hold", "[ap:VIEW]", "2"], ["hold", "[ap:VIEW]", "2"]),
+    (["hold", "[ap:VIEW]", "off"], ["hold", "[ap:VIEW]", "off"]),
+    (["set", "[ap:VIEW]", "class", "important"], ["set", "[ap:VIEW]", "class", "important"]),
+    (["set", "[ap:VIEW]", "care", "open"], ["set", "[ap:VIEW]", "care", "open"]),
+])
+def test_corrections_only_delegate_their_exact_key(home, monkeypatch, capsys, arguments, expected):
+    calls = []
+    def invoke(argv):
+        calls.append(argv)
+        return {"exit_code": 0, "stdout": "changed only the requested key\n", "stderr": ""}
+    monkeypatch.setattr(module(), "_invoke", invoke)
+    before = snapshot(home)
+    assert module().main(arguments) == 0
+    assert calls == [["allocator_statements", *expected]]
+    assert snapshot(home) == before
+    assert capsys.readouterr().out == "changed only the requested key\n"
+
+
+def test_missing_gate_is_lazy_and_changes_nothing(home, monkeypatch, look, capsys):
+    saved_record(home, look)
+    forbid_commands(monkeypatch)
+    original = module().importlib.import_module
+    def missing(name):
+        if name == "oc_allocator_price":
+            raise ModuleNotFoundError(name, name=name)
+        return original(name)
+    monkeypatch.setattr(module().importlib, "import_module", missing)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 2
+    assert snapshot(home) == before
+    assert "what-if: not built yet (G2)" in capsys.readouterr().out
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
