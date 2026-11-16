@@ -1,0 +1,47 @@
+{
+  "now": 1794850000,
+  "seed": 1,
+  "runs": 200,
+  "horizon_hours": 48,
+  "program": {
+    "key": "[ap:P]",
+    "program": "[ap:P]",
+    "backlog_line_hours": 20,
+    "rules": {"deciding_ladders": ["deciding"]},
+    "ladders": {
+      "implementers": {
+        "roles": ["implementer", "repair leg"],
+        "seats": [{"seat": "gpt-test@max", "agent": "gpt-test@max", "rating": 1, "routes": [{"agent": "gpt-test@max", "pool": "chatgpt"}]}]
+      },
+      "prompts": {
+        "roles": ["prompt author"],
+        "seats": [{"seat": "claude-test@max", "agent": "claude-test@max", "rating": 1, "routes": [{"agent": "claude-test@max", "pool": "claude"}]}]
+      },
+      "findings": {
+        "roles": ["findings auditor"],
+        "seats": [{"seat": "gpt-test@max", "agent": "gpt-test@max", "rating": 1, "routes": [{"agent": "gpt-test@max", "pool": "chatgpt"}]}]
+      },
+      "deciding": {
+        "roles": ["single auditor", "adjudicator", "focused auditor"],
+        "seats": [{"seat": "claude-test@max", "agent": "claude-test@max", "rating": 1, "routes": [{"agent": "claude-test@max", "pool": "claude"}]}]
+      }
+    },
+    "audit_levels": [{"level": "thorough", "q": 1.0}, {"level": "standard", "q": 0.8}, {"level": "light", "q": 0.5}]
+  },
+  "rates": {
+    "rows": [
+      {"role": "implementer", "seat": "gpt-test@max", "pool": "chatgpt:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}},
+      {"role": "repair leg", "seat": "gpt-test@max", "pool": "chatgpt:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}},
+      {"role": "prompt author", "seat": "claude-test@max", "pool": "claude:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}},
+      {"role": "findings auditor", "seat": "gpt-test@max", "pool": "chatgpt:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}},
+      {"role": "single auditor", "seat": "claude-test@max", "pool": "claude:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}},
+      {"role": "adjudicator", "seat": "claude-test@max", "pool": "claude:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}},
+      {"role": "focused auditor", "seat": "claude-test@max", "pool": "claude:main", "unit": "points", "seat_hours": 2, "pool_units": {"pooled_mean": {"value": 1.0, "label": "measured"}}}
+    ]
+  },
+  "windows": [
+    {"id": "chatgpt:main/weekly", "account": "chatgpt:main", "pool": "chatgpt", "kind": "weekly", "scope": "account", "unit": "points", "limit": 10000, "used": 10, "resets_at": 1795022800, "seconds": 604800, "basis": "measured"},
+    {"id": "claude:main/weekly", "account": "claude:main", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 10000, "used": 10, "resets_at": 1795022800, "seconds": 604800, "basis": "measured"}
+  ],
+  "multipliers": {"[ap:P]|chatgpt:main": 1.0, "[ap:P]|claude:main": 1.0}
+}
