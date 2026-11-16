@@ -397,7 +397,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks native debits and role choices at exact breakpoints with correlated p90 reserve and buckets; unknown prices retain the measured window watch while missing meter readings and unrelated windows never invent a refusal.,
+#   comment=Checks native debits and role choices at exact breakpoints with buckets on mean spend and walls on correlated p90; unknown prices retain the measured window watch while missing meter readings and unrelated windows never invent a refusal.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -405,6 +405,7 @@ def fits_now(plan, context, profiles=None):
     Profiles are window-id → [{start, end, mean, p90}]. A caller may supply
     event breakpoints directly; rolling maxima are not sampled on a grid.
     P90 aggregation uses rho 0.5 inside a program and 0.25 across programs.
+    Paced buckets compare mean spend; hard-cap and rolling walls compare p90.
     Family checks use the event's effective role seats, never their union
     with unused ladder defaults.
     A window the plan does not debit cannot refuse this plan.
@@ -488,7 +489,7 @@ def fits_now(plan, context, profiles=None):
                 if cap is not None:
                     amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
                     allowed = min(allowed, amount)
-                excess = own["p90"] - allowed
+                excess = own["mean"] - allowed
                 if excess > 1e-9:
                     return _refusal(window, "bucket", excess, until)
     return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None}

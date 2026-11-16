@@ -117,6 +117,36 @@ def test_bucket_and_cap_use_own_native_allowance():
     assert kernel(window(), profile, p)["short_by"]["amount"] == 15
 
 
+@pytest.mark.parametrize("mean", [22.49, 22.5, 22.51])
+def test_bucket_compares_mean_spend_not_p90(mean):
+    # Half of the 45 points to the paced line is a 22.5-point bucket.
+    profile = [{"start": 0, "end": 3600, "mean": mean, "p90": 30}]
+    result = kernel(window(), profile, {"share": 0.5})
+    if mean <= 22.5:
+        assert result["fits"]
+        assert result["rule"] is None
+    else:
+        assert not result["fits"]
+        assert result["refused_by"] == "pool:main/weekly"
+        assert result["rule"] == "bucket"
+        assert result["until"] == 3600
+        assert result["short_by"] == {
+            "amount": pytest.approx(0.01), "unit": "points", "label": "prior",
+        }
+
+
+@pytest.mark.parametrize(("kind", "rule"), [("weekly", "hard_cap"), ("rolling_5h", "five_hour")])
+def test_p90_walls_still_refuse_when_mean_fits(kind, rule):
+    native = window()
+    if kind == "rolling_5h":
+        native.update(kind=kind, used=0, limit=50, resets_at=None, seconds=18000)
+    profile = [{"start": 0, "end": 3600, "mean": 22.5, "p90": 51}]
+    result = kernel(native, profile, {"share": 0.5})
+    assert not result["fits"]
+    assert result["rule"] == rule
+    assert result["short_by"] == {"amount": 1.0, "unit": "points", "label": "prior"}
+
+
 def test_rolling_breakpoints_catch_burst_and_aggregate_ages_evenly():
     rolling = window(kind="rolling_5h", resets_at=None, seconds=18000, used=50)
     # A burst between grid points. The maximum is at its endpoint, not 15 min.
