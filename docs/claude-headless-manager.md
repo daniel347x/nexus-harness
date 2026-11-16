@@ -212,9 +212,7 @@ a concurrent selector change. LIVE follow-ups, idle Send and native internal sub
 their process's account. The global cap is unchanged. A default change is not a restart receipt
 or session migration. Continue observing every account still in use.
 
-Installation requires ONE ordinary guarded host restart, then guarded pane-server restart and
-desktop/phone reload, arranged by the Manager at a quiet moment, never by a worker. Recurring
-selection needs no restart.
+Selection needs no restart.
 
 #### Move everything now (restart) — separate maintenance
 

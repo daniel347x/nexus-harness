@@ -819,9 +819,7 @@ Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting add
 or quota-check gate; a default change is not a restart receipt or session migration.
 
 Ordinary `prepare_shared_directory` skips all `.claude.json` preference rewrites; enrollment/full
-stopped maintenance may mirror. Install with ONE ordinary guarded host restart, then guarded
-pane-server restart and reload, arranged by the Manager at a quiet moment, never by a worker.
-Recurring selection needs no restart; existing processes continue honestly labelled.
+stopped maintenance may mirror. Selection needs no restart; existing processes continue honestly labelled.
 
 ### Warm host restart: keep work running
 
