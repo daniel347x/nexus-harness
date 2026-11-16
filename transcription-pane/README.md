@@ -4546,6 +4546,17 @@ place (another conversation, the same one chosen again or a reload starts afresh
 way count as seen. Opened views keep their state while polling. Neither tool bodies nor
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
+**⏱ Rounds timing, opt-in (2026-11-16, quick [ap:9G1UDD]).** For a device where the Rounds sheet is slow (Dan's iPad Pro:
+about 20 s for a first open, rows filling in 8–10 s after a scroll, 3–4 s to close; headless Chrome and WebKit open, fill and
+close the same conversation in 0.1–0.4 s at iPad and iPhone sizes), open `/m?timing=1` once: this browser remembers it
+(`pane_m_v1:rounds_timing`) and `/m?timing=0` turns it off. A one-line ⏱ readout at the top left then says the last open (with
+the page's busy time when it is over 0.25 s), when its rows finished filling, the last close and the stalls; taps pass through
+it except its **Copy**, which puts the whole report on the clipboard to paste to the Manager: each open and close split into
+finger, busy, work and paint, the rows as they filled, the conversation's reads, frame-clock stalls during it, in the 30 s
+before an open and while the sheet stayed open, viewport and mutation counts, the outline's state and the device's facts. It
+only watches (capture-phase listeners, observers, a frame clock, Resource Timing) and changes nothing the page does; off,
+nothing runs. Code: `static/rounds-timing.js` (`roundsTiming`), loaded after `m.js`. Activation: a page reload.
+
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
 as `/m`**, including the configured Serve origin (no inline fork), the shared size helper
 `/tool-record-text.js` and the shared reading view `/tool-reading.js` (an ordinary static file). Read-only
@@ -5720,6 +5731,14 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
+`phone-rounds-timing` (a device suite) loads the actual `/m` page with `rounds-timing.js` over an inert 60-round Manager
+conversation (about 360 rows, its outline read in the background) at 1024×1366, 1366×1024 and 390×844: with the flag a trusted
+touch opens the sheet, the list is scrolled to its top and a trusted touch on Close closes it; the readout measured all three,
+stays one line at the top that taps pass through, its Copy never covers Close and copies the whole report; the open and the
+close each finish within 2 s (a headless bound, not a native iPad timing). Without the flag there is no readout, style or API
+and the sheet opens and closes as before. `rounds-timing.test.cjs` (node) checks the switch: off by default, `?timing=0`
+forgets, `?timing=1` remembers, and while off the page is never touched.
+
 `phone-rotation` (a device suite that also runs unchanged in Playwright WebKit, where it sizes the frame) loads the actual `/m`
 page with real frames and a real ResizeObserver, a 70-turn conversation and scroll anchoring off on the whole page (one
 scenario on: no double correction): 390×844 → 844×390 → back reading the middle, the line at the top within 8 px and the same
