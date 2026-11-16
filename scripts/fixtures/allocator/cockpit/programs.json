@@ -1,0 +1,50 @@
+{
+  "schema": "allocator-programs/1",
+  "compiled_at": 1794816000,
+  "statements_read_at": 1794816000,
+  "programs": [
+    {
+      "key": "[ap:VIEW]",
+      "program": "[ap:VIEW]",
+      "words": "Conversation view",
+      "cast": [
+        {"role": "implementer", "agent": "sol61-xhigh"},
+        {"role": "findings auditor", "agent": "astra-max"},
+        {"role": "adjudicator", "agent": "opus55-max"},
+        {"role": "prompt author", "agent": "opus55-max"}
+      ],
+      "ladders": {
+        "implementers": {"roles": ["implementer"], "strict": false},
+        "findings": {"roles": ["findings auditor"], "strict": false},
+        "deciding": {"roles": ["adjudicator"], "strict": false}
+      },
+      "role_overrides": {"prompt author": {"strict": true}},
+      "notes": []
+    },
+    {
+      "key": "[ap:ARCHIVE]",
+      "words": "Archive old programs",
+      "cast": [{"role": "implementer", "agent": "sol61-xhigh"}],
+      "ladders": {"implementers": {"roles": ["implementer"], "strict": false}}
+    },
+    {
+      "key": "[ap:DAEMON]",
+      "words": "Daemon fixes",
+      "cast": [{"role": "implementer", "agent": "sol61-xhigh"}],
+      "ladders": {"implementers": {"roles": ["implementer"], "strict": false}}
+    },
+    {
+      "key": "[ap:DOCS]",
+      "words": "Docs sweep",
+      "cast": [{"role": "helper", "agent": "opus55-high"}],
+      "ladders": {"helpers": {"roles": ["helper"], "strict": false}}
+    },
+    {
+      "key": "[ap:SIGNAL]",
+      "words": "Sample Swarm",
+      "cast": [{"role": "implementer", "agent": "sol61-xhigh"}],
+      "ladders": {"implementers": {"roles": ["implementer"], "strict": true}}
+    }
+  ],
+  "unresolved": []
+}

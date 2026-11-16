@@ -32,9 +32,13 @@ def home(tmp_path, monkeypatch, look):
 
 
 def compile_fixture(look):
-    return {"schema": "allocator-programs/1", "programs": [
+    known = json.loads((FIXTURES / "programs.json").read_text())
+    keys = {p["key"] for p in known["programs"]}
+    known["programs"].extend([
         {"key": row["key"], "cast": [{"role": "implementer", "agent": "sol61-xhigh"}],
-         "ladders": {"implementers": {"roles": ["implementer"]}}} for row in look["programs"]]}
+         "ladders": {"implementers": {"roles": ["implementer"]}}} for row in look["programs"]
+        if row["key"] not in keys])
+    return known
 
 
 def test_all_cockpit_parts_and_language(look):
@@ -43,7 +47,7 @@ def test_all_cockpit_parts_and_language(look):
                  "DUE NEXT", "NEEDS YOU", "LAST CHANGES", "MODE · dry run"):
         assert part in text
     assert "Astra and Fable are two passes" in text
-    assert "prompt author:" in text
+    assert "prompt author:" not in text  # the role-local selection still matches its cast
     assert "implementers: sol61-xhigh" not in text  # unchanged cast seat omitted
     assert "implementers: glm53sub-max ×1" in text
     assert "sent, not yet confirmed" in text and "next launch" in text
@@ -160,6 +164,16 @@ def test_publish_delegates_the_complete_local_file(home, monkeypatch, look, caps
     assert capsys.readouterr().out.endswith("published the cockpit\n")
 
 
+def test_json_publication_keeps_stdout_json(home, monkeypatch, look, capsys):
+    stub_pools(monkeypatch, look["look"])
+    monkeypatch.setattr(module(), "_invoke", lambda args: {
+        "exit_code": 0, "stdout": "published the cockpit\n", "stderr": ""})
+    assert module().main(["status", "--publish", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["allocation"]["schema"] == "seat-allocation/2"
+    assert captured.err == "published the cockpit\n"
+
+
 def snapshot(home):
     return {str(p.relative_to(home)): (p.read_bytes(), p.stat().st_mtime_ns)
             for p in home.rglob("*") if p.is_file()}
@@ -217,7 +231,9 @@ def gates(monkeypatch, look, seen):
                 "options": [], "speed": {}}
     def price(plan, context):
         seen.setdefault("plans", []).append(copy.deepcopy(plan))
-        assert context == seen["original"]["context"]
+        assert {k: v for k, v in context.items() if k != "program"} == seen["original"]["context"]
+        assert context["program"]["key"] == "[ap:VIEW]"
+        seen.setdefault("price_programs", []).append(copy.deepcopy(context["program"]))
         return {"schema": "allocator-price-tag/1", "figures": {"finish": {"median": 1795100000,
                 "p90": 1795300000, "label": "prior"}, "work": {"deferred_line_hours":
                 {"value": 2, "label": "prior"}, "lost_line_hours": {"value": 0, "label": "measured"}}},
@@ -262,6 +278,11 @@ def test_what_if_uses_recorded_inputs_without_writes(home, monkeypatch, look, ca
         assert problem["programs"][0]["prices"]["new seat"]["label"] == "unmeasured"
         assert problem["programs"][0]["ladders"]["implementers"]["seats"][0]["agent"] == "glm53sub-max"
     assert len(seen["plans"]) == 2
+    assert seen["plans"][0]["seats"]["findings"]["agent"] == "astra-max"
+    assert seen["plans"][0]["seats"]["deciding"]["agent"] == "fable52-max"
+    assert seen["price_programs"][0] == record["problem"]["programs"][0]
+    if change == "care=open":
+        assert seen["price_programs"][1]["care"] == "open"
     text = capsys.readouterr().out
     assert "nothing changed" in text and "As recorded:" in text and "What if:" in text
     assert "line-hours deferred" in text and "line-hours lost" in text
@@ -327,6 +348,36 @@ def test_missing_gate_is_lazy_and_changes_nothing(home, monkeypatch, look, capsy
     assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 2
     assert snapshot(home) == before
     assert "what-if: not built yet (G2)" in capsys.readouterr().out
+
+
+def test_zero_line_wait_is_not_priced_as_an_invented_active_plan(home, monkeypatch, look, capsys):
+    record = saved_record(home, look)
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=0"]) == 0
+    assert len(seen["plans"]) == 1
+    assert "What if: 0 lines; no active plan to price" in capsys.readouterr().out
+
+
+def test_changed_role_is_named_without_widening_to_its_ladder(look):
+    look["programs"][0]["role_seats"]["prompt author"]["agent"] = "sol61-xhigh"
+    text = module().render(look, {}, compile_fixture(look))
+    assert "prompt author: sol61-xhigh" in text
+    assert "prompt authors: sol61-xhigh" not in text
+
+
+def test_fixture_status_identifies_the_short_window(home, monkeypatch, look, capsys):
+    monkeypatch.setenv("OC_USAGE_DB", str(home / "no-ledger"))
+    (home / "looks" / "fixture.json").write_text(json.dumps(
+        {"allocation": look, "compiled_programs": compile_fixture(look)}))
+    assert module().main(["status", "--usage", str(FIXTURES / "usage.json"),
+                          "--running", str(FIXTURES / "running.json"), "--now", str(look["look"])]) == 0
+    text = capsys.readouterr().out
+    assert text.startswith("ALLOCATOR · " + module()._when(look["look"]))
+    assert "100/100 points" in text
+    assert "five-hour window, not its monthly budget" in text
+    assert "as written" in text and "cast comparison unavailable" not in text
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.

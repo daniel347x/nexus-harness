@@ -305,7 +305,11 @@ def _compiled(record, directory, notes):
         notes.append("Program cast and ladder markings not built yet (G2).")
         return {}
     from oc_allocator import AGENTS_DIR
-    return compile_programs(statements, {}, str(AGENTS_DIR))
+    try:
+        return compile_programs(statements, {}, str(AGENTS_DIR))
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        notes.append(f"Program cast and ladder markings unavailable: {error}; the recorded choices still render.")
+        return {}
 
 
 def _atomic_text(path, text):
@@ -386,6 +390,11 @@ def status(args):
                  any(word in diagnostic.lower() for word in ("not found", "no such", "unknown script")))):
             print("publish: not built yet (G2)", file=sys.stderr)
             return 2
+        if args.json:
+            message = receipt.get("stdout", "").strip() or receipt.get("stderr", "").strip() or receipt.get("error")
+            if message:
+                print(message, file=sys.stderr)
+            return receipt.get("exit_code") if receipt.get("exit_code") is not None else 2
         return _print_receipt(receipt)
     return 0
 
@@ -472,7 +481,7 @@ def _problem(record, path):
 
 def _plan(row):
     return {k: copy.deepcopy(row[k]) for k in (
-        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until")
+        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts")
             if k in row} | {"program": _key(row),
                            "wait_until": (row.get("wait") or {}).get("until")}
 
@@ -529,6 +538,7 @@ def what_if(args):
     if changed is None:
         print("what-if: this program was observed but was not part of the recorded problem")
         return 2
+    original_program = copy.deepcopy(changed)
     if field in ("class", "care"):
         statements = copy.deepcopy(record.get("statements") or {})
         if not statements:
@@ -598,13 +608,14 @@ def what_if(args):
     if after is None:
         print("what-if: the decider did not return this program")
         return 2
-    tags = [evaluator.price(_plan(row), context) for row in (before, after)]
+    tags = [evaluator.price(_plan(row), {**context, "program": program}) if row.get("lines", 0) > 0 else None
+            for row, program in ((before, original_program), (after, changed))]
     print(f"What if {before.get('words') or args.program} had {args.change}?"
           f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
     print(f"Decision: {after.get('lines', '?')} lines · {_seats(after, changed)}"
           f" · why: {after.get('why', 'reason not recorded')}")
     for title, tag in zip(("As recorded", "What if"), tags):
-        print(f"{title}: {_price_text(tag)}")
+        print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")
     print("~ prior; ? unmeasured. All rates, windows, multipliers and time are the recorded look's inputs.")
     return 0
 
