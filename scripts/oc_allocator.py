@@ -2826,11 +2826,13 @@ def main(argv: list[str] | None = None) -> int:
                        importlib.util.find_spec("allocator_status") is not None)
     if argv and argv[0] in dispatch and not (argv[0] == "status" and status_fallback):
         return handoff(argv[0], argv[1:])
-    if argv and argv[0] == "solve" and "--file" in argv:
-        index = argv.index("--file")
-        if index + 1 < len(argv):
+    if argv and argv[0] == "solve":
+        file_arg = next((value.split("=", 1)[1] for value in argv if value.startswith("--file=")), None)
+        if "--file" in argv and argv.index("--file") + 1 < len(argv):
+            file_arg = argv[argv.index("--file") + 1]
+        if file_arg:
             try:
-                schema = _load_json(argv[index + 1], "--file").get("schema")
+                schema = _load_json(file_arg, "--file").get("schema")
             except InputError:
                 schema = None          # The original handler keeps its existing error.
             if schema == "seat-allocation-problem/2":

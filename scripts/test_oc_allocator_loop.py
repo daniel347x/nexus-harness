@@ -459,3 +459,194 @@ def test_same_inputs_same_bytes(fixture, tmp_path):
     one = run_fixture(fixture, a)[0]["allocation"]
     two = run_fixture(copy.deepcopy(fixture), b)[0]["allocation"]
     assert loop.canonical(one) == loop.canonical(two)
+
+
+def test_role_seats_keep_role_exceptions_out_of_ladder_namespace(fixture):
+    free_preferred(fixture)
+    program = fixture["programs"]["programs"][0]
+    block = copy.deepcopy(program["ladders"]["implementers"])
+    block.update(roles=["quick worker"], ladder="implementers")
+    block["seats"] = [block["seats"][1]]
+    block["seats"][0].update(q=1, tier="preferred")
+    program["role_overrides"] = {"quick worker": block}
+    pr, _ = problem(fixture)
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert set(row["seats"]) == {"implementers"}
+    assert row["role_seats"]["quick worker"][0]["agent"] == "glm53sub-max"
+    row["state"] = "running"
+    change = loop.change_for(row, pr["programs"][0], fixture["now"])
+    assert "quick worker" in change["seats"]
+    assert "implementer" in change["seats"]
+    assert "implementer, quick worker" not in change["seats"]
+
+
+def test_family_rule_and_seat_caps(fixture):
+    free_preferred(fixture)
+    program = fixture["programs"]["programs"][0]
+    impl = program["ladders"]["implementers"]["seats"][0]
+    program["ladders"]["deciding"] = {
+        "roles": ["adjudicator"], "strict": False, "exposure": 1,
+        "seats": [copy.deepcopy(impl)]}
+    program["rules"] = {"deciding_ladders": ["deciding"]}
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][
+        impl["seat"] + "|deciding"] = copy.deepcopy(
+            fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"][impl["seat"] + "|implementers"])
+    fixture["programs"]["programs"][0]["class"] = "critical"
+    fixture["programs"]["programs"][0]["patience_hours"] = 12
+    pr, _ = problem(fixture)
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert row["seats"]["implementers"][0]["seat"] != row["seats"]["deciding"]["seat"]
+    fixture["programs"]["seat_caps"]["zai"] = 0
+    pr, _ = problem(fixture)
+    assert loop.greedy_fill(pr)["programs"][0]["state"] == "waiting"
+
+
+def test_window_watch_really_blocks_an_increase(fixture):
+    free_preferred(fixture)
+    w = copy.deepcopy(fixture["windows"][0])
+    w.update(id="chatgpt:personal/five", kind="rolling_5h", resets_at=None, seconds=18000, used=90)
+    fixture["windows"].append(w)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][0]["id"]
+    state["programs"]["[ap:EXAMPLE]"].update(credit_hours={wid: 4}, credit_rates={wid: 1})
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][0]["rule"]["lines"] == 1
+    assert not pr["programs"][0]["rule"].get("pause")
+    assert loop.greedy_fill(pr)["programs"][0]["lines"] == 1
+
+
+def test_hard_cap_pauses_lowest_first_not_every_program(fixture):
+    free_preferred(fixture)
+    duplicate_program(fixture)
+    state = seeded(fixture, running=True)
+    state["programs"]["[ap:SECOND]"] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
+    w = fixture["windows"][0]
+    w["used"] = 99
+    w["committed_p90"] = 2
+    fixture["prices"]["programs"]["[ap:SECOND]"]["committed_p90"] = {w["id"]: 2}
+    pr, _ = problem(fixture, state)
+    assert pr["programs"][1]["rule"].get("pause") == "hard_cap"
+    assert not pr["programs"][0]["rule"].get("pause")
+
+
+def test_strict_never_sends_seat_or_audit_fields(fixture):
+    free_preferred(fixture)
+    program = fixture["programs"]["programs"][0]
+    program["care"] = "strict"
+    program["ladders"]["implementers"]["strict"] = True
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    row = loop.greedy_fill(pr)["programs"][0]
+    row["audit_level"] = "thorough"
+    change = loop.change_for(row, pr["programs"][0], fixture["now"])
+    assert "seats" not in change and "audit_level" not in change
+
+
+def test_no_price_or_solver_never_pauses_running_work(fixture):
+    state = seeded(fixture, running=True)
+    fixture["prices"]["programs"]["[ap:EXAMPLE]"]["prices"] = {}
+    pr, _ = problem(fixture, state)
+    allocation = loop.decide(pr, {"programs": [{"key": "[ap:EXAMPLE]", "seats": {},
+                                              "audit_level": "standard"}]})
+    assert allocation["decider"] == "last"
+    assert allocation["programs"][0]["state"] == "running"
+    assert allocation["programs"][0]["lines"] > 0
+
+
+def test_stale_statements_reader_uses_last_good(tmp_path, monkeypatch):
+    data = {"schema": "allocator-statements/1", "read_at": 10}
+    loop.atomic_json(tmp_path / "statements.json", data)
+    monkeypatch.setattr(loop, "_launch", lambda *args: (_ for _ in ()).throw(ValueError("unreachable")))
+    assert loop.read_statements(tmp_path) == data
+
+
+def test_stale_statements_show_age_and_need_you_not_pause(fixture, tmp_path):
+    free_preferred(fixture)
+    fixture["programs"]["statements_read_at"] = fixture["now"] - 3601
+    state = seeded(fixture, running=True)
+    fixture["programs"]["programs"][0]["hard"] = True
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert "statements are" in " ".join(record["allocation"]["needs_you"])
+    assert record["allocation"]["programs"][0]["state"] == "running"
+
+
+def test_line_count_mapping_counts_fanout_not_support(fixture):
+    state = loop.initial_state()
+    fixture["running"]["sessions"] = [
+        {"program": "[ap:EXAMPLE]", "sid": "one", "seat_role": "implementer"},
+        {"program": "[ap:EXAMPLE]", "sid": "two", "seat_role": "implementer"},
+        {"program": "[ap:EXAMPLE]", "sid": "three", "seat_role": "adjudicator"}]
+    loop.observe(fixture["programs"], fixture["running"], state)
+    assert state["programs"]["[ap:EXAMPLE]"]["observed_lines"] == 2
+    loop.observe(fixture["programs"], fixture["running"], state, {"[ap:EXAMPLE]": {"lines": 7}})
+    assert state["programs"]["[ap:EXAMPLE]"]["observed_lines"] == 7
+
+
+def test_nonqueue_running_program_is_never_steered(fixture, tmp_path, monkeypatch):
+    fixture["running"]["sessions"] = [{"program": "[ap:OUTSIDE]", "sid": "outside", "seat_role": "implementer"}]
+    state = seeded(fixture, running=True)
+    state.update(mode="acting", acting_on=["*"])
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None:
+                        calls.append(args) or {"exit_code": 0, "stdout": "", "stderr": "", "error": None})
+    record, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert any(p["state"] == "not_on_queue" for p in record["allocation"]["programs"])
+    assert not any("[ap:OUTSIDE]" in args for args in calls)
+
+
+def test_mode_commands_do_not_change_dans_statements(fixture, tmp_path):
+    path = tmp_path / "statements.json"
+    loop.atomic_json(path, {"written": "by Dan"})
+    original = path.read_bytes()
+    assert loop.main(["act", "--all"]) == 0
+    assert loop.main(["freeze"]) == 0
+    assert loop.main(["go"]) == 0
+    assert path.read_bytes() == original
+
+
+def test_run_exit_codes_with_fixture_and_busy_lock(fixture, tmp_path, monkeypatch):
+    monkeypatch.setattr(loop, "read_live", lambda *args: (
+        fixture["windows"], fixture["programs"], fixture["prices"], fixture["running"], {}, fixture["now"]))
+    assert loop.main_run([]) == 0
+    with loop.LookLock(tmp_path):
+        before = (tmp_path / "state.json").read_bytes()
+        assert loop.main_run([]) == 3
+        assert (tmp_path / "state.json").read_bytes() == before
+    monkeypatch.setattr(loop, "read_live", lambda *args: (
+        [], fixture["programs"], fixture["prices"], fixture["running"], {}, fixture["now"]))
+    assert loop.main_run([]) == 2
+
+
+def test_verb_table_help_and_missing_handlers(capsys, monkeypatch, tmp_path):
+    with pytest.raises(SystemExit) as exit_info:
+        oc_allocator.main(["--help"])
+    assert exit_info.value.code == 0
+    help_text = capsys.readouterr().out
+    for verb in ("pools", "check", "solve", "run", "programs", "price", "setup", "act", "freeze",
+                 "go", "undo", "timer", "status", "why", "what-if", "pin", "never", "hold", "set", "replay"):
+        assert verb in help_text
+    assert oc_allocator.main(["setup"]) == 2
+    assert "setup: not built yet (G3)" in capsys.readouterr().out
+    assert oc_allocator.main(["setup", "--help"]) == 0
+    for verb in ("run", "act", "freeze", "go", "undo", "timer"):
+        with pytest.raises(SystemExit) as exit_info:
+            oc_allocator.main([verb, "--help"])
+        assert exit_info.value.code == 0
+    file = tmp_path / "problem.json"
+    loop.atomic_json(file, {"schema": "seat-allocation-problem/2"})
+    assert oc_allocator.main(["solve", "--file", str(file)]) == 2
+    assert oc_allocator.main(["solve", "--file=" + str(file)]) == 2
+    assert "solve: not built yet (G3)" in capsys.readouterr().out
+
+
+def test_lazy_dispatch_handler_calling_convention(monkeypatch):
+    actual = importlib.import_module
+    seen = []
+    modules = {
+        "oc_allocator_compile": types.SimpleNamespace(main=lambda args: seen.append(args) or 7),
+        "oc_allocator_cockpit": types.SimpleNamespace(main=lambda args: seen.append(args) or 8),
+    }
+    monkeypatch.setattr(importlib, "import_module", lambda name: modules[name] if name in modules else actual(name))
+    assert oc_allocator.main(["programs", "--json"]) == 7
+    assert seen.pop() == ["--json"]
+    assert oc_allocator.main(["set", "[ap:EXAMPLE]", "care", "open"]) == 8
+    assert seen.pop() == ["set", "[ap:EXAMPLE]", "care", "open"]

@@ -59,6 +59,11 @@ def atomic_json(path, value):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -257,6 +262,8 @@ def build_problem(windows, programs, prices, state, now):
                  options=copy.deepcopy(measured.get("options", [])),
                  prices=native_prices,
                  speed=copy.deepcopy(measured.get("speed", {})))
+        p["speed"] = {key: value.get("value", 1) if isinstance(value, dict) else value
+                      for key, value in p["speed"].items()}
         p["program"] = saved.get("started_root") or p.get("program")
         p["current"]["lines"] = saved.get("lines", 0)
         p["current"]["seats"] = copy.deepcopy(saved.get("seats", {}))
@@ -285,6 +292,7 @@ def build_problem(windows, programs, prices, state, now):
                     p["speed"].setdefault(left, 1 / ratio)
         p["rule"] = copy.deepcopy(saved.get("rule", {}))
         p["wait"] = copy.deepcopy(saved.get("wait"))
+        p["committed_p90"] = copy.deepcopy(measured.get("committed_p90", {}))
         p["pinned_until"] = saved.get("pinned_until")
         p["pinned_allocation"] = copy.deepcopy(saved.get("pinned_allocation"))
         rows.append(p)
@@ -408,8 +416,17 @@ def apply_rules(problem, state):
             targets = sorted(candidates, key=lambda p: (-p["queue_place"], p["key"]))
             if aid not in hard:
                 targets = targets[:1]
+            remaining = {w["id"]: w.get("committed_p90", 0) for w in windows if w["account"] == aid}
             for p in targets:
                 victims[p["key"]] = ("hard_cap" if aid in hard else "turn", aid)
+                for wid, value in p.get("committed_p90", {}).items():
+                    if wid in remaining:
+                        remaining[wid] = max(0, remaining[wid] - value)
+                if aid in hard and all(
+                        w["used"] + w.get("in_flight_p90", 0) + remaining[w["id"]] + reserve(w, now) <=
+                        cfg["hard_cap"] * w["limit"] for w in windows if
+                        w["account"] == aid and number(w.get("used")) and number(w.get("limit"))):
+                    break
     for p in problem["programs"]:
         saved = state["programs"].setdefault(p["key"], {})
         credit = saved.get("credit_hours", {})
@@ -536,7 +553,7 @@ class FillRoom:
 
     def __init__(self, problem):
         self.problem = problem
-        self.used, self.own, self.counts = {}, {}, {}
+        self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
 
     def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
         now = self.problem["now"]
@@ -544,6 +561,13 @@ class FillRoom:
         end = self.problem["periods"][0]["end"]
         caps = self.problem["seat_caps"]
         pool = seat.get("pool")
+        if pool == "chatgpt" and self.logins.get(pool) not in (None, seat.get("account")):
+            return False, next((w for w in self.problem["windows"] if
+                                w["account"] == seat.get("account") and dated(w)), None)
+        blocked = p.get("rule", {}).get("watch", []) + p.get("rule", {}).get("hard", [])
+        if seat.get("account") in blocked:
+            return False, next((w for w in self.problem["windows"] if w["account"] == seat["account"]
+                                and not dated(w)), None)
         if pool in caps and self.counts.get(pool, 0) + slots > caps[pool]:
             return False, None
         pending = []
@@ -585,6 +609,8 @@ class FillRoom:
         for wid, key, own, total in pending:
             self.own[key], self.used[wid] = own, total
         self.counts[pool] = self.counts.get(pool, 0) + slots
+        if pool == "chatgpt":
+            self.logins[pool] = seat.get("account")
         return True, None
 
 
@@ -733,11 +759,13 @@ def fill_program(problem, p, room, *, extra=False):
             elif selections:
                 selected[ladder] = selections[0]
         if good:
-            room.used, room.own, room.counts = trial.used, trial.own, trial.counts
+            room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
             row.update(seats=selected, role_seats=role_selected, logins=logins, audit_level=level["level"],
                        state="starting" if p["state"] == "queued" else "running",
                        why=rule.get("why") or
-                       f"{p['class']} sets its bucket and patience; {p['care']} admits these tiers; expiring room goes first")
+                       (f"strict keeps the cast as written; {p['class']} sets its bucket and patience"
+                        if p["care"] == "strict" else
+                        f"{p['class']} sets its bucket and patience; {p['care']} admits these tiers; expiring room goes first"))
             q = problem["language"]["tiers"]["acceptable"]["q"]
             row["break_even"] = f"waits at most {p['patience_hours'] * math.log2(1 / q):.2f} h for preferred over acceptable"
             row["to_change_it"] = ["care careful → preferred seats only"] if p["care"] != "strict" else []
@@ -1101,7 +1129,8 @@ def fallback_render(allocation, state, programs):
         at = datetime.fromtimestamp(event["at"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
         lines.append(f"Next change: {at} · {event['what']} · {event['why']}")
     for row in allocation["programs"]:
-        seats = "; ".join(f"{ladder}: " + ", ".join(s["agent"] + (f" ×{s['lines']}" if "lines" in s else "")
+        seats = "as written" if row["care"] == "strict" else "; ".join(
+                          f"{ladder}: " + ", ".join(s["agent"] + (f" ×{s['lines']}" if "lines" in s else "")
                                                   for s in (chosen if isinstance(chosen, list) else [chosen]))
                           for ladder, chosen in sorted(row["seats"].items())) or "as written"
         lines += [f"{row['words']} · {row['class']} · {row['care']} · {row['state']} · lines {row['lines']} · {seats}",
@@ -1204,11 +1233,21 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         allocation["notes"].append(f"statements age: {age / 60:.1f} min")
         if age > 3600:
             allocation["needs_you"].append(f"statements are {age / 3600:.2f} h old; last good statements still stand")
+    context = copy.deepcopy(prices.get("context") or {
+        "now": now, "windows": problem["windows"], "rates": prices.get("rates", {}),
+        "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
+                        for r in prices.get("multipliers", {}).get("rows", [])},
+        "seed": problem["seed"], "runs": 200, "horizon_hours": problem["horizon_hours"]})
     record = {"look": now, "allocation": allocation, "actions": [], "paragraph": "",
-              "problem": problem, "inputs": prices.get("input_basis", {})}
+              "problem": problem, "context": context, "inputs": prices.get("input_basis", {})}
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
     relative = Path("looks") / (stamp + ".json")
     path = Path(directory) / relative
+    suffix = 0
+    while path.exists():
+        suffix += 1
+        relative = Path("looks") / (stamp + f"-{suffix}.json")
+        path = Path(directory) / relative
     cfg = problem["language"]["defaults"]
     previous_ids = {}
     for a in sorted(history, key=lambda a: (a["at"], a["id"])):
@@ -1289,6 +1328,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                  "current": {"lines": 0}, "rule": {"lines": 0}}
         row = row_template(stray)
         row.update(state="not_on_queue", why="not on Dan's queue; counted in the meters and left alone")
+        row["lines"] = (counts or {}).get(key, {}).get("lines") or 0
         allocation["programs"].append(row)
     allocation["actions"] = copy.deepcopy(record["actions"])
     allocation["due_next"] = [{"key": a["key"], "change": a.get("text", "start"),
@@ -1348,8 +1388,15 @@ def read_live(args, state):
         statements = statements or read_statements(state_dir())
         programs = importlib.import_module("oc_allocator_compile").compile_programs(
             statements, {}, str(ROOT / "agents" / "agent"))
-    prices = read_json(args.prices) if args.prices else read_telemetry(
-        programs, state.get("last_look_at", now), now)
+    programs.setdefault("seat_caps", copy.deepcopy(importlib.import_module("oc_allocator").STANDING_SEAT_CAPS))
+    if args.prices:
+        prices = read_json(args.prices)
+    else:
+        import sqlite3
+        try:
+            prices = read_telemetry(programs, state.get("last_look_at", now), now)
+        except (sqlite3.Error, OSError) as exc:
+            prices = {"notes": [f"telemetry unreadable: {exc}; rates stay unmeasured and nothing pauses for it"]}
     if args.windows:
         windows = read_json(args.windows)
     else:
@@ -1365,15 +1412,22 @@ def read_live(args, state):
         cash = {}
         # Today's cash includes all seats, not just programs.
         if not args.prices:
-            ledger = _launch(["usage_db", "query", "SELECT billing_account, SUM(source_cost_usd) AS spend "
-                             "FROM calls WHERE provider='openrouter' AND timestamp >= "
-                             + str(int(now // 86400) * 86400) + " GROUP BY billing_account", "--json"])
-            for row in ledger.get("rows", []):
-                cash["openrouter:" + (row.get("billing_account") or "main")] = row["spend"]
+            try:
+                ledger = _launch(["usage_db", "query", "SELECT billing_account, SUM(source_cost_usd) AS spend "
+                                 "FROM calls WHERE provider='openrouter' AND timestamp >= "
+                                 + str(int(now // 86400) * 86400) + " GROUP BY billing_account", "--json"])
+                for row in ledger.get("rows", []):
+                    cash["openrouter:" + (row.get("billing_account") or "main")] = row["spend"]
+            except Exception as exc:
+                prices.setdefault("notes", []).append(f"cash spend is unmeasured: {exc}")
         windows = windows_module.build_windows(usage, now=now, ledger_settings=allocator._ledger_settings(),
                                                reserve_weights=weights, cash_spend=cash)
-    running = read_json(args.running) if args.running else _launch(
-        ["view", "--running", "--json", "--no-workflowy"])
+    try:
+        running = read_json(args.running) if args.running else _launch(
+            ["view", "--running", "--json", "--no-workflowy"])
+    except Exception as exc:
+        running = {"sessions": [], "notes": [f"running observation unreadable: {exc}"]}
+        prices.setdefault("notes", []).extend(running["notes"])
     counts = {}
     if not args.running:
         try:
@@ -1381,9 +1435,10 @@ def read_live(args, state):
         except ModuleNotFoundError:
             pass
         else:
-            for p in programs["programs"]:
-                if p.get("program"):
-                    counts[p["key"]] = actuation.count_lines(p["program"])
+            roots = {p["key"]: p["program"] for p in programs["programs"] if p.get("program")}
+            roots.update({r["program"]: r["program"] for r in running.get("sessions", []) if r.get("program")})
+            for key, root in sorted(roots.items()):
+                counts[key] = actuation.count_lines(root)
     if not args.prices:
         try:
             evaluator = importlib.import_module("oc_allocator_price")
@@ -1392,12 +1447,15 @@ def read_live(args, state):
         else:
             preview = build_problem(windows, programs, prices, state, now)
             context = {"now": now, "windows": preview["windows"], "rates": prices.get("rates", {}),
-                       "multipliers": {f"{r['program']}|{r['pool']}": r["m"]
+                       "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
                                        for r in prices.get("multipliers", {}).get("rows", [])},
                        "seed": 1, "runs": 200, "horizon_hours": 168}
+            prices["context"] = context
             for p in programs["programs"]:
-                options = evaluator.option_ratios(p, context)
-                prices.setdefault("programs", {}).setdefault(p["key"], {})["options"] = options
+                inputs = evaluator.option_ratios(p, context)
+                prices.setdefault("programs", {}).setdefault(p["key"], {}).update(
+                    {k: inputs[k] for k in ("options", "prices", "speed")})
+                prices.setdefault("notes", []).extend(inputs.get("fallbacks", []))
     prices["input_basis"] = {
         "windows": str(args.windows) if args.windows else "live Stage 1 windows",
         "programs": str(args.programs) if args.programs else "live statements compiled by G2",
