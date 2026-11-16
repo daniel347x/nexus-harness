@@ -1,0 +1,396 @@
+"""The allocator's local cockpit and command front end.
+
+Reads the look, never constructs a new look. The pools section belongs to
+allocator_status; corrections and publication belong to allocator_statements.
+Cross-gate imports are deliberately inside their callers.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+
+def _directory():
+    return Path(os.environ.get("OC_ALLOCATOR_STATE",
+                               "~/.local/state/opencode-companion/allocator")).expanduser()
+
+
+def _when(value):
+    if value is None:
+        return "time unknown"
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return value
+    return datetime.fromtimestamp(value).astimezone().strftime("%a %d %b %H:%M %Z")
+
+
+def _words(value):
+    return str(value).replace("_", " ")
+
+
+def _number(value):
+    return "?" if value is None else f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _figure(value, *, date=False):
+    """A missing evidence label is unknown, never silently measured."""
+    if not isinstance(value, dict):
+        value = {"value": value, "label": "unmeasured"}
+    mark = {"measured": "", "prior": "~", "unmeasured": "?"}.get(value.get("label"), "?")
+    raw = value.get("value")
+    return mark + (_when(raw) if date and raw is not None else _number(raw))
+
+
+def _rows(value):
+    if not value:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _key(row):
+    return str(row.get("key") or row.get("program") or "")
+
+
+def _program_index(programs):
+    rows = programs.get("programs", []) if isinstance(programs, dict) else programs
+    if isinstance(rows, dict):
+        return rows
+    return {_key(row): row for row in rows or []}
+
+
+def _name(key, index):
+    row = index.get(str(key), {})
+    return row.get("words") or row.get("title") or str(key) or "program not named"
+
+
+def _seat_text(seat):
+    text = seat.get("agent") or seat.get("seat") or "seat not recorded"
+    if seat.get("lines") is not None:
+        text += f" ×{seat['lines']}"
+    return text
+
+
+def _cast_matches(seat, cast):
+    return any((seat.get("agent") and seat.get("agent") == item.get("agent")) or
+               (seat.get("seat") and seat.get("seat") == item.get("seat")) for item in cast)
+
+
+def _seats(row, compiled):
+    """Only differences from the cast; role-local selections keep their names."""
+    cast = compiled.get("cast", row.get("cast", []))
+    differences = []
+    for role_local, selections in ((False, row.get("seats") or {}),
+                                    (True, row.get("role_seats") or {})):
+        for name, chosen in selections.items():
+            ladder = (compiled.get("role_overrides", {}) if role_local else
+                      compiled.get("ladders", {})).get(name, {})
+            roles = [name] if role_local else ladder.get("roles", [])
+            own_cast = [s for s in cast if (s.get("role") or s.get("seat_role")) in roles]
+            if not own_cast and ladder.get("strict"):
+                own_cast = ladder.get("seats", [])
+            changed = [s for s in _rows(chosen) if not _cast_matches(s, own_cast)]
+            if changed:
+                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s) for s in changed))
+    if not differences:
+        return "as written" if cast or compiled.get("ladders") else "cast comparison unavailable"
+    return "; ".join(differences) + ("" if cast else " (cast comparison unavailable)")
+
+
+def _finish(row):
+    finish = row.get("finish") or {}
+    if not finish:
+        return "? not priced"
+    label = finish.get("label", "unmeasured")
+    return " – ".join(_figure({"value": finish.get(k), "label": label}, date=True)
+                      for k in ("median", "p90"))
+
+
+def _mode(allocation, state, index):
+    if state.get("frozen") or allocation.get("mode") == "frozen":
+        return "frozen"
+    mode = state.get("mode", allocation.get("mode", "dry_run"))
+    if mode == "acting":
+        on = state.get("acting_on", [])
+        if on in ("all", "*") or state.get("acting_all") or on == ["*"]:
+            return "acting on all"
+        return "acting on " + (", ".join(_name(k, index) for k in on) if on else
+                                "no programs; all programs stay dry run")
+    return "dry run"
+
+
+def _pool_lines(report):
+    from allocator_status import render_status
+    # Keep line A's POOLS section byte-for-byte, but not its old headline or burn.
+    lines = render_status(report).splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("POOLS"))
+    end = next(i for i, line in enumerate(lines) if line.startswith("PROGRAM BURN"))
+    return lines[start:end]
+
+
+def _recorded_pools(allocation):
+    lines = ["POOLS · used · lands if nothing changes · next reset · basis · state"]
+    for pool in allocation.get("pools") or []:
+        lands = pool.get("lands")
+        landing = " – ".join(_number(v) for v in lands) + "%" if lands else "? not recorded"
+        text = (f"{pool.get('account', 'account not recorded')} · {_number(pool.get('used'))}"
+                f" · {landing} · {_when(pool.get('next_reset'))}"
+                f" · {pool.get('basis', 'basis not recorded')} · {_words(pool.get('state', 'unknown'))}")
+        if pool.get("binding"):
+            text += f" · binding {pool['binding']}"
+        if pool.get("reserve_per_day") is not None:
+            text += f" · your {_number(pool['reserve_per_day'])} points a day held back"
+        if pool.get("expiring"):
+            text += f" · {pool['expiring']}"
+        lines.append(text)
+    if len(lines) == 1:
+        lines.append("Pool readings not recorded in this look; status reads the current meters.")
+    return lines
+
+
+def _text(item):
+    if isinstance(item, str):
+        return item
+    return item.get("text") or item.get("what") or item.get("detail") or json.dumps(item, ensure_ascii=False)
+
+
+def _dry_paragraph(allocation):
+    paragraph = allocation.get("dry_run_paragraph") or allocation.get("dry_run")
+    if isinstance(paragraph, str):
+        return " ".join(paragraph.split())
+    for note in allocation.get("notes") or []:
+        if isinstance(note, str) and note.lower().startswith("dry run"):
+            return " ".join(note.split())
+    changes = []
+    for row in allocation.get("programs") or []:
+        for change in row.get("changes") or []:
+            changes.append(f"{row.get('words') or _key(row)}: {_text(change)} because "
+                           f"{row.get('why') or 'the look did not record a reason'}")
+    return ("In this dry run, nothing was sent. It would change " + "; ".join(changes) + "."
+            if changes else "In this dry run, nothing was sent. The look records no changes to send.")
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@render,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Renders the recorded allocation in Dan's words with every program waiting reason due boundary mode and dry-run paragraph; reuses the unchanged pools section when supplied.,
+# ]
+def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
+    """Render §6.7.2 without I/O, hidden rows or a new decision."""
+    index = _program_index(programs)
+    index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
+    look = allocation.get("look")
+    age = max(0, pools["as_of"] - look) if pools and look is not None else 0
+    headline = allocation.get("headline") or "the look did not record a headline"
+    lines = [f"ALLOCATOR · {_when(look)} · {headline}" +
+             (f" · last look {_number(age / 60)} min ago" if age > 1800 else "")]
+    change = allocation.get("next_change") or {}
+    lines.append(f"Next change expected: {_when(change.get('at'))}, {change.get('what', 'not recorded')}"
+                 f" · why: {change.get('why', 'not recorded')}")
+    lines.extend(_pool_lines(pools) if pools is not None else _recorded_pools(allocation))
+    lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
+    compiled_index = _program_index(programs)
+    for row in allocation.get("programs") or []:
+        key = _key(row)
+        compiled = compiled_index.get(key, {})
+        pace = row.get("pace_hours")
+        pace_text = ("pace not recorded" if pace is None else "on pace" if pace == 0 else
+                     f"{_number(abs(pace))} h {'ahead' if pace > 0 else 'behind'}")
+        audits = row.get("audit_level")
+        audit_text = f" · audit {audits}" if audits else ""
+        if row.get("final_audit"):
+            audit_text += " and final"
+        state_text = _words(row.get("state", "state not recorded"))
+        lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
+                     f" · {row.get('care', compiled.get('care', 'care not recorded'))}"
+                     f" · {row.get('lines', '?')} lines · {_seats(row, compiled)}{audit_text}"
+                     f" · {pace_text} · finishes {_finish(row)} · {state_text}")
+        choices = row.get("to_change_it") or []
+        consequence = "; ".join(_text(c) for c in choices) or "options not recorded"
+        if row.get("options_at") is not None and row["options_at"] != look:
+            consequence += f" (options from {_when(row['options_at'])})"
+        reason = row.get("why") or "reason not recorded"
+        if row.get("break_even"):
+            reason += f"; {row['break_even']}"
+        lines.append(f"  why: {reason} · to change it: {consequence}")
+    if not allocation.get("programs"):
+        lines.append("Program choices not recorded in this look.")
+    lines.append("WAITING" + ("" if allocation.get("waiting") else " · none"))
+    for wait in allocation.get("waiting") or []:
+        lines.append(f"{_name(_key(wait), index)} waits until {_when(wait.get('until'))}"
+                     f" for {wait.get('for') or _words(wait.get('reason', 'reason not recorded'))}"
+                     f" · {_words(wait.get('reason', 'reason not recorded'))}")
+    lines.append("DUE NEXT" + ("" if allocation.get("due_next") else " · none"))
+    for due in allocation.get("due_next") or []:
+        delivery = due.get("delivery_state") or (due.get("receipt") or {}).get("delivery_state")
+        pending = ("sent, not yet confirmed" if delivery not in ("delivered", "acknowledged") else
+                   "sent; boundary not yet applied")
+        if not due.get("sent"):
+            pending = "not sent"
+        lines.append(f"{_name(_key(due), index)} · {due.get('change', 'change not recorded')}"
+                     f" · {due.get('at', 'boundary not recorded')} · {pending}"
+                     + (f" at {_when(due['sent'])}" if due.get("sent") else ""))
+    lines.append("NEEDS YOU" + ("" if allocation.get("needs_you") else " · nothing"))
+    lines.extend(_text(item) for item in allocation.get("needs_you") or [])
+    changes = allocation.get("last_changes") or state.get("last_changes") or []
+    lines.append("LAST CHANGES" + ("" if changes else " · none recorded"))
+    for item in changes:
+        if isinstance(item, str):
+            lines.append(item)
+        else:
+            lines.append(f"{_when(item.get('at') or item.get('time'))} · {_name(_key(item), index)}"
+                         f" · {_text(item)} · undo: oc.sh allocator undo {_key(item)}")
+    for note in [*(allocation.get("notes") or []), *((pools or {}).get("notes") or [])]:
+        if isinstance(note, str) and note.lower().startswith("dry run"):
+            continue
+        lines.append(f"Note: {_text(note)}")
+    for note in programs.get("unresolved", []) if isinstance(programs, dict) else []:
+        lines.append(f"Note: {_text(note)}")
+    mode = _mode(allocation, state, index)
+    lines.append(f"MODE · {mode}")
+    if mode == "dry run":
+        lines.append(_dry_paragraph(allocation))
+    return "\n".join(lines) + "\n"
+
+
+def _read_json(path, notes):
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError) as error:
+        notes.append(f"{Path(path).name} unavailable: {error}")
+        return {}
+
+
+def _latest(directory):
+    notes = []
+    state = _read_json(directory / "state.json", notes)
+    record = {}
+    path = None
+    if state.get("last_allocation"):
+        path = directory / state["last_allocation"]
+        record = _read_json(path, notes)
+    allocation = record.get("allocation", record)
+    return state, record, allocation, path, notes
+
+
+def _compiled(record, directory, notes):
+    compiled = record.get("compiled_programs") or record.get("programs")
+    if isinstance(compiled, dict) and compiled.get("schema") == "allocator-programs/1":
+        return compiled
+    statements = _read_json(directory / "statements.json", notes)
+    if not statements:
+        notes.append("Program cast and ladder markings unavailable: no saved compiled programs or statements.")
+        return {}
+    try:
+        from oc_allocator_compile import compile_programs
+    except ImportError:
+        notes.append("Program cast and ladder markings not built yet (G2).")
+        return {}
+    from oc_allocator import AGENTS_DIR
+    return compile_programs(statements, {}, str(AGENTS_DIR))
+
+
+def _atomic_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+        temporary.replace(path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def _invoke(arguments):
+    from allocator_actuation import _invoke as invoke
+    return invoke(arguments)
+
+
+def _print_receipt(result):
+    text = result.get("stdout", "").strip() or result.get("stderr", "").strip() or result.get("error")
+    if text:
+        print(text)
+    return result.get("exit_code") if result.get("exit_code") is not None else 2
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@status,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads fresh line A pools and the latest recorded look writes only the one local cockpit atomically and delegates explicit publication to the statements launcher.,
+# ]
+def status(args):
+    """The latest decision with current pools, even before any look exists."""
+    from allocator_status import _read_status_inputs, build_status
+    from oc_allocator import _ledger_settings
+    inputs, notes = _read_status_inputs(args)
+    pools = build_status(inputs["usage"], inputs["running"], now=args.now,
+                         ledger_settings=_ledger_settings(), agents_dir=args.agents_dir, notes=notes)
+    directory = _directory()
+    state, record, allocation, _, gaps = _latest(directory)
+    if allocation:
+        programs = _compiled(record, directory, gaps)
+        view = copy.deepcopy(allocation)
+        view["notes"] = list(view.get("notes") or []) + gaps
+        text = render(view, state, programs, pools=pools)
+    else:
+        text = (f"ALLOCATOR · {_when(pools['as_of'])} · no recorded look\n" +
+                "\n".join(_pool_lines(pools)) + "\n" +
+                "\n".join(f"Note: {note}" for note in [*pools.get("notes", []), *gaps]) +
+                "\nno look has run yet: oc.sh allocator run\n")
+    output = Path(args.out).expanduser() if args.out else directory
+    _atomic_text(output / "cockpit.txt", text)
+    if args.json:
+        print(json.dumps({"pools": pools, "allocation": allocation or None, "state": state or None},
+                         ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(text)
+    if args.publish:
+        try:
+            statements = importlib.import_module("oc_allocator_statements")
+        except ImportError:
+            statements = None
+        if statements is None or not hasattr(statements, "publish"):
+            print("publish: not built yet (G2)", file=sys.stderr)
+            return 2
+        return _print_receipt(_invoke(["allocator_statements", "publish", "--file",
+                                      str((output / "cockpit.txt").resolve())]))
+    return 0
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Parses cockpit-only verbs for the allocator dispatcher with lazy gate imports and no Workflowy client in the fast path.,
+# ]
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator", description=__doc__)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    show = verbs.add_parser("status", help="the latest decision, every pool and what changes next")
+    from oc_allocator import _read_options
+    _read_options(show)
+    show.add_argument("--now", type=float, help="snapshot epoch time for fixtures")
+    show.add_argument("--out", help="directory for the one cockpit.txt")
+    show.add_argument("--json", action="store_true", help="existing pools, allocation and state schemas")
+    show.add_argument("--publish", action="store_true", help="publish through allocator_statements")
+    show.set_defaults(handler=status)
+    args = parser.parse_args(argv)
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
