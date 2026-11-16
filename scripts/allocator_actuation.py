@@ -193,10 +193,10 @@ def _steer_receipt(result, record) -> dict:
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Sends one formatted allocator message through the registry-resolved steer command; preserves exact receipts and never resends.,
+#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
-    """Send once, with no session id or authority impersonation supplied here.
+    """Send once as Seat allocator with --allocator, never with a borrowed session identity.
 
     sent_at is the UTC command-submission time when a receipt confirms acceptance;
     started_at and finished_at bound the actual send. The textual steer command
@@ -207,7 +207,7 @@ def send_steer(program, decision, *, test=False, record=True) -> dict:
     """
     handle, _ = _program(program)
     message = format_steer(program, {**decision, "test": test})
-    result = _invoke(["steer", handle, "--asks", "--file", "-"] + (["--record"] if record else []), message)
+    result = _invoke(["steer", handle, "--allocator", "--asks", "--file", "-"] + (["--record"] if record else []), message)
     result.update(_steer_receipt(result, record))
     result.update(program=handle, message=message, test=test,
                   sent_at=result["started_at"] if result["delivery_state"] in

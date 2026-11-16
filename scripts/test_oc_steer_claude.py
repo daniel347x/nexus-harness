@@ -83,6 +83,31 @@ def conductor(env) -> tuple[str, dict]:
 MESSAGE = f"Dan rules: {STEER_TEXT} (relayed by Manager-Session-183)"
 
 
+@pytest.mark.parametrize("mid_turn", [False, True])
+@pytest.mark.parametrize("caller_kind", ["unknown", "conductor", "manager"])
+def test_allocator_claude_delivery_keeps_its_label_and_stamp(steer_env, monkeypatch, mid_turn, caller_kind):
+    eid, rec = conductor(steer_env)
+    who = {"kind": caller_kind, "conversation": None if caller_kind == "unknown" else "cc-caller",
+           "label": "Conductor -003 of [ap:PROG01]", "program": PROG}
+    monkeypatch.setattr(oc_steer, "identify", lambda: who)
+    monkeypatch.setattr(oc_steer, "manager_session_and_source", lambda *_: pytest.fail("no Manager stamp needed"))
+    monkeypatch.setattr(oc_claude, "host_send_stamps", lambda *_: True)
+    stamps = []
+    owner = "steer" if mid_turn else "deliver"
+    original = getattr(oc_claude, owner)
+    def capture(*args, **kwargs):
+        stamps.append(kwargs.pop("stamp"))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(oc_claude, owner, capture)
+    rec.update(primary_turn_open=mid_turn, native_session_state="running" if mid_turn else "idle")
+    code, out = steer(steer_env, allocator=True, rules=False, asks=True, session=None, record=True)
+    message = f"Seat allocator writes: {STEER_TEXT} (from Seat allocator, not Dan)"
+    assert code == 0, out
+    assert (steer_env.host.steered if mid_turn else steer_env.host.sent) == [message]
+    assert stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
+    assert steer_env.recorded[0][0][3:5] == (eid, message)
+
+
 # ------------------------------------------------------------------------------------ the gate (pure)
 
 def test_the_gate_mirrors_the_hosts_send_gate():

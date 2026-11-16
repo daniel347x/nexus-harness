@@ -109,6 +109,15 @@ class Kinds(unittest.TestCase):
         self.assertEqual(worker["turns"][1]["kind"], "unknown")
         self.assertEqual(worker["warnings"]["unknown_kind"], 1)
 
+    def test_allocator_wording_is_never_human_in_a_manager_conversation(self):
+        message = "Seat allocator writes: carry on (from Seat allocator, not Dan)"
+        recs = [user(0, "hello", "a"), assistant(1, "m1", stop="end_turn"),
+                user(5, message, "b"), queued(6, message, "q", "c")]
+        facts = self.facts(recs, record={"role": "Manager"})
+        self.assertEqual([(r["kind"], r["sender"], r["sender_kind"]) for r in facts["turns"][1:]],
+                         [("steer", "Seat allocator", "allocator")] * 2)
+        self.assertEqual(facts["warnings"], {})
+
     def test_stamps_win_over_wording_and_receipt_facts_over_wording(self):
         recs = [user(0, "Conductor -003 of [ap:ABCDEF] writes: go", "a"), assistant(1, "m1", stop="end_turn"),
                 user(5, "Dan rules: no", "b"), assistant(6, "m2", stop="end_turn"),

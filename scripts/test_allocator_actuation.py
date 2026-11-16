@@ -117,7 +117,7 @@ def test_send_uses_stdin_one_launcher_call_and_the_test_marker_first(monkeypatch
     result = a.send_steer(PROGRAM, d, test=test, record=record)
     assert len(calls) == 1
     command, kwargs = calls[0]
-    assert command == ["bash", "scripts/oc.sh", "steer", PROGRAM, "--asks", "--file", "-"] + (
+    assert command == ["bash", "scripts/oc.sh", "steer", PROGRAM, "--allocator", "--asks", "--file", "-"] + (
         ["--record"] if record else [])
     assert kwargs["cwd"] == str(Path(a.__file__).resolve().parents[1])
     assert kwargs["timeout"] > 120
@@ -202,7 +202,7 @@ def test_record_failure_never_changes_a_known_delivery_or_resends(monkeypatch, q
 
 def test_record_handle_and_exact_labelled_message_are_returned(monkeypatch):
     a = module()
-    body = "worker on [ap:TL8SF1] writes: TEST: no action needed\nAllocator line\n(from worker on [ap:TL8SF1], not Dan)"
+    body = "Seat allocator writes: TEST: no action needed\nAllocator line\n\n(from Seat allocator, not Dan)"
     footer = (f"✅ delivered: Claude received message {MID} (mid-turn)\n"
               "📨 recorded under 📁 Working notes abcdef12 of [ap:MDQ6N8] as #prog-steer--expand → [ap:RECORD]")
     stub(monkeypatch, a, transcript(footer, body=body))

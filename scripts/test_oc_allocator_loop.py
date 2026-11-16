@@ -297,7 +297,8 @@ def test_modes_no_external_actions_outside_grant(fixture, tmp_path, monkeypatch,
                         {"exit_code": 0, "stdout": "", "stderr": "", "error": None})
     record, saved, cockpit = run_fixture(fixture, tmp_path, state=state)
     assert len(calls) == expected
-    assert all(c[0][0] == "steer" and "--writes" in c[0] and "--record" in c[0] for c in calls)
+    assert all(c[0][0] == "steer" and "--allocator" in c[0] and "--writes" in c[0] and "--record" in c[0]
+               for c in calls)
     assert len({a["key"] for a in record["actions"]}) == len(record["actions"])
     assert read_json(tmp_path / "state.json")["mode"] == mode
     if mode == "dry_run" or frozen:
@@ -414,6 +415,27 @@ def test_undo_pins_six_hours_and_modes_print_one_line(fixture, tmp_path, capsys,
         assert len(capsys.readouterr().out.strip().splitlines()) == 1
     saved = read_json(tmp_path / "state.json")
     assert saved["programs"]["[ap:EXAMPLE]"]["pinned_until"] == fixture["now"] + 6 * 3600
+
+
+def test_allocator_undo_sends_with_its_own_identity(fixture, tmp_path, monkeypatch):
+    state = seeded(fixture, running=True)
+    state.update(mode="acting", acting_on=["*"], last_allocation="looks/example.json")
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved["role_seats"] = {}
+    saved["previous_allocation"] = {"lines": 2, "seats": {}, "role_seats": {}, "audit_level": "standard"}
+    p, _ = problem(fixture, state)
+    row = {**loop.row_template(p["programs"][0]), **loop.allocation_fields(saved), "state": "running"}
+    loop.atomic_json(tmp_path / "looks/example.json", {"allocation": {"programs": [row]}, "problem": p})
+    loop.atomic_json(tmp_path / "state.json", state)
+    monkeypatch.setattr(loop.time, "time", lambda: fixture["now"])
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append((args, text)) or
+                        {"exit_code": 0, "stdout": "", "stderr": "", "error": None})
+    assert loop.main(["undo", "[ap:EXAMPLE]"]) == 0
+    assert len(calls) == 1
+    assert calls[0][0] == ["steer", "[ap:EXAMPLE]", "--allocator", "--writes", "--file", "-", "--record"]
+    assert loop.parse_steer(calls[0][1])["verb"] == "run"
+    assert loop.parse_steer(calls[0][1])["lines"] == 2
 
 
 def test_timer_temporary_units_and_stubbed_systemctl(tmp_path, monkeypatch):

@@ -1582,10 +1582,10 @@ def latest_record(directory, state):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The locked look transaction records exact inputs and proposed actions before the sole sender then renders once and atomically writes state last; crash recovery never resends.,
+#   comment=The locked look records exact inputs and proposed actions before the sole sender using --allocator for its own voice then renders once and atomically writes state last; crash recovery never resends.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Locked caller owns the transaction. crash is a test-only fault hook."""
+    """Locked caller owns the transaction; steers speak as Seat allocator. crash is a test-only fault hook."""
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     for p in programs["programs"]:
         if not p.get("program"):
@@ -1700,7 +1700,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             row["changes"].append({"what": "the dwell holds this line", "applies_at": "next launch"})
             continue
         after = delivered_fields(row, p)
-        args = ["steer", change["program"], "--writes", "--file", "-", "--record"]
+        args = ["steer", change["program"], "--allocator", "--writes", "--file", "-", "--record"]
         ident = semantic_action("steer", p["key"], {"allocation": after, "verb": change["verb"]}, args)
         if ident == previous_ids.get(p["key"]):
             row["changes"].append({"what": "sent, not yet confirmed; never resent", "applies_at": "next launch"})
@@ -1996,9 +1996,10 @@ def timer(action):
 #   id=oc-allocator-loop@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies act freeze go and six-hour undo under the state lock without confirmation; undo uses the same journal and steer path as a look.,
+#   comment=Applies act freeze go and six-hour undo under the state lock without confirmation; undo uses the same journal and --allocator steer voice as a look.,
 # ]
 def main(argv=None):
+    """Mode commands and journaled undo; every undo steer speaks as Seat allocator."""
     parser = argparse.ArgumentParser(prog="oc.sh allocator")
     verbs = parser.add_subparsers(dest="verb", required=True)
     act = verbs.add_parser("act", help="act on these queue roots or words, or all")
@@ -2051,7 +2052,7 @@ def main(argv=None):
                                 "why": "Dan undoes the last change and pins the previous allocation for six hours"}
                     change = change_for(restored, {**p, "current": allocation_fields(saved)}, now)
                     if change:
-                        args_out = ["steer", key, "--writes", "--file", "-", "--record"]
+                        args_out = ["steer", key, "--allocator", "--writes", "--file", "-", "--record"]
                         action = {"id": digest({"undo": key, "at": now}), "kind": "steer", "key": key,
                                   "words": row["words"], "at": now, "after": previous, "before": allocation_fields(row),
                                   "arguments": args_out, "text": compose_steer(change), "wait": None, "attempted": True}

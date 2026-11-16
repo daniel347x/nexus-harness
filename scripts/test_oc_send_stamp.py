@@ -104,6 +104,17 @@ def test_sender_of_a_caller_identity():
     assert oc_stamp.sender_of(None) == ("terminal", "unknown")
 
 
+@pytest.mark.parametrize("caller", [None, {"kind": "unknown"}, {"conversation": "cc-c", "kind": "conductor"},
+                                     {"conversation": "ses_m", "kind": "manager"}])
+def test_allocator_stamp_never_uses_the_calling_session(caller, monkeypatch, capsys):
+    monkeypatch.setattr(oc_steer, "identify", lambda: pytest.fail("allocator needs no session lookup"))
+    message = "Seat allocator writes: carry on (from Seat allocator, not Dan)"
+    stamp = oc_steer.steer_stamp(message, caller)
+    assert stamp == {"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}
+    assert oc_stamp.read_send_stamp(stamp)["warnings"] == []
+    assert capsys.readouterr().out == ""
+
+
 def test_a_follow_up_is_stamped_with_its_leg_socket_and_row(monkeypatch, capsys):
     monkeypatch.setattr(oc_seat, "stamp_sender", lambda: ("cc-cond", "conductor"))
     monkeypatch.setattr(oc_seat, "follow_up_leg", lambda sid: 3)

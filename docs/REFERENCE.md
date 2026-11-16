@@ -17,6 +17,11 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 | `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
 | `chrome-extension/` | Home for the Chrome extension for the OpenCode web view (README only so far). |
 
+Allocator steers use `oc.sh steer "[ap:ROOT]" --allocator --writes --file F`: the fixed label is
+`Seat allocator writes: ‹text› (from Seat allocator, not Dan)`, regardless of the calling session.
+There is no reply route, and `--allocator --rules` is refused. Its send stamp names sender `allocator`
+and sender kind `allocator`; calls without `--allocator` keep their existing labels.
+
 ## How it runs
 
 - **OpenCode runs as its own background service in WSL:** 127.0.0.1:4096, managed with `opencode service …`,

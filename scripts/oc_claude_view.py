@@ -38,7 +38,7 @@ BACKGROUND_REASONS = ("background task", "wake-up turn is due")
 STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')
 # The current oc_steer sender vocabulary, moved from History without relabelling stored turns.
 STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
-                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+) (?:writes|asks|rules)"
+                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator) (?:writes|asks|rules)"
                         r"(?:, under \[ap:[A-Z0-9]+\])?|Dan (?:writes|asks|rules)): ")
 
 _records: dict[str, dict] = {}   # the newest inventory's host records by id, for messages() and phase notes

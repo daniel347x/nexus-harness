@@ -209,7 +209,7 @@ KINDS: tuple[str, ...] = (
 )
 SENDER_KINDS: tuple[str, ...] = (
     "manager", "conductor", "worker", "lead seat", "helper", "fork", "session", "unknown",
-    "host", "script", "human", "runtime",
+    "host", "script", "human", "runtime", "allocator",
 )
 ROW_BY = ("default", "role", "override")
 
