@@ -3,16 +3,22 @@
 // The Help modal's content (help.js renders it; the ❓ Help button on the desktop header and the /m top row opens it).
 // Data only, top to bottom as the modal shows it:
 //   glance   the organizing table, always at the top: {title, sub, columns, rows: [{section, kind, sub, cells}], whyTitle, why}.
+//            A tab may carry a `glance` of its own, in the same shape: it shows in place of this one while that tab is open.
 //   tabs[0]  the three kinds: {id, title, columns, sections}. `columns` names the three cells every entry answers when
 //            closed. A section is {id, title, sub, lead?, cards?, items, aside?}; an item is one of
 //              {group, sub?, cat?}                  a heading inside the section
 //              {note}                               a plain line, not expandable
 //              {table: {columns, rows}} · {text: [...]} · {list: [[name, text] ...]}
-//              an entry: {id, cat, name, toc?, cmd?, tag?, small?, in, lives, back, brief?, run?, fields?, fine?}
-//            An entry's `brief` is [{title, lines}] (why, the trade-off), `run` the command lines ("# " starts a remark),
-//            `fields` [[label, text] ...], `fine` the fine print. `cat` picks its colour (help.css); `toc` is a shorter
-//            name for the table of contents.
-//   tabs[1]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
+//              {code: [...]}                        a worked example, one line a string, shown as written ("# " a remark)
+//              an entry: {id, cat, name, toc?, cmd?, tag?, small?, in, lives, back, brief?, run?, runLabel?, fields?, fine?}
+//            An entry's `brief` is [{title, lines}] (why, the trade-off), `run` the command lines ("# " starts a remark;
+//            `runLabel` names the block when it is an example and not a command), `fields` [[label, text] ...], `fine` the
+//            fine print. `cat` picks its colour (help.css); `toc` is a shorter name for the table of contents.
+//   tabs[1]  the Seat allocator: a second tab of sections, the same shape, with its own `glance` and its own three
+//            `columns` (you say · what it changes · how long it stands). Section and entry ids are unique across tabs
+//            (its own start `al-`): managerHelp.show(id) finds the tab by the section's id.
+//   tabs[2]  the Glossary: {id, title, intro?, glossary: [{title, terms: [{term, also?, text}]}]}.
+// `code` and `run` lines are shown raw: no `code`, **bold** or [[term]] markup inside them.
 // Lists of lines are paragraphs, a line starting "- " a bullet. Text takes `code`, **bold**, *italic* and [[term]] (or
 // [[term|shown]]): a Glossary term, defined on hover or tap; tests/help-modal.html fails a [[term]] the Glossary lacks.
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
@@ -23,7 +29,9 @@ window.opcHelpContent = {
     + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live; '
     + 'again that evening, the boom\'s two modes, `-v --no-summary` and `ask`, against `oc_view*.py` and `oc_ask.py` as built; '
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
-    + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`.',
+    + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
+    + 'the same day · the *Seat allocator* tab, written before the allocator is built: against its design ([ap:ZWZOY2]), your rulings and the build\'s plan, not against code. '
+    + 'Whatever the build has not locked is marked provisional there.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -989,6 +997,1274 @@ window.opcHelpContent = {
       },
     ],
   }, {
+    id: 'allocator',
+    title: 'Seat allocator',
+    columns: ['You say', 'What it changes', 'How long it stands'],
+    glance: {
+      title: 'At a glance',
+      sub: 'four deciders, one rule each',
+      columns: ['Who decides', 'What', 'When', 'Its one rule'],
+      rows: [
+        {section: 'al-state', kind: 'You', sub: 'words and orderings, two numbers', cells: [
+          'What is permitted: for each role, the seats you allow, in three [[seat tier|tiers]], and the [[audit ladder]]. How much each program matters: its [[class]] and its place in [[the queue]]. How careful it must be: its [[care]] word, and lists where you care.',
+          'Once, on a prefilled page (about 45 minutes). At each launch (about 30 seconds). Whenever you correct it, in one sentence.',
+          '**Your words bind.** A seat you did not list never runs. A list is a limit, not a preference. *Strict* means the cast exactly as written. Nothing changes a word of yours but you.',
+        ]},
+        {section: 'al-layers', kind: 'The rule loop', sub: 'a script, every 15 minutes', cells: [
+          'Each program\'s pace: one [[line]] more, or one fewer. Whose turn it is to wait. When the next queued program starts.',
+          'Every 15 minutes, on what the meters measured.',
+          '**Measured spend only, one step at a time.** A forecast alone never pauses anything, and nothing running is ever killed.',
+        ]},
+        {section: 'al-layers', kind: 'The plan', sub: 'a solver, when something changes', cells: [
+          'Who runs now, on how many lines, at which audit level, on which seat and [[pool]]. Who waits for which reset.',
+          'At a launch, an end, a reset, a changed word of yours. Otherwise every six hours.',
+          '**A limit is never traded, and only the first stretch is acted on.** The rest of the week is a forecast, solved again at the next event.',
+        ]},
+        {section: 'al-agent', kind: 'The allocator agent', sub: 'a frontier model, at decision moments only', cells: [
+          'Which of three to five genuinely different plans to run, when two of your own values pull against each other.',
+          'Only at a [[decision moment]]: a launch, a wave boundary, a pool about to expire, an exception, the daily review.',
+          '**It picks among priced plans and never invents one.** The pick is recorded, and the rule loop holds it until the next decision moment.',
+        ]},
+      ],
+      whyTitle: 'Why it is built this way',
+      why: [
+        '**What it optimizes, in one sentence:** the most finished work, counted for more the sooner it is done, the higher its program stands in your queue, and the better you like the seat it ran on. No limit is ever traded for any of that.',
+        '**Why there are no weights:** the one trade nobody can weigh, a better seat against time, is stated in hours of waiting. An ordinary program waits up to about 23 hours for its preferred seat; a critical one about 4. Those are numbers you can check, and change.',
+        '**Why it stays calm:** only four things can pause a program (a pool\'s hard cap, its turn in the queue, its own cap, your halt), and each says when it ends. A freeze is always one word away.',
+      ],
+    },
+    sections: [
+      {
+        id: 'al-state',
+        title: 'What you state',
+        sub: 'once, and per program',
+        lead: [
+          '**You state orderings and words, and two numbers. That is the whole input.** No weights, no ratings on dozens of seats, no forecasts. The allocator derives every number it needs from these, and shows each one back to you as hours of waiting.',
+          'Each row below is one thing you say: what it changes, and how long it stands. The formats shown are **provisional** until the build locks them (see *From your words to the solver*).',
+        ],
+        cards: [
+          {cat: 'al-once', title: 'Once: about 45 minutes, on a page the Manager prefills', lines: [
+            'The [[seat ladder|seat ladders]], the [[audit ladder]] and your two numbers. You correct a draft made from today\'s cast; you never start from a blank page. Afterwards: about five minutes when a model or a subscription arrives.',
+          ]},
+          {cat: 'al-program', title: 'Per program: about 30 seconds, at launch', lines: [
+            'A [[class]], a [[care]] word and a place in [[the queue]]. The Manager proposes all three; you nod, or change a word. Exceptions only where you care. A day with no launch asks nothing of you.',
+          ]},
+        ],
+        items: [
+          {group: 'Once', sub: 'the setup page, *Seat ladders*', cat: 'al-once'},
+          {
+            id: 'al-ladders', cat: 'al-once', name: '🪜 Seat ladders', tag: 'for each role, the seats you allow, in three tiers',
+            in: 'For each role, which seats may fill it, each placed in **preferred**, **acceptable** or **last resort**, in your order. A seat is a model at a thinking level.',
+            lives: 'Which seats can ever appear in that role, and how long a program waits for a better one. **A seat you do not list never runs.**',
+            back: 'Until you move a seat. A change applies to every program from the next look.',
+            brief: [
+              {title: 'What a ladder is', lines: [
+                'One ladder for each block of roles: implementers, authors, findings, deciding, the Conductor, support, helpers. On each, you drag the seats you would allow into three tiers. The Manager drafts all of them from today\'s cast; you correct the draft.',
+                'A seat is written `model@level`, with no route: `gpt-6.1-sol@xhigh`. The allocator picks the [[pool]] itself (DeepSeek on Go, or on OpenRouter) by room and price.',
+              ]},
+              {title: 'What a tier means', lines: [
+                'A tier is not a score. It says **how long a program will wait for something better**, and the wait depends on the program\'s [[class]]: an ordinary program takes an *acceptable* seat only when its *preferred* one is more than about 23 hours away, and a *last resort* only after three days. The table at the foot of this page gives every case.',
+                'Inside a tier, your order breaks ties: the seat listed first is taken first.',
+              ]},
+              {title: 'Three rules above every ladder', lines: [
+                'They are never traded, whatever a ladder or a program says:',
+                '- **No model made in China in a company-facing program,** even if you listed it.',
+                '- **Deciding roles on Claude,** unless a ladder lists another model for them.',
+                '- **The implementer and the adjudicator on different model families.**',
+              ]},
+            ],
+            runLabel: 'How it is written',
+            run: [
+              '# one ladder of the page; an illustration, yours to correct',
+              'seat_ladders:',
+              '  implementers:              # implementer, prose worker',
+              '    preferred:   [gpt-6.1-sol@max, gpt-6.1-sol@xhigh]',
+              '    acceptable:  [gpt-6.1-sol@high, glm-5.3@max, kimi-k3.1@max]',
+              '    last_resort: [grok-4.7@high, deepseek-v4.1-flash@max]',
+            ],
+            fields: [
+              ['Where it lives', 'One page, *Seat ladders*, with a block a script reads. Its home is not decided yet (**provisional**).'],
+              ['Moving a seat', 'Say it ("move Kimi to last resort for implementers"), or edit the page. It takes effect at the next look, and only at a seat\'s next launch: nothing running is touched.'],
+              ['An unlisted seat', 'Never used, by any program, at any care. When one would have helped, the [[cockpit]] names it under *Needs you*, with what it would have saved.'],
+              ['A standing ruling of yours', 'For implementers, Grok is never placed above GLM. GLM (plain or Pro, not its fast variant) is acceptable.'],
+              ['Your 1 to 10 ratings', 'Still accepted, as a second spelling: 1 to 3 is preferred, 4 to 6 acceptable, 7 to 9 last resort, 10 never.'],
+            ],
+            fine: [
+              '- The roles in each block, as the design has them (the build is still deciding between seven blocks and six: **provisional**): *implementers* are the implementer and the prose worker; *authors* the spec author, the prompt author and the planner; *findings* every finder of defects; *deciding* the adjudicator and every verdict; then the *Conductor*, *support* and *helpers*.',
+              '- The cast a program was seeded with stays where it is, in its [[StageConfiguration]]. That cast is what *strict* means.',
+              '- How much one role\'s seat matters to the outcome ships with the system and is not asked of you: a Conductor, an implementer and the checkers count fully; a helper barely.',
+              '- A fast variant is a seat of its own: `gpt-6.1-sol-fast@xhigh` is not `gpt-6.1-sol@xhigh`. Matched hour by hour, Sol Fast streams about 1.3 times ordinary Sol.',
+              '- A DeepSeek Conductor may be listed as a last resort; the design recommends one trial program first, on a program that is not company-facing.',
+              '- The seats and levels in the examples only make them concrete. The page is yours to correct, and the exact spelling of each model in a seat is the build\'s to lock (**provisional**).',
+            ],
+          },
+          {
+            id: 'al-audits', cat: 'al-once', name: '🔎 Audit ladder', tag: 'thorough · standard · light',
+            in: 'How much auditing you prefer, as an order: **thorough**, then **standard**, then **light**.',
+            lives: 'How deep any program\'s audits may go. A level is chosen like a seat: the best one the program\'s care admits and its room allows.',
+            back: 'Until you change the order. A running program changes level only at a wave boundary.',
+            brief: [
+              {title: 'The three levels', lines: [
+                '- **Thorough:** findings and adjudication after every piece; up to two repair-and-recheck rounds.',
+                '- **Standard:** one audit after every piece; one repair round.',
+                '- **Light:** one audit of the whole wave, at its end; one repair round.',
+                '- **A final audit of the whole wave** can be added on top of any level, even after one or two pieces.',
+              ]},
+              {title: 'What a level costs, from your own ledger', lines: [
+                'A five-piece wave on two lines, against *thorough*:',
+                '- **Light:** 0.89 of the clock, 0.80 of the tokens; about 22% of pieces left with a defect.',
+                '- **Standard:** 0.86 of the clock, 0.84 of the tokens; about 20%.',
+                '- **Thorough:** the measure; about 9%.',
+                '- **Thorough, plus a final audit:** 1.09 of the clock, 1.07 of the tokens; about 5%.',
+                'Clock and tokens rest on measured prices: an implementation leg about $7.75 and an hour and a half, a dual audit about $8, and one audited piece in three drawing a repair chain. The defect figures rest on labelled assumptions: they order the levels, they do not count defects.',
+              ]},
+              {title: 'Maker and checker multiply', lines: [
+                'A last-resort implementer under thorough audits leaves fewer defects (about 13.5%) than a first-choice implementer under standard ones (about 20%). So "implementers may be DeepSeek, GLM or GPT, but the auditors must be Astra and Fable" is a sound thing to say, and the allocator prices it.',
+              ]},
+            ],
+            runLabel: 'How it is written',
+            run: [
+              'audit_levels:',
+              '  preferred:   thorough',
+              '  acceptable:  standard',
+              '  last_resort: light',
+            ],
+            fields: [
+              ['For one program', 'Name a level in its [[policy|`policy:` block]] (`audit_level: standard`), or leave it to the allocator. It picks a lighter level only where the program\'s care for its audits admits one.'],
+              ['Who else may propose one', 'The program\'s [[sidecar]], with a plan, where the shape of the work argues for it. Width (how many lines) and audit level are separate choices: more lines never has to mean thinner audits.'],
+              ['When it changes', 'Only at a wave boundary, never in the middle of a wave.'],
+            ],
+            fine: [
+              '- **Provisional:** the build is still fitting these three levels to a finer set of sub-ladders taken from another design (the depth of each audit, the final audit, how far repairs go). The three words stand; their sub-settings are not locked.',
+              '- Light is barely cheaper than standard, and on pieces that build on each other it is slightly dearer, because a late-found defect has been built upon.',
+              '- The repair rate is learned per program and per implementer seat as audits land. The fleet\'s one in three is only where it starts.',
+            ],
+          },
+          {
+            id: 'al-two-numbers', cat: 'al-once', name: '🔢 Your two numbers', tag: 'the only numbers asked of you',
+            in: 'Your **Claude reserve**: 10 points a day, already given. And a **cash line**: $20 a day on OpenRouter.',
+            lives: 'The reserve is held back from every program before any share is cut. The cash line is all the cash pool may spend in a day.',
+            back: 'Until you change them.',
+            brief: [
+              {title: 'The Claude reserve', lines: [
+                'About 10 Claude points a day are kept for your own work: your Managers, their forks and quick workers, your own conversations. It is counted once across the three logins, never three times, and it shows on the cockpit\'s Claude line.',
+                'A quick program is a program: it runs on its own share, not on your reserve.',
+              ]},
+              {title: 'The cash line', lines: [
+                'OpenRouter is a prepaid balance, not a weekly allowance, so it is never filled to 85%. It follows your dollars a day. Other wallets (Claude\'s extra usage, Kimi\'s wallet) are off.',
+              ]},
+            ],
+            fields: [
+              ['Two more, only if you want them', 'A **cap** on one program ("5% of a week"): at the cap it pauses and asks you. And a **share** other than its class\'s: one of ¼, ⅓, ½, 1.'],
+              ['Every other number', 'Derived, measured or defaulted, and listed with its meaning under *Every derived number*. None is asked of you.'],
+            ],
+            fine: [
+              '- What your own work really spends is tracked against the 10 points, so the figure can be corrected from evidence.',
+              '- "5%" in a cap means 5% of each named allowance, never of a sum of unlike units.',
+            ],
+          },
+          {group: 'Per program', sub: 'the `policy:` block in the program\'s root, proposed by the Manager at launch', cat: 'al-program'},
+          {
+            id: 'al-class', cat: 'al-program', name: '🏷️ Class', tag: 'critical · important · ordinary · background',
+            in: 'One word for how much the program matters now: **critical**, **important**, **ordinary** or **background**.',
+            lives: 'Two things at once. Its **pace**: its [[share]] of each pool\'s line (1, ½, ⅓, ¼). And its **[[patience]]**: how long it waits for a better seat (12 hours, 36 hours, 3 days, 7 days).',
+            back: 'Until you change the word. The next solve prices the change.',
+            brief: [
+              {title: 'Why one word does both', lines: [
+                'Urgency is one thing: an urgent program should run faster *and* stop waiting sooner. So the class sets both, and there is no separate urgency setting to keep in step with it.',
+              ]},
+              {title: 'What you can predict from it', lines: [
+                '- **How fast it may run.** A critical program may use a pool\'s whole [[line]]; a background one a quarter of it.',
+                '- **How soon it stops waiting for a preferred seat.** For an acceptable seat: after 4 hours (critical), 12 (important), 23 (ordinary), 54 (background).',
+                '- **How much a fast seat is worth to it.** Later work counts for less, and for less the more urgent the program. So a fast seat is worth most to a critical program, with no extra setting.',
+              ]},
+              {title: 'A share is a ceiling, not a reservation', lines: [
+                'A share caps what a program may spend. It does not hold room empty for it. The next queued program starts whenever a pool is unfilled, and the lowest in the queue waits only when the pool has really run ahead.',
+                'Why: replayed on three weeks of your real usage, shares held as reservations landed the pools at 67 to 74%, because a program rarely uses its whole share. As ceilings they landed at 85 to 86%.',
+              ]},
+            ],
+            runLabel: 'How it is written',
+            run: [
+              'policy:',
+              '  class: ordinary        # critical | important | ordinary | background',
+            ],
+            fields: [
+              ['The four classes', 'Critical: the whole line, patience 12 hours. Important: half, 36 hours. Ordinary: a third, 3 days. Background: a quarter, 7 days.'],
+              ['No class stated', '*Ordinary*, with care *strict*: today\'s behaviour. The Manager proposes the words at launch.'],
+              ['Above its share', 'Only when room would otherwise expire and nothing queued may use it: then running programs are raised above their shares, in queue order, and you are told.'],
+            ],
+            fine: [
+              '- The share is of each pool\'s *moving* line: the pace that lands that pool at 85% by its own reset, recomputed at every look. It is never a fixed weekly amount.',
+              '- The patience figures are defaults, yours to tune (see *Every derived number*).',
+              '- A share you mark *hard* is never exceeded, even for room that would otherwise expire.',
+              '- A program\'s first burst at launch, which cannot be split, is shown as an *advance* against its pace and repaid from its share. It is not a breach of the share (**provisional**).',
+            ],
+          },
+          {
+            id: 'al-care', cat: 'al-program', name: '🛡️ Care', tag: 'strict · careful · flexible · open: your importance of avoiding risk',
+            in: 'One word for how far down each ladder the allocator may go: **strict**, **careful**, **flexible** or **open**.',
+            lives: 'Exactly which seats can appear in this program. *Strict*: the cast as written. *Careful*: preferred seats only. *Flexible*: acceptable seats too. *Open*: last resorts too.',
+            back: 'Until you change the word. An exception changes it for one block, one role or one piece.',
+            brief: [
+              {title: 'What it is', lines: [
+                'Your importance of avoiding risk, as a word. It weighs nothing: it **admits or excludes** seats. A seat outside the program\'s care does not exist for that program. Inside what it admits, the [[seat tier|tier]] and the [[class]] decide how long the program waits for a better seat.',
+              ]},
+              {title: 'Strict means the cast exactly as written', lines: [
+                'The cast the program was seeded with, in its [[StageConfiguration]], seat for seat. The allocator then chooses its lines, its waits and its start: never a seat.',
+              ]},
+              {title: 'What you can predict from it', lines: [
+                '- Under *careful*, a program whose preferred seats are all on one spent pool **waits** for that pool, and the cockpit says until when: *with care flexible it would start now on GLM*.',
+                '- Under *flexible* or *open*, it takes the lesser seat once the better one is too far away for its class.',
+                '- Risk that cannot be avoided goes to the programs and blocks you marked most open, lowest in the queue first.',
+              ]},
+            ],
+            runLabel: 'How it is written',
+            run: [
+              'policy:',
+              '  class: ordinary',
+              '  care: flexible         # strict | careful | flexible | open   (or 1 to 10)',
+            ],
+            fields: [
+              ['As a number', 'Your importance of avoiding risk from 1 to 10 is still accepted: 10 is strict, 8 careful, 5 flexible, 2 open. The rule is the same one: a seat may be used when its rating plus the importance is at most 11. The numbers keep all ten steps; the words are the everyday spelling.'],
+              ['Which setting wins', 'The narrowest: a piece\'s flag, then a role\'s exception, then its block\'s, then the program\'s care.'],
+              ['No care stated', '*Strict*.'],
+            ],
+            fine: [
+              '- **Provisional:** the key that carries the care word in the `policy:` block is not locked (`profile` is already taken there, by quick programs).',
+              '- Care changes what is admitted. It never loosens a limit, a list or one of the three rules above every ladder.',
+            ],
+          },
+          {
+            id: 'al-queue', cat: 'al-program', name: '📋 Place in the queue', tag: 'your order; nothing else reorders it',
+            in: 'Where the program stands in your one ordered list: "after daemon fixes".',
+            lives: 'Who starts first when room appears, who wins a contested pool, and who waits first when a pool has run ahead of its line.',
+            back: 'Until you move it. The allocator never reorders the queue.',
+            brief: [
+              {title: 'What the order does', lines: [
+                '- **Starts.** When a pool has had room unfilled for two looks and a queued program fits, the highest one that fits starts: one start per pool per look.',
+                '- **A contested pool.** Work counts for a little less with each place down the queue (0.9 per place), so the higher program gets the seat both want.',
+                '- **Waits.** When a pool\'s measured spend has run three hours ahead of its line, the lowest program on that pool starts nothing new there until the pool is back on its line.',
+                '- **Extras.** When room would expire and nothing queued may use it, running programs go above their shares, in queue order.',
+              ]},
+              {title: 'Nothing is must-run', lines: [
+                'No plan is tied to one program. A program that ends, waits or is halted frees its room, and the queue fills it.',
+              ]},
+            ],
+            runLabel: 'How you say it',
+            run: [
+              '# to the Manager, who writes the program\'s words and its place',
+              'Queue the archiving restart: ordinary, careful, after daemon fixes.',
+            ],
+            fields: [
+              ['Where it lives', 'The queue page: every program, running or waiting, in your order, with its two words. Its format and its home are not decided yet (**provisional**).'],
+              ['Kept ready to launch', 'On your word, the Manager keeps each queued program launch-ready, so a start at 3 AM needs nothing from you.'],
+              ['A program launched with no place', 'The Manager proposes one at launch.'],
+            ],
+            fine: [
+              '- Full programs and quick programs stand in the same queue.',
+              '- A higher place is not a bigger share: the class sets the pace, the place sets the turn.',
+            ],
+          },
+          {
+            id: 'al-lists', cat: 'al-program', name: '📝 Exceptions and permitted lists', toc: '📝 Exceptions and lists', tag: 'only where you care: a block, a role, a piece',
+            in: '"Implementers DeepSeek, GLM or GPT; auditors Astra and Fable." Or a care word for one block, an audit level, a piece marked sensitive.',
+            lives: '**A list binds.** For that role or block, only the listed seats can run, whatever the ladder or the program\'s care says. The rest of the program is untouched.',
+            back: 'Until you remove it. It belongs to this program only.',
+            brief: [
+              {title: 'How a list binds', lines: [
+                '- **It is a limit, not a preference.** No shortage buys a seat that is not on it. If none of its seats has room, that block waits, and the cockpit says until when and which word would end the wait.',
+                '- **It binds at every care,** *open* included.',
+                '- **The three rules still stand above it.** A Chinese-made model on a list still never runs in a company-facing program.',
+              ]},
+              {title: 'Four things you can say', lines: [
+                '- **A care word for one block:** "audits: strict". The auditors keep the cast as written while the implementers stay flexible.',
+                '- **A list for one role or block:** exactly these seats; or one seat added; or one seat never.',
+                '- **An audit level:** "standard for this program".',
+                '- **Sensitive pieces:** "U07 is sensitive". Those pieces run on first-choice seats with thorough audits, whatever the program\'s care. The sidecar may flag them too.',
+              ]},
+              {title: '"Or" is not "and"', lines: [
+                '"Astra **or** Fable" is one seat, chosen from two. "Astra **and** Fable" is two passes: findings on one, adjudication on the other. The form asks which you mean, so that a dual audit is never quietly turned into one reviewer.',
+              ]},
+            ],
+            runLabel: 'How it is written',
+            run: [
+              '# your own example, written out; a provisional shape',
+              'policy:',
+              '  class: ordinary',
+              '  care: flexible',
+              '  exceptions:',
+              '    implementers: {only: [deepseek-v4.1-flash@max, glm-5.3@max, gpt-6.1-sol@max]}',
+              '    findings:     {only: [gpt-6-astra@max]}          # Astra finds',
+              '    deciding:     {only: [claude-fable-5-2@max]}     # and Fable decides',
+              '    audit_level: standard',
+              '    sensitive: [U07]         # these pieces run strict, whatever the program\'s care',
+              '  bucket: {cap: "5% of a week"}                     # optional',
+            ],
+            fields: [
+              ['The design\'s own spellings', '`audits: {care: strict}` narrows one block. `implementers: {add: [deepseek-v4.1-flash@max], never: [glm-5.3@max]}` admits one seat and removes another. The keyword for "exactly these", and the form for "or" against "and", are the build\'s to lock (**provisional**).'],
+              ['One program, or every program', 'An exception changes this program only. To change every program, move the seat on its ladder (see *Overriding and correcting*).'],
+              ['A list with nothing available', 'The block waits; nothing else is substituted. The cockpit names the list as the reason.'],
+            ],
+            fine: [
+              '- The levels in the example only make it concrete.',
+              '- A pin (*Overriding and correcting*) is the same thing made by one sentence: it writes a strict care for one block.',
+            ],
+          },
+          {group: 'What the words mean together', sub: 'the one table to keep in mind: every figure is hours of waiting', cat: 'al-program'},
+          {table: {
+            columns: ['Class', 'Its share of each pool\'s line', 'Its patience', 'Takes an acceptable seat when the preferred one is more than … away', 'Takes a last resort when the preferred one is more than … away'],
+            rows: [
+              ['**Critical**', 'The whole line', '12 hours', '4 hours', '12 hours'],
+              ['**Important**', 'Half', '36 hours', '12 hours', '36 hours'],
+              ['**Ordinary**', 'A third', '3 days', '23 hours', '3 days'],
+              ['**Background**', 'A quarter', '7 days', '54 hours', '7 days'],
+            ],
+          }},
+          {note: '**How to read it.** An ordinary program whose preferred seat frees in 18 hours waits for it; if it frees in four days, the program takes the acceptable seat now. A critical program takes the acceptable seat in both cases. The care word decides whether the lesser seat exists for the program at all: under *careful* there is no acceptable seat to take, so it waits. These are the only judgment numbers in the allocator, and you can change them (see *Every derived number*).'},
+          {note: '**Your 1 to 10 numbers still work, as a second spelling.** A seat rated 1 to 3 is preferred, 4 to 6 acceptable, 7 to 9 last resort, 10 never. An importance of 10 is strict, 8 careful, 5 flexible, 2 open. One rule joins them: a seat may be used when its rating plus the program\'s importance is at most 11. So Sol at max (your 1) is preferred, Sol at high (your 4) acceptable, a DeepSeek implementer (your 7) a last resort.'},
+        ],
+      },
+      {
+        id: 'al-correct',
+        title: 'Overriding and correcting',
+        sub: 'one sentence to the Manager, or one command',
+        lead: [
+          '**A correction is one sentence, and it edits your standing words, so the same choice is not made again.** Say it to the Manager, or run the command. Lightest first: freeze, undo, pin or hold, change a word, move a seat.',
+          'None of them kills anything: a correction takes effect at a seat\'s next launch, and legs already running land. Two more sentences change nothing at all and only answer: *why*, and *what if*.',
+        ],
+        items: [
+          {note: '**Provisional.** The sentences and what each does are the design\'s, and settled. The command names keep the design\'s for now: the build has built `oc.sh allocator status` first, and its contract decides the rest.'},
+          {group: 'Stop it, or step back', sub: 'the lightest corrections', cat: 'al-correct'},
+          {
+            id: 'al-freeze', cat: 'al-correct', name: '❄️ Freeze', cmd: 'oc.sh allocator freeze',
+            in: '"Freeze."',
+            lives: 'The allocator goes on looking and says what it would do, and changes nothing: no start, no throttle, no seat change, no pause.',
+            back: 'Until you say go.',
+            brief: [
+              {title: 'What it is for', lines: [
+                'The one word that is always available. If the allocator looks wrong, freeze first and ask afterwards. It is the safety line of the [[gentle start]].',
+              ]},
+              {title: 'What still runs', lines: [
+                'Your programs carry on exactly as they are: the allocation in force stands, and nothing running is touched. Only the allocator\'s own changes stop. The cockpit keeps updating, and shows what it would have done.',
+              ]},
+            ],
+            run: [
+              '# say to the Manager',
+              'Freeze the allocator.',
+              '# or',
+              'oc.sh allocator freeze',
+            ],
+            fields: [
+              ['Lifting it', '"Go." The next look acts again.'],
+              ['Against a halt', 'A freeze stops the allocator, not your programs. A halt stops one program (below).'],
+            ],
+          },
+          {
+            id: 'al-undo', cat: 'al-correct', name: '↩️ Undo', cmd: 'oc.sh allocator undo',
+            in: '"Undo the last change."',
+            lives: 'The previous allocation is restored for that program.',
+            back: 'Six hours: the restored choice is pinned that long. Then the allocator may choose again.',
+            brief: [
+              {title: 'What it is for', lines: [
+                'One step back, without having to say what you want instead. The cockpit\'s *Last changes* line lists what can be undone, newest first.',
+              ]},
+            ],
+            fields: [
+              ['If the choice comes back', 'After six hours the allocator may make the same choice again. To rule it out for good, pin the block or change a word.'],
+            ],
+          },
+          {group: 'Hold one thing still', sub: 'for one program', cat: 'al-correct'},
+          {
+            id: 'al-pin', cat: 'al-correct', name: '📌 Pin', cmd: 'oc.sh allocator pin',
+            in: '"Pin Conversation view\'s implementers to Sol."',
+            lives: 'That program gets a strict care for that block: its implementers keep the cast as written. The allocator still chooses its lines.',
+            back: 'Until you remove the pin.',
+            brief: [
+              {title: 'What it writes', lines: [
+                'An exception in the program\'s own [[policy|`policy:` block]]: `implementers: {care: strict}`. So a pin is not a hidden override. It is one of your words, visible on the program\'s row, and the allocator plans around it.',
+              ]},
+              {title: 'What it costs', lines: [
+                'The cockpit says so before and after: *to change it: pin implementers to Sol (1 line)*. A pinned block waits for its own seats; it is never given a substitute.',
+              ]},
+            ],
+            fields: [
+              ['Removing it', '"Unpin Conversation view\'s implementers."'],
+            ],
+          },
+          {
+            id: 'al-hold', cat: 'al-correct', name: '✋ Hold', cmd: 'oc.sh allocator hold',
+            in: '"Hold Sample Swarm at two lines."',
+            lives: 'A hold on its lines: the rule loop neither raises nor lowers them.',
+            back: 'Until you lift it.',
+            brief: [
+              {title: 'What it is for', lines: [
+                'When you want a program\'s width left alone. Its seats and its turn in the queue stay the allocator\'s.',
+              ]},
+            ],
+            fields: [
+              ['Lifting it', '"Lift the hold on Sample Swarm."'],
+            ],
+          },
+          {
+            id: 'al-halt', cat: 'al-correct', name: '⏸️ Halt and resume', tag: 'yours alone to lift',
+            in: '"Halt daemon fixes." Later: "Resume daemon fixes."',
+            lives: 'The program quiesces: its Conductor starts nothing new, and what is running lands. Its room goes to the queue.',
+            back: 'Until you resume it. The allocator never resumes a halt of yours.',
+            brief: [
+              {title: 'Your halt, and the allocator\'s pauses', lines: [
+                'The allocator may itself start, throttle, pause, resume and queue programs: that is what lets you walk away. Its own pauses end by themselves, each at a stated time or condition (see *What can pause a program*). A halt of yours is different: only you end it.',
+              ]},
+            ],
+            fields: [
+              ['Its credit', 'Kept. A halted or paused program resumes where it stood: stopping never resets its share or its cap.'],
+            ],
+          },
+          {group: 'Change your words', sub: 'for one program, or for every program', cat: 'al-correct'},
+          {
+            id: 'al-word', cat: 'al-correct', name: '✏️ Change a word',
+            in: '"Start archiving now, on whatever is acceptable." Or: "Make daemon fixes important."',
+            lives: 'The program\'s own words: its care becomes *flexible*; its class becomes *important*.',
+            back: 'Until you change the word again.',
+            brief: [
+              {title: 'Why this is the usual correction', lines: [
+                'Every *why* line in the cockpit names the word of yours behind the choice, and what that word would have to be for the choice to change: *with care flexible it would start now on GLM*. So the correction is usually that one word.',
+              ]},
+            ],
+            fields: [
+              ['What it touches', 'One program\'s `policy:` block. No other program changes.'],
+              ['When it lands', 'A changed word asks for a solve at once. The result is acted on at the next launch of each seat it moves.'],
+            ],
+          },
+          {
+            id: 'al-never', cat: 'al-correct', name: '🚫 Never', cmd: 'oc.sh allocator never',
+            in: '"Never GLM for audits."',
+            lives: 'GLM leaves the findings ladder.',
+            back: 'For every program, until you list it again.',
+            brief: [
+              {title: 'What it is for', lines: [
+                'A seat you do not want in a role at all. It edits the [[seat ladder]], so it holds for every program, present and future.',
+              ]},
+            ],
+            fields: [
+              ['For one program only', 'Use an exception instead: `findings: {never: [glm-5.3@max]}` in that program\'s `policy:` block.'],
+            ],
+          },
+          {
+            id: 'al-move', cat: 'al-correct', name: '🪜 Move a seat',
+            in: '"Move Kimi to last resort for implementers."',
+            lives: 'The seat changes tier on its ladder, or its place inside the tier.',
+            back: 'For every program, until you move it again.',
+            brief: [
+              {title: 'What it changes in behaviour', lines: [
+                'A seat moved from *acceptable* to *last resort* is used much later: by an ordinary program after three days instead of 23 hours, and only by programs whose care is *open*.',
+              ]},
+            ],
+            fields: [
+              ['The heaviest correction', 'It changes every program at once. For one program, an exception or a pin is lighter.'],
+            ],
+          },
+          {group: 'Ask, and change nothing', sub: 'two questions', cat: 'al-ask'},
+          {
+            id: 'al-why', cat: 'al-ask', name: '❔ Why', cmd: 'oc.sh allocator why',
+            in: '"Why did daemon fixes wait?"',
+            lives: 'Nothing. The answer cites the rule, the reading and the time: which word of yours caused the choice, and what would change it.',
+            back: 'Nothing stands: it is a read.',
+            brief: [
+              {title: 'What an answer looks like', lines: [
+                '*Daemon fixes: its turn to wait. Claude ran 3.4 hours ahead of its line at 14:30 (measured). It is the lowest program in your queue on Claude. It resumes when Claude is back on its line, about 17:00.*',
+              ]},
+            ],
+            run: [
+              'oc.sh allocator why "[ap:PROG]"',
+            ],
+            fields: [
+              ['Where else it is', 'The same sentence is the *why* line under the program\'s row in the cockpit.'],
+            ],
+          },
+          {
+            id: 'al-what-if', cat: 'al-ask', name: '🔀 What if', cmd: 'oc.sh allocator what-if',
+            in: '"What if archiving were important?" Or a grid: lines 1, 2 or 4; audits light, standard or thorough.',
+            lives: 'Nothing. Each variation comes back as one priced row, from the same [[evaluator]] the solver uses.',
+            back: 'Nothing stands. A row becomes real only when you say so.',
+            brief: [
+              {title: 'A sweep', lines: [
+                'A what-if is a small grid of plans for one program: one row, a handful, or a hundred. A hundred take about a second to price. The sidecar\'s low, medium and high plans are simply three rows of the same table.',
+              ]},
+              {title: 'What comes back, a row a plan', lines: [
+                '- when it finishes (a middle estimate, and a late one);',
+                '- each pool\'s spend, as a share of its week\'s room;',
+                '- accepted work a day; repairs expected; defects left (an estimate);',
+                '- whether it fits now, and if not, which limit refuses it and until when;',
+                '- a mark when no other row beats it on finish, room and defects at once.',
+                'Every figure is labelled [[measured]], prior or unmeasured.',
+              ]},
+              {title: 'Using a row', lines: [
+                '"Use that one" changes this program. Saving it as a standing word of yours is a separate act: a what-if never rewrites a ladder by itself.',
+              ]},
+            ],
+            run: [
+              '# a sentence to the Manager, or:',
+              'oc.sh allocator what-if "[ap:PROG]" --vary lines=1,2,4 audits=light,standard,thorough',
+            ],
+            fields: [
+              ['Three ways in', 'You or the Manager, in a sentence or a `--vary` line. The sidecar, by writing its plans. The allocator agent at a decision moment, from a closed menu of five things to vary: lines, audit level, care, class, one named seat on or off.'],
+              ['The same numbers as the solver', 'A plan you priced by hand and the plan the solver chose are compared on the same [[price tag|price tags]].'],
+            ],
+            fine: [
+              '- **Provisional:** the design calls the pricing command `allocator price`, and lists `what-if` among the cockpit\'s commands. The build decides the verbs and the `--vary` grammar.',
+            ],
+          },
+          {note: '**One program, or every program.** Pin, hold, halt and a changed word touch one program. *Never* and *move a seat* edit a ladder, so they touch every program. Freeze touches the allocator itself.'},
+        ],
+      },
+      {
+        id: 'al-cockpit',
+        title: 'The cockpit',
+        sub: 'what you see after each look',
+        lead: [
+          '**One screen, rewritten at every look: a headline, the pools, the programs, who waits, and what needs you.** It answers four questions at a glance: must I do anything, what is running, what is waiting and until when, what changes next and why.',
+          '`oc.sh allocator status` prints it. The first cockpit is text; a pane in the Manager App comes later.',
+        ],
+        items: [
+          {group: 'A sample screen', sub: 'an illustration: the figures are made up, the lines are the design\'s'},
+          {code: [
+            'ALLOCATOR · Mon 16 Nov 15:45 · 4 running, 2 waiting · nothing needs you',
+            'Next change: 21:18, chatgpt:personal resets → Unified archiving starts on Sol',
+            'Due next:    Docs sweep +1 line on DeepSeek, at its next launch',
+            '',
+            'POOLS                 used     lands, if nothing changes   resets       state',
+            'Claude (3 logins)     21·3·0   83–86%                      work 16:00   on line · your 10 a day held back',
+            'ChatGPT (2 accounts)  6·0      84–87%                      Sun 06:32    on line',
+            'Kimi                  12       61%                         9 Dec        free · five-hour window at 1%',
+            'GLM                   4        48%                         Sun 23:24    free',
+            'Grok                  1        9%                          Sun 13:53    free · about 60 points expire Sunday: no open program has work for them',
+            'Go (DeepSeek)         2%       31%                         10 Dec       free · estimated: Go has no meter',
+            '',
+            'PROGRAMS              class · care          lines  seats                     pace        finishes',
+            'Sample Swarm          important · strict    3      as written                on pace     Thu – Sat',
+            '   why: strict keeps the cast as written. It holds 3 of the 5 lines its report offers: its share is half of ChatGPT\'s line.',
+            'Conversation view     ordinary · flexible   2      1 Sol xhigh, 1 GLM max    3 h ahead   Wed – Fri',
+            '   why: its third of ChatGPT\'s line carries one line; GLM is acceptable and free. Would go back to Sol if ChatGPT had 6 points more by Wednesday.',
+            '   to change it: pin implementers to Sol (1 line), or care open (+1 line on Grok).',
+            'Boom tool mode        ordinary · flexible   1      as written                on pace     Tue',
+            'Docs sweep (quick)    background · open     1      Conductor on DeepSeek     on pace     tonight',
+            '   why: open admits last-resort seats; the Conductor moved to Go to leave Claude room for Sample Swarm\'s prompt authors.',
+            '',
+            'WAITING',
+            'Unified archiving     ordinary · careful    waits 5.5 h for chatgpt:personal\'s reset (21:18)',
+            '   why: careful admits preferred seats only, and they are all on ChatGPT. With care flexible it would start now on GLM.',
+            'Daemon fixes          ordinary · flexible   its turn: Claude ran 3.4 h ahead of its line at 14:30; resumes when Claude is back on its line (about 17:00)',
+            '',
+            'NEEDS YOU             nothing.     Would help: listing Grok for helpers keeps about 60 Grok points from expiring Sunday.',
+            'LAST CHANGES          15:30 Docs sweep\'s Conductor → DeepSeek · 14:30 Daemon fixes waits · 09:12 Conversation view +1 line on GLM   (undo)',
+          ]},
+          {group: 'Line by line', sub: 'what each part tells you, what stands behind it, and what to say'},
+          {table: {
+            columns: ['Part', 'What it tells you', 'What stands behind it', 'To change it'],
+            rows: [
+              ['**The headline**', 'How many programs run and wait, and whether anything needs you. When it says *nothing needs you*, you can stop reading.', 'The look just made.', 'Nothing to change.'],
+              ['**Next change, and why**', 'The next change to expect, with its time and its cause: *21:18, chatgpt:personal resets → Unified archiving starts on Sol*. So a change never arrives as a surprise.', 'The plan across every pool\'s resets: it already knows who is waiting for which reset.', 'Change the word that makes it wait (here, its care).'],
+              ['**Due next**', 'The changes already decided, which land at the next boundary: a seat\'s next launch, a wave\'s end.', 'Nothing is ever killed, so a decided change waits for its boundary.', 'Undo, or freeze, before it lands.'],
+              ['**Pools**', 'One row a subscription: used; where it lands if nothing changes, as a range; its next reset; its state in a word (*free*, *on line*, *tight*). When room will expire, how much, and why nothing may use it.', 'The meters. An estimated or stale meter is marked.', 'Queue more work; widen a care word; list a seat.'],
+              ['**Every window**', 'A pool\'s row names the window that binds, if one does: *five-hour window at 1%*. `oc.sh allocator pools` lists every [[window]] of every pool: weekly, monthly, five-hour, a model\'s own allowance, a cash day.', 'Each real limit is its own window, in its own unit. They are never added together.', 'Nothing to change.'],
+              ['**A program\'s row**', 'Its class and care, the lines it is allowed, any seat that differs from its cast, its pace (hours ahead or behind), its finish dates.', 'Its `policy:` block and your ladders.', 'Change a word; pin; hold.'],
+              ['**why …**', 'The word of yours that caused the choice, and the break-even that would change it: *would go back to Sol if ChatGPT had 6 points more by Wednesday*.', 'The plan\'s own arithmetic, said in your terms.', 'It names the word.'],
+              ['**to change it …**', 'The smallest change of yours that would alter the choice, with its effect: *pin implementers to Sol (1 line), or care open (+1 line on Grok)*.', 'A sweep the allocator runs by itself: each of the program\'s words moved one step.', 'Say the sentence.'],
+              ['**Waiting**', 'Who waits, for what, and **until when**. Every wait carries an end time or an end condition.', 'One of the four things that can pause a program, or a wait for a preferred seat inside the program\'s patience.', 'Often one word: *with care flexible it would start now*.'],
+              ['**Needs you**', 'Short by design: a cap reached; room about to expire with nothing queued that may use it; a seat missing from a ladder that would have helped, with what it would have saved.', 'Only what a word of yours could change.', 'Answer it, or leave it: nothing stops for it but a capped program.'],
+              ['**Last changes**', 'What the allocator did, newest first, each with an undo.', 'Its own record.', 'Undo.'],
+            ],
+          }},
+          {group: 'The labels on a figure', sub: 'how far to trust it'},
+          {text: [
+            '- **Measured:** from your own ledger, for this role, model and thinking level.',
+            '- **Prior:** a fleet figure standing in until this program or this seat has history of its own (the one-in-three repair rate, for instance).',
+            '- **Unmeasured:** a fallback for a seat that has never run in this role: the same model in another role, else its list price. The cockpit marks it.',
+            '- **Estimated,** on a pool: its meter could not be read, or it has none (Go). The last reading is carried forward and our own calls are added. Nothing is paused for it.',
+          ]},
+          {note: '**Every line can be answered with one sentence.** The sentences, with how long each one stands, are under *Overriding and correcting*. What can stop a program, and what never does, is under *What can pause a program*.'},
+          {note: '**Provisional.** The wording of each line is the design\'s sample; the build owns the cockpit and may word a line differently. What will not change: every choice names the word of yours behind it, every wait names its end, and the next change is announced before it lands.'},
+        ],
+      },
+      {
+        id: 'al-pause',
+        title: 'What can pause a program',
+        sub: 'four things, each with its end stated',
+        lead: [
+          '**Only four things can pause a program, and each says when it ends. A forecast alone never does.**',
+          'A pause means the program starts nothing new, on one pool or at all. **Nothing running is ever killed:** legs in flight land, and every change takes effect at a seat\'s next launch.',
+        ],
+        items: [
+          {table: {
+            columns: ['What pauses it', 'When it fires', 'What stops', 'How it ends', 'What you see'],
+            rows: [
+              ['**1 · A pool\'s hard cap**', 'What is already committed on that pool would pass 95%: what is used, the legs in flight and the next stretch (both taken high, at their 90th percentile), and your reserve up to the reset.', 'No new leg starts on that pool, for the lowest program in the queue first.', 'At that pool\'s reset, or as soon as room appears.', '*hard cap on ChatGPT until Sun 06:32*'],
+              ['**2 · Its turn in the queue**', 'A pool\'s **measured** spend has run more than three hours of its line ahead. Never a forecast.', 'The lowest program in your queue on that pool starts nothing new there.', 'When the pool is back on its line.', '*its turn: Claude ran 3.4 h ahead of its line at 14:30; resumes about 17:00*'],
+              ['**3 · Its own cap**', 'The cap you gave that program is reached.', 'That program.', 'When you answer: raise the cap, or let it end.', 'A line under *Needs you*.'],
+              ['**4 · Your halt**', 'You said halt.', 'That program quiesces.', 'When you resume it. The allocator never does.', '*halted by you*'],
+            ],
+          }},
+          {note: '**A window nearly full counts with the first.** Any [[window]] of a pool at 90% (a five-hour window, say) holds new launches on that pool until the window rolls. It is the same cause as the hard cap, a pool\'s limit, and it names its end the same way.'},
+          {note: '**A wait for a better seat is not one of the four.** A program may wait for a seat it prefers when that seat\'s pool frees within the program\'s [[patience]]. That is the plan\'s choice inside your own words, it always carries its end (*waits 5.5 h for chatgpt:personal\'s reset*), and one word of yours ends it sooner (*with care flexible it would start now*).'},
+          {group: 'What never pauses a program', sub: 'each has cost a real run, or would have'},
+          {text: [
+            '- **A forecast.** The first version of the waiting rule acted when the *forecast* ran ahead of the line. Replayed on your real weeks, it made 58 to 90 programs wait in a week. Acting only on measured spend: about 8. So the rule is absolute.',
+            '- **A stale or missing sidecar report.** The allocation in force stands, and the program is priced at the lines it has.',
+            '- **A meter that cannot be read.** The last reading is carried forward and marked *estimated*.',
+            '- **A seat with no measured rate.** It is priced from a fallback and marked *unmeasured*.',
+            '- **No answer from the solver.** The last allocation stands, and the rule loop carries on.',
+          ]},
+          {group: 'Small steps', sub: 'why it does not lurch'},
+          {text: [
+            '- **Lines move one at a time,** and only after a program\'s [[credit]] has drifted four hours of pace since its last change.',
+            '- **One program starts per pool per look,** and only after the room has stood unfilled for two looks.',
+            '- **A seat choice stands at least six hours,** unless a hard cap forces a change.',
+            '- **Measured calm.** Replayed on three weeks of your real usage, with every program on its own share: a program\'s lines changed about once a week, and about one program a day waited its turn.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-start',
+        title: 'The gentle start',
+        sub: 'in place of a week in shadow',
+        lead: [
+          '**There is no week in shadow. The allocator starts gently, on your word at each step, and a freeze is always one word away.**',
+          'Your ruling: build it, then use it. You watch it; if it looks wrong after an hour, you stop it.',
+        ],
+        items: [
+          {table: {
+            columns: ['Step', 'What the allocator does', 'What you do', 'What moves it on'],
+            rows: [
+              ['**1 · The first live look is a dry run**', 'It makes one look on the live fleet, shows the cockpit and one plain paragraph of what it would do, and acts on nothing.', 'Glance at it. Does it read right?', 'Your go.'],
+              ['**2 · It acts on one or two programs**', 'Only the programs you name (or the Manager proposes: none that is company-facing). Every other program is shown, not touched.', 'Watch those rows and their *why* lines for a few hours.', 'Your word, after a few hours that read right.'],
+              ['**3 · It widens**', 'It acts on the rest of the fleet.', 'Read the headline. Correct by sentence.', 'Nothing: this is normal running.'],
+              ['**4 · A freeze is always one word away**', 'At any step, on "freeze", it goes on saying what it would do and changes nothing.', 'Freeze first, ask *why* afterwards, undo if needed.', '"Go."'],
+            ],
+          }},
+          {group: 'What to check at the dry run', sub: 'a minute, on the first screen'},
+          {text: [
+            '- **Every pool you own is there, with every window:** Kimi\'s five hours, Go\'s week, Claude\'s own allowance for Fable.',
+            '- **Your reserve shows on the Claude line,** once, not three times.',
+            '- **Each program carries the class and the care you gave it,** and stands where you put it in the queue.',
+            '- **Every waiting program states its end.**',
+            '- **The next change is one you would expect.**',
+          ]},
+          {group: 'What you are testing first', sub: 'the rule loop before the solver'},
+          {text: [
+            'The build lands the [[rule loop]] first and the plan\'s solver behind it. Until the solver is plugged in, seats are filled down your ladders in order, holding for a preferred seat within the class\'s patience, and the cockpit\'s *next change* line is simpler. Everything on this page holds for both.',
+            'Going live is your word, on the day the rule loop first runs. No daily digest stands in the way.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-week',
+        title: 'A week, walked through',
+        sub: 'what using it is like',
+        lead: [
+          '**One made-up week on the sample fleet, to show who decides what.** The last column is the point: almost everything is done by a script, on your words. The allocator agent acts twice. You speak a handful of times, a sentence each.',
+        ],
+        items: [
+          {table: {
+            columns: ['When', 'What happens', 'What you see', 'Who decided'],
+            rows: [
+              ['**Before the week**', 'You correct the prefilled *Seat ladders* page and confirm your two numbers. About 45 minutes, once.', 'The page, with your tiers.', '**You.**'],
+              ['**Mon 09:00**', 'You say: "Queue the archiving restart: ordinary, careful, after daemon fixes." The Manager writes its words and its place. Half a minute. Its preferred seats are all on ChatGPT, which has no room for it before a reset, so it waits.', '*Unified archiving · ordinary · careful · waits for chatgpt:personal\'s reset (21:18).*', '**You,** in a sentence. The plan sets the wait.'],
+              ['**Mon 09:12**', 'Conversation view has spent less than its share for four hours of pace, so it gets one more line. Its third of ChatGPT\'s line carries only one line on Sol, so the second runs on GLM, which is acceptable and free.', '*+1 line on GLM, at its next launch*: first under *Due next*, then under *Last changes*.', 'The rule loop (the line); the plan (the seat).'],
+              ['**Mon 14:30**', 'Claude\'s measured spend is 3.4 hours of line ahead. Daemon fixes, the lowest program in your queue on Claude, starts nothing new there.', '*its turn … resumes about 17:00.* It resumes at 17:05.', 'The rule loop: wait your turn.'],
+              ['**Mon 15:45**', 'You glance at the cockpit.', '*4 running, 2 waiting · nothing needs you. Next change: 21:18 …*', 'Nobody: nothing was needed.'],
+              ['**Mon 21:18**', 'chatgpt:personal resets. Unified archiving starts on Sol: exactly what the cockpit announced that afternoon.', '*Unified archiving started · 2 lines on Sol.*', 'The plan, across the reset.'],
+              ['**Tue 03:00**', 'You wake and look. Daemon fixes finished at 01:10. Its room stood unfilled for two looks, so the next program in your queue started at 01:30, by itself.', '*nothing needs you.*', 'The rule loop: a start. You went back to sleep.'],
+              ['**Wed 11:00**', 'You dislike Conversation view\'s second line being on GLM. You say: "Pin its implementers to Sol."', 'The row now reads 1 line, and its finish moves from Friday to Saturday: the price of the pin, stated.', '**You,** in a sentence. It stands until you remove it.'],
+              ['**Thu 16:00**', 'You ask: "What if archiving were important?" One row comes back: it would finish Saturday instead of Monday, and Conversation view would wait five hours longer. You say: "Make it important."', 'A priced row; then the changed word on archiving\'s row.', '**You:** a question, then a word.'],
+              ['**Fri 22:00**', 'A launch while you are away: a background link check is queued and fits, so it starts. Its options (one line or two) are a background program\'s, so the allocator agent picks, on the record.', '*Link check started · 2 lines · chosen by the allocator agent: Go has room it would otherwise not use.*', 'The rule loop (the start); the allocator agent (the pick).'],
+              ['**Sat 10:00**', 'A [[decision moment]]: a ChatGPT account resets in 20 hours with 30 points that nothing queued may use. Three plans are on the table. You are there, so the Manager shows them, and you take the second: archiving on four lines, with standard audits, until the reset.', 'Three rows, each with its consequence. Your pick, recorded with its reason.', '**You,** among priced plans. Then the rule loop holds the pick.'],
+              ['**Sun 13:53**', 'Grok\'s week resets with about 60 points unused. Only an open program may use Grok, and none had work for it.', 'Since Saturday, under *Needs you*: *Would help: listing Grok for helpers …* You left it.', 'Nobody: your ladders decided it, and the cockpit said so.'],
+              ['**Sun evening**', 'The daily review notes that you chose to wait for GPT three times this week when it was about 30 hours away, and proposes raising an ordinary program\'s patience from three days to four.', 'A proposal. Nothing changes unless you say so.', 'The allocator agent proposes; **you** decide.'],
+            ],
+          }},
+          {note: '**At any point in the week:** "Freeze." The allocator goes on saying what it would do and changes nothing, until you say go.'},
+          {note: '**The times and figures are made up.** The mechanisms are the design\'s: two looks before a start, four hours of pace before a line moves, three measured hours ahead before a wait, a decision moment before a reset with room at stake.'},
+        ],
+      },
+      {
+        id: 'al-formats',
+        title: 'From your words to the solver',
+        sub: 'the six formats, stage by stage',
+        lead: [
+          '**Six formats carry your words down to the solver and its answer back up.** Three are yours, to read and to edit: the *Seat ladders* page, a program\'s `policy:` block, the queue page. Three are the scripts\', written for each other at every solve: the [[price tag]], the [[problem file]], the [[allocation]].',
+          'This page follows one program, **Conversation view: ordinary, flexible, second in your queue**, through all six, with a small example at each stage.',
+          '**Provisional, everything below your words.** The build is locking these formats now. The shapes shown are the design\'s proposals: a field name may change, a field may move. What each format is for, who writes it and who reads it will not.',
+        ],
+        cards: [
+          {cat: 'al-once', title: 'Yours: three formats you can read and edit', lines: [
+            'Words and orderings only. You, or the Manager on your word, write them; nothing else does. They change only when you change them.',
+          ]},
+          {cat: 'al-format', title: 'The scripts\': three formats rewritten at every solve', lines: [
+            'Numbers, each one derived from a word of yours, a meter or the ledger. You never write one. You can read any of them, and a what-if shows you the first.',
+          ]},
+        ],
+        items: [
+          {group: 'The six on one table', sub: 'who writes each, who reads it, when it changes', cat: 'al-format'},
+          {table: {
+            columns: ['Format', 'What it holds', 'Who writes it', 'Who reads it', 'When it changes'],
+            rows: [
+              ['**1 · The Seat ladders page**', 'For each role, your seats in three tiers. The audit ladder. The three rules. Your two numbers.', 'You, once, on the Manager\'s draft.', 'The compiler.', 'When you move a seat.'],
+              ['**2 · A program\'s `policy:` block**', 'Its class, its care, its exceptions and lists, an optional cap.', 'The Manager at launch, on your word.', 'The compiler.', 'When you change a word.'],
+              ['**3 · The queue page**', 'Every program, running or waiting, in your order.', 'You; the Manager keeps it ready.', 'The compiler and the rule loop.', 'When you reorder it; when a program is added or ends.'],
+              ['**4 · The price tag**', 'What one plan for one program would cost and deliver: every pool window, lines, finish, repairs. One scorecard, for the solver and for your what-ifs alike.', 'The evaluator.', 'The solver; you, in a what-if.', 'At every solve and every sweep.'],
+              ['**5 · The problem file**', 'Everything one solve needs: the periods to every reset, every window, every program with its permitted seats, factors and price tags.', 'The scripts, at each solve.', 'The solver.', 'At every solve.'],
+              ['**6 · The allocation**', 'The answer, with its reasons: for each program its lines, audit level, seats and pool, or a wait with its end; and its *why*, *to change it* and *due next* lines.', 'The solver. Between solves the rule loop moves lines inside it.', 'The cockpit, and the one line each Conductor is sent.', 'At every solve.'],
+            ],
+          }},
+          {group: 'Format 1 · The Seat ladders page', sub: 'yours, once: orderings, and two numbers', cat: 'al-once'},
+          {code: [
+            'seat_ladders:',
+            '  implementers:              # implementer, prose worker',
+            '    preferred:   [gpt-6.1-sol@max, gpt-6.1-sol@xhigh]',
+            '    acceptable:  [gpt-6.1-sol@high, glm-5.3@max, kimi-k3.1@max]',
+            '    last_resort: [grok-4.7@high, deepseek-v4.1-flash@max]',
+            '  authors:                   # spec author, prompt author, planner',
+            '    preferred:   [claude-opus-5-5@max]',
+            '    acceptable:  [claude-opus-5-5@xhigh]',
+            '  findings:                  # every finder of defects',
+            '    preferred:   [gpt-6.1-sol@max, gpt-6-astra@max]',
+            '    acceptable:  [claude-opus-5-5@max]',
+            '    last_resort: [kimi-k3.1@max]',
+            '  deciding:                  # adjudicator, verdicts',
+            '    preferred:   [claude-opus-5-5@max]',
+            '    acceptable:  [claude-opus-5-5@xhigh]',
+            '  conductor:',
+            '    preferred:   [claude-opus-5-5@xhigh]',
+            '    acceptable:  [gpt-6.1-sol@xhigh]',
+            '    last_resort: [deepseek-v4.1-flash@max]',
+            '  support:  {preferred: [gpt-6.1-sol@xhigh, claude-opus-5-5@xhigh], acceptable: [deepseek-v4.1-flash@max]}',
+            '  helpers:  {preferred: [deepseek-v4.1-flash@max], acceptable: [claude-haiku-5-5@high, gpt-6.1-sol@medium]}',
+            'audit_levels:',
+            '  preferred:   thorough',
+            '  acceptable:  standard',
+            '  last_resort: light',
+            'rules:                       # never traded, whatever a program says',
+            '  company_facing: no model made in China',
+            '  deciding_roles: Claude, unless a ladder lists another model',
+            '  maker_and_adjudicator: different families',
+            'pools:',
+            '  claude_reserve_points_a_day: 10',
+            '  openrouter_dollars_a_day: 20',
+            '  wallets: off               # Claude\'s extra usage, Kimi\'s wallet',
+          ]},
+          {text: [
+            '- **What it says:** for each block of roles, which seats may fill it, and in which order of liking. Nothing about how much room each has, what each costs or how fast it is: those are measured.',
+            '- **What is not on it never runs.** Grok is on the implementers\' ladder here only as a last resort, below GLM: your ruling.',
+            '- **A seat has no route.** `deepseek-v4.1-flash@max` may run on Go or on OpenRouter; the allocator picks the pool.',
+            '- **This page is an illustration,** set out the way the Manager drafts yours from today\'s cast. The seats, their levels and their tiers are yours to correct.',
+          ]},
+          {group: 'Format 2 · A program\'s `policy:` block', sub: 'yours, per program: its words, and exceptions only where you care', cat: 'al-program'},
+          {code: [
+            '# in the root note of Conversation view',
+            'policy:',
+            '  class: ordinary          # critical | important | ordinary | background',
+            '  care: flexible           # strict | careful | flexible | open      (or 1 to 10)',
+            '  exceptions:              # only where you care',
+            '    audits: {care: strict}',
+          ]},
+          {text: [
+            '- **Three lines carry the program:** its class, its care, and one exception that keeps its auditors as written while its implementers stay flexible.',
+            '- **Its place in the queue is not here:** that is its row on the queue page, next.',
+            '- **The block already exists** in every quick program\'s root note, where it holds the job, the route and the worker. The allocator\'s words are added to it; the design gives a full program the same block.',
+          ]},
+          {group: 'Format 3 · The queue page', sub: 'yours: one ordered list', cat: 'al-program'},
+          {code: [
+            '# your order, top first',
+            '1  Sample Swarm          important · strict      running',
+            '2  Conversation view     ordinary · flexible     running',
+            '3  Boom tool mode        ordinary · flexible     running',
+            '4  Unified archiving     ordinary · careful      queued · ready to launch',
+            '5  Daemon fixes          ordinary · flexible     running',
+            '6  Docs sweep (quick)    background · open       running',
+          ]},
+          {text: [
+            '- **The order is the whole statement.** Each row repeats the program\'s two words so that the page reads on its own; the words themselves live in each program\'s `policy:` block.',
+            '- **Running and waiting programs stand in one list:** the order decides who starts first, and also who waits first when a pool has run ahead.',
+            '- **No design specifies this page beyond its order, its labels and whether a program is ready to launch.** The build names its format and its home.',
+          ]},
+          {group: 'Between your words and the scripts · The compiler', sub: 'words into permitted seats and factors', cat: 'al-layer'},
+          {text: [
+            'The [[compiler]] reads formats 1 to 3 and turns each program\'s words into what a solver can use: **which seats are permitted for each role, and one factor for each word.** It decides nothing. It translates, by these rules:',
+            '- **Lists bind.** A permitted list replaces the ladder for its role or block.',
+            '- **Strict is the cast as written:** the program\'s own cast, seat for seat.',
+            '- **No Chinese-made model in a company-facing program,** even if listed.',
+            '- **Judgment roles on Claude,** unless a ladder lists another model for them; and the implementer and the adjudicator on different families.',
+            '- **Care admits tiers:** careful, the preferred tier; flexible, the acceptable tier too; open, last resorts too. The narrowest setting wins: a piece, then a role, then its block, then the program.',
+            '- **Each word becomes one factor:** a tier, what work on that seat counts; a class, a share and a patience; a place in the queue, a weight.',
+          ]},
+          {table: {
+            columns: ['Your word', 'Where you said it', 'What the compiler makes of it'],
+            rows: [
+              ['`class: ordinary`', 'Its `policy:` block', 'A share: a third of each pool\'s line. A patience: 72 hours.'],
+              ['Second in the queue', 'The queue page', 'A queue weight of 0.9: one place down from the top.'],
+              ['`care: flexible`', 'Its `policy:` block', 'Preferred and acceptable seats are admitted for every role. Last-resort seats do not exist for this program.'],
+              ['The implementers\' ladder', 'The *Seat ladders* page', 'Sol at max and at xhigh count 1. Sol at high, GLM and Kimi count 0.8. Grok and DeepSeek are not admitted.'],
+              ['`audits: {care: strict}`', 'Its `policy:` block', 'Findings and deciding keep the program\'s cast as written: one seat each, no choice. Its audit level stays as written too; no lighter one is admitted.'],
+              ['Not company-facing', 'The program itself', 'The rule against Chinese-made models removes nothing here. For Sample Swarm it would remove GLM, Kimi and DeepSeek from every role.'],
+            ],
+          }},
+          {note: '`oc.sh allocator programs` is the design\'s name for the command that shows this compiled result for every program (**provisional**).'},
+          {group: 'What the scripts read · Meters and telemetry', sub: 'none of this is asked of you', cat: 'al-layer'},
+          {table: {
+            columns: ['What', 'Read from', 'How often', 'Keyed by', 'When it is missing'],
+            rows: [
+              ['**Room: every window of every subscription**', 'Each provider\'s own meter. Claude\'s three logins: the week, and Fable\'s own weekly allowance. ChatGPT\'s two accounts: the week. Kimi: five hours, and the month. GLM: five hours, and the week. Grok: the week. OpenRouter: the balance. `oc.sh usage` shows them.', 'Every 5 minutes.', 'Pool and window, each in its own unit: points, credits, dollars.', 'The last reading is carried forward, our own calls are added, and the pool is marked *estimated*. Go has no meter at all: its three windows are always an estimate, from our own calls at list price.'],
+              ['**Price: what a seat costs**', 'The usage ledger (`oc.sh usage_db`): every call, with its role, its model and its thinking level.', 'Rebuilt every 15 minutes.', 'Role × model × thinking level: pool units and hours for a leg, a prompt, an audit, a repair. Recent days count for more (a 7-day half-life).', 'The same model in another role, else its list price; marked *unmeasured*.'],
+              ['**Speed: how long a seat takes**', 'The same ledger: each call\'s start, first output and end.', 'Every 15 minutes.', 'Role × model × thinking level: the wall-clock and the tokens a seat takes for its piece. Tokens a second are compared only hour by hour, never pooled across days.', 'A fallback from the same model in another role; marked *unmeasured*.'],
+              ['**Rework: how often an audit sends work back**', 'The ledger\'s audit, repair and recheck sessions.', 'As audits land.', 'Implementer seat, and program. It starts from the fleet\'s one in three.', 'The fleet figure, labelled *prior*.'],
+              ['**This program\'s own correction**', 'The allocator\'s own record: what it forecast for the stretch just ended, and what was spent.', 'At each solve.', 'One multiplier per program × pool.', 'It starts from the program\'s history in the ledger.'],
+              ['**What is running**', 'The live sessions, each with its pool and its role.', 'At every look.', 'Program: its lines are counted back from its sessions.', 'The allocation in force stands.'],
+            ],
+          }},
+          {note: '**Speed is secondary, and measured like for like.** The more urgent a program, the more a fast seat is worth to it. But a model that needs more turns for the same work is not faster, so the measure is the time and the tokens a seat takes for its piece, not tokens a second alone.'},
+          {group: 'Format 4 · The price tag', sub: 'one plan for one program, priced', cat: 'al-format'},
+          {code: [
+            '# Conversation view · one plan: 2 lines, thorough audits, implementers on Sol xhigh · figures illustrative',
+            'price_tag:',
+            '  finish:         {median: Thu 14:00, p90: Sat}',
+            '  accepted_work:  31 line-hours a day            # repair legs are cost, not progress',
+            '  work_left:      60 line-hours',
+            '  spend:                                         # per pool window: mean, and 90th percentile',
+            '    chatgpt, week: {mean: 11%, p90: 14%}         # measured',
+            '    claude, week:  {mean: 6%, p90: 8%}           # measured',
+            '  repairs:        2.1 rounds expected            # prior: the fleet\'s one in three',
+            '  defects_left:   9% of pieces                   # an estimate',
+            '  fits_now:       yes',
+            '  efficient:      yes                            # no other plan beats it on finish, room and defects at once',
+          ]},
+          {text: [
+            '- **Who makes it:** the [[evaluator]], by running the plan many times on paper. Pieces are taken from the program\'s ranked list by at most that many lines; each piece is a prompt, its implementation legs, its audit, and repairs as the audit level says. Each step\'s hours and cost are drawn from that seat\'s measured figures.',
+            '- **Why it matters most of the six:** the solver, the efficient set and your own what-ifs all meet on it. A plan you priced by hand and the plan the solver chose are compared on the same numbers.',
+            '- **Every figure carries a label:** *measured*, *prior* or *unmeasured*. Work put off and work lost are reported apart.',
+            '- **A what-if returns one of these a row.** The table below is an illustration of one.',
+          ]},
+          {table: {
+            columns: ['Lines · audits · implementers', 'Finishes (median to 90th percentile)', 'Room used, as a share of a week', 'Accepted work a day', 'Defects left (estimate)', 'Fits now?'],
+            rows: [
+              ['2 · thorough · Sol xhigh', 'Thu 14:00 to Sat', 'ChatGPT 11% · Claude 6%', '31 line-hours', '9%', 'Yes.'],
+              ['2 · standard · Sol xhigh', 'Thu 02:00 to Fri', 'ChatGPT 9% · Claude 4%', '36 line-hours', '20%', 'No: its audits are strict, so standard is not admitted.'],
+              ['4 · thorough · Sol and GLM', 'Wed 09:00 to Thu', 'ChatGPT 13% · Claude 8% · GLM 21%', '55 line-hours', '10%', 'Waits 3 hours, for GLM\'s five-hour window.'],
+              ['4 · light · DeepSeek', 'Wed 06:00 to Thu', 'Claude 5% · Go 38%', '58 line-hours', '34%', 'No: its care is flexible, and DeepSeek is a last resort.'],
+            ],
+          }},
+          {group: 'Format 5 · The problem file', sub: 'what one solve is handed', cat: 'al-format'},
+          {code: [
+            '# one solve, Mon 16 Nov 15:45 · abridged to one window and one program · figures illustrative',
+            'problem:',
+            '  periods: 14                # cut at now, at every pool-window reset inside seven days, and on a coarse grid',
+            '  windows:',
+            '    - pool: chatgpt:personal',
+            '      kind: weekly           # weekly | monthly | five-hour | a model\'s allowance | a cash day',
+            '      size: 100 points',
+            '      used: 6',
+            '      resets: Mon 21:18',
+            '      aim: 85%               # the line the pool is paced to',
+            '      hard_cap: 95%          # on what is already committed',
+            '  programs:',
+            '    - name: Conversation view',
+            '      share: 1/3             # from class: ordinary',
+            '      patience_hours: 72     # from class: ordinary',
+            '      queue_weight: 0.9      # second in the queue',
+            '      work_left: 60 line-hours',
+            '      lines_running: 2',
+            '      audit_levels: [thorough]             # its audits are strict',
+            '      seats:',
+            '        implementers:',
+            '          - {seat: gpt-6.1-sol@xhigh, factor: 1.0, speed: 1.00, pools: [chatgpt:personal, chatgpt:work]}',
+            '          - {seat: glm-5.3@max,       factor: 0.8, speed: 1.10, pools: [zai:main]}',
+            '          - {seat: kimi-k3.1@max,     factor: 0.8, speed: 0.82, pools: [kimi:main]}',
+            '        deciding:',
+            '          - {seat: claude-opus-5-5@max, factor: 1.0, pools: [claude:personal, claude:work, claude:third]}',
+            '      price_tags: one per plan (lines × audit level)',
+          ]},
+          {text: [
+            '- **Three things meet in it:** your compiled words (shares, patience, queue weights, permitted seats and their factors), the meters (every window with its size, what is used and its reset) and the price tags.',
+            '- **The periods are the plan\'s clock:** about fourteen stretches from now to seven days out, cut wherever a pool window resets. That is how "wait for the reset, or substitute now" becomes something a solver can decide.',
+            '- **Nothing in it is a weight you set.** Every number is a share or a factor read off one of your words, a reading from a meter, or a measured rate.',
+            '- **Today\'s solver reads an earlier file** (`seat-allocation-problem/1`: one look, one window a pool). The build replaces it; the new file\'s name and fields are not locked.',
+          ]},
+          {group: 'Format 6 · The allocation, and the line a Conductor is sent', sub: 'the answer, with its reasons', cat: 'al-format'},
+          {code: [
+            '# the answer for two programs · figures illustrative',
+            'allocation:',
+            '  - program: Conversation view',
+            '    lines_allowed: 2',
+            '    audit_level: thorough',
+            '    implementers: gpt-6.1-sol@xhigh on chatgpt:personal ×1, then glm-5.3@max on zai:main ×1',
+            '    other seats: as written',
+            '    why: its third of ChatGPT\'s line carries one line; GLM is acceptable and free',
+            '    break_even: back to Sol if ChatGPT had 6 points more by Wednesday',
+            '    to_change_it: pin implementers to Sol (1 line), or care open (+1 line on Grok)',
+            '    due_next: none',
+            '  - program: Unified archiving',
+            '    waits_until: Mon 21:18                 # chatgpt:personal resets',
+            '    why: careful admits preferred seats only, and they are all on ChatGPT',
+            '    to_change_it: care flexible (starts now on GLM)',
+          ]},
+          {text: [
+            '- **Only the first stretch is in it as a commitment:** whole lines, and one seat for each single-seat role. The later stretches surface as the cockpit\'s *next change* line and as each wait\'s end time.',
+            '- **Every row carries its reason in your words,** and the smallest change of yours that would alter it. The cockpit prints these lines; it does not compose them.',
+            '- **Each running program\'s Conductor is sent one line** when its row changes, to read and obey at its next boundary:',
+          ]},
+          {code: [
+            'Lines allowed: 2 · audit: thorough · implementers: Sol xhigh ×1, then GLM max ×1 · why: ChatGPT\'s weekly line',
+          ]},
+          {text: [
+            '- **When a change lands:** a seat, at that seat\'s next launch; lines, at the next launch; an audit level, at the next wave boundary. Nothing running is killed, and a halt quiesces.',
+            '- **Provisional:** the line\'s wording, how it is signed, and the Toolkit text that lets a Conductor obey it are the build\'s; the last of these waits on your word.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-layers',
+        title: 'What runs when, and who decides',
+        sub: 'the rule loop, the plan, the agent',
+        lead: [
+          '**Three layers act on your words. Each has its own rhythm, and the method that fits its kind of decision.**',
+          '- **Held:** every 15 minutes, a script holds each program to its pace, by fixed rules, on measured spend. No model and no solver.',
+          '- **Solved:** when something changes, a solver lays every program\'s work across the week, cut at every pool\'s reset. Only the first stretch is acted on.',
+          '- **Chosen:** at a few [[decision moment|decision moments]], a frontier agent, or you, picks among three to five genuinely different plans. The rule loop then holds that pick.',
+          'Beside all three, any plan can be **priced without being run**: a what-if.',
+        ],
+        items: [
+          {group: 'The three layers on one table', sub: 'what each decides, when, on what, and what it never does', cat: 'al-layer'},
+          {table: {
+            columns: ['Layer', 'What it decides', 'When it runs', 'What it reads', 'What it costs', 'What it never does'],
+            rows: [
+              ['**The rule loop** (held)', 'Each program\'s lines, up or down by one. Whose turn it is to wait. The next start from the queue. Who goes above its share when room would expire.', 'Every 15 minutes.', 'Fresh meters, the running sessions, the allocation in force.', 'Nothing: it is a script.', 'Never acts on a forecast. Never changes a seat or an audit level. Never takes more than one step a look.'],
+              ['**The plan** (solved)', 'Who runs now, on how many lines, at which audit level, on which seat and pool. Who waits for which reset.', 'On an event: a launch, an end, a halt, a cap reached; a reset or a peak edge inside the hour; a rule pausing something; a new sidecar report; a word of yours changing. Otherwise every six hours.', 'Your compiled words, every window, the price tags.', 'A fraction of a second.', 'Never trades a limit. Never commits past its first stretch.'],
+              ['**The allocator agent** (chosen)', 'Which of three to five efficient plans to run. What a script cannot know. The explanation in words. Proposals to you.', 'Only at a decision moment.', 'The efficient set with each plan\'s consequences, and your statements.', 'One look by a frontier model.', 'Never runs at a routine look. Never invents a plan. Never edits a word of yours.'],
+            ],
+          }},
+          {group: 'The rule loop', sub: 'every 15 minutes, on measured spend', cat: 'al-layer'},
+          {text: [
+            'It keeps one number for each program on each pool, its [[credit]]: what its share has allowed so far, less what it has spent. And one for each pool: how far measured spend is ahead of the pool\'s line, in hours of line. Six rules act on those two numbers, and each gives the same step from the same readings.',
+          ]},
+          {table: {
+            columns: ['Rule', 'Fires when', 'Does'],
+            rows: [
+              ['**Throttle**', 'A program\'s credit has fallen four hours of pace below where it stood at its last change, or has risen as far.', 'One line fewer, or one more, at the next launch. Never more than one step a look.'],
+              ['**Wait your turn**', 'A pool\'s **measured** spend is more than three hours of its line ahead.', 'The lowest program in the queue on that pool starts nothing new there. It resumes when the pool is back on its line.'],
+              ['**Window watch**', 'Any window of a pool reaches 90%.', 'No new launch on that pool until the window rolls.'],
+              ['**Hard cap**', 'What is already committed on a pool would pass 95%.', 'No new leg on that pool, for the lowest in the queue first.'],
+              ['**Start**', 'A pool\'s room has stood unfilled for two looks, and a queued program fits.', 'It starts at its share: one start per pool per look.'],
+              ['**Extras**', 'Room is unfilled and nothing queued may use it.', 'Running programs are raised above their shares, in queue order, and you are told what would otherwise expire.'],
+            ],
+          }},
+          {note: '**Provisional:** the build also takes a *payback test* from another design: the loop sends a Conductor a change only when the change is real, has had time to settle, and will repay the cost of a relaunch before its cause ends. Its thresholds are not locked.'},
+          {group: 'The plan', sub: 'across every pool\'s resets, solved on events', cat: 'al-layer'},
+          {text: [
+            '- **The week is cut into about fourteen periods:** at now, at every pool-window reset inside seven days, and on a coarse grid between them (6, 12, 18, 24, 36, 48, 72 hours …).',
+            '- **Every program\'s work is laid across them,** on permitted seats, inside every window, every share and your reserve. A queued program is in the plan like any other: its first stretch may hold lines (it starts) or none (it waits, until a stated time).',
+            '- **Only the first stretch is acted on.** There, lines are whole numbers and each single-seat role sits on one seat. Later stretches are a forecast of lines, not a schedule: they say who waits for which reset, and they are solved again at the next event.',
+            '- **That reach past the resets is what the cockpit\'s line on the next change is made of,** and what lets the plan itself decide "wait for GPT, or use GLM now" instead of a fixed threshold (see *How it chooses*).',
+            '- **Past the week nothing is forecast.** Each pool is held to its line, and the queue refills what a finished program leaves.',
+            '- **It is small and exact.** A standard solver library proves the best plan for twenty programs in about a tenth of a second, and the same input always gives the same answer.',
+            '- **With no answer from the solver,** the last allocation stands and the rule loop carries on.',
+          ]},
+          {group: 'The efficient set', sub: 'the genuinely different options', cat: 'al-layer'},
+          {text: [
+            'At a decision moment the same plan is solved several times, each time under a slightly different reading of your words: patience halved and doubled; care one tier stricter and one looser; the queue counted more steeply and more gently. Answers that repeat, or that another answer beats on every count, are dropped.',
+            'What is left, usually four to eight plans, is the [[efficient set]]: no plan in it is beaten by another on everything. Three to five are shown, each with one line of consequence: the work done this week, the room that expires on each pool, the share of work on lesser seats, who waits and until when, the finish dates.',
+          ]},
+          {group: 'Where a forecast may act, and where it may not', sub: 'uncertainty, in three places'},
+          {text: [
+            '- **The hard cap counts high.** What cannot be taken back (the legs in flight and the first stretch) is counted at its 90th percentile, so that a wide fan-out cannot run a pool dry just before its reset.',
+            '- **Everything else uses the middle estimate,** and is solved again at the next event: a later look can still cut it.',
+            '- **Two corrections come from the allocator\'s own record.** One multiplier per program × pool moves toward what the program really spent against what was forecast. One band width is nudged until the 90th percentile holds nine times in ten. So a wrong constant is temporary.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-agent',
+        title: 'The allocator agent',
+        sub: 'a frontier model, at decision moments only',
+        lead: [
+          '**Most of the time there is no model in the loop at all.** A frontier agent is woken only where the choice is a judgment between two of your own values: more lines against deeper audits, a faster seat against a preferred one, one program\'s turn against another\'s.',
+          '**It does not allocate.** It chooses among three to five plans the solver has already priced, or shows them to you. The routine loop then holds that choice, mechanically, until the next decision moment.',
+        ],
+        cards: [
+          {cat: 'al-layer', title: 'Why not at every look', lines: [
+            'A hundred looks a day cannot each wait for a model, and the same readings could draw a different pick each time: the chaos you asked to be spared. A mechanical routine is what makes the unattended looks predictable.',
+          ]},
+          {cat: 'al-layer', title: 'Why at all', lines: [
+            'Order and arithmetic settle most looks. A few turn on a trade that only your values can settle. There the mathematics does what it is good at (dropping every plan that another beats), and judgment picks among what is left. You never have to say whether something is an eight or a six.',
+          ]},
+        ],
+        items: [
+          {group: 'The decision moments', sub: 'the only times it is woken', cat: 'al-layer'},
+          {table: {
+            columns: ['Decision moment', 'What is at stake', 'For example'],
+            rows: [
+              ['**A launch,** or a change to the queue', 'How the new program fits: who gives room, and on which seats.', 'Archiving is queued: start it now on GLM, or at 21:18 on Sol?'],
+              ['**A wave boundary**', 'The one point where a program\'s lines and its audit level can change together.', 'Wave 3 is next: two lines with thorough audits, or four with standard?'],
+              ['**A pool about to expire**', 'A reset inside a day, with room left that nothing queued may use.', 'A ChatGPT account resets in 20 hours with 30 points unused.'],
+              ['**An exception**', 'A program made to wait or paused; no plan that fits; a sidecar line marked unsure; a program off its forecast three looks running.', 'Daemon fixes has waited its turn twice today.'],
+              ['**The daily review**', 'Once a day: yesterday\'s picks, what expired and why, and what it would propose.', '"You waited for GPT at 30 hours three times: raise an ordinary program\'s patience from three days to four?"'],
+            ],
+          }},
+          {note: '**Provisional:** the design counts these as four kinds of moment (a launch or a queue change; a reset inside a day with room at stake; a program made to wait; once a day), and another design adds the wave boundary. The build\'s list of triggers is the authority.'},
+          {group: 'What it is handed', sub: 'priced plans, and your own statements', cat: 'al-layer'},
+          {text: [
+            '- **The efficient set:** three to five rows, each a whole plan with its one line of consequence.',
+            '- **Your statements:** the ladders, each program\'s class and care, the queue, your earlier picks.',
+            '- **The cockpit as it stands.**',
+            '- **One tool:** it may ask for a sweep, from a closed menu of five things to vary: lines, audit level, care, class, one named seat on or off.',
+          ]},
+          {table: {
+            columns: ['', 'Lines', 'Audits', 'Implementers', 'About', 'Effect on others'],
+            rows: [
+              ['**A**', '4', 'Standard', 'Sol and GLM', '9 pieces a day', 'GLM at 60% of its week.'],
+              ['**B**', '2', 'Thorough', 'Sol', '4 pieces a day', 'None.'],
+              ['**C**', 'Wait 5 hours for ChatGPT, then 4', 'Standard', 'Sol', '8 pieces a day, from tonight', 'Archiving waits 5 hours longer.'],
+            ],
+          }},
+          {note: 'An illustration of three options at a wave boundary. Each is the most work possible under one combination of seat tier, audit level and wait.'},
+          {group: 'What happens to its pick', sub: 'on the record, and held', cat: 'al-layer'},
+          {text: [
+            '- **It is recorded,** with its reason and with the options that were on the table.',
+            '- **It becomes the trade the rule loop holds.** Between decision moments the same readings give the same step, whichever plan was picked.',
+            '- **It shows in the cockpit** under *Last changes*, and you can undo it.',
+            '- **Picks teach, but never silently.** Three consistent picks away from the default lead to a proposal to you. Nothing changes unless you say so.',
+          ]},
+          {group: 'What it may decide while you are away', sub: 'and what waits for you', cat: 'al-layer'},
+          {table: {
+            columns: ['', 'While you are away', 'When you are there'],
+            rows: [
+              ['**Start what is queued**', 'Yes: the rule loop starts it, and the cockpit says so.', 'The same.'],
+              ['**Choose among options for a background program**', 'Yes, on the record.', 'The Manager shows you the rows; you pick, or leave it to the agent.'],
+              ['**Choose among options for any other program**', 'No. Your last choice holds until you pick; the options wait for you in the cockpit.', 'You pick.'],
+              ['**Change a ladder, a class, a care word or the queue**', 'Never. It proposes.', 'You decide.'],
+              ['**Lift your freeze, your pin, your hold or your halt**', 'Never.', 'You do.'],
+            ],
+          }},
+          {note: '**Provisional:** how far the agent chooses for you is your decision, confirmed at your walkthrough. The plan gates the second row on a check that the agent agrees with itself: the same options given to three fresh agents must agree about 80% of the time. Until that check has passed, it only starts what is queued.'},
+          {group: 'What it never does', sub: 'a closed list'},
+          {text: [
+            '- It never runs at a routine look.',
+            '- It never picks a plan the solver did not price, and so never crosses a limit.',
+            '- It never edits a word of yours: a ladder, a class, a care word, the queue.',
+            '- It never pauses, throttles or resumes a program itself: those are the rule loop\'s and the plan\'s.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-chooses',
+        title: 'How it chooses',
+        sub: 'one sentence, four criteria, no weights',
+        lead: [
+          '**In one sentence:** it gets the most finished work done, counting it for more the sooner it is done, the higher its program stands in your queue, and the better you like the seat it ran on; and it never trades a limit for any of that.',
+        ],
+        items: [
+          {group: 'Four criteria, in order', sub: 'a lower one never buys back a higher one', cat: 'al-layer'},
+          {table: {
+            columns: ['', 'Criterion', 'What it means'],
+            rows: [
+              ['**1**', '**Limits**', 'Every window\'s cap on what is committed; your reserve; seat caps; your ladders as narrowed by each program\'s care; the three rules. Never traded.'],
+              ['**2**', '**Shares before extras**', 'Every program gets what fits inside its own share before any program gets more than its share.'],
+              ['**3**', '**The one number**', 'Accepted work, discounted (below). This is the only place a judgment enters, and it enters as hours.'],
+              ['**4**', '**Near-ties** (within 1%)', 'The plan with fewer changes from what is running; then the one on more-preferred seats; then a fixed order of names. This also makes the answer the same every time.'],
+            ],
+          }},
+          {group: 'The one number', sub: 'an hour of accepted work, discounted', cat: 'al-layer'},
+          {text: [
+            'The unit is a line-hour of [[accepted work]]: one hour of one line\'s primary seat, on the program\'s own listed work, counted only if the work survives its audits. Repair legs are cost, not progress. An hour of it counts for less when:',
+          ]},
+          {table: {
+            columns: ['It counts for less when …', 'By how much', 'From which word of yours'],
+            rows: [
+              ['its program stands lower in the queue', '0.9 for each place down.', 'The queue.'],
+              ['it runs on a lesser seat', 'An acceptable seat counts 0.8; a last resort 0.5. A lighter audit level, or a support seat that is not first choice, shades it further.', 'The tiers of your ladders.'],
+              ['the seat is slower', 'By its measured speed against the role\'s first choice.', 'None: it is measured.'],
+              ['it is done later', 'Its value halves every *patience* hours.', 'The class.'],
+              ['it costs a change', 'Each seat or line change costs about a quarter of a line-hour: a relaunch.', 'None: it is measured.'],
+            ],
+          }},
+          {group: 'Why there are no weights', sub: 'the trade nobody can weigh is stated in hours'},
+          {text: [
+            '- **A weighted score asks how many units of progress one point of risk is worth.** Nobody can answer that. So the weights get invented, and the behaviour feels arbitrary.',
+            '- **Here risk, preference, speed and urgency all become one thing: lateness.** A seat that counts 0.8 is worth exactly the preferred seat arriving a little later. So the one trade nobody can weigh, a better seat against time, is stated in **hours of waiting**, a unit you already reason in.',
+            '- **Pacing is not a term at all.** A pool\'s line is the room, and the shares divide it.',
+          ]},
+          {group: 'Waiting for a reset: your GPT-or-GLM example', sub: 'GPT preferred, GLM acceptable, GPT spent until its reset', cat: 'al-layer'},
+          {table: {
+            columns: ['The program', 'Its work', 'GPT resets in 18 hours', 'GPT resets in 4 days'],
+            rows: [
+              ['**Ordinary** (patience 3 days)', '12 line-hours', '**It waits.** All 12 run on GPT after the reset.', 'All on GLM, now.'],
+              ['**Ordinary**', '40 line-hours', 'GLM for the first six hours (18 line-hours), then it waits, then 22 on GPT after the reset.', 'All on GLM, now.'],
+              ['**Critical** (patience 12 hours)', '12 or 40 line-hours', 'All on GLM, now.', 'All on GLM, now.'],
+            ],
+          }},
+          {text: [
+            '- **The rule it follows:** a lesser seat is used when the preferred one is more than *patience × log₂(1 ÷ the seat\'s factor)* away. For an acceptable seat that is about a third of the patience: 23 hours for an ordinary program, 4 for a critical one. For a last resort it is the whole patience.',
+            '- **It is graded, not a switch.** With more work than GPT can take soon after its reset, the surplus goes to GLM in the first hours.',
+            '- **You never state the time to a reset.** It is read from the meters, and every reset is an edge of the plan.',
+            '- **The opposite case falls out of the same plan:** a pool about to reset with room left has a steep line, so work is pulled onto it before the room expires.',
+            '- **If it feels too patient, or too hasty,** one figure changes it: the acceptable tier\'s factor (see *Every derived number*).',
+          ]},
+          {group: 'How far to trust the unit', sub: 'exact after the fact, rough before it, and a proxy'},
+          {text: [
+            '- **As a count it is exact after the fact:** the ledger already counts lines this way.',
+            '- **As a forecast it is rough for one line and good in sum.** One line\'s cost lands within half as much again only about half the time. But the options compared for one program share the same draws, so their order is far steadier than their level, and each program\'s own multiplier corrects the level.',
+            '- **As a measure of value it is a proxy.** It says nothing about whether the work was the right work. That stays with your queue, the Conductor and you.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-scripts',
+        aside: true,
+        title: 'Commands and files',
+        sub: 'the scripts and the solver, big picture first',
+        lead: [
+          '**One evaluator prices any plan, one solver decides, one loop holds, and one screen shows it.** Everything runs through `oc.sh allocator ‹verb›`.',
+          '**Provisional.** Today `pools`, `check` and `solve` exist, on the earlier solver, and `status` is being built first. Every other verb below keeps the design\'s name until the build\'s contract locks it.',
+        ],
+        items: [
+          {group: 'The pieces', sub: 'what gets built, and the command that reaches each', cat: 'al-command'},
+          {table: {
+            columns: ['Piece', 'What it is', 'Command'],
+            rows: [
+              ['**Pools**', 'Every window of every account as its own limit, read from the meters: weekly, monthly, five-hour, a model\'s allowance, a cash day.', '`allocator pools`'],
+              ['**Telemetry**', 'Price, speed and rework by role × model × thinking level, with a fallback for a seat that has never run, and one multiplier per program × pool.', '`oc.sh usage_db` (the ledger)'],
+              ['**The compiler**', 'Your ladders, words and queue, turned into each program\'s permitted seats and factors.', '`allocator programs`'],
+              ['**The evaluator**', 'Prices one plan or a sweep: pools, lines, finish times, repairs.', '`allocator price`, `allocator what-if`'],
+              ['**The plan**', 'The solve across every pool\'s resets, with its four ordered criteria and the efficient set.', '`allocator solve`'],
+              ['**The rule loop**', 'Credits, throttle, waits, window watch, starts and pauses, every 15 minutes; the dry run and the freeze.', '`allocator check`, `allocator run`'],
+              ['**The cockpit**', 'The screen, the reasons and the corrections.', '`allocator status`, `why`, `pin`, `never`, `hold`, `undo`, `freeze`'],
+              ['**The replay**', 'Real history, run again under the rules: the regression check.', '`allocator replay`'],
+            ],
+          }},
+          {group: 'The commands', sub: 'what each does, and whether it changes anything', cat: 'al-command'},
+          {table: {
+            columns: ['Command', 'What it does', 'Changes anything?', 'Today'],
+            rows: [
+              ['`oc.sh allocator status`', 'Prints the cockpit, and writes it to a local file at every look.', 'No.', 'Being built first.'],
+              ['`oc.sh allocator why "[ap:PROG]"`', 'Says why a program runs as it does, or waits: the rule, the reading, the time, and the word of yours behind it.', 'No.', 'The design\'s name.'],
+              ['`oc.sh allocator what-if …` · `allocator price …`', 'Prices one plan or a grid of them for one program, a row each.', 'No.', 'The design\'s names.'],
+              ['`oc.sh allocator pools`', 'Lists every pool with its windows, what is used, its reset and its measured rates.', 'No.', 'Exists; it is being widened to every window.'],
+              ['`oc.sh allocator programs`', 'Shows what the compiler made of each program\'s words: its permitted seats and factors.', 'No.', 'The design\'s name.'],
+              ['`oc.sh allocator solve`', 'Solves one problem file and prints the allocation.', 'No: it prints. The loop acts.', 'Exists, on the earlier solver and file.'],
+              ['`oc.sh allocator check`', 'One look by the rules, on fresh meters: what would change, and why.', 'No.', 'Exists, in an earlier form.'],
+              ['`oc.sh allocator run`', 'The loop itself, on a timer: a look every 15 minutes, a solve on events, a line to each Conductor at its boundary, starts from the queue.', '**Yes:** this is the allocator acting. Its first look is a dry run.', 'The design\'s name.'],
+              ['`oc.sh allocator freeze` · `undo` · `pin` · `hold` · `never`', 'The corrections (see *Overriding and correcting*).', '**Yes:** each edits a standing word of yours, or stops the allocator.', 'The design\'s names.'],
+              ['`oc.sh allocator replay`', 'Runs real history again under the rules, and reports where each pool would have landed.', 'No.', 'The design\'s name.'],
+            ],
+          }},
+          {group: 'The files', sub: 'where each thing lives', cat: 'al-command'},
+          {table: {
+            columns: ['What', 'Where', 'Written by'],
+            rows: [
+              ['Your seat ladders, audit ladder, rules and two numbers', 'The *Seat ladders* page in Workflowy (its home is not decided).', 'You, on the Manager\'s draft.'],
+              ['A program\'s class, care and exceptions', 'The `policy:` block of the program\'s root note.', 'The Manager at launch, on your word.'],
+              ['The queue', 'The queue page in Workflowy (its home is not decided).', 'You; the Manager.'],
+              ['The cockpit', 'A local file, rewritten at every look. Workflowy gets a copy only on request, or hourly: constant rewriting there has locked your account before.', 'The loop.'],
+              ['The allocator\'s record', 'What it forecast and what was spent, every change with its reason, every pick with the options it had.', 'The loop and the solver.'],
+              ['The code', '`scripts/oc_allocator.py` today. The build adds modules for the loop, the compiler, the evaluator, the solver and the replay.', 'The build.'],
+            ],
+          }},
+          {group: 'The solver library', sub: 'why a library, and which', cat: 'al-command'},
+          {text: [
+            '- **A standard solver replaces the hand-written search.** With a separate seat for every role and wide ladders, a search of the old kind could not prove a best answer even at five programs, and landed 5 to 8% short on average. A library proves it at twelve programs in about 0.16 seconds.',
+            '- **Which:** HiGHS, with OR-Tools CP-SAT as the alternative, as one pinned dependency. A one-day test of the whole model at 12 to 20 programs decides. If it misses about a second, the design falls back to two smaller solves: the plan across resets first, then lines and seats inside it.',
+            '- **The same answer every time:** a fixed seed, then the tie rules.',
+            '- **Enumeration stays where it is the right tool:** the evaluator\'s sweeps, and the efficient set.',
+          ]},
+          {group: 'The replay as a regression check', sub: 'a threshold is moved on evidence'},
+          {text: [
+            '- **What it is:** three weeks of your real usage, hour by hour, run again under the allocator\'s rules, with every program on its own share.',
+            '- **What it has already settled:** shares as ceilings (pools land at 85 to 86%) against reservations (67 to 74%); waiting on measured spend (about 8 waits a week) against waiting on a forecast (58 to 90); a band that keeps a program\'s lines to about one change a week.',
+            '- **What it is for from now on:** kept as a command, so that a change to a rule or a threshold is checked against the same history before it reaches your programs. The build\'s bar: replaying history\'s own decisions lands each pool within 3 points of where it really landed.',
+            '- **What it is not:** it ranks rules. It does not calibrate them to the hour, and it cannot say how a program behaves on a seat it has never run on.',
+          ]},
+        ],
+      },
+      {
+        id: 'al-missing',
+        aside: true,
+        title: 'When something is missing',
+        sub: 'what happens, and what you see',
+        lead: [
+          'Nothing in this list stops a program. Each case carries on with a labelled stand-in, and the cockpit says which.',
+        ],
+        items: [
+          {list: [
+            ['A meter that cannot be read', 'The last reading is carried forward and our own calls are added to it. Its band is widened, and the pool\'s row shows *estimated*. Nothing is paused for it.'],
+            ['Go, which has no meter', 'Its three windows are always an estimate, from our own calls at list price, and are marked so. If the estimate is too low, Go refuses and the helper falls back to OpenRouter, inside your cash line: a wrong estimate costs dollars, not a stall.'],
+            ['A seat with no measured rate', 'It is priced from the same model in another role, else from its list price, and marked *unmeasured* in the cockpit and in every sweep.'],
+            ['A seat that is on no ladder', 'It is never used. When one would have helped, the cockpit names the one that would have helped most, and what it would have saved.'],
+            ['A program with no words', 'It runs as *ordinary* and *strict*: today\'s behaviour, the cast as written. The Manager proposes words at launch.'],
+            ['A quick program, which has no sidecar', 'It is priced by lines from the fleet\'s history of that kind of work, on its own share, like any program.'],
+            ['A stale or missing sidecar report', 'The allocation in force stands, the program is priced at the lines it has, and the sidecar is started again.'],
+            ['No answer from the solver', 'The last allocation stands and the rule loop carries on. The cockpit says so.'],
+          ]},
+        ],
+      },
+      {
+        id: 'al-numbers',
+        aside: true,
+        title: 'Every derived number',
+        sub: 'where each comes from, and how to change it',
+        lead: [
+          'You are asked for two numbers. These are the others: every figure the allocator uses that is not a meter reading or a measured rate. None is hidden, and each is stated with what it does.',
+          '**Provisional:** the values are the design\'s. The build may move one on evidence from the replay.',
+        ],
+        items: [
+          {group: 'From your words', sub: 'one figure per word', cat: 'al-layer'},
+          {table: {
+            columns: ['Number', 'Value', 'What it does', 'To change it'],
+            rows: [
+              ['A class\'s share', 'Critical 1 · important ½ · ordinary ⅓ · background ¼', 'The most a program may spend of each pool\'s line.', 'Change the class, or state a share for one program.'],
+              ['A class\'s patience', '12 hours · 36 hours · 3 days · 7 days', 'How fast later work loses value, and so how long the program waits for a better seat.', 'Say so: "an ordinary program waits four days". The daily review may propose it from your picks.'],
+              ['A tier\'s factor', 'Preferred 1 · acceptable 0.8 · last resort 0.5', 'What work on that seat counts. With the patience it gives the waiting times: 4, 12, 23 and 54 hours for an acceptable seat.', 'The one figure to change if the allocator feels too patient or too hasty: the acceptable tier\'s 0.8.'],
+              ['The queue weight', '0.9 for each place down', 'Who wins a contested pool.', 'Reorder the queue. The figure itself is the build\'s.'],
+            ],
+          }},
+          {group: 'Limits', sub: 'never traded', cat: 'al-layer'},
+          {table: {
+            columns: ['Number', 'Value', 'What it does', 'To change it'],
+            rows: [
+              ['The aim for a pool', '85% by its reset', 'The line every pool is paced to.', 'Your ruling, yours to rule again.'],
+              ['The hard cap', '95%, on what is already committed, counted high', 'Above it no new leg starts on that pool.', 'The build\'s.'],
+              ['Window watch', '90% of any one window', 'Holds new launches on that pool until the window rolls.', 'The build\'s.'],
+              ['Your Claude reserve', '10 points a day', 'Held back before any share is cut.', 'Yours: one of your two numbers.'],
+              ['The cash line', '$20 a day on OpenRouter', 'All the cash pool may spend in a day.', 'Yours: the other one.'],
+              ['Kimi\'s seat cap', '4 lines at once', 'At four seats Kimi\'s five-hour window fills in about four hours.', 'The registry.'],
+            ],
+          }},
+          {group: 'Damping', sub: 'what keeps it calm', cat: 'al-layer'},
+          {table: {
+            columns: ['Number', 'Value', 'What it does', 'To change it'],
+            rows: [
+              ['The throttle\'s band', '4 hours of pace', 'A program\'s lines move only after its credit has drifted that far.', 'The build\'s, on the replay.'],
+              ['Wait your turn', '3 hours of line ahead, measured', 'The lowest program on a pool waits only past this.', 'The build\'s, on the replay. At 6 hours: fewer waits, the same landing.'],
+              ['Before a start', 'Room unfilled for 2 looks; 1 start per pool per look', 'Keeps a queue from starting all at once.', 'The build\'s.'],
+              ['A seat choice stands', '6 hours', 'Unless a hard cap forces a change.', 'The build\'s.'],
+              ['An undo holds', '6 hours', 'The restored choice is pinned that long.', 'The build\'s.'],
+              ['A solve, at least', 'Every 6 hours', 'Even when no event asks for one.', 'The build\'s.'],
+              ['Saved credit', 'At most one day of pace', 'How much unspent share a program may carry forward.', 'The build\'s.'],
+              ['A change\'s cost', 'About a quarter of a line-hour', 'The allocator will not flip a seat for a gain smaller than a relaunch costs.', 'Measured.'],
+              ['A near-tie', 'Within 1%', 'Below this, the plan with fewer changes wins.', 'The build\'s.'],
+            ],
+          }},
+          {group: 'Estimates', sub: 'where a figure starts, before yours is measured', cat: 'al-layer'},
+          {table: {
+            columns: ['Number', 'Value', 'What it does', 'To change it'],
+            rows: [
+              ['The repair rate', 'One audited piece in three', 'The fleet\'s figure, until a program or a seat has about ten audited pieces of its own.', 'It corrects itself.'],
+              ['Recency', 'A 7-day half-life', 'Recent days count for more in every measured rate.', 'The build\'s.'],
+              ['Counting high', 'The 90th percentile', 'Used only for the hard cap, on what cannot be taken back.', 'The build\'s; a band width keeps it honest.'],
+              ['The plan\'s reach', '7 days, in about 14 periods', 'Cut at every pool-window reset.', 'The build\'s.'],
+            ],
+          }},
+        ],
+      },
+    ],
+  }, {
     id: 'glossary',
     title: 'Glossary',
     intro: 'Every internal word the entries use. A dotted underline anywhere in Help is one of these: point at it, or tap it.',
@@ -1008,7 +2284,7 @@ window.opcHelpContent = {
         {term: 'Manager', text: 'The agent you talk to. One Manager conversation is one Manager Session, with its own session Dock.'},
         {term: 'Session', also: ['cc-', 'ses_'], text: 'One agent conversation. Its id starts `cc-` when it runs on Claude Code (your Max logins) and `ses_` when it runs on OpenCode (every other model).'},
         {term: 'Top-level session', text: 'A session a script starts, with its own id, context and history. It can outlive whoever started it, and it sends no notice when it stops. A subagent is the opposite: it runs inside its parent\'s conversation.'},
-        {term: 'Seat', text: 'Any top-level worker session a script starts for a job: a quick worker, a program worker, a helper.'},
+        {term: 'Seat', text: 'Any top-level worker session a script starts for a job: a quick worker, a program worker, a helper. In the seat allocator, a seat is what fills a role: a model at a thinking level, written `model@level`.'},
         {term: 'Lead seat', text: 'A program worker that may run helpers of its own.'},
         {term: 'Helper', also: ['helpers'], text: 'A quick worker started by another worker for one piece of legwork. Its lead collects its result. A helper never starts helpers.'},
         {term: 'Agent name', text: 'The name of a registered agent, which fixes a model and a thinking level: `quick-opus55-xhigh` is a quick worker on Claude Opus 5.5 at xhigh.'},
@@ -1032,7 +2308,7 @@ window.opcHelpContent = {
         {term: 'Registry', text: 'The list of a program\'s Conductor sessions, kept in the root\'s note: one row per session, with its number, id and state.'},
         {term: 'ConductorState', text: 'A full program\'s state record, kept by its Conductor: what is in flight, the last decision, the next step.'},
         {term: '`quick_state`', also: ['quick_state'], text: 'A quick program\'s state record, in its root\'s note: running, done or halted; its workers; the newest Result; and, when halted, the one question for you.'},
-        {term: 'Policy', also: ['StageConfiguration'], text: 'A program\'s settings, in its root\'s note. A quick program\'s holds its job, route, Project Maps, worker agent and how many further workers it may start. Its formal name is StageConfiguration.'},
+        {term: 'Policy', also: ['StageConfiguration'], text: 'A program\'s settings, in its root\'s note. A quick program\'s holds its job, route, Project Maps, worker agent and how many further workers it may start. Its formal name is StageConfiguration. The seat allocator\'s words for a program (its class, its care, its exceptions) are written in its `policy:` block too.'},
         {term: '📇 Card', also: ['Card'], text: 'A program\'s summary for you, shown in the App: its Purpose, its Result, and what is Owed.'},
         {term: 'SkyView', text: 'A program\'s page on what you want from it: what you are trying to get, how you will use the result, and at what scale.'},
         {term: 'Brief', also: ['Briefs', 'current Briefs'], text: 'A program\'s written assignment for its Conductor. Each Conductor\'s row in the registry lists the Briefs it works from; the current Briefs are the current Conductor\'s.'},
@@ -1080,6 +2356,46 @@ window.opcHelpContent = {
         {term: 'Wait', text: '`oc.sh seat wait ‹id›`: a background command that ends when a session stops, and prints the end of that session\'s final message.'},
         {term: 'ROUTE', text: 'The line at the top of a fork\'s or a forklift\'s report, just after its handle: what it did about programs already running on the same ground. PROCEED, PROCEED+NOTE, STEERED (it passed the request to the program that owns the subject), WAITING, or ASK DAN.'},
         {term: 'Receipt', text: 'A word the scripts use for several things, none of them an answer: a forklift\'s report Anchor Point; the id of a sent message, which `--wait-on` takes to re-attach; the record of a test run. This Help says *report* and *delivery confirmation* instead.'},
+      ]},
+      {title: 'The seat allocator: your words', terms: [
+        {term: 'Seat ladder', also: ['seat ladders', 'ladder', 'ladders'], text: 'For one block of roles (implementers, authors, findings, deciding, the Conductor, support, helpers), the seats you allow, in three tiers and in your order. A seat that is on no ladder never runs. You state the ladders once, on the *Seat ladders* page.'},
+        {term: 'Seat tier', also: ['tier', 'tiers', 'preferred', 'acceptable', 'last resort'], text: 'Where a seat stands on its ladder: *preferred*, *acceptable* or *last resort*. A tier is not a score. It sets how long a program waits for a better seat before taking this one: for an ordinary program, 23 hours for an acceptable seat and three days for a last resort. Unlisted means never.'},
+        {term: 'Audit ladder', also: ['audit level', 'audit levels', 'thorough', 'standard', 'light'], text: 'Your order of preference among three audit levels. *Thorough*: findings and adjudication after every piece. *Standard*: one audit after every piece. *Light*: one audit of the whole wave. A level is chosen like a seat, inside what a program\'s care admits, and changes only at a wave boundary.'},
+        {term: 'Class', also: ['classes', 'critical', 'important', 'ordinary', 'background'], text: 'A program\'s one word for how much it matters now: *critical*, *important*, *ordinary* or *background*. It sets two things: the program\'s share of each pool\'s line (1, ½, ⅓, ¼) and its patience (12 hours, 36 hours, 3 days, 7 days).'},
+        {term: 'Care', also: ['care word', 'strict', 'careful', 'flexible', 'open'], text: 'A program\'s one word for your importance of avoiding risk: how far down each ladder the allocator may go. *Strict*: the cast exactly as written. *Careful*: preferred seats only. *Flexible*: acceptable seats too. *Open*: last resorts too. It admits or excludes seats; it weighs nothing.'},
+        {term: 'Patience', text: 'How long a program waits for a better seat, in hours, set by its class. Later work loses half its value every *patience* hours. So an ordinary program (3 days) takes an acceptable seat only when its preferred one is more than about 23 hours away.'},
+        {term: 'Share', also: ['bucket', 'shares', 'buckets'], text: 'The most a program may spend of each pool\'s line, set by its class: the whole line, a half, a third or a quarter. A ceiling, not a reservation: it holds no room empty. Also called the program\'s bucket.'},
+        {term: 'Line', also: ['lines', 'pool\'s line', 'parallel line'], text: 'Two things, told apart by what owns them. **A pool\'s line** is its pace: the rate of spend that lands the pool at 85% by its own reset, recomputed at every look. **A program\'s lines** are its pieces of work in flight at once, each with every seat that serves it: "3 lines" is how wide the program runs.'},
+        {term: 'The queue', also: ['queue', 'place in the queue'], text: 'Your one ordered list of programs, running and waiting. It decides who starts first when room appears, who wins a contested pool, and who waits first when a pool has run ahead of its line. Only you reorder it.'},
+        {term: 'Exception', also: ['exceptions', 'permitted list', 'permitted lists'], text: 'A setting for one block, one role or one piece of one program, in its `policy:` block: a care word, a list of permitted seats, an audit level, a piece marked sensitive. A list binds: only its seats can run there.'},
+        {term: 'Reserve', also: ['Claude reserve'], text: 'About 10 Claude points a day held back for your own work (your Managers, their forks and quick workers), before any program\'s share is cut. Counted once across the three logins. One of your two numbers.'},
+        {term: 'Cash line', text: 'What the cash pool may spend in a day: $20 on OpenRouter. The other of your two numbers.'},
+        {term: 'Freeze', text: 'One word that stops the allocator, not your programs: it goes on saying what it would do and changes nothing, until you say go.'},
+        {term: 'Pin', text: 'A correction for one program: one block keeps its cast as written ("pin its implementers to Sol"). It writes a strict care for that block, and stands until you remove it.'},
+        {term: 'Hold', text: 'A correction for one program: its lines are left as they are, until you lift it.'},
+        {term: 'Undo', text: 'Restores the previous allocation for one program, and pins it for six hours.'},
+        {term: 'Gentle start', text: 'How the allocator goes live, in place of a week in shadow: its first look is a dry run you glance at; on your go it acts on one or two programs; it widens after a few good hours, on your word; a freeze is always one word away.'},
+      ]},
+      {title: 'The seat allocator: how it works', terms: [
+        {term: 'Pool', also: ['pools'], text: 'One subscription account the allocator spends from: a Claude login, a ChatGPT account, Kimi, GLM, Grok, DeepSeek on OpenCode Go, or OpenRouter cash. Each has its own unit (points, credits, dollars) and its own windows.'},
+        {term: 'Window', also: ['windows', 'five-hour window'], text: 'One real limit of a pool, over one stretch of time: a week, a month, any five hours, a model\'s own allowance, a cash day. Each window is its own limit, in its own unit, with its own reset. A pool has several.'},
+        {term: 'Hard cap', text: 'A pool window\'s outer limit: what is already committed (what is used, the legs in flight and the next stretch, counted high, plus your reserve) may not pass 95%. Above it no new leg starts on that pool. One of the four things that can pause a program.'},
+        {term: 'Rule loop', also: ['look', 'looks', 'the loop'], text: 'The script that runs every 15 minutes. Each run is a look: on fresh meters, by fixed rules, it moves a program\'s lines by one, makes the lowest program in the queue wait its turn, or starts the next one. It acts on measured spend only, never on a forecast.'},
+        {term: 'The plan', also: ['plan across resets'], text: 'The solver\'s layout of every program\'s work across the coming week, cut at every pool-window reset. It is solved again whenever something changes, and only its first stretch is acted on.'},
+        {term: 'Credit', text: 'For one program on one pool: what its share has allowed so far, less what it has spent. The rule loop moves a program\'s lines once its credit has drifted four hours of pace.'},
+        {term: 'Decision moment', also: ['decision moments'], text: 'One of the few times a choice is a judgment and goes to a chooser: a launch, a wave boundary, a pool about to expire, an exception, the daily review. Between them the routine look is mechanical.'},
+        {term: 'Efficient set', text: 'The few genuinely different plans left when the solver drops every plan that another beats on all counts: usually four to eight, of which three to five are shown, each with its consequence.'},
+        {term: 'Chooser', text: 'Whoever picks among the efficient set at a decision moment: you when you are there; the allocator agent otherwise, and only as far as you let it. The pick is recorded, and the rule loop holds it.'},
+        {term: 'Allocator agent', text: 'A frontier model woken only at a decision moment, to choose among priced plans or to show them to you. It never runs at a routine look, never invents a plan and never edits a word of yours.'},
+        {term: 'Compiler', text: 'The script that turns your ladders, each program\'s words and the queue into what a solver can use: the seats permitted for each role, and a factor for each word. It translates; it decides nothing.'},
+        {term: 'Evaluator', also: ['sweep', 'what-if', 'what if'], text: 'The one script that prices a plan: what it would spend on every pool window, how many lines it opens, when it finishes, how many repairs it draws. The solver and your what-ifs use the same one. A sweep is a grid of plans priced this way.'},
+        {term: 'Price tag', also: ['price tags', 'scorecard'], text: 'The evaluator\'s result for one plan for one program: its spend per pool window, its lines, its accepted work, its finish and its repairs, each figure labelled measured, prior or unmeasured.'},
+        {term: 'Problem file', text: 'What one solve is handed: the periods to every reset, every window, and every program with its share, patience, queue weight, permitted seats and price tags.'},
+        {term: 'Allocation', text: 'The solver\'s answer, with its reasons: for each program its lines, audit level, seats and pool, or a wait with its end, and the *why* and *to change it* lines the cockpit prints. A running program\'s Conductor is sent its row as one line.'},
+        {term: 'Cockpit', text: 'The one screen the allocator rewrites at every look: a headline, the pools, the programs, who waits, and what needs you. `oc.sh allocator status` prints it.'},
+        {term: 'Accepted work', also: ['line-hour', 'line-hours'], text: 'The allocator\'s unit of progress: an hour of one line\'s primary seat on the program\'s own listed work, counted only if it survives its audits. Repair legs are cost, not progress.'},
+        {term: 'Measured', also: ['prior', 'unmeasured', 'estimated'], text: 'The label on a figure. *Measured*: from your own ledger. *Prior*: a fleet figure standing in. *Unmeasured*: a fallback, for a seat that has never run in that role. A pool marked *estimated* has a meter that could not be read, or none.'},
+        {term: 'Sidecar', also: ['parallelization sidecar'], text: 'An agent inside a full program that proposes what work exists: its pieces, what builds on what, and which could run side by side. It proposes work, never arithmetic. A quick program has none.'},
       ]},
     ],
   }],

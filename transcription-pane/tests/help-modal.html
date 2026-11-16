@@ -5,8 +5,9 @@
 // The ❓ Help button and modal (help.js, help-content.js, help.css) on the actual desktop header (index.html + style.css) and
 // the actual /m top row (m.html + m.css + glare.css). No app.js or m.js: the button and modal need neither, and the button
 // row's existing order and the phone views' fit are checked as phone-glare.html and pane-toggles.html check them.
-// The modal: the organizing table on top, the two tabs under it, the table of contents beside one section, the entries'
-// rows and what opens in them, the Glossary and its terms' definitions, on the desktop (wide) and at phone width.
+// The modal: the organizing table on top, the tabs under it, the table of contents beside one section, the entries'
+// rows and what opens in them, the Seat allocator tab (its own organizing table, contents and sections, a worked example
+// shown as written), the Glossary and its terms' definitions, on the desktop (wide) and at phone width.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -41,14 +42,14 @@
     }
 
     // ---- the content, as data
-    const kinds=content.tabs[0],gloss=content.tabs[1],entriesOf=sec=>sec.items.filter(i=>i.id);
+    const kinds=content.tabs[0],alloc=content.tabs.find(t=>t.id==='allocator')||{sections:[],glance:{rows:[],columns:[],why:[]},columns:[]},gloss=content.tabs.find(t=>t.glossary),entriesOf=sec=>sec.items.filter(i=>i.id);
     const all=kinds.sections.flatMap(entriesOf),ids=all.map(e=>e.id);
     check('content: the organizing table has its four columns and three kinds, each naming its section',
       JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
       content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
       content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: two tabs, the kinds then the Glossary; the sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.length===2&&kinds.sections.length>=4&&gloss.id==='glossary'&&
+    check('content: three tabs, the kinds, the Seat allocator, then the Glossary; the kinds\' sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.map(t=>t.id).join()==='kinds,allocator,glossary'&&kinds.sections.length>=4&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
       kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
       kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
@@ -154,6 +155,78 @@
       boomTable.rows.some(r=>r[0]==='What it is handed'&&/\[\[packet\]\]/.test(r[1])&&/\[\[references block\]\]/.test(r[2]))&&
       ['packet','frame','references block','curated decision list','table of contents','block id','inline packet','earlier-record dock','manifest','dossier','delta','ceiling','decision','final']
         .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
+    // ---- The Seat allocator tab: written before the build, against the design [ap:ZWZOY2]; provisional where nothing is locked
+    const asec=id=>alloc.sections.find(s=>s.id===id)||{items:[],lead:[]},aall=alloc.sections.flatMap(entriesOf),aent=id=>JSON.stringify(aall.find(e=>e.id===id)||{});
+    const aunder=(sec,name)=>{const items=asec(sec).items,at=items.findIndex(i=>i.group&&i.group.includes(name));let out='';
+      for(let i=at+1;at>=0&&i<items.length&&!items[i].group;i++)out+=JSON.stringify(items[i]);return out;};
+    const atables=id=>asec(id).items.filter(i=>i.table).map(i=>i.table),raw=text=>/`|\*\*|\[\[|\]\]/.test(text);
+    check('allocator: a tab of its own between the kinds and the Glossary, with its own three columns (you say · what it changes · how long it stands) and its own organizing table: four deciders, one rule each; its ids are its own',
+      alloc.title==='Seat allocator'&&alloc.columns.join('|')==='You say|What it changes|How long it stands'&&
+      alloc.glance.columns.join('|')==='Who decides|What|When|Its one rule'&&
+      alloc.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='You>al-state|The rule loop>al-layers|The plan>al-layers|The allocator agent>al-agent'&&
+      alloc.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&alloc.glance.why.length===3&&
+      has(alloc.glance.why.join(' '),/most finished work/,/hours of waiting/,/only four things can pause a program/)&&
+      alloc.sections.every(s=>s.id.startsWith('al-'))&&aall.every(e=>e.id.startsWith('al-'))&&
+      new Set([...ids,...aall.map(e=>e.id)]).size===ids.length+aall.length&&!alloc.sections.some(s=>kinds.sections.some(k=>k.id===s.id)));
+    check('allocator: its sections in your order of care: the human interface (what you state, overriding, the cockpit, what can pause, the gentle start, a week), the formats, the layers (what runs when, the agent, how it chooses), then the asides ('+alloc.sections.map(s=>s.id).join(' · ')+')',
+      alloc.sections.map(s=>s.id).join(' ')==='al-state al-correct al-cockpit al-pause al-start al-week al-formats al-layers al-agent al-chooses al-scripts al-missing al-numbers'&&
+      alloc.sections.slice(0,10).every(s=>!s.aside)&&alloc.sections.slice(10).every(s=>s.aside));
+    check('allocator: every entry has an id, a category, a name and the three cells; what you state runs once (ladders, audit ladder, two numbers) then per program (class, care, queue, lists); the corrections run lightest first, then the two questions that change nothing ('+aall.length+' entries)',
+      aall.length>=17&&aall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
+      entriesOf(asec('al-state')).map(e=>e.id).join(' ')==='al-ladders al-audits al-two-numbers al-class al-care al-queue al-lists'&&
+      entriesOf(asec('al-correct')).map(e=>e.id).join(' ')==='al-freeze al-undo al-pin al-hold al-halt al-word al-never al-move al-why al-what-if'&&
+      ['al-why','al-what-if'].every(id=>/^Nothing/.test(aall.find(e=>e.id===id).lives))&&alloc.sections.filter(s=>entriesOf(s).length).length===2);
+    check('allocator: what you state, in the new system\'s words: three tiers (unlisted never runs), the audit ladder, two numbers; class is pace and patience at once; care admits seats and strict is the cast as written; lists bind; your 1 to 10 numbers a second spelling; Grok never above GLM',
+      has(aent('al-ladders'),/\*\*preferred\*\*, \*\*acceptable\*\* or \*\*last resort\*\*/,/A seat you do not list never runs/,/Grok is never placed above GLM/,/`model@level`/,/No model made in China in a company-facing program/)&&
+      has(aent('al-audits'),/\*\*thorough\*\*, then \*\*standard\*\*, then \*\*light\*\*/,/only at a wave boundary/i,/Maker and checker multiply/)&&
+      has(aent('al-two-numbers'),/10 points a day/,/\$20 a day on OpenRouter/,/counted once across the three logins/)&&
+      has(aent('al-class'),/\*\*critical\*\*, \*\*important\*\*, \*\*ordinary\*\* or \*\*background\*\*/,/1, ½, ⅓, ¼/,/12 hours, 36 hours, 3 days, 7 days/,/a ceiling, not a reservation/i,/67 to 74%/,/85 to 86%/)&&
+      has(aent('al-care'),/\*\*strict\*\*, \*\*careful\*\*, \*\*flexible\*\* or \*\*open\*\*/,/Strict means the cast exactly as written/,/admits or excludes/,/at most 11/)&&
+      has(aent('al-queue'),/The allocator never reorders the queue/,/Nothing is must-run/)&&
+      has(aent('al-lists'),/A list binds/,/a limit, not a preference/,/Astra \*\*or\*\* Fable/,/Astra \*\*and\*\* Fable/)&&
+      (()=>{const t=atables('al-state')[0];return !!t&&t.rows.map(r=>r.join('|')).join('\n')===
+        '**Critical**|The whole line|12 hours|4 hours|12 hours\n**Important**|Half|36 hours|12 hours|36 hours\n**Ordinary**|A third|3 days|23 hours|3 days\n**Background**|A quarter|7 days|54 hours|7 days';})()&&
+      /at most 11/.test(JSON.stringify(asec('al-state').items.filter(i=>i.note))));
+    check('allocator: the corrections say what changes and how long each stands: freeze until you say go; undo pinned six hours; pin and hold until removed; a halt only you lift; never and move a seat for every program; why and what-if change nothing',
+      has(aent('al-freeze'),/changes nothing/,/Until you say go/)&&has(aent('al-undo'),/Six hours/)&&has(aent('al-pin'),/implementers: \{care: strict\}/,/Until you remove the pin/)&&
+      has(aent('al-hold'),/Until you lift it/)&&has(aent('al-halt'),/never resumes a halt of yours/)&&has(aent('al-never'),/For every program/)&&has(aent('al-move'),/For every program/)&&
+      has(aent('al-what-if'),/same \[\[evaluator\]\] the solver uses/,/lines, audit level, care, class, one named seat on or off/));
+    check('allocator: the cockpit is a worked example and a line-by-line table (the headline, next change and why, due next, pools and every window, why, to change it, waiting, needs you); only four things pause a program, each with its end, and a forecast never does; the gentle start has four steps and no week in shadow; a week walked through',
+      (()=>{const code=(asec('al-cockpit').items.find(i=>i.code)||{code:[]}).code.join('\n'),t=atables('al-cockpit')[0];
+        return has(code,/nothing needs you/,/^Next change:/m,/^Due next:/m,/^POOLS/m,/^PROGRAMS/m,/^WAITING/m,/^NEEDS YOU/m,/why: /,/to change it: /,/five-hour window/)&&!raw(code)&&
+          !!t&&t.rows.map(r=>r[0]).join('|')==='**The headline**|**Next change, and why**|**Due next**|**Pools**|**Every window**|**A program\'s row**|**why …**|**to change it …**|**Waiting**|**Needs you**|**Last changes**';})()&&
+      (()=>{const t=atables('al-pause')[0];return /A forecast alone never does/.test(asec('al-pause').lead[0])&&!!t&&t.rows.length===4&&
+        t.rows.map(r=>r[0]).join('|')==='**1 · A pool\'s hard cap**|**2 · Its turn in the queue**|**3 · Its own cap**|**4 · Your halt**'&&t.rows.every(r=>r.length===5&&r.every(Boolean))&&
+        /\*\*measured\*\*/.test(t.rows[1][1])&&has(aunder('al-pause','What never pauses a program'),/A forecast/,/58 to 90/,/about 8/);})()&&
+      (()=>{const t=atables('al-start')[0];return /no week in shadow/.test(asec('al-start').lead[0])&&!!t&&t.rows.length===4&&/dry run/.test(t.rows[0][0])&&/acts on nothing/.test(t.rows[0][1])&&
+        /one or two programs/.test(t.rows[1][0])&&/freeze is always one word away/.test(t.rows[3][0]);})()&&
+      (()=>{const t=atables('al-week')[0];return !!t&&t.columns.join('|')==='When|What happens|What you see|Who decided'&&t.rows.length>=12&&t.rows.every(r=>r.length===4&&r.every(Boolean));})());
+    check('allocator: the six formats, stage by stage, each with a worked example, and marked provisional: the Seat ladders page, the policy: block, the queue page, the compiler between, the meters and telemetry, the price tag, the problem file, the allocation and the line a Conductor is sent',
+      (()=>{const f=asec('al-formats'),groups=f.items.filter(i=>i.group).map(i=>i.group),codes=f.items.filter(i=>i.code),six=atables('al-formats')[0];
+        return /Provisional/.test(f.lead.join(' '))&&!!six&&six.rows.length===6&&six.rows.map(r=>r[0].replace(/[*`]/g,'')).join('|')===
+          '1 · The Seat ladders page|2 · A program\'s policy: block|3 · The queue page|4 · The price tag|5 · The problem file|6 · The allocation'&&
+          [1,2,3,4,5,6].every(n=>groups.some(g=>g.startsWith('Format '+n+' · ')))&&groups.some(g=>/The compiler/.test(g))&&groups.some(g=>/Meters and telemetry/.test(g))&&
+          codes.length>=7&&codes.every(c=>!raw(c.code.join('\n')))&&
+          has(aunder('al-formats','The compiler'),/Lists bind/,/Strict is the cast as written/,/No Chinese-made model in a company-facing program/,/Judgment roles on Claude/)&&
+          has(aunder('al-formats','Meters and telemetry'),/every window of every subscription/,/Role × model × thinking level/,/wall-clock and the tokens a seat takes for its piece/,/Go has no meter/)&&
+          has(aunder('al-formats','Format 1'),/seat_ladders:/,/last_resort: \[grok-4\.7@high, deepseek-v4\.1-flash@max\]/,/claude_reserve_points_a_day: 10/)&&has(aunder('al-formats','Format 2'),/class: ordinary/,/care: flexible/)&&
+          has(aunder('al-formats','Format 4'),/price_tag:/,/measured/,/prior/)&&has(aunder('al-formats','Format 5'),/patience_hours: 72/,/queue_weight: 0\.9/)&&has(aunder('al-formats','Format 6'),/lines_allowed: 2/,/Lines allowed: 2 · audit: thorough/);})());
+    check('allocator: the layers: the rule loop every 15 minutes on measured spend (six rules), the plan across every pool\'s resets acting on its first stretch, the efficient set; the agent only at five decision moments, among three to five priced plans, and what it may decide while you are away; one sentence, four criteria, no weights, the GPT-or-GLM example',
+      (()=>{const l=atables('al-layers');return l.length>=2&&l[0].rows.length===3&&/Every 15 minutes/.test(l[0].rows[0][2])&&/Never acts on a forecast/.test(l[0].rows[0][5])&&
+        l[1].rows.map(r=>r[0]).join('|')==='**Throttle**|**Wait your turn**|**Window watch**|**Hard cap**|**Start**|**Extras**'&&
+        has(aunder('al-layers','The plan'),/about fourteen periods/,/Only the first stretch is acted on/)&&has(aunder('al-layers','The efficient set'),/four to eight/,/Three to five are shown/);})()&&
+      (()=>{const a=atables('al-agent');return a.length>=3&&/no model in the loop at all/.test(asec('al-agent').lead[0])&&/It does not allocate/.test(asec('al-agent').lead[1])&&
+        a[0].rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='A launch, or a change to the queue|A wave boundary|A pool about to expire|An exception|The daily review'&&
+        a[2].columns.join('|')==='|While you are away|When you are there'&&/background program/.test(a[2].rows[1][0])&&/^No\./.test(a[2].rows[2][1])&&/^Never/.test(a[2].rows[3][1]);})()&&
+      (()=>{const c=atables('al-chooses');return c.length>=3&&/never trades a limit/.test(asec('al-chooses').lead[0])&&c[0].rows.length===4&&/Limits/.test(c[0].rows[0][1])&&
+        has(aunder('al-chooses','Why there are no weights'),/hours of waiting/)&&/It waits/.test(c[2].rows[0][2])&&/All on GLM, now/.test(c[2].rows[0][3])&&/All on GLM, now/.test(c[2].rows[2][2]);})());
+    check('allocator: the asides (commands and files with what exists today, when something is missing, every derived number) and the Glossary\'s new words; every table row is as wide as its header; no week in shadow as a step, and never a receipt',
+      has(JSON.stringify(asec('al-scripts')),/oc\.sh allocator status/,/oc\.sh allocator replay/,/HiGHS/,/regression check/,/Provisional/)&&
+      (asec('al-missing').items[0].list||[]).length>=7&&atables('al-numbers').length===4&&
+      alloc.sections.every(s=>atables(s.id).every(t=>t.rows.every(r=>r.length===t.columns.length&&r.every(Boolean))))&&
+      ['class','care','seat tier','seat ladder','audit ladder','patience','share','bucket','line','the queue','efficient set','chooser','decision moment','rule loop','freeze','pin','gentle start','compiler','price tag','problem file',
+        'pool','window','hard cap','cockpit','evaluator','allocation','allocator agent','accepted work','measured','sidecar','credit','the plan'].every(t=>terms.has(t))&&
+      /model@level/.test(terms.get('seat').text)&&!/receipt/i.test(JSON.stringify(alloc))&&!/shadow mode|a week in shadow before/i.test(JSON.stringify(alloc))&&/Seat allocator/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -186,16 +259,16 @@
     check('desktop: beneath it, "'+content.glance.whyTitle+'" and its three reasons; the third keeps the boom a question, tool calls inside it',
       rect(why()).top>=rect(table()).bottom-1&&q('h3',why()).textContent===content.glance.whyTitle&&qa('li',why()).length===3&&
       /A job:/.test(qa('li',why())[0].textContent)&&/A question:/.test(qa('li',why())[1].textContent)&&/A boom:.*inside the question/.test(qa('li',why())[2].textContent));
-    check('desktop: two tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected',tabs().length===2&&tabs()[0].getAttribute('aria-selected')==='true'&&
-      tabs()[1].textContent==='Glossary'&&tabs()[1].getAttribute('aria-selected')==='false');
-    const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec');
+    check('desktop: three tabs under it ('+tabs().map(t=>t.textContent).join(' | ')+'), the first selected',tabs().length===3&&tabs()[0].getAttribute('aria-selected')==='true'&&
+      tabs()[1].textContent==='Seat allocator'&&tabs()[2].textContent==='Glossary'&&tabs().slice(1).every(t=>t.getAttribute('aria-selected')==='false'));
+    const pane=()=>q('.opc-help-kinds-pane'),toc=()=>q('.opc-help-toc'),main=()=>q('.opc-help-main'),secs=()=>qa('.opc-help-toc-sec',pane());
     const pageOf=id=>q('.opc-help-page[data-section="'+id+'"]'),current=()=>secs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join();
     check('desktop: below, a table of contents on the left and one section on the right, most of the width ('+Math.round(rect(main()).width/box().width*100)+'%)',
       shown(toc())&&rect(toc()).right<=rect(main()).left+1&&Math.abs(rect(toc()).top-rect(main()).top)<2&&rect(main()).width>=box().width*.72&&
       rect(toc()).top>=rect(q('.opc-help-tabs')).bottom-1);
     check('desktop: the contents list Jobs, Questions or looks, Messages and The boom, stage by stage, then Doorbells and Edge cases; Jobs is on show with its entries listed',
       secs().map(s=>s.querySelector('b').textContent).join('|')==='Jobs|Questions or looks|Messages|The boom, stage by stage|Doorbells|Edge cases'&&current()==='jobs'&&
-      qa('.opc-help-toc-items').filter(shown).length===1&&qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item').length===7&&
+      qa('.opc-help-toc-items').filter(shown).length===1&&qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',pane()).length===7&&
       qa('.opc-help-page').filter(shown).length===1&&shown(pageOf('jobs'))&&qa('tbody tr',table())[0].classList.contains('opc-help-here'));
     const entries=id=>qa('details.opc-help-entry',pageOf(id)),entry=id=>q('#opc-help-e-'+id);
     const jobs=()=>pageOf('jobs');
@@ -276,11 +349,40 @@
     check('desktop: Edge cases, last: named cases, asking a busy agent among them',current()==='edges'&&qa('.opc-help-cases dt',pageOf('edges')).length>=6&&
       /middle of its work/.test(q('.opc-help-cases dt',pageOf('edges')).textContent));
 
-    // ---- the Glossary
+    // ---- the Seat allocator tab: its own organizing table, contents and sections; the kinds tab is left as it was
     tabs()[1].click();await sleep(10);
+    const ap=()=>q('.opc-help-kinds-pane[data-tab="allocator"]'),aglance=()=>q('.opc-help-glance[data-tab="allocator"]'),asecs=()=>qa('.opc-help-toc-sec',ap());
+    const acurrent=()=>asecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),amain=()=>q('.opc-help-main',ap());
+    check('desktop: the Seat allocator tab shows its own organizing table in place of the kinds\' (four deciders, a row each, the bar naming it), its own contents ('+asecs().length+' sections, the asides under a rule) and What you state on show with its seven entries under the tab\'s own three columns',
+      tabs()[1].getAttribute('aria-selected')==='true'&&shown(ap())&&!shown(pane())&&shown(aglance())&&!shown(glance())&&rect(aglance()).bottom<=rect(q('.opc-help-tabs')).top+1&&
+      qa('tbody tr',aglance()).map(r=>r.querySelector('th button').textContent).join('|')==='You|The rule loop|The plan|The allocator agent'&&
+      qa('thead th',aglance()).map(t=>t.textContent).join('|')===alloc.glance.columns.join('|')&&/four deciders/.test(q('.opc-help-glance-toggle').textContent)&&qa('li',q('.opc-help-why',aglance())).length===3&&
+      asecs().length===alloc.sections.length&&acurrent()==='al-state'&&qa('.opc-help-page',ap()).filter(shown).length===1&&shown(pageOf('al-state'))&&
+      qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',ap()).length===7&&qa('.opc-help-toc-rule',ap()).length===1&&
+      qa('tbody tr',aglance())[0].classList.contains('opc-help-here')&&qa('details.opc-help-entry',pageOf('al-state')).length===7&&
+      qa('.opc-help-cols span',pageOf('al-state')).slice(1).map(c=>c.textContent).join('|')===alloc.columns.join('|'));
+    const lad=entry('al-ladders');q('summary',lad).click();await sleep(10);
+    check('desktop: an allocator entry opens to its reasons, then a worked example under "How it is written", then the labelled details; a colour to each of its categories',
+      lad.open&&qa('.opc-help-brief .opc-help-block h4',lad).length===3&&qa('.opc-help-fields dt',lad)[0].textContent==='How it is written'&&/seat_ladders:/.test(q('.opc-help-run',lad).textContent)&&
+      colour('al-ladders')===colour('al-audits')&&new Set(['al-ladders','al-class','al-freeze','al-why'].map(colour)).size===4);
+    q('th button',qa('tbody tr',aglance())[3]).click();await sleep(10);
+    check('desktop: a row of the allocator\'s table opens its section (the allocator agent), marks only that row, and the contents follow',acurrent()==='al-agent'&&shown(pageOf('al-agent'))&&!shown(pageOf('al-state'))&&
+      qa('tbody tr',aglance()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,false,true'&&amain().scrollTop===0);
+    asecs()[2].click();await sleep(10);
+    const cock=pageOf('al-cockpit'),sample=q('.opc-help-run',cock);
+    check('desktop: the cockpit\'s sample screen is one block, shown as written, above its line-by-line table; the page never widens',acurrent()==='al-cockpit'&&!!sample&&sample.tagName==='PRE'&&
+      /^ALLOCATOR · /.test(sample.textContent)&&sample.querySelectorAll('span').length>20&&!!(sample.compareDocumentPosition(q('.opc-help-table',cock))&4)&&
+      amain().scrollWidth<=amain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    tabs()[0].click();await sleep(10);
+    check('desktop: back on the kinds, their own table is on top again and their section is as it was left; show() with an allocator section switches tab, and back',shown(pane())&&shown(glance())&&!shown(aglance())&&current()==='edges'&&
+      (dw.managerHelp.show('al-formats'),shown(ap())&&acurrent()==='al-formats'&&shown(aglance())&&!shown(glance())&&tabs()[1].getAttribute('aria-selected')==='true')&&
+      (dw.managerHelp.show('edges'),shown(pane())&&current()==='edges'&&shown(glance())&&!shown(aglance())&&tabs()[0].getAttribute('aria-selected')==='true'));
+
+    // ---- the Glossary
+    tabs()[2].click();await sleep(10);
     const gp=()=>q('.opc-help-glossary'),gterms=()=>qa('.opc-help-gloss-term',gp()).filter(shown);
     const count=gloss.glossary.reduce((n,g)=>n+g.terms.length,0);
-    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[1].getAttribute('aria-selected')==='true'&&shown(gp())&&
+    check('desktop: the Glossary tab: '+count+' terms in '+gloss.glossary.length+' groups, in columns, the table still above it',tabs()[2].getAttribute('aria-selected')==='true'&&shown(gp())&&
       !shown(pane())&&shown(glance())&&gterms().length===count&&count>=40&&qa('.opc-help-gloss-group h3',gp()).length===gloss.glossary.length&&
       new Set(gterms().map(t=>Math.round(rect(t).left))).size>=2&&gterms().some(t=>q('dt',t).textContent==='Job'));
     const find=q('.opc-help-find',gp()),type=async v=>{find.value=v;find.dispatchEvent(new dw.Event('input',{bubbles:true}));await sleep(10);};
@@ -326,9 +428,9 @@
     const prow=pq('.opc-help-kinds tbody tr');
     check('phone: the organizing table comes first, each kind a card, each cell under its column\'s name',rect(pq('.opc-help-glance')).top<rect(pq('.opc-help-tabs')).top&&
       pw.getComputedStyle(prow).display==='block'&&rect(prow.cells[1]).top>=rect(prow.cells[0]).bottom-1&&rect(prow.cells[3]).top>=rect(prow.cells[2]).bottom-1&&
-      pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pqa('.opc-help-why li').length===3);
-    check('phone: then the two tabs, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===2&&
-      rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set(pqa('.opc-help-toc-sec').map(s=>Math.round(rect(s).top))).size===1&&
+      pw.getComputedStyle(prow.cells[2],'::before').content==='"The long answer lives"'&&[...prow.cells].every(inside)&&pq('.opc-help-glance').querySelectorAll('.opc-help-why li').length===3);
+    check('phone: then the three tabs, the contents as one row of chips, and the section under them',pqa('[role="tab"]').length===3&&
+      rect(pq('.opc-help-toc')).top>=rect(pq('.opc-help-tabs')).bottom-1&&new Set([...pq('.opc-help-toc').querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&
       !pqa('.opc-help-toc-items').some(shown)&&rect(pq('.opc-help-page:not([hidden])')).top>=rect(pq('.opc-help-toc')).bottom-1);
     pov.querySelectorAll('.opc-help-toc-sec')[1].click();await sleep(10);
     const pask=pq('#opc-help-e-ask'),pcells=[...pask.querySelectorAll('summary .opc-help-cell')];
@@ -348,6 +450,17 @@
       pw.getComputedStyle(pmodes.cells[3],'::before').content==='"The threshold"'&&rect(pmodes.cells[2]).top>=rect(pmodes.cells[1]).bottom-1&&
       [...pst.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card')].every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[1].click();await sleep(10);
+    const pal=pq('.opc-help-kinds-pane[data-tab="allocator"]'),pag=pq('.opc-help-glance[data-tab="allocator"]'),parow=pag.querySelector('tbody tr');
+    check('phone: the Seat allocator tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, its first section under them, nothing wider than the screen',shown(pal)&&shown(pag)&&!shown(pq('.opc-help-glance'))&&
+      pw.getComputedStyle(parow).display==='block'&&pw.getComputedStyle(parow.cells[3],'::before').content==='"Its one rule"'&&[...parow.cells].every(inside)&&
+      new Set([...pal.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pal.querySelector('.opc-help-page[data-section="al-state"]'))&&
+      pbody.scrollWidth<=pbody.clientWidth+1);
+    pal.querySelectorAll('.opc-help-toc-sec')[2].click();await sleep(10);
+    const pcock=pal.querySelector('.opc-help-page[data-section="al-cockpit"]'),psample=pcock.querySelector('.opc-help-run');
+    check('phone: the cockpit\'s sample screen wraps inside the screen, and each row of its line-by-line table is a card',shown(pcock)&&inside(psample)&&psample.scrollWidth<=psample.clientWidth+1&&
+      pw.getComputedStyle(pcock.querySelector('.opc-help-table tbody tr')).display==='block'&&[...pcock.querySelectorAll('.opc-help-table td, .opc-help-note, .opc-help-text')].every(inside)&&
+      pbody.scrollWidth<=pbody.clientWidth+1);
+    pqa('[role="tab"]')[2].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     const soft=()=>pw.getComputedStyle(pq('.opc-help-gloss-term dd')).color,dim=soft();
