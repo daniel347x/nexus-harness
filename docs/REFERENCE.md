@@ -437,7 +437,11 @@ model/agent work. Native gatherer usage and sealed usage are separate.
 
 **Evidence and storage.** `oc_view_story` walks the complete numeric registry, whole report notes including dated
 continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and
-selected explanatory human/Navigator accounts. It preserves completed/child-Dock/archive provenance, directly
+selected explanatory human/Navigator accounts. **The current overlays are the live ones:** the plan, scope, Ledger,
+the one live ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, all
+guaranteed; an earlier-record, archived, outside or completed plan, scope or Ledger is guaranteed history labelled
+not current, every other ConductorState copy (verbatim or pruned) soft history, and Dan's Authorization (by its
+title) guaranteed history. It preserves completed/child-Dock/archive provenance, directly
 follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
 invented reports/waves. **Every consolidator's FINAL is guaranteed:** each `⚖️ CONSOLIDATION` record (by its title,
 else its own gate record's `artifact: Consolidation`) is a whole `consolidation` record in history order beside its
@@ -458,9 +462,12 @@ writer completion time, define the successful cut; changes arriving during work 
 of unchanged content is not progress. The background owner and standalone collector reuse the seal path's
 fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK clients' SSE event limit and stale
 sockets after gatherer/writer waits. References absent from the program inventory use whole shallow cached notes
-first, retaining archive provenance and the supported whole-note fallback. Reference expansion follows program
-records, explicit seed/registry/actual-job records even outside discovery, and linked human explanations; other
-outside context does not recursively import unrelated program histories.
+first, retaining archive provenance and the supported whole-note fallback. **The packet renders the program's own
+material only** (Dan, 2026-11-16): reference expansion follows explicit ownership alone (the seed's records, the
+registry's Briefs and reports, the quick job, the `quick_state`/`conductor_state` pointers of its own notes), even
+outside discovery; a link a note merely names is never read. Both modes read the program's earlier-record Docks.
+Every block's heading starts with its id, `### B0001 · ‹class› · ‹handle› · ‹title› …` (the changes file's are
+`C0001` …).
 
 Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
 `gathering.md`/`gathering.json`, `program.json`, `threads.json` (follow-up decisions), small
@@ -493,16 +500,28 @@ env agent if non-Chinese, else Grok; a Grok refusal falls back to `quick-haiku55
 helpers only on `quick-haiku55-high`, and a helper seen on another provider is named on the account's
 investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
 the caller's Manager Session receipt Dock. It receives the frame inline in its first message (the 📇 card whole,
-its Result and Owed a dated snapshot, then the SkyView and the current Briefs, as the writer gets them), the
+its Result and Owed a dated snapshot, then the SkyView and the current Briefs, as the writer gets them), then, for
+the gatherer alone, the **references block** (`oc_view_sources.references`: Part A, every Anchor Point, Dock, slice
+group, `{"tags", "root"}` parcel and file path the StageConfiguration or a quick `policy:` block names; and the
+**curated DECISION list**, each DECISION with only the references it names that the packet neither carries nor
+names elsewhere; reference lines only, never the writer's) and the packet's **table of contents** (below), the
 deterministic packet file, an identities-only inventory, the current messages, and on a delta the base account and
 the changes file, with a **select, never answer** brief and a selection target of about **450K tokens** (`SELECTION_TOKENS`),
 less only what the writer's frame (orientation, current messages, a delta's base) leaves under the 700K
 ceiling, never below 60K; past that the ceiling guard's trim order above applies. The brief gives Dan's order of
 evidence: **the FINALs first**, primary and above the Conductor Reports, selected whole (an open scope's current
 PREFIX counts the same); **leg Results secondary**, watched for what only they hold; then Conductor Reports,
-decisions and the Ledger. It lists every FINAL (handle, FINAL or PREFIX, form, state, scope, Conductor, size) and
-every leg Result (handle, leg, unit, Conductor and note lines) as available material, and tells it to read every
-assistant message of each round it looks at. Earlier boom
+decisions and the Ledger. It counts the FINALs and leg Results, which the table of contents lists (a FINAL with its
+scope, a leg Result with its leg, unit and note lines; a leg with no Result yet is one count line), and tells it to
+read every assistant message of each round it looks at. **The table of contents** (`oc_view_story.packet_toc`, every
+gatherer in both modes and both tool jobs) has one line per packet block, `‹id› L‹first›-‹last› ‹size› ‹kind›
+‹handle› ‹title›` (size in characters; titles cropped at 128, a DECISION's at 256; `DECISION+` when the curated list
+names it; a 📦 for an archived node), under one heading per section and Conductor saying where its blocks came from
+(live, an earlier-record Dock with 📦 when archived, or by reference), and one line each for the registry spine, the
+current material and the Source qualifications. Inline it walks back to 132,000 characters (soft lines folded into
+their heading, then the largest groups collapsed, never the orientation); the whole table is `packet-toc.md` beside
+`deterministic-packet.txt`. Ids are that run's file's block ids, never a manifest locator; lines are 1-based as
+`sed -n` and `rg -n` print them; `rg -n '^### B[0-9]{4} · '` lists exactly the blocks. Earlier boom
 accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
 cite, unless the question is about the account itself; a FINAL is the program's own record.
 It may approve a file whole with one manifest `file` line, read deeper (APs anywhere, archives, maps/slices,
@@ -510,7 +529,8 @@ code/files, session histories, saved queries) and ask the **current Conductor** 
 agents ask more widely, below), never steers or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
 weaken seat-base abort-on-error behavior. Read windows/archive labels/query paging and source hashes remain
 provenance. A bare `symbol` line is `beacon.snippet`'s guarded call, as in a seat base (header, file line numbers;
-past 64 lines a partial item whose elision row names the window that reads the rest). A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
+past 64 lines a partial item whose elision row names the window that reads the rest); both briefs name its
+arguments: `start_line=`/`end_line=`, `limit=`, `max_lines=0`, and `file_path=` for an ambiguous name. A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
 The displayed account names the gatherer's actual model.
 
 **Tool mode: every question, answered by agents that dig** (`oc_view_answer.py`, `oc_view_sources.py`; design:
@@ -528,21 +548,23 @@ question, *--summary-model names the standing account's writer, which a question
 answering agent's first message. It is a cost knob, never part of the key: a stored answer is shown whatever size
 is asked, and `--refresh --tools 300K` rebuilds it bigger.
 
-The owner reads the packet with the program's earlier-record Docks and builds the deterministic **other-sources
-index** (`other_sources`: what the StageConfiguration or a quick program's `policy:` names, one consolidated entry
-per item; the program's sessions with role, model and liveness; the outside references only its DECISIONs name),
-kept as `other-sources.md`/`.json` in the run's scratch and appended to orientation. Then **the gatherer always
+The owner reads the packet with the program's earlier-record Docks and builds, from one batched title read, the
+**references block** (Part A and the curated DECISION list, as for the standing gatherer above; `references.md`) and
+the deterministic **other-sources index** (`other_sources`: Part B, the program's sessions with role, model and
+liveness), kept as `other-sources.md`/`.json` in the run's scratch and appended to orientation after the frame, the
+block first: the gatherer and the answering agent read both inline, and neither part is ever listed twice. Then **the gatherer always
 runs** (`quick-grok47sub-xhigh`): at or under D (route `direct`, job `outside`) the whole packet goes to the
-answering agent and the gatherer brings what lies outside it (the index's items, code, session histories, the
-program's agents' answers); over D (route `gathered`, job `select`) it also selects packet evidence, FINALs first.
+answering agent and the gatherer brings what lies outside it (the references' items, code, session histories, the
+program's agents' answers), with a packet of at most 264,000 characters (`INLINE_PACKET_CHARACTERS`) also inline in
+its first message under `# The packet`, byte for byte the file; over D (route `gathered`, job `select`) it also selects packet evidence, FINALs first.
 It hands over one manifest, its `dossier.md` (its labelled summaries, every Q&A it used verbatim) and boom-local
 `earlier N` lines (an earlier question it picks, lifted out before oc_pack parses the rest), and measures the result
 before it finishes with `oc.sh view_run --measure RUN` (exit 0 fits, 1 over, 2 the run or manifest missing). An
-extraordinarily long frame, over C ÷ 2 before the index joins it, is shaped first ([ap:GMOCN3] §4): every current
+extraordinarily long frame, over C ÷ 2 before the references block and the index join it, is shaped first ([ap:GMOCN3] §4): every current
 Brief but the newest goes by reference, then the newest Brief and the SkyView are cropped head and tail around a line
-naming the whole text; the card and the index are never cropped, and the packet's file keeps every text whole. The
+naming the whole text; the card, the references block and the index are never cropped, and the packet's file keeps every text whole. The
 ceiling is the safety net: one trim turn, oldest-first drops of selected packet evidence (gathered) or the packet's
-oldest history (direct), never orientation, the index or the outside hand-off, then the middle crop of the current
+oldest history (direct), never a DECISION, orientation, the index or the outside hand-off, then the middle crop of the current
 messages, then the oldest attached earlier answer; still over C, the build fails with a one-line reason. Then one
 fresh programless **answering agent** (`quick-opus55-xhigh`; launcher `oc_view.answer`, row `MGR_TOOL.boom`, target
 (C + 150K) ÷ its window) starts with its brief (the sealed writer's `SYSTEM` and `FOCUS_SYSTEM` verbatim), three

@@ -209,9 +209,10 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
 
     held = [("a selection the gatherer made for this question" if gathered else
              "the program's whole deterministic packet") + f" (about {opus_tokens(prompt):,} tokens)",
-            "the orientation frame (the card whole, its Result and Owed a dated snapshot; the SkyView, the current "
-            "Briefs, and the other-sources index: what the program uses outside itself, its sessions, the references "
-            "its decisions name)"]
+            "the orientation frame (the card whole, its Result and Owed a dated snapshot; the SkyView and the current "
+            "Briefs; then the references block: every Anchor Point, Dock, slice group, parcel and file path the "
+            "program's StageConfiguration or `policy:` block names, and each DECISION that brings in a reference the "
+            "packet neither carries nor names; then the other-sources index: the program's sessions)"]
     if GATHERED_HEAD in prompt:
         held.append(f"what the gatherer brought from outside the packet, under `{GATHERED_HEAD}` (its excerpts, its "
                     "labelled summaries, and the answers it got from the program's agents)")

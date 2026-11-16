@@ -129,8 +129,11 @@ writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automa
 Every question (--hint, --hint-file; tool mode, specification [ap:GMOCN3]; --tools [SIZE] sets its size) asks one
 named program, with agents that use tools: the gatherer always runs (the whole packet goes to the answering agent at
 or under the size's budget D, and the gatherer brings what lies outside it; over D it also selects), then one fresh
-answering agent reads that material, may look further and ask the program's own agents, and answers. A question
-with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
+answering agent reads that material, may look further and ask the program's own agents, and answers. Every
+gatherer, in both modes, reads the packet file (the program's own records, its earlier-record Docks included) with the
+frame inline, then the references block (what the StageConfiguration and the DECISIONs name; never the standing
+writer's) and the packet's table of contents (whole in packet-toc.md); at or under D a packet of at most 264,000
+characters is inline too. A question with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
 first passes one small sealed call that picks, from the program's last 10 stored questions, those it follows up on,
 reading their whole answers; they are attached verbatim with their answers and join its cache key; a --standalone
 question skips that call and is never offered to it. Its answer has its own key (the question plus the "tools"
@@ -1722,7 +1725,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
                     help="the gatherer, in both modes: standing-account builds over the budget, and every question "
                          "(default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-xhigh for a question, "
-                         "quick-grok47sub-high for the standing account); an unknown name warns and uses the default")
+                         "quick-grok47sub-high for the standing account); an unknown name warns and uses the default. "
+                         "It reads the packet file (the program's own records, its earlier-record Docks included) "
+                         "with the frame inline, then the references block (what the StageConfiguration and the "
+                         "DECISIONs name; never the standing writer's) and the packet's table of contents (whole in "
+                         "packet-toc.md); on a question at or under D a packet of at most 264,000 characters is inline "
+                         "too")
     ap.add_argument("--helper-agent", metavar="AGENT", default=None,
                     help="a question (tool mode): the agent for the legwork helpers the gatherer may start (default: "
                          "OC_VIEW_HELPER_AGENT, else quick-ds41go-flash); an unknown name warns and uses the default; "

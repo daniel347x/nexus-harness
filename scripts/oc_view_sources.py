@@ -928,8 +928,9 @@ def _references_block(parts, notes, packet_path=None):
     """The references block's text, entries (Part A's rows and one row per new reference, part "C") and measure."""
     part_a = _part_a(parts["parsed"], parts["stageHandle"], parts["partA"])
     blocks = [REFERENCES_HEAD, REFERENCES_INTRO, part_a]
-    if parts["decisionCount"]:
-        blocks.append(_decisions_text(parts["decisions"], packet_path, parts["decisionCount"]))
+    listed = _decisions_text(parts["decisions"], packet_path, parts["decisionCount"]) if parts["decisionCount"] else ""
+    if listed:
+        blocks.append(listed)
     if notes:
         blocks.append("Notes: " + " ".join(dict.fromkeys(notes)))
     text = "\n\n".join(blocks) + "\n"
@@ -945,7 +946,7 @@ def _references_block(parts, notes, packet_path=None):
     return {"text": text, "entries": parts["partA"] + rows_c,
             "decisions": [entry["decision"].get("id") for entry in parts["decisions"]],
             "measure": {"characters": len(text), "estimatedTokens": opus_tokens(text),
-                        "parts": {"A": len(part_a), "decisions": len(text) - len(part_a)},
+                        "parts": {"A": len(part_a), "decisions": len(listed)},
                         "items": {"A": sum(row["kind"] in ("handle", "path", "group", "parcel") for row in parts["partA"]),
                                   "decisions": len(parts["decisions"]), "references": len(rows_c)}}}
 
