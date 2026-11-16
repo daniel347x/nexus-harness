@@ -54,3 +54,23 @@ def test_fable_52_is_priced_at_its_own_list_price_never_as_fable_5(tmp_path):
     usd = dict(db.execute("SELECT id, api_proxy_usd FROM calls").fetchall())
     assert usd["c0"] == pytest.approx(8 + 10 * 0.2 + 40)                  # Fable 5.2: $8 / $0.20 / $40 per M
     assert usd["c1"] == pytest.approx(10 + 10 * 0.25 + 50)                # Fable 5.1 unchanged, from the catalog
+
+
+def test_peak_multipliers_are_data_for_actual_calls(tmp_path, monkeypatch):
+    monkeypatch.setitem(prices.PEAK_CLOCKS["opencode-go"], "multiplier", 3)
+    monkeypatch.setitem(prices.PEAK_CLOCKS["zai"], "multiplier", 3)
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    for cid, provider, model, stamp in (
+        ("go_peak", "opencode-go", "deepseek-v4.1-flash", MON_PEAK),
+        ("go_off", "opencode-go", "deepseek-v4.1-flash", MON_OFF),
+        ("glm_peak", "zai-coding-plan", "glm-5.3", MON_PEAK),
+        ("glm_off", "zai-coding-plan", "glm-5.3", MON_OFF),
+    ):
+        db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
+                   "cache_read,cache_write,output) VALUES (?,'s',?,?,?,1,1000000,0,0,0)",
+                   (cid, stamp, provider, model))
+    prices.seed_prices(db, catalog=tmp_path / "no-catalog")
+    prices.price_calls(db)
+    rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM calls")}
+    assert rows["go_peak"]["api_proxy_usd"] == pytest.approx(3 * rows["go_off"]["api_proxy_usd"])
+    assert rows["glm_off"]["glm_credits"] == pytest.approx(rows["glm_peak"]["glm_credits"] / 3)

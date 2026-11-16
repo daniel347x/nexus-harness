@@ -40,6 +40,8 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from allocator_providers import load_provider_data
+
 SCHEMA_IN = "seat-allocation-problem/1"
 SCHEMA_OUT = "seat-allocation-solution/1"
 SOLVER_VERSION = "1.0"
@@ -55,10 +57,11 @@ FASTEST = (0.80, 0.10, 0.05, 0.05)
 THRIFTY = (0.20, 0.50, 0.25, 0.05)
 SEAT_ORDER = ("conductor", "deciding", "exhaustive", "implementer", "recon", "consolidator", "navigator",
               "test_analyst", "helper")
-RULES = {"no_chinese": frozenset({"deepseek", "glm", "kimi", "qwen"})}
-FAMILY_KEYS = (("claude", ("claude", "anthropic")), ("gpt", ("gpt", "openai")), ("deepseek", ("deepseek",)),
-               ("glm", ("glm", "z-ai", "zai")), ("kimi", ("kimi", "moonshot")), ("qwen", ("qwen",)),
-               ("grok", ("grok", "x-ai", "xai")), ("gemini", ("gemini", "google")))
+# Provider policy is data: config/allocator-providers.json, read by allocator_providers. The rules, the maker
+# families and the standing seat caps are that file's; the names here are the aliases the rest of this module reads.
+_PROVIDERS = load_provider_data()
+RULES = {rule: frozenset(families) for rule, families in _PROVIDERS["rules"].items()}
+FAMILY_KEYS = tuple((row["family"], tuple(row["keys"])) for row in _PROVIDERS["families"])
 COUPLING_KINDS = ("max_seats", "different_family", "same_agent", "max_programs_running", "requires")
 MICRO = 1_000_000                     # every spend is an integer in millionths of its pool's unit
 RELAXATION_CANDIDATES = 16
@@ -1813,7 +1816,7 @@ DEFAULT_EVENT_WINDOW = 1.0            # check names the clock events of the next
 READ_TIMEOUT = 300.0
 MIN_SEAT_HOURS = 0.5                  # a measured rate stands on at least this many seat hours (a seconds-long
                                       # session divides its cost by almost nothing)
-STANDING_SEAT_CAPS = {"kimi": 4}      # page 1 §11: Kimi at most 4 requests in flight across all programs
+STANDING_SEAT_CAPS = dict(_PROVIDERS["seat_caps"])  # page 1 §11: each pool group's standing in-flight cap
 POOL_WINDOWS = ("monthly", "weekly")  # the window a pool paces against: the longest with a dated reset
 UNITS = {"percent": "points", "points": "points", "credits": "credits", "USD": "usd", "usd": "usd"}
 POLICY_KEYS = ("budget", "max_seats", "monthly_price", "model_families")   # what --merge keeps from the agent's file
@@ -1912,10 +1915,13 @@ def _ledger_settings() -> dict:
 
 
 def _peak_text(key: str, moment: datetime) -> str | None:
-    """One clock of usage_db_prices.PEAK_CLOCKS (weekday hours in its own zone) in the solver's UTC form, or None
-    when a window would cross midnight in UTC (the weekdays would shift, which the form cannot say)."""
+    """One data-owned clock in the legacy solver's UTC grammar, or None when its days or UTC midnight crossing
+    cannot be represented without changing the calendar."""
     from usage_db_prices import PEAK_CLOCKS
     clock = PEAK_CLOCKS[key]
+    days = next((name for name, values in _DAYS.items() if set(values) == set(clock["days"])), None)
+    if days is None:
+        return None
     offset = int(moment.astimezone(clock["tz"]).utcoffset().total_seconds() // 60)
     spans = []
     for start, end in clock["windows"]:
@@ -1923,7 +1929,7 @@ def _peak_text(key: str, moment: datetime) -> str | None:
         if a < 0 or b > 1440:
             return None
         spans.append(f"{a // 60:02d}:{a % 60:02d}-{b // 60:02d}:{b % 60:02d}")
-    return f"weekdays {', '.join(spans)} UTC"
+    return f"{days} {', '.join(spans)} UTC"
 
 
 def _ledger_dollars(acc: dict, window: dict, five: dict | None, settings: dict | None,
@@ -2050,7 +2056,7 @@ def meter_pools(usage: dict, now: float, families: dict, ledger: dict | None = N
                 if text:
                     pool["peak"] = {"clock": text, "multiplier": PEAK_CLOCKS[key]["multiplier"]}
                 else:
-                    notes.append(f"{pid}: its peak clock crosses midnight in UTC; no peak given")
+                    notes.append(f"{pid}: its peak calendar cannot be expressed in the legacy UTC clock; no peak given")
             meter["window"] = window
         if group in STANDING_SEAT_CAPS:
             pool["max_seats"] = STANDING_SEAT_CAPS[group]
@@ -2799,6 +2805,8 @@ def main(argv: list[str] | None = None) -> int:
     pools_parser.add_argument("--no-speed", action="store_true",
                               help="write no speed (every agent 1.0) instead of usage_db's relative tokens a second")
     _read_options(pools_parser)
+    import allocator_status
+    allocator_status.add_verb(verbs, _read_options)
     check_parser = verbs.add_parser(
         "check", help="re-project the allocation in force against fresh meters and running sessions (no model call)")
     check_parser.add_argument("--allocation", required=True,
