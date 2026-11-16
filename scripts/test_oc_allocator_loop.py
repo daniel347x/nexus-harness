@@ -193,6 +193,191 @@ def test_queued_credit_does_not_bank_before_start(real_pace_fixture, tmp_path, m
     assert record["allocation"]["programs"][0]["lines"] == 1
 
 
+@pytest.fixture
+def native_ledger(tmp_path, monkeypatch):
+    """Use the real ledger schema, never the user's ledger or its loader."""
+    from usage_db_store import connect, upsert_call, upsert_session
+    path = tmp_path / "usage.sqlite"
+    db = connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    upsert_session(db, {"id": "cursor-session", "seat_role": "implementer",
+                        "program_root": "[ap:EXAMPLE]", "model": "glm-5.3",
+                        "thinking_level": "max", "attribution": "fixture"})
+    db.commit()
+    monkeypatch.setenv("OC_USAGE_DB", str(path))
+
+    def insert(ident, at, cost=10):
+        upsert_call(db, {"id": ident, "session_id": "cursor-session", "timestamp": at,
+                        "model": "glm-5.3", "thinking_level": "max",
+                        "provider": "zai-coding-plan", "billing_account": "main",
+                        "glm_credits": cost, "api_proxy_usd": 0.1, "duration_ms": 3600000,
+                        "output": 100, "reasoning": 20, "usage_known": 1})
+        db.commit()
+
+    yield db, insert
+    db.close()
+
+
+def native_inputs(f, tmp_path):
+    paths = {}
+    for name in ("windows", "programs", "running"):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(f[name]))
+        paths[name] = str(path)
+    return paths
+
+
+def native_look(f, state, directory, paths):
+    args = types.SimpleNamespace(now=f["now"], prices=None, usage=None, statements=None, **paths)
+    windows, programs, prices, running, counts, now = loop.read_live(args, state)
+    return loop.perform_look(windows, programs, prices, running, state, directory, now, counts=counts)
+
+
+@pytest.mark.parametrize("commit_timing", ["after_look", "during_snapshot"])
+def test_late_ledger_call_debits_credit_and_cap_once(real_pace_fixture, native_ledger,
+                                                   tmp_path, monkeypatch, commit_timing):
+    f = real_pace_fixture
+    month = copy.deepcopy(f["windows"][1])
+    month.update(id="zai:main/monthly", kind="monthly", limit=2000, seconds=30 * 86400,
+                 resets_at=f["now"] + 30 * 86400)
+    f["windows"].append(month)
+    f["programs"]["programs"][0].update(cap={"zai": 5}, hard=True)
+    f["running"]["sessions"] = [{"sid": "cursor-session", "program": "[ap:EXAMPLE]",
+                                  "seat_role": "implementer"}]
+    paths = native_inputs(f, tmp_path)
+    directory = tmp_path / "looks-state"
+    state = seeded(f, running=True)
+    state["last_look_at"] = f["now"] - 900
+    _, state, _ = native_look(f, state, directory, paths)
+    initial_time = f["now"]
+    f["now"] += 900
+    _, insert = native_ledger
+    if commit_timing == "during_snapshot":
+        import allocator_telemetry
+        original = allocator_telemetry._rows
+        committed = []
+
+        def rows_then_commit(db, since, until):
+            rows = original(db, since, until)
+            if until == f["now"] and not committed:
+                committed.append(True)
+                insert("delayed-call", initial_time + 840)
+            return rows
+
+        monkeypatch.setattr(allocator_telemetry, "_rows", rows_then_commit)
+    _, state, _ = native_look(f, state, directory, paths)
+    if commit_timing == "after_look":
+        insert("delayed-call", initial_time + 840)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    wid = "zai:main/weekly"
+    before = saved["credit_units"][wid]
+    f["now"] += 900
+    record, state, _ = native_look(f, state, directory, paths)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    pace = saved["credit_rates"][wid]
+    assert record["problem"]["programs"][0]["measured_spend"][wid] == 10
+    assert saved["credit_units"][wid] == pytest.approx(before + pace / 4 - 10)
+    assert saved["cap_spend"][wid] == 10
+    assert saved["cap_spend"][month["id"]] == 10
+    assert record["problem"]["programs"][0]["measured_spend"][month["id"]] == 10
+    assert record["problem"]["programs"][0]["rule"]["pause"] == "cap"
+    assert "delayed-call" in state["spend_cursor"]["seen"]
+    before = saved["credit_units"][wid]
+    f["now"] += 900
+    record, state, _ = native_look(f, state, directory, paths)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    assert record["problem"]["programs"][0]["measured_spend"] == {}
+    assert saved["cap_spend"][wid] == 10
+    assert saved["credit_units"][wid] == pytest.approx(before + saved["credit_rates"][wid] / 4)
+    f["now"] += 3 * 3600
+    _, state, _ = native_look(f, state, directory, paths)
+    assert "delayed-call" not in state["spend_cursor"]["seen"]
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"][wid] == 10
+
+
+def test_fresh_native_look_without_prices_bootstraps_and_skips_old_calls(
+        real_pace_fixture, native_ledger, tmp_path):
+    f = real_pace_fixture
+    f["programs"]["programs"][0]["hold"] = True
+    paths = native_inputs(f, tmp_path)
+    _, insert = native_ledger
+    insert("before-state", f["now"] - 60)
+    argv = [arg for name, path in paths.items() for arg in ("--" + name, path)]
+    assert loop.main_run([*argv, "--now", str(f["now"])]) == 0
+    state = read_json(tmp_path / "state.json")
+    assert (tmp_path / state["last_allocation"]).is_file()
+    assert state["last_look_at"] == f["now"]
+    assert state["programs"]["[ap:EXAMPLE]"].get("cap_spend", {}) == {}
+    assert "before-state" in state["spend_cursor"]["seen"]
+    # An old call arriving only after bootstrap is still older than the state.
+    insert("late-before-state", f["now"] - 30)
+    assert loop.main_run([*argv, "--now", str(f["now"] + 900)]) == 0
+    state = read_json(tmp_path / "state.json")
+    assert state["programs"]["[ap:EXAMPLE]"].get("cap_spend", {}) == {}
+
+
+def test_overlap_recovers_unpriced_call_when_it_becomes_priced(real_pace_fixture,
+                                                              native_ledger, tmp_path):
+    f = real_pace_fixture
+    f["programs"]["programs"][0].update(hold=True, hard=True)
+    paths = native_inputs(f, tmp_path)
+    state = seeded(f, running=True)
+    state["last_look_at"] = f["now"] - 900
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    _, insert = native_ledger
+    at = f["now"] + 60
+    insert("price-later", at, cost=None)
+    f["now"] += 900
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    assert "price-later" not in state.get("spend_cursor", {}).get("seen", {})
+    insert("price-later", at, cost=10)
+    f["now"] += 900
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"]["zai:main/weekly"] == 10
+
+
+def test_existing_state_baselines_overlap_only_on_migration(real_pace_fixture,
+                                                           native_ledger, tmp_path):
+    f = real_pace_fixture
+    f["programs"]["programs"][0].update(hold=True, hard=True)
+    paths = native_inputs(f, tmp_path)
+    state = seeded(f, running=True)
+    state["last_look_at"] = f["now"] - 900
+    state["programs"]["[ap:EXAMPLE]"]["cap_spend"] = {"zai:main/weekly": 7}
+    _, insert = native_ledger
+    insert("already-counted", f["now"] - 1000, cost=7)
+    insert("since-last-look", f["now"] - 60, cost=3)
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"]["zai:main/weekly"] == 10
+    assert set(state["spend_cursor"]["seen"]) == {"already-counted", "since-last-look"}
+    # The migration baseline is not a permanent floor: a previously invisible
+    # pre-boundary call can be recovered on the next ordinary overlap.
+    insert("late-migration-call", f["now"] - 950, cost=2)
+    f["now"] += 900
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"]["zai:main/weekly"] == 12
+
+
+def test_long_gap_keeps_full_interval_and_exact_overlap_boundary(real_pace_fixture,
+                                                                native_ledger, tmp_path):
+    f = real_pace_fixture
+    f["programs"]["programs"][0].update(hold=True, hard=True)
+    paths = native_inputs(f, tmp_path)
+    state = seeded(f, running=True)
+    state["last_look_at"] = f["now"] - 900
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    _, insert = native_ledger
+    insert("at-overlap-edge", f["now"] - 2 * 3600, cost=2)
+    insert("inside-long-gap", f["now"] + 60, cost=3)
+    f["now"] += 5 * 3600
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"]["zai:main/weekly"] == 5
+    assert state["spend_cursor"]["seen"] == {}
+    f["now"] += 900
+    _, state, _ = native_look(f, state, tmp_path / "looks-state", paths)
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"]["zai:main/weekly"] == 5
+
+
 @pytest.mark.parametrize("class_name,reset,expected", [
     ("ordinary", 18, "waiting"), ("ordinary", 96, "starting"),
     ("critical", 18, "starting"), ("critical", 96, "starting"),

@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "scripts" / "oc.sh"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
+SPEND_OVERLAP_SECONDS = 2 * 3600
 
 
 def canonical(value):
@@ -1610,13 +1611,48 @@ def latest_record(directory, state):
 
 
 # @beacon[
+#   id=oc-allocator-loop@unseen_priced_cells,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Selects each priced ledger call once using a pruned allocator-owned id set; fresh states skip pre-existing spend and old states migrate without charging the overlap twice.,
+# ]
+def unseen_priced_cells(cells, state, now):
+    """De-duplicate B's call ids, not its call clock or its pricing formula.
+
+    A new state never charges calls older than its first look. An old state
+    without ids baselines the pre-last-look overlap once, as ruled in
+    [ap:8P8BSV]. Unpriced calls stay eligible until B can price them.
+    """
+    migrating = "spend_cursor" not in state
+    boundary = state.get("last_look_at", now)
+    cursor = state.setdefault("spend_cursor", {
+        "started_at": now if "last_look_at" not in state else None, "seen": {}})
+    seen, selected = cursor["seen"], []
+    for cell in cells:
+        ident, at = cell["id"], cell["timestamp"]
+        if ident in seen:
+            continue
+        before_state = cursor["started_at"] is not None and at < cursor["started_at"]
+        if before_state or (migrating and at < boundary):
+            seen[ident] = at
+        elif number(cell.get("cost")):
+            selected.append(cell)
+            seen[ident] = at
+    # Prune after selection: a long gap still needs the previous look's ids
+    # while reading its entire interval plus overlap.
+    cursor["seen"] = {ident: at for ident, at in seen.items()
+                      if at >= now - SPEND_OVERLAP_SECONDS}
+    return selected
+
+
+# @beacon[
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The locked look records exact inputs and proposed actions before the sole sender using --allocator for its own voice then renders once and atomically writes state last; crash recovery never resends.,
+#   comment=The locked look debits unseen priced calls once to credit and caps then journals actions before the sole sender and atomically saves the bounded cursor with state last; recovery never resends.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Locked caller owns the transaction; steers speak as Seat allocator. crash is a test-only fault hook."""
+    """Commit spend ids with their credit and cap debits; crash is a test-only fault hook."""
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     for p in programs["programs"]:
         if not p.get("program"):
@@ -1628,6 +1664,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     history = attempted_actions(directory)
     reconcile_actions(state, history)
     observe(programs, running, state, counts)
+    if "priced_cells" in prices:
+        prices["priced_cells"] = unseen_priced_cells(prices["priced_cells"], state, now)
     initial = build_problem(windows, programs, prices, state, now)
     spend = prices.get("spend", {p["key"]: p["measured_spend"] for p in initial["programs"]})
     update_credits(initial, state, spend, since=state.get("last_look_at", now))
@@ -1813,13 +1851,13 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
 #   id=oc-allocator-loop@read_telemetry,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads Stage 1 reports and already-priced calls since the last look using B's long-window fit on one read-only ledger snapshot; no second query or pricing implementation.,
+#   comment=Reads the caller's overlapped call interval and Stage 1 reports with B's long-window fit on one read-only snapshot; preserves call ids for the allocator-owned debit cursor.,
 # ]
 def read_telemetry(programs, since, now):
     """Only Stage 1 functions query and price the read-only ledger.
 
     [ap:MSRRLF] permits B's private priced-cell seam until it gains a public
-    function: short-interval calls use the usable long-window quota fit.
+    function: overlapped calls retain their ids and use the long-window quota fit.
     """
     import sqlite3
     from contextlib import closing
@@ -1847,7 +1885,14 @@ def read_statements(directory):
         return previous
 
 
+# @beacon[
+#   id=oc-allocator-loop@read_live,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads live or labelled fixture inputs; native spend includes the previous look interval plus the named overlap and fresh states read a nonempty bootstrap interval.,
+# ]
 def read_live(args, state):
+    """Keep the native ledger cursor overlapped without changing B's SQL or pricing."""
     now = args.now if args.now is not None else time.time()
     statements = read_json(args.statements) if args.statements else None
     if args.programs:
@@ -1862,7 +1907,7 @@ def read_live(args, state):
     else:
         import sqlite3
         try:
-            prices = read_telemetry(programs, state.get("last_look_at", now), now)
+            prices = read_telemetry(programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now)
         except (sqlite3.Error, OSError) as exc:
             prices = {"notes": [f"telemetry unreadable: {exc}; rates stay unmeasured and nothing pauses for it"]}
     try:
