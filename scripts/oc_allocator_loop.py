@@ -785,13 +785,52 @@ def fit_line_counts(seats, lines):
     return seats
 
 
-def fill_program(problem, p, room, *, extra=False):
+def forbidden_assignments(p, allocation):
+    """Only allocator-controlled choices; strict blocks remain cast as written."""
+    removed = set()
+    for kind, definitions, assignments in (
+            ("ladder", p["ladders"], allocation.get("seats") or {}),
+            ("role", p.get("role_overrides", {}), allocation.get("role_seats") or {})):
+        for name, chosen in assignments.items():
+            block = definitions.get(name, {})
+            if name not in definitions or block.get("strict"):
+                continue
+            allowed = {seat["seat"] for seat in block.get("seats", [])}
+            chosen = chosen if isinstance(chosen, list) else [chosen]
+            if any(seat["seat"] not in allowed for seat in chosen):
+                removed.add((kind, name))
+    return removed
+
+
+def removal_only_choices(p, removed):
+    """An explicit permission edit does not bypass stability for other choices."""
+    p = copy.deepcopy(p)
+    for kind, definitions, assignments in (
+            ("ladder", p["ladders"], p["current"].get("seats") or {}),
+            ("role", p.get("role_overrides", {}), p["current"].get("role_seats") or {})):
+        for name, chosen in assignments.items():
+            if (kind, name) in removed or name not in definitions:
+                continue
+            chosen = chosen if isinstance(chosen, list) else [chosen]
+            keep = {s["seat"] for s in chosen}
+            definitions[name]["seats"] = [s for s in definitions[name].get("seats", []) if s["seat"] in keep]
+    if p["current"].get("audit_level"):
+        p["audit_level_fixed"] = p["current"]["audit_level"]
+    return p
+
+
+def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
+    removed = forbidden_assignments(p, p["current"])
+    if removed:
+        p = removal_only_choices(p, removed)
+        if p["current"]["lines"] > 0:
+            row["lines"] = min(row["lines"], p["current"]["lines"])
     if rule.get("pause"):
         reason = rule["pause"]
         row.update(state="halted" if reason == "halt" else "paused", lines=0, why=rule["why"],
-                   seats=copy.deepcopy(p["current"]["seats"]),
+                   seats={}, role_seats={},
                    wait={"reason": reason, "until": rule.get("until"),
                          "for": ("Dan answers" if reason == "cap" else
                                  "room appears on its pool" if reason == "hard_cap" and rule.get("until") is None else
@@ -801,7 +840,7 @@ def fill_program(problem, p, room, *, extra=False):
         row.update(state="held", lines=0, why="Dan holds its place in the queue; it is not started or resumed")
         return row
     if (p.get("pinned_until") and p["pinned_until"] > now and p.get("pinned_allocation") and
-            not rule.get("watch") and not rule.get("hard")):
+            not rule.get("watch") and not rule.get("hard") and not removed):
         row.update({k: copy.deepcopy(p["pinned_allocation"][k]) for k in
                     ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
                     if k in p["pinned_allocation"]})
@@ -915,6 +954,8 @@ def fill_program(problem, p, room, *, extra=False):
             q = problem["language"]["tiers"]["acceptable"]["q"]
             row["break_even"] = f"waits at most {p['patience_hours'] * math.log2(1 / q):.2f} h for preferred over acceptable"
             row["to_change_it"] = ["care careful → preferred seats only"] if p["care"] != "strict" else []
+            if removed:
+                row["why"] = "Dan's current lists remove the forbidden seat at the next boundary; " + row["why"]
             if row["state"] == "starting":
                 advances = []
                 for wid, parts in cost_profile(p, row, problem["windows"], hours).items():
@@ -926,10 +967,31 @@ def fill_program(problem, p, room, *, extra=False):
                 row["why"] += "; its first launch is an advance, debited by measured spend at the next look"
             return row
     wait = patience_wait or {"until": release_at(first_failure, now), "reason":
-                            "window_watch" if first_failure and not dated(first_failure) else "patience",
+                            "window_watch" if first_failure and not dated(first_failure) else
+                            "hard_cap" if first_failure and number(first_failure.get("used")) and
+                            number(first_failure.get("limit")) and
+                            first_failure["used"] >= first_failure["limit"] else "patience",
                             "for": (f"{first_failure['id']} has room" if first_failure else
                                     "an admitted seat has room inside its bucket")}
-    if p["state"] == "running":
+    if removed:
+        empty_roles = [role for block in list(p["ladders"].values()) + list(p.get("role_overrides", {}).values())
+                       if not block.get("strict") and not block.get("seats") for role in block.get("roles", [])]
+        if empty_roles:
+            wait = {"until": None, "reason": "patience", "for": "Dan admits a seat for " + ", ".join(empty_roles)}
+        if not _permission_retry:
+            for lines in range(row["lines"] - 1, 0, -1):
+                less = copy.deepcopy(p)
+                less["rule"]["lines"] = lines
+                trial = copy.deepcopy(room)
+                smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True)
+                if smaller["state"] == "running" and smaller["lines"]:
+                    room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
+                    return smaller
+        until_words = (datetime.fromtimestamp(wait["until"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+                       if number(wait.get("until")) else wait["for"])
+        row.update(state="waiting", lines=0, seats={}, role_seats={}, wait=wait,
+                   why=f"Dan's current lists forbid the previous seat; waits until {until_words} for {wait['for']}")
+    elif p["state"] == "running":
         # Lack of forecast room, price or solver permission is not a fifth pauser.
         row.update(lines=(p["rule"]["lines"] if p.get("hold_lines") is not None else
                           min(p["rule"]["lines"], p["current"]["lines"])),
@@ -956,7 +1018,7 @@ def fill_program(problem, p, room, *, extra=False):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fills whole seats by queue then tier expiry speed and ladder order with patience family separation native limits and seat caps; existing work never pauses for a forecast.,
+#   comment=Fills by queue tier expiry speed and ladder order with native limits and family separation; explicit permission removals cannot re-admit an old seat while ordinary forecasts never pause work.,
 # ]
 def greedy_fill(problem):
     room = FillRoom(problem)
@@ -973,6 +1035,11 @@ def greedy_fill(problem):
             else:
                 started.update(used)
         rows.append(row)
+        for kind, blocks in (("ladder", p["ladders"]), ("role", p.get("role_overrides", {}))):
+            for name, block in blocks.items():
+                if not block.get("strict") and not block.get("seats") and block.get("roles"):
+                    needs.append(f"{p['words']}: Dan's lists leave no admitted seat for " +
+                                 (name if kind == "role" else ", ".join(block["roles"])))
         if p["rule"].get("pause") == "cap":
             needs.append(f"{p['words']}: {p['rule']['why']}")
     # Extras only after all buckets have been offered and no queued program can use the pool.
@@ -1182,14 +1249,17 @@ def seat_value(row, p, hours):
     return hours * row.get("lines", 0) * accepted * audit_q * math.prod(factors.values())
 
 
+def seat_choices(value):
+    return {(ladder, seat["agent"], seat["seat"]) for ladder, selected in (value or {}).items()
+            for seat in (selected if isinstance(selected, list) else [selected])}
+
+
 def keep_stable(row, p, cfg, now):
     current = p["current"]
-    def choices(value):
-        return {(ladder, seat["agent"], seat["seat"]) for ladder, selected in (value or {}).items()
-                for seat in (selected if isinstance(selected, list) else [selected])}
-    changed = (bool(choices(row["seats"]) - choices(current.get("seats"))) or
-               row["audit_level"] != current.get("audit_level") or
-               bool(choices(row.get("role_seats")) - choices(current.get("role_seats"))))
+    if forbidden_assignments(p, current):
+        return row
+    changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
+               bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
     forced = row["state"] == "paused" or p["rule"].get("hard") or p["rule"].get("watch")
     if changed and current.get("seats") and row["state"] == "running":
         since = current.get("since")
@@ -1210,9 +1280,11 @@ def change_for(row, p, now):
     before = p["current"]
     change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
               "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
-    if row["state"] in {"starting", "waiting", "held", "halted", "not_on_queue"}:
+    permission_wait = row["state"] == "waiting" and bool(forbidden_assignments(p, before))
+    if row["state"] in {"starting", "held", "halted", "not_on_queue"} or (
+            row["state"] == "waiting" and not permission_wait):
         return None
-    if row["state"] == "paused":
+    if row["state"] == "paused" or permission_wait:
         change["verb"] = "pause"
         wait = row["wait"]
         change["until"] = (datetime.fromtimestamp(wait["until"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1289,20 +1361,50 @@ def attempted_actions(directory):
     return actions
 
 
+def started_root(action):
+    if action.get("result", {}).get("exit_code") != 0:
+        return None
+    if action.get("program"):
+        return action["program"]
+    root = re.search(r"(?m)^\s*(?:✅ root AP-ID:|root)\s*(\[ap:[A-Z0-9]+\])",
+                     action.get("result", {}).get("stdout", ""))
+    return root[1] if root else None
+
+
+# @beacon[
+#   id=oc-allocator-loop@reconcile_actions,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Recovers intentions roots undo history and stability baselines from the write-ahead journal without executing or resending any command.,
+# ]
 def reconcile_actions(state, actions):
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
         p = state["programs"].setdefault(action["key"], {})
         if action["kind"] == "steer" and action["at"] >= p.get("last_steer_at", 0):
+            if p.get("lines") != action["after"].get("lines"):
+                p["credit_at_last_change"] = copy.deepcopy(action.get("credit_at_change", p.get("credit_hours", {})))
+            if (seat_choices(action["after"].get("seats")) - seat_choices(p.get("seats")) or
+                    seat_choices(action["after"].get("role_seats")) - seat_choices(p.get("role_seats"))):
+                p["since"] = action["at"]
+            if action.get("before") is not None:
+                p["previous_allocation"] = copy.deepcopy(action["before"])
             p.update(copy.deepcopy(action["after"]))
             p["last_steer_at"] = action["at"]
             p["wait"] = copy.deepcopy(action.get("wait"))
             p["last_action_id"] = action["id"]
         if action["kind"] == "start" and action.get("real_attempt"):
             p["start_attempted"] = True
-            if action.get("started_root"):
-                p["started_root"] = action["started_root"]
+            root = action.get("started_root") or started_root(action)
+            if root:
+                p["started_root"] = root
 
 
+# @beacon[
+#   id=oc-allocator-loop@record_action,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Durably records one intent before the sole launcher call and preserves its exact result and steer receipt afterward; it never retries.,
+# ]
 def record_action(record, path, action, *, execute):
     """Persist intent before the only possible send; persist the result after."""
     record["actions"].append(action)
@@ -1377,7 +1479,10 @@ def decide(problem, last):
     covered = False
     for index, row in enumerate(allocation["programs"]):
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
-        if row["key"] in old and not p["rule"].get("pause") and p["state"] != "queued":
+        if (row["key"] in old and old[row["key"]].get("state") in {"running", "starting"} and
+                bool(old[row["key"]].get("seats") or old[row["key"]].get("role_seats")) and
+                not p["rule"].get("pause") and p["state"] != "queued" and
+                not forbidden_assignments(p, old[row["key"]]) and not forbidden_assignments(p, p["current"])):
             # Rules still change lines; solver absence does not replace seats.
             previous = old[row["key"]]
             row["seats"] = copy.deepcopy(previous["seats"])
@@ -1548,9 +1653,13 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             after = allocation_fields(row)
             ident = semantic_action("start", p["key"], after, arguments)
             if saved.get("start_attempted") or ident == previous_ids.get(p["key"]):
+                row.update(state="waiting", lines=0, seats={}, role_seats={})
                 row["why"] += "; a previous start was attempted; it is never resent"
+                allocation["needs_you"].append(
+                    f"{p['words']}: inspect the previous start receipt; the allocator will not resend it")
                 continue
             action = {"id": ident + ":dry", "kind": "start", "key": p["key"], "words": p["words"],
+                      "program": p.get("program"),
                       "at": now, "arguments": arguments + ([] if "--dry-run" in arguments else ["--dry-run"]),
                       "text": "", "after": after, "attempted": False, "dry_run": True}
             record_action(record, path, action, execute=True)
@@ -1567,12 +1676,14 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             record_action(record, path, real, execute=real["attempted"])
             if real["attempted"]:
                 saved["start_attempted"] = True
-                output = real.get("result", {}).get("stdout", "")
-                root = re.search(r"\[ap:[A-Z0-9]+\]", output)
                 if real.get("result", {}).get("exit_code") == 0:
-                    saved["started_root"] = root[0] if root else p.get("program")
+                    saved["started_root"] = started_root(real)
                     real["started_root"] = saved["started_root"]
+                    if not saved["started_root"]:
+                        allocation["needs_you"].append(
+                            f"{p['words']}: the start succeeded but its new root was not printed in a known receipt")
                 else:
+                    row.update(state="waiting", lines=0, seats={}, role_seats={})
                     allocation["needs_you"].append(f"{p['words']}: start refused or unconfirmed; never resent: " +
                                                    str(real.get("result")))
                 if crash:
@@ -1582,7 +1693,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         if change is None:
             continue
         row["steer"] = compose_steer(change)
-        exceptional = change["verb"] in {"pause", "halt", "stop"} or p["rule"].get("hard") or p["rule"].get("watch")
+        exceptional = (change["verb"] == "pause" or p["rule"].get("hard") or p["rule"].get("watch") or
+                       bool(forbidden_assignments(p, p["current"])))
         last_at = saved.get("last_steer_at")
         if not exceptional and number(last_at) and now - last_at < cfg["dwell_minutes"] * 60:
             row["changes"].append({"what": "the dwell holds this line", "applies_at": "next launch"})
@@ -1596,6 +1708,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         action = {"id": ident, "kind": "steer", "key": p["key"], "words": p["words"],
                   "at": now, "arguments": args, "text": row["steer"], "why": row["why"], "after": after,
                   "before": allocation_fields(p["current"]),
+                  "credit_at_change": copy.deepcopy(saved.get("credit_hours", {})),
                   "wait": ({**row["wait"], "account": p["rule"].get("account")} if row["wait"] else None),
                   "attempted": can_act(state, p)}
         record_action(record, path, action, execute=action["attempted"])
@@ -1603,13 +1716,14 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             saved["previous_allocation"] = allocation_fields(p["current"])
             if saved.get("lines") != row["lines"]:
                 saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
-            if saved.get("seats") != row["seats"]:
+            if (seat_choices(after.get("seats")) - seat_choices(saved.get("seats")) or
+                    seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats"))):
                 saved["since"] = now
             saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
             if saved.get("pinned_until") and saved["pinned_until"] > now and (
                     p["rule"].get("hard") or p["rule"].get("watch")):
                 saved["pinned_allocation"] = copy.deepcopy(after)
-            saved["state"] = "paused" if row["state"] == "paused" else row["state"]
+            saved["state"] = "paused" if row["state"] in {"paused", "waiting"} else row["state"]
             if crash:
                 crash("after_action")
     for p in problem["programs"]:
