@@ -1,6 +1,7 @@
 """Offline story, source-cut and native-hour cases; no live Workflowy/model calls."""
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import math
 import sqlite3
@@ -1424,12 +1425,100 @@ def test_packet_toc_walk_back_folds_soft_lines_then_collapses_groups_within_budg
     assert len(folded["inline"]) <= len(toc["text"]) - 2_000 and "(folded: " in folded["inline"]
     assert folded["text"] == toc["text"] and folded["measure"]["collapsed"] == 0
     tight = S.packet_toc(packet, budget=1_500, toc_path="/x/packet-toc.md")
-    assert len(tight["inline"]) <= 1_500 or tight["measure"]["collapsed"] == sum(
-        1 for _ in {entry["group"] for entry in tight["entries"] if entry["group"][0] != "orientation"})
-    assert "(collapsed: its " in tight["inline"] and "/x/packet-toc.md" in tight["inline"]
+    assert len(tight["inline"]) <= 1_500 or tight["measure"]["foldedLast"] == sum(
+        1 for entry in tight["entries"] if entry["group"][0] != "orientation" and entry["kind"] in S.TOC_LAST)
+    # The table file is named once, in the head; the collapse lines no longer repeat it (Leg 2).
+    assert "(collapsed: its " in tight["inline"] and tight["inline"].count("/x/packet-toc.md") == 1
     for entry in tight["entries"]:
         if entry["group"][0] == "orientation":
             assert entry["line"] in tight["inline"]
+
+
+def walk_program():
+    """Three Conductors, each with a report and three DECISIONs; FINALs for the first and the third; ten soft human
+    accounts; and the oldest DECISION of all owned by no Conductor, so it sits last in packet order."""
+    rows, interface = program(3)
+    rows[4]["note"] += "\nAccepted: [ap:FINAL1]\n"
+    rows[6]["note"] += "\nAccepted: [ap:FINAL3]\n"
+    rows += [node(40 + n, f"UNIT{n:02d}", f"📁 Unit U0{n} · the unit's work", parent=1) for n in (1, 3)]
+    rows += [node(45 + n, f"FINAL{n}", f"⚖️ CONSOLIDATION · accepted · FINAL · covers U0{n} · rev 1 · SYNTHESIZE",
+                  f"FINAL BODY {n}", parent=40 + n, created=NOW - 9000 + 1000 * n + 10) for n in (1, 3)]
+    for n in (1, 2, 3):
+        rows += [node(500 + 10 * n + k, f"D{n}{k:04d}", f"⚖️ DECISION · Conductor {n}, choice {k}: " + "a reason " * 12,
+                      f"Conductor -{n:03d} chose option {k}.", tags=["prog-decision"],
+                      created=NOW - 200_000 if (n, k) == (1, 0) else NOW - 9000 + 1000 * n + k) for k in range(3)]
+    rows.append(node(600, "DOLD01", "⚖️ DECISION · the earliest choice, its owner unknown", "We chose early.",
+                     tags=["prog-decision"], created=NOW - 400_000))
+    rows += [node(700 + n, f"HU{n:04d}", f"🗣️ For the human · {n}", "h" * 200, parent=101, tags=["prog-human"])
+             for n in range(10)]
+    return rows, interface
+
+
+def _walk_fixture():
+    rows, interface = walk_program()
+    packet = S.select_sources(rows, interface, card=CARD)
+    created = {item["block"]: item["createdAt"] for item in packet["items"] if item.get("block")}
+    whole = S.packet_toc(packet, toc_path="/x/packet-toc.md")
+    last = sorted((entry for entry in whole["entries"] if entry["kind"] in S.TOC_LAST),
+                  key=lambda entry: (created[entry["block"]], entry["block"]))
+    return packet, created, whole, last
+
+
+def test_packet_toc_walk_back_folds_decision_and_final_lines_last_and_the_oldest_first_within_budget():
+    packet, created, whole, last = _walk_fixture()
+    assert [entry["kind"] for entry in last].count("FINAL") == 2 and len(last) == 12
+    assert last[0]["handle"] == "[ap:DOLD01]" and last[0]["group"][:2] == ("history", None)
+    assert last[0]["block"] > max(entry["block"] for entry in last[1:])  # the oldest, though last in packet order
+    folding = 0
+    for budget in range(len(whole["text"]), 0, -40):
+        toc = S.packet_toc(packet, toc_path="/x/packet-toc.md", budget=budget)
+        assert toc["text"] == whole["text"]  # packet-toc.md still lists everything
+        shown = set(toc["inline"].split("\n"))
+        gone = [entry for entry in last if entry["line"] not in shown]
+        assert gone == last[:len(gone)] and len(gone) == toc["measure"]["foldedLast"]  # the oldest first
+        if gone:  # only once every other line outside the orientation is folded or collapsed
+            folding += 1
+            assert not [entry for entry in toc["entries"] if entry["line"] in shown and
+                        entry["group"][0] != "orientation" and entry["kind"] not in S.TOC_LAST]
+        if len(gone) < len(last):
+            assert len(toc["inline"]) <= budget
+        assert all(entry["line"] in shown for entry in toc["entries"] if entry["group"][0] == "orientation")
+    assert folding > 1
+
+
+def test_packet_toc_fold_line_names_each_group_s_count_ids_and_creation_dates():
+    packet, created, whole, last = _walk_fixture()
+    toc = S.packet_toc(packet, toc_path="/x/packet-toc.md", budget=1)  # everything that may fold has folded
+    assert toc["measure"]["foldedLast"] == len(last)
+    lines = toc["inline"].split("\n")
+    day = lambda seconds: datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d")
+    for key in {entry["group"] for entry in last}:
+        rows = [entry for entry in whole["entries"] if entry["group"] == key and entry["kind"] in S.TOC_LAST]
+        kinds = sorted({entry["kind"] for entry in rows}, key=lambda kind: (-sum(e["kind"] == kind for e in rows), kind))
+        days = sorted({day(created[entry["block"]]) for entry in rows})
+        expected = ("(folded: " + ", ".join(f"{sum(e['kind'] == kind for e in rows)} {kind}" for kind in kinds)
+                    + f", {rows[0]['block']}" + (f"–{rows[-1]['block']}" if len(rows) > 1 else "")
+                    + f", created {days[0]}" + (f" – {days[-1]}" if len(days) > 1 else "")
+                    + (": their lines are" if len(rows) > 1 else ": its line is") + " in the table file)")
+        assert lines.count(expected) == 1
+    first = next(entry for entry in whole["entries"] if entry["handle"] == "[ap:D10000]")
+    one = next(line for line in lines if f", {first['block']}–" in line)
+    assert one.startswith("(folded: 3 DECISION, 1 FINAL, ")
+    assert f", created {day(NOW - 200_000)} – {day(NOW - 7990)}: their lines are in the table file)" in one
+    oldest = f"(folded: 1 DECISION, {last[0]['block']}, created {day(NOW - 400_000)}: its line is in the table file)"
+    assert oldest in lines
+    collapsed = [line for line in lines if line.startswith("(collapsed: ")]
+    assert collapsed and all(line.endswith(" in the table file)") for line in collapsed)
+    assert "(collapsed: its 1 other line is in the table file)" in lines  # Conductor -002: its report
+
+
+def test_packet_toc_within_budget_goes_inline_whole_byte_for_byte():
+    packet, created, whole, last = _walk_fixture()
+    exact = S.packet_toc(packet, toc_path="/x/packet-toc.md", budget=len(whole["text"]))
+    assert exact["inline"] == exact["text"] == whole["inline"] == whole["text"]
+    assert exact["measure"]["folded"] == exact["measure"]["collapsed"] == exact["measure"]["foldedLast"] == 0
+    assert "(folded: " not in exact["inline"] and "(collapsed: " not in exact["inline"]
+    assert all(exact["text"].count(entry["line"] + "\n") == 1 for entry in exact["entries"])
 
 
 def test_packet_toc_names_the_quick_root_note_s_configuration_blocks():

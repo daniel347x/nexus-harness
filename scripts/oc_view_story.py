@@ -1364,6 +1364,13 @@ def _finalize(result, current=None):
 TOC_BUDGET = 132_000        # the table's characters inline in a gatherer's first message (about 60K Opus tokens)
 TOC_TITLE = 128             # a block's title is cropped here in the table,
 TOC_DECISION_TITLE = 256    # a DECISION's here (most DECISION titles run past 128)
+# @beacon[
+#   id=oc-view-story@TOC_LAST,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The kinds whose table lines packet_toc's walk-back folds last, the oldest first by creation time: the DECISIONs (Dan, 2026-11-16: recency decides which go) and the consolidators' records, FINAL, current PREFIX and history summary (the Conductor's ruling, Leg 2: the select brief works FINALs first); ("DECISION",) alone is the Manager's first reading, a one-line change.,
+# ]
+TOC_LAST = ("DECISION", "FINAL", "current PREFIX", "history summary")
 TOC_CONVENTIONS = (
     "The table of contents (after the frame in your first message; whole, every line, in packet-toc.md beside the "
     "packet) lists every block of the packet file, one line each: `‹id› L‹first›-‹last› ‹size› ‹kind› ‹handle› "
@@ -1373,8 +1380,12 @@ TOC_CONVENTIONS = (
     "`DECISION+` a DECISION the DECISIONs list names. An id (B0001 …) is this run's packet file's block id, the first "
     "field of the block's own `### B0001 · ` heading: use it to find a block, never as a manifest locator (a manifest "
     "keeps `ap HANDLE` and `render node read` windows) and never outside this run. Lines are 1-based, as `sed -n` and "
-    "`rg -n` print them (OpenCode's read tool counts its offset differently); a folded or collapsed group's lines are "
-    "in packet-toc.md; `rg -n '^### B[0-9]{4} · '` lists exactly the blocks.")
+    "`rg -n` print them (OpenCode's read tool counts its offset differently). Over its inline budget the table "
+    "shortens, never touching the frame: soft lines (human accounts, working notes) fold first, then the largest "
+    "groups collapse but keep their DECISION and FINAL/PREFIX lines, and those fold last, the oldest first by creation "
+    "time, a group's into one line such as `(folded: 3 DECISION, 1 FINAL, B0412–B0420, created 2026-10-28 – "
+    "2026-10-30: …)`; every folded or collapsed line is in packet-toc.md, the file the table's head names. "
+    "`rg -n '^### B[0-9]{4} · '` lists exactly the blocks.")
 
 
 def _lf(text):
@@ -1442,14 +1453,23 @@ def _toc_origin(origin):
 #   id=oc-view-story@packet_toc,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The gatherer's table of contents of the packet file, built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget (soft lines folded into their group's heading, largest first, then the largest groups collapsed, never the orientation), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
+#   comment=The gatherer's table of contents of the packet file, built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget in three steps, never the orientation (soft lines folded into their group's heading, the group with the most first; then the largest groups collapsed, all but their DECISION and FINAL/PREFIX lines; those last, TOC_LAST's kinds, oldest first by creation time, each group's folded ones one line with their counts, ids and dates), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
 # ]
 def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=()) -> dict:
     """→ {"text" (the whole table, for packet-toc.md), "inline" (within `budget` characters), "entries", "measure"}.
 
     `text` is exactly what the packet file holds (default: the bundle's text with its line feeds normalized, as
     oc_view_research._write writes it); `path` and `toc_path` are named in the table's head; `listed` holds the ids
-    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`)."""
+    of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`).
+
+    A table within `budget` goes inline whole. Over it, the walk-back (Dan, 2026-11-16: recency decides which
+    DECISIONs go) takes one step at a time until it fits, never touching the orientation: (1) the soft lines (human
+    accounts, working notes, every soft block) of the group with the most fold into one `(folded: …)` line; (2) when
+    no soft line is left, the group whose other lines still shown are the largest collapses into one `(collapsed: …)`
+    line, its lines of TOC_LAST's kinds (DECISION, FINAL, current PREFIX, history summary) staying; (3) when nothing
+    else is left, the oldest of those still inline folds (creation time, then block id; an unknown time counts as
+    newest), a group's folded ones one `(folded: ‹counts by kind›, ‹first id›[–‹last id›], created ‹date›[ – ‹date›]:
+    …)` line above the ones it keeps. measure["foldedLast"] counts them."""
     text = _lf(str(bundle.get("text") or "")) if text is None else text
     finals = {final.get("id"): final for final in bundle.get("consolidations") or []}
     legs = {leg.get("id"): leg for leg in bundle.get("legs") or []}
@@ -1491,7 +1511,8 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
         entries.append({"block": item["block"], "first": first, "last": last, "characters": len(rendered),
                         "kind": kind.rstrip("+").replace(" (windows)", ""), "handle": handle, "line": line,
                         "group": group, "origin": _toc_origin(item["origin"]),
-                        "soft": item["class"] in ("human", "working") or item.get("priority", 0) >= 2})
+                        "soft": item["class"] in ("human", "working") or item.get("priority", 0) >= 2,
+                        "created": item.get("createdAt")})
     end = line_at(len(text)) - (1 if text.endswith("\n") else 0)
     head = [f"# The packet's table of contents · {len(entries)} blocks · {end:,} lines · {len(text):,} characters"
             + (f" · {path}" if path else "")]
@@ -1552,47 +1573,71 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
         tail.append(f"⚠ {len(strays)} line(s) inside notes begin like a block heading (they are not blocks): "
                     + ", ".join(f"L{line}" for line in strays[:20]))
 
-    def compose(fold=(), collapse=()):
+    def counts(rows):  # "3 DECISION, 1 FINAL": by count, then kind
+        tally = defaultdict(int)
+        for entry in rows:
+            tally[entry["kind"]] += 1
+        return ", ".join(f"{count} {kind}" for kind, count in sorted(tally.items(), key=lambda pair: (-pair[1], pair[0])))
+
+    def compose(fold=(), collapse=(), retired=()):
         out = list(head)
         for position, group in enumerate(groups):
             out.append(group["heading"])
-            if position in collapse:
-                out.append(f"(collapsed: its {len(group['entries'])} lines are in the table file"
-                           + (f", {toc_path}" if toc_path else "") + ")")
-                continue
-            folded = [entry for entry in group["entries"] if position in fold and entry["soft"]]
-            if folded:
-                counts = defaultdict(int)
-                for entry in folded:
-                    counts[entry["kind"]] += 1
-                out.append("(folded: " + ", ".join(f"{count} {kind}" for kind, count in
-                                                   sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
-                           + ": their lines are in the table file)")
-            out.extend(entry["line"] for entry in group["entries"] if entry not in folded)
+            if position in collapse:  # every line but those of TOC_LAST's kinds, which fold last (retired)
+                kept = [entry for entry in group["entries"] if entry["kind"] in TOC_LAST]
+                others = len(group["entries"]) - len(kept)
+                out.append(f"(collapsed: its {others} {'other ' if kept else ''}line{'s are' if others != 1 else ' is'}"
+                           " in the table file)")
+            else:
+                folded = [entry for entry in group["entries"] if position in fold and entry["soft"]]
+                if folded:
+                    out.append(f"(folded: {counts(folded)}: their lines are in the table file)")
+                kept = [entry for entry in group["entries"] if not (position in fold and entry["soft"])]
+            gone = [entry for entry in kept if entry["block"] in retired]
+            if gone:
+                days = sorted({datetime.fromtimestamp(entry["created"], timezone.utc).strftime("%Y-%m-%d")
+                               for entry in gone if entry["created"] is not None})
+                out.append(f"(folded: {counts(gone)}, {gone[0]['block']}"
+                           + (f"–{gone[-1]['block']}" if len(gone) > 1 else "")
+                           + (f", created {days[0]}" + (f" – {days[-1]}" if len(days) > 1 else "") if days else
+                              ", creation time unknown")
+                           + f": {'their lines are' if len(gone) > 1 else 'its line is'} in the table file)")
+            out.extend(entry["line"] for entry in kept if entry["block"] not in retired)
         return "\n".join(out + tail) + "\n"
 
     full = compose()
-    inline, fold, collapse = full, set(), set()
+    inline, fold, collapse, retired = full, set(), set(), set()
     movable = [position for position, group in enumerate(groups) if group["key"][0] != "orientation"]
+    last = sorted((entry for position in movable for entry in groups[position]["entries"] if entry["kind"] in TOC_LAST),
+                  key=lambda entry: (entry["created"] is None, entry["created"] or 0, entry["block"]))
     while len(inline) > budget:
-        # Fold first: the soft lines (human accounts, working notes and every soft block) of the group with the most.
+        # 1. The soft lines (human accounts, working notes and every soft block) of the group with the most.
         sizes = {position: sum(len(entry["line"]) + 1 for entry in groups[position]["entries"] if entry["soft"])
                  for position in movable if position not in fold}
         sizes = {position: size for position, size in sizes.items() if size}
         if sizes:
             fold.add(max(sizes, key=lambda position: (sizes[position], -position)))
-        else:
-            sizes = {position: sum(len(entry["line"]) + 1 for entry in groups[position]["entries"])
-                     for position in movable if position not in collapse}
-            if not sizes:
-                break
+            inline = compose(fold, collapse, retired)
+            continue
+        # 2. The group whose other lines still shown (neither soft nor of TOC_LAST's kinds) are the largest.
+        sizes = {position: sum(len(entry["line"]) + 1 for entry in groups[position]["entries"]
+                               if not entry["soft"] and entry["kind"] not in TOC_LAST)
+                 for position in movable if position not in collapse}
+        sizes = {position: size for position, size in sizes.items() if size}
+        if sizes:
             collapse.add(max(sizes, key=lambda position: (sizes[position], -position)))
-        inline = compose(fold, collapse)
+        elif len(retired) < len(last):
+            retired.add(last[len(retired)]["block"])  # 3. TOC_LAST's lines last, the oldest first
+        else:
+            break
+        inline = compose(fold, collapse, retired)
     for entry in entries:
         entry.pop("soft", None)
+        entry.pop("created", None)
     return {"text": full, "inline": inline, "entries": entries,
             "measure": {"blocks": len(entries), "characters": len(full), "inlineCharacters": len(inline),
-                        "folded": len(fold), "collapsed": len(collapse), "missing": missing, "strays": strays}}
+                        "folded": len(fold), "collapsed": len(collapse), "foldedLast": len(retired),
+                        "missing": missing, "strays": strays}}
 
 
 # @beacon[

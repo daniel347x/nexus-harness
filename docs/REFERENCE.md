@@ -518,9 +518,12 @@ gatherer in both modes and both tool jobs) has one line per packet block, `‹id
 ‹handle› ‹title›` (size in characters; titles cropped at 128, a DECISION's at 256; `DECISION+` when the curated list
 names it; a 📦 for an archived node), under one heading per section and Conductor saying where its blocks came from
 (live, an earlier-record Dock with 📦 when archived, or by reference), and one line each for the registry spine, the
-current material and the Source qualifications. Inline it walks back to 132,000 characters (soft lines folded into
-their heading, then the largest groups collapsed, never the orientation); the whole table is `packet-toc.md` beside
-`deterministic-packet.txt`. Ids are that run's file's block ids, never a manifest locator; lines are 1-based as
+current material and the Source qualifications. Inline it walks back to 132,000 characters, one step at a time and
+never the orientation: soft lines fold into one line under their heading (the group with the most first), then the
+largest groups collapse but keep their DECISION and FINAL/PREFIX lines, and those fold last, the oldest first by
+creation time (`TOC_LAST`), each group's into one `(folded: 3 DECISION, 1 FINAL, B0412–B0420, created 2026-10-28 –
+2026-10-30: …)` line. Every folded or collapsed line is in the whole table, `packet-toc.md` beside
+`deterministic-packet.txt`, which the table's head names. Ids are that run's file's block ids, never a manifest locator; lines are 1-based as
 `sed -n` and `rg -n` print them; `rg -n '^### B[0-9]{4} · '` lists exactly the blocks. Earlier boom
 accounts and answer APs, fork Results and human-readable accounts are commentary: it selects the records they
 cite, unless the question is about the account itself; a FINAL is the program's own record.
