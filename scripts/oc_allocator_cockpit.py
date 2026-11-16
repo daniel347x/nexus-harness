@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import importlib
 import json
 import os
 from pathlib import Path
@@ -359,15 +358,15 @@ def status(args):
     else:
         sys.stdout.write(text)
     if args.publish:
-        try:
-            statements = importlib.import_module("oc_allocator_statements")
-        except ImportError:
-            statements = None
-        if statements is None or not hasattr(statements, "publish"):
+        receipt = _invoke(["allocator_statements", "publish", "--file",
+                           str((output / "cockpit.txt").resolve())])
+        diagnostic = receipt.get("stderr", "") + receipt.get("stdout", "")
+        if ("invalid choice: 'publish'" in diagnostic or
+                ("allocator_statements" in diagnostic and
+                 any(word in diagnostic.lower() for word in ("not found", "no such", "unknown script")))):
             print("publish: not built yet (G2)", file=sys.stderr)
             return 2
-        return _print_receipt(_invoke(["allocator_statements", "publish", "--file",
-                                      str((output / "cockpit.txt").resolve())]))
+        return _print_receipt(receipt)
     return 0
 
 

@@ -137,15 +137,26 @@ def test_old_workflowy_flag_is_not_reachable():
 
 def test_publish_missing_gate_writes_local_then_reports(home, monkeypatch, look, capsys):
     stub_pools(monkeypatch, look["look"])
-    original = module().importlib.import_module
-    def missing(name):
-        if name == "oc_allocator_statements":
-            raise ImportError(name)
-        return original(name)
-    monkeypatch.setattr(module().importlib, "import_module", missing)
+    calls = []
+    def missing(arguments):
+        calls.append(arguments)
+        return {"exit_code": 2, "stderr": "invalid choice: 'publish'", "stdout": ""}
+    monkeypatch.setattr(module(), "_invoke", missing)
     assert module().main(["status", "--publish"]) == 2
     assert (home / "cockpit.txt").exists()
+    assert calls == [["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]]
     assert "publish: not built yet (G2)" in capsys.readouterr().err
+
+
+def test_publish_delegates_the_complete_local_file(home, monkeypatch, look, capsys):
+    stub_pools(monkeypatch, look["look"])
+    def publish(arguments):
+        assert arguments == ["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]
+        assert "Conversation view" in Path(arguments[-1]).read_text()
+        return {"exit_code": 0, "stdout": "published the cockpit\n", "stderr": ""}
+    monkeypatch.setattr(module(), "_invoke", publish)
+    assert module().main(["status", "--publish"]) == 0
+    assert capsys.readouterr().out.endswith("published the cockpit\n")
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.
