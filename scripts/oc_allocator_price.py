@@ -1,0 +1,994 @@
+"""One deterministic price tag for a plan, and common-random-number sweeps.
+
+Contract [ap:1J8RYL] §6.1, §6.6 and §6.11. The activity network is the
+evaluator.py prototype's model, not a copy of its unlabelled constants.
+Event and defect priors are gathered in PRIORS with their sources. Native
+window currencies are never added together. No Workflowy imports or writes.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import itertools
+import json
+import math
+from pathlib import Path
+import random
+import statistics
+import sys
+
+from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR
+from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs
+
+
+PRIORS = {
+    "source": "[ap:7LJ0ML] §E1–§E2 and allocator-math-ZWZOY2/evaluator.py",
+    "label": "prior",
+    # The role is an event's semantic role, not a role-to-ladder registry.
+    "events": {
+        "prompt": {"hours": 0.21, "usd": 3.36, "log_sd": 0.5, "role": "prompt author"},
+        "implementation": {"hours": 1.54, "usd": 7.75, "log_sd": 1.0, "role": "implementer"},
+        "single": {"hours": 0.35, "usd": 3.75, "log_sd": 0.5, "role": "single auditor"},
+        "findings": {"hours": 0.45, "usd": 3.19, "log_sd": 0.5, "role": "findings auditor"},
+        "adjudication": {"hours": 0.47, "usd": 4.88, "log_sd": 0.5, "role": "adjudicator"},
+        "repair": {"hours": 1.10, "usd": 6.00, "log_sd": 0.8, "role": "repair leg"},
+        "recheck": {"hours": 0.45, "usd": 3.25, "log_sd": 0.5, "role": "focused auditor"},
+    },
+    "legs_per_piece": 2.7, "leg_trials": 6, "repair_legs": 2,
+    "repair_chain_rate": 0.34, "defect_first_choice": 0.40,
+    "catch": {"single": 0.65, "dual": 0.85, "wave": 0.60, "recheck": 0.80},
+    "defect_after_repair": 0.25, "rating_retention": 0.93,
+    "wave_growth": 0.5, "dependent_escalation": 0.5,
+    # Calibration when neither a piece list nor a backlog is known. This does
+    # not pretend the program has five pieces, or supply a finish date.
+    "calibration_pieces": 5,
+    "calibration_source": "[ap:7LJ0ML] §E2 five-piece wave benchmark",
+}
+LABEL_ORDER = {"unmeasured": 0, "prior": 1, "measured": 2}
+P90_Z = 1.28  # The kernel's specified normal approximation, §6.11.3.
+
+
+def weakest(*labels):
+    return min(labels or ("unmeasured",), key=lambda label: LABEL_ORDER.get(label, 0))
+
+
+def _sig(value):
+    return float(f"{value:.4g}") if isinstance(value, float) and math.isfinite(value) else value
+
+
+def _rounded(value):
+    if isinstance(value, dict):
+        return {k: _rounded(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_rounded(v) for v in value]
+    return _sig(value)
+
+
+def _figure(value, label):
+    return {"value": value, "label": label}
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _role(value):
+    return " ".join(str(value).replace("_", " ").casefold().split())
+
+
+def _program(plan, context):
+    program = context.get("program")
+    if isinstance(program, dict):
+        result = program
+    else:
+        programs = context.get("programs") or {}
+        key = plan.get("program", program)
+        result = next((p for p in programs if p.get("key") == key), {}) if isinstance(programs, list) else programs.get(key, {})
+    variant_key = _canonical([plan.get("class", result.get("class")), plan.get("care", result.get("care"))])
+    if variant_key in context.get("program_variants", {}):
+        return context["program_variants"][variant_key]
+    if "class" in plan or "care" in plan:
+        result = copy.deepcopy(result)
+        if "class" in plan:
+            row = LANGUAGE["classes"][plan["class"]]
+            result.update({"class": plan["class"], "share": row["share"], "patience_hours": row["patience_hours"]})
+        if "care" in plan:
+            word, importance = care_value(plan["care"])
+            result.update(care=word, importance=importance)
+    return result
+
+
+def _ladder(program, role):
+    return next((name for name, ladder in program.get("ladders", {}).items()
+                 if any(_role(r) == _role(role) for r in ladder.get("roles", []))), None)
+
+
+def _choices(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _selected(plan, program, role, line=0):
+    ladder = _ladder(program, role)
+    override_key = next((r for r in program.get("role_overrides", {}) if _role(r) == _role(role)), None)
+    key = override_key if override_key in plan.get("seats", {}) else ladder
+    role_key = next((r for r in plan.get("role_seats", {}) if _role(r) == _role(role)), None)
+    rows = _choices(plan.get("role_seats", {}).get(role_key)) or _choices(plan.get("seats", {}).get(key))
+    if not rows:
+        definition = program.get("role_overrides", {}).get(override_key) or program.get("ladders", {}).get(ladder) or {}
+        rows = definition.get("seats", [])[:1]
+    if not rows:
+        rows = [row for row in program.get("cast", []) if _role(row.get("role")) == _role(role) and row.get("seat")][:1]
+    if not rows:
+        return {"seat": None, "agent": None, "rating": 1}, ladder
+    definition = program.get("role_overrides", {}).get(override_key) or program.get("ladders", {}).get(ladder) or {}
+
+    def enriched(row):
+        known = next((r for r in definition.get("seats", []) if r["seat"] == row.get("seat")), {})
+        return {**known, **row}
+
+    remaining = line
+    for row in rows:
+        if remaining < row.get("lines", 1):
+            return enriched(row), ladder
+        remaining -= row.get("lines", 1)
+    return enriched(rows[-1]), ladder
+
+
+def _seat_record(plan, program, role, seat, ladder):
+    known = list((program.get("ladders", {}).get(ladder) or {}).get("seats", []))
+    explicit = list(_choices(plan.get("seats", {}).get(ladder)))
+    for role_name, override in program.get("role_overrides", {}).items():
+        if _role(role_name) == _role(role):
+            known.extend(override.get("seats", []))
+            explicit.extend(_choices(plan.get("role_seats", {}).get(role_name)))
+    result = {"seat": seat}
+    for row in [*program.get("cast", []), *known, *explicit]:
+        if row.get("seat") == seat:
+            result.update(row)
+    return result
+
+
+def _rate_rows(context):
+    rates = context.get("rates") or []
+    return rates.get("rows", []) if isinstance(rates, dict) else rates
+
+
+def _mean(row):
+    value = row.get("mean")
+    if value is None:
+        value = ((row.get("pool_units") or {}).get("pooled_mean") or {}).get("value")
+    if value is None:
+        value = (row.get("per_hour") or {}).get("mean", (row.get("per_hour") or {}).get("mid"))
+    return value
+
+
+def _label(row):
+    label = ((row.get("pool_units") or {}).get("pooled_mean") or {}).get("label", row.get("label", "unmeasured"))
+    return weakest(label, "measured" if row.get("seat_hours", 0) >= MIN_SEAT_HOURS else "prior")
+
+
+def _row_seat(row):
+    return row.get("seat") or f"{row.get('model')}@{row.get('level')}"
+
+
+def _matches_account(row, window):
+    account = row.get("account", row.get("pool"))
+    return account in (window.get("account"), window.get("pool")) and row.get("unit", window["unit"]) == window["unit"]
+
+
+def _multiplier(program, window, context):
+    key = f"{program.get('key', program.get('program'))}|{window['account']}"
+    value = (context.get("multipliers") or {}).get(key)
+    if value is None:
+        value = (program.get("multiplier") or {}).get(window["account"])
+    if value is None:
+        return 1.0, "prior"
+    return (value.get("value", 1.0), value.get("label", "prior")) if isinstance(value, dict) else (value, "measured")
+
+
+def _rate(seat, role, ladder, window, program, context):
+    """Read line B's role cells, ignoring its provisional role-block registry."""
+    rows = [r for r in _rate_rows(context) if _row_seat(r) == seat and _matches_account(r, window)
+            and _mean(r) is not None]
+    own = [r for r in rows if _role(r.get("role")) == _role(role)
+           or (not r.get("role") and r.get("block") == ladder)]
+    candidates = own or rows
+    if candidates:
+        weights = [r.get("weighted_seat_hours", r.get("seat_hours", 0)) for r in candidates]
+        weights = weights if sum(weights) > 0 else [1.0] * len(candidates)
+        mean = sum(w * _mean(r) for w, r in zip(weights, candidates)) / sum(weights)
+        labels = [_label(r) for r in candidates]
+        label = weakest(*labels, "measured" if own else "prior")
+        p90s = [r.get("p90") for r in candidates]
+        p90 = (sum(w * p for w, p in zip(weights, p90s)) / sum(weights)
+               if all(p is not None for p in p90s) else None)
+        fallback = None if own else f"{seat} in {role}: priced from the same model in another role"
+    else:
+        # Line B's requested fallback rows normally supply this calculation.
+        # Direct fixture inputs can supply the same list-price/token profile.
+        listing = (context.get("list_prices") or {}).get(seat) or {}
+        tokens = (context.get("tokens_per_hour") or {}).get(role) or {}
+        prices = listing.get(window["unit"]) or {}
+        if tokens and prices and all(key in prices for key, value in tokens.items() if value):
+            mean = sum(value * prices[key] for key, value in tokens.items())
+        else:
+            mean = None
+        p90, label = None, "unmeasured"
+        fallback = f"{seat or 'Unknown seat'} in {role}: list price times block tokens per hour; unmeasured"
+    if candidates and not own:
+        ratios = context.get("role_ratios") or {}
+        ratio = ratios.get(role)
+        if ratio is None:
+            fleet = [r for r in _rate_rows(context) if _matches_account(r, window) and _mean(r) is not None]
+            target = [r for r in fleet if _role(r.get("role")) == _role(role)]
+            source_roles = {_role(r.get("role")) for r in candidates}
+            source = [r for r in fleet if _role(r.get("role")) in source_roles]
+            target_mean = statistics.fmean(_mean(r) for r in target) if target else None
+            source_mean = statistics.fmean(_mean(r) for r in source) if source else None
+            ratio = target_mean / source_mean if target_mean is not None and source_mean else 1.0
+        mean *= ratio
+        p90 = p90 * ratio if p90 is not None else None
+    multiplier, multiplier_label = _multiplier(program, window, context)
+    if mean is not None:
+        mean *= multiplier
+    if p90 is not None:
+        p90 *= multiplier
+    conversion = window.get("conversion") or {}
+    if conversion and candidates and all(r.get("window") == conversion.get("to") for r in candidates):
+        mean = mean / conversion["ratio"] if mean is not None else None
+        p90 = p90 / conversion["ratio"] if p90 is not None else None
+    return {"mean": mean, "p90": p90, "label": weakest(label, multiplier_label), "fallback": fallback}
+
+
+def aggregate_p90(components, rho=0.5):
+    """§6.11.3: p90 of a sum, with explicit within/across-program correlation."""
+    mean = sum(row.get("mean", 0) for row in components)
+    sigma = [max(0, row.get("p90", row.get("mean", 0)) - row.get("mean", 0)) / P90_Z for row in components]
+    return mean + P90_Z * math.sqrt((1 - rho) * sum(s * s for s in sigma) + rho * sum(sigma) ** 2)
+
+
+def _integral(profile, start, end, key="mean"):
+    return sum(row.get(key, row.get("mean", 0)) *
+               max(0, min(end, row["end"]) - max(start, row["start"])) / (row["end"] - row["start"])
+               for row in profile if row["end"] > row["start"])
+
+
+def _components(profile, start, end):
+    components = []
+    for row in profile:
+        duration = row["end"] - row["start"]
+        overlap = max(0, min(end, row["end"]) - max(start, row["start"]))
+        if duration > 0 and overlap:
+            components.append({"mean": row["mean"] * overlap / duration, "p90": row["p90"] * overlap / duration})
+    return components
+
+
+def _rolling_existing(window, now, at):
+    width = window["seconds"]
+    meter_at = window.get("meter_at", now)
+    calls = [c for c in window.get("calls", []) if not c.get("estimated") or c["at"] > meter_at]
+    known = sum(c["amount"] for c in calls if c["at"] <= meter_at)
+    residual = max(0, window.get("used", 0) - known)
+    aged = residual if window.get("opens_at_first_use") else residual * max(0, 1 - (at - now) / width)
+    return aged + sum(c["amount"] for c in calls if at - width < c["at"] <= at)
+
+
+def _refusal(window, rule, amount, until=None):
+    return {"fits": False, "refused_by": window.get("id") if window else None,
+            "rule": rule, "until": until,
+            "short_by": {"amount": max(0, amount), "unit": window.get("unit") if window else "seats"}}
+
+
+def _seat_rules(plan, program):
+    deciding = program.get("rules", {}).get("deciding_ladders", [])
+    makers = []
+    chosen = {**plan.get("seats", {}), **plan.get("role_seats", {})}
+    for name, selected in chosen.items():
+        definition = program.get("role_overrides", {}).get(name) or program.get("ladders", {}).get(name) or {}
+        admitted = {row["seat"] for row in definition.get("seats", [])}
+        for row in _choices(selected):
+            family = model_family(row.get("seat", "").partition("@")[0])
+            if program.get("company_facing") and family in RULES["no_chinese"]:
+                return _refusal(None, "rule:company_facing", 1)
+            if not definition and program.get("ladders"):
+                unchanged = any(_role(cast.get("role")) == _role(name) and cast.get("seat") == row.get("seat")
+                                for cast in program.get("cast", []))
+                if not unchanged:
+                    return _refusal(None, "care", 1)
+            if definition and row.get("seat") not in admitted:
+                listed = definition.get("ladder", name) in deciding and family != "claude"
+                return _refusal(None, "rule:deciding" if listed else "care", 1)
+            rating = next((r["rating"] for r in definition.get("seats", []) if r["seat"] == row.get("seat")), row.get("rating", 1))
+            if program.get("importance", 0) != 10 and rating + program.get("importance", 0) > 11:
+                return _refusal(None, "care", 1)
+            if any(_role(role) == "implementer" or _role(role) == "quick worker" for role in definition.get("roles", [])):
+                makers.append(family)
+    for name, value in chosen.items():
+        definition = program.get("role_overrides", {}).get(name) or {}
+        if definition.get("ladder", name) not in deciding:
+            continue
+        for row in _choices(value):
+            if model_family(row.get("seat", "").partition("@")[0]) in makers:
+                return _refusal(None, "rule:families", 1)
+    return None
+
+
+def _uses_window(selected, seat, window, plan, context):
+    """One event uses one route/account, but every limit on that account."""
+    routes = selected.get("routes") or []
+    matching = next((r for r in routes if r.get("agent") == selected.get("agent")), None)
+    pool = selected.get("pool") or (matching or (routes[0] if routes else {})).get("pool")
+    if pool is not None and pool != window["pool"]:
+        return False
+    chosen = selected.get("account") or (plan.get("accounts") or {}).get(window["pool"])
+    if chosen is None:
+        login = (plan.get("logins") or {}).get(window["pool"])
+        if login:
+            chosen = login if ":" in login else f"{window['pool']}:{login}"
+    if chosen is None and pool is not None:
+        accounts = {}
+        for candidate in context.get("windows", []):
+            if candidate["pool"] == pool:
+                reset = candidate.get("resets_at") or math.inf
+                accounts[candidate["account"]] = min(accounts.get(candidate["account"], math.inf), reset)
+        if accounts:
+            chosen = min(accounts, key=lambda account: (accounts[account], account))
+    if chosen is not None and chosen != window["account"]:
+        return False
+    model = window.get("model")
+    if model and seat and model != seat.partition("@")[0]:
+        return False
+    return True
+
+
+# @beacon[
+#   id=oc-allocator-price@fits_now,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Checks native dated and rolling limits at exact breakpoints with the specified within-program and across-program p90 correlations reserve commitments buckets and seat rules; names a refusal without pausing anything.,
+# ]
+def fits_now(plan, context, profiles=None):
+    """Apply the contract's native-window kernel to a proposed spend profile.
+
+    Profiles are window-id → [{start, end, mean, p90}]. A caller may supply
+    event breakpoints directly; rolling maxima are not sampled on a grid.
+    P90 aggregation uses rho 0.5 inside a program and 0.25 across programs.
+    Unknown prices are not a reason to refuse a plan or pause a program.
+    """
+    program = _program(plan, context)
+    rule = _seat_rules(plan, program)
+    if rule:
+        return rule
+    now = context["now"]
+    profiles = profiles if profiles is not None else context.get("profiles", {})
+    for window in context.get("windows", []):
+        profile = [r for r in profiles.get(window["id"], []) if r.get("p90") is not None]
+        if not profile:
+            continue
+        limit, used = window["limit"], window.get("used", 0)
+        end = max(r["end"] for r in profile)
+        reset = window.get("resets_at")
+        paced = window.get("scope", "account") == "account" and window.get("kind") not in ("rolling_5h", "wallet") \
+            and reset is not None
+        if not paced and used >= LANGUAGE["defaults"]["window_watch"] * limit:
+            return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
+                            reset or now + window.get("seconds", 0) or None)
+        if window.get("kind") == "rolling_5h" or (reset is None and window.get("seconds")):
+            width = window["seconds"]
+            if window.get("opens_at_first_use"):
+                # Before first use the first planned call opens it. An already
+                # used window with no reset reading cannot promise a refund.
+                reset = reset or (min(r["start"] for r in profile) + width if not used else None)
+            else:
+                breaks = {now, end}
+                for row in profile:
+                    breaks.update((row["start"], row["end"], row["start"] + width, row["end"] + width))
+                for call in window.get("calls", []):
+                    breaks.update((call["at"], call["at"] + width))
+                for at in sorted(t for t in breaks if now <= t <= end + width):
+                    planned = aggregate_p90(_components(profile, at - width, at))
+                    current = _rolling_existing(window, now, at)
+                    excess = planned + current + window.get("in_flight_p90", 0) - limit
+                    if excess > 1e-9:
+                        return _refusal(window, "five_hour", excess, at + width)
+                continue
+        cuts = sorted({now, end, *(r["end"] for r in profile)})
+        if reset is not None and now < reset < end:
+            period = window.get("seconds") or reset - now
+            cuts = sorted(built for built in {*cuts, *(reset + i * period for i in range(1 + int((end - reset) / period)))} if built <= end)
+        for at in cuts[1:]:
+            if reset is not None and at > reset:
+                width = window.get("seconds") or reset - now
+                start = reset + math.floor((at - reset - 1e-9) / width) * width
+                base, reserve, in_flight = 0, window.get("reserve_per_day", 0) * width / 86400, 0
+                until = start + width
+            else:
+                start, base = now, used
+                reserve = window.get("reserve_per_day", 0) * max(0, (reset or end) - now) / 86400
+                in_flight = window.get("in_flight_p90", 0)
+                until = reset
+            components = _components(profile, start, at)
+            other = window.get("other_commitments") or []
+            own = {"mean": sum(row["mean"] for row in components), "p90": aggregate_p90(components)}
+            commitment = aggregate_p90([own, *other], rho=0.25)
+            excess = base + reserve + in_flight + window.get("committed_p90", 0) + commitment - limit
+            if excess > 1e-9:
+                return _refusal(window, "hard_cap", excess, until)
+            if paced and "share" in program:
+                room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)
+                fraction = min(1, (at - start) / max(1, (until or at) - start))
+                credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if start == now else 0
+                credit = credit_hours * program["share"] * room / max(1 / 3600, ((until or at) - start) / 3600)
+                allowed = program["share"] * room * fraction + credit
+                allowed += (program.get("extras") or {}).get(window["id"], 0)
+                cap = (program.get("cap") or {}).get(window["pool"])
+                if cap is not None:
+                    amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                    allowed = min(allowed, amount)
+                excess = own["p90"] - allowed
+                if excess > 1e-9:
+                    return _refusal(window, "bucket", excess, until)
+    return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None}
+
+
+class _Draws:
+    """Per-call common draws, indexed by run/piece/event, independent of branches."""
+    def __init__(self, seed):
+        self.seed, self.values = seed, {}
+
+    def piece(self, run, piece):
+        key = run, piece
+        if key not in self.values:
+            rng = random.Random(_canonical([self.seed, run, piece]))
+            # Draw the complete event bank even when one plan does not use it.
+            uniforms = [rng.random() for _ in range(20)]
+            slots = PRIORS["leg_trials"] + 1 + (max(r["repair_rounds"] for r in LANGUAGE["audit_levels"].values()) + 1) * PRIORS["repair_legs"]
+            durations = [math.exp(rng.gauss(-sd * sd / 2, sd))
+                         for _ in range(slots) for event in PRIORS["events"].values()
+                         for sd in [event["log_sd"]]]
+            self.values[key] = uniforms, durations
+        return self.values[key]
+
+
+def _simulation(plan, program, context, shared):
+    count = plan.get("n_pieces", context.get("n_pieces"))
+    if count is None and isinstance(context.get("pieces"), list):
+        count = len(context["pieces"])
+    count = PRIORS["calibration_pieces"] if count is None else count
+    lines = plan.get("lines", 1)
+    if type(lines) is not int or lines < 1:
+        raise ValueError("plan.lines: use a positive whole number")
+    level = plan.get("audit_level", "thorough")
+    if level not in LANGUAGE["audit_levels"]:
+        raise ValueError("plan.audit_level: use thorough, standard, or light")
+    policy = LANGUAGE["audit_levels"][level]
+    keys = []
+    for role in [*(r["role"] for r in PRIORS["events"].values()), *(program.get("overhead_seat_hours_per_hour") or {})]:
+        for line in range(lines if role in ("implementer", "repair leg") else 1):
+            seat, ladder = _selected(plan, program, role, line)
+            speed = (context.get("speed") or program.get("speed") or {}).get(seat.get("seat"), 1.0)
+            speed = speed.get("value", 1.0) if isinstance(speed, dict) else speed
+            keys.append((role, line, seat.get("seat"), seat.get("rating", 1), speed, ladder))
+    key = (count, lines, level, bool(plan.get("final_audit")), bool(context.get("chained")),
+           context.get("runs", 200), tuple(keys),
+           _canonical(program.get("overhead_seat_hours_per_hour") or {}))
+    if key in shared["simulations"]:
+        return shared["simulations"][key]
+    selected = {(role, line): (seat, rating, speed, ladder) for role, line, seat, rating, speed, ladder in keys}
+    results = []
+    for run in range(context.get("runs", 200)):
+        free = [0.0] * lines
+        ready, defects, passed, work = [], [], [], []
+        totals, rounds = {}, 0
+
+        def event(name, t, draws, slot=0, line=0, scale=1.0):
+            row = PRIORS["events"][name]
+            seat, rating, speed, ladder = selected[(row["role"], line if name in ("implementation", "repair") else 0)]
+            index = list(PRIORS["events"]).index(name) + slot * len(PRIORS["events"])
+            duration = row["hours"] * draws[index] * scale / max(speed, 1e-12)
+            identity = row["role"], seat, ladder
+            totals[identity] = totals.get(identity, 0) + duration
+            return t + duration, duration
+
+        for piece in range(count):
+            uniforms, draws = shared["draws"].piece(run, piece)
+            line = min(range(lines), key=free.__getitem__)
+            t = max(free[line], ready[-1] if ready and context.get("chained") else 0)
+            legs = 1 + sum(u < (PRIORS["legs_per_piece"] - 1) / PRIORS["leg_trials"]
+                           for u in uniforms[:PRIORS["leg_trials"]])
+            primary = 0
+            for leg in range(legs):
+                t, _ = event("prompt", t, draws, slot=leg)
+                t, duration = event("implementation", t, draws, slot=leg, line=line)
+                primary += duration
+            maker_rating = selected[("implementer", line)][1]
+            defect = uniforms[6] < 1 - (1 - PRIORS["defect_first_choice"]) * PRIORS["rating_retention"] ** (maker_rating - 1)
+            accepted, caught = True, False
+            if policy["each"]:
+                kind = policy["each"]
+                for repair_round in range(policy["repair_rounds"] + 1):
+                    names = ("findings", "adjudication") if kind == "dual" else ("single",) if kind == "single" else ("recheck",)
+                    for name in names:
+                        t, _ = event(name, t, draws, slot=repair_round)
+                    checker_rating = max(selected[(PRIORS["events"][name]["role"], 0)][1] for name in names)
+                    caught = defect and uniforms[7 + repair_round] < PRIORS["catch"][kind] * PRIORS["rating_retention"] ** (checker_rating - 1)
+                    if not caught:
+                        break
+                    if repair_round == policy["repair_rounds"]:
+                        accepted = False
+                        break
+                    for repair_leg in range(PRIORS["repair_legs"]):
+                        slot = PRIORS["leg_trials"] + 1 + repair_round * PRIORS["repair_legs"] + repair_leg
+                        t, _ = event("prompt", t, draws, slot=slot)
+                        t, _ = event("repair", t, draws, slot=slot, line=line)
+                    rounds += 1
+                    defect = uniforms[11 + repair_round] < PRIORS["defect_after_repair"]
+                    kind = "recheck"
+            free[line] = t
+            ready.append(t)
+            defects.append(defect)
+            passed.append(accepted)
+            work.append(primary)
+        end = max(free)
+        if policy["wave"] or plan.get("final_audit"):
+            uniforms, draws = shared["draws"].piece(run, "wave")
+            end, _ = event("single", end, draws, scale=1 + PRIORS["wave_growth"] * (count - 1))
+            repairs = [0.0] * lines
+            for piece in range(count):
+                uniforms, draws = shared["draws"].piece(run, piece)
+                checker_rating = selected[("single auditor", 0)][1]
+                catch = PRIORS["catch"]["wave"] * PRIORS["rating_retention"] ** (checker_rating - 1)
+                if defects[piece] and uniforms[14] < catch:
+                    line = min(range(lines), key=repairs.__getitem__)
+                    t = repairs[line]
+                    scale = 1 + PRIORS["dependent_escalation"] * (count - 1 - piece) if context.get("chained") else 1
+                    for repair_leg in range(PRIORS["repair_legs"]):
+                        slot = PRIORS["leg_trials"] + 1 + (max(r["repair_rounds"] for r in LANGUAGE["audit_levels"].values()) * PRIORS["repair_legs"]) + repair_leg
+                        t, _ = event("prompt", t, draws, slot=slot)
+                        t, _ = event("repair", t, draws, slot=slot, line=line, scale=scale)
+                    repairs[line] = t
+                    rounds += 1
+                    defects[piece] = uniforms[15] < PRIORS["defect_after_repair"]
+                    passed[piece] = not (defects[piece] and uniforms[16] < PRIORS["catch"]["recheck"])
+            if max(repairs) > 0:
+                end += max(repairs)
+                end, _ = event("recheck", end, draws)
+        for role, ratio in (program.get("overhead_seat_hours_per_hour") or {}).items():
+            seat, ladder = _selected(plan, program, role)
+            identity = role, seat.get("seat"), ladder
+            totals[identity] = totals.get(identity, 0) + ratio * end
+        results.append({"hours": end, "primary": sum(work),
+                        "accepted": sum(w for w, accepted in zip(work, passed) if accepted),
+                        "defects": sum(defects) / count if count else 0, "rounds": rounds, "roles": totals})
+    shared["simulations"][key] = results
+    return results
+
+
+def _cuts(context):
+    now, horizon = context["now"], context.get("horizon_hours", 168) * 3600
+    end = now + horizon
+    cuts = {now, end, *(now + h * 3600 for h in LANGUAGE["defaults"]["period_grid_hours"] if h * 3600 < horizon)}
+    for window in context.get("windows", []):
+        reset = window.get("resets_at")
+        if reset is not None:
+            width = window.get("seconds") or reset - now
+            if width > 0:
+                cuts.update(reset + n * width for n in range(max(0, 1 + int((end - reset) / width)))
+                            if now < reset + n * width < end)
+        elif window.get("seconds"):
+            cuts.add(min(end, now + window["seconds"]))
+    return sorted(cuts)
+
+
+def _quantile(values, fraction):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
+
+
+def _capacity(plan, program, context, rate_by_window, throughput, target):
+    """Price the work envelope across resets; do not solve for different seats.
+
+    Activity-network draws supply this plan's support ratios and throughput.
+    This deterministic envelope moves refused work to later periods, reports
+    what remains lost at the horizon, and keeps native limits separate.
+    """
+    cuts = _cuts(context)
+    now = context["now"]
+    wait = max(now, plan.get("wait_until") or now)
+    cuts = sorted({*cuts, *([wait] if now < wait < cuts[-1] else [])})
+    spent, histories = {}, {w["id"]: [] for w in context.get("windows", [])}
+    pending = done = deferred = arrived = 0.0
+    finish, opens = None, []
+    finite = program.get("backlog_line_hours", context.get("backlog_line_hours")) is not None
+    if target == 0:
+        return 0, 0, 0, now, histories, []
+    for start, end in zip(cuts, cuts[1:]):
+        hours = (end - start) / 3600
+        fresh = min(max(0, target - arrived), throughput * hours)
+        arrived += fresh
+        old_pending = pending
+        pending += fresh
+        capacity = throughput * hours if start >= wait else 0.0
+        for window in context.get("windows", []):
+            price_row = rate_by_window[window["id"]]
+            per_work = price_row["p90"]
+            if per_work is None or per_work <= 0:
+                continue
+            reset, width = window.get("resets_at"), window.get("seconds")
+            after = reset is not None and start >= reset
+            period = math.floor((start - reset) / (width or reset - now)) + 1 if after else 0
+            used = 0 if after else window.get("used", 0)
+            until = reset + period * (width or reset - now) if after else reset
+            origin = reset + (period - 1) * (width or reset - now) if after else now
+            reserve = window.get("reserve_per_day", 0) * max(0, (until or end) - origin) / 86400
+            key = window["id"], period
+            room = window["limit"] - used - reserve - spent.get(key, 0)
+            if not after:
+                room -= window.get("in_flight_p90", 0) + window.get("committed_p90", 0)
+            if reset is None and width and not window.get("opens_at_first_use"):
+                profile = histories[window["id"]]
+                breaks = {start, end, start + width, end + width}
+                for previous in profile:
+                    breaks.update((previous["start"], previous["end"],
+                                   previous["start"] + width, previous["end"] + width))
+                for call in window.get("calls", []):
+                    breaks.update((call["at"], call["at"] + width))
+                room = math.inf
+                for at in breaks:
+                    fraction = max(0, min(at, end) - max(at - width, start)) / (end - start)
+                    if fraction > 0:
+                        held = _rolling_existing(window, now, at) + _integral(profile, at - width, at, "p90")
+                        room = min(room, (window["limit"] - held - window.get("in_flight_p90", 0)) / fraction)
+            if "share" in program and reset is not None and window.get("scope", "account") == "account":
+                origin = reset + (period - 1) * (width or reset - now) if after else now
+                span = max(1, (until or end) - origin)
+                paced = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - used - reserve)
+                credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if not after else 0
+                allowed = paced * program["share"] * ((end - origin) + credit_hours * 3600) / span
+                allowed += (program.get("extras") or {}).get(window["id"], 0)
+                room = min(room, allowed - spent.get(key, 0))
+            cap = (program.get("cap") or {}).get(window["pool"])
+            if cap is not None:
+                amount = float(cap[:-1]) / 100 * window["limit"] if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                room = min(room, amount - spent.get(key, 0))
+            capacity = min(capacity, max(0, room) / per_work)
+        take = min(pending, capacity)
+        if take > 0:
+            if not opens:
+                opens.append({"from": int(start), "lines": plan.get("lines", 1)})
+            done += take
+            deferred += min(old_pending, take)
+            pending -= take
+            if finite and done >= target - 1e-9 and finish is None:
+                finish = start + hours * 3600 * take / max(capacity, 1e-12)
+        for window in context.get("windows", []):
+            row = rate_by_window[window["id"]]
+            reset, width = window.get("resets_at"), window.get("seconds")
+            period = math.floor((start - reset) / (width or reset - now)) + 1 if reset is not None and start >= reset else 0
+            if row["p90"] is not None:
+                spent[(window["id"], period)] = spent.get((window["id"], period), 0) + take * row["p90"]
+            histories[window["id"]].append({"start": start, "end": end,
+                                            "mean": take * row["mean"] if row["mean"] is not None else None,
+                                            "p90": take * row["p90"] if row["p90"] is not None else None})
+    return done, deferred, max(0, target - done), finish, histories, opens
+
+
+def _price(plan, context, shared):
+    program = _program(plan, context)
+    runs = context.get("runs", 200)
+    if type(runs) is not int or runs < 1:
+        raise ValueError("context.runs: use a positive whole number")
+    simulations = _simulation(plan, program, context, shared)
+    mean_hours = statistics.fmean(r["hours"] for r in simulations)
+    primary = statistics.fmean(r["primary"] for r in simulations)
+    accepted = statistics.fmean(r["accepted"] for r in simulations)
+    throughput = primary / mean_hours if mean_hours else 0
+    acceptance = accepted / primary if primary else 0
+    native, fallbacks = {}, set()
+    all_labels = ["prior"]  # Event durations, catch rates and repair rates are priors.
+    for window in context.get("windows", []):
+        costs, labels = [], []
+        rates = {}
+        identities = {key for simulation in simulations for key in simulation["roles"]}
+        for role, seat, ladder in sorted(identities, key=str):
+            rate = _rate(seat, role, ladder, window, program, context)
+            rates[(role, seat, ladder)] = rate
+            # A seat billed to another pool does not need a price in this one.
+            selected = _seat_record(plan, program, role, seat, ladder)
+            if not _uses_window(selected, seat, window, plan, context):
+                rate.update(mean=0, p90=0, label="measured", fallback=None)
+            labels.append(rate["label"])
+            if rate["fallback"]:
+                fallbacks.add(rate["fallback"])
+        unknown = any(r["mean"] is None for r in rates.values())
+        for simulation in simulations:
+            costs.append(sum(hours * rates[key]["mean"] for key, hours in simulation["roles"].items())
+                         if not unknown else None)
+        label = weakest("prior", *labels)
+        native[window["id"]] = {
+            "mean": statistics.fmean(costs) / primary if not unknown and primary else None,
+            "p90": _quantile(costs, 0.9) / primary if not unknown and primary else None,
+            "label": label,
+        }
+        all_labels.append(label)
+    backlog = program.get("backlog_line_hours", context.get("backlog_line_hours"))
+    backlog_label = context.get("backlog_label", "measured") if backlog is not None else "unmeasured"
+    explicit_pieces = plan.get("n_pieces", context.get("n_pieces"))
+    if backlog is None and explicit_pieces is not None:
+        backlog = primary
+        backlog_label = "prior"
+    if backlog is not None and "backlog_line_hours" not in program:
+        program = {**program, "backlog_line_hours": backlog}
+    target = backlog if backlog is not None \
+        else throughput * context.get("horizon_hours", 168)
+    done, deferred, lost, finish, histories, opens = _capacity(plan, program, context, native, throughput, target)
+    cuts = _cuts(context)
+    immediate = {}
+    for window in context.get("windows", []):
+        row = native[window["id"]]
+        # The plan as requested, before the envelope defers any of its work.
+        hours = min(context.get("horizon_hours", 168), target / max(throughput, 1e-12))
+        begin = max(context["now"], plan.get("wait_until") or context["now"])
+        immediate[window["id"]] = [{
+            "start": begin, "end": begin + max(1, hours * 3600),
+            "mean": row["mean"] * target if row["mean"] is not None else None,
+            "p90": row["p90"] * target if row["p90"] is not None else None,
+        }]
+    windows = []
+    for window in context.get("windows", []):
+        row = native[window["id"]]
+        reserve = window.get("reserve_per_day", 0) * max(0, (window.get("resets_at") or cuts[-1]) - context["now"]) / 86400
+        room = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - window.get("used", 0) - reserve)
+        mean = done * row["mean"] if row["mean"] is not None else None
+        p90 = done * row["p90"] if row["p90"] is not None else None
+        share_spend = _integral(histories[window["id"]], context["now"], window.get("resets_at") or cuts[-1]) \
+            if row["mean"] is not None else None
+        windows.append({
+            "window": window["id"], "unit": window["unit"],
+            "spend": {"mean": mean, "p90": p90, "label": row["label"]},
+            "share_of_room": share_spend / room if share_spend is not None and room else 0.0 if share_spend == 0 else None,
+            "share_of_room_label": weakest(row["label"], "measured" if window.get("basis") == "measured" else "prior"),
+            "periods": [{**r, "label": row["label"]} for r in histories[window["id"]]],
+        })
+    label = weakest(*all_labels, backlog_label) if backlog is not None else weakest(*all_labels)
+    finish_label = label if backlog is not None else "unmeasured"
+    # An unknown backlog is unbounded inside the horizon, not a guessed date.
+    median = int(round(finish)) if finish is not None and backlog is not None and done >= backlog - 1e-9 else None
+    begin = max(context["now"], plan.get("wait_until") or context["now"])
+    p90_finish = int(round(begin + (median - begin) *
+                           _quantile([r["hours"] for r in simulations], 0.9) / mean_hours)) if median is not None else None
+    elapsed = min(context.get("horizon_hours", 168), (median - context["now"]) / 3600) if median is not None else context.get("horizon_hours", 168)
+    result = {
+        "schema": "allocator-price-tag/1", "program": plan.get("program", program.get("program", program.get("key"))),
+        "as_of": int(context["now"]), "seed": context.get("seed", 1), "runs": runs,
+        "inputs_sha256": hashlib.sha256(_canonical({"plan": plan, "context": context}).encode()).hexdigest(),
+        "plan": copy.deepcopy(plan),
+        "figures": {
+            "finish": {"median": median, "p90": p90_finish, "label": finish_label},
+            "accepted_line_hours_per_day": _figure(done * acceptance / max(1e-12, elapsed) * 24, label),
+            "backlog_line_hours": _figure(backlog, backlog_label),
+            "repair_rounds": _figure(statistics.fmean(r["rounds"] for r in simulations) * done / max(primary, 1e-12), "prior"),
+            "defects_left": _figure(statistics.fmean(r["defects"] for r in simulations), "prior"),
+            "work": {"done_line_hours": _figure(done * acceptance, label),
+                     "deferred_line_hours": _figure(deferred, label),
+                     "lost_line_hours": _figure(lost, label)},
+        },
+        "windows": windows, "lines_open": opens,
+        "fits_now": fits_now(plan, {**context, "program": program}, immediate),
+        "efficient": True, "fallbacks": sorted(fallbacks),
+    }
+    return _rounded(result)
+
+
+# @beacon[
+#   id=oc-allocator-price@price,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prices one unchanged plan with a seeded activity network labelled event and defect priors native seat rates a reset-aware work envelope and the shared window kernel; never invents a missing finish date.,
+# ]
+def price(plan: dict, context: dict) -> dict:
+    """§6.1: one deterministic price tag, not a solve or an action."""
+    return _price(plan, context, {"draws": _Draws(context.get("seed", 1)), "simulations": {}})
+
+
+# @beacon[
+#   id=oc-allocator-price@sweep,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prices every supplied plan with common random draws and marks the nondominated rows on finish p90 largest room share and defects; no sweep-size cap.,
+# ]
+def sweep(plans: list, context: dict) -> dict:
+    shared = {"draws": _Draws(context.get("seed", 1)), "simulations": {}}
+    rows = [_price(plan, context, shared) for plan in plans]
+
+    def dimensions(row):
+        return (row["figures"]["finish"]["p90"] or math.inf,
+                max((w["share_of_room"] if w["share_of_room"] is not None else math.inf for w in row["windows"]), default=0),
+                row["figures"]["defects_left"]["value"])
+
+    values = [dimensions(row) for row in rows]
+    for index, row in enumerate(rows):
+        row["efficient"] = not any(all(a <= b for a, b in zip(other, values[index]))
+                                   and any(a < b for a, b in zip(other, values[index]))
+                                   for other in values)
+    rows.sort(key=lambda row: (not row["efficient"], dimensions(row)[0], _canonical(row["plan"])))
+    axes = {}
+    for key in ("lines", "audit_level", "implementers", "care", "class"):
+        values_for_axis = []
+        for plan in plans:
+            value = plan.get(key) if key != "implementers" else plan.get("seats", {}).get(key)
+            if value is not None and value not in values_for_axis:
+                values_for_axis.append(value)
+        if values_for_axis:
+            axes[key] = values_for_axis
+    return {"schema": "allocator-sweep/1", "program": rows[0]["program"] if rows else None, "axes": axes, "rows": rows}
+
+
+# @beacon[
+#   id=oc-allocator-price@option_ratios,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Supplies per-audit-level accepted shares and support hours plus per-seat native-window mean p90 prices and matched speed; maps roles only through the compiled page data.,
+# ]
+def option_ratios(program: dict, context: dict) -> dict:
+    options, prices, speed, fallbacks = [], {}, {}, set()
+    shared = {"draws": _Draws(context.get("seed", 1)), "simulations": {}}
+    for level in program.get("audit_levels", []):
+        plan = {"program": program.get("key"), "lines": 1, "audit_level": level["level"],
+                "final_audit": program.get("final_audit", False), "seats": {}}
+        simulations = _simulation(plan, program, context, shared)
+        primary = statistics.fmean(r["primary"] for r in simulations)
+        eta = {}
+        for simulation in simulations:
+            for (role, seat, ladder), hours in simulation["roles"].items():
+                if role != "implementer" and ladder:
+                    eta[ladder] = eta.get(ladder, 0) + hours / len(simulations) / primary
+        options.append({"audit_level": level["level"], "q": level["q"],
+                        "accepted_per_line_hour": statistics.fmean(r["accepted"] for r in simulations) /
+                        max(1e-12, statistics.fmean(r["hours"] for r in simulations)),
+                        "label": "prior", "eta": eta, "eta_label": "prior"})
+    for name, ladder in program.get("ladders", {}).items():
+        for seat in ladder.get("seats", []):
+            cell = {}
+            roles = ladder.get("roles", [])
+            role = roles[0] if roles else name
+            for window in context.get("windows", []):
+                rate = _rate(seat["seat"], role, name, window, program, context)
+                pools = {r.get("pool") for r in seat.get("routes", [])}
+                if pools and window["pool"] not in pools or window.get("model") and window["model"] != seat["seat"].partition("@")[0]:
+                    rate.update(mean=0.0, p90=0.0, label="measured", fallback=None)
+                if rate["mean"] is not None and rate["p90"] is None:
+                    # Telemetry without a dispersion has no measured p90.
+                    rate["p90"] = rate["mean"] * math.exp(P90_Z * PRIORS["events"]["implementation"]["log_sd"]
+                                                          - PRIORS["events"]["implementation"]["log_sd"] ** 2 / 2)
+                    rate["label"] = weakest(rate["label"], "prior")
+                cell[window["id"]] = {k: rate[k] for k in ("mean", "p90", "label")}
+                if rate["fallback"]:
+                    fallbacks.add(rate["fallback"])
+            prices[f"{seat['seat']}|{name}"] = cell
+            measured = (context.get("speed") or {}).get(seat["seat"])
+            speed[seat["seat"]] = measured if measured is not None else {"value": 1.0, "label": "prior"}
+    return _rounded({"options": options, "prices": prices, "speed": speed, "fallbacks": sorted(fallbacks)})
+
+
+def _text(tag):
+    def show(figure, key="value"):
+        prefix = {"measured": "", "prior": "~", "unmeasured": "?"}[figure["label"]]
+        value = figure.get(key)
+        return prefix + (str(value) if value is not None else "unmeasured")
+    rows = tag.get("rows", [tag])
+    lines = ["Lines · audit level · seats | finishes (median–90th) | pool share | accepted work/day | repairs | defects left (estimate) | fits now? | efficient"]
+    for row in rows:
+        plan, figures = row["plan"], row["figures"]
+        fits = row["fits_now"]
+        fit = "yes" if fits["fits"] else f"{fits['rule']} at {fits['refused_by']} until {fits['until']}"
+        pools = ", ".join(f"{w['window']}: {show({'value': w['share_of_room'], 'label': w['share_of_room_label']})}" for w in row["windows"])
+        seats = ", ".join(str(v) for v in plan.get("seats", {}).values())
+        lines.append(f"{plan.get('lines', 1)} · {plan.get('audit_level', 'thorough')} · {seats} | "
+                     f"{show(figures['finish'], 'median')}–{show(figures['finish'], 'p90')} | {pools} | "
+                     f"{show(figures['accepted_line_hours_per_day'])} | {show(figures['repair_rounds'])} | "
+                     f"{show(figures['defects_left'])} | {fit} | {'✓' if row['efficient'] else ''}")
+    return "\n".join(lines)
+
+
+# @beacon[
+#   id=oc-allocator-price@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The price verb reads saved program and context inputs and emits one price tag or an uncapped Cartesian sweep with labelled text or JSON output.,
+# ]
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator price", description=__doc__)
+    parser.add_argument("--program", required=True)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--plan")
+    group.add_argument("--vary", nargs="+", metavar="KEY=VALUES")
+    parser.add_argument("--context", help="saved evaluator context JSON; otherwise the latest local look inputs")
+    parser.add_argument("--runs", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--out")
+    args = parser.parse_args(argv)
+    try:
+        if args.context:
+            context = json.loads(Path(args.context).read_text(encoding="utf-8"))
+        else:
+            try:
+                state = json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
+                path = Path(state["last_allocation"])
+                look = json.loads((path if path.is_absolute() else state_dir() / path).read_text(encoding="utf-8"))
+                context = look["evaluator_context"]
+            except (OSError, KeyError) as error:
+                raise ValueError("No saved evaluator look exists yet; use allocator run or an explicit --context FILE.") from error
+        context.update(runs=args.runs, seed=args.seed)
+        program = _program({"program": args.program}, context)
+        if not program:
+            saved = json.loads((state_dir() / "statements.json").read_text(encoding="utf-8"))
+            compiled = compile_programs(saved, {}, str(AGENTS_DIR))
+            program = next(p for p in compiled["programs"] if p["key"] == args.program)
+            context["program"] = program
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if args.plan else {
+            "program": args.program, "lines": program.get("hold_lines") or 1,
+            "audit_level": program.get("audit_level_fixed") or
+                           (program.get("audit_levels") or [{"level": "thorough"}])[0]["level"],
+            "final_audit": program.get("final_audit", False),
+            "seats": {name: copy.deepcopy(ladder["seats"][0]) for name, ladder in program.get("ladders", {}).items() if ladder.get("seats")},
+            "role_seats": {role: copy.deepcopy(override["seats"][0]) for role, override in program.get("role_overrides", {}).items() if override.get("seats")},
+        }
+        plan.setdefault("program", args.program)
+        if args.vary:
+            axes = {}
+            for axis in args.vary:
+                key, separator, values = axis.partition("=")
+                if not separator:
+                    raise ValueError(f"--vary {axis}: use KEY=VALUES")
+                axes[key] = values.split(",")
+            plans = []
+            catalog = SeatCatalog(AGENTS_DIR)
+            for combination in itertools.product(*axes.values()):
+                variant = copy.deepcopy(plan)
+                for key, value in zip(axes, combination):
+                    if key == "lines":
+                        variant[key] = int(value)
+                    elif key == "implementers":
+                        routes = catalog.resolve(value)
+                        name = _ladder(program, "implementer") or _ladder(program, "quick worker") or key
+                        variant["seats"][name] = [{"agent": value, "seat": routes[0]["seat"] if routes else value}]
+                    elif key == "care":
+                        variant[key] = int(value) if value.isdecimal() else value
+                    else:
+                        variant[key] = value
+                plans.append(variant)
+            if "care" in axes or "class" in axes:
+                source = context.get("statements")
+                if source is None and (state_dir() / "statements.json").exists():
+                    source = json.loads((state_dir() / "statements.json").read_text(encoding="utf-8"))
+                if source is not None:
+                    variants = {}
+                    for variant in plans:
+                        key = _canonical([variant.get("class", program.get("class")), variant.get("care", program.get("care"))])
+                        if key in variants:
+                            continue
+                        changed = copy.deepcopy(source)
+                        policy = changed["programs"].setdefault(args.program, {}).setdefault("policy", {})
+                        for field in ("class", "care"):
+                            if field in variant:
+                                policy[field] = variant[field]
+                        variants[key] = next(p for p in compile_programs(changed, {}, str(AGENTS_DIR))["programs"]
+                                             if p["key"] == args.program)
+                    context["program_variants"] = variants
+            result = sweep(plans, context)
+        else:
+            result = price(plan, context)
+        text = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) if args.json else _text(result)
+        if args.out:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        else:
+            print(text)
+        return 0
+    except (OSError, ValueError, KeyError, StopIteration) as error:
+        print(f"price: {error}", file=sys.stderr)
+        return 2

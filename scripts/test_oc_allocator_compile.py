@@ -139,6 +139,13 @@ def test_strict_is_cast_and_missing_roles_is_strict(statements, agents):
     assert any("No roles mapping" in note for note in p["notes"])
 
 
+def test_strict_uses_the_cast_model_and_variant_over_the_wrapper(statements, agents):
+    data = statements["programs"]["[ap:P]"]
+    data["policy"]["care"] = "strict"
+    data["cast"][0].update(agent="sol", model="xai/grok-test", variant="high")
+    assert seats(run(statements, agents)["programs"][0]) == ["grok-test@high"]
+
+
 def test_exact_then_quick_then_all_seat_routes(statements, agents):
     catalog = compile.SeatCatalog(agents)
     assert catalog.resolve("ds")[0]["agent"] == "quick-ds"
@@ -151,6 +158,13 @@ def test_exact_then_quick_then_all_seat_routes(statements, agents):
     result = run(statements, agents)
     assert result["unresolved"] == [{"entry": "missing-seat", "where": "seat_ladders.builders"}]
     assert {route["pool"] for route in result["programs"][0]["ladders"]["builders"]["seats"][0]["routes"]} == {"chatgpt"}
+
+
+def test_seat_key_preserves_the_model_id_after_the_provider(agents):
+    (agents / "cash.md").write_text("---\nmodel: openrouter/vendor/opaque-model#max\n---\n")
+    catalog = compile.SeatCatalog(agents)
+    assert catalog.resolve("cash")[0]["seat"] == "vendor/opaque-model@max"
+    assert catalog.resolve("opaque-model@max") == []
 
 
 def test_groups_before_ladder_before_role_and_unknown_text(statements, agents):
@@ -187,6 +201,33 @@ def test_missing_designation_is_reported_not_inferred(statements, agents):
     assert any("No rules.deciding_ladders" in note for note in p["notes"])
 
 
+def test_empty_policy_block_owns_defaults_over_queue_words(statements, agents):
+    statements["queue"]["entries"][0].update(care="open", **{"class": "background"})
+    statements["programs"]["[ap:P]"].update(policy={}, policy_present=True)
+    p = run(statements, agents)["programs"][0]
+    assert p["care"] == "strict" and p["class"] == "ordinary"
+
+
+def test_unknown_ladder_key_is_recorded_as_text(statements, agents):
+    statements["ladders"]["block"]["seat_ladders"]["builders"]["Dan's note"] = "Try this after lunch."
+    assert run(statements, agents)["programs"][0]["ladders"]["builders"]["text"] == {"Dan's note": "Try this after lunch."}
+
+
+@pytest.mark.parametrize("strict", ["strict", 10])
+def test_explicit_audits_exception_pins_the_level(statements, agents, strict):
+    statements["programs"]["[ap:P]"]["policy"]["exceptions"] = {"audits": {"care": strict}}
+    p = run(statements, agents)["programs"][0]
+    assert p["care"] == "flexible" and p["audit_strict"]
+    assert p["ladders"]["judges"]["strict"]
+
+
+def test_a_strict_ladder_does_not_infer_a_strict_audit_level(statements, agents):
+    statements["programs"]["[ap:P]"]["policy"]["exceptions"] = {"judges": {"care": "strict"}}
+    p = run(statements, agents)["programs"][0]
+    assert p["ladders"]["judges"]["strict"]
+    assert not p["audit_strict"]
+
+
 def test_same_inputs_same_bytes_and_no_input_mutation(statements, agents):
     before = copy.deepcopy(statements)
     first = json.dumps(run(statements, agents), sort_keys=True)
@@ -206,6 +247,12 @@ def test_main_and_fast_imports(statements, agents, tmp_path, capsys, monkeypatch
         cwd=Path(compile.__file__).parent, capture_output=True, text=True, check=True,
     )
     assert str(Path(compile.__file__).resolve()) == probe.stdout.strip()
+
+
+def test_programs_main_answers_help():
+    with pytest.raises(SystemExit) as result:
+        compile.main(["--help"])
+    assert result.value.code == 0
 
 
 def test_real_draft_fixture_and_each_author_ladder(statements):

@@ -1,6 +1,6 @@
 """The allocator's only Workflowy reader and correction writer (slow path).
 
-Use ``oc.sh allocator_statements read | settings | pin | never | hold | set``.
+Use ``oc.sh allocator_statements read | settings | pin | never | hold | set | publish``.
 The shared Workflowy client and block reader remain the authorities. YAML node
 marks are used only to edit the selected block without reformatting its other
 keys, comments, or the rest of Dan's note.
@@ -20,11 +20,12 @@ import time
 import yaml
 from yaml.nodes import MappingNode, SequenceNode
 from yaml.tokens import FlowEntryToken
+from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, SequenceStartEvent, SequenceEndEvent, ScalarEvent
 
 from oc_common import Workflowy, extract_yaml_block
 from oc_view_research import company_facing
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir
-from oc_allocator import AGENTS_DIR
+from oc_allocator import AGENTS_DIR, READ_TIMEOUT, _launch
 
 
 def _atomic_json(path, value):
@@ -73,12 +74,12 @@ def _required(note, key, where):
     return block
 
 
-async def _program(wf, root):
+async def _program(wf, root, running=None):
     title, note = await wf.read_note(root)
     policy_block = extract_yaml_block(note, "policy") or {}
     policy = policy_block.get("policy") or {}
     interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
-    result = {"title": title, "policy": policy, "cast": [],
+    result = {"title": title, "policy": policy, "policy_present": bool(policy_block), "cast": [],
               "conductor_model": policy.get("conductor_model"), "company_facing": company_facing(root)}
     if policy.get("profile") == "quick":
         worker = policy.get("worker")
@@ -101,6 +102,14 @@ async def _program(wf, root):
             if execution.get("variant"):
                 result["conductor_model"] += f"#{execution['variant']}"
             break
+    current = [row for row in (running or {}).get("sessions", [])
+               if row.get("program") == root and str(row.get("role", "")).casefold() == "conductor"]
+    if current and not result["conductor_model"]:
+        model = current[-1].get("model")
+        if isinstance(model, dict):
+            model = f"{model.get('providerID')}/{model.get('modelID')}"
+        result["conductor_model"] = model
+    result["running_sessions"] = [row for row in (running or {}).get("sessions", []) if row.get("program") == root]
     if result["conductor_model"]:
         result["cast"].append({"role": "Conductor", "model": result["conductor_model"]})
     return result
@@ -110,13 +119,14 @@ async def _program(wf, root):
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads ladders queue root policy and StageConfiguration casts with the shared Workflowy client and YAML reader; only a complete good read atomically replaces the last good statements.,
+#   comment=Reads ladders queue root policy and StageConfiguration casts with the shared client and YAML reader plus an optional running observation for Conductor models; only a complete good read replaces the last good statements atomically.,
 # ]
-async def read(wf, configured=None, *, now=None, out=None):
+async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1, with last-good retention on any failed read.
 
     ``wf`` is injected for tests; the command alone opens the shared client.
     A missing cast is represented honestly, for cast or running-session priors.
+    The optional running observation comes through the existing launcher.
     """
     configured = _settings(configured)
     _, ladders_note = await wf.read_note(configured["ladders"])
@@ -128,7 +138,7 @@ async def read(wf, configured=None, *, now=None, out=None):
     for entry in entries:
         root = entry.get("program")
         if root and root not in programs:
-            programs[root] = await _program(wf, root)
+            programs[root] = await _program(wf, root, running)
     result = {
         "schema": "allocator-statements/1", "read_at": time.time() if now is None else now,
         "ladders": {"handle": configured["ladders"], "block": ladders},
@@ -218,7 +228,46 @@ def _remove_pair(body, parent, index):
     return body[:start] + body[end:]
 
 
+def _local_alias(body, path, *, descendants=False):
+    """Edit an alias occurrence locally rather than its anchor elsewhere."""
+    events = iter(yaml.parse(body))
+    aliases = []
+
+    def visit(event, route):
+        if isinstance(event, AliasEvent):
+            if route == path[:len(route)] or descendants and path == route[:len(path)]:
+                aliases.append((route, event.start_mark.index, event.end_mark.index))
+        elif isinstance(event, MappingStartEvent):
+            key = next(events)
+            while not isinstance(key, MappingEndEvent):
+                child = next(events)
+                visit(child, [*route, key.value] if isinstance(key, ScalarEvent) else route)
+                key = next(events)
+        elif isinstance(event, SequenceStartEvent):
+            index, item = 0, next(events)
+            while not isinstance(item, SequenceEndEvent):
+                visit(item, [*route, index])
+                index, item = index + 1, next(events)
+
+    for event in events:
+        if isinstance(event, MappingStartEvent):
+            visit(event, [])
+            break
+    if not aliases:
+        return body
+    parsed = yaml.safe_load(body)
+    for route, start, end in reversed(aliases):
+        value = parsed
+        for key in route:
+            value = value[key]
+        body = body[:start] + _inline(value) + body[end:]
+    return body
+
+
 def _edit_path(body, path, value=None, *, remove=False):
+    if remove and _node(yaml.compose(body), path) is None:
+        return body
+    body = _local_alias(body, path)
     document = yaml.compose(body)
     parent = document
     for depth, key in enumerate(path):
@@ -228,7 +277,8 @@ def _edit_path(body, path, value=None, *, remove=False):
             index, _, old = pair
             if remove:
                 return _remove_pair(body, parent, index)
-            return body[:old.start_mark.index] + _inline(value) + body[old.end_mark.index:]
+            prefix = " " if old.start_mark.index and body[old.start_mark.index - 1] == ":" else ""
+            return body[:old.start_mark.index] + prefix + _inline(value) + body[old.end_mark.index:]
         if pair and isinstance(pair[2], MappingNode):
             parent = pair[2]
             continue
@@ -239,7 +289,8 @@ def _edit_path(body, path, value=None, *, remove=False):
             nested = {child: nested}
         if pair:
             old = pair[2]
-            return body[:old.start_mark.index] + _inline(nested) + body[old.end_mark.index:]
+            prefix = " " if old.start_mark.index and body[old.start_mark.index - 1] == ":" else ""
+            return body[:old.start_mark.index] + prefix + _inline(nested) + body[old.end_mark.index:]
         if not isinstance(parent, MappingNode):
             raise ValueError(f"{'.'.join(path[:depth])}: not a YAML mapping")
         if parent.flow_style:
@@ -258,6 +309,13 @@ def _edit_path(body, path, value=None, *, remove=False):
     return body
 
 
+def _acknowledged(answer, handle):
+    metadata = json.loads(answer) if isinstance(answer, str) else answer
+    if isinstance(metadata, dict) and (metadata.get("success") is False or metadata.get("error")
+                                       or metadata.get("edits_applied") == 0):
+        raise RuntimeError(f"{handle}: write was not applied: {answer}")
+
+
 async def _write_block(wf, handle, key, change, create=None):
     _, note = await wf.read_note(handle)
     selected = _selected_block(note, key)
@@ -268,7 +326,8 @@ async def _write_block(wf, handle, key, change, create=None):
         block = "```yaml\n" + yaml.safe_dump(create, sort_keys=False, allow_unicode=True) + "```"
         trailing_newlines = len(note) - len(note.rstrip("\n"))
         separator = "\n" * max(0, 2 - trailing_newlines)
-        await wf.call("node", "append_note", {"node_handle": handle, "text": block, "separator": separator})
+        answer = await wf.call("node", "append_note", {"node_handle": handle, "text": block, "separator": separator})
+        _acknowledged(answer, handle)
         return True
     old, body = selected
     changed = change(body)
@@ -278,10 +337,7 @@ async def _write_block(wf, handle, key, change, create=None):
     answer = await wf.call("node", "edit", {"node_handle": handle, "note_search": old,
                                             "note_replace": new, "diff": "none"})
     # The SDK returns JSON for diff=none. A reported search miss is not success.
-    metadata = json.loads(answer) if isinstance(answer, str) else answer
-    if isinstance(metadata, dict) and (metadata.get("success") is False or metadata.get("error")
-                                       or metadata.get("edits_applied") == 0):
-        raise RuntimeError(f"{handle}: correction was not applied: {answer}")
+    _acknowledged(answer, handle)
     return True
 
 
@@ -334,6 +390,26 @@ async def set(wf, program, key, value):
 
 
 def _remove_seat(body, path, targets, catalog):
+    def matches(value):
+        return value in targets or bool(targets.intersection(r["seat"] for r in catalog.resolve(value)))
+
+    def contains(node):
+        if not isinstance(node, MappingNode):
+            return False
+        for key, value in node.value:
+            if key.value in LANGUAGE["tiers"] and isinstance(value, SequenceNode):
+                if any(matches(item.value) for item in value.value):
+                    return True
+            if key.value == "ratings" and isinstance(value, MappingNode):
+                if any(matches(seat.value) for seat, _ in value.value):
+                    return True
+            if key.value == "company_facing" and contains(value):
+                return True
+        return False
+
+    if not contains(_node(yaml.compose(body), path)):
+        return body
+    body = _local_alias(body, path, descendants=True)
     node = _node(yaml.compose(body), path)
     if not isinstance(node, MappingNode):
         return body
@@ -386,14 +462,50 @@ async def never(wf, seat, target, configured=None, *, agents_dir=AGENTS_DIR):
     return await _write_block(wf, handle, "seat_ladders", change)
 
 
+# @beacon[
+#   id=oc-allocator-statements@publish,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Publishes the supplied cockpit file in one note edit to the configured cockpit node; the fast path reaches this writer only through the launcher.,
+# ]
+async def publish(wf, file, configured=None):
+    try:
+        configured = _settings(configured)
+    except FileNotFoundError:
+        configured = {}
+    handle = configured.get("cockpit_node")
+    if not handle:
+        raise ValueError("Allocator settings are missing cockpit_node; set it with allocator_statements settings --cockpit-node HANDLE.")
+    text = Path(file).read_text(encoding="utf-8")
+    await wf.read_note(handle)
+    answer = await wf.call("node", "edit", {"node_handle": handle, "note": text, "diff": "none"})
+    _acknowledged(answer, handle)
+    return handle
+
+
 async def _run(args):
     if args.verb == "settings":
         settings(args.ladders, args.queue, args.cockpit_node)
         print("Allocator settings saved.")
         return 0
+    if args.verb == "publish":
+        try:
+            configured = _settings()
+        except FileNotFoundError:
+            configured = {}
+        if not configured.get("cockpit_node"):
+            raise ValueError("Allocator settings are missing cockpit_node; set it with allocator_statements settings --cockpit-node HANDLE.")
     async with Workflowy() as wf:
+        if args.verb == "publish":
+            handle = await publish(wf, args.file)
+            print(f"Cockpit published to {handle}.")
+            return 0
         if args.verb == "read":
-            result = await read(wf, out=args.out)
+            try:
+                running = await asyncio.to_thread(_launch, ["view", "--running", "--json"], READ_TIMEOUT)
+            except (ValueError, RuntimeError):
+                running = {}
+            result = await read(wf, out=args.out, running=running)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
         if args.verb == "pin":
@@ -433,6 +545,8 @@ def main(argv=None):
     set_parser.add_argument("program")
     set_parser.add_argument("key", choices=["class", "care"])
     set_parser.add_argument("value")
+    publish_parser = verbs.add_parser("publish", help="publish a cockpit file to the configured cockpit node")
+    publish_parser.add_argument("--file", required=True)
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run(args))

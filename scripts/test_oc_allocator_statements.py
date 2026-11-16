@@ -30,6 +30,8 @@ class FakeWorkflowy:
         handle = params["node_handle"]
         if verb == "append_note":
             self.notes[handle] += params["separator"] + params["text"]
+        elif "note" in params:
+            self.notes[handle] = params["note"]
         else:
             assert verb == "edit"
             assert self.notes[handle].count(params["note_search"]) == 1
@@ -210,6 +212,51 @@ def test_removing_flow_last_key_and_empty_sequence():
     assert statements._edit_path("policy: {hold_lines: 2}\n", ["policy", "hold_lines"], remove=True) == "policy: {}\n"
 
 
+def test_alias_occurrence_is_edited_without_changing_its_anchor():
+    body = "defaults: &defaults {care: open, only: [sol]}\npolicy:\n  exceptions:\n    builders: *defaults\n"
+    edited = statements._edit_path(body, ["policy", "exceptions", "builders", "care"], "strict")
+    assert edited.startswith("defaults: &defaults {care: open, only: [sol]}\n")
+    assert yaml_policy(edited)["exceptions"]["builders"] == {"care": "strict", "only": ["sol"]}
+
+
+def test_pin_off_then_on_with_an_empty_block_mapping():
+    wf = FakeWorkflowy({"p": "```yaml\npolicy:\n  exceptions:\n    builders:\n      care: strict\n```\n"})
+    run(statements.pin(wf, "p", "builders", off=True))
+    run(statements.pin(wf, "p", "builders"))
+    assert yaml_policy(wf.notes["p"].split("```yaml\n", 1)[1].rsplit("```", 1)[0])["exceptions"]["builders"] == {"care": "strict"}
+
+
+def yaml_policy(body):
+    return extract_yaml_block("```yaml\n" + body + "```", "policy")["policy"]
+
+
+def test_publish_uses_one_edit_of_only_the_configured_cockpit(tmp_path):
+    file = tmp_path / "cockpit.txt"
+    file.write_text("The allocator's cockpit.\nAll figures are labelled.\n")
+    wf = FakeWorkflowy({"cockpit": "Old cockpit.", "other": "Keep this note."})
+    assert run(statements.publish(wf, file, {"cockpit_node": "cockpit"})) == "cockpit"
+    assert wf.notes["cockpit"] == file.read_text()
+    assert wf.notes["other"] == "Keep this note."
+    assert len(wf.calls) == 1 and wf.calls[0][1] == "edit"
+    with pytest.raises(ValueError, match="missing cockpit_node"):
+        run(statements.publish(wf, file, {}))
+    assert len(wf.calls) == 1
+
+
+@pytest.mark.parametrize("verb", ["read", "settings", "pin", "never", "hold", "set", "publish"])
+def test_every_statements_verb_answers_help(verb):
+    with pytest.raises(SystemExit) as result:
+        statements.main([verb, "--help"])
+    assert result.value.code == 0
+
+
+def test_missing_publish_setting_is_named_without_opening_workflowy(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    monkeypatch.setattr(statements, "Workflowy", lambda: pytest.fail("No client should open for a missing setting."))
+    assert statements.main(["publish", "--file", str(tmp_path / "cockpit.txt")]) == 2
+    assert "missing cockpit_node" in capsys.readouterr().err
+
+
 def test_main_help_and_read_error_leave_state(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
     with pytest.raises(SystemExit) as help_exit:
@@ -225,5 +272,6 @@ def test_main_help_and_read_error_leave_state(tmp_path, monkeypatch, capsys):
         async def __aexit__(self, *args):
             return None
     monkeypatch.setattr(statements, "Workflowy", Context)
+    monkeypatch.setattr(statements, "_launch", lambda *args: {"sessions": []})
     assert statements.main(["read"]) == 2
     assert "unreachable" in capsys.readouterr().err

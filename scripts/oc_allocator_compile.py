@@ -63,7 +63,7 @@ def state_dir() -> Path:
 
 
 def care_value(value, where="care") -> tuple[str, int]:
-    if value in LANGUAGE["care"] if isinstance(value, str) else False:
+    if isinstance(value, str) and value in LANGUAGE["care"]:
         return value, LANGUAGE["care"][value]["importance"]
     if type(value) is int and 1 <= value <= 10:
         return next((name, value) for name, row in LANGUAGE["care"].items()
@@ -108,7 +108,7 @@ class SeatCatalog:
         line = re.search(r"^model:\s*(\S+)", text, re.M)
         ref = line.group(1).strip("'\"")
         level = ref.partition("#")[2] or "default"
-        result = {"agent": name, "seat": f"{model.rsplit('/', 1)[-1]}@{level}",
+        result = {"agent": name, "seat": f"{model.partition('/')[2] or model}@{level}",
                   "model": model, "pool": _group_of(self.table, model)}
         self.cache[name] = result
         return result
@@ -190,8 +190,27 @@ def _cast_rows(data, supplied):
         supplied = supplied.get("cast")
     rows = supplied if supplied is not None else data.get("cast", [])
     if not rows:
-        rows = data.get("running_sessions", [])
+        rows = [{**row, "role": row.get("seat_role") or row.get("role")}
+                for row in data.get("running_sessions", [])]
     return rows if isinstance(rows, list) else []
+
+
+def _cast_identity(row, catalog):
+    row = copy.deepcopy(row)
+    resolved = catalog.resolve(row["agent"]) if row.get("agent") else []
+    model = row.get("model")
+    if model:
+        level = row.get("variant") or row.get("level") or model.partition("#")[2]
+        level = level or (resolved[0]["seat"].rpartition("@")[2] if resolved else "default")
+        model = model.partition("#")[0]
+        row["seat"] = f"{model.partition('/')[2] or model}@{level}"
+        row["routes"] = [{"agent": row.get("agent"), "pool": _group_of(catalog.table, model)}]
+    elif resolved:
+        row["seat"] = resolved[0]["seat"]
+        if row.get("variant"):
+            row["seat"] = row["seat"].rpartition("@")[0] + "@" + row["variant"]
+        row["routes"] = [{"agent": r["agent"], "pool": r["pool"]} for r in resolved]
+    return row
 
 
 def _strict_seats(rows, roles, catalog, unresolved, where, fallback):
@@ -199,19 +218,16 @@ def _strict_seats(rows, roles, catalog, unresolved, where, fallback):
     for row in rows:
         if not isinstance(row, dict) or _role(row.get("role")) not in {_role(r) for r in roles}:
             continue
-        if row.get("agent") and catalog.resolve(row["agent"]):
-            _enter(result, row["agent"], 1, catalog, unresolved, where, "cast")
-        elif row.get("model"):
-            ref = row["model"]
-            level = row.get("variant") or row.get("level") or ref.partition("#")[2] or "default"
-            seat = f"{ref.split('#')[0].rsplit('/', 1)[-1]}@{level}"
-            _enter(result, seat, 1, catalog, unresolved, where, "cast")
-            if seat not in result:
-                result[seat] = {"agent": row.get("agent"), "seat": seat, "rating": 1, "routes": [],
-                                "source": "cast", "family": model_family(ref), "label": "prior"}
+        row = _cast_identity(row, catalog)
+        if row.get("seat"):
+            result[row["seat"]] = {"agent": row.get("agent"), "seat": row["seat"], "rating": 1,
+                                   "routes": row.get("routes", []), "source": "cast",
+                                   "family": model_family(row.get("model") or row["seat"])}
+        elif row.get("agent"):
+            unresolved.append({"entry": row["agent"], "where": where})
     if not result:
         # A price prior, not permission to send a different seat.
-        result = copy.deepcopy({k: v for k, v in fallback.items() if v["rating"] == 1})
+        result = copy.deepcopy({k: v for k, v in fallback.items() if rating_tier(v["rating"]) == "preferred"})
         for row in result.values():
             row.update(source="cast", label="prior")
     return result
@@ -291,7 +307,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles page-owned ladders role mappings and program policy with binding lists ordinal care cast strictness role overrides sensitive pieces and the standing seat filters; reports unresolved names without guessing.,
+#   comment=Compiles page-owned ladders with ordinal choices cast variants role overrides sensitive pieces and standing filters; program care or an explicit strict audits exception pins the audit level while unknown text and unresolved names stay visible.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -299,6 +315,9 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     Family separation is an allocation constraint, emitted as a rule rather than
     deleting valid alternatives prematurely. Role exceptions stay role-local
     (Conductor ruling [ap:SD8G8S]), never the union of their admitted seats.
+    Explicit cast model and variant fields win over the wrapper's defaults.
+    Only program care or an explicit audits exception sets audit_strict; a
+    strict findings or deciding ladder does not freeze the audit level.
     """
     block = statements.get("ladders", {}).get("block") or {}
     ladders = block.get("seat_ladders") or {}
@@ -309,13 +328,20 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     catalog = SeatCatalog(agents_dir)
     unresolved, programs = [], []
     cash = rules.get("cash_routes")
-    cash_routes = None if cash is None else {r["agent"] for entry in cash for r in catalog.resolve(entry)}
+    cash_routes = None
+    if cash is not None:
+        cash_routes = set()
+        for entry in cash:
+            routes = catalog.resolve(entry)
+            if not routes:
+                unresolved.append({"entry": entry, "where": "rules.cash_routes"})
+            cash_routes.update(r["agent"] for r in routes)
     for place, entry in enumerate(statements.get("queue", {}).get("entries") or [], 1):
         root = entry.get("program")
         key = root or entry.get("key") or f"queue:{place}"
         data = statements.get("programs", {}).get(root) or {}
         policy = data.get("policy")
-        policy = entry if not policy else policy
+        policy = (policy or {}) if data.get("policy_present", bool(policy)) else entry
         class_name = policy.get("class", LANGUAGE["defaults"]["class"])
         if class_name not in LANGUAGE["classes"]:
             raise ValueError(f"{key}.policy.class: use critical, important, ordinary, or background")
@@ -323,12 +349,16 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
         care, importance = care_value(policy.get("care", LANGUAGE["defaults"]["care"]), f"{key}.policy.care")
         if not roles:
             care, importance = care_value("strict")
+        audit_exception = (policy.get("exceptions") or {}).get("audits") or {}
+        audit_strict = importance == 10 or (
+            "care" in audit_exception and care_value(audit_exception["care"], f"{key}.exceptions.audits.care")[1] == 10
+        )
         notes = []
         if not roles:
             notes.append("No roles mapping: every program keeps its cast as written (strict).")
         if not deciding:
             notes.append("No rules.deciding_ladders designation; no ladder is inferred from a role name.")
-        rows = _cast_rows(data, (cast or {}).get(root))
+        rows = [_cast_identity(row, catalog) for row in _cast_rows(data, (cast or {}).get(root))]
         company = bool(data.get("company_facing"))
         program = {
             "key": key, "program": root, "words": entry.get("words") or data.get("title") or key,
@@ -340,7 +370,7 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
             "max_lines": policy.get("max_lines", LANGUAGE["defaults"]["max_lines"]),
             "sensitive": policy.get("sensitive") or [], "start": entry.get("start"),
             "audit_levels": [], "audit_level_fixed": policy.get("audit_level"),
-            "audit_strict": importance == 10, "final_audit": bool(policy.get("final_audit", False)),
+            "audit_strict": audit_strict, "final_audit": bool(policy.get("final_audit", False)),
             "ladders": {}, "role_overrides": {}, "sensitive_ladders": {},
             "cast": copy.deepcopy(rows), "unmapped_roles": [], "notes": notes,
             "rules": {"company_facing": True, "deciding_ladders": deciding, "different_families": True},
@@ -368,6 +398,8 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
                     company, name in deciding, cash_routes)
             admitted = _admit(base, exception, importance, *args)
             admitted["exposure"] = definition.get("exposure", 1.0)
+            admitted["text"] = {k: copy.deepcopy(v) for k, v in definition.items()
+                                if k not in {*LANGUAGE["tiers"], "ratings", "company_facing", "exposure"}}
             program["ladders"][name] = admitted
             if program["sensitive"]:
                 program["sensitive_ladders"][name] = {
