@@ -1,6 +1,7 @@
 /* ❓ Help (help.js): one wide modal over either page, in its own colours (the same on the desktop and on /m, brighter in
    the phone's ☀ glare mode), and the phone's ? button at the end of the /m top row. Top to bottom: the bar, the organizing
-   table (At a glance), the two tabs, then the open tab: a table of contents beside one section, or the Glossary.
+   table (At a glance: the open tab's own, else the Help's), the tabs, then the open tab: a table of contents beside one
+   section, or the Glossary.
    Wide (over 1240 px): a section's rows line up under one column header. Narrower: each row's cells carry their own label.
    A short or narrow window (860 px high or 1000 px wide, and under): the table is no longer pinned; the whole Help scrolls
    as one, the tabs and the contents staying in view. Phone (760 px and under): one column, the contents a row of chips. */
@@ -60,7 +61,7 @@
 .opc-help-why li { margin: 0 0 2px; font-size: 13.5px; line-height: 1.4; color: var(--h-soft); overflow-wrap: anywhere; }
 .opc-help-why li:last-child { margin-bottom: 0; }
 
-/* The two tabs. */
+/* The tabs. */
 .opc-help-tabs { flex: none; display: flex; gap: 2px; padding: 6px 12px 0; border-bottom: 1px solid var(--h-line); background: var(--h-sunk); }
 .opc-help-tabs button { margin-bottom: -1px; padding: 7px 16px 8px; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; color: var(--h-soft); font-size: 14.5px; white-space: nowrap; }
 .opc-help-tabs button[aria-selected="true"] { border-color: var(--h-line); background: var(--h-panel); color: #fff; font-weight: 650; }
@@ -75,6 +76,15 @@
 .opc-help-overlay [data-cat="ask"] { --c: #4fd0e0; }
 .opc-help-overlay [data-cat="boom"] { --c: #e6c65c; }
 .opc-help-overlay [data-cat="steer"] { --c: #5cc8bb; }
+/* The Seat allocator tab's categories: stated once, stated per program, a correction, a question that changes nothing,
+   a layer, a format, a command. */
+.opc-help-overlay [data-cat="al-once"] { --c: #6fb1ff; }
+.opc-help-overlay [data-cat="al-program"] { --c: #5fd39a; }
+.opc-help-overlay [data-cat="al-correct"] { --c: #f5a55c; }
+.opc-help-overlay [data-cat="al-ask"] { --c: #4fd0e0; }
+.opc-help-overlay [data-cat="al-layer"] { --c: #b79bff; }
+.opc-help-overlay [data-cat="al-format"] { --c: #e6c65c; }
+.opc-help-overlay [data-cat="al-command"] { --c: #5cc8bb; }
 .opc-help-toc { flex: 0 0 244px; overflow-y: auto; padding: 10px 8px 12px; border-right: 1px solid var(--h-line); background: var(--h-sunk); }
 .opc-help-toc-sec { display: flex; flex-direction: column; gap: 1px; width: 100%; padding: 7px 10px; border-radius: 8px; }
 .opc-help-toc-sec b { font-size: 15px; font-weight: 700; }
@@ -146,8 +156,8 @@
 .opc-help-fine[open] > summary::before { content: "▾ "; }
 .opc-help-fine > summary:hover { color: var(--h-soft); }
 .opc-help-fine :is(.opc-help-more, .opc-help-list) { margin-top: 6px; font-size: 13px; color: var(--h-soft); }
-/* Doorbells and edge cases: a plain table, plain paragraphs, named cases. */
-.opc-help-table { margin: 10px 0; }
+/* Doorbells and edge cases: a plain table, plain paragraphs, named cases; a worked example between them. */
+.opc-help-table, .opc-help-page > .opc-help-run { margin: 10px 0; }
 .opc-help-text { margin: 10px 0; max-width: 118ch; }
 .opc-help-cases dt { margin-top: 13px; font-weight: 700; }
 .opc-help-cases dd { margin-top: 2px; max-width: 118ch; color: var(--h-soft); overflow-wrap: anywhere; }

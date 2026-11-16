@@ -1,12 +1,13 @@
 'use strict';
 
 // ❓ Help, on the desktop header and the /m top row: one button ([data-opc-help]) opens one wide modal. At its top, always,
-// the organizing table (At a glance: three kinds, one rule each, and why). Below it two tabs: the kinds (a table of contents
-// on the left, one section on the right whose expandable rows repeat the table's own columns) and the Glossary. The content
-// is data (help-content.js, window.opcHelpContent); this file only renders it, so a new entry, section or term is a content
-// edit, not code. Escape, Close or the backdrop closes it.
+// an organizing table (At a glance): the Help's own (three kinds, one rule each, and why), or the open tab's own when that
+// tab carries one. Below it the tabs: any tab with sections (a table of contents on the left, one section on the right
+// whose expandable rows repeat that tab's three columns) and the Glossary. The content is data (help-content.js,
+// window.opcHelpContent); this file only renders it, so a new entry, section, tab or term is a content edit, not code.
+// Escape, Close or the backdrop closes it.
 const managerHelp = (() => {
-  let overlay = null, opener = null, terms = null, tip = null, pinned = null;
+  let overlay = null, opener = null, terms = null, tip = null, pinned = null, glanceOpen = true;
   const content = () => window.opcHelpContent || {tabs: []};
   const plain = text => String(text).replace(/[`*]/g, '').trim().toLowerCase();
   const esc = text => String(text ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
@@ -74,10 +75,21 @@ const managerHelp = (() => {
     return node;
   }
 
-  // The top of the Help: the organizing table and the three reasons beneath it. A row's kind opens its section.
-  function glance(data) {
+  // Command or example lines as one block; a line starting "# " is a remark.
+  function pre(lines) {
+    const node = el('pre', 'opc-help-run');
+    for (const line of lines) node.appendChild(el('span', line.startsWith('# ') ? 'opc-help-rem' : '', esc(line) + '\n'));
+    return node;
+  }
+
+  // The top of the Help: an organizing table and the reasons beneath it. A row's kind opens its section. `tabId` names
+  // the tab the table belongs to; the Help's own (no tab) shows above every tab that carries none.
+  function glance(data, tabId) {
     const box = el('div', 'opc-help-glance');
-    box.id = 'opc-help-glance';
+    box.id = 'opc-help-glance' + (tabId ? '-' + tabId : '');
+    box.dataset.tab = tabId || '';
+    box.dataset.title = data.title;
+    box.dataset.sub = data.sub || '';
     const node = box.appendChild(table({columns: data.columns, rows: data.rows.map(row => ['', ...row.cells])}, 'opc-help-kinds'));
     [...node.tBodies[0].rows].forEach((row, i) => {
       const kind = data.rows[i], cell = el('th', 'opc-help-kind');
@@ -98,7 +110,7 @@ const managerHelp = (() => {
   //   id=opc-pane@helpEntry,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One expandable row of the ❓ Help from one content entry. Closed: its name (command and tag under it) and the three cells every row answers (the prompt goes in · the long answer lives · what comes back). Open: the brief (why or the trade-off) then the command and the labelled fields then the fine print folded. Its category picks its colour (data-cat).,
+  //   comment=One expandable row of the ❓ Help from one content entry. Closed: its name (command and tag under it) and the three cells every row answers (the prompt goes in · the long answer lives · what comes back). Open: the brief (why or the trade-off) then the command (under runLabel when the entry gives one - a worked example rather than a command) and the labelled fields then the fine print folded. Its category picks its colour (data-cat).,
   // ]
   function entry(item, columns) {
     const box = el('details', 'opc-help-entry' + (item.small ? ' opc-help-small' : ''));
@@ -122,9 +134,8 @@ const managerHelp = (() => {
     if (item.run || (item.fields || []).length) {
       const grid = body.appendChild(el('dl', 'opc-help-fields'));
       if (item.run) {
-        grid.appendChild(el('dt', '', 'The command'));
-        const run = grid.appendChild(el('dd')).appendChild(el('pre', 'opc-help-run'));
-        for (const line of item.run) run.appendChild(el('span', line.startsWith('# ') ? 'opc-help-rem' : '', esc(line) + '\n'));
+        grid.appendChild(el('dt', '', inline(item.runLabel || 'The command')));
+        grid.appendChild(el('dd')).appendChild(pre(item.run));
       }
       for (const [label, text] of item.fields || []) {
         grid.appendChild(el('dt', '', inline(label)));
@@ -139,7 +150,8 @@ const managerHelp = (() => {
     return box;
   }
 
-  // One section's page: its definition, then its rows in order: entries, group headings, plain notes, tables, lists.
+  // One section's page: its definition, then its rows in order: entries, group headings, plain notes, tables, lists and
+  // worked examples (code).
   function section(sec, columns) {
     const page = el('div', 'opc-help-page');
     page.dataset.section = sec.id;
@@ -167,6 +179,7 @@ const managerHelp = (() => {
       } else if (item.note) page.appendChild(el('p', 'opc-help-note', inline(item.note)));
       else if (item.table) page.appendChild(table(item.table, 'opc-help-table'));
       else if (item.text) page.appendChild(el('div', 'opc-help-text')).appendChild(blocks(item.text));
+      else if (item.code) page.appendChild(pre(item.code));
       else if (item.list) {
         const list = page.appendChild(el('dl', 'opc-help-cases'));
         for (const [name, text] of item.list) {
@@ -237,21 +250,33 @@ const managerHelp = (() => {
     return pane;
   }
 
+  // The organizing table above a tab: the tab's own, else the Help's.
+  function glanceOf(tabId) {
+    const boxes = [...overlay.querySelectorAll('.opc-help-glance')];
+    return boxes.find(box => box.dataset.tab === tabId) || boxes.find(box => !box.dataset.tab);
+  }
+
+  // Marks one section of one tab as the one on show: in that tab's contents, among its pages and in its organizing table.
+  function place(tab, sec) {
+    const pane = overlay.querySelector('.opc-help-kinds-pane[data-tab="' + tab.id + '"]'), box = glanceOf(tab.id);
+    for (const head of pane.querySelectorAll('.opc-help-toc-sec')) head.setAttribute('aria-current', String(head.dataset.section === sec.id));
+    for (const items of pane.querySelectorAll('.opc-help-toc-items')) items.hidden = items.dataset.section !== sec.id;
+    for (const page of pane.querySelectorAll('.opc-help-page')) page.hidden = page.dataset.section !== sec.id;
+    for (const row of box ? box.querySelectorAll('tr[data-section]') : []) row.classList.toggle('opc-help-here', row.dataset.section === sec.id);
+    return pane;
+  }
+
   // @beacon[
   //   id=opc-pane@helpShowSection,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shows one section of the ❓ Help beside its table of contents (managerHelp.show): marks it current and lists its entries in the contents and marks its row in the organizing table. With an entry id it opens that entry and brings it to the top; without one the section starts at its top (in a window that scrolls the Help as one - back under the tabs).,
+  //   comment=Shows one section of the ❓ Help beside its table of contents (managerHelp.show) - in whichever tab holds that section id (section ids are unique across tabs) and switching to that tab: marks it current and lists its entries in the contents and marks its row in that tab's organizing table. With an entry id it opens that entry and brings it to the top; without one the section starts at its top (in a window that scrolls the Help as one - back under the tabs).,
   // ]
   function showSection(id, entryId) {
-    const tab = (content().tabs || []).find(t => t.sections);
+    const tabs = (content().tabs || []).filter(t => t.sections), tab = tabs.find(t => t.sections.some(s => s.id === id)) || tabs[0];
     if (!overlay || !tab) return;
-    const sec = tab.sections.find(s => s.id === id) || tab.sections[0], pane = overlay.querySelector('.opc-help-kinds-pane'), main = pane.querySelector('.opc-help-main');
+    const pane = place(tab, tab.sections.find(s => s.id === id) || tab.sections[0]), main = pane.querySelector('.opc-help-main');
     if (pane.hidden) showTab(tab.id);
-    for (const head of pane.querySelectorAll('.opc-help-toc-sec')) head.setAttribute('aria-current', String(head.dataset.section === sec.id));
-    for (const items of pane.querySelectorAll('.opc-help-toc-items')) items.hidden = items.dataset.section !== sec.id;
-    for (const page of main.querySelectorAll('.opc-help-page')) page.hidden = page.dataset.section !== sec.id;
-    for (const row of overlay.querySelectorAll('.opc-help-kinds tr[data-section]')) row.classList.toggle('opc-help-here', row.dataset.section === sec.id);
     const target = entryId && main.querySelector('#opc-help-e-' + entryId);
     if (target) {
       target.open = true;
@@ -259,8 +284,8 @@ const managerHelp = (() => {
     } else if (main.scrollHeight > main.clientHeight) main.scrollTop = 0;
     else {
       // The Help scrolls as one (a short window, the phone): bring the new section's top back under the tabs.
-      const body = overlay.querySelector('.opc-help-body'), glance = body.querySelector('.opc-help-glance');
-      const top = glance && !glance.hidden ? glance.offsetHeight : 0;
+      const body = overlay.querySelector('.opc-help-body'), glance = body.querySelector('.opc-help-glance:not([hidden])');
+      const top = glance ? glance.offsetHeight : 0;
       if (body.scrollTop > top) body.scrollTop = top;
     }
   }
@@ -272,11 +297,20 @@ const managerHelp = (() => {
     for (const b of overlay.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab.id));
     for (const pane of overlay.querySelectorAll('.opc-help-pane')) pane.hidden = pane.dataset.tab !== tab.id;
     overlay.querySelector('.opc-help-box').dataset.tab = tab.id;
+    setGlance(glanceOpen);
   }
 
+  // Shows or folds the organizing table of the tab on show (its own, else the Help's), and names it in the bar.
   function setGlance(open) {
-    overlay.querySelector('.opc-help-glance').hidden = !open;
-    overlay.querySelector('.opc-help-glance-toggle').setAttribute('aria-expanded', String(open));
+    const toggle = overlay.querySelector('.opc-help-glance-toggle'), mine = glanceOf(overlay.querySelector('.opc-help-box').dataset.tab);
+    glanceOpen = open;
+    for (const box of overlay.querySelectorAll('.opc-help-glance')) box.hidden = !open || box !== mine;
+    if (!toggle) return;
+    toggle.hidden = !mine;
+    if (!mine) return;
+    toggle.innerHTML = `<b>${inline(mine.dataset.title)}</b><span>${inline(mine.dataset.sub)}</span>`;
+    toggle.setAttribute('aria-controls', mine.id);
+    toggle.setAttribute('aria-expanded', String(open));
   }
 
   // A Glossary term's definition beside the term, inside the window; `pin` keeps it until the next tap.
@@ -309,14 +343,12 @@ const managerHelp = (() => {
     box.setAttribute('aria-label', 'Help');
     const bar = box.appendChild(el('div', 'opc-help-bar'));
     bar.appendChild(el('span', 'opc-help-title', '❓ Help'));
-    if (data.glance) {
-      const toggle = bar.appendChild(button('opc-help-glance-toggle', `<b>${inline(data.glance.title)}</b><span>${inline(data.glance.sub)}</span>`,
-        () => setGlance(overlay.querySelector('.opc-help-glance').hidden)));
-      toggle.setAttribute('aria-controls', 'opc-help-glance');
-    }
+    // The Help's own organizing table, then each tab's own: one shows at a time (setGlance).
+    const glances = [[data.glance, '']].concat((data.tabs || []).map(tab => [tab.glance, tab.id])).filter(pair => pair[0]);
+    if (glances.length) bar.appendChild(button('opc-help-glance-toggle', '', () => setGlance(!glanceOpen)));
     bar.appendChild(button('opc-help-close', 'Close', hideHelp));
     const body = box.appendChild(el('div', 'opc-help-body'));
-    if (data.glance) body.appendChild(glance(data.glance));
+    for (const [table, tabId] of glances) body.appendChild(glance(table, tabId));
     const tabs = body.appendChild(el('div', 'opc-help-tabs'));
     tabs.setAttribute('role', 'tablist');
     const panel = body.appendChild(el('div', 'opc-help-panel'));
@@ -357,20 +389,20 @@ const managerHelp = (() => {
     });
     document.body.appendChild(overlay);
     showTab();
-    showSection();
+    for (const tab of data.tabs || []) if (tab.sections) place(tab, tab.sections[0]);
   }
 
   // @beacon[
   //   id=opc-pane@openHelp,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, section, open entries), the organizing table at its top shown again at each open, focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
+  //   comment=Opens the ❓ Help modal (desktop header and /m top row): built once from window.opcHelpContent (help-content.js, data only) and kept as left (tab, each tab's section, open entries), the organizing table at its top (the open tab's own - else the Help's) shown again at each open, focus on Close; Escape, Close or the backdrop hides it and returns focus to the button. A tab id opens that tab.,
   // ]
   function openHelp(tabId) {
     if (!overlay) build();
     opener = document.activeElement;
     if (tabId) showTab(tabId);
-    if (content().glance) setGlance(true);
+    setGlance(true);
     overlay.hidden = false;
     document.documentElement.classList.add('opc-help-open');
     for (const b of document.querySelectorAll('[data-opc-help]')) b.setAttribute('aria-expanded', 'true');
