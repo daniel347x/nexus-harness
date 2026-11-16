@@ -76,6 +76,17 @@ def test_read_and_settings_keep_last_good_atomically(tmp_path, monkeypatch):
     assert not wf.calls
 
 
+def test_declared_stage_configuration_is_read_without_title_discovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    wf = fixture_read()
+    wf.notes["[ap:P]"] += "```yaml\nprogram_interface:\n  seed:\n    stage_configuration: {handle: stage}\n```\n"
+    async def no_discovery(handle):
+        pytest.fail("A declared StageConfiguration handle must be read directly.")
+    wf.children = no_discovery
+    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
+    assert result["programs"]["[ap:P]"]["cast"] == [{"role": "implementer", "agent": "sol"}]
+
+
 @pytest.mark.parametrize("bad_key", ["seat_ladders", "allocator_queue"])
 def test_bad_statement_preserves_last_good(tmp_path, monkeypatch, bad_key):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))

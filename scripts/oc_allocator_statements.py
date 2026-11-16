@@ -86,11 +86,15 @@ async def _program(wf, root, running=None):
         if worker:
             result["cast"].append({"role": "quick worker", **(worker if isinstance(worker, dict) else {"agent": worker})})
     else:
-        children = await wf.children(root)
-        for child in children:
-            if "stageconfiguration" not in re.sub(r"[\s_]", "", child.get("name", "")).casefold():
-                continue
-            _, child_note = await wf.read_note(child["uuid"])
+        pointer = ((interface.get("seed") or {}).get("stage_configuration") or {}).get("handle")
+        if pointer:
+            candidates = [pointer]
+        else:
+            children = await wf.children(root)
+            candidates = [child["uuid"] for child in children
+                          if "stageconfiguration" in re.sub(r"[\s_]", "", child.get("name", "")).casefold()]
+        for candidate in candidates:
+            _, child_note = await wf.read_note(candidate)
             stage = (extract_yaml_block(child_note, "stage_configuration") or {}).get("stage_configuration")
             if stage is not None:
                 result["cast"] = stage.get("cast") or []
@@ -119,7 +123,7 @@ async def _program(wf, root, running=None):
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads ladders queue root policy and StageConfiguration casts with the shared client and YAML reader plus an optional running observation for Conductor models; only a complete good read replaces the last good statements atomically.,
+#   comment=Reads ladders queue root policy and the root's declared StageConfiguration cast through the shared client and YAML reader with child discovery only when no handle is declared; a complete good read atomically replaces the last good statements.,
 # ]
 async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1, with last-good retention on any failed read.
@@ -127,6 +131,7 @@ async def read(wf, configured=None, *, now=None, out=None, running=None):
     ``wf`` is injected for tests; the command alone opens the shared client.
     A missing cast is represented honestly, for cast or running-session priors.
     The optional running observation comes through the existing launcher.
+    A declared StageConfiguration handle is read directly, never found by title.
     """
     configured = _settings(configured)
     _, ladders_note = await wf.read_note(configured["ladders"])
