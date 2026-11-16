@@ -247,11 +247,26 @@ def lock_free(path, *, read_only=False):
         os.close(fd)
 
 
+def backfill_counters(value):
+    """The host's row-backfill counters only, never its per-session ``built_through`` map.
+
+    The full answer carries one entry per session the host has ever known; a restart record
+    keeps the counters (``unreadable`` as a count). None or a malformed value stays None.
+    """
+    if not isinstance(value, dict):
+        return None
+    unreadable = value.get('unreadable')
+    return {'status': value.get('status'), 'error': value.get('error'),
+            'remaining_sessions': value.get('remaining_sessions'),
+            'unreadable': len(unreadable) if isinstance(unreadable, (list, dict)) else unreadable}
+
+
 def service_evidence(transition, health, selector, witness_fn, *, source):
     """Pure readiness projection shared by coordinator, bound host and read-only status.
 
     Matching health is necessary, not just a bound socket. Derived rows/supervision attention
-    are advisory; a demonstrated failed required-service probe is not ready.
+    are advisory; a demonstrated failed required-service probe is not ready. Row backfill is
+    kept as its counters only (``backfill_counters``).
     """
     from .accounts import same_account
     namespace = transition['request']['namespace']
@@ -285,7 +300,7 @@ def service_evidence(transition, health, selector, witness_fn, *, source):
                 'start_token': bound.get('start_token'), 'operation_id': bound.get('operation_id'),
                 'supervision_error': health.get('supervision_error'),
                 'supervision_attention': health.get('supervision_attention'),
-                 'rows_backfill': health.get('rows_backfill')}}
+                 'rows_backfill': backfill_counters(health.get('rows_backfill'))}}
     if transition['request'].get('mode') == 'warm':
         value = health.get('warm')
         # Missing/malformed reporting does not gate service; it is prominent UNKNOWN, never zero.

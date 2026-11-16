@@ -141,7 +141,11 @@ def outcome_text(envelope, operation_id):
     else:
         prefix = f"{envelope.get('requested_transition', 'unknown')}: phase {envelope.get('phase', 'unknown')}; service {service.get('state', 'unknown')}"
     details = f"Manager {manager.get('state', 'unknown')}; notice {notice.get('delivery_status') or notice.get('status') or 'not scheduled'}."
-    errors = envelope.get('errors') or []
+    # Errors accumulate across the attempts of one operation ID (a first attempt refused while the
+    # caller's turn was open, say): a clean success shows none of them; anything else shows the last.
+    clean = (service.get('state') == 'ready' and envelope.get('requested_transition') == 'succeeded'
+             and envelope.get('direction') != 'restore_old' and manager.get('state') != 'failed')
+    errors = [] if clean else envelope.get('errors') or []
     error = ('\n' + str(errors[-1].get('message', ''))) if errors else ''
     return prefix + '. ' + details + error + '\nOperation ' + operation_id + '\n' + str((envelope.get('commands') or {}).get('status', ''))
 

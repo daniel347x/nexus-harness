@@ -49,9 +49,12 @@ and a connected Workflowy MCP.
   --activate   probe, then install the same files; reload only if opencode.json changed. No session check,
                service changes or proxy restart. Plugins and agents hot-load; existing sessions retain instructions
                they already read. Binary, service environment and the process-wide MCP fetch wrapper need a restart.
+  (no flag)    the guarded restart described above.
+  --help       this text. At most one mode; an unknown or second mode is refused (exit 2) before anything runs.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import fcntl
 import json
@@ -746,13 +749,17 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int,
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared probe and installer. A probe whose only failures are plugins not in this repo moves those files aside and probes again; our plugins and config diagnostics still refuse. Activate reloads only changed config. The guarded restart (no flag) refuses while any session is busy; warm refuses only running OpenCode Managers and leaves the proxy untouched. Both then replace the service through replace_service, which hands every running shell to the new server where the old one offers a PTY handoff and otherwise takes today's path, saying in one line which path ran; after the READY checks one line says whether the new server listed the handed shells. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
+#   comment=Shared probe and installer. One mode at most (--check, --activate, --warm, --check-managers or none): --help prints the usage and an unknown or second mode exits 2, before the lock or anything else runs. A probe whose only failures are plugins not in this repo moves those files aside and probes again; our plugins and config diagnostics still refuse. Activate reloads only changed config. The guarded restart (no flag) refuses while any session is busy; warm refuses only running OpenCode Managers and leaves the proxy untouched. Both then replace the service through replace_service, which hands every running shell to the new server where the old one offers a PTY handoff and otherwise takes today's path, saying in one line which path ran; after the READY checks one line says whether the new server listed the handed shells. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
 # ]
 def main() -> int:
-    check_only = '--check' in sys.argv[1:]
-    activate = '--activate' in sys.argv[1:]
-    warm = '--warm' in sys.argv[1:]
-    if '--check-managers' in sys.argv[1:]:
+    parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    for flag in ('--check', '--activate', '--warm', '--check-managers'):
+        mode.add_argument(flag, action='store_true', help='see above')
+    args = parser.parse_args()  # --help exits 0; an unknown or conflicting flag exits 2, before anything runs
+    check_only, activate, warm = args.check, args.activate, args.warm
+    if args.check_managers:
         check_running_managers()
         return 0
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')

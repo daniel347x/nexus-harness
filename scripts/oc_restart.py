@@ -3,13 +3,15 @@
 
 The restart script (restart_oc_server.sh) refuses while any session is running, and the Manager's own turn IS a running
 session. So this script detaches a background job and returns at once; the Manager then ends its turn. The job polls
-until no session is running, runs restart_oc_server.sh once, and tells Dan with a TOPMOST Windows pop-up:
+until no session is running (with --warm: until no OpenCode Manager turn is running), runs restart_oc_server.sh once,
+and tells Dan with a TOPMOST Windows pop-up:
   ✅ restarted (or restarted WITHOUT Workflowy MCP, when its daemon was unreachable) · ❌ restart failed (last lines of
-  its output) · ⏱️ timed out, nothing restarted (which sessions were busy).
+  its output) · ⏱️ timed out, nothing restarted (which sessions were busy) · not run: another restart held the lock.
 
   oc.sh restart [--timeout 3600]    # seconds to wait for every session to go idle (default an hour: waiting is harmless)
-  oc.sh restart --warm             # detached SIGTERM-only replacement; workers keep running until it starts,
-                                  # then interrupted turns resume. Only a running OpenCode Manager refuses.
+  oc.sh restart --warm             # detached SIGTERM-only replacement once every OpenCode Manager turn (this one
+                                  # included) has ended, within --timeout; workers keep running until it starts,
+                                  # then interrupted turns resume.
 
 Both hand every running shell (an idle session's background test run or `oc_seat wait`, or a busy turn's command on
 --warm) to the new server where OpenCode offers its PTY handoff (2.3+), and the pop-up names the path that ran;
@@ -42,11 +44,26 @@ def popup(title: str, text: str) -> None:
 #   id=oc-restart@worker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Detached restart caller: default retains the fleet-idle wait, then runs the guarded restart; warm calls the SIGTERM-only restart once after the caller can end its turn with no quiet poll or timeout. Both restarts hand running shells to the new server where OpenCode offers the PTY handoff; the popup reports the outcome and the path line (handoff or not, and why).,
+#   comment=Detached restart caller: default retains the fleet-idle wait, then runs the guarded restart; warm polls check_running_managers until no OpenCode Manager turn runs (the caller's included; an unreadable service keeps polling), within --timeout, then runs the SIGTERM-only restart once. Both restarts hand running shells to the new server where OpenCode offers the PTY handoff; the popup reports the outcome and the path line (handoff or not, and why), and says plainly when another restart held the lock.,
 # ]
 def worker(timeout: int, warm: bool = False) -> None:
     t0 = time.time()
     time.sleep(3)
+    if warm:
+        from opencode_server import check_running_managers
+        while True:
+            try:
+                check_running_managers()  # raises while a Manager turn runs or the service cannot be read
+                break
+            except (RuntimeError, OSError, ValueError) as error:
+                held = str(error)
+            if time.time() - t0 > timeout:
+                print(f"timed out after {timeout}s; {held}", flush=True)
+                popup("OpenCode restart: TIMED OUT",
+                      f"Not restarted: an OpenCode Manager turn was still running (or the service could not be read) "
+                      f"after {timeout}s.\n\n{held}")
+                return
+            time.sleep(2)
     while not warm:
         ok, active = oc_status()
         if ok and not active:
@@ -67,7 +84,10 @@ def worker(timeout: int, warm: bool = False) -> None:
     # Whether running shells were handed over: the path line sits above the READY tail, so it is shown first.
     path = [line for line in out.splitlines() if line.startswith(("Restart path:", "Warm path:"))]
     tail = "\n".join(path[-1:] + out.splitlines()[-8:])
-    if r.returncode == 0 and "READY WITHOUT WORKFLOWY MCP" in out:
+    if r.returncode != 0 and "another restart is running (lock held)" in out:
+        popup("OpenCode restart: NOT RUN, another restart holds the lock",
+              f"Another OpenCode restart was already running, so this one did not run.\n\n{tail}")
+    elif r.returncode == 0 and "READY WITHOUT WORKFLOWY MCP" in out:
         popup("OpenCode restart: DONE, NO WORKFLOWY",
               f"OpenCode restarted and its agents can be reached, but Workflowy MCP is not connected (its daemon was "
               f"unreachable). Start the daemon, then restart again.\n\n{tail}")
@@ -80,8 +100,11 @@ def worker(timeout: int, warm: bool = False) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--timeout", type=int, default=3600,
-                     help="seconds to wait for every session to go idle (default 3600: waiting harms nothing)")
-    ap.add_argument("--warm", action="store_true", help="SIGTERM-only restart without waiting for workers; end this Manager turn first")
+                     help="seconds to wait for every session to go idle, or with --warm for every OpenCode Manager "
+                          "turn to end (default 3600: waiting harms nothing)")
+    ap.add_argument("--warm", action="store_true",
+                    help="SIGTERM-only restart without waiting for workers; it waits for every OpenCode Manager turn "
+                         "(this one included) to end")
     ap.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a._worker:
@@ -94,8 +117,8 @@ def main() -> int:
                          stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True, env=os.environ.copy())
     if a.warm:
-        print(f"🔁 warm restart queued: it runs once after this turn can end; only a running OpenCode Manager refuses. "
-              f"Workers need not be idle; --timeout does not apply. END YOUR TURN NOW. Log: {LOG}")
+        print(f"🔁 warm restart queued: it runs once no OpenCode Manager turn is running (this one included), within "
+              f"{a.timeout}s; workers need not be idle. END YOUR TURN NOW. Log: {LOG}")
     else:
         print(f"🔁 restart queued: it runs as soon as no OpenCode session is running (this turn included), within "
               f"{a.timeout}s, then a topmost Windows pop-up reports the outcome. END YOUR TURN NOW. Log: {LOG}")

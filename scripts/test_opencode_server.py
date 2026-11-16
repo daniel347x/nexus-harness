@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -610,6 +610,36 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.config / 'plugins').exists())
 
 
+class ArgumentTests(unittest.TestCase):
+    """restart_oc_server.sh's flags: --help prints the usage; an unknown, abbreviated or second mode refuses (exit 2).
+    Each happens before the lock, the probe or any service call."""
+
+    def invoke(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with ExitStack() as stack:
+            for name in ('open', 'check_running_managers', 'service_pid', 'probe_candidate_config', 'repo_config'):
+                stack.enter_context(patch.object(s, name, side_effect=AssertionError(name), create=name == 'open'))
+            stack.enter_context(patch.object(s.fcntl, 'flock', side_effect=AssertionError('lock')))
+            stack.enter_context(patch.object(sys, 'argv', ['opencode_server.py', *args]))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(err))
+            with self.assertRaises(SystemExit) as code:
+                s.main()
+        return code.exception.code, out.getvalue(), err.getvalue()
+
+    def test_help_prints_the_usage_and_runs_nothing(self):
+        code, out, _ = self.invoke('--help')
+        self.assertEqual(code, 0)
+        for text in ('restart_oc_server.sh', '--check-managers', '--activate', '--warm', '(no flag)'):
+            self.assertIn(text, out)
+
+    def test_unknown_abbreviated_or_conflicting_flags_refuse_before_anything_runs(self):
+        for args in (['--bogus'], ['--warm', '--check'], ['--activate', '--check-managers'], ['--chec'], ['extra']):
+            code, _, err = self.invoke(*args)
+            self.assertEqual(code, 2, args)
+            self.assertIn('usage: restart_oc_server.sh', err)
+
+
 class PtyHandoffTests(unittest.TestCase):
     """The capability check and the ticket, against a scratch HTTP stand-in for the old service: every way the route
     can fail is today's path, never a refusal of the restart."""
@@ -816,14 +846,40 @@ def test_strand_sweep_failure_never_fails_the_operation(capsys):
 
 
 class RestartQueueTests(unittest.TestCase):
-    def test_warm_worker_calls_once_without_polling_for_quiet_or_timeout(self):
-        result = Mock(returncode=0, stdout='READY', stderr='')
+    def warm_worker(self, managers, *, result=None, timeout=3600, clock=None):
+        """oc_restart.worker(warm=True) with check_running_managers answering from `managers` in turn."""
+        result = result or Mock(returncode=0, stdout='READY', stderr='')
         with patch.object(oc_restart, 'oc_status', side_effect=AssertionError('quiet check')), \
-                patch.object(oc_restart.time, 'sleep') as sleep, patch.object(oc_restart, 'popup'), \
+                patch.object(s, 'check_running_managers', side_effect=managers) as check, \
+                patch.object(oc_restart.time, 'sleep') as sleep, \
+                patch.object(oc_restart.time, 'time', side_effect=clock or (lambda: 0)), \
+                patch.object(oc_restart, 'popup') as popup, \
                 patch.object(oc_restart.subprocess, 'run', return_value=result) as run:
-            oc_restart.worker(0, warm=True)
+            oc_restart.worker(timeout, warm=True)
+        return check, sleep, popup, run
+
+    def test_warm_worker_waits_for_the_callers_manager_turn_then_runs_once(self):
+        turn = RuntimeError('OpenCode Manager turn running: ses_mgr (manager: Manager-Session-9).')
+        check, sleep, popup, run = self.warm_worker([turn, OSError('timed out'), None])
+        self.assertEqual(check.call_count, 3)
+        self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0][-1], '--warm')
-        self.assertEqual(sleep.call_args_list, [unittest.mock.call(3)])
+        self.assertEqual(sleep.call_args_list, [unittest.mock.call(3), unittest.mock.call(2), unittest.mock.call(2)])
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE')
+
+    def test_warm_worker_times_out_naming_the_manager_and_never_runs(self):
+        turn = RuntimeError('OpenCode Manager turn running: ses_mgr (manager: Manager-Session-9).')
+        ticks = iter([0, 5, 11])
+        check, _, popup, run = self.warm_worker([turn, turn], timeout=10, clock=lambda: next(ticks))
+        run.assert_not_called()
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: TIMED OUT')
+        self.assertIn('ses_mgr (manager: Manager-Session-9)', popup.call_args.args[1])
+
+    def test_a_restart_that_meets_the_lock_says_so_instead_of_failed(self):
+        held = Mock(returncode=1, stdout='', stderr='RESTART FAILED / NOT READY: another restart is running (lock held)')
+        _, _, popup, run = self.warm_worker([None], result=held)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: NOT RUN, another restart holds the lock')
 
     def test_default_queue_retains_idle_wait_and_plain_restart(self):
         path = 'Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs'

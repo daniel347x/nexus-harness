@@ -448,7 +448,8 @@ def test_wrapper_retries_only_typed_pre_stop_transients(isolated, tmp_path, monk
         receipt = {'schema': 'claude-restart/1', 'operation_id': operation,
             'admitted': True, 'request': {'kind': 'restart', 'account': None, 'close_idle': True,
                 'namespace': {}, 'manager': {'policy': 'none'}, 'notify': False},
-            'publication': {}, 'errors': [], 'requested_transition': 'refused' if code == 3 else 'succeeded',
+            'publication': {}, 'errors': [{'message': 'synthetic earlier attempt error'}],
+            'requested_transition': 'refused' if code == 3 else 'succeeded',
             'phase': 'host_stop_intended' if cause == 'post_stop' else 'waiting',
             'retry': {'classification': 'settlement' if cause == 'post_stop' else cause, 'safe_pre_stop_retry': True}, 'effects': [],
             'service': {'state': 'ready' if code == 0 or cause == 'restored_old' else 'unchecked',
@@ -473,6 +474,16 @@ def test_wrapper_retries_only_typed_pre_stop_transients(isolated, tmp_path, monk
     if cause == 'restored_old':
         assert 'Switch failed; personal service restored' in popups[-1][1]
     assert all('Manager was resumed' not in text for _, text in popups)
+    # A clean success never shows an earlier attempt's refusal; any other outcome shows its last error.
+    title, text = popups[-1]
+    if cause == 'real_observer':
+        stored = read_operations(h.state_root, operation)['transition']['errors']
+        assert title == 'Claude host restart: DONE' and stored
+        assert not any(error['message'] in text for error in stored)
+    elif retry_count == 2:
+        assert title == 'Claude host restart: DONE' and 'synthetic earlier attempt error' not in text
+    elif cause in ('permanent', 'unknown', 'post_stop', 'restored_old'):
+        assert 'synthetic earlier attempt error' in text
 
 
 @pytest.mark.parametrize('args', [[], ['--account=work'], ['--operation-id=explicit-public'],

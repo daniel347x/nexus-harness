@@ -12,6 +12,8 @@
 #             is moved aside, as on the restart, so the check is not blocked by one.
 #   --activate   probe, install, reload only changed opencode.json; no session check or service/proxy restart.
 #   --warm   probe/install, refuse only a running OpenCode Manager, SIGTERM/wait/start; proxy untouched.
+#   --check-managers   read-only: fails while an OpenCode Manager turn is running (the upgrade's preflight).
+#   --help   the full usage. At most one flag; an unknown or second one is refused before anything runs.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 exec python3 "$HERE/opencode_server.py" "$@"
