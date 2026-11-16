@@ -162,13 +162,16 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins the one Stage 1 window list compiled permissions native prices measured spend and labelled commitments into the version 2 problem; this is the sole Stage 1 field adapter.,
+#   comment=Joins Stage 1 windows and native prices with compiled permissions and commitments; preserves declared point conversions and YAML wallet settings while unconverted child prices stay unmeasured.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
 
     prices.programs[key] carries the §6.6 pricing fields. spend, commitments and
     in-flight totals are native-unit maps, not sums of unlike windows.
+    Parent-point rates multiply by the declared child-points-per-parent-point
+    ratio; target-native rates are not converted again. Unknown conversions
+    leave child point prices unmeasured, not copied from the parent allowance.
     """
     cfg = defaults(programs)
     adapted = []
@@ -189,8 +192,9 @@ def build_problem(windows, programs, prices, state, now):
             w["scope"] = "model"
         if w.get("unit") == "percent":
             w["unit"] = "points"
+        wallets = programs.get("pools", {}).get("wallets")
         if w.get("enabled") is False or (w.get("kind") == "wallet" and
-                                        not programs.get("pools", {}).get("wallets") == "on"):
+                                         not (wallets is True or wallets == "on")):
             continue
         # Claude extra usage never creates another planned allowance.
         if w.get("kind") == "wallet" and w.get("pool") == "claude":
@@ -198,8 +202,7 @@ def build_problem(windows, programs, prices, state, now):
         if w.get("conversion"):
             conv = w["conversion"]
             if "parent" in conv:
-                conv = {"to": conv["parent"], "ratio": 1 / conv["ratio"],
-                        "basis": conv.get("basis")}
+                conv["to"] = conv.pop("parent")
             elif "to" not in conv and "window" in conv:
                 conv["to"] = conv.pop("window")
             w["conversion"] = conv
@@ -243,14 +246,27 @@ def build_problem(windows, programs, prices, state, now):
                               r["pool_units"]["pooled_mean"]["value"] is not None]
                     if not donors or w["id"] in target:
                         continue
+                    conversion = w.get("conversion") or {}
+                    direct = [r for r in donors if r.get("window") in
+                              (w["id"], w["id"].rsplit("/", 1)[-1])]
+                    parent = [r for r in donors if conversion.get("to") and r.get("window") in
+                              (conversion["to"], conversion["to"].rsplit("/", 1)[-1])]
+                    donors = direct or parent or [r for r in donors if not r.get("window")]
+                    if not donors:
+                        continue
+                    converted = conversion.get("to") and conversion.get("ratio")
+                    if w["unit"] == "points" and not direct and not converted and (
+                            w.get("kind") == "rolling_5h" or w.get("scope", "account") != "account"):
+                        target[w["id"]] = {"mean": None, "p90": None, "label": "unmeasured",
+                                           "basis": "No target-native rate or declared point conversion"}
+                        continue
                     weights = [max(0, r["weighted_seat_hours"]) for r in donors]
                     denominator = sum(weights)
                     mean = (sum(r["pool_units"]["pooled_mean"]["value"] * weight
                                 for r, weight in zip(donors, weights)) / denominator if denominator else
                             donors[0]["pool_units"]["pooled_mean"]["value"])
-                    conversion = w.get("conversion") or {}
-                    if conversion.get("to") and conversion.get("ratio"):
-                        mean /= conversion["ratio"]
+                    if converted and not direct:
+                        mean *= conversion["ratio"]
                     mean *= multipliers.get(w["account"], 1)
                     target[w["id"]] = {"mean": mean, "p90": mean, "label": "prior",
                                        "basis": "Stage 1 native mean; no measured rate variance"}

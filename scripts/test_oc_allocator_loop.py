@@ -467,6 +467,80 @@ def test_build_problem_one_adapter_and_flat_ninety_five(fixture):
     assert loop.paced_room(w, w["resets_at"] + w["seconds"], fixture["now"], .95) == 1900
 
 
+def test_build_problem_preserves_declared_conversion(fixture):
+    parent = fixture["windows"][0]
+    child = {**parent, "id": parent["account"] + "/5h", "kind": "rolling_5h",
+             "resets_at": None, "seconds": 18000,
+             "conversion": {"parent": parent["id"], "ratio": 16.3,
+                            "direction": "window_points_per_parent_point",
+                            "basis": "estimate", "source": "Line A provider data"}}
+    before = copy.deepcopy(child)
+    pr = loop.build_problem([parent, child], fixture["programs"], {}, seeded(fixture), fixture["now"])
+    adapted = next(w for w in pr["windows"] if w["id"] == child["id"])
+    assert adapted["conversion"] == {
+        "to": parent["id"], "ratio": 16.3, "direction": "window_points_per_parent_point",
+        "basis": "estimate", "source": "Line A provider data"}
+    assert child == before
+
+
+@pytest.mark.parametrize("setting,enabled", [("on", True), ('"on"', True), ("off", False)])
+def test_build_problem_wallets_from_shared_yaml_reader(fixture, setting, enabled):
+    from oc_view import extract_yaml_block
+    block = extract_yaml_block(
+        f"```yaml\nseat_ladders: {{}}\npools:\n  wallets: {setting}\n```", "seat_ladders")
+    fixture["programs"]["pools"] = block["pools"]
+    wallet = {**fixture["windows"][0], "id": "kimi:main/balance:wallet",
+              "account": "kimi:main", "pool": "kimi", "kind": "wallet", "unit": "usd",
+              "resets_at": None, "seconds": None, "enabled": True}
+    pr = loop.build_problem([wallet], fixture["programs"], {}, seeded(fixture), fixture["now"])
+    assert bool(pr["windows"]) is enabled
+
+
+@pytest.mark.parametrize("ratio", [16.3, 2.5])
+def test_build_problem_fallback_multiplies_parent_points(fixture, ratio):
+    parent = fixture["windows"][0]
+    child = {**parent, "id": parent["account"] + "/5h", "kind": "rolling_5h",
+             "resets_at": None, "seconds": 18000,
+             "conversion": {"to": parent["id"], "ratio": ratio,
+                            "direction": "window_points_per_parent_point", "basis": "estimate"}}
+    seat = fixture["programs"]["programs"][0]["ladders"]["implementers"]["seats"][0]["seat"]
+    telemetry = {"rates": {"rows": [
+        {"seat": seat, "role": "implementer", "pool": parent["account"], "unit": "points",
+         "weighted_seat_hours": 2, "pool_units": {"pooled_mean": {"value": 3, "label": "measured"}}}
+    ]}}
+    pr = loop.build_problem([parent, child], fixture["programs"], telemetry, seeded(fixture), fixture["now"])
+    cells = pr["programs"][0]["prices"][seat + "|implementers"]
+    assert cells[parent["id"]]["mean"] == 3
+    assert cells[child["id"]]["mean"] == pytest.approx(3 * ratio)
+    assert cells[child["id"]]["p90"] == pytest.approx(3 * ratio)
+    assert cells[child["id"]]["label"] == "prior"
+
+
+@pytest.mark.parametrize("converted,direct", [(False, False), (False, True), (True, True)])
+def test_build_problem_rolling_prices_need_conversion_or_native_rate(fixture, converted, direct):
+    parent = fixture["windows"][0]
+    child = {**parent, "id": parent["account"] + "/5h", "kind": "rolling_5h",
+             "resets_at": None, "seconds": 18000}
+    if converted:
+        child["conversion"] = {"to": parent["id"], "ratio": 16.3,
+                               "direction": "window_points_per_parent_point", "basis": "estimate"}
+    seat = fixture["programs"]["programs"][0]["ladders"]["implementers"]["seats"][0]["seat"]
+    row = {"seat": seat, "role": "implementer", "pool": parent["account"], "unit": "points",
+           "weighted_seat_hours": 2, "pool_units": {"pooled_mean": {"value": 3, "label": "measured"}}}
+    rows = [row]
+    if direct:
+        rows.append({**row, "window": child["id"],
+                     "pool_units": {"pooled_mean": {"value": 7, "label": "measured"}}})
+    pr = loop.build_problem([parent, child], fixture["programs"], {"rates": {"rows": rows}},
+                            seeded(fixture), fixture["now"])
+    cells = pr["programs"][0]["prices"][seat + "|implementers"]
+    assert cells[parent["id"]]["mean"] == 3
+    cell = cells[child["id"]]
+    assert cell["mean"] == (7 if direct else None)
+    assert cell["p90"] == (7 if direct else None)
+    assert cell["label"] == ("prior" if direct else "unmeasured")
+
+
 def test_rolling_breakpoints_and_first_use():
     w = {"seconds": 18000, "used": 50, "observed_at": 0, "calls": [{"at": -100, "amount": 50}]}
     assert loop.rolling_peak(w, 60, 0, 21600) <= 100
