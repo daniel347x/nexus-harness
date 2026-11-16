@@ -320,8 +320,8 @@ normalized readings (`subscriptions.accounts[].windows[].pace`, and `balance.pac
 for OpenRouter's dollars a day over the last 1 and 7 days) gains `burn_per_hour`,
 `hours_left`, `line_per_hour`, `projected_percent_at_reset`, `state` and
 `estimated`; each reading gains `peak` (`{now, next_start, next_end, multiplier}`
-for z.ai's and OpenCode Go's DeepSeek clocks, from the one table beside the prices
-in `scripts/usage_db_prices.py`, `null` otherwise). A meter that cannot be read
+for z.ai's and OpenCode Go's DeepSeek clocks, from the one peak table in
+`config/allocator-providers.json`, `null` otherwise). A meter that cannot be read
 (Grok's goes stale while Grok sits idle) gets `pace.estimated: true` and an
 estimate from our own calls since its last good reading, at about 15.6M tokens a
 point. Pace fields are additive: `null` when the database is missing, and a
