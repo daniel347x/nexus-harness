@@ -56,7 +56,7 @@ def run_fixture(f, tmp_path, *, state=None, **kwargs):
 
 def free_preferred(f):
     f["windows"][0]["used"] = 0
-    f["windows"][0]["pace"]["projected_at_reset"] = 50
+    f["windows"][0]["pace"]["projected_percent_at_reset"] = {"h1": 50, "h6": 50, "h24": 50}
     return f
 
 
@@ -67,6 +67,130 @@ def duplicate_program(f, key="[ap:SECOND]", place=2):
     f["programs"]["programs"].append(p)
     f["prices"]["programs"][key] = copy.deepcopy(f["prices"]["programs"]["[ap:EXAMPLE]"])
     return p
+
+
+@pytest.fixture
+def real_pace_fixture(fixture):
+    """Build the fixture through the actual attach_pace producer."""
+    from usage_db_quota import _pace_from_segment
+    free_preferred(fixture)
+    for w in fixture["windows"]:
+        w["pace"] = _pace_from_segment(
+            [(fixture["now"] - 86400, 50, w["resets_at"]),
+             (fixture["now"], 50, w["resets_at"])],
+            now=fixture["now"], resets_at=w["resets_at"], percent_now=50,
+            limit_value=w["limit"], aim=95)
+    return fixture
+
+
+def test_real_pace_starts_on_second_look_and_records_range(real_pace_fixture):
+    f = real_pace_fixture
+    duplicate_program(f)
+    state = seeded(f)
+    state["pools"] = {}
+    pr, _ = problem(f, state)
+    assert not pr["programs"][0]["rule"]["start_pools"]
+    assert not any(r["state"] == "starting" for r in loop.greedy_fill(pr)["programs"])
+    pr, _ = problem(f, state)
+    assert pr["programs"][0]["rule"]["start_pools"] == ["chatgpt:personal", "zai:main"]
+    allocation = loop.greedy_fill(pr)
+    assert sum(r["state"] == "starting" for r in allocation["programs"]) == 1
+    assert all(p["lands"] == [50, 50] for p in allocation["pools"])
+
+
+def test_real_pace_extras_when_nothing_queued(real_pace_fixture):
+    f = real_pace_fixture
+    pr, _ = problem(f, seeded(f, running=True))
+    row = loop.greedy_fill(pr)["programs"][0]
+    assert row["lines"] == 2
+    assert row["why"].startswith("Extras:")
+
+
+@pytest.mark.parametrize("unit,limit", [("credits", 140000), ("usd", 20)])
+@pytest.mark.parametrize("high,expected", [(89.999, 2), (90, 0), (105, 0), (None, 0)])
+def test_real_pace_unfilled_is_high_percent_not_native_units(real_pace_fixture, unit, limit,
+                                                           high, expected):
+    f = real_pace_fixture
+    w = f["windows"][1]
+    w.update(unit=unit, limit=limit)
+    w["pace"]["projected_percent_at_reset"] = (
+        {"h1": 10, "h6": high, "h24": 50} if high is not None else
+        {"h1": None, "h6": None, "h24": None})
+    pr, state = problem(f)
+    assert state["pools"][w["account"]]["unfilled_looks"] == expected
+    pool = next(p for p in loop.greedy_fill(pr)["pools"] if p["account"] == w["account"])
+    assert pool["lands"] == ([10, high] if high is not None else [None, None])
+
+
+def test_cash_day_landing_reuses_daily_burn_reader(fixture):
+    w = {"id": "openrouter:main/cash_day", "account": "openrouter:main",
+         "pool": "openrouter", "source_id": "cash_day", "kind": "cash", "period": "daily",
+         "unit": "usd", "size": 20, "used": 2, "reset": fixture["now"] + 43200,
+         "width": 86400, "basis": "measured",
+         "pace": {"burn_per_day": {"d1": {"rate": 4}, "d7": {"rate": 8}}}}
+    fixture["windows"].append(w)
+    pr, _ = problem(fixture)
+    pool = next(p for p in loop.greedy_fill(pr)["pools"] if p["account"] == w["account"])
+    assert pool["lands"] == [20, 30]
+    assert pool["state"] == "free"
+
+
+def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
+    f = real_pace_fixture
+    duplicate_program(f)
+    f["programs"]["programs"][0]["start"] = None
+    # Isolate A2 from the broken landing gate in the counterfactual runtime.
+    pr, _ = problem(f)
+    for p in pr["programs"]:
+        p["rule"]["start_pools"] = ["chatgpt:personal", "zai:main"]
+    preview = loop.greedy_fill(pr)
+    assert preview["programs"][0]["state"] == "waiting"
+    assert preview["programs"][1]["state"] == "starting"
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda arguments, *args, **kw:
+                        calls.append(arguments) or {"exit_code": 0, "stdout": "", "stderr": ""})
+    record, _, _ = run_fixture(f, tmp_path)
+    rows = record["allocation"]["programs"]
+    assert rows[0]["state"] == "waiting"
+    assert rows[1]["state"] == "starting"
+    needs = [line for line in record["allocation"]["needs_you"] if "missing start" in line]
+    assert len(needs) == 1
+    assert f["programs"]["programs"][0]["words"] in needs[0]
+    assert all(word in needs[0] for word in ("launch mode", "authority", "model"))
+    assert len(calls) == 1 and calls[0][1] == "[ap:SECOND]" and "--dry-run" in calls[0]
+    assert not any(a["attempted"] and not a.get("dry_run") for a in record["actions"])
+
+
+def test_queued_credit_does_not_bank_before_start(real_pace_fixture, tmp_path, monkeypatch):
+    f = real_pace_fixture
+    f["programs"]["programs"][0]["hard"] = True
+    state = seeded(f)
+    state["pools"] = {}
+    # Include credit banked by the old loop, not just a brand-new queue entry.
+    state["programs"]["[ap:EXAMPLE]"].update(
+        credit_hours={w["id"]: 24 for w in f["windows"]},
+        credit_units={w["id"]: 10 for w in f["windows"]})
+    state["last_look_at"] = f["now"] - 86400
+    pr, _ = problem(f, state)
+    loop.update_credits(pr, state, {}, since=state["last_look_at"])
+    assert set(state["programs"]["[ap:EXAMPLE]"]["credit_units"].values()) == {0}
+    state["pools"] = {}
+    monkeypatch.setattr(loop, "_launch", lambda *args, **kw:
+                        {"exit_code": 0, "stdout": "", "stderr": ""})
+    record, state, _ = run_fixture(f, tmp_path, state=state)
+    assert record["allocation"]["programs"][0]["state"] == "waiting"
+    f["now"] += 900
+    record, state, _ = run_fixture(f, tmp_path, state=state)
+    assert record["allocation"]["programs"][0]["state"] == "starting"
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    assert set(saved["credit_units"].values()) == {0}
+    assert set(saved["credit_hours"].values()) == {0}
+    # Observe the first running look without attributing any time in the queue.
+    saved.update(state="running", lines=1)
+    f["now"] += 900
+    record, _, _ = run_fixture(f, tmp_path, state=state)
+    assert record["problem"]["programs"][0]["rule"]["lines"] == 1
+    assert record["allocation"]["programs"][0]["lines"] == 1
 
 
 @pytest.mark.parametrize("class_name,reset,expected", [
@@ -165,7 +289,7 @@ def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
 def test_stale_and_forecast_never_pause(fixture, basis):
     free_preferred(fixture)
     fixture["windows"][0].update(used=150, basis=basis, committed_p90=100)
-    fixture["windows"][0]["pace"]["projected_at_reset"] = 99999
+    fixture["windows"][0]["pace"]["projected_percent_at_reset"] = {"h1": 99999, "h6": 99999, "h24": 99999}
     state = seeded(fixture, running=True)
     p, _ = problem(fixture, state)
     assert not p["programs"][0]["rule"].get("pause")
@@ -223,9 +347,9 @@ def test_two_unfilled_looks_and_one_start_per_pool(fixture):
     assert sum(r["state"] == "starting" for r in rows) == 1
 
 
-@pytest.mark.parametrize("projected,expected", [(899.99, 2), (900, 0)])
+@pytest.mark.parametrize("projected,expected", [(89.999, 2), (90, 0)])
 def test_unfilled_threshold(fixture, projected, expected):
-    fixture["windows"][1]["pace"]["projected_at_reset"] = projected
+    fixture["windows"][1]["pace"]["projected_percent_at_reset"] = {"h1": projected}
     p, state = problem(fixture)
     assert state["pools"]["zai:main"]["unfilled_looks"] == expected
 

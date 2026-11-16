@@ -162,7 +162,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins Stage 1 windows and native prices with compiled permissions and commitments; preserves declared point conversions and YAML wallet settings while unconverted child prices stay unmeasured.,
+#   comment=Adapts Stage 1 windows once including the shared landing range reader then joins native prices permissions and commitments; unknown child conversions stay unmeasured.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -172,8 +172,10 @@ def build_problem(windows, programs, prices, state, now):
     Parent-point rates multiply by the declared child-points-per-parent-point
     ratio; target-native rates are not converted again. Unknown conversions
     leave child point prices unmeasured, not copied from the parent allowance.
+    Landing ranges come unchanged from line A's attach_pace reader.
     """
     cfg = defaults(programs)
+    read_lands = importlib.import_module("allocator_status")._lands
     adapted = []
     for source in windows:
         w = copy.deepcopy(source)
@@ -199,6 +201,11 @@ def build_problem(windows, programs, prices, state, now):
         # Claude extra usage never creates another planned allowance.
         if w.get("kind") == "wallet" and w.get("pool") == "claude":
             continue
+        w["lands"] = read_lands({
+            **w, "size": w.get("limit"), "reset": w["resets_at"],
+            "kind": "cash" if w["kind"] == "cash_day" else w["kind"],
+            "period": "daily" if w["kind"] == "cash_day" else w.get("period"),
+        }, now)
         if w.get("conversion"):
             conv = w["conversion"]
             if "parent" in conv:
@@ -396,9 +403,10 @@ def build_problem(windows, programs, prices, state, now):
 #   id=oc-allocator-loop@update_credits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Accrues each account dated-window bucket from measured spend with debt and one day of positive depth; pause and resume preserve the balance.,
+#   comment=Accrues running and paused dated-window buckets with debt and one day of depth; queued programs discard old banked credit and begin at zero.,
 # ]
 def update_credits(problem, state, spend, *, since):
+    """Only running and paused programs earn pace; waiting in the queue banks none."""
     now, cfg = problem["now"], problem["language"]["defaults"]
     dt = max(0, now - since) / 3600
     for p in problem["programs"]:
@@ -407,6 +415,7 @@ def update_credits(problem, state, spend, *, since):
         hours = saved.setdefault("credit_hours", {})
         rates = saved.setdefault("credit_rates", {})
         resets = saved.setdefault("credit_resets", {})
+        accruing = saved.get("state", p["state"]) in {"running", "paused"}
         for w in problem["windows"]:
             if w["account"] not in program_accounts(p, problem["windows"]):
                 continue
@@ -416,6 +425,8 @@ def update_credits(problem, state, spend, *, since):
             wid = w["id"]
             pace = p["share"] * max(0, rate)
             old = units.get(wid, hours.get(wid, 0) * rates.get(wid, pace))
+            if not accruing:
+                old = 0
             if resets.get(wid) is not None and resets[wid] != w["resets_at"] and resets[wid] <= now:
                 old = 0                  # Expired room is not banked into the new allowance.
             amount = spend.get(p["key"], p.get("measured_spend", {})).get(wid, 0)
@@ -423,7 +434,8 @@ def update_credits(problem, state, spend, *, since):
                 amount = amount.get("value") if amount.get("label") == "measured" else 0
             amount = amount if number(amount) else 0
             extra = saved.get("extras", {}).get(wid, 0) + saved.get("extras_rates", {}).get(wid, 0) * dt
-            units[wid] = min(cfg["credit_hours"] * pace, old + pace * dt + extra - amount)
+            refill = pace * dt + extra if accruing else 0
+            units[wid] = min(cfg["credit_hours"] * pace, old + refill - amount)
             hours[wid] = units[wid] / pace if pace > 0 else 0
             rates[wid], resets[wid] = pace, w["resets_at"]
         saved["extras"] = {}
@@ -448,25 +460,22 @@ def window_ahead(w, now, aim):
     return (used - aim * w["limit"] * elapsed / width) / hourly
 
 
+# @beacon[
+#   id=oc-allocator-loop@landing,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Returns line A's percent landing range adapted by build_problem; projections describe room and never trigger a pause.,
+# ]
 def landing(w, now):
-    pace = w.get("pace") or {}
-    # Stage 1 and fixture projections are descriptive, never a measured overrun.
-    if number(pace.get("projected_at_reset")):
-        return pace["projected_at_reset"]
-    if number(pace.get("lands")):
-        return pace["lands"]
-    burn = pace.get("burn_per_hour")
-    if burn is None and number(pace.get("burn_per_day")):
-        burn = pace["burn_per_day"] / 24
-    return (w["used"] + burn * max(0, w["resets_at"] - now) / 3600
-            if number(burn) and number(w.get("used")) and dated(w) else None)
+    """Read the one adapted percent range, never reinterpret attach_pace."""
+    return w.get("lands")
 
 
 # @beacon[
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies the six measured rules with one-step hysteresis and queue-ordered pauses; stale readings never pause and window watch only prevents starts or increases.,
+#   comment=Applies measured pauses and one-step throttle rules; Start counts two looks whose shared landing range is below 90 percent and watch only blocks starts or increases.,
 # ]
 def apply_rules(problem, state):
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
@@ -480,8 +489,8 @@ def apply_rules(problem, state):
         if ahead is not None:
             cell["ahead"].append(ahead)
         projected = landing(w, now)
-        if dated(w) and number(projected) and number(w.get("limit")):
-            cell["unfilled"].append(projected < cfg["unfilled"] * w["limit"])
+        if dated(w):
+            cell["unfilled"].append(projected is not None and projected[1] < cfg["unfilled"] * 100)
         readable = number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0
         if readable and not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
             watch.add(aid)
@@ -1034,7 +1043,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fills by queue tier expiry speed and ladder order with native limits and family separation; explicit permission removals cannot re-admit an old seat while ordinary forecasts never pause work.,
+#   comment=Fills by queue tier expiry speed and native limits; start-less entries yield their pool slot with one needs-you line and Extras uses the shared percent landing range.,
 # ]
 def greedy_fill(problem):
     room = FillRoom(problem)
@@ -1045,7 +1054,12 @@ def greedy_fill(problem):
         if row["state"] == "starting":
             used = {w["account"] for w in problem["windows"] if (p["key"], w["id"]) in room.own}
             used.update(f"{pool}:{login}" for pool, login in row["logins"].items())
-            if used & started:
+            if not p.get("start"):
+                why = f"{p['words']}: missing start arguments (launch mode, authority and model)"
+                row.update(state="waiting", lines=0, seats={}, role_seats={}, logins={}, why=why)
+                needs.append(why)
+                room = before
+            elif used & started:
                 row.update(state="waiting", lines=0, seats={}, why="one start per pool has already been offered this look")
                 room = before
             else:
@@ -1062,13 +1076,14 @@ def greedy_fill(problem):
     raised = set()
     for account in sorted({w["account"] for w in problem["windows"]}):
         windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
-        if not windows or not all(number(landing(w, problem["now"])) and
-                                  landing(w, problem["now"]) < problem["language"]["defaults"]["unfilled"] * w["limit"]
+        if not windows or not all(landing(w, problem["now"]) is not None and
+                                  landing(w, problem["now"])[1] < problem["language"]["defaults"]["unfilled"] * 100
                                   for w in windows):
             continue
         usable_queue = False
         for queued in problem["programs"]:
-            if queued["state"] != "queued" or queued.get("hold") or account not in program_accounts(queued, problem["windows"]):
+            if (queued["state"] != "queued" or queued.get("hold") or not queued.get("start") or
+                    account not in program_accounts(queued, problem["windows"])):
                 continue
             probe = copy.deepcopy(queued)
             probe["rule"]["start_pools"] = [account]
@@ -1123,9 +1138,9 @@ def greedy_fill(problem):
         if not dated(w):
             continue
         projected = landing(w, problem["now"])
-        pools.append({"account": w["account"], "used": w.get("used"), "lands": [projected, projected],
-                      "next_reset": w["resets_at"], "state": "free" if projected is not None and
-                      projected < problem["language"]["defaults"]["unfilled"] * w["limit"] else "on line",
+        pools.append({"account": w["account"], "used": w.get("used"), "lands": projected or [None, None],
+                       "next_reset": w["resets_at"], "state": "free" if projected is not None and
+                       projected[1] < problem["language"]["defaults"]["unfilled"] * 100 else "on line",
                       "binding": w["id"], "basis": w.get("basis"), "expiring": None})
     return {"schema": "seat-allocation/2", "look": problem["now"], "mode": "dry_run", "decider": "greedy",
             "inputs_sha256": digest(problem),

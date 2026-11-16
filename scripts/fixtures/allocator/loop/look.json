@@ -75,8 +75,8 @@
     "unresolved": []
   },
   "windows": [
-    {"schema": "allocator-window/1", "id": "chatgpt:personal/weekly", "account": "chatgpt:personal", "pool": "chatgpt", "kind": "weekly", "scope": "account", "model": null, "unit": "points", "limit": 100, "used": 100, "resets_at": 1794914800, "seconds": 604800, "opens_at_first_use": false, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_at_reset": 100}},
-    {"schema": "allocator-window/1", "id": "zai:main/weekly", "account": "zai:main", "pool": "zai", "kind": "weekly", "scope": "account", "model": null, "unit": "credits", "limit": 1000, "used": 0, "resets_at": 1795454800, "seconds": 604800, "opens_at_first_use": false, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_at_reset": 50}}
+    {"schema": "allocator-window/1", "id": "chatgpt:personal/weekly", "account": "chatgpt:personal", "pool": "chatgpt", "kind": "weekly", "scope": "account", "model": null, "unit": "points", "limit": 100, "used": 100, "resets_at": 1794914800, "seconds": 604800, "opens_at_first_use": false, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 100, "h6": 100, "h24": 100}}},
+    {"schema": "allocator-window/1", "id": "zai:main/weekly", "account": "zai:main", "pool": "zai", "kind": "weekly", "scope": "account", "model": null, "unit": "credits", "limit": 1000, "used": 0, "resets_at": 1795454800, "seconds": 604800, "opens_at_first_use": false, "basis": "measured", "reserve_per_day": 0, "pace": {"projected_percent_at_reset": {"h1": 50, "h6": 50, "h24": 50}}}
   ],
   "prices": {
     "programs": {
