@@ -19,7 +19,7 @@ import random
 import statistics
 import sys
 
-from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR
+from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR, _is_num
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs
 
 
@@ -180,6 +180,27 @@ def _matches_account(row, window):
     return account in (window.get("account"), window.get("pool")) and row.get("unit", window["unit"]) == window["unit"]
 
 
+def _window_ref(ref, identifier):
+    return bool(identifier) and ref is not None and ref in (identifier, identifier.rsplit("/", 1)[-1])
+
+
+def _readable_window(window):
+    return _is_num(window.get("limit")) and _is_num(window.get("used"))
+
+
+def _profile_basis(window):
+    if not _readable_window(window):
+        return "unmeasured"
+    if window.get("kind") == "rolling_5h" and not window.get("opens_at_first_use") and window["used"] > 0:
+        meter = window.get("meter_at")
+        meter = meter if _is_num(meter) else math.inf
+        known = sum(c["amount"] for c in window.get("calls", [])
+                    if not c.get("estimated") and c["at"] <= meter)
+        if known < window["used"]:
+            return "estimate"
+    return window.get("basis", "estimate")
+
+
 def _multiplier(program, window, context):
     key = f"{program.get('key', program.get('program'))}|{window['account']}"
     value = (context.get("multipliers") or {}).get(key)
@@ -194,6 +215,10 @@ def _rate(seat, role, ladder, window, program, context):
     """Read line B's role cells, ignoring its provisional role-block registry."""
     rows = [r for r in _rate_rows(context) if _row_seat(r) == seat and _matches_account(r, window)
             and _mean(r) is not None]
+    conversion = window.get("conversion") or {}
+    direct = [r for r in rows if _window_ref(r.get("window"), window["id"])]
+    parent = [r for r in rows if _window_ref(r.get("window"), conversion.get("to", ""))]
+    rows = direct or parent or [r for r in rows if not r.get("window")]
     own = [r for r in rows if _role(r.get("role")) == _role(role)
            or (not r.get("role") and r.get("block") == ladder)]
     candidates = own or rows
@@ -237,10 +262,20 @@ def _rate(seat, role, ladder, window, program, context):
         mean *= multiplier
     if p90 is not None:
         p90 *= multiplier
-    conversion = window.get("conversion") or {}
-    if conversion and candidates and all(r.get("window") == conversion.get("to") for r in candidates):
-        mean = mean / conversion["ratio"] if mean is not None else None
-        p90 = p90 / conversion["ratio"] if p90 is not None else None
+    if conversion.get("to") and not direct:
+        # Line A declares window_points_per_parent_point. The account-native
+        # history is in parent points; a child allowance is a different unit,
+        # even though both meters call that unit "points".
+        ratio = conversion["ratio"]
+        mean = mean * ratio if mean is not None else None
+        p90 = p90 * ratio if p90 is not None else None
+        if conversion.get("basis") not in ("measured", "representation"):
+            label = weakest(label, "prior")
+    elif window.get("unit") == "points" and not direct and (
+        window.get("kind") == "rolling_5h" or window.get("scope", "account") != "account"
+    ):
+        mean, p90, label = None, None, "unmeasured"
+        fallback = f"{window['id']}: no target-native rate or declared point conversion; window watch only"
     return {"mean": mean, "p90": p90, "label": weakest(label, multiplier_label), "fallback": fallback}
 
 
@@ -269,7 +304,8 @@ def _components(profile, start, end):
 
 def _rolling_existing(window, now, at):
     width = window["seconds"]
-    meter_at = window.get("meter_at", now)
+    meter_at = window.get("meter_at")
+    meter_at = meter_at if _is_num(meter_at) else now
     calls = [c for c in window.get("calls", []) if not c.get("estimated") or c["at"] > meter_at]
     known = sum(c["amount"] for c in calls if c["at"] <= meter_at)
     residual = max(0, window.get("used", 0) - known)
@@ -361,7 +397,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks native debits and declared or inherited role choices at exact breakpoints with correlated p90 reserve and buckets; unrelated windows and unused ladder defaults never become extra refusals.,
+#   comment=Checks native debits and role choices at exact breakpoints with correlated p90 reserve and buckets; unknown prices retain the measured window watch while missing meter readings and unrelated windows never invent a refusal.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -373,6 +409,8 @@ def fits_now(plan, context, profiles=None):
     with unused ladder defaults.
     A window the plan does not debit cannot refuse this plan.
     Omitting role_seats does not waive a role's admission constraint.
+    Unknown native prices still allow the measured window watch; an unreadable
+    meter supplies no made-up used amount or cap refusal.
     Unknown prices are not a reason to refuse a plan or pause a program.
     """
     program = _program(plan, context)
@@ -382,17 +420,22 @@ def fits_now(plan, context, profiles=None):
     now = context["now"]
     profiles = profiles if profiles is not None else context.get("profiles", {})
     for window in context.get("windows", []):
-        profile = [r for r in profiles.get(window["id"], []) if r.get("p90") is not None]
-        if not profile or not any(r["p90"] > 0 for r in profile):
+        proposed = profiles.get(window["id"], [])
+        if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
+            continue
+        if not _readable_window(window):
             continue
         limit, used = window["limit"], window.get("used", 0)
-        end = max(r["end"] for r in profile)
+        end = max(r["end"] for r in proposed)
         reset = window.get("resets_at")
         paced = window.get("scope", "account") == "account" and window.get("kind") not in ("rolling_5h", "wallet") \
             and reset is not None
         if not paced and used >= LANGUAGE["defaults"]["window_watch"] * limit:
             return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
                             reset or now + window.get("seconds", 0) or None)
+        profile = [r for r in proposed if r.get("p90") is not None]
+        if not profile:
+            continue
         if window.get("kind") == "rolling_5h" or (reset is None and window.get("seconds")):
             width = window["seconds"]
             if window.get("opens_at_first_use"):
@@ -630,6 +673,8 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
         pending += fresh
         capacity = throughput * hours if start >= wait else 0.0
         for window in context.get("windows", []):
+            if not _readable_window(window):
+                continue
             price_row = rate_by_window[window["id"]]
             per_work = price_row["p90"]
             if per_work is None or per_work <= 0:
@@ -684,7 +729,8 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
         for window in context.get("windows", []):
             row = rate_by_window[window["id"]]
             reset, width = window.get("resets_at"), window.get("seconds")
-            period = math.floor((start - reset) / (width or reset - now)) + 1 if reset is not None and start >= reset else 0
+            period = math.floor((start - reset) / (width or reset - now)) + 1 \
+                if _readable_window(window) and reset is not None and start >= reset else 0
             if row["p90"] is not None:
                 spent[(window["id"], period)] = spent.get((window["id"], period), 0) + take * row["p90"]
             histories[window["id"]].append({"start": start, "end": end,
@@ -731,6 +777,9 @@ def _price(plan, context, shared):
             "label": label,
         }
         all_labels.append(label)
+        if not _readable_window(window):
+            all_labels.append("unmeasured")
+            fallbacks.add(f"{window['id']}: meter reading is missing; room is unmeasured and no refusal is inferred")
     backlog = program.get("backlog_line_hours", context.get("backlog_line_hours"))
     backlog_label = context.get("backlog_label", "measured") if backlog is not None else "unmeasured"
     explicit_pieces = plan.get("n_pieces", context.get("n_pieces"))
@@ -755,20 +804,25 @@ def _price(plan, context, shared):
             "p90": row["p90"] * target if row["p90"] is not None else None,
         }]
     windows = []
+    allocation_label = weakest(*all_labels)
     for window in context.get("windows", []):
         row = native[window["id"]]
         reserve = window.get("reserve_per_day", 0) * max(0, (window.get("resets_at") or cuts[-1]) - context["now"]) / 86400
-        room = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - window.get("used", 0) - reserve)
+        room = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - window["used"] - reserve) \
+            if _readable_window(window) else None
         mean = done * row["mean"] if row["mean"] is not None else None
         p90 = done * row["p90"] if row["p90"] is not None else None
         share_spend = _integral(histories[window["id"]], context["now"], window.get("resets_at") or cuts[-1]) \
             if row["mean"] is not None else None
         windows.append({
             "window": window["id"], "unit": window["unit"],
-            "spend": {"mean": mean, "p90": p90, "label": row["label"]},
+            "spend": {"mean": mean, "p90": p90, "label": weakest(row["label"], allocation_label)},
             "share_of_room": share_spend / room if share_spend is not None and room else 0.0 if share_spend == 0 else None,
-            "share_of_room_label": weakest(row["label"], "measured" if window.get("basis") == "measured" else "prior"),
-            "periods": [{**r, "label": row["label"]} for r in histories[window["id"]]],
+            "share_of_room_label": weakest(row["label"], allocation_label,
+                                           ("measured" if window.get("basis") == "measured" else "prior")
+                                           if _readable_window(window) else "unmeasured"),
+            "profile_basis": _profile_basis(window),
+            "periods": [{**r, "label": weakest(row["label"], allocation_label)} for r in histories[window["id"]]],
         })
     label = weakest(*all_labels, backlog_label) if backlog is not None else weakest(*all_labels)
     finish_label = label if backlog is not None else "unmeasured"
@@ -787,7 +841,7 @@ def _price(plan, context, shared):
             "finish": {"median": median, "p90": p90_finish, "label": finish_label},
             "accepted_line_hours_per_day": _figure(done * acceptance / max(1e-12, elapsed) * 24, label),
             "backlog_line_hours": _figure(backlog, backlog_label),
-            "repair_rounds": _figure(statistics.fmean(r["rounds"] for r in simulations) * done / max(primary, 1e-12), "prior"),
+            "repair_rounds": _figure(statistics.fmean(r["rounds"] for r in simulations) * done / max(primary, 1e-12), weakest("prior", label)),
             "defects_left": _figure(statistics.fmean(r["defects"] for r in simulations), "prior"),
             "work": {"done_line_hours": _figure(done * acceptance, label),
                      "deferred_line_hours": _figure(deferred, label),

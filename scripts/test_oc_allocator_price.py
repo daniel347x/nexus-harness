@@ -166,6 +166,57 @@ def test_rate_rows_use_roles_not_provisional_block_registry(plan, context):
     assert price._label(own) == "prior"
 
 
+@pytest.mark.parametrize(("ratio", "basis", "expected_label"), [(16.3, "estimate", "prior"), (2, "representation", "measured")])
+def test_parent_point_rates_multiply_into_child_allowances(context, ratio, basis, expected_label):
+    parent = context["windows"][0]
+    child = {**parent, "id": "chatgpt:main/child", "kind": "rolling_5h", "resets_at": None,
+             "conversion": {"to": parent["id"], "ratio": ratio, "basis": basis,
+                            "direction": "window_points_per_parent_point"}}
+    for row in context["rates"]["rows"]:
+        row["p90"] = 2.0
+    rate = price._rate("gpt-test@max", "implementer", "implementers", child, context["program"], context)
+    assert rate["mean"] == ratio
+    assert rate["p90"] == 2 * ratio
+    assert rate["label"] == expected_label
+    # A directly priced child window is already in that allowance's units.
+    direct = {**context["rates"]["rows"][0], "window": child["id"], "mean": 3.0, "p90": 4.0}
+    context["rates"]["rows"].append(direct)
+    rate = price._rate("gpt-test@max", "implementer", "implementers", child, context["program"], context)
+    assert rate["mean"] == 3 and rate["p90"] == 4
+
+
+def test_unknown_rolling_point_conversion_is_unmeasured_but_watch_still_applies(plan, context):
+    rolling = {**context["windows"][0], "id": "chatgpt:main/five_hour", "kind": "rolling_5h",
+               "seconds": 18000, "resets_at": None, "used": 95, "limit": 100}
+    context["windows"].append(rolling)
+    tag = price.price(plan, context)
+    native = next(w for w in tag["windows"] if w["window"] == rolling["id"])
+    assert native["spend"]["mean"] is None and native["spend"]["label"] == "unmeasured"
+    assert tag["fits_now"]["rule"] == "window_watch"
+    assert tag["fits_now"]["refused_by"] == rolling["id"]
+    assert native["profile_basis"] == "estimate"
+    assert all(w["spend"]["label"] == "unmeasured" for w in tag["windows"])
+
+
+def test_physical_credits_do_not_need_a_percentage_allowance_conversion(context):
+    rolling = {**context["windows"][0], "kind": "rolling_5h", "unit": "credits", "resets_at": None}
+    for row in context["rates"]["rows"]:
+        row["unit"] = "credits"
+    rate = price._rate("gpt-test@max", "implementer", "implementers", rolling, context["program"], context)
+    assert rate["mean"] == 1
+
+
+@pytest.mark.parametrize("missing", ["used", "limit"])
+def test_missing_meter_values_are_unmeasured_not_zero_or_an_error(plan, context, missing):
+    context["windows"][0][missing] = None
+    tag = price.price(plan, context)
+    assert tag["fits_now"]["fits"]
+    assert tag["windows"][0]["share_of_room"] is None
+    assert tag["windows"][0]["share_of_room_label"] == "unmeasured"
+    assert tag["figures"]["work"]["done_line_hours"]["label"] == "unmeasured"
+    assert tag["figures"]["repair_rounds"]["label"] == "unmeasured"
+
+
 def test_option_ratios_native_prices_and_matched_speed(context):
     result = price.option_ratios(context["program"], context)
     assert len(result["options"]) == 3
