@@ -302,9 +302,9 @@ def _fallback(db, cell, rate_rows, runs, fits, until):
 
     own = fleet_rate(role)
     donors = [r for r in rate_rows if r["seat"] == row["seat"] and r["role"] != role and
-              r["pool"] == pool and r["provider"] == cell["provider"] and r["band"] == row["band"] and
               r["api_usd"]["pooled_mean"]["value"] is not None]
-    donors.sort(key=lambda r: (-r["weighted_seat_hours"], r["role"]))
+    donors.sort(key=lambda r: (r["pool"] != pool, r["band"] != row["band"],
+                               -r["weighted_seat_hours"], r["role"]))
     donor = next((r for r in donors if own is not None and fleet_rate(r["role"])), None)
     values = {"api_usd": None, "pool_units": None}
     evidence = {}
@@ -313,8 +313,17 @@ def _fallback(db, cell, rate_rows, runs, fits, until):
         for name in values:
             value = donor[name]["pooled_mean"]["value"]
             values[name] = value * ratio if value is not None else None
+        if donor["pool"] != pool:
+            # A foreign pool's native units are never copied across currencies.
+            # Its API figure can still supply the first fallback, converted by
+            # the requested pool's own fit (or list-dollar accounting).
+            slope = fits.get((cell["provider"], cell.get("account")), {}).get("points_per_api_proxy_usd")
+            values["pool_units"] = (values["api_usd"] if unit == "usd" else
+                                    values["api_usd"] * slope if unit == "points" and slope and slope > 0
+                                    else None)
         evidence = {"method": "same seat in another role times the fleet role ratio",
                     "source_role": donor["role"], "role_ratio": ratio,
+                    "source_pool": donor["pool"], "source_band": donor["band"],
                     "source_seat_hours": donor["seat_hours"], "role_seat_hours": sum(r["seat_hours"] for r in role_runs)}
     else:
         # Price the role's observed token-class mix; no invented tokens per hour.

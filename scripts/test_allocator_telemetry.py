@@ -259,6 +259,28 @@ def test_missing_cell_uses_list_price_times_observed_token_class_mix(db, monkeyp
     assert row["fallback"]["role_seat_hours"] == 1
 
 
+@pytest.mark.parametrize("donor_provider,donor_account", [("opencode-go", "go"), ("openrouter", "main")])
+def test_same_seat_fallback_can_use_another_band_or_pool(db, monkeypatch, donor_provider, donor_account):
+    t = telemetry()
+    mock_fits(monkeypatch, t)
+    for sid, role, model, cost in (("donor", "helper", "m", 2),
+                                   ("target fleet", "implementer", "other", 8),
+                                   ("source fleet", "helper", "other", 2)):
+        session(db, sid, role=role, model=model)
+        call(db, sid, NOW - 7200, model=model, api=cost, cost=cost,
+             provider=donor_provider if sid == "donor" else "opencode-go",
+             account=donor_account if sid == "donor" else "go")
+    cell = {"role": "implementer", "model": "m", "level": "xhigh",
+            "provider": "opencode-go", "account": "go", "band": "over 300K"}
+    row = next(r for r in t.seat_rates(db, NOW - DAY, NOW, cells=[cell])["rows"]
+               if r["role"] == "implementer" and r["model"] == "m")
+    assert row["fallback"]["source_role"] == "helper"
+    assert row["fallback"]["source_band"] == "under 150K"
+    assert row["label"] == "unmeasured"
+    assert row["api_usd"]["pooled_mean"]["value"] > 7.9
+    assert row["pool_units"]["pooled_mean"]["value"] == row["api_usd"]["pooled_mean"]["value"]
+
+
 def test_absent_history_and_list_price_stay_visible_as_unmeasured(db, monkeypatch):
     t = telemetry()
     mock_fits(monkeypatch, t)
