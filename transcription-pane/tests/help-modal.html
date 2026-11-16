@@ -115,7 +115,7 @@
       stageTables.every(t=>t.rows.every(r=>r.length===t.columns.length&&r.every(Boolean)))&&
       has(stageTables[0].rows[0].join('\n'),/^\*\*Standing account\*\*/,/No gatherer: the writer reads the whole packet/,/about 450K tokens/,/a delta\*\./,/\*\*300K tokens\*\*/)&&
       has(stageTables[0].rows[1].join('\n'),/^\*\*Tool mode\*\*/,/The gatherer still runs/,/about 200K tokens/,/\*\*250K tokens by default\*\*/,/`medium` 150K/)&&
-      (()=>{const notes=stages.items.filter(i=>i.note).map(i=>i.note);return notes.length===3&&has(notes[0],/no threshold changes what it is given/,/700K tokens/,/375K by default/)&&
+      (()=>{const notes=stages.items.filter(i=>i.note).map(i=>i.note);return notes.length===3&&has(notes[0],/No threshold decides what a gatherer may read/,/handed the whole packet as a file/,/Both thresholds act on the last reader/,/700K tokens/,/375K by default/)&&
         has(notes[1],/^\* \*\*The standing account's \[\[delta\]\]\*\*/,/three deltas/,/a day old/)&&has(notes[2],/^† \*\*Tool mode's \[\[thread\]\]:\*\*/,/last ten/,/80K tokens/,/--standalone/);})());
     check('content: who is handed what, the four readers side by side: the frame to all four, inline and whole; the references block never to the writer; the sessions index to tool mode only; the table of contents to gatherers only; the packet a file for a gatherer',
       stageTables[1].columns.length===5&&(()=>{const row=name=>stageTables[1].rows.find(r=>r[0].includes(name))||[];
