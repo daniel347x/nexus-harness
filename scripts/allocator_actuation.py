@@ -1,0 +1,371 @@
+"""Stage 1 actuation: one steer, observed primary lines, and a launch dry run.
+
+The loop calls send_steer, count_lines and dry_run_start. Only format_steer owns
+the provisional wording (piece plan [ap:RR6EKJ] §3); Stage 2 replaces that
+formatter when the real contract locks. No function interrupts a session.
+
+program is an AP handle, or {"program": "[ap:ROOT]", "name": "program words"}.
+A decision is {"action": "throttle", "lines": 2, "why": "One sentence.",
+"seats": {"implementers": [{"seat": "gpt-6.1-sol-fast@xhigh", "lines": 2}]},
+"audit_level": "standard", "detail": "Optional context."}. Only action and why
+are always required; throttle and hold also require lines. Seat lists retain
+fill order. An absent seat or audit field means unchanged.
+With a handle-only program, decision.program_name supplies its words (otherwise
+the formatter says "program", rather than making a Workflowy naming read).
+
+Commands run once through oc.sh, from this module's checkout. A timeout, parse
+failure or failed record is evidence to report, never an instruction to resend.
+The caller owns cross-look decisions and persistence; this layer has no retry,
+damping, confirmation prompt, rate limit, session control or real launch path.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# The steer itself watches Claude's next-tool-step receipt for up to 120 seconds.
+# This bounds only our launcher subprocess, never the target session or its work.
+COMMAND_TIMEOUT = 300
+AP = re.compile(r"(?:\[ap:)?([A-Za-z0-9]{4,})\]?")
+MESSAGE_ID = re.compile(r"(?:message|receipt|steer)\s+"
+                        r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+PRIMARY = {"implementer", "implementation", "quick worker", "prose worker", "spike",
+           "repair implementer", "remediation implementer"}
+SUPPORT = {"conductor", "prompt author", "spec author", "planner", "consolidator", "recon",
+           "pre pass", "base", "lead", "lead seat", "support", "test analyst", "navigator",
+           "helper", "quick helper", "adjudicator", "auditor", "findings auditor",
+           "focused auditor", "consolidation auditor", "strictness pass"}
+
+
+def _program(program) -> tuple[str, str]:
+    value = program.get("program") if isinstance(program, dict) else program
+    value = str(value or "").strip()
+    match = AP.fullmatch(value)
+    if not match:
+        raise ValueError("program must be an AP handle, such as [ap:MDQ6N8]")
+    handle = f"[ap:{match[1].upper()}]"
+    name = str(program.get("name") or "").strip() if isinstance(program, dict) else ""
+    return handle, name
+
+
+def _lines(value) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("lines must be a nonnegative whole number")
+    return value
+
+
+# @beacon[
+#   id=allocator-actuation@format_steer,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Owns the provisional allocator steer grammar, fill order and boundary wording; a test marker is first.,
+# ]
+def format_steer(program, decision) -> str:
+    """Format every provisional action; a test decision puts its marker first.
+
+    Lines and seats apply at each seat's next launch; an audit-only change
+    applies at the next wave boundary. An audit in a mixed change retains its
+    own explicit next-wave wording. Pause and stop are instructions to quiesce,
+    not session-control operations.
+    """
+    handle, name = _program(program)
+    name = name or str(decision.get("program_name") or "program").strip()
+    action = decision["action"]
+    why = str(decision["why"]).strip()
+    if not why:
+        raise ValueError("why must be a sentence in Dan's terms")
+    actions = {
+        "start": "start", "resume": "resume",
+        "pause": "pause (no new legs; running legs land)",
+        "stop": "stop (quiesce; never kill)",
+    }
+    if action in ("throttle", "hold"):
+        number = _lines(decision["lines"])
+        wording = f"{action} (lines {'allowed' if action == 'throttle' else 'held at'} {number})"
+    elif action in actions:
+        wording = actions[action]
+    else:
+        raise ValueError(f"unknown steer action: {action!r}")
+    detail = []
+    if decision.get("detail"):
+        detail.append(str(decision["detail"]).strip())
+    seats = decision.get("seats") or {}
+    for role, choices in seats.items():
+        choices = choices if isinstance(choices, list) else [choices]
+        entries = [f"{_lines(choice['lines'])} on {choice['seat']}" if "lines" in choice else str(choice["seat"])
+                   for choice in choices]
+        detail.append(f"{role}: " + ", then ".join(entries))
+    audit = decision.get("audit_level")
+    if audit:
+        if audit not in ("thorough", "standard", "light"):
+            raise ValueError("audit_level must be thorough, standard or light")
+        detail.append(f"audit {audit} from the next wave")
+    boundary = ("at the next wave boundary" if audit and not seats and "lines" not in decision
+                else "at each seat's next launch")
+    fields = ["🎛️ Allocator", f"{name} {handle}", wording]
+    fields.extend(detail)
+    fields.extend([f"applies {boundary}", f"why: {why}"])
+    return ("TEST: no action needed\n" if decision.get("test") else "") + " · ".join(fields)
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _text(value) -> str:
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else value or ""
+
+
+def _invoke(arguments, text="") -> dict:
+    command = ["bash", "scripts/oc.sh", *arguments]
+    result = {"command": command, "started_at": _utc(), "timed_out": False, "error": None}
+    try:
+        process = subprocess.run(command, cwd=str(ROOT), input=text, capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=COMMAND_TIMEOUT, check=False)
+        result.update(exit_code=process.returncode, stdout=process.stdout, stderr=process.stderr)
+    except subprocess.TimeoutExpired as error:
+        result.update(exit_code=None, stdout=_text(error.stdout), stderr=_text(error.stderr), timed_out=True,
+                      error=f"launcher subprocess timed out after {COMMAND_TIMEOUT} seconds; nothing was retried")
+    except OSError as error:
+        result.update(exit_code=None, stdout="", stderr="", not_started=True,
+                      error=f"launcher subprocess could not start: {error}")
+    result["finished_at"] = _utc()
+    return result
+
+
+def _steer_receipt(result, record) -> dict:
+    """Parse only the tool's header and receipts, never receipt-like input prose."""
+    lines = result["stdout"].splitlines()
+    separators = [i for i, line in enumerate(lines) if re.fullmatch(r"-{10,}", line)]
+    header = lines[:separators[0]] if len(separators) >= 2 else lines
+    footer = lines[separators[1] + 1:] if len(separators) >= 2 else lines
+    evidence = [line for line in footer + result["stderr"].splitlines() if line.strip()]
+    text = "\n".join(evidence)
+    sid = next((m[1] for line in header if (m := re.search(r"^\s*sid:\s+(\S+)", line))), None)
+    gate = next((m[1] for line in header if (m := re.search(r"\bstatus[:=]\s*(.*)", line))), None)
+    mid = re.search(r"\bmsg_[A-Za-z0-9_-]+\b", text) or MESSAGE_ID.search(text)
+    mid = (mid[0] if mid[0].startswith("msg_") else mid[1]) if mid else None
+    # A terminal uncertainty overrides an earlier queued receipt. A record
+    # failure's generic "WAS delivered" never upgrades queued to delivered.
+    if re.search(r"✅ delivered:|delivered: Claude received message", text):
+        state = "delivered"
+    elif "✅ acknowledged:" in text:
+        state = "acknowledged"
+    elif re.search(r"became uncertain|was dropped from Claude's queue|NOT confirmed|outcome is unknown", text):
+        state = "unknown"
+    elif "✅ pending:" in text:
+        state = "pending"
+    elif "queued:" in text or "queued, not yet delivered:" in text:
+        state = "queued"
+    elif "accepted and durable" in text:
+        state = "accepted"
+    elif result.get("not_started") or re.search(r"NOTHING SENT|Nothing sent|nothing sent|NOT SENT|REFUSED", text):
+        state = "not sent"
+    else:
+        state = "unknown"
+    recorded = next((m[1] for line in evidence if line.startswith("📨 recorded ")
+                     and (m := re.search(r"→\s*(\[ap:[A-Z0-9]+\]|[0-9a-f-]{36})", line))), None)
+    record_state = ("not requested" if not record else "failed" if "--record failed:" in text else
+                    "recorded" if any(line.startswith("📨 recorded ") for line in evidence) else "unconfirmed")
+    errors = [result["error"]] if result["error"] else []
+    if state == "unknown":
+        errors.append("delivery is unconfirmed; inspect the retained output, do not resend")
+    if record_state == "failed":
+        errors.append("the record failed after the send; reconcile the record, do not resend")
+    if state != "not sent" and (not sid or not mid):
+        errors.append("the printed target or message id could not be parsed; do not resend")
+    if record_state == "recorded" and not recorded:
+        errors.append("the tool reported a record but printed no parseable record handle")
+    return {"target": sid, "backend": "claude" if (sid or "").startswith("cc-") else
+            "opencode" if (sid or "").startswith("ses_") else None,
+            "gate": gate, "delivery_state": state, "message_id": mid, "receipt_lines": evidence,
+            "record_state": record_state, "record_handle": recorded,
+            "labelled_message": "\n".join(lines[separators[0] + 1:separators[1]]) if len(separators) >= 2 else None,
+            "error": "; ".join(errors) or None}
+
+
+# @beacon[
+#   id=allocator-actuation@send_steer,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Sends one formatted allocator message through the registry-resolved steer command; preserves exact receipts and never resends.,
+# ]
+def send_steer(program, decision, *, test=False, record=True) -> dict:
+    """Send once, with no session id or authority impersonation supplied here.
+
+    sent_at is the UTC command-submission time when a receipt confirms acceptance;
+    started_at and finished_at bound the actual send. The textual steer command
+    does not print the host's exact UTC send timestamp. A queued receipt proves
+    acceptance, not that the Conductor has read it. stdout retains every byte of
+    the command's printed labelled message and receipt; a record failure is
+    separate from delivery. Timeouts preserve any output already received.
+    """
+    handle, _ = _program(program)
+    message = format_steer(program, {**decision, "test": test})
+    result = _invoke(["steer", handle, "--asks", "--file", "-"] + (["--record"] if record else []), message)
+    result.update(_steer_receipt(result, record))
+    result.update(program=handle, message=message, test=test,
+                  sent_at=result["started_at"] if result["delivery_state"] in
+                  ("delivered", "acknowledged", "queued", "pending", "accepted") else None,
+                  sent_at_basis="UTC command submission time; the host's exact send time is not printed")
+    return result
+
+
+def _role(row) -> tuple[str, str]:
+    role = str(row.get("seat_role") or row.get("role") or "unknown").strip().lower()
+    role = " ".join(role.replace("_", " ").replace("-", " ").split())
+    if role in SUPPORT or "auditor" in role:
+        return role, "support"
+    if role in PRIMARY:
+        return role, "primary"
+    return role, "unclassified"
+
+
+# @beacon[
+#   id=allocator-actuation@count_lines,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Counts observed primary seats and all serving seats by role and pool; exposes missing piece identity rather than claiming exact in-flight lines.,
+# ]
+def count_lines(program) -> dict:
+    """Count the program in view --running --json --no-workflowy.
+
+    lines is the observed primary-seat proxy: each implementer, quick job or
+    fan-out member contributes one; a known support seat contributes none.
+    seat_role wins over the generic runtime role. Unknown roles stay visible.
+    This envelope has no piece/line id, socket or parent-seat link, so a piece
+    between implementation and audit cannot be counted exactly. In particular,
+    support-only does not prove that no piece is in flight. No title inference
+    or second data source silently fills that gap.
+    """
+    handle, _ = _program(program)
+    result = _invoke(["view", "--running", "--json", "--no-workflowy"])
+    result.update(program=handle, lines=None, seat_count=None, exact=False, seats=[], primary_seats=[],
+                  support_seats=[], unclassified_seats=[], by_role={}, by_pool={}, as_of=None, notes=[],
+                  status="error", basis="observed primary seats in the running envelope, not distinct pieces",
+                  missing=["A stable piece or line id and serving-seat linkage are absent; support-only phases and "
+                           "multiple seats on one piece cannot be reconstructed. Pass socket and parent_seat through "
+                           "the running projection, plus an explicit line id where a socket is not one piece."])
+    try:
+        wire = json.loads(result["stdout"])
+        if result["exit_code"] != 0 or wire.get("status") == "error" or not isinstance(wire.get("sessions"), list):
+            raise ValueError(wire.get("error") or "the running envelope is unavailable or malformed")
+        rows = []
+        for row in wire["sessions"]:
+            if not isinstance(row, dict) or not row.get("program"):
+                continue
+            if _program(row["program"])[0] == handle:
+                rows.append(row)
+        rows.sort(key=lambda row: row["sid"])
+        by_role, by_pool = {}, {}
+        groups = {"primary": [], "support": [], "unclassified": []}
+        for row in rows:
+            role, kind = _role(row)
+            groups[kind].append(row["sid"])
+            for table, key in ((by_role, role), (by_pool, row.get("pool") or "unknown")):
+                counts = table.setdefault(key, {"seats": 0, "primary_seats": 0})
+                counts["seats"] += 1
+                counts["primary_seats"] += kind == "primary"
+        result.update(lines=len(groups["primary"]), seat_count=len(rows), seats=rows, as_of=wire.get("asOf"),
+                      primary_seats=groups["primary"], support_seats=groups["support"],
+                      unclassified_seats=groups["unclassified"], by_role=dict(sorted(by_role.items())),
+                      by_pool=dict(sorted(by_pool.items())), notes=wire.get("notes") or [],
+                      status="partial" if wire.get("status") == "partial" or groups["unclassified"] else "ok")
+        # The successful result is program-scoped; do not repeat the entire
+        # fleet envelope alongside the selected seats. Failed parses keep it.
+        result.pop("stdout")
+        if groups["unclassified"]:
+            result["missing"].append("Some seats have no primary or support role; their contribution is unknown.")
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        result["error"] = result["error"] or f"could not count lines: {error}"
+    return result
+
+
+# @beacon[
+#   id=allocator-actuation@dry_run_start,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Calls only launch ROOT --dry-run, preserving its printed plan or exact refusal; never creates or starts a session.,
+# ]
+def dry_run_start(program) -> dict:
+    """Return the launcher's literal dry run, including missing-input refusals.
+
+    No mode, authority or model is invented. Today's launcher requires those
+    inputs before it can plan a start; Stage 2's queue bridge must supply them.
+    A quick program's ignition is the launcher's responsibility, not ours.
+    """
+    handle, _ = _program(program)
+    result = _invoke(["launch", handle, "--dry-run"])
+    text = result["stdout"] + "\n" + result["stderr"]
+    dry = "DRY RUN" in text and result["exit_code"] == 0
+    state = "dry run" if dry else "refused" if result["exit_code"] not in (0, None) else "unknown"
+    plan = {}
+    for key, pattern in {
+        "title": r"^title:\s*(.*?)\s+(?:host launch:|POST /api/session body:)",
+        "model": r"^\s*(agent:.*model:.*)$",
+        "note_edit": r"^(note edit:.*)$",
+        "registry_row": r"registry row to reserve[^\n]*\n(.*?)(?=\n-{10,})",
+        "ignition": r"ignition \(fixed sentence[^\n]*\n\s*(.*?)(?=\n-{10,})",
+    }.items():
+        if match := re.search(pattern, result["stdout"], flags=re.M | (re.S if key in ("registry_row", "ignition") else 0)):
+            plan[key] = match[1].strip()
+    # Short synthetic/older transcripts may not carry separator lines.
+    if not plan.get("registry_row") and (match := re.search(r"registry row to reserve[^\n]*\n(- number: [^\n]+)", text)):
+        plan["registry_row"] = match[1]
+    if not plan.get("ignition") and (match := re.search(r"ignition \(fixed sentence[^\n]*\n[ \t]+([^\n]+)", text)):
+        plan["ignition"] = match[1]
+    if not plan.get("title") and (match := re.search(r"^title:\s*(.*)$", text, re.M)):
+        plan["title"] = match[1]
+    result.update(program=handle, dry_run=True, state=state, would_do=plan)
+    return result
+
+
+# @beacon[
+#   id=allocator-actuation@_command,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Dispatches the actuate CLI to one reusable operation and prints its evidence as JSON.,
+# ]
+def _command(args) -> int:
+    try:
+        if args.actuation == "steer":
+            text = sys.stdin.read() if args.decision == "-" else Path(args.decision).read_text(encoding="utf-8")
+            result = send_steer(args.program, json.loads(text), test=args.test)
+        elif args.actuation == "lines":
+            result = count_lines(args.program)
+        else:
+            result = dry_run_start(args.program)
+    except (ValueError, KeyError, OSError) as error:
+        print(json.dumps({"status": "error", "error": str(error)}, ensure_ascii=False))
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    if result.get("exit_code") not in (0, None):
+        return result["exit_code"]
+    return 2 if result.get("error") or result.get("state") == "unknown" else 0
+
+
+# @beacon[
+#   id=allocator-actuation@add_verb,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Registers actuate steer, lines and dry-run start without changing the existing allocator verbs.,
+# ]
+def add_verb(verbs, read_options) -> None:
+    """Register the isolated actuate verbs; no usage/rate reads are needed."""
+    parser = verbs.add_parser("actuate", help="send one steer, count observed lines or dry-run a start")
+    actions = parser.add_subparsers(dest="actuation", required=True)
+    steer = actions.add_parser("steer", help="send one allocator decision through the existing steer command")
+    steer.add_argument("program", help="program root AP handle; the steer resolves its live Conductor")
+    steer.add_argument("--decision", required=True, help="decision JSON file; '-' reads stdin")
+    steer.add_argument("--test", action="store_true", help="put TEST: no action needed first in the allocator message")
+    lines = actions.add_parser("lines", help="count observed primary seats and serving seats by role and pool")
+    lines.add_argument("program", help="program root AP handle")
+    start = actions.add_parser("start", help="run only launch ROOT --dry-run; never start anything")
+    start.add_argument("program", help="program root AP handle")
+    for action in (steer, lines, start):
+        action.set_defaults(handler=_command)

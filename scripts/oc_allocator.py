@@ -2786,6 +2786,8 @@ def main(argv: list[str] | None = None) -> int:
                "field); pools 0 written, 2 inputs unreadable; check 0 nothing to do, 10 look (reasons on stdout), "
                "2 inputs unreadable.")
     verbs = parser.add_subparsers(dest="verb", required=True)
+    import allocator_actuation
+    allocator_actuation.add_verb(verbs, _read_options)
     pools_parser = verbs.add_parser(
         "pools", help="write the pools and rates half of a problem from the meters, the rate table and the running "
                       "sessions")
@@ -2820,6 +2822,8 @@ def main(argv: list[str] | None = None) -> int:
     solve_parser.add_argument("--agents-dir", default=str(AGENTS_DIR),
                               help="where the agent files are (default: this repository's agents/agent)")
     args = parser.parse_args(argv)
+    if getattr(args, "handler", None) is not None:
+        return args.handler(args)
     if args.verb == "pools":
         if (args.horizon is not None and args.horizon <= 0) or args.remaining_hours < 0:
             parser.error("--horizon must be above 0 and --remaining-hours at least 0")
