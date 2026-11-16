@@ -1,0 +1,92 @@
+# Fixture only, not Dan's configuration. Source [ap:TN1X4N], 2026-11-16.
+# The authors block is copied into five ladders and roles come from
+# [ap:1J8RYL] rev 1 §6.2.1. All other parsed draft data is unchanged.
+# Note SHA-256: 25f33a3d042785c184b056129b0da793216ad83c587cecd934300e17c13bbaf1.
+seat_ladders:
+  conductor:
+    preferred: [opus55-xhigh, opus55-max]
+    acceptable: [sol61-xhigh, sol61-fast-xhigh]
+    last_resort: [ds41go-flash]
+  implementers:
+    preferred: [sol61-max, sol61-fast-max, sol61-xhigh, sol61-fast-xhigh]
+    acceptable: [sol61-high, sol61-fast-high, opus55-xhigh, kimi31-max, glm53sub-max, glm53-openrouter-prime]
+    last_resort: [grok47sub-high, ds41go-flash]
+  prompt_authors:
+    preferred: [opus55-max, opus55-xhigh]
+    acceptable: []
+    last_resort: [fable52-max, fable52-xhigh]
+  consolidators:
+    preferred: [opus55-max, opus55-xhigh]
+    acceptable: []
+    last_resort: [fable52-max, fable52-xhigh]
+  spec_authors:
+    preferred: [opus55-max, opus55-xhigh]
+    acceptable: []
+    last_resort: [fable52-max, fable52-xhigh]
+  planners:
+    preferred: [opus55-max, opus55-xhigh]
+    acceptable: []
+    last_resort: [fable52-max, fable52-xhigh]
+  prose_writers:
+    preferred: [opus55-max, opus55-xhigh]
+    acceptable: []
+    last_resort: [fable52-max, fable52-xhigh]
+  findings:
+    preferred: [sol61-max, sol61-fast-max, astra-max]
+    acceptable: [sol61-xhigh, sol61-fast-xhigh, astra-xhigh, opus55-max]
+    last_resort: [fable52-max, fable52-xhigh, kimi31-max, glm53sub-max]
+  deciding:
+    preferred: [opus55-max]
+    acceptable: [opus55-xhigh]
+    last_resort: [fable52-max, fable52-xhigh]
+  support:
+    preferred: [sol61-xhigh, sol61-fast-xhigh, ds41go-flash]
+    acceptable: [opus55-xhigh, glm53sub-flash-high]
+    last_resort: [grok47sub-high, haiku55-high]
+  helpers:
+    preferred: [ds41go-flash]
+    acceptable: [glm53sub-flash-high, haiku55-high]
+    last_resort: [luna6-high, sol61-low]
+    company_facing:
+      preferred: [haiku55-high]
+      acceptable: [sol61-medium]
+roles:
+  Conductor: conductor
+  implementer: implementers
+  quick worker: implementers
+  repair leg: implementers
+  spike: implementers
+  prompt author: prompt_authors
+  consolidator: consolidators
+  spec author: spec_authors
+  RECON: spec_authors
+  pre-pass / base: spec_authors
+  pre-pass fork: spec_authors
+  planner: planners
+  sidecar: planners
+  prose worker: prose_writers
+  findings auditor: findings
+  whole-wave finder: findings
+  adjudicator: deciding
+  focused auditor: deciding
+  consolidation auditor: deciding
+  strictness pass: deciding
+  single auditor: deciding
+  test analyst: support
+  navigator: support
+  helper: helpers
+audit_levels:
+  preferred: thorough
+  acceptable: standard
+  last_resort: light
+  add_on: final
+rules:
+  company_facing: no model made in China
+  deciding_roles: Claude, unless a ladder lists another model
+  maker_and_adjudicator: different families
+  implementers: Grok never above GLM
+  cash_routes: [ds41-flash, glm53-openrouter-prime]
+pools:
+  claude_reserve_points_a_day: 10
+  openrouter_dollars_a_day: 20
+  wallets: off

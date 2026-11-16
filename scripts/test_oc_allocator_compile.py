@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 import oc_allocator_compile as compile
 
@@ -205,3 +206,25 @@ def test_main_and_fast_imports(statements, agents, tmp_path, capsys, monkeypatch
         cwd=Path(compile.__file__).parent, capture_output=True, text=True, check=True,
     )
     assert str(Path(compile.__file__).resolve()) == probe.stdout.strip()
+
+
+def test_real_draft_fixture_and_each_author_ladder(statements):
+    path = Path(__file__).parent / "fixtures/allocator/compile/draft-ladders.yaml"
+    block = yaml.safe_load(path.read_text(encoding="utf-8"))
+    statements["ladders"]["block"] = block
+    statements["programs"]["[ap:P]"]["policy"]["care"] = "open"
+    result = compile.compile_programs(statements, {}, str(compile.AGENTS_DIR))
+    assert result["unresolved"] == []
+    p = result["programs"][0]
+    authors = ["prompt_authors", "consolidators", "spec_authors", "planners", "prose_writers"]
+    for name in authors:
+        assert [r["seat"] for r in p["ladders"][name]["seats"]] == [
+            "claude-opus-5-5@max", "claude-opus-5-5@xhigh", "claude-fable-5-2@max", "claude-fable-5-2@xhigh",
+        ]
+    block["rules"]["deciding_ladders"] = ["deciding"]
+    assert compile.compile_programs(statements, {}, str(compile.AGENTS_DIR))["programs"][0]["rules"]["deciding_ladders"] == ["deciding"]
+    assert all(row["family"] not in compile.RULES["no_chinese"]
+               for ladder in compile.compile_programs(
+                   {**statements, "programs": {"[ap:P]": {**statements["programs"]["[ap:P]"], "company_facing": True}}},
+                   {}, str(compile.AGENTS_DIR))["programs"][0]["ladders"].values()
+               for row in ladder["seats"])
