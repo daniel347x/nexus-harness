@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ def atomic_json(path, value):
 def initial_state():
     return {"schema": "allocator-state/1", "mode": "dry_run", "acting_on": [],
             "frozen": False, "programs": {}, "pools": {}, "last_allocation": None,
-            "last_moment": {}}
+            "last_moment": {}, "chatgpt_edge_anchor": None}
 
 
 class LookLock:
@@ -476,9 +477,9 @@ def landing(w, now):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies measured pauses and one-step throttle rules; Start counts two looks whose shared landing range is below 90 percent and watch only blocks starts or increases.,
+#   comment=Applies measured pauses and one-step throttle rules and exposes hard-cap accounts for login decisions; Start uses the shared percent landing range and watch only blocks starts or increases.,
 # ]
-def apply_rules(problem, state):
+def apply_rules(problem, state, *, hard_accounts=None):
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     for w in windows:
@@ -586,11 +587,19 @@ def apply_rules(problem, state):
         saved["rule"] = rule
         p["rule"], p["credit_hours"] = copy.deepcopy(rule), copy.deepcopy(credit)
         p["current"]["lines"] = lines
+    if hard_accounts is not None:
+        hard_accounts.update(hard)
     return problem
 
 
 def price_cell(p, seat, ladder):
     return p.get("prices", {}).get(f"{seat['seat']}|{ladder}", {})
+
+
+def login_expiry(windows, account):
+    return min((w["resets_at"] for w in windows if w["account"] == account and dated(w)
+                and number(w.get("used")) and number(w.get("limit")) and w["used"] < w["limit"]),
+               default=math.inf)
 
 
 def routes_for(p, ladder, windows, block=None):
@@ -602,9 +611,7 @@ def routes_for(p, ladder, windows, block=None):
                         (route["pool"] in {w["pool"], w["account"]} if route.get("pool") else w["id"] in cells)]
             accounts = sorted({w["account"] for w in matching}) or [route.get("pool")]
             for account in accounts:
-                expiry = min((w["resets_at"] for w in matching if w["account"] == account and
-                              dated(w) and number(w.get("used")) and
-                              number(w.get("limit")) and w["used"] < w["limit"]), default=math.inf)
+                expiry = login_expiry(matching, account)
                 rows.append({**seat, "agent": route["agent"], "account": account,
                              "pool": route.get("pool"), "_order": order, "_expiry": expiry})
     return sorted(rows, key=lambda s: (-s["q"], s["_expiry"],
@@ -845,7 +852,13 @@ def removal_only_choices(p, removed):
     return p
 
 
-def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
+# @beacon[
+#   id=oc-allocator-loop@fill_program,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Fits one program transactionally across native rooms; exposes fresh positive-work logins and summarizes their earliest expiry rather than the last role visited.,
+# ]
+def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
     removed = forbidden_assignments(p, p["current"])
@@ -886,7 +899,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
     first_failure, patience_wait = None, None
     for level in levels:
         trial = copy.deepcopy(room)
-        selected, logins, families = {}, {}, set()
+        selected, logins, login_order, families = {}, {}, {}, set()
         hours = (problem["periods"][0]["end"] - now) / 3600
         if number(p.get("backlog_line_hours")):
             hours = min(hours, p["backlog_line_hours"] / max(1, row["lines"]))
@@ -951,9 +964,11 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
                 selections.append(clean_seat(chosen, lines=1) if ladder == "implementers" else clean_seat(chosen))
                 if ladder == "implementers":
                     families.add(seat_family(chosen["seat"]))
-                if chosen.get("account") and ":" in chosen["account"]:
+                if need > 0 and chosen.get("account") and ":" in chosen["account"]:
                     pool, login = chosen["account"].split(":", 1)
-                    logins[pool] = login
+                    order = (chosen["_expiry"], login)
+                    if pool not in login_order or order < login_order[pool]:
+                        login_order[pool], logins[pool] = order, login
             if not good:
                 break
             if override_role:
@@ -971,6 +986,8 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
                 selected[ladder] = selections[0]
         if good:
             room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
+            if fresh_logins is not None:
+                fresh_logins[p["key"]] = copy.deepcopy(logins)
             row.update(seats=selected, role_seats=role_selected, logins=logins, audit_level=level["level"],
                        state="starting" if p["state"] == "queued" else "running",
                        why=rule.get("why") or
@@ -1009,7 +1026,8 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
                 less = copy.deepcopy(p)
                 less["rule"]["lines"] = lines
                 trial = copy.deepcopy(room)
-                smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True)
+                smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True,
+                                       fresh_logins=fresh_logins)
                 if smaller["state"] == "running" and smaller["lines"]:
                     room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
                     return smaller
@@ -1044,14 +1062,15 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fills by queue tier expiry speed and native limits; start-less entries yield their pool slot with one needs-you line and Extras uses the shared percent landing range.,
+#   comment=Fills by queue tier expiry speed and native limits; fresh logins exclude retained or start-less work and Extras uses the shared percent landing range without forecast pauses.,
 # ]
-def greedy_fill(problem):
+def greedy_fill(problem, *, fresh_logins=None):
     room = FillRoom(problem)
+    fresh = {}
     rows, needs, started = [], [], set()
     for p in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
         before = copy.deepcopy(room)
-        row = fill_program(problem, p, room)
+        row = fill_program(problem, p, room, fresh_logins=fresh)
         if row["state"] == "starting":
             used = {w["account"] for w in problem["windows"] if (p["key"], w["id"]) in room.own}
             used.update(f"{pool}:{login}" for pool, login in row["logins"].items())
@@ -1060,9 +1079,12 @@ def greedy_fill(problem):
                 row.update(state="waiting", lines=0, seats={}, role_seats={}, logins={}, why=why)
                 needs.append(why)
                 room = before
+                fresh.pop(p["key"], None)
+                fresh.pop(p["key"], None)
             elif used & started:
                 row.update(state="waiting", lines=0, seats={}, why="one start per pool has already been offered this look")
                 room = before
+                fresh.pop(p["key"], None)
             else:
                 started.update(used)
         rows.append(row)
@@ -1112,7 +1134,8 @@ def greedy_fill(problem):
                 if other["key"] != p["key"] and other["lines"]:
                     other_program = next(item for item in problem["programs"] if item["key"] == other["key"])
                     reserve_current(trial, other_program, other)
-            candidate = fill_program(problem, more, trial, extra={account})
+            candidate_fresh = {}
+            candidate = fill_program(problem, more, trial, extra={account}, fresh_logins=candidate_fresh)
             before_cost = cost_profile(p, row, problem["windows"])
             after_cost = cost_profile(p, candidate, problem["windows"])
             uses_room = any(w["account"] == account and
@@ -1123,6 +1146,7 @@ def greedy_fill(problem):
                 candidate["why"] = "Extras: nothing queued can use the unfilled room; its bucket is a ceiling, not a reservation"
                 rows[rows.index(row)] = candidate
                 room = trial
+                fresh[p["key"]] = candidate_fresh.get(p["key"], {})
                 raised.add(p["key"])
                 break
         amount = sum(max(0, problem["language"]["defaults"]["aim"] * w["limit"] - (w["used"] or 0))
@@ -1143,6 +1167,8 @@ def greedy_fill(problem):
                        "next_reset": w["resets_at"], "state": "free" if projected is not None and
                        projected[1] < problem["language"]["defaults"]["unfilled"] * 100 else "on line",
                       "binding": w["id"], "basis": w.get("basis"), "expiring": None})
+    if fresh_logins is not None:
+        fresh_logins.update(fresh)
     return {"schema": "seat-allocation/2", "look": problem["now"], "mode": "dry_run", "decider": "greedy",
             "inputs_sha256": digest(problem),
             "headline": summary_headline(rows, needs),
@@ -1407,10 +1433,17 @@ def started_root(action):
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers intentions roots undo history and stability baselines from the write-ahead journal without executing or resending any command.,
+#   comment=Recovers program intentions and login edge anchors from the journal without executing anything; login switches and Manager notices never become program state.,
 # ]
 def reconcile_actions(state, actions):
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
+        if action["kind"] not in {"steer", "start"}:
+            if (state["mode"] == "acting" and not state.get("frozen") and
+                    action["kind"] == "login_switch" and action["at"] >
+                    max(state.get("last_look_at", 0), state.get("chatgpt_edge_reset_at", 0))
+                    and number(action.get("edge_anchor"))):
+                state["chatgpt_edge_anchor"] = action["edge_anchor"]
+            continue
         p = state["programs"].setdefault(action["key"], {})
         if action["kind"] == "steer" and action["at"] >= p.get("last_steer_at", 0):
             if p.get("lines") != action["after"].get("lines"):
@@ -1435,7 +1468,7 @@ def reconcile_actions(state, actions):
 #   id=oc-allocator-loop@record_action,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Durably records one intent before the sole launcher call and preserves its exact result and steer receipt afterward; it never retries.,
+#   comment=Writes program actions login switches and Manager notices before their sole launcher call; preserves exact results and parses steer or Manager receipts without retrying.,
 # ]
 def record_action(record, path, action, *, execute):
     """Persist intent before the only possible send; persist the result after."""
@@ -1448,7 +1481,7 @@ def record_action(record, path, action, *, execute):
     except Exception as exc:
         result = {"exit_code": None, "stdout": "", "stderr": "", "error": str(exc)}
     action["result"] = result
-    if action["kind"] == "steer":
+    if action["kind"] in {"steer", "login_notice"}:
         try:
             action["receipt"] = importlib.import_module("allocator_actuation")._steer_receipt(result, True)
         except (ImportError, KeyError):
@@ -1457,16 +1490,285 @@ def record_action(record, path, action, *, execute):
     return action
 
 
+# @beacon[
+#   id=oc-allocator-loop@planned_logins,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Chooses one login per switchable pool from fresh positive-work fill choices only using the same dated-window expiry and label tie as route ordering; history is not a new plan.,
+# ]
+def planned_logins(fresh_logins, windows):
+    result = {}
+    for pool in ("claude", "chatgpt"):
+        labels = {row[pool] for row in fresh_logins.values() if row.get(pool) is not None}
+        if labels:
+            result[pool] = min(labels, key=lambda label: (login_expiry(windows, f"{pool}:{label}"), label))
+    return result
+
+
+# @beacon[
+#   id=oc-allocator-loop@chatgpt_period_edge,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Anchors ChatGPT edges at the first acting look using the compiled period grid; detects crossed fixed edges and either account's reset from both readings without drifting.,
+# ]
+def chatgpt_period_edge(problem, state, last):
+    now = problem["now"]
+    acting = state["mode"] == "acting" and not state.get("frozen") and bool(state.get("acting_on"))
+    if not acting:
+        state["chatgpt_edge_anchor"] = None
+        state["chatgpt_edge_reset_at"] = now
+        return False
+    anchor = state.get("chatgpt_edge_anchor")
+    if not number(anchor):
+        state["chatgpt_edge_anchor"] = now
+        return True
+    previous = state.get("last_look_at", anchor)
+    step = problem["language"]["defaults"]["period_grid_hours"][0] * 3600
+    if math.floor((now - anchor) / step) > math.floor((previous - anchor) / step):
+        return True
+    windows = problem["windows"] + last.get("problem", {}).get("windows", [])
+    return any(w.get("pool") == "chatgpt" and dated(w) and previous < w["resets_at"] <= now
+               for w in windows)
+
+
+def login_arguments(pool, label):
+    args = [f"{pool}_accounts", "use", label, "--json"]
+    if pool == "chatgpt":
+        # Two proofs, each with two catalog passes and cleanup, plus activation
+        # and inventory: 2 * (2 * 10 + 60 + 5) + 30 + 35 = 235 s.
+        # Lock contention remains bounded by the existing 300 s outer runner.
+        args += ["--timeout", "10", "--probe-timeout", "60"]
+    return args
+
+
+def login_detail(text, payload=None, *, limit=750):
+    """Public words only; raw command output stays verbatim in the action log."""
+    secrets = set()
+    def visit(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if isinstance(child, str) and ("credential" in key.casefold() or key.casefold() == "id"):
+                    secrets.add(child)
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(payload)
+    text = str(text)
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[email omitted]", text)
+    text = re.sub(r"\b(?:cred(?:ential)?[_-])[A-Za-z0-9_-]+", "[credential omitted]", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b",
+                  "[credential omitted]", text)
+    text = re.sub(r"(?<![\w/])(?:[A-Za-z]:[\\/]|~?/|\\\\)[^\s;,]+", "[path omitted]", text)
+    return " ".join(text.split())[:limit]
+
+
+# @beacon[
+#   id=oc-allocator-loop@login_outcome,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Classifies each account command from its exit and one JSON document only; timeouts malformed replies and unverified rollback remain uncertain and public details omit private identifiers.,
+# ]
+def login_outcome(pool, result, *, target=None):
+    detail = result.get("error") or result.get("stderr") or "the command did not report a confirmed outcome"
+    if result.get("timed_out"):
+        return {"status": "uncertain", "detail": login_detail(detail)}
+    try:
+        data = json.loads(result.get("stdout", ""),
+                          parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    except (ValueError, TypeError):
+        return {"status": "uncertain", "detail": "command output was not one JSON document; see the action log"}
+    if not isinstance(data, dict):
+        return {"status": "uncertain", "detail": "command output was not a JSON object; see the action log"}
+    raw_detail = data.get("error") if pool == "claude" else data.get("detail")
+    detail = login_detail(raw_detail or detail, data)
+    code = result.get("exit_code")
+    status = "uncertain"
+    if data.get("phase") == "uncertain":
+        return {"status": status, "detail": detail or "the command reported an uncertain outcome"}
+    account = data.get("account")
+    reported = account.get("label") if pool == "claude" and isinstance(account, dict) else (
+        data.get("label") if pool == "chatgpt" else None)
+    if target is not None and reported is not None and reported != target:
+        return {"status": status, "detail": "the command reported a different login; see the action log"}
+    if pool == "claude" and data.get("action") == "default_only":
+        if (code == 0 and isinstance(data.get("changed"), bool) and data.get("restarted") is False
+                and isinstance(data.get("account"), dict) and data["account"].get("label") is not None):
+            status = "switched" if data["changed"] else "already selected"
+            detail = "new work only; running sessions stay on their login"
+        elif code == 1 and isinstance(data.get("error"), str):
+            status = "refused"
+    elif pool == "chatgpt":
+        phase = data.get("phase")
+        if (code == 0 and data.get("ok") is True and phase == "confirmed"
+                and isinstance(data.get("attempted"), bool)):
+            status = "switched" if data["attempted"] else "already selected"
+        elif code == 1 and data.get("ok") is False:
+            if phase == "uncertain" or data.get("restored") is False:
+                status = "uncertain"
+            elif phase in {"failed", "conflict"} and data.get("attempted") is False:
+                status = "refused"
+            elif phase == "changed" or data.get("restored") is True or phase is None:
+                status = "failed"
+    return {"status": status, "detail": detail or "see the command's result in the action log"}
+
+
+def login_line(action, outcome=None):
+    pool, selected, target = action["pool"], action["selected"], action["target"]
+    subject = "new Claude work" if pool == "claude" else "ChatGPT"
+    command = shlex.join(["bash", "scripts/oc.sh", *login_arguments(pool, target)])
+    if action["decision_kind"] == "recommendation":
+        what = f"Would switch {subject} {selected} → {target}: {action['mode'].replace('_', ' ')}, nothing run"
+        end = ("; the allocator would do it at its first acting look; the Manager is approved to carry it out "
+               f"on Dan's behalf: {command}")
+    else:
+        outcome = outcome or login_outcome(pool, action.get("result", {}), target=target)
+        status = outcome["status"]
+        words = status if status in {"switched", "already selected"} else (
+            "outcome unknown: " + outcome["detail"] if status == "uncertain" else
+            status + ": " + outcome["detail"])
+        heading = "New Claude work" if pool == "claude" else "ChatGPT"
+        what = f"{heading} {selected} → {target}: {words}"
+        end = "" if status in {"switched", "already selected"} else f"; the Manager may run: {command}"
+    at = datetime.fromtimestamp(action["at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return login_detail(f"{what}; why: {action['why']}{end}; look {at}.", limit=1400)
+
+
+def login_notice_problem(record, notice):
+    receipt = notice.get("receipt", {})
+    if receipt.get("delivery_state") not in {"delivered", "acknowledged", "pending", "queued", "accepted"}:
+        result = notice.get("result", {})
+        detail = login_detail(result.get("error") or result.get("stderr") or result.get("stdout")
+                              or receipt.get("error") or "no confirmed Manager receipt")
+        line = f"{notice['pool']} Manager notice was not confirmed: {detail}; never resent"
+        if line not in record["allocation"]["needs_you"]:
+            record["allocation"]["needs_you"].append(line)
+
+
+# @beacon[
+#   id=oc-allocator-loop@login_notice,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Journals one labelled Manager line per login decision and preserves its delivery receipt; crash recovery completes a missing notice but never resends a notice already attempted.,
+# ]
+def login_notice(record, path, action, known_ids, history=()):
+    ident = "notice:" + action["id"]
+    if ident in known_ids:
+        previous = next((a for a in history if a["id"] == ident), None)
+        if previous is not None:
+            login_notice_problem(record, previous)
+        return
+    line = login_line(action)
+    notice = {**{key: action[key] for key in
+                 ("pool", "selected", "target", "decision_kind", "mode", "why")},
+              "id": ident, "kind": "login_notice", "key": "manager:login:" + action["pool"],
+              "words": "Manager login notice", "at": record["look"], "text": line, "summary": line,
+              "arguments": ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"],
+              "attempted": True}
+    record_action(record, path, notice, execute=True)
+    known_ids.add(ident)
+    login_notice_problem(record, notice)
+
+
+# @beacon[
+#   id=oc-allocator-loop@perform_login_switches,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Acts once per fresh login decision before program launches or recommends in dry run and frozen; journals each switch and Manager line first and never retries pauses or changes program lines on failure.,
+# ]
+def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
+    allocation, now = record["allocation"], problem["now"]
+    acting = state["mode"] == "acting" and not state.get("frozen") and bool(state.get("acting_on"))
+    edge = chatgpt_period_edge(problem, state, last)
+    record["chatgpt_edge_anchor"] = state.get("chatgpt_edge_anchor")
+    known = {action["id"] for action in history}
+    # A crash can leave a written switch without its Manager notice. Complete
+    # only that notice, never the switch, even if the live selection has moved.
+    for action in history:
+        if action["kind"] == "login_switch":
+            if ("notice:" + action["id"] not in known and
+                    login_outcome(action["pool"], action.get("result", {}), target=action["target"])["status"]
+                    not in {"switched", "already selected"}):
+                record["allocation"]["needs_you"].append(login_line(action))
+            login_notice(record, path, action, known, history)
+    choices = planned_logins(fresh_logins, problem["windows"])
+    for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
+        if pool not in choices:
+            allocation["notes"].append(
+                f"{pool}: no fresh positive-work login choice this look; a retained allocation is not a switch plan")
+            continue
+        selected, target = running.get(field), choices[pool]
+        if selected is None:
+            allocation["notes"].append(f"{pool}: selected login is unreadable; no switch decided and nothing paused")
+            continue
+        if selected == target:
+            continue
+        capped = f"chatgpt:{selected}" in hard
+        if pool == "chatgpt" and acting and not (edge or capped):
+            allocation["notes"].append(
+                f"ChatGPT {selected} → {target}: waits for a period edge or the active account's hard cap; no switch this look")
+            continue
+        kind = "switch" if acting else "recommendation"
+        ident = digest({"pool": pool, "selected": selected, "target": target, "decision": kind})
+        why = (f"{selected} reached its hard cap" if pool == "chatgpt" and capped else
+               "a period edge" if pool == "chatgpt" else f"{target}'s room resets first")
+        action = {"id": ident, "kind": "login_switch", "key": f"login:{pool}", "pool": pool,
+                  "words": "new Claude work" if pool == "claude" else "ChatGPT",
+                  "selected": selected, "target": target, "decision_kind": kind,
+                  "mode": allocation["mode"] if acting else "frozen" if state.get("frozen") else "dry_run",
+                  "why": why, "at": now, "text": "",
+                  "edge_anchor": state.get("chatgpt_edge_anchor"),
+                  "arguments": login_arguments(pool, target), "attempted": True}
+        if acting:
+            previous = next((a for a in history if a["id"] == ident), None)
+            if previous is None:
+                record_action(record, path, action, execute=True)
+                known.add(ident)
+                if crash:
+                    crash("after_login_switch")
+            else:
+                action = previous
+            outcome = login_outcome(pool, action.get("result", {}), target=target)
+            action["outcome"] = outcome
+            line = login_line(action, outcome)
+            allocation["notes"].append(line)
+            if outcome["status"] not in {"switched", "already selected"}:
+                allocation["needs_you"].append(line)
+        else:
+            allocation["notes"].append(login_line(action))
+        login_notice(record, path, action, known, history)
+
+
+# @beacon[
+#   id=oc-allocator-loop@plain_paragraph,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Explains program proposals and login outcomes in one paragraph; distinguishes confirmed Manager recommendations from a dry run that sent nothing and never claims a login switch in frozen mode.,
+# ]
 def plain_paragraph(allocation, actions, state):
     steers = [a for a in actions if a["kind"] == "steer"]
     starts = [a for a in actions if a["kind"] == "start" and not a.get("dry_run")]
-    dry = state["mode"] == "dry_run" or state.get("frozen")
-    lead = "This is a dry run: nothing was sent or launched." if dry else (
+    dry = state["mode"] == "dry_run" or state.get("frozen") or not state.get("acting_on")
+    recommended = [a for a in actions if a["kind"] == "login_notice" and
+                   a.get("decision_kind") == "recommendation" and
+                   a.get("receipt", {}).get("delivery_state") in
+                   {"delivered", "acknowledged", "pending", "queued", "accepted"}]
+    recommendations = "one login recommendation" if len(recommended) == 1 else f"{len(recommended)} login recommendations"
+    lead = (f"Only {recommendations} went to the Manager; "
+            "no login was switched and no program was launched." if dry and recommended else
+            "This is a dry run: nothing was sent or launched.") if dry else (
         "Only the programs you named may act; every other proposal stays a dry run.")
     plans = [f"{a['words']}: {a.get('why', 'its queue turn fits the room')}" for a in steers + starts]
+    login_lines = [line for line in allocation["notes"] if
+                   line.startswith(("Would switch ", "New Claude work ", "ChatGPT "))]
     return lead + (" I would change " + "; ".join(plans) + "." if dry and plans else
                    " The proposed changes are " + "; ".join(plans) + "." if plans else
-                   " I would keep the current work as it is; no new change fits this look.")
+                   "" if login_lines else " I would keep the current work as it is; no new change fits this look.") + (
+                   " " + " ".join(login_lines) if login_lines else "")
 
 
 def fallback_render(allocation, state, programs):
@@ -1495,7 +1797,13 @@ def fallback_render(allocation, state, programs):
     return "\n".join(lines) + "\n"
 
 
-def decide(problem, last):
+# @beacon[
+#   id=oc-allocator-loop@decide,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Uses the solver or the last allocation with a fresh greedy fill; exposes positive-work login choices separately so a historical fallback cannot drive a switch.,
+# ]
+def decide(problem, last, *, fresh_logins=None):
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -1505,8 +1813,12 @@ def decide(problem, last):
     else:
         answer = module.solve(problem, time_limit=problem["language"]["defaults"]["solve_seconds"])
     if answer.get("schema") == "seat-allocation/2":
+        if fresh_logins is not None:
+            fresh_logins.update({r["key"]: copy.deepcopy(r.get("logins") or {})
+                                 for r in answer["programs"] if r.get("lines", 0) > 0 and
+                                 r["state"] in {"running", "starting"}})
         return answer
-    allocation = greedy_fill(problem)
+    allocation = greedy_fill(problem, fresh_logins=fresh_logins)
     old = {r["key"]: r for r in (last or {}).get("programs", [])}
     covered = False
     for index, row in enumerate(allocation["programs"]):
@@ -1649,10 +1961,15 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The locked look debits unseen priced calls once to credit and caps then journals actions before the sole sender and atomically saves the bounded cursor with state last; recovery never resends.,
+#   comment=Debits unseen priced calls once and journals fresh login switches or Manager recommendations before program actions; saves the bounded spend cursor and state last without resending after a crash.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Commit spend ids with their credit and cap debits; crash is a test-only fault hook."""
+    """Commit spend ids with their credit and cap debits, and state last.
+
+    Login actions precede program launches and never mutate program state.
+    Fresh positive-work choices are separate from historical fallback. Steers
+    and Manager notices speak as Seat allocator; crash is a test-only hook.
+    """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     for p in programs["programs"]:
         if not p.get("program"):
@@ -1676,9 +1993,11 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             if number(value):
                 saved.setdefault("cap_spend", {})[wid] = saved.setdefault("cap_spend", {}).get(wid, 0) + value
     problem = build_problem(windows, programs, prices, state, now)
-    apply_rules(problem, state)
+    hard_accounts = set()
+    apply_rules(problem, state, hard_accounts=hard_accounts)
     last = latest_record(directory, state)
-    allocation = decide(problem, last.get("allocation"))
+    fresh_logins = {}
+    allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins)
     allocation["mode"] = "frozen" if state.get("frozen") else state["mode"]
     allocation["notes"].extend(prices.get("notes", []))
     allocation["notes"].extend(f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", []))
@@ -1699,7 +2018,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     record = {"look": now, "allocation": allocation, "actions": [], "paragraph": "",
               "problem": problem, "context": context, "evaluator_context": context, "programs": programs,
               "statements": copy.deepcopy(prices.get("statements")),
-              "inputs": prices.get("input_basis", {})}
+              "inputs": prices.get("input_basis", {}), "fresh_logins": fresh_logins}
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
     relative = Path("looks") / (stamp + ".json")
     path = Path(directory) / relative
@@ -1716,6 +2035,10 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
         keep_stable(row, p, cfg, now)
+    perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
+                          hard_accounts, crash=crash)
+    for row in allocation["programs"]:
+        p = next(p for p in problem["programs"] if p["key"] == row["key"])
         saved = state["programs"][p["key"]]
         if row["state"] == "starting" and p.get("start"):
             arguments = list(p["start"])
@@ -2072,16 +2395,20 @@ def timer(action):
 #   id=oc-allocator-loop@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies act freeze go and six-hour undo under the state lock without confirmation; undo uses the same journal and --allocator steer voice as a look.,
+#   comment=Applies act freeze go and six-hour undo under the state lock; freeze clears the ChatGPT edge anchor while login recommendations remain permitted and undo keeps the allocator voice.,
 # ]
 def main(argv=None):
-    """Mode commands and journaled undo; every undo steer speaks as Seat allocator."""
+    """Mode commands and journaled undo; freeze leaves only login recommendations.
+
+    Clearing the ChatGPT anchor makes the next acting look a first period edge,
+    even if freeze and go occur between timer looks.
+    """
     parser = argparse.ArgumentParser(prog="oc.sh allocator")
     verbs = parser.add_subparsers(dest="verb", required=True)
     act = verbs.add_parser("act", help="act on these queue roots or words, or all")
     act.add_argument("programs", nargs="*")
     act.add_argument("--all", action="store_true")
-    verbs.add_parser("freeze", help="keep looking but act on nothing")
+    verbs.add_parser("freeze", help="keep looking; only login recommendations may go to the Manager")
     verbs.add_parser("go", help="return to the mode before freeze")
     undo = verbs.add_parser("undo", help="restore the previous allocation and pin it six hours")
     undo.add_argument("program")
@@ -2102,7 +2429,10 @@ def main(argv=None):
                 text = "acting on all" if args.all else "acting on " + ", ".join(args.programs)
             elif args.verb == "freeze":
                 state["frozen"] = True
-                text = "frozen; looks continue and nothing acts"
+                state["chatgpt_edge_anchor"] = None
+                # Do not recover a pre-freeze crashed look's old anchor.
+                state["chatgpt_edge_reset_at"] = time.time()
+                text = "frozen; looks continue; only login recommendations may go to the Manager"
             elif args.verb == "go":
                 state["frozen"] = False
                 text = ("dry run" if state["mode"] == "dry_run" else "acting on all" if

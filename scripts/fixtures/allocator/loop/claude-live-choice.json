@@ -1,0 +1,22 @@
+{
+  "basis": "Exact positive Claude role costs, window readings and bucket inputs extracted from the immutable 2026-11-16T21-06-56.111827Z.problem.json sidecar; other roles and pools are omitted.",
+  "now": 1794863216.1118271,
+  "period_end": 1794873600.0,
+  "lines": 2,
+  "windows": [
+    {"id": "claude:personal/weekly", "account": "claude:personal", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 21, "resets_at": 1795381200.248674, "seconds": 604800, "reserve_per_day": 4.789726494300538, "in_flight_p90": 0, "committed_p90": 0, "basis": "measured", "paced_room": [0.9078100589342779]},
+    {"id": "claude:third/weekly", "account": "claude:third", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 6, "resets_at": 1795330799.551919, "seconds": 604800, "reserve_per_day": 1.8233952591492546, "in_flight_p90": 0.6428, "committed_p90": 0.9270504607663288, "basis": "measured", "paced_room": [1.7573302691060877]},
+    {"id": "claude:work/weekly", "account": "claude:work", "pool": "claude", "kind": "weekly", "scope": "account", "unit": "points", "limit": 100, "used": 7, "resets_at": 1795449599.945905, "seconds": 604800, "reserve_per_day": 3.3868782465502063, "in_flight_p90": 0, "committed_p90": 0, "basis": "measured", "paced_room": [1.1512862949166545]}
+  ],
+  "credit_hours": {
+    "claude:personal/weekly": 2.4028964593013127,
+    "claude:third/weekly": 0.040940367142662984,
+    "claude:work/weekly": 2.357646853058308
+  },
+  "roles": [
+    {"ladder": "conductor", "role": "Conductor", "agent": "opus55-xhigh", "seat": "claude-opus-5-5@xhigh", "eta": 0, "overhead": 1, "costs": {"personal": [0.04606, 0.1005], "third": [0.1473, 0.3214], "work": [0.3268, 0.7129]}},
+    {"ladder": "prompt_authors", "role": "prompt author", "agent": "opus55-max", "seat": "claude-opus-5-5@max", "eta": 0.1733, "overhead": 0, "costs": {"personal": [1.168, 2.548], "third": [1.297, 2.83], "work": [1.89, 4.122]}},
+    {"ladder": "deciding", "role": "adjudicator", "agent": "opus55-max", "seat": "claude-opus-5-5@max", "eta": 0.1523, "overhead": 0, "costs": {"personal": [0.8967, 1.956], "third": [0.7743, 1.689], "work": [1.435, 3.131]}}
+  ],
+  "expected": "third"
+}
