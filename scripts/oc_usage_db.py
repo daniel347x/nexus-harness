@@ -4,7 +4,7 @@
     oc.sh usage_db build --since 48h
     oc.sh usage_db report --since 48h --program '[ap:ZN65YR]'
     oc.sh usage_db report --role implementer --model glm --hours-per-week 40
-    oc.sh usage_db pace [--aim 85]              # line, burn, projection and peak clock per window
+    oc.sh usage_db pace [--aim PERCENT]         # shared landing aim, burn, projection and peak clock per window
     oc.sh usage_db speed --since 14d                   # tokens a second by model and context band
     oc.sh usage_db speed --running                     # last-hour seats, flagged against their model's median
     oc.sh usage_db rates --since 14d --json
@@ -264,7 +264,7 @@ def timers(action):
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh usage_db build, one-time turns backfill, taxonomy read-row import, sample, report, pace, speed report, agent/seat/context-band rates (--json the solver list; --json --detail the whole report with seat hours, for allocator pools), phase stamp, SQL query, backup and timers surface; keeps the ledger outside git and exposes filters, per-window pacing, solver-ready rates and reusable budgeting statistics without model calls or runtime changes.,
+#   comment=The oc.sh usage_db build backfill taxonomy import sample report pace speed rates phases query backup and timers surface; pace defaults to the same data-owned landing aim as the allocator and rates retain their solver list and detailed seat-hour forms without model calls or runtime changes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -290,8 +290,10 @@ def main(argv=None):
                                  help="with --json: the whole usage-db-rates/1 report (rows with sessions and seat "
                                       "hours, the solver list, coverage), which oc.sh allocator pools reads")
         if name == "pace":
-            command.add_argument("--aim", type=float, default=85.0,
-                                 help="the percent of each allotment the window should land on (default 85)")
+            from usage_db_quota import PACE_AIM_DEFAULT
+            command.add_argument("--aim", type=float, default=PACE_AIM_DEFAULT,
+                                 help=f"the percent of each allotment the window should land on "
+                                      f"(default {PACE_AIM_DEFAULT:g})")
         if name == "phases":
             command.add_argument("--since", help="duration or inclusive ISO timestamp; omit to stamp every loaded call")
             command.add_argument("--until", help="exclusive ISO timestamp with timezone; default no upper bound")

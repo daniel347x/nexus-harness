@@ -7,6 +7,7 @@ in the repository resolves to a maker family in it, and a malformed file fails l
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,37 @@ def test_the_allocator_reads_its_policy_from_the_file():
     assert al.RULES == {name: frozenset(families) for name, families in data["rules"].items()}
     assert al.FAMILY_KEYS == tuple((row["family"], tuple(row["keys"])) for row in data["families"])
     assert al.STANDING_SEAT_CAPS == data["seat_caps"]
+
+
+def test_legacy_allocator_and_usage_defaults_follow_the_data_aim():
+    import usage_db_quota
+    data = providers.defaults()
+    assert al.DEFAULT_AIM == {"low": 0.80, "target": data["landing_aim"],
+                              "high": data["landing_aim"], "hard": data["hard_cap"]}
+    assert al._validate_aim({}) == al.DEFAULT_AIM
+    assert usage_db_quota.PACE_AIM_DEFAULT == 100 * data["landing_aim"]
+    assert usage_db_quota.attach_pace.__kwdefaults__["aim"] == 100 * data["landing_aim"]
+    assert usage_db_quota.pace_report.__defaults__[0] == 100 * data["landing_aim"]
+
+
+def test_legacy_defaults_follow_changed_provider_data_without_an_import_cycle():
+    code = f"""
+import json
+import sys
+sys.path.insert(0, {str(HERE)!r})
+import allocator_providers
+data = allocator_providers.load_provider_data()
+data["defaults"].update(landing_aim=0.91, hard_cap=0.99)
+allocator_providers.load_provider_data = lambda: data
+import oc_allocator
+import usage_db_quota
+assert oc_allocator._validate_aim({{}}) == {{"low": 0.80, "target": 0.91, "high": 0.91, "hard": 0.99}}
+assert usage_db_quota.PACE_AIM_DEFAULT == 91.0
+assert usage_db_quota.attach_pace.__kwdefaults__["aim"] == 91.0
+assert usage_db_quota.pace_report.__defaults__[0] == 91.0
+"""
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
 
 
 def test_the_usage_database_reads_the_same_peak_table():
@@ -98,7 +130,7 @@ def test_no_chinese_is_complete_over_the_makers_now_in_the_table():
 
 def test_defaults_and_conversions_carry_what_they_rest_on():
     assert providers.defaults() == {"claude_reserve_points_a_day": 10, "openrouter_dollars_a_day": 20,
-                                    "landing_aim": 0.95}
+                                    "landing_aim": 0.95, "hard_cap": 1.0}
     kimi = providers.conversion("kimi", "five_hour_to_monthly")
     assert kimi["value"] == 16.3 and kimi["basis"] == "estimate" and "[ap:Q5YBZZ]" in kimi["source"]
     fable = providers.conversion("claude", "fable_to_weekly")

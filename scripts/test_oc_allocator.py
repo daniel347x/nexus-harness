@@ -57,7 +57,7 @@ def _peak_hours(clock, start: datetime, hours: float) -> float:
 def check_caps(problem: dict, solution: dict, scenario: dict, tol: float = 1e-3) -> None:
     """Re-check one scenario against every cap and coupling with this file's own arithmetic (§5 'fits')."""
     now, H = _utc(problem["now"]), problem.get("horizon_hours", 24)
-    aim = {"low": 0.80, "target": 0.85, "high": 0.90, "hard": 0.95, **problem.get("aim", {})}
+    aim = {"low": 0.80, "target": 0.95, "high": 0.95, "hard": 1.0, **problem.get("aim", {})}
     rates = {(r["agent"], r["seat"]): r for r in problem["rates"]}
     groups: dict = {}
     for pool in problem["pools"]:
@@ -634,7 +634,7 @@ def meters(**changes) -> dict:
             _window("weekly", "weekly", "percent", 20, 100, NOW + 80 * H, _pace(0.5, 0.8)),
             _window("weekly:fable", "weekly", "percent", 5, 100, NOW + 80 * H, scope="model")],
             families=["anthropic/"], banked=changes.pop("banked", ())),
-        _account("claude:work", "claude", [_window("weekly", "weekly", "percent", 0, 100, NOW + 100 * H, _pace(0, 0.85))],
+        _account("claude:work", "claude", [_window("weekly", "weekly", "percent", 0, 100, NOW + 100 * H, _pace(0, 0.95))],
                  families=["anthropic/"]),
         _account("zai:main", "zai", [
             _window("5h", "rolling_5h", "credits", 2000, 28000, NOW + 3 * H),
@@ -867,8 +867,8 @@ def test_check_looks_on_a_dry_pool_an_off_allocation_launch_and_clock_events():
                     started=NOW - 600)
     stray = _session("ses_stray", "quick-ds41go-flash", "go", role="helper", program="[ap:PROG09]", started=NOW - 60,
                      model={"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "max"})
-    usage = meters(**{"claude:work": {"windows": [_window("weekly", "weekly", "percent", 96, 100, NOW + 100 * H,
-                                                          _pace(0, -0.1))]},
+    usage = meters(**{"claude:work": {"windows": [_window("weekly", "weekly", "percent", 100, 100, NOW + 100 * H,
+                                                          _pace(0, -0.05))]},
                       "zai_peak": {"now": False, "next_start": NOW + 1800, "next_end": NOW + 5 * H, "multiplier": 2},
                       "banked": [{"expires_at": NOW + 1200, "title": "One full reset", "usable_now": True}]})
     report = run_check(allocation, inputs(usage=usage, running=running(late, stray)))

@@ -29,7 +29,7 @@ Public entry points
     ``claude``), a ``subscription`` wrapper, or a list of readings. Returns the
     number of new ``quota_readings`` rows.
 
-``attach_pace(reading, db=None, aim=85.0, now=None) -> dict``
+``attach_pace(reading, db=None, aim=PACE_AIM_DEFAULT, now=None) -> dict``
     Attach pacing to one normalized reading in place: ``pace`` on every window
     (burn over the last 1, 6 and 24 hours, reset-aware; ``hours_left``;
     ``line_per_hour``, the pace that lands the window on the aim;
@@ -39,7 +39,7 @@ Public entry points
     days), plus the reading's ``peak`` clock. Everything is additive: None when
     the database is missing, and a reading never fails for lack of pace.
 
-``pace_report(db, aim=85.0, now=None) -> list[dict]``
+``pace_report(db, aim=PACE_AIM_DEFAULT, now=None) -> list[dict]``
     The same pace straight from the database for every window and balance that
     has readings — the ``oc.sh usage_db pace`` surface, no live reading.
 
@@ -101,6 +101,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from allocator_providers import load_provider_data
 from usage_db_prices import PEAK_CLOCKS, peak_clock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -1122,7 +1123,7 @@ def import_reading(db: Any, payload: Any, source: str, sampled_at: Any = None) -
 # when the database is missing, and a reading never fails for lack of pace.
 # =============================================================================
 
-PACE_AIM_DEFAULT = 85.0                 # the aim every pool is steered toward, percent of the allotment
+PACE_AIM_DEFAULT = 100.0 * load_provider_data()["defaults"]["landing_aim"]  # the shared aim, in percent
 PACE_ENV = "OC_USAGE_PACE"              # set to 0 to keep readings free of pace and peak fields
 PACE_SERIES_DAYS = 40                   # how far back a window's series is read
 BURN_LOOKBACKS = (("h1", 3600), ("h6", 21600), ("h24", 86400))
@@ -1351,7 +1352,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db@attach_pace,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attaches pace to every window and balance of one normalized reading (burn, line to the aim, projections, state; an estimate from own calls for a stale Grok meter) and the reading's peak clock, all additive and None when the usage database is missing or unreadable; never fails a reading.,
+#   comment=Attaches burn the line to the data-owned landing aim projections state and stale-meter estimates to every window and balance plus the peak clock; additive and None when the database is missing or unreadable and never fails a reading.,
 # ]
 def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
                 now: float | None = None) -> dict:
@@ -1359,7 +1360,8 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 
     ``pace`` is None per window when the database has no series for it, and the whole
     attachment is skipped quietly when the database is missing or ``OC_USAGE_PACE=0``.
-    ``db`` accepts a path or an open connection (tests pass their own).
+    ``db`` accepts a path or an open connection (tests pass their own). The default
+    aim is the provider data's landing aim, converted to percent.
     """
     now = time.time() if now is None else now
     reading["peak"] = peak_for_reading(reading, now)
@@ -1406,10 +1408,10 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One row per window and balance with readings in the usage database: identity, newest meter value and status, the current-period pace object (estimate included for a stale Grok meter) and the pool's peak clock; the oc.sh usage_db pace surface.,
+#   comment=Reads one row per window and balance with identity newest meter value status current-period pace and peak clock; the default line follows the data-owned landing aim and stale Grok estimates remain explicit on the oc.sh usage_db pace surface.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None) -> list[dict]:
-    """Every window's pace straight from the database, one row per window or balance, no live reading."""
+    """Every window's pace from the database, defaulting to the data-owned aim, with no live reading."""
     now = time.time() if now is None else now
     conn, owns = _connect(db)
     try:

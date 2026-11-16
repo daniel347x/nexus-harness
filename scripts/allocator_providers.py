@@ -2,7 +2,7 @@
 
 The seat allocator and the usage database read every provider-policy value from this one file — the maker families
 with the aliases that match their real model spellings, the company-facing no-Chinese rule, the standing seat caps,
-the peak-billing clocks and the models they double, the allocator's daily reserves and landing aim, and the usage
+the peak-billing clocks and the models they double, the allocator's daily reserves, landing aim and hard cap, and the usage
 conversions with what each is based on. None of those values is a constant in a script: change policy by changing
 the file, and every reader follows on its next run.
 
@@ -162,7 +162,7 @@ def load_provider_data(path: str | Path | None = None) -> dict:
 
 
 def defaults() -> dict:
-    """The allocator's default numbers (a day's Claude reserve points, OpenRouter dollars, the landing aim)."""
+    """The allocator's data-owned defaults: daily reserves, the landing aim and the hard cap."""
     return dict(load_provider_data()["defaults"])
 
 

@@ -42,6 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from allocator_providers import load_provider_data
 
+_PROVIDERS = load_provider_data()
+
 SCHEMA_IN = "seat-allocation-problem/1"
 SCHEMA_OUT = "seat-allocation-solution/1"
 SOLVER_VERSION = "1.0"
@@ -49,7 +51,8 @@ AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents" / "agent"
 DEFAULT_NODE_LIMIT = 2_000_000
 DEFAULT_TIME_LIMIT = 20.0
 DEFAULT_HORIZON = 24.0
-DEFAULT_AIM = {"low": 0.80, "target": 0.85, "high": 0.90, "hard": 0.95}
+DEFAULT_AIM = {"low": 0.80, "target": _PROVIDERS["defaults"]["landing_aim"],
+               "high": _PROVIDERS["defaults"]["landing_aim"], "hard": _PROVIDERS["defaults"]["hard_cap"]}
 COLD_BELOW = 0.70                     # page 1 §3: a pool projected under 70% is cold
 TERMS = ("progress", "pacing", "preference", "stability")
 DEFAULT_WEIGHTS = {"progress": 0.50, "pacing": 0.30, "preference": 0.15, "stability": 0.05}
@@ -59,7 +62,6 @@ SEAT_ORDER = ("conductor", "deciding", "exhaustive", "implementer", "recon", "co
               "test_analyst", "helper")
 # Provider policy is data: config/allocator-providers.json, read by allocator_providers. The rules, the maker
 # families and the standing seat caps are that file's; the names here are the aliases the rest of this module reads.
-_PROVIDERS = load_provider_data()
 RULES = {rule: frozenset(families) for rule, families in _PROVIDERS["rules"].items()}
 FAMILY_KEYS = tuple((row["family"], tuple(row["keys"])) for row in _PROVIDERS["families"])
 COUPLING_KINDS = ("max_seats", "different_family", "same_agent", "max_programs_running", "requires")

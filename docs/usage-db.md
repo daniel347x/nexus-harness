@@ -20,7 +20,7 @@ bash scripts/oc.sh usage_db speed --since 14d --running --json
 bash scripts/oc.sh usage_db rates --since 14d
 bash scripts/oc.sh usage_db rates --since 14d --json
 bash scripts/oc.sh usage_db pace
-bash scripts/oc.sh usage_db pace --json --aim 85
+bash scripts/oc.sh usage_db pace --json --aim 95
 bash scripts/oc.sh usage_db sample
 bash scripts/oc.sh usage_db sample --import-file /absolute/usage-receipt.json
 ```
@@ -305,9 +305,10 @@ context-band comparisons remain observational cohort effects, not causes.
 
 ## Pace: line, burn and projection per window
 
-`oc.sh usage_db pace [--aim 85] [--json]` prints one row per window and balance
+`oc.sh usage_db pace [--aim PERCENT] [--json]` prints one row per window and balance
 with readings: the meter's current percent, the pace that lands the window on the
-aim (85% of the allotment by default), the burn over the last 1, 6 and 24 hours,
+aim (95% of the allotment by default, from `defaults.landing_aim` in
+`config/allocator-providers.json`, shared with the allocator), the burn over the last 1, 6 and 24 hours,
 where each burn lands at the reset, and a state — `cold` (projection under 70),
 `on_line`, `hot` (projection over 95, or the one-hour burn above twice the line)
 or `dry` (at 95 or above). The burn is reset-aware: a reading that falls, a reset

@@ -158,7 +158,7 @@ doubles each call made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC o
 is applied. `provider_check` warns for every agent model without a price.
 
 The peak clocks, the models either peak doubles, and every other provider-policy value (the maker families and their
-real model spellings, the allocator's no-Chinese rule and standing seat caps, its daily reserves, landing aim and
+real model spellings, the allocator's no-Chinese rule and standing seat caps, its daily reserves, landing aim, hard cap and
 documented conversions) are data, in `config/allocator-providers.json` (schema `allocator-providers/1`), read by
 `scripts/allocator_providers.py`. Change policy there, never in the scripts; `scripts/test_allocator_providers.py`
 holds the shape.

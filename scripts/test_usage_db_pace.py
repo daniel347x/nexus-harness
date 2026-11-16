@@ -150,9 +150,9 @@ def test_a_whole_point_meter_reports_zero_over_a_quiet_hour():
 def test_line_lands_the_window_on_the_aim():
     segment = [(NOW - 24 * HOUR, 14.0, NOW + 84 * HOUR), (NOW, 18.0, NOW + 84 * HOUR)]
     pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 84 * HOUR,
-                                    percent_now=18.0, limit_value=100.0, aim=85.0)
+                                    percent_now=18.0, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
     assert pace["hours_left"] == 84.0
-    assert pace["line_per_hour"] == pytest.approx((85 - 18) / 84, abs=1e-3)
+    assert pace["line_per_hour"] == pytest.approx((95 - 18) / 84, abs=1e-3)
     assert pace["projected_percent_at_reset"]["h24"] == pytest.approx(18 + (4 / 24) * 84, abs=0.2)
     assert pace["state"] == "cold"
     assert pace["estimated"] is False
@@ -161,8 +161,8 @@ def test_line_lands_the_window_on_the_aim():
 def test_credit_windows_project_in_percent_from_credit_burn():
     segment = [(NOW - 24 * HOUR, 25.0, NOW + 60 * HOUR), (NOW, 25.0, NOW + 60 * HOUR)]
     pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 60 * HOUR,
-                                    percent_now=25.0, limit_value=140000.0, aim=85.0)
-    assert pace["line_per_hour"] == pytest.approx((0.85 * 140000 - 0.25 * 140000) / 60, abs=1.0)
+                                    percent_now=25.0, limit_value=140000.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace["line_per_hour"] == pytest.approx((0.95 * 140000 - 0.25 * 140000) / 60, abs=1.0)
     assert pace["projected_percent_at_reset"]["h24"] == 25.0
     assert pace["state"] == "cold"
 
@@ -173,20 +173,22 @@ def test_states_on_line_hot_and_dry():
                    (NOW - HOUR, percent - h1_rate, NOW + hours_left * HOUR),
                    (NOW, percent, NOW + hours_left * HOUR)]
         return quota._pace_from_segment(segment, now=NOW, resets_at=NOW + hours_left * HOUR,
-                                        percent_now=percent, limit_value=100.0, aim=85.0)
+                                        percent_now=percent, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
     assert pace_at(60.0, 0.5, 84.0)["state"] == "cold"          # flat trend projects low
     assert pace_at(80.0, 0.1, 84.0)["state"] == "on_line"       # the design's 86% example family
-    assert pace_at(80.0, 2.0, 10.0)["state"] == "hot"           # the one-hour burn doubles the line
-    assert pace_at(80.0, 0.2, 84.0)["state"] == "hot"           # its one-hour projection passes 95%
+    assert pace_at(80.0, 2.0, 10.0)["state"] == "on_line"       # below twice the wider 95% line
+    assert pace_at(80.0, 3.1, 10.0)["state"] == "hot"           # above twice the line
+    assert pace_at(80.0, 0.2, 84.0)["state"] == "on_line"       # below twice the wider 95% line
+    assert pace_at(80.0, 0.4, 84.0)["state"] == "hot"           # above twice the line
     assert pace_at(96.0, 0.1, 10.0)["state"] == "dry"
 
 
 def test_the_design_example_is_on_line():
-    # line 0.78/h, burn 0.79/h (24 h), lands near 86%.
+    # The 95% aim gives line 0.90/h; unchanged burn 0.79/h still lands near 86%.
     segment = [(NOW - 24 * HOUR, 19.0 - 0.79 * 24, NOW + 84 * HOUR), (NOW, 19.0, NOW + 84 * HOUR)]
     pace = quota._pace_from_segment(segment, now=NOW, resets_at=NOW + 84 * HOUR,
-                                    percent_now=19.0, limit_value=100.0, aim=85.0)
-    assert pace["line_per_hour"] == pytest.approx(0.78, abs=0.01)
+                                    percent_now=19.0, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace["line_per_hour"] == pytest.approx(0.90, abs=0.01)
     assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(0.79, abs=0.01)
     assert pace["projected_percent_at_reset"]["h24"] == pytest.approx(86.0, abs=0.8)
     assert pace["state"] == "on_line"
@@ -228,7 +230,7 @@ def test_a_stale_grok_meter_estimates_from_own_calls(tmp_path):
     pace = result["windows"][0]["pace"]
     assert pace["estimated"] is True
     assert pace["estimated_percent_used"] == pytest.approx(15.0, abs=0.01)
-    assert pace["line_per_hour"] == pytest.approx((85 - 15) / 47, abs=0.01)
+    assert pace["line_per_hour"] == pytest.approx((95 - 15) / 47, abs=0.01)
     assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(2.0 / 30.0, abs=1e-3)
 
 
@@ -250,6 +252,7 @@ def test_attach_pace_computes_line_and_burn_from_the_series(tmp_path):
     result = quota.attach_pace(live, db=tmp_path / "usage.sqlite", now=NOW)
     pace = result["windows"][0]["pace"]
     assert pace["hours_left"] == 84.0
+    assert pace["line_per_hour"] == pytest.approx((95 - 18) / 84, abs=1e-3)
     assert pace["state"] == "cold"
     assert pace["burn_per_hour"]["h24"]["rate"] == pytest.approx(4 / 24, abs=1e-3)
 
@@ -354,13 +357,13 @@ def test_pace_report_lists_windows_and_balances(tmp_path):
          limit=140000.0, resets=NOW + 60 * HOUR)
     seed_balance(conn, "openrouter", "main", "credits",
                  [(NOW - 169 * HOUR, 500.0), (NOW - 25 * HOUR, 450.0), (NOW - HOUR, 430.0)])
-    rows = quota.pace_report(path, aim=85.0, now=NOW)
+    rows = quota.pace_report(path, now=NOW)
     by_key = {(row["provider"], row["account"], row["window"]): row for row in rows}
     claude = by_key[("claude", "personal", "weekly")]
     assert claude["pace"]["state"] == "cold"
     assert claude["peak"] is None
     zai = by_key[("zai", "main", "weekly")]
-    assert zai["pace"]["line_per_hour"] == pytest.approx((0.85 - 0.24) * 140000 / 60, abs=10.0)
+    assert zai["pace"]["line_per_hour"] == pytest.approx((0.95 - 0.24) * 140000 / 60, abs=10.0)
     assert zai["peak"]["multiplier"] == 2
     balance = by_key[("openrouter", "main", "balance:credits")]
     assert balance["pace"]["burn_per_day"]["d1"]["rate"] == pytest.approx(20.0, abs=0.05)
@@ -385,10 +388,10 @@ def test_pace_report_marks_a_stale_grok_window_estimated(tmp_path):
 def test_pace_line_renders_the_design_example():
     text = api.pace_line({"unit": "percent",
                           "pace": {"burn_per_hour": {"h24": {"rate": 0.79, "measured_over_hours": 24.0}},
-                                   "hours_left": 84.0, "line_per_hour": 0.78,
+                                    "hours_left": 84.0, "line_per_hour": 0.90,
                                    "projected_percent_at_reset": {"h24": 86.0},
                                    "state": "on_line", "estimated": False}})
-    assert text == "line 0.78/h · burn 0.79/h (24 h) · lands near 86%"
+    assert text == "line 0.9/h · burn 0.79/h (24 h) · lands near 86%"
 
 
 def test_pace_line_names_credit_units_and_estimates():
@@ -413,9 +416,28 @@ def test_render_pace_draws_one_line_per_row():
              "kind": "window", "used_percent": 19.0, "resets_at": NOW + 84 * HOUR,
              "observed_at": NOW, "status": "ok",
              "pace": {"burn_per_hour": {"h24": {"rate": 0.79, "measured_over_hours": 24.0}},
-                      "hours_left": 84.0, "line_per_hour": 0.78,
+                       "hours_left": 84.0, "line_per_hour": 0.90,
                       "projected_percent_at_reset": {"h24": 86.0}, "state": "on_line", "estimated": False},
              "peak": None}]
     text = oc_usage_db.render_pace(rows)
-    assert "claude" in text and "weekly" in text and "line 0.78/h" in text
+    assert "claude" in text and "weekly" in text and "line 0.9/h" in text
     assert "burn 0.79/h (24 h)" in text and "lands near 86%" in text
+
+
+@pytest.mark.parametrize("override,expected", [(None, 95.0), (80.0, 80.0)])
+def test_pace_cli_uses_the_shared_default_and_keeps_explicit_overrides(tmp_path, monkeypatch, capsys,
+                                                                    override, expected):
+    import oc_usage_db
+    seen = []
+
+    def report(db, aim):
+        seen.append(aim)
+        return []
+
+    monkeypatch.setattr(quota, "pace_report", report)
+    argv = ["pace", "--db", str(tmp_path / "usage.sqlite"), "--json"]
+    if override is not None:
+        argv += ["--aim", str(override)]
+    assert oc_usage_db.main(argv) == 0
+    assert seen == [expected]
+    assert capsys.readouterr().out.strip() == "[]"
