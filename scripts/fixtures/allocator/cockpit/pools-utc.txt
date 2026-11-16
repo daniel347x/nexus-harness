@@ -1,0 +1,22 @@
+POOLS · used / size [95% line] · lands if nothing changes · reset · basis · state · * = binding window
+Claude: your 10 points a day held back across all logins; OpenRouter: $20 a day; wallets off.
+claude:personal* · weekly · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+claude:personal  · Fable allowance · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line · 1/2 of the weekly
+claude:work  · weekly · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+claude:work* · Fable allowance · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line · 1/2 of the weekly
+claude:third  · weekly · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+claude:third* · Fable allowance · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line · 1/2 of the weekly
+chatgpt:personal* · weekly · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+chatgpt:work* · weekly · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+kimi:main* · five-hour · 100/100 points [95] · ? · Mon 16 Nov 09:00 UTC · measured · tight · limit only · would hold new launches
+kimi:main  · monthly · 12.34/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+kimi:main  · monthly:code · 12.34/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · measured · on line
+kimi:main  · wallet · off · 0/100 usd · 100 left · reset never · measured
+zai:main  · five-hour · 1,000/28,000 credits [26,600] · ? · opens at first use · measured · free · limit only
+zai:main* · weekly · 14,000/140,000 credits [133,000] · 93–96% · Sun 22 Nov 23:24 UTC · measured · on line
+grok:main* · weekly · 20/100 points [95] · 93–96% · Thu 19 Nov 12:00 UTC · stale · on line
+ledger:go* · five-hour · 2/40 usd [38] · ? · rolling 5 h · estimate · free · limit only
+ledger:go  · weekly · 4.7/100 usd [95] · 93–96% · rolling 168 h · estimate · on line
+ledger:go  · monthly · 4.7/200 usd [190] · 93–96% · Thu 19 Nov 12:00 UTC · estimate · on line
+openrouter:main* · balance · 405 usd left · reset never · measured · free
+openrouter:main  · cash day · ?/20 usd [20] · ? · Tue 17 Nov 00:00 UTC · estimate · unknown

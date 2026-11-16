@@ -1,0 +1,695 @@
+"""The allocator's local cockpit and command front end.
+
+Reads the look, never constructs a new look. The pools section belongs to
+allocator_status; corrections and publication belong to allocator_statements.
+Cross-gate imports are deliberately inside their callers.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+
+def _directory():
+    return Path(os.environ.get("OC_ALLOCATOR_STATE",
+                               "~/.local/state/opencode-companion/allocator")).expanduser()
+
+
+def _when(value):
+    if value is None:
+        return "time unknown"
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return value
+    return datetime.fromtimestamp(value).astimezone().strftime("%a %d %b %H:%M %Z")
+
+
+def _words(value):
+    return str(value).replace("_", " ")
+
+
+def _number(value):
+    return "?" if value is None else f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _figure(value, *, date=False):
+    """A missing evidence label is unknown, never silently measured."""
+    if not isinstance(value, dict):
+        value = {"value": value, "label": "unmeasured"}
+    mark = {"measured": "", "prior": "~", "unmeasured": "?"}.get(value.get("label"), "?")
+    raw = value.get("value")
+    if raw is None:
+        return "?"
+    return mark + (_when(raw) if date and raw is not None else _number(raw))
+
+
+def _rows(value):
+    if not value:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _key(row):
+    return str(row.get("key") or row.get("program") or "")
+
+
+def _program_index(programs):
+    rows = programs.get("programs", []) if isinstance(programs, dict) else programs
+    if isinstance(rows, dict):
+        return rows
+    return {_key(row): row for row in rows or []}
+
+
+def _name(key, index):
+    row = index.get(str(key), {})
+    return row.get("words") or row.get("title") or str(key) or "program not named"
+
+
+def _seat_text(seat):
+    text = seat.get("agent") or seat.get("seat") or "seat not recorded"
+    if seat.get("lines") is not None:
+        text += f" ×{seat['lines']}"
+    return text
+
+
+def _cast_matches(seat, cast):
+    return any((seat.get("agent") and seat.get("agent") == item.get("agent")) or
+               (seat.get("seat") and seat.get("seat") == item.get("seat")) for item in cast)
+
+
+def _seats(row, compiled):
+    """Only differences from the cast; role-local selections keep their names."""
+    cast = compiled.get("cast", row.get("cast", []))
+    differences = []
+    for role_local, selections in ((False, row.get("seats") or {}),
+                                    (True, row.get("role_seats") or {})):
+        for name, chosen in selections.items():
+            ladder = (compiled.get("role_overrides", {}) if role_local else
+                      compiled.get("ladders", {})).get(name, {})
+            roles = [name] if role_local else ladder.get("roles", [])
+            own_cast = [s for s in cast if (s.get("role") or s.get("seat_role")) in roles]
+            if not own_cast and ladder.get("strict"):
+                own_cast = ladder.get("seats", [])
+            changed = [s for s in _rows(chosen) if not _cast_matches(s, own_cast)]
+            if changed:
+                differences.append(f"{_words(name)}: " + ", ".join(_seat_text(s) for s in changed))
+    if not differences:
+        return "as written" if cast or compiled.get("ladders") else "cast comparison unavailable"
+    return " and ".join(differences) + ("" if cast else " (cast comparison unavailable)")
+
+
+def _finish(row):
+    finish = row.get("finish") or {}
+    if not finish:
+        return "? not priced"
+    label = finish.get("label", "unmeasured")
+    return " – ".join(_figure({"value": finish.get(k), "label": label}, date=True)
+                      for k in ("median", "p90"))
+
+
+def _mode(allocation, state, index):
+    if state.get("frozen") or allocation.get("mode") == "frozen":
+        return "frozen"
+    mode = state.get("mode", allocation.get("mode", "dry_run"))
+    if mode == "acting":
+        on = state.get("acting_on", [])
+        if on in ("all", "*") or state.get("acting_all") or on == ["*"]:
+            return "acting on all"
+        return "acting on " + (", ".join(_name(k, index) for k in on) if on else
+                                "no programs; all programs stay dry run")
+    return "dry run"
+
+
+def _pool_lines(report):
+    from allocator_status import render_status
+    # Keep line A's POOLS section byte-for-byte, but not its old headline or burn.
+    lines = render_status(report).splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("POOLS"))
+    end = next(i for i, line in enumerate(lines) if line.startswith("PROGRAM BURN"))
+    return lines[start:end]
+
+
+def _recorded_pools(allocation):
+    lines = ["POOLS · used · lands if nothing changes · next reset · basis · state"]
+    for pool in allocation.get("pools") or []:
+        lands = pool.get("lands")
+        landing = " – ".join(_number(v) for v in lands) + "%" if lands else "? not recorded"
+        text = (f"{pool.get('account', 'account not recorded')} · {_number(pool.get('used'))}"
+                f" · {landing} · {_when(pool.get('next_reset'))}"
+                f" · {pool.get('basis', 'basis not recorded')} · {_words(pool.get('state', 'unknown'))}")
+        if pool.get("binding"):
+            text += f" · binding {pool['binding']}"
+        if pool.get("reserve_per_day") is not None:
+            text += f" · your {_number(pool['reserve_per_day'])} points a day held back"
+        if pool.get("expiring"):
+            text += f" · {pool['expiring']}"
+        lines.append(text)
+    if len(lines) == 1:
+        lines.append("Pool readings not recorded in this look; status reads the current meters.")
+    return lines
+
+
+def _text(item):
+    if isinstance(item, str):
+        return item
+    return item.get("text") or item.get("what") or item.get("detail") or json.dumps(item, ensure_ascii=False)
+
+
+def _dry_paragraph(allocation):
+    paragraph = allocation.get("dry_run_paragraph") or allocation.get("dry_run")
+    if isinstance(paragraph, str):
+        return " ".join(paragraph.split())
+    for note in allocation.get("notes") or []:
+        if isinstance(note, str) and note.lower().startswith("dry run"):
+            return " ".join(note.split())
+    changes = []
+    for row in allocation.get("programs") or []:
+        for change in row.get("changes") or []:
+            changes.append(f"{row.get('words') or _key(row)}: {_text(change)} because "
+                           f"{row.get('why') or 'the look did not record a reason'}")
+    return ("In this dry run, nothing was sent. It would change " + "; ".join(changes) + "."
+            if changes else "In this dry run, nothing was sent. The look records no changes to send.")
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@render,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Renders the recorded allocation in Dan's words with every program waiting reason due boundary mode and dry-run paragraph; reuses the unchanged pools section when supplied.,
+# ]
+def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
+    """Render §6.7.2 without I/O, hidden rows or a new decision."""
+    index = _program_index(programs)
+    index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
+    look = allocation.get("look")
+    age = max(0, pools["as_of"] - look) if pools and look is not None else 0
+    headline = allocation.get("headline") or "the look did not record a headline"
+    lines = [f"ALLOCATOR · {_when(look)} · {headline}" +
+             (f" · last look {_number(age / 60)} min ago" if age > 1800 else "")]
+    change = allocation.get("next_change") or {}
+    lines.append(f"Next change expected: {_when(change.get('at'))}, {change.get('what', 'not recorded')}"
+                 f" · why: {change.get('why', 'not recorded')}")
+    lines.extend(_pool_lines(pools) if pools is not None else _recorded_pools(allocation))
+    lines.append("PROGRAMS · class · care · lines · seats different from cast · pace · finishes")
+    compiled_index = _program_index(programs)
+    for row in allocation.get("programs") or []:
+        key = _key(row)
+        compiled = compiled_index.get(key, {})
+        pace = row.get("pace_hours")
+        pace_text = ("pace not recorded" if pace is None else "on pace" if pace == 0 else
+                     f"{_number(abs(pace))} h {'ahead' if pace > 0 else 'behind'}")
+        audits = row.get("audit_level")
+        audit_text = f" · audit {audits}" if audits else ""
+        if row.get("final_audit"):
+            audit_text += " and final"
+        state_text = _words(row.get("state", "state not recorded"))
+        lines.append(f"{_name(key, index)} · {row.get('class', compiled.get('class', 'class not recorded'))}"
+                     f" · {row.get('care', compiled.get('care', 'care not recorded'))}"
+                     f" · {row.get('lines', '?')} lines · {_seats(row, compiled)}{audit_text}"
+                     f" · {pace_text} · finishes {_finish(row)} · {state_text}")
+        choices = row.get("to_change_it") or []
+        consequence = "; ".join(_text(c) for c in choices) or "options not recorded"
+        if row.get("options_at") is not None and row["options_at"] != look:
+            consequence += f" (options from {_when(row['options_at'])})"
+        reason = row.get("why") or "reason not recorded"
+        if row.get("break_even"):
+            reason += f"; {row['break_even']}"
+        if compiled.get("notes"):
+            reason += "; " + "; ".join(_text(n) for n in compiled["notes"])
+        lines.append(f"  why: {reason} · to change it: {consequence}")
+    if not allocation.get("programs"):
+        lines.append("Program choices not recorded in this look.")
+    lines.append("WAITING" + ("" if allocation.get("waiting") else " · none"))
+    for wait in allocation.get("waiting") or []:
+        lines.append(f"{_name(_key(wait), index)} waits until {_when(wait.get('until'))}"
+                     f" for {wait.get('for') or _words(wait.get('reason', 'reason not recorded'))}"
+                     f" · {_words(wait.get('reason', 'reason not recorded'))}")
+    lines.append("DUE NEXT" + ("" if allocation.get("due_next") else " · none"))
+    for due in allocation.get("due_next") or []:
+        delivery = due.get("delivery_state") or (due.get("receipt") or {}).get("delivery_state")
+        pending = ("sent, not yet confirmed" if delivery not in ("delivered", "acknowledged") else
+                   "sent; boundary not yet applied")
+        if not due.get("sent"):
+            pending = "not sent"
+        lines.append(f"{_name(_key(due), index)} · {due.get('change', 'change not recorded')}"
+                     f" · {due.get('at', 'boundary not recorded')} · {pending}"
+                     + (f" at {_when(due['sent'])}" if due.get("sent") else ""))
+    lines.append("NEEDS YOU" + ("" if allocation.get("needs_you") else " · nothing"))
+    lines.extend(_text(item) for item in allocation.get("needs_you") or [])
+    changes = allocation.get("last_changes") or state.get("last_changes") or []
+    lines.append("LAST CHANGES" + ("" if changes else " · none recorded"))
+    for item in changes:
+        if isinstance(item, str):
+            lines.append(item)
+        else:
+            lines.append(f"{_when(item.get('at') or item.get('time'))} · {_name(_key(item), index)}"
+                         f" · {_text(item)} · undo: oc.sh allocator undo {_key(item)}")
+    for note in [*(allocation.get("notes") or []), *((pools or {}).get("notes") or [])]:
+        if isinstance(note, str) and note.lower().startswith("dry run"):
+            continue
+        lines.append(f"Note: {_text(note)}")
+    for note in programs.get("unresolved", []) if isinstance(programs, dict) else []:
+        lines.append(f"Note: {_text(note)}")
+    mode = _mode(allocation, state, index)
+    lines.append(f"MODE · {mode}")
+    if mode == "dry run":
+        lines.append(_dry_paragraph(allocation))
+    return "\n".join(lines) + "\n"
+
+
+def _read_json(path, notes):
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError) as error:
+        notes.append(f"{Path(path).name} unavailable: {error}")
+        return {}
+
+
+def _latest(directory):
+    notes = []
+    state = _read_json(directory / "state.json", notes)
+    record = {}
+    path = None
+    if state.get("last_allocation"):
+        path = directory / state["last_allocation"]
+        record = _read_json(path, notes)
+    allocation = record.get("allocation", record)
+    return state, record, allocation, path, notes
+
+
+def _compiled(record, directory, notes):
+    compiled = record.get("compiled_programs") or record.get("programs")
+    if isinstance(compiled, dict) and compiled.get("schema") == "allocator-programs/1":
+        return compiled
+    if record.get("problem", {}).get("programs"):
+        # Older G1 records already keep the compiled fields inside their problem.
+        return {"schema": "allocator-programs/1", "programs": record["problem"]["programs"]}
+    statements = _read_json(directory / "statements.json", notes)
+    if not statements:
+        notes.append("Program cast and ladder markings unavailable: no saved compiled programs or statements.")
+        return {}
+    try:
+        from oc_allocator_compile import compile_programs
+    except ImportError:
+        notes.append("Program cast and ladder markings not built yet (G2).")
+        return {}
+    from oc_allocator import AGENTS_DIR
+    try:
+        return compile_programs(statements, {}, str(AGENTS_DIR))
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        notes.append(f"Program cast and ladder markings unavailable: {error}; the recorded choices still render.")
+        return {}
+
+
+def _atomic_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+        temporary.replace(path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def _invoke(arguments):
+    from allocator_actuation import _invoke as invoke
+    return invoke(arguments)
+
+
+def _print_receipt(result):
+    text = result.get("stdout", "").strip() or result.get("stderr", "").strip() or result.get("error")
+    if text:
+        print(text)
+    return result.get("exit_code") if result.get("exit_code") is not None else 2
+
+
+def _statements_missing(receipt, verb):
+    diagnostic = receipt.get("stderr", "") + receipt.get("stdout", "")
+    return (f"invalid choice: '{verb}'" in diagnostic or
+            ("allocator_statements" in diagnostic and any(
+                word in diagnostic.lower() for word in ("not found", "no such", "no script", "unknown script"))))
+
+
+def _record_view(record, allocation):
+    view = copy.deepcopy(allocation)
+    if record.get("paragraph"):
+        view.setdefault("dry_run_paragraph", record["paragraph"])
+    if not view.get("last_changes"):
+        view["last_changes"] = [
+            {"key": a["key"], "at": a.get("at"), "what": a.get("summary") or
+             f"{a.get('kind', 'change')} · {a.get('why', 'reason not recorded')}"}
+            for a in record.get("actions") or [] if a.get("attempted") and not a.get("dry_run")]
+    return view
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@status,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads fresh line A pools and the latest recorded look writes only the one local cockpit atomically and delegates explicit publication to the statements launcher.,
+# ]
+def status(args):
+    """The latest decision with current pools, even before any look exists."""
+    from allocator_status import _read_status_inputs, build_status
+    from oc_allocator import _ledger_settings
+    inputs, notes = _read_status_inputs(args)
+    pools = build_status(inputs["usage"], inputs["running"], now=args.now,
+                         ledger_settings=_ledger_settings(), agents_dir=args.agents_dir, notes=notes)
+    directory = _directory()
+    state, record, allocation, _, gaps = _latest(directory)
+    if allocation:
+        programs = _compiled(record, directory, gaps)
+        view = _record_view(record, allocation)
+        view["notes"] = list(view.get("notes") or []) + gaps
+        text = render(view, state, programs, pools=pools)
+    else:
+        text = (f"ALLOCATOR · {_when(pools['as_of'])} · no recorded look\n" +
+                "\n".join(_pool_lines(pools)) + "\n" +
+                "\n".join(f"Note: {note}" for note in [*pools.get("notes", []), *gaps]) +
+                "\nno look has run yet: oc.sh allocator run\n")
+    output = Path(args.out).expanduser() if args.out else directory
+    _atomic_text(output / "cockpit.txt", text)
+    if args.json:
+        print(json.dumps({"pools": pools, "allocation": allocation or None, "state": state or None},
+                         ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(text)
+    if args.publish:
+        receipt = _invoke(["allocator_statements", "publish", "--file",
+                           str((output / "cockpit.txt").resolve())])
+        if _statements_missing(receipt, "publish"):
+            print("publish: not built yet (G2)", file=sys.stderr)
+            return 2
+        if args.json:
+            message = receipt.get("stdout", "").strip() or receipt.get("stderr", "").strip() or receipt.get("error")
+            if message:
+                print(message, file=sys.stderr)
+            return receipt.get("exit_code") if receipt.get("exit_code") is not None else 2
+        return _print_receipt(receipt)
+    return 0
+
+
+def _find_program(program, allocation):
+    return next((row for row in allocation.get("programs") or []
+                 if program in (_key(row), row.get("words"))), None)
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@why,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Explains one recorded choice from the look and state only including the setting rule reading time break-even and role-local seats without changing any file or calling a command.,
+# ]
+def why(args):
+    """Explain the decision that was actually made, not today's reconstructed one."""
+    state, record, allocation, _, gaps = _latest(_directory())
+    row = _find_program(args.program, allocation)
+    if not row:
+        print("why: no recorded choice for " + args.program +
+              ("; no look has run yet" if not allocation else " in the latest look"))
+        return 2
+    print(f"{row.get('words') or _key(row)} · look {_when(allocation.get('look'))}"
+          f" · decided by {allocation.get('decider', 'not recorded')}")
+    print(f"Your setting: class {row.get('class', 'not recorded')}"
+          f" · care {row.get('care', 'not recorded')} · {row.get('lines', '?')} lines")
+    print(f"Why: {row.get('why') or 'reason not recorded'}")
+    wait = row.get("wait") or next((w for w in allocation.get("waiting") or [] if _key(w) == _key(row)), {})
+    if wait:
+        print(f"Rule: {_words(wait.get('reason', 'not recorded'))}"
+              f" · waits until {_when(wait.get('until'))} for {wait.get('for', 'reason not recorded')}")
+    print(f"Break-even: {row.get('break_even') or 'not recorded in this look'}")
+    compiled = _program_index(record.get("compiled_programs") or record.get("problem") or {}).get(_key(row), {})
+    print("Seats different from cast: " + _seats(row, compiled))
+    for name, block in (compiled.get("ladders") or {}).items():
+        if block.get("strict"):
+            print(f"Permitted {_words(name)}: strict keeps its cast as written")
+        else:
+            choices = " or ".join(
+                f"{s.get('agent') or s.get('seat')} ({_words(s.get('tier', 'tier not recorded'))})"
+                for s in block.get("seats") or [])
+            print(f"Permitted {_words(name)}: {choices or 'no seats recorded'}")
+    windows = (record.get("context") or record.get("evaluator_context") or {}).get("windows", [])
+    if not windows:
+        windows = record.get("problem", {}).get("windows", [])
+    binding = (row.get("wait") or {}).get("window") or row.get("binding")
+    for window in windows:
+        if binding and window.get("id") != binding:
+            continue
+        print(f"Reading at {_when(window.get('observed_at', allocation.get('look')))}: {window['id']}"
+              f" · {_number(window.get('used'))}/{_number(window.get('limit', window.get('size')))}"
+              f" {window.get('unit', 'unit not recorded')} · {window.get('basis', 'basis not recorded')}"
+              f" · resets {_when(window.get('resets_at', window.get('reset')))}")
+    if not windows:
+        print("Reading: the look did not retain its meter readings; no observation is inferred.")
+    saved = state.get("programs", {}).get(_key(row), {})
+    if saved.get("pinned_until"):
+        print(f"Undo holds its previous allocation until {_when(saved['pinned_until'])}")
+    print("To change it: " + ("; ".join(_text(v) for v in row.get("to_change_it") or []) or
+                              "options not recorded"))
+    for gap in gaps:
+        print("Note: " + gap)
+    return 0
+
+
+def _gate(module, verb, gate):
+    try:
+        return importlib.import_module(module)
+    except ModuleNotFoundError as error:
+        if error.name != module:
+            raise
+        print(f"{verb}: not built yet ({gate})")
+        return None
+
+
+def _problem(record, path):
+    sibling = path.with_suffix(".problem.json") if path else None
+    if sibling and sibling.is_file():
+        with sibling.open(encoding="utf-8") as stream:
+            return json.load(stream)
+    return copy.deepcopy(record.get("problem") or {})
+
+
+def _plan(row):
+    return {k: copy.deepcopy(row[k]) for k in (
+        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts")
+            if k in row} | {"program": _key(row),
+                           "wait_until": (row.get("wait") or {}).get("until")}
+
+
+def _price_text(tag):
+    figures = tag.get("figures") or {}
+    finish = figures.get("finish") or {}
+    label = finish.get("label", "unmeasured")
+    parts = ["finishes " + " – ".join(_figure({"value": finish.get(k), "label": label}, date=True)
+                                     for k in ("median", "p90"))]
+    for name, unit in (("accepted_line_hours_per_day", "accepted line-hours a day"),
+                       ("repair_rounds", "repair rounds"), ("defects_left", "defects left (estimate)")):
+        parts.append(f"{_figure(figures.get(name))} {unit}")
+    work = figures.get("work") or {}
+    for name, word in (("done_line_hours", "done"), ("deferred_line_hours", "deferred"),
+                       ("lost_line_hours", "lost")):
+        parts.append(f"{_figure(work.get(name))} line-hours {word}")
+    for window in tag.get("windows") or []:
+        spend = window.get("spend") or {}
+        share = window.get("share_of_room")
+        parts.append(f"{window['window']}: {_figure({'value': spend.get('mean'), 'label': spend.get('label')})}"
+                     f" {window.get('unit', 'unit not recorded')}"
+                     f" · {_number(share * 100 if share is not None else None)}% of room")
+    fits = tag.get("fits_now") or {}
+    parts.append("fits now" if fits.get("fits") else
+                 f"waits for {fits.get('refused_by', 'limit not recorded')}"
+                 f" until {_when(fits.get('until'))} · {_words(fits.get('rule', 'rule not recorded'))}")
+    return " · ".join(parts)
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@what_if,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Recompiles only the changed program from recorded statements and re-solves the saved problem with its original decider then prices both plans on recorded evaluator inputs without any write or command.,
+# ]
+def what_if(args):
+    """A counterfactual on a snapshot; never a second live-input pipeline."""
+    _, record, allocation, path, _ = _latest(_directory())
+    before = _find_program(args.program, allocation)
+    if not before:
+        print(f"what-if: no recorded choice for {args.program}")
+        return 2
+    field, separator, value = args.change.partition("=")
+    if not separator or field not in ("class", "care", "lines"):
+        print("what-if: use class=, care= or lines= with one value")
+        return 2
+    problem = _problem(record, path)
+    context = copy.deepcopy(record.get("context") or record.get("evaluator_context") or {})
+    if not problem or not context:
+        print("what-if: the last look did not keep its problem and evaluator inputs; no live inputs were rebuilt")
+        return 2
+    changed = next((p for p in problem.get("programs") or [] if _key(p) == _key(before)), None)
+    if changed is None:
+        print("what-if: this program was observed but was not part of the recorded problem")
+        return 2
+    original_program = copy.deepcopy(changed)
+    if field in ("class", "care"):
+        statements = copy.deepcopy(record.get("statements") or {})
+        if not statements:
+            print(f"what-if: the last look did not keep the statements needed for {field}; nothing changed")
+            return 2
+        compiler = _gate("oc_allocator_compile", "what-if", "G2")
+        if compiler is None:
+            return 2
+        if field == "class" and value not in compiler.LANGUAGE["classes"]:
+            print("what-if: class must be " + " or ".join(compiler.LANGUAGE["classes"]))
+            return 2
+        if field == "care":
+            value = int(value) if value.isdigit() else value
+            try:
+                compiler.care_value(value)
+            except ValueError as error:
+                print(f"what-if: {error}")
+                return 2
+        root = changed.get("program")
+        if root and root in statements.get("programs", {}):
+            statements["programs"][root].setdefault("policy", {})[field] = value
+        else:
+            entry = next((q for q in statements.get("queue", {}).get("entries", [])
+                          if q.get("words") == changed.get("words")), None)
+            if entry is None:
+                print("what-if: the recorded statements do not identify this queued program")
+                return 2
+            entry[field] = value
+        from oc_allocator import AGENTS_DIR
+        compiled = compiler.compile_programs(statements, {}, str(AGENTS_DIR))
+        updated = next(p for p in compiled["programs"]
+                       if (root and p.get("program") == root) or p.get("words") == changed.get("words"))
+        # Replace compiled admission fields only. Keep rule state, all recorded
+        # prices and every input to the original look intact.
+        for name, setting in updated.items():
+            if name not in ("key", "program"):
+                changed[name] = copy.deepcopy(setting)
+    else:
+        try:
+            lines = int(value)
+        except ValueError:
+            print("what-if: lines must be a whole number")
+            return 2
+        changed["hold_lines"] = lines
+        changed.setdefault("rule", {})["lines"] = lines
+    evaluator = _gate("oc_allocator_price", "what-if", "G2")
+    if evaluator is None:
+        return 2
+    if field in ("class", "care"):
+        ratios = evaluator.option_ratios(changed, context)
+        for name, pricing in (ratios.get("prices") or {}).items():
+            changed.setdefault("prices", {}).setdefault(name, pricing)
+        levels = {row["audit_level"] for row in changed.get("options", [])}
+        changed.setdefault("options", []).extend(row for row in ratios.get("options", [])
+                                                  if row["audit_level"] not in levels)
+        for seat, speed in (ratios.get("speed") or {}).items():
+            changed.setdefault("speed", {}).setdefault(seat, speed)
+    solver_name = "oc_allocator_plan" if allocation.get("decider") == "solver" else "oc_allocator_loop"
+    solver = _gate(solver_name, "what-if", "G3" if solver_name.endswith("_plan") else "G1")
+    if solver is None:
+        return 2
+    result = solver.solve(problem) if allocation.get("decider") == "solver" else solver.greedy_fill(problem)
+    if result.get("schema") != "seat-allocation/2":
+        print(f"what-if: {result.get('status', 'no allocation')} · {result.get('detail', 'reason not recorded')}")
+        return 2
+    after = _find_program(_key(before), result)
+    if after is None:
+        print("what-if: the decider did not return this program")
+        return 2
+    tags = [evaluator.price(_plan(row), {**context, "program": program}) if row.get("lines", 0) > 0 else None
+            for row, program in ((before, original_program), (after, changed))]
+    print(f"What if {before.get('words') or args.program} had {args.change}?"
+          f" · same inputs as {_when(allocation.get('look'))} · nothing changed")
+    print(f"Decision: {after.get('lines', '?')} lines · {_seats(after, changed)}"
+          f" · why: {after.get('why', 'reason not recorded')}")
+    for title, tag in zip(("As recorded", "What if"), tags):
+        print(f"{title}: {_price_text(tag) if tag is not None else '0 lines; no active plan to price'}")
+    print("~ prior; ? unmeasured. All rates, windows, multipliers and time are the recorded look's inputs.")
+    return 0
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@correction,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Forwards exactly one pin never hold or set correction to allocator_statements through the one launcher runner printing its receipt and asking nothing.,
+# ]
+def correction(args):
+    arguments = [args.verb]
+    if args.verb == "pin":
+        arguments += [args.program, args.ladder] + (["off"] if args.off else [])
+    elif args.verb == "never":
+        arguments += [args.seat, args.target]
+    elif args.verb == "hold":
+        arguments += [args.program, args.lines]
+    else:
+        arguments += [args.program, args.key, args.value]
+    receipt = _invoke(["allocator_statements", *arguments])
+    if _statements_missing(receipt, args.verb):
+        print(f"{args.verb}: not built yet (G2)")
+        return 2
+    return _print_receipt(receipt)
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Parses cockpit-only verbs for the allocator dispatcher with lazy gate imports and no Workflowy client in the fast path.,
+# ]
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator", description=__doc__)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    show = verbs.add_parser("status", help="the latest decision, every pool and what changes next")
+    from oc_allocator import _read_options
+    _read_options(show)
+    show.add_argument("--now", type=float, help="snapshot epoch time for fixtures")
+    show.add_argument("--out", help="directory for the one cockpit.txt")
+    show.add_argument("--json", action="store_true", help="existing pools, allocation and state schemas")
+    show.add_argument("--publish", action="store_true", help="publish through allocator_statements")
+    show.set_defaults(handler=status)
+    explain = verbs.add_parser("why", help="the setting, rule, reading and break-even of a recorded choice")
+    explain.add_argument("program")
+    explain.set_defaults(handler=why)
+    counter = verbs.add_parser("what-if", help="re-solve the recorded problem; change nothing anywhere")
+    counter.add_argument("program")
+    counter.add_argument("change", help="class=important, care=open or lines=3")
+    counter.set_defaults(handler=what_if)
+    pin = verbs.add_parser("pin", help="keep one program ladder or role on its cast")
+    pin.add_argument("program")
+    pin.add_argument("ladder")
+    pin.add_argument("off", nargs="?", choices=["off"])
+    never = verbs.add_parser("never", help="remove a seat from a ladder, group or role on the ladders page")
+    never.add_argument("seat")
+    never.add_argument("target")
+    hold = verbs.add_parser("hold", help="fix one program's lines, or lift the hold with off")
+    hold.add_argument("program")
+    hold.add_argument("lines")
+    setting = verbs.add_parser("set", help="change just one program's class or care")
+    setting.add_argument("program")
+    setting.add_argument("key", choices=["class", "care"])
+    setting.add_argument("value")
+    for command in (pin, never, hold, setting):
+        command.set_defaults(handler=correction)
+    args = parser.parse_args(argv)
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

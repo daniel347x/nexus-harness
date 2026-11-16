@@ -1,0 +1,414 @@
+"""Recorded cockpit fixtures: no live statements writes or program actions."""
+import copy
+import importlib
+import json
+import os
+from pathlib import Path
+import sys
+import types
+import time
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+FIXTURES = Path(__file__).parent / "fixtures" / "allocator" / "cockpit"
+
+
+def module():
+    return importlib.import_module("oc_allocator_cockpit")
+
+
+@pytest.fixture
+def look():
+    return json.loads((FIXTURES / "look.json").read_text())
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch, look):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "looks").mkdir()
+    (tmp_path / "looks" / "fixture.json").write_text(json.dumps(look))
+    (tmp_path / "state.json").write_text(json.dumps(
+        {"schema": "allocator-state/1", "mode": "dry_run", "last_allocation": "looks/fixture.json"}))
+    return tmp_path
+
+
+def compile_fixture(look):
+    known = json.loads((FIXTURES / "programs.json").read_text())
+    keys = {p["key"] for p in known["programs"]}
+    known["programs"].extend([
+        {"key": row["key"], "cast": [{"role": "implementer", "agent": "sol61-xhigh"}],
+         "ladders": {"implementers": {"roles": ["implementer"]}}} for row in look["programs"]
+        if row["key"] not in keys])
+    return known
+
+
+def test_all_cockpit_parts_and_language(look):
+    text = module().render(look, {"mode": "dry_run"}, compile_fixture(look))
+    for part in ("ALLOCATOR", "Next change expected", "POOLS", "PROGRAMS", "WAITING",
+                 "DUE NEXT", "NEEDS YOU", "LAST CHANGES", "MODE · dry run"):
+        assert part in text
+    assert "Astra and Fable are two passes" in text
+    assert "prompt author:" not in text  # the role-local selection still matches its cast
+    assert "implementers: sol61-xhigh" not in text  # unchanged cast seat omitted
+    assert "implementers: glm53sub-max ×1" in text
+    assert "sent, not yet confirmed" in text and "next launch" in text
+    assert "undo: oc.sh allocator undo [ap:VIEW]" in text
+    assert "waits until" in text and "five-hour window, not its monthly budget" in text
+    assert "window watch" in text and "window_watch" not in text
+    assert "finishes ~" in text and "finishes ?" in text
+    assert text.splitlines()[-1] == look["dry_run_paragraph"]
+    assert text.count("  why:") == len(look["programs"])
+
+
+def test_render_is_pure_and_unbounded_at_twelve_programs(look):
+    for i in range(7):
+        row = copy.deepcopy(look["programs"][0])
+        row.update(key=f"fixture-{i}", words=f"Fixture program {i}")
+        look["programs"].append(row)
+    before = copy.deepcopy(look)
+    state = {"mode": "acting", "acting_on": ["[ap:VIEW]"]}
+    programs = compile_fixture(look)
+    old_state, old_programs = copy.deepcopy(state), copy.deepcopy(programs)
+    text = module().render(look, state, programs)
+    assert text.count("  why:") == 12
+    assert "Fixture program 6" in text
+    assert "MODE · acting on Conversation view" in text
+    assert look == before and state == old_state and programs == old_programs
+
+
+@pytest.mark.parametrize(("state", "phrase"), [
+    ({"frozen": True}, "frozen"), ({"mode": "acting", "acting_on": ["*"]}, "acting on all"),
+    ({"mode": "dry_run"}, "dry run")])
+def test_modes(look, state, phrase):
+    assert f"MODE · {phrase}" in module().render(look, state, {})
+
+
+def test_pool_slice_is_exactly_line_a(look, usage, ledger, db_path):
+    import allocator_status
+    from test_allocator_status import running
+    report = allocator_status.build_status(usage, running(), now=look["look"],
+                                            ledger_settings=ledger, ledger_path=db_path)
+    raw = allocator_status.render_status(report)
+    expected = raw[raw.index("POOLS"):raw.index("PROGRAM BURN")]
+    rendered = module().render(look, {}, {}, pools=report)
+    assert expected == rendered[rendered.index("POOLS"):rendered.index("PROGRAMS")]
+    assert "PROGRAM BURN" not in rendered
+
+
+def stub_pools(monkeypatch, now):
+    import allocator_status
+    monkeypatch.setattr(allocator_status, "_read_status_inputs", lambda args: ({"usage": {}, "running": {}}, []))
+    report = {"schema": "allocator-status/1", "as_of": now, "notes": ["a stale meter still renders"],
+              "programs": [], "accounts": [], "windows": [], "landing_aim": .95,
+              "claude_reserve_points_a_day": 10, "openrouter_dollars_a_day": 20}
+    monkeypatch.setattr(allocator_status, "build_status", lambda *args, **kwargs: report)
+
+
+def test_status_uses_latest_look_and_atomic_one_file(home, monkeypatch, look, capsys):
+    stub_pools(monkeypatch, look["look"] + 3600)
+    before = (home / "state.json").read_bytes()
+    assert module().main(["status"]) == 0
+    text = capsys.readouterr().out
+    assert "last look 60 min ago" in text and "Conversation view" in text
+    assert "a stale meter still renders" in text
+    assert (home / "cockpit.txt").read_text() == text
+    assert (home / "state.json").read_bytes() == before
+    assert {p.name for p in home.iterdir()} == {"looks", "state.json", "cockpit.txt"}
+
+
+def test_no_look_is_success_and_out_keeps_its_meaning(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path / "state"))
+    stub_pools(monkeypatch, 1794816000)
+    out = tmp_path / "out"
+    assert module().main(["status", "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "POOLS" in text and "no look has run yet: oc.sh allocator run" in text
+    assert (out / "cockpit.txt").read_text() == text
+    assert not (tmp_path / "state").exists()
+
+
+def test_status_json_has_only_existing_schemas(home, monkeypatch, look, capsys):
+    stub_pools(monkeypatch, look["look"])
+    assert module().main(["status", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert {v["schema"] for v in result.values()} == {
+        "allocator-status/1", "allocator-state/1", "seat-allocation/2"}
+
+
+def test_old_workflowy_flag_is_not_reachable():
+    with pytest.raises(SystemExit) as error:
+        module().main(["status", "--workflowy", "[ap:NEVER]"])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("diagnostic", ["invalid choice: 'publish'",
+                                      "oc.sh: no script oc_allocator_statements.py"])
+def test_publish_missing_gate_writes_local_then_reports(home, monkeypatch, look, capsys, diagnostic):
+    stub_pools(monkeypatch, look["look"])
+    calls = []
+    def missing(arguments):
+        calls.append(arguments)
+        return {"exit_code": 2, "stderr": diagnostic, "stdout": ""}
+    monkeypatch.setattr(module(), "_invoke", missing)
+    assert module().main(["status", "--publish"]) == 2
+    assert (home / "cockpit.txt").exists()
+    assert calls == [["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]]
+    assert "publish: not built yet (G2)" in capsys.readouterr().err
+
+
+def test_publish_delegates_the_complete_local_file(home, monkeypatch, look, capsys):
+    stub_pools(monkeypatch, look["look"])
+    def publish(arguments):
+        assert arguments == ["allocator_statements", "publish", "--file", str(home / "cockpit.txt")]
+        assert "Conversation view" in Path(arguments[-1]).read_text()
+        return {"exit_code": 0, "stdout": "published the cockpit\n", "stderr": ""}
+    monkeypatch.setattr(module(), "_invoke", publish)
+    assert module().main(["status", "--publish"]) == 0
+    assert capsys.readouterr().out.endswith("published the cockpit\n")
+
+
+def test_json_publication_keeps_stdout_json(home, monkeypatch, look, capsys):
+    stub_pools(monkeypatch, look["look"])
+    monkeypatch.setattr(module(), "_invoke", lambda args: {
+        "exit_code": 0, "stdout": "published the cockpit\n", "stderr": ""})
+    assert module().main(["status", "--publish", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["allocation"]["schema"] == "seat-allocation/2"
+    assert captured.err == "published the cockpit\n"
+
+
+def snapshot(home):
+    return {str(p.relative_to(home)): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in home.rglob("*") if p.is_file()}
+
+
+def saved_record(home, look):
+    program = {"key": "[ap:VIEW]", "program": "[ap:VIEW]", "words": "Conversation view",
+               "class": "ordinary", "care": "flexible", "prices": {"recorded": {"value": 1}},
+               "options": [], "rule": {"lines": 2}, "current": {"lines": 2}, "ladders": {},
+               "credit_hours": {"chatgpt:personal/weekly": 3}}
+    record = {"allocation": look, "paragraph": look["dry_run_paragraph"],
+              "compiled_programs": {"schema": "allocator-programs/1", "programs": [program]},
+              "problem": {"schema": "seat-allocation-problem/2", "now": look["look"], "programs": [program],
+                          "windows": [{"id": "chatgpt:personal/weekly", "limit": 100, "used": 6,
+                                       "unit": "points", "basis": "stale", "resets_at": 1795300000}]},
+              "context": {"now": look["look"], "windows": [], "rates": [{"label": "prior"}],
+                          "multipliers": {"[ap:VIEW]|chatgpt:personal": {"value": 1, "label": "measured"}},
+                          "seed": 1, "runs": 200, "horizon_hours": 168},
+              "statements": {"schema": "allocator-statements/1",
+                             "programs": {"[ap:VIEW]": {"policy": {"class": "ordinary", "care": "flexible"}}}}}
+    path = home / "looks" / "fixture.json"
+    path.write_text(json.dumps(record))
+    return record
+
+
+def forbid_commands(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("a read-only explanation called a launcher command")
+    monkeypatch.setattr(module(), "_invoke", forbidden)
+
+
+def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
+    saved_record(home, look)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    assert snapshot(home) == before
+    text = capsys.readouterr().out
+    assert "care flexible" in text and "6 more points" in text
+    assert "Reading at" in text and "stale" in text
+    assert "chatgpt:personal/weekly" in text
+    assert "measured" not in text
+
+
+def gates(monkeypatch, look, seen):
+    def compile_programs(statements, cast, agents_dir):
+        seen["statements"] = copy.deepcopy(statements)
+        return {"programs": [{"program": "[ap:VIEW]", "key": "[ap:VIEW]", "words": "Conversation view",
+                              **statements["programs"]["[ap:VIEW]"]["policy"],
+                              "ladders": {"implementers": {"seats": [{"agent": "glm53sub-max"}]}}}]}
+    compiler = types.SimpleNamespace(LANGUAGE={"classes": {"important": {}}, "care": {"open": {}}},
+                                     compile_programs=compile_programs, care_value=lambda v: (v, 2))
+    def option_ratios(program, context):
+        return {"prices": {"recorded": {"value": 999}, "new seat": {"value": 2, "label": "unmeasured"}},
+                "options": [], "speed": {}}
+    def price(plan, context):
+        seen.setdefault("plans", []).append(copy.deepcopy(plan))
+        assert {k: v for k, v in context.items() if k != "program"} == seen["original"]["context"]
+        assert context["program"]["key"] == "[ap:VIEW]"
+        seen.setdefault("price_programs", []).append(copy.deepcopy(context["program"]))
+        return {"schema": "allocator-price-tag/1", "figures": {"finish": {"median": 1795100000,
+                "p90": 1795300000, "label": "prior"}, "work": {"deferred_line_hours":
+                {"value": 2, "label": "prior"}, "lost_line_hours": {"value": 0, "label": "measured"}}},
+                "fits_now": {"fits": True}}
+    def decide(problem):
+        seen["problem"] = copy.deepcopy(problem)
+        result = copy.deepcopy(look)
+        result["programs"][0]["lines"] = problem["programs"][0]["rule"]["lines"]
+        return result
+    evaluator = types.SimpleNamespace(option_ratios=option_ratios, price=price)
+    solver = types.SimpleNamespace(greedy_fill=decide, solve=decide)
+    for name, value in (("oc_allocator_compile", compiler), ("oc_allocator_price", evaluator),
+                        ("oc_allocator_loop", solver), ("oc_allocator_plan", solver)):
+        monkeypatch.setitem(sys.modules, name, value)
+
+
+@pytest.mark.parametrize("change", ["lines=3", "care=open", "class=important"])
+@pytest.mark.parametrize("decider", ["greedy", "solver"])
+def test_what_if_uses_recorded_inputs_without_writes(home, monkeypatch, look, capsys, change, decider):
+    look["decider"] = decider
+    record = saved_record(home, look)
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", change]) == 0
+    assert snapshot(home) == before
+    problem = seen["problem"]
+    assert problem["windows"] == record["problem"]["windows"]
+    assert problem["now"] == record["problem"]["now"]
+    assert problem["programs"][0]["prices"]["recorded"] == {"value": 1}
+    assert problem["programs"][0]["credit_hours"] == record["problem"]["programs"][0]["credit_hours"]
+    if change == "lines=3":
+        assert problem["programs"][0]["hold_lines"] == 3
+        assert problem["programs"][0]["rule"]["lines"] == 3
+        assert "statements" not in seen
+    else:
+        field, value = change.split("=")
+        expected = copy.deepcopy(record["statements"])
+        expected["programs"]["[ap:VIEW]"]["policy"][field] = value
+        assert seen["statements"] == expected
+        assert problem["programs"][0]["prices"]["new seat"]["label"] == "unmeasured"
+        assert problem["programs"][0]["ladders"]["implementers"]["seats"][0]["agent"] == "glm53sub-max"
+    assert len(seen["plans"]) == 2
+    assert seen["plans"][0]["seats"]["findings"]["agent"] == "astra-max"
+    assert seen["plans"][0]["seats"]["deciding"]["agent"] == "fable52-max"
+    assert seen["price_programs"][0] == record["problem"]["programs"][0]
+    if change == "care=open":
+        assert seen["price_programs"][1]["care"] == "open"
+    text = capsys.readouterr().out
+    assert "nothing changed" in text and "As recorded:" in text and "What if:" in text
+    assert "line-hours deferred" in text and "line-hours lost" in text
+    assert "finishes ~" in text
+
+
+def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, look):
+    record = saved_record(home, look)
+    sibling = copy.deepcopy(record["problem"])
+    sibling["windows"][0]["used"] = 17
+    (home / "looks" / "fixture.problem.json").write_text(json.dumps(sibling))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 0
+    assert seen["problem"]["windows"][0]["used"] == 17
+
+
+@pytest.mark.parametrize("field", ["care", "class"])
+def test_old_look_without_statements_does_not_claim_new_care(home, monkeypatch, look, capsys, field):
+    record = saved_record(home, look)
+    del record["statements"]
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", f"{field}=open"]) == 2
+    assert snapshot(home) == before
+    assert f"did not keep the statements needed for {field}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [
+    (["pin", "[ap:VIEW]", "implementers"], ["pin", "[ap:VIEW]", "implementers"]),
+    (["pin", "[ap:VIEW]", "prompt author", "off"], ["pin", "[ap:VIEW]", "prompt author", "off"]),
+    (["never", "glm53sub-max", "audits"], ["never", "glm53sub-max", "audits"]),
+    (["hold", "[ap:VIEW]", "2"], ["hold", "[ap:VIEW]", "2"]),
+    (["hold", "[ap:VIEW]", "off"], ["hold", "[ap:VIEW]", "off"]),
+    (["set", "[ap:VIEW]", "class", "important"], ["set", "[ap:VIEW]", "class", "important"]),
+    (["set", "[ap:VIEW]", "care", "open"], ["set", "[ap:VIEW]", "care", "open"]),
+])
+def test_corrections_only_delegate_their_exact_key(home, monkeypatch, capsys, arguments, expected):
+    calls = []
+    def invoke(argv):
+        calls.append(argv)
+        return {"exit_code": 0, "stdout": "changed only the requested key\n", "stderr": ""}
+    monkeypatch.setattr(module(), "_invoke", invoke)
+    before = snapshot(home)
+    assert module().main(arguments) == 0
+    assert calls == [["allocator_statements", *expected]]
+    assert snapshot(home) == before
+    assert capsys.readouterr().out == "changed only the requested key\n"
+
+
+def test_missing_gate_is_lazy_and_changes_nothing(home, monkeypatch, look, capsys):
+    saved_record(home, look)
+    forbid_commands(monkeypatch)
+    original = module().importlib.import_module
+    def missing(name):
+        if name == "oc_allocator_price":
+            raise ModuleNotFoundError(name, name=name)
+        return original(name)
+    monkeypatch.setattr(module().importlib, "import_module", missing)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=3"]) == 2
+    assert snapshot(home) == before
+    assert "what-if: not built yet (G2)" in capsys.readouterr().out
+
+
+def test_zero_line_wait_is_not_priced_as_an_invented_active_plan(home, monkeypatch, look, capsys):
+    record = saved_record(home, look)
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=0"]) == 0
+    assert len(seen["plans"]) == 1
+    assert "What if: 0 lines; no active plan to price" in capsys.readouterr().out
+
+
+def test_changed_role_is_named_without_widening_to_its_ladder(look):
+    look["programs"][0]["role_seats"]["prompt author"]["agent"] = "sol61-xhigh"
+    text = module().render(look, {}, compile_fixture(look))
+    assert "prompt author: sol61-xhigh" in text
+    assert "prompt authors: sol61-xhigh" not in text
+
+
+def test_fixture_status_identifies_the_short_window(home, monkeypatch, look, capsys):
+    monkeypatch.setenv("OC_USAGE_DB", str(home / "no-ledger"))
+    (home / "looks" / "fixture.json").write_text(json.dumps(
+        {"allocation": look, "compiled_programs": compile_fixture(look)}))
+    assert module().main(["status", "--usage", str(FIXTURES / "usage.json"),
+                          "--running", str(FIXTURES / "running.json"), "--now", str(look["look"])]) == 0
+    text = capsys.readouterr().out
+    assert text.startswith("ALLOCATOR · " + module()._when(look["look"]))
+    assert "100/100 points" in text
+    assert "five-hour window, not its monthly budget" in text
+    assert "as written" in text and "cast comparison unavailable" not in text
+
+
+def test_missing_statements_script_reports_the_gate(monkeypatch, capsys):
+    monkeypatch.setattr(module(), "_invoke", lambda args: {
+        "exit_code": 2, "stdout": "", "stderr": "oc.sh: no script oc_allocator_statements.py"})
+    assert module().main(["hold", "[ap:VIEW]", "2"]) == 2
+    assert capsys.readouterr().out == "hold: not built yet (G2)\n"
+
+
+def test_line_a_pool_slice_is_pinned(tmp_path, ledger):
+    import allocator_status
+    previous = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        report = allocator_status.build_status(
+            json.loads((FIXTURES / "usage.json").read_text()), {"sessions": []}, now=1794816000,
+            ledger_settings=ledger, ledger_path=tmp_path / "no-ledger")
+        assert module()._pool_lines(report) == (FIXTURES / "pools-utc.txt").read_text().splitlines()
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
+# Reuse line A's real fixtures rather than manufacturing a second windows builder.
+from test_allocator_status import db_path  # noqa: E402,F401
+from test_allocator_windows import usage, ledger  # noqa: E402,F401

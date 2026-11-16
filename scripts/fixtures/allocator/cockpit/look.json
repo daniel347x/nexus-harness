@@ -1,0 +1,32 @@
+{
+  "schema": "seat-allocation/2",
+  "look": 1794816000,
+  "mode": "dry_run",
+  "decider": "greedy",
+  "headline": "3 running, 2 waiting · one thing needs you",
+  "next_change": {"at": 1794819600, "what": "Kimi's five-hour window rolls → archive starts", "why": "care flexible admits Kimi, but its short window is full"},
+  "pools": [
+    {"account": "claude:work", "used": 21, "lands": [93, 96], "next_reset": 1794877200, "state": "on line", "binding": "claude:work/weekly", "basis": "measured", "reserve_per_day": 10},
+    {"account": "chatgpt:personal", "used": 6, "lands": [94, 97], "next_reset": 1795300000, "state": "on line", "binding": "chatgpt:personal/weekly", "basis": "measured"},
+    {"account": "kimi:main", "used": 90, "lands": null, "next_reset": 1794819600, "state": "tight", "binding": "kimi:main/rolling_5h", "basis": "measured"},
+    {"account": "ledger:go", "used": 2, "lands": [35, 40], "next_reset": 1795300000, "state": "free", "basis": "estimate"}
+  ],
+  "programs": [
+    {"key": "[ap:VIEW]", "words": "Conversation view", "class": "ordinary", "care": "flexible", "state": "running", "lines": 2, "audit_level": "thorough", "seats": {"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 1}, {"agent": "glm53sub-max", "seat": "glm-5.3@max", "lines": 1}], "findings": {"agent": "astra-max", "seat": "gpt-6-astra@max"}, "deciding": {"agent": "fable52-max", "seat": "claude-fable-5-2@max"}}, "role_seats": {"prompt author": {"agent": "opus55-max", "seat": "claude-opus-5-5@max"}}, "pace_hours": 3, "finish": {"median": 1795100000, "p90": 1795300000, "label": "prior"}, "why": "its third of ChatGPT's line carries one line; GLM is acceptable and free; Astra and Fable are two passes in findings and deciding", "to_change_it": ["care careful → one line on Sol only", "class important → one more line on Sol"], "break_even": "would go back to Sol if ChatGPT had 6 more points by Wednesday", "changes": [{"what": "implementers: add GLM ×1", "applies_at": "next launch"}]},
+    {"key": "[ap:ARCHIVE]", "words": "Archive old programs", "class": "ordinary", "care": "flexible", "state": "waiting", "lines": 0, "audit_level": "standard", "seats": {}, "pace_hours": 0, "why": "its short Kimi window is full; the monthly budget still has room", "to_change_it": ["care careful → wait for ChatGPT's weekly reset"]},
+    {"key": "[ap:DAEMON]", "words": "Daemon fixes", "class": "ordinary", "care": "careful", "state": "paused", "lines": 0, "seats": {}, "pace_hours": -1, "why": "Claude ran 3.4 h ahead of its line; this is lowest in your queue on Claude", "to_change_it": ["class important → larger ceiling when its turn resumes"]},
+    {"key": "[ap:DOCS]", "words": "Docs sweep", "class": "background", "care": "open", "state": "running", "lines": 1, "seats": {"helpers": {"agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max"}}, "pace_hours": 0, "finish": {"median": 1794820000, "p90": 1794830000, "label": "unmeasured"}, "why": "open admits last resort; Go is estimated, never checked against Go", "to_change_it": ["care flexible → no last resort seats"]},
+    {"key": "[ap:SIGNAL]", "words": "Sample Swarm", "class": "important", "care": "strict", "state": "running", "lines": 3, "seats": {}, "pace_hours": 0, "finish": {"median": 1795100000, "p90": 1795300000, "label": "measured"}, "why": "strict keeps the cast as written", "to_change_it": ["class critical → the full pool line"]}
+  ],
+  "waiting": [
+    {"key": "[ap:ARCHIVE]", "until": 1794819600, "for": "Kimi's five-hour window, not its monthly budget", "reason": "window_watch"},
+    {"key": "[ap:DAEMON]", "until": 1794823200, "for": "Claude to be back on its line", "reason": "turn"}
+  ],
+  "due_next": [{"key": "[ap:VIEW]", "change": "lines 3 → 2; implementers add GLM", "at": "next launch", "sent": 1794815700, "delivery_state": "queued"}],
+  "needs_you": ["GLM has 119,000 credits expiring Sunday; no queued program may use them beyond its listed seats."],
+  "last_changes": [{"key": "[ap:VIEW]", "what": "implementers add GLM ×1", "at": 1794815700}],
+  "options": [],
+  "actions": [],
+  "notes": ["~ prior; ? unmeasured. Use oc.sh allocator price --program [ap:VIEW] --vary audit_level=light,standard,thorough for the same five pieces, not a solver score."],
+  "dry_run_paragraph": "In this dry run, nothing was sent. It would add one GLM implementer to Conversation view at the next launch because flexible admits that acceptable seat, wait for Kimi's short window before starting Archive old programs, and leave Sample Swarm's strict cast as written."
+}
