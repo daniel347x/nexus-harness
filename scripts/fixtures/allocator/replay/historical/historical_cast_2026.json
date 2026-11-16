@@ -1,0 +1,226 @@
+{
+  "note": "Historical cast ordering from the 2026 replay, not Dan's policy (Grok is never placed above GLM). Authorized exception [ap:S17IQO]; only this benchmark reads it.",
+  "options": {
+    "g_doing": [
+      [
+        "sol-xhigh",
+        "gpt",
+        0.038461538461538464,
+        1,
+        false
+      ],
+      [
+        "opus-xhigh",
+        "cl",
+        0.048888888888888885,
+        2,
+        false
+      ],
+      [
+        "kimi-max",
+        "kimi",
+        0.3748792270531401,
+        4,
+        true
+      ],
+      [
+        "grok-high",
+        "grok",
+        0.13333333333333333,
+        5,
+        false
+      ],
+      [
+        "glm-flash-max",
+        "glm",
+        0.2657142857142857,
+        6,
+        true
+      ],
+      [
+        "deepseek-max",
+        "go",
+        0.43478260869565216,
+        7,
+        true
+      ]
+    ],
+    "g_cond": [
+      [
+        "sol-xhigh",
+        "gpt",
+        0.038461538461538464,
+        4,
+        false
+      ],
+      [
+        "opus-xhigh",
+        "cl",
+        0.02205673758865248,
+        1,
+        false
+      ],
+      [
+        "deepseek-clerk",
+        "go",
+        0.010638297872340424,
+        8,
+        true
+      ]
+    ],
+    "g_sup": [
+      [
+        "sol-xhigh",
+        "gpt",
+        0.038461538461538464,
+        1,
+        false
+      ],
+      [
+        "deepseek-max",
+        "go",
+        0.39929015084294583,
+        3,
+        true
+      ],
+      [
+        "glm-flash-max",
+        "glm",
+        0.24402332361516035,
+        4,
+        true
+      ]
+    ],
+    "c_doing": [
+      [
+        "opus-xhigh",
+        "cl",
+        0.015873015873015872,
+        2,
+        false
+      ],
+      [
+        "sol-xhigh",
+        "gpt",
+        0.012487512487512488,
+        1,
+        false
+      ],
+      [
+        "kimi-max",
+        "kimi",
+        0.12171403475751301,
+        4,
+        true
+      ],
+      [
+        "grok-high",
+        "grok",
+        0.04329004329004329,
+        5,
+        false
+      ],
+      [
+        "glm-flash-max",
+        "glm",
+        0.08627087198515769,
+        6,
+        true
+      ],
+      [
+        "deepseek-max",
+        "go",
+        0.1411631846414455,
+        7,
+        true
+      ]
+    ],
+    "c_cond": [
+      [
+        "opus-xhigh",
+        "cl",
+        0.015873015873015872,
+        1,
+        false
+      ],
+      [
+        "sol-xhigh",
+        "gpt",
+        0.02767864504198909,
+        4,
+        false
+      ],
+      [
+        "deepseek-clerk",
+        "go",
+        0.007655795437145918,
+        8,
+        true
+      ]
+    ],
+    "c_sup": [
+      [
+        "opus-xhigh",
+        "cl",
+        0.015873015873015872,
+        1,
+        false
+      ],
+      [
+        "sol-xhigh",
+        "gpt",
+        0.008974358974358975,
+        1,
+        false
+      ],
+      [
+        "deepseek-max",
+        "go",
+        0.09316770186335403,
+        3,
+        true
+      ],
+      [
+        "glm-flash-max",
+        "glm",
+        0.05693877551020408,
+        4,
+        true
+      ]
+    ]
+  },
+  "pools": [
+    "gpt",
+    "cl",
+    "grok",
+    "kimi",
+    "glm",
+    "go"
+  ],
+  "fixed": {
+    "anthropic": [
+      "cl",
+      0.015873015873015872
+    ],
+    "xai": [
+      "grok",
+      0.1111111111111111
+    ],
+    "kimi-code-plan-global": [
+      "kimi",
+      0.14992503748125938
+    ],
+    "opencode-go": [
+      "go",
+      2.1739130434782608
+    ]
+  },
+  "classes": {
+    "implementer": "doing",
+    "exhaustive": "doing",
+    "conductor": "cond",
+    "support": "sup"
+  },
+  "gpt": 0.038461538461538464,
+  "sample_swarm": "[ap:SWSMP1]"
+}
