@@ -774,6 +774,32 @@ class SeatBaseIdentity(unittest.TestCase):
                 P.parse_manifest(bad, full=True)
         self.assertEqual(P.parse_manifest("symbol foo", full=True)["maps"], [])      # a RECON's proposed lines: no map
 
+    def test_a_bare_symbol_line_is_the_ordinary_guarded_snippet_and_its_flags_override_it(self):
+        """Manager-Session-291 (Dan): a bare `symbol NAME` is beacon.snippet's own ordinary call (its header, file line
+        numbers, head and tail past 64 lines); every flag passes through verbatim; the pre-291 shape is asked for."""
+        import oc_pack as P
+        self.assertEqual(P.symbol_params("foo"), {"source_handle": "foo"})
+        self.assertEqual(P.symbol_params("foo max_lines=0 numbering=none context=20"),
+                         {"source_handle": "foo", "max_lines": 0, "numbering": "none", "context": 20})
+        self.assertEqual(P.symbol_params("foo start_line=3 end_line=9 file_path=/mnt/e/r/a.py"),
+                         {"source_handle": "foo", "start_line": 3, "end_line": 9, "file_path": "/mnt/e/r/a.py"})
+        for bad in ("", "foo lines=3", "foo max_lines=x", "foo numbering"):
+            with self.assertRaises(SystemExit):
+                P.symbol_params(bad)
+
+        class WF:
+            def __init__(self):
+                self.calls = []
+
+            async def call(self, family, verb, params):
+                self.calls.append((family, verb, params))
+                return "[snippet: E:\\r\\a.py | lines 1-2 of 9 | 2 lines, 9 bytes, ~3 tokens]\n1 | def foo():\n2 |     pass"
+
+        wf = WF()
+        out = asyncio.run(P.render_items([("symbol", "foo", "")], wf=wf))
+        self.assertEqual(wf.calls, [("beacon", "snippet", {"source_handle": "foo"})])
+        self.assertTrue(out[0][2].startswith("[snippet: E:\\r\\a.py | lines 1-2"))
+
     def test_a_seat_base_requires_a_map(self):
         with self.assertRaisesRegex(SystemExit, "SNAPSHOT MAP"):
             self.S.canon_manifest({"maps": [], "skyview": None, "items": [("symbol", "foo", "")]}, "manifest [ap:M]")

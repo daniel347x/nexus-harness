@@ -416,6 +416,36 @@ def test_guard_stubs_are_not_bodies_and_real_head_tail_reads_keep_partial_covera
     assert result["coverage"]["status"] == "partial"
 
 
+def test_a_bare_symbol_line_is_the_guarded_snippet_and_a_long_one_reads_partial_guarded():
+    """Manager-Session-291: the shared oc_pack default is beacon.snippet's ordinary call, for the boom too. A long
+    symbol's head and tail is a true partial (the guarded-snippet reason); a short one is whole; flags pass through."""
+    long = ("[snippet: E:\\r\\a.py | lines 1069-1234 of 1520 | 166 lines, 11368 bytes, ~3790 tokens]\n"
+            "1069 | async def long_one():\n"
+            " ... | ... 102 lines not shown (1117-1218); read them with start_line=1117, end_line=1218\n"
+            "1234 |     return merged")
+    short = "[snippet: E:\\r\\a.py | lines 10-11 of 1520 | 2 lines, 30 bytes, ~10 tokens]\n10 | def short_one():\n11 |     pass"
+
+    class SnippetWF(FakeWF):
+        async def call(self, family, verb, params=None):
+            self.calls.append((family, verb, dict(params or {})))
+            return long if params["source_handle"] == "long_one" else short
+
+    wf = SnippetWF()
+    result = asyncio.run(research.render_manifest(
+        "symbol long_one\nsymbol short_one\nsymbol short_one start_line=10 end_line=11 max_lines=0\n", wf=wf))
+    assert [call[2] for call in wf.calls] == [{"source_handle": "long_one"}, {"source_handle": "short_one"},
+                                              {"source_handle": "short_one", "start_line": 10, "end_line": 11,
+                                               "max_lines": 0}]
+    first, second, third = result["items"]
+    assert first["status"] == "partial" and first["qualifications"] == [research.GUARDED_SNIPPET]
+    assert "start_line=1117, end_line=1218" in result["text"] and "1234 |     return merged" in result["text"]
+    assert second["status"] == "rendered" and second["full"] is True
+    assert third["status"] == "rendered" and third["full"] is False
+    assert third["windows"] == [{"family": "beacon", "verb": "snippet", "start_line": 10, "end_line": 11}]
+    assert result["coverage"]["status"] == "partial"
+    assert [gap["reason"] for gap in result["gaps"]] == [research.GUARDED_SNIPPET]
+
+
 def test_saved_acknowledgement_file_does_not_become_evidence(tmp_path):
     saved = tmp_path / "ack.json"
     saved.write_text('{"success":true,"output_file":"/absolute/report.txt","message":"ACK ONLY"}', encoding="utf-8")

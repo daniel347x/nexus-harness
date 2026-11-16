@@ -509,7 +509,8 @@ It may approve a file whole with one manifest `file` line, read deeper (APs anyw
 code/files, session histories, saved queries) and ask the **current Conductor** through `oc.sh ask` (a question's
 agents ask more widely, below), never steers or rulings. Ordered manifests render through `oc_pack` as a library, without a parked seat; per-item gaps do not
 weaken seat-base abort-on-error behavior. Read windows/archive labels/query paging and source hashes remain
-provenance. A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
+provenance. A bare `symbol` line is `beacon.snippet`'s guarded call, as in a seat base (header, file line numbers;
+past 64 lines a partial item whose elision row names the window that reads the rest). A file-write acknowledgement or guard stub is not an evidence body. A stopped gatherer is not ready.
 The displayed account names the gatherer's actual model.
 
 **Tool mode: every question, answered by agents that dig** (`oc_view_answer.py`, `oc_view_sources.py`; design:

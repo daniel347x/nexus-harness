@@ -84,6 +84,9 @@ DEFAULT_HELPER_AGENT = "quick-ds41go-flash"
 HELPER_AGENT_ENV = "OC_VIEW_HELPER_AGENT"
 ALREADY_IN_PACKET = "already in the packet"     # a packet record on the direct route: left out of the hand-off
 NO_SUCH_EARLIER = "no such earlier question"    # an `earlier N` the run did not offer
+# A long `symbol` line's coverage reason: oc_pack's default is beacon.snippet's guarded call (291), a true partial.
+GUARDED_SNIPPET = ("Guarded snippet: its head and tail; the elision row names the start_line/end_line that read the "
+                   "omitted lines.")
 OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in its order; gaps and qualifications are "
                    "not empty sources.")
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
@@ -1070,7 +1073,7 @@ def handoff_texts(rendered: dict) -> tuple[str, str]:
 #   id=oc-view-research@render_manifest,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Renders ordered oc_pack evidence bodies with whole-note reads and per-item gaps while preserving windows archives saved-query provenance and file hashes; first lifts the boom-local earlier N lines (returned in order, an unknown N a gap) so oc_pack and seat bases stay untouched; with packet_handles (tool mode) marks each item packet or outside by node identity (the resolver, never a title; a window the packet does not carry is outside), returns outsideText beside the packet records' text, and on the direct route leaves a packet item out with the gap reason already in the packet.,
+#   comment=Renders ordered oc_pack evidence bodies with whole-note reads and per-item gaps while preserving windows archives saved-query provenance and file hashes; first lifts the boom-local earlier N lines (returned in order, an unknown N a gap) so oc_pack and seat bases stay untouched; with packet_handles (tool mode) marks each item packet or outside by node identity (the resolver, never a title; a window the packet does not carry is outside), returns outsideText beside the packet records' text, and on the direct route leaves a packet item out with the gap reason already in the packet; a bare symbol line is oc_pack's guarded beacon.snippet call, so a long symbol is partial with the GUARDED_SNIPPET reason.,
 # ]
 async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research", coverage=None, packet_handles=None,
                           offered=None, direct=False, packet_files=()) -> dict:
@@ -1172,7 +1175,8 @@ async def render_manifest(manifest: str, *, wf=None, name: str = "Boom research"
                 if facts["acknowledgementOnly"] or facts["guardOnly"]:
                     raise ValueError("Saved acknowledgement/read-guard stub is not a source body.")
                 if facts["guarded"]:
-                    qualifications.append("Source read is guarded/truncated; omitted lines are not covered.")
+                    qualifications.append(GUARDED_SNIPPET if kind == "symbol" else
+                                          "Source read is guarded/truncated; omitted lines are not covered.")
                 page = facts["pagination"]
                 if page:
                     row["pagination"] = page

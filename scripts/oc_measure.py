@@ -14,7 +14,9 @@ THE THREE READ TIERS for a mapped symbol (Dan, [ap:Y6S16M]):
   tier 1  the beacon slice, headings only: name + signature (+ the beacon's tags)       render_symbols headings_only
   tier 2  the same slice with headings_only false: + the docstring and the comments     render_symbols (default)
           slurped from beside the definition (the "why", without the code)
-  tier 3  the whole body, comments included                                             beacon.snippet  (= `symbol` line)
+  tier 3  the code, through beacon.snippet (= a `symbol` line): a bare line is the snippet's guarded call (header,
+          file line numbers, head and tail past 64 lines); a window (start_line/end_line, limit); or the whole body,
+          comments included (max_lines=0). --symbols sizes both the bare line and the whole body.
 
 TOKENS are estimated: bytes ÷ a fixed bytes-per-token figure per model family (Opus ≈ 2.8 on this code-heavy
 content, DeepSeek ≈ 4.6, Qwen ≈ 3.3; fitted from earlier warm-ups). Tokenizers differ, so a target is always "on the
@@ -45,7 +47,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy  # noqa: E402
-from oc_pack import PKG_DIR, PROXY_TTL, block_under, compose, host_path, parse_manifest, render_items  # noqa: E402
+from oc_pack import (PKG_DIR, PROXY_TTL, block_under, compose, host_path, parse_manifest, render_items,  # noqa: E402
+                     symbol_params)
 from oc_seat import agent_model, seat_base_opening  # noqa: E402
 
 OVERHEAD = 26_000        # OpenCode's system prompt + tool definitions in every warm prefix (measured on earlier warm-ups)
@@ -179,11 +182,23 @@ async def _gather(items: list[tuple], wf) -> list[tuple[int | None, str | None]]
     return list(await asyncio.gather(*(render_one(it, wf) for it in items)))
 
 
+def cache_key(item: tuple) -> str:
+    """The render cache's key: the exact manifest line, except that a `symbol` line is keyed by the beacon.snippet call
+    it makes (oc_pack.symbol_params), so a change of oc_pack's symbol default never serves a size rendered under the
+    old one. A line whose flags do not parse keeps its own spelling (rendering it reports the error)."""
+    if item[0] == "symbol":
+        try:
+            return "symbol " + json.dumps(symbol_params(item[1]), sort_keys=True)
+        except SystemExit:
+            pass
+    return f"{item[0]} {item[1]}"
+
+
 async def render_one(item: tuple, wf) -> tuple[int | None, str | None]:
     """(body bytes, None) or (None, error) for one manifest item, through oc_pack.render_items (the path `ensure` uses),
     on the shared connection `wf`; one item at a time so a failure is reported instead of aborting the measurement.
-    Served from the render cache when the same line was rendered in the last CACHE_TTL_S."""
-    key = f"{item[0]} {item[1]}"
+    Served from the render cache when the same call was rendered in the last CACHE_TTL_S (cache_key)."""
+    key = cache_key(item)
     if USE_CACHE and key in _cache():
         return _cache()[key]["bytes"], None
     try:
@@ -203,10 +218,11 @@ async def render_one(item: tuple, wf) -> tuple[int | None, str | None]:
 
 async def tier_sizes(name: str, roots: list[str], wf) -> dict:
     """{t1, t2} bytes for one symbol via render_symbols (headings only / full). Each single-symbol render also carries
-    its folder and file headers (shared when symbols are rendered together), so these are slight over-estimates."""
+    its folder and file headers (shared when symbols are rendered together), so these are slight over-estimates.
+    `name` may be a whole `symbol` line's argument: its flags (`max_lines=0` …) are dropped for these renders."""
     out: dict = {}
     for key, ho in (("t1", True), ("t2", False)):
-        params = {"root_handles": roots, "symbols": [name], "headings_only": ho}
+        params = {"root_handles": roots, "symbols": [name.split()[0]], "headings_only": ho}
         txt, err = await render_one(("render", f"lightning_rod render_symbols {json.dumps(params)}", ""), wf)
         out[key] = txt
         if err:
@@ -265,7 +281,7 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
         t = r["bytes"] / bpt
         run += t
         tag = f" *({r['fixed']})*" if r["fixed"] else ""
-        dup = " *(also in the symbol map)*" if r["kind"] == "symbol" and r["arg"] in in_map else ""
+        dup = " *(also in the symbol map)*" if r["kind"] == "symbol" and r["arg"].split()[0] in in_map else ""
         L.append(f"| {i} | {r['kind']} | `{label(r['kind'], r['arg'])}`{tag}{dup} | {r['bytes'] / 1024:,.1f} | {k(t)} | "
                  f"{100 * t / total_tokens:.1f}% | {k(run)} |")
     by_kind: dict[str, int] = {}
@@ -305,7 +321,7 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
         if r["kind"] == "symbol" and r["arg"] in tiers and tiers[r["arg"]].get("t2"):
             t2 = tiers[r["arg"]]["t2"] / bpt
             t1 = (tiers[r["arg"]].get("t1") or 0) / bpt
-            dup = " (already in the symbol map: dropping the body loses nothing from tier 2)" if r["arg"] in in_map else ""
+            dup = " (already in the symbol map: dropping the body loses nothing from tier 2)" if r["arg"].split()[0] in in_map else ""
             L.append(f"| symbol `{r['arg']}`{dup} | {k(now)} | {k(t2)} | {k(now - t2)} | {k(t1)} |")
         else:
             L.append(f"| {r['kind']} `{label(r['kind'], r['arg'])}` | {k(now)} | — | — | — |")
@@ -314,7 +330,7 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
               "line with root_handles in the manifest).*"]
     if a.tiers and tiers:
         L += ["", "## Every symbol line at the three tiers", "",
-              "| Symbol | tier 1 | tier 2 | tier 3 (body, as now) |", "|---|---|---|---|"]
+              "| Symbol | tier 1 | tier 2 | tier 3 (the line as written) |", "|---|---|---|---|"]
         body = {r["arg"]: r["bytes"] for r in rows if r["kind"] == "symbol"}
         for name in sorted(tiers, key=lambda n: -body.get(n, 0)):
             t = tiers[name]
@@ -330,16 +346,18 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
 
 async def measure_symbols(a, bpt: float, roots: list[str], wf) -> list[str]:
     L = [f"# 📏 Candidate symbols at the three read tiers · agent `{a.agent}`", "",
-         "| Symbol | tier 1 (headings) | tier 2 (slice with comments) | tier 3 (full body) |", "|---|---|---|---|"]
+         "| Symbol | tier 1 (headings) | tier 2 (slice with comments) | tier 3 · bare `symbol` line (guarded) "
+         "| tier 3 · whole body (`max_lines=0`) |", "|---|---|---|---|---|"]
     res = []
     for name in a.symbols:
-        body, err = await render_one(("symbol", name, ""), wf)
+        guarded, err = await render_one(("symbol", name, ""), wf)
+        whole, _ = await render_one(("symbol", f"{name} max_lines=0", ""), wf) if not err else (None, None)
         t = {} if err else (await tier_sizes(name, roots, wf) if roots else {})
-        res.append((name, t, body, err))
-    for name, t, body, err in sorted(res, key=lambda x: -(x[2] or 0)):
+        res.append((name, t, guarded, whole, err))
+    for name, t, guarded, whole, err in sorted(res, key=lambda x: -(x[3] or x[2] or 0)):
         f = lambda b: k(b / bpt) if isinstance(b, int) else "—"  # noqa: E731
         note = f" ⚠️ {err[:80]}" if err else ""
-        L.append(f"| `{name}`{note} | {f(t.get('t1'))} | {f(t.get('t2'))} | {f(body)} |")
+        L.append(f"| `{name}`{note} | {f(t.get('t1'))} | {f(t.get('t2'))} | {f(guarded)} | {f(whole)} |")
     if not roots:
         L += ["", "*Tiers 1–2 skipped: no `--map-root`.*"]
     return L

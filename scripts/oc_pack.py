@@ -102,6 +102,7 @@ def parse_manifest(text: str, full: bool = False):
         skyview [ap:Y]                     the program's SkyView, at most one: rendered right after the map(s)
         note ‹one line›  |  note … end       introduces the NEXT item or the skyview (what it is, why it is here)
         ap · file · dock · estate · symbol · render · text   the material, one resource each, in reading order
+                                           (`symbol NAME [key=value …]`: beacon.snippet, guarded by default; symbol_params)
     The rendered order is fixed: map(s) → SkyView → the material in the order written. Worker clauses do not go in a
     manifest (each seat's dispatch lists them). `purpose` / `preface` / `preface-ap` are retired: a loud error.
     Returns ("", items) with items = [(kind, arg, note)], or with full=True the dict
@@ -167,15 +168,28 @@ def parse_manifest(text: str, full: bool = False):
     return "", items
 
 
-SYMBOL_DEFAULTS = {"numbering": "none", "max_lines": 0, "context": 20}   # whole body, raw, 20 lines around
+# A bare `symbol NAME` is beacon.snippet's own ordinary call (Dan, Manager-Session-291): its header (file, line range,
+# size), file line numbers, and past 64 lines the head and tail with one elision row naming the window that reads the
+# rest. Seat bases and the boom alike. The pre-291 shape (whole body, raw, 20 lines around) is `max_lines=0
+# numbering=none context=20`, written on the line.
+SYMBOL_DEFAULTS: dict = {}
 SYMBOL_FLAGS = {"file_path": str, "symbol_kind": str, "numbering": str, "coordinates": str, "context": int,
                 "start_line": int, "end_line": int, "limit": int, "max_lines": int}
 
 
+# @beacon[
+#   id=oc-pack@symbol_params,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A manifest symbol line (a name and optional key-value flags) → beacon.snippet params for seat bases · oc_measure · the boom: a bare name is the snippet's ordinary guarded call (header · file line numbers · head and tail past 64 lines); every flag passes through verbatim (max_lines 0 for the whole body).,
+# ]
 def symbol_params(rest: str) -> dict:
-    """`symbol ‹name› [key=value …]` → beacon.snippet params (Manager-Session-076). Flags are beacon.snippet's own
-    parameters, passed through verbatim over SYMBOL_DEFAULTS (whole body, no guard, raw, context 20), so a bare
-    `symbol foo` renders exactly as before. Unknown keys and bad integers are loud errors."""
+    """`symbol ‹name› [key=value …]` → beacon.snippet params (Manager-Session-076; default 291). Flags are
+    beacon.snippet's own parameters, passed through verbatim over SYMBOL_DEFAULTS (empty since 291), so a bare
+    `symbol foo` is the snippet's ordinary guarded call: its `[snippet: file | lines …]` header, file line numbers,
+    and past 64 lines the head and tail with an elision row naming the window that reads the rest. A window
+    (`start_line`/`end_line`, `limit`), `max_lines=0` (the whole body), `numbering`, `context` or `file_path` override
+    it per line. Unknown keys and bad integers are loud errors."""
     parts = rest.split()
     if not parts:
         raise SystemExit("❌ manifest: `symbol` needs a name")
