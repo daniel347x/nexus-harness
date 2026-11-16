@@ -129,6 +129,25 @@ def dated(window):
             and number(window.get("resets_at")))
 
 
+# @beacon[
+#   id=oc-allocator-loop@period_start,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Finds the current dated allowance's start from its width and the recorded expired reset; old spend and elapsed time never enter the next allowance.,
+# ]
+def period_start(window, now, previous_reset=None):
+    """Use known allowance boundaries, including a reset when width is absent."""
+    starts = []
+    if dated(window):
+        width = window.get("seconds")
+        if number(width) and width > 0:
+            starts.append(window["resets_at"] - width)
+        if (number(previous_reset) and previous_reset <= now and
+                previous_reset < window["resets_at"]):
+            starts.append(previous_reset)
+    return max(starts, default=None)
+
+
 def reserve(window, now):
     return float(window.get("reserve_per_day") or 0) * max(
         0, (window.get("resets_at") or now) - now) / 86400
@@ -164,7 +183,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Adapts Stage 1 windows once including the shared landing range reader then joins native prices permissions and commitments; unknown child conversions stay unmeasured.,
+#   comment=Adapts windows and joins native prices permissions and commitments; priced credit spend stays in its dated allowance while cap debits retain every selected call.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -175,6 +194,8 @@ def build_problem(windows, programs, prices, state, now):
     ratio; target-native rates are not converted again. Unknown conversions
     leave child point prices unmeasured, not copied from the parent allowance.
     Landing ranges come unchanged from line A's attach_pace reader.
+    Timestamped credit spend is allowance-local; cap debits retain all selected
+    calls without changing the existing whole-program cap semantics.
     """
     cfg = defaults(programs)
     read_lands = importlib.import_module("allocator_status")._lands
@@ -301,7 +322,7 @@ def build_problem(windows, programs, prices, state, now):
         p["current"]["role_seats"] = copy.deepcopy(saved.get("role_seats") or {})
         p["current"]["logins"] = copy.deepcopy(saved.get("logins") or {})
         p["current"]["final_audit"] = saved.get("final_audit", p.get("final_audit", False))
-        p["measured_spend"] = {}
+        p["measured_spend"], p["cap_debits"] = {}, {}
         for call in prices.get("priced_cells", []):
             if call.get("program") != p.get("program"):
                 continue
@@ -309,7 +330,13 @@ def build_problem(windows, programs, prices, state, now):
                 continue
             for w in adapted:
                 if dated(w) and call["pool"] == w["account"] and call["unit"] == w["unit"]:
-                    p["measured_spend"][w["id"]] = p["measured_spend"].get(w["id"], 0) + call["cost"]
+                    wid = w["id"]
+                    p["cap_debits"][wid] = p["cap_debits"].get(wid, 0) + call["cost"]
+                    start = period_start(w, now, saved.get("credit_resets", {}).get(wid))
+                    if start is None:
+                        start = saved.get("credit_period_starts", {}).get(wid)
+                    if start is None or not number(call.get("timestamp")) or call["timestamp"] >= start:
+                        p["measured_spend"][wid] = p["measured_spend"].get(wid, 0) + call["cost"]
         for cost in (prices.get("costs", {}).get("rows", []) if "priced_cells" not in prices else []):
             if cost.get("program") != p.get("program"):
                 continue
@@ -319,6 +346,7 @@ def build_problem(windows, programs, prices, state, now):
             for w in adapted:
                 if dated(w) and cost["pool"] == w["account"] and cost["unit"] == w["unit"]:
                     p["measured_spend"][w["id"]] = p["measured_spend"].get(w["id"], 0) + cell["value"]
+                    p["cap_debits"][w["id"]] = p["cap_debits"].get(w["id"], 0) + cell["value"]
         for ladder, block in p["ladders"].items():
             if not block.get("seats"):
                 continue
@@ -405,18 +433,18 @@ def build_problem(windows, programs, prices, state, now):
 #   id=oc-allocator-loop@update_credits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Accrues running and paused dated-window buckets with debt and one day of depth; queued programs discard old banked credit and begin at zero.,
+#   comment=Accrues running and paused buckets only within their dated allowance; resets discard expired credit extras and line baselines while queued programs bank none.,
 # ]
 def update_credits(problem, state, spend, *, since):
-    """Only running and paused programs earn pace; waiting in the queue banks none."""
+    """Partition credit and elapsed time at resets; queued time earns no pace."""
     now, cfg = problem["now"], problem["language"]["defaults"]
-    dt = max(0, now - since) / 3600
     for p in problem["programs"]:
         saved = state["programs"].setdefault(p["key"], {})
         units = saved.setdefault("credit_units", {})
         hours = saved.setdefault("credit_hours", {})
         rates = saved.setdefault("credit_rates", {})
         resets = saved.setdefault("credit_resets", {})
+        starts = saved.setdefault("credit_period_starts", {})
         accruing = saved.get("state", p["state"]) in {"running", "paused"}
         for w in problem["windows"]:
             if w["account"] not in program_accounts(p, problem["windows"]):
@@ -426,16 +454,27 @@ def update_credits(problem, state, spend, *, since):
                 continue
             wid = w["id"]
             pace = p["share"] * max(0, rate)
+            previous_reset = resets.get(wid)
+            start = period_start(w, now, previous_reset)
+            if start is None:
+                start = starts.get(wid)
+            else:
+                starts[wid] = start
+            dt = max(0, now - max(since, start if start is not None else since)) / 3600
             old = units.get(wid, hours.get(wid, 0) * rates.get(wid, pace))
             if not accruing:
                 old = 0
-            if resets.get(wid) is not None and resets[wid] != w["resets_at"] and resets[wid] <= now:
+            changed_period = (previous_reset is not None and previous_reset != w["resets_at"] and
+                              previous_reset <= now)
+            if changed_period:
                 old = 0                  # Expired room is not banked into the new allowance.
+                saved.setdefault("credit_at_last_change", {})[wid] = 0
             amount = spend.get(p["key"], p.get("measured_spend", {})).get(wid, 0)
             if isinstance(amount, dict):
                 amount = amount.get("value") if amount.get("label") == "measured" else 0
             amount = amount if number(amount) else 0
-            extra = saved.get("extras", {}).get(wid, 0) + saved.get("extras_rates", {}).get(wid, 0) * dt
+            extra = (0 if changed_period else saved.get("extras", {}).get(wid, 0) +
+                     saved.get("extras_rates", {}).get(wid, 0) * dt)
             refill = pace * dt + extra if accruing else 0
             units[wid] = min(cfg["credit_hours"] * pace, old + refill - amount)
             hours[wid] = units[wid] / pace if pace > 0 else 0
@@ -2078,10 +2117,10 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Debits unseen spend and journals login and program actions before submission; definite not-sent steers preserve allocation and remain visible while state and cursor are saved last.,
+#   comment=Debits each selected call once to caps and only its current allowances to credit; journals login and program actions with not-sent allocations unchanged and saves state last.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Commit spend ids with their credit and cap debits, and state last.
+    """Commit spend ids with period-local credit and whole-program cap debits.
 
     Login actions precede program launches and never mutate program state.
     Fresh positive-work choices are separate from historical fallback. Steers
@@ -2104,7 +2143,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     initial = build_problem(windows, programs, prices, state, now)
     spend = prices.get("spend", {p["key"]: p["measured_spend"] for p in initial["programs"]})
     update_credits(initial, state, spend, since=state.get("last_look_at", now))
-    for key, amounts in spend.items():
+    cap_debits = prices.get("spend", {p["key"]: p["cap_debits"] for p in initial["programs"]})
+    for key, amounts in cap_debits.items():
         saved = state["programs"].setdefault(key, {})
         for wid, value in amounts.items():
             value = value.get("value", 0) if isinstance(value, dict) else value

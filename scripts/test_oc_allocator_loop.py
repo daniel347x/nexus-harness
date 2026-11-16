@@ -808,6 +808,102 @@ def test_unused_watch_does_not_bypass_seat_stand(fixture):
     assert row["seats"] == p["current"]["seats"]
 
 
+def test_reset_splits_priced_spend_and_keeps_cap_debit_once(fixture, tmp_path):
+    free_preferred(fixture)
+    now = fixture["now"]
+    w = fixture["windows"][0]
+    w.update(used=0, resets_at=now + 162 * 3600)
+    month = copy.deepcopy(w)
+    month.update(id="chatgpt:personal/monthly", kind="monthly", seconds=30 * 86400,
+                 resets_at=now + 20 * 86400)
+    fixture["windows"].append(month)
+    fixture["prices"].pop("spend")
+    fixture["prices"]["priced_cells"] = [
+        {"id": name, "timestamp": now - ago * 3600, "program": "[ap:EXAMPLE]",
+         "pool": "chatgpt:personal", "unit": "points", "cost": cost}
+        for name, ago, cost in (("old-week", 6 + 1 / 3600, 10), ("new-week", 1, 2), ("at-reset", 6, 3))]
+    state = seeded(fixture, running=True)
+    state.update(last_look_at=now - 12 * 3600, spend_cursor={"started_at": None, "seen": {}})
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=["chatgpt:personal"],
+        credit_units={w["id"]: 100}, credit_hours={w["id"]: 10},
+        credit_rates={w["id"]: 1}, credit_resets={w["id"]: now - 6 * 3600},
+        credit_at_last_change={w["id"]: 10})
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    row = record["problem"]["programs"][0]
+    assert row["measured_spend"][w["id"]] == 5
+    assert row["measured_spend"][month["id"]] == 15  # Same call, different dated allowance.
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    assert saved["credit_units"][w["id"]] == pytest.approx(saved["credit_rates"][w["id"]] * 6 - 5)
+    assert saved["credit_at_last_change"][w["id"]] == 0
+    assert saved["cap_spend"][w["id"]] == 15 and saved["cap_spend"][month["id"]] == 15
+    # Replay only the producer's next overlap, not an invented full-history feed.
+    fixture["prices"]["priced_cells"] = [c for c in fixture["prices"]["priced_cells"]
+                                        if c["timestamp"] >= now - loop.SPEND_OVERLAP_SECONDS]
+    fixture["now"] += 900
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert record["problem"]["programs"][0]["measured_spend"] == {}
+    assert state["programs"]["[ap:EXAMPLE]"]["cap_spend"][w["id"]] == 15
+
+
+@pytest.mark.parametrize("elapsed_since_reset,known_width", [(0, True), (.125, True), (6, True), (6, False)])
+def test_reset_discards_old_baseline_and_pre_reset_accrual(fixture, elapsed_since_reset, known_width):
+    free_preferred(fixture)
+    now = fixture["now"]
+    w = fixture["windows"][0]
+    reset = now - elapsed_since_reset * 3600
+    w.update(used=0, resets_at=reset + w["seconds"])
+    if not known_width:
+        w["seconds"] = None
+    state = seeded(fixture, running=True)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved.update(lines=2, running_accounts=["chatgpt:personal"],
+                 credit_units={w["id"]: 100}, credit_hours={w["id"]: 10},
+                 credit_rates={w["id"]: 1}, credit_resets={w["id"]: reset},
+                 credit_at_last_change={w["id"]: 10})
+    pr = loop.build_problem(fixture["windows"], fixture["programs"], fixture["prices"], state, now)
+    loop.update_credits(pr, state, {}, since=now - 36 * 3600)
+    assert saved["credit_hours"][w["id"]] == pytest.approx(elapsed_since_reset)
+    assert saved["credit_at_last_change"][w["id"]] == 0
+    loop.apply_rules(pr, state)
+    assert pr["programs"][0]["rule"]["lines"] == (3 if elapsed_since_reset >= 4 else 2)
+
+
+def test_reset_without_width_retains_edge_for_late_old_call(fixture):
+    free_preferred(fixture)
+    now = fixture["now"]
+    w = fixture["windows"][0]
+    w.update(used=0, seconds=None, resets_at=now + 7 * 86400)
+    state = seeded(fixture, running=True)
+    state["programs"]["[ap:EXAMPLE]"].update(credit_resets={w["id"]: now - 900})
+    pr = loop.build_problem(fixture["windows"], fixture["programs"], fixture["prices"], state, now)
+    loop.update_credits(pr, state, {}, since=now - 3600)
+    fixture["prices"]["priced_cells"] = [{
+        "id": "late-old-period", "timestamp": now - 1000, "program": "[ap:EXAMPLE]",
+        "pool": "chatgpt:personal", "unit": "points", "cost": 10}]
+    pr = loop.build_problem(fixture["windows"], fixture["programs"], fixture["prices"], state, now + 60)
+    assert w["id"] not in pr["programs"][0]["measured_spend"]
+    assert pr["programs"][0]["cap_debits"][w["id"]] == 10
+
+
+def test_reset_baseline_alone_never_causes_a_throttle_cut(fixture):
+    free_preferred(fixture)
+    now = fixture["now"]
+    w = fixture["windows"][0]
+    reset = now - 450
+    w.update(used=0, resets_at=reset + w["seconds"])
+    state = seeded(fixture, running=True)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved.update(lines=2, running_accounts=["chatgpt:personal"],
+                 credit_resets={w["id"]: reset}, credit_at_last_change={w["id"]: 10})
+    pr = loop.build_problem(fixture["windows"], fixture["programs"], fixture["prices"], state, now)
+    loop.update_credits(pr, state, {}, since=reset)
+    assert saved["credit_hours"][w["id"]] == pytest.approx(.125)
+    loop.apply_rules(pr, state)
+    assert pr["programs"][0]["rule"]["lines"] == 2
+    assert saved["credit_at_last_change"][w["id"]] == 0
+
+
 @pytest.mark.parametrize("hours,old,pauses", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
 def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
     free_preferred(fixture)
