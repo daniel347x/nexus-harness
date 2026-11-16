@@ -2,9 +2,11 @@
 import copy
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import types
+import time
 
 import pytest
 
@@ -140,12 +142,14 @@ def test_old_workflowy_flag_is_not_reachable():
     assert error.value.code == 2
 
 
-def test_publish_missing_gate_writes_local_then_reports(home, monkeypatch, look, capsys):
+@pytest.mark.parametrize("diagnostic", ["invalid choice: 'publish'",
+                                      "oc.sh: no script oc_allocator_statements.py"])
+def test_publish_missing_gate_writes_local_then_reports(home, monkeypatch, look, capsys, diagnostic):
     stub_pools(monkeypatch, look["look"])
     calls = []
     def missing(arguments):
         calls.append(arguments)
-        return {"exit_code": 2, "stderr": "invalid choice: 'publish'", "stdout": ""}
+        return {"exit_code": 2, "stderr": diagnostic, "stdout": ""}
     monkeypatch.setattr(module(), "_invoke", missing)
     assert module().main(["status", "--publish"]) == 2
     assert (home / "cockpit.txt").exists()
@@ -378,6 +382,31 @@ def test_fixture_status_identifies_the_short_window(home, monkeypatch, look, cap
     assert "100/100 points" in text
     assert "five-hour window, not its monthly budget" in text
     assert "as written" in text and "cast comparison unavailable" not in text
+
+
+def test_missing_statements_script_reports_the_gate(monkeypatch, capsys):
+    monkeypatch.setattr(module(), "_invoke", lambda args: {
+        "exit_code": 2, "stdout": "", "stderr": "oc.sh: no script oc_allocator_statements.py"})
+    assert module().main(["hold", "[ap:VIEW]", "2"]) == 2
+    assert capsys.readouterr().out == "hold: not built yet (G2)\n"
+
+
+def test_line_a_pool_slice_is_pinned(tmp_path, ledger):
+    import allocator_status
+    previous = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        report = allocator_status.build_status(
+            json.loads((FIXTURES / "usage.json").read_text()), {"sessions": []}, now=1794816000,
+            ledger_settings=ledger, ledger_path=tmp_path / "no-ledger")
+        assert module()._pool_lines(report) == (FIXTURES / "pools-utc.txt").read_text().splitlines()
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
 
 
 # Reuse line A's real fixtures rather than manufacturing a second windows builder.

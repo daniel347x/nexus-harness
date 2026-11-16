@@ -337,6 +337,13 @@ def _print_receipt(result):
     return result.get("exit_code") if result.get("exit_code") is not None else 2
 
 
+def _statements_missing(receipt, verb):
+    diagnostic = receipt.get("stderr", "") + receipt.get("stdout", "")
+    return (f"invalid choice: '{verb}'" in diagnostic or
+            ("allocator_statements" in diagnostic and any(
+                word in diagnostic.lower() for word in ("not found", "no such", "no script", "unknown script"))))
+
+
 def _record_view(record, allocation):
     view = copy.deepcopy(allocation)
     if record.get("paragraph"):
@@ -384,10 +391,7 @@ def status(args):
     if args.publish:
         receipt = _invoke(["allocator_statements", "publish", "--file",
                            str((output / "cockpit.txt").resolve())])
-        diagnostic = receipt.get("stderr", "") + receipt.get("stdout", "")
-        if ("invalid choice: 'publish'" in diagnostic or
-                ("allocator_statements" in diagnostic and
-                 any(word in diagnostic.lower() for word in ("not found", "no such", "unknown script")))):
+        if _statements_missing(receipt, "publish"):
             print("publish: not built yet (G2)", file=sys.stderr)
             return 2
         if args.json:
@@ -636,7 +640,11 @@ def correction(args):
         arguments += [args.program, args.lines]
     else:
         arguments += [args.program, args.key, args.value]
-    return _print_receipt(_invoke(["allocator_statements", *arguments]))
+    receipt = _invoke(["allocator_statements", *arguments])
+    if _statements_missing(receipt, args.verb):
+        print(f"{args.verb}: not built yet (G2)")
+        return 2
+    return _print_receipt(receipt)
 
 
 # @beacon[
