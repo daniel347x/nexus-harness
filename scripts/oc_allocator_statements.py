@@ -52,7 +52,14 @@ def _settings(settings=None):
     return json.loads((state_dir() / "settings.json").read_text(encoding="utf-8"))
 
 
+# @beacon[
+#   id=oc-allocator-statements@settings,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Atomically saves the ladders and queue handles in the allocator state directory and preserves the cockpit handle unless Dan supplies another; never configures a page on his behalf.,
+# ]
 def settings(ladders, queue, cockpit_node=None):
+    """Save only the statement handles Dan supplied, with no Workflowy call."""
     result = {"ladders": ladders, "queue": queue}
     if cockpit_node is not None:
         result["cockpit_node"] = cockpit_node
@@ -527,7 +534,14 @@ async def _run(args):
         return 0
 
 
+# @beacon[
+#   id=oc-allocator-statements@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The slow-path statements command dispatches reads settings four exact-key corrections and cockpit publication through the existing Workflowy client; all verbs answer help without opening a client.,
+# ]
 def main(argv=None):
+    """Dispatch the slow-path statement commands through the one shared client."""
     parser = argparse.ArgumentParser(prog="oc.sh allocator_statements", description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
     read_parser = verbs.add_parser("read", help="read and atomically save the last good statements")

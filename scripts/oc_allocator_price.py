@@ -284,7 +284,6 @@ def _refusal(window, rule, amount, until=None):
 
 def _seat_rules(plan, program):
     deciding = program.get("rules", {}).get("deciding_ladders", [])
-    makers = []
     chosen = {**plan.get("seats", {}), **plan.get("role_seats", {})}
     for name, selected in chosen.items():
         definition = program.get("role_overrides", {}).get(name) or program.get("ladders", {}).get(name) or {}
@@ -304,15 +303,20 @@ def _seat_rules(plan, program):
             rating = next((r["rating"] for r in definition.get("seats", []) if r["seat"] == row.get("seat")), row.get("rating", 1))
             if program.get("importance", 0) != 10 and rating + program.get("importance", 0) > 11:
                 return _refusal(None, "care", 1)
-            if any(_role(role) == "implementer" or _role(role) == "quick worker" for role in definition.get("roles", [])):
-                makers.append(family)
-    for name, value in chosen.items():
-        definition = program.get("role_overrides", {}).get(name) or {}
-        if definition.get("ladder", name) not in deciding:
-            continue
-        for row in _choices(value):
-            if model_family(row.get("seat", "").partition("@")[0]) in makers:
-                return _refusal(None, "rule:families", 1)
+    makers = set()
+    for event in ("implementation", "repair"):
+        for line in range(plan.get("lines", 1)):
+            row, _ = _selected(plan, program, PRIORS["events"][event]["role"], line)
+            if row.get("seat"):
+                makers.add(model_family(row["seat"].partition("@")[0]))
+    level = LANGUAGE["audit_levels"].get(plan.get("audit_level", "thorough"), {})
+    events = ["findings", "adjudication", "recheck"] if level.get("each") == "dual" else ["single", "recheck"]
+    if plan.get("final_audit") and "single" not in events:
+        events.append("single")
+    for event in events:
+        row, ladder = _selected(plan, program, PRIORS["events"][event]["role"])
+        if ladder in deciding and row.get("seat") and model_family(row["seat"].partition("@")[0]) in makers:
+            return _refusal(None, "rule:families", 1)
     return None
 
 
@@ -348,7 +352,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks native dated and rolling limits at exact breakpoints with the specified within-program and across-program p90 correlations reserve commitments buckets and seat rules; names a refusal without pausing anything.,
+#   comment=Checks native limits at exact breakpoints with correlated p90 commitments reserve buckets and effective per-role seat rules rather than unused ladder defaults; names a refusal without pausing anything.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -356,6 +360,8 @@ def fits_now(plan, context, profiles=None):
     Profiles are window-id → [{start, end, mean, p90}]. A caller may supply
     event breakpoints directly; rolling maxima are not sampled on a grid.
     P90 aggregation uses rho 0.5 inside a program and 0.25 across programs.
+    Family checks use the event's effective role seats, never their union
+    with unused ladder defaults.
     Unknown prices are not a reason to refuse a plan or pause a program.
     """
     program = _program(plan, context)

@@ -264,6 +264,19 @@ def test_role_seats_are_not_unioned_with_the_ladder(plan, context):
     assert price.price(plan, context)["fits_now"]["rule"] == "rule:deciding"
 
 
+def test_unused_ladder_default_does_not_join_effective_maker_families(plan, context):
+    maker = selected("glm-test@max", "zai")
+    context["program"]["role_overrides"] = {
+        role: {"ladder": "implementers", "roles": [role], "seats": [maker]}
+        for role in ("implementer", "repair leg")
+    }
+    plan["role_seats"] = {role: maker for role in ("implementer", "repair leg")}
+    judge = selected("gpt-test@max", "chatgpt")
+    context["program"]["ladders"]["deciding"]["seats"] = [judge]
+    plan["seats"]["deciding"] = judge
+    assert price.fits_now(plan, context)["fits"]
+
+
 def test_empty_backlog_finishes_now_and_has_no_repairs(plan, context):
     context["program"]["backlog_line_hours"] = 0
     tag = price.price(plan, context)
