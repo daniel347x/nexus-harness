@@ -222,6 +222,8 @@ def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys)
     tag = price.price(plan, context)
     text = price._text(tag)
     assert "~" in text and "defects left (estimate)" in text
+    assert "UTC" in text and "% of room" in text
+    assert "gpt-test@max" in text and "'routes':" not in text
     del context["program"]["backlog_line_hours"]
     assert "?unmeasured" in price._text(price.price(plan, context))
 

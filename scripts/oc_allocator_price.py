@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from datetime import datetime, timezone
 import hashlib
 import itertools
 import json
@@ -882,18 +883,34 @@ def option_ratios(program: dict, context: dict) -> dict:
 
 
 def _text(tag):
+    def moment(value):
+        return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
     def show(figure, key="value"):
         prefix = {"measured": "", "prior": "~", "unmeasured": "?"}[figure["label"]]
         value = figure.get(key)
+        if value is not None and key in ("median", "p90"):
+            value = moment(value)
+        if value is None and key in ("median", "p90") and figure["label"] != "unmeasured":
+            return prefix + "beyond horizon"
         return prefix + (str(value) if value is not None else "unmeasured")
     rows = tag.get("rows", [tag])
     lines = ["Lines · audit level · seats | finishes (median–90th) | pool share | accepted work/day | repairs | defects left (estimate) | fits now? | efficient"]
     for row in rows:
         plan, figures = row["plan"], row["figures"]
         fits = row["fits_now"]
-        fit = "yes" if fits["fits"] else f"{fits['rule']} at {fits['refused_by']} until {fits['until']}"
-        pools = ", ".join(f"{w['window']}: {show({'value': w['share_of_room'], 'label': w['share_of_room_label']})}" for w in row["windows"])
-        seats = ", ".join(str(v) for v in plan.get("seats", {}).values())
+        fit = "yes" if fits["fits"] else (
+            f"{fits['rule']} at {fits['refused_by'] or 'the seat rule'}" +
+            (f" until {moment(fits['until'])}" if fits["until"] is not None else "; no timed end")
+        )
+        pools = ", ".join(f"{w['window']}: {show({'value': w['share_of_room'] * 100 if w['share_of_room'] is not None else None, 'label': w['share_of_room_label']})}% of room" for w in row["windows"])
+        choices = {**plan.get("seats", {}), **plan.get("role_seats", {})}
+        seats = "; ".join(
+            f"{name}: " + " then ".join(
+                f"{seat.get('agent') or seat.get('seat')}" + (f" × {seat['lines']}" if "lines" in seat else "")
+                for seat in _choices(selected)
+            ) for name, selected in choices.items()
+        )
         lines.append(f"{plan.get('lines', 1)} · {plan.get('audit_level', 'thorough')} · {seats} | "
                      f"{show(figures['finish'], 'median')}–{show(figures['finish'], 'p90')} | {pools} | "
                      f"{show(figures['accepted_line_hours_per_day'])} | {show(figures['repair_rounds'])} | "
