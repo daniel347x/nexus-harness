@@ -270,6 +270,18 @@ body.phone-programs.sessions-compact-header #sessions-freshness { display:block 
 #claude-new-status { font-size:var(--fs-micro); color:var(--text-2); margin-top:3px; overflow-wrap:anywhere; }
 #claude-new-status:empty { display:none; }
 #claude-new-status[data-state=error] { color:var(--error-text); }
+#claude-new-status .think-warn { display:block; color:var(--error-text); }
+/* The words Dan adds when he starts a session (↳'s reason, ＋'s paragraphs): their own box, then the main box's Refine row
+   (app.js refineAdded); its two pop-ups open upward over the box above, one at a time. */
+.new-added { display:grid; gap:4px; }
+.new-added-text { width:100%; font:inherit; font-size:12.5px; line-height:1.35; resize:vertical; background:var(--surface-3); color:var(--text); border:1px solid var(--line-strong); border-radius:4px; padding:3px 6px; }
+.new-added-actions { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
+.new-added-slot { position:relative; display:inline-flex; }
+.new-added-menu { position:absolute; z-index:6; bottom:calc(100% + 3px); left:0; display:grid; gap:2px; min-width:200px; padding:3px; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); box-shadow:0 6px 20px #0008; }
+.new-added-slot:last-child .new-added-menu { left:auto; right:0; }
+.new-added-menu[hidden], .new-added-menu [hidden] { display:none; }
+.new-added-menu button { display:grid; text-align:left; }
+.new-added-menu small { font-size:var(--fs-micro); color:var(--text-2); }
 #sessions-notice { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
 #sessions-notice[hidden] { display:none; }
 #sessions-freshness { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }

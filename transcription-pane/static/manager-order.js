@@ -91,5 +91,18 @@
     const number = match ? match[1] : text, letter = match?.[2] ? match[2].toLowerCase() : '';
     return String(template ?? '').replace(/\{N\}/g, () => number).replace(/\{letter\}/g, () => letter).replace(/\{name\}/g, () => text);
   }
-  globalThis.opcManagerOrder = Object.freeze({parse, compare, nextSub, opening, recent, index, STRIP_DAYS});
+  // @beacon[
+  //   id=opc-pane@managerFirstMessage,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A launch's first message with the words Dan added in its own box (↳'s reason, ＋'s paragraphs), desktop and phone alike: nothing added is the opening exactly as it is (today's message); a sub-session's one-line reason goes right after its colon (the opening's own trailing space kept, one added when it has none); anything longer (several lines, a heading, a list, a quote, a fence) and ＋'s paragraphs go after a blank line. An empty opening is the added words alone.,
+  // ]
+  function firstMessage(opening, added, sub = false) {
+    const text = String(opening ?? ''), words = String(added ?? '').trim();
+    if (!words) return text;
+    if (!text.trim()) return words;
+    const inline = sub && !words.includes('\n') && !/^(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|```|~~~|\|)/.test(words);
+    return inline ? (/\s$/.test(text) ? text : text + ' ') + words : text.replace(/\s+$/, '') + '\n\n' + words;
+  }
+  globalThis.opcManagerOrder = Object.freeze({parse, compare, nextSub, opening, firstMessage, recent, index, STRIP_DAYS});
 })();

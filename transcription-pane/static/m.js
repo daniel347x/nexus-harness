@@ -4004,9 +4004,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // Native Claude keeps its original rule: only an in-flight native launch disables Start. An unresolved OC launch
     // holds Start only while the OpenCode runtime is the one shown; switching to Claude is never held by it.
     const ocHeld=state.launch?.runtime === 'opencode' && newRuntime() === 'opencode';
-    $('new-start').disabled=launching || ocHeld; text($('new-start'),launching ? 'Starting…' : 'Start');
+    // A form's Start/Send also waits while its own added box refines, as the composer's Send waits for its Refine.
+    $('new-start').disabled=launching || ocHeld || addedRuns.has('new'); text($('new-start'),launching ? 'Starting…' : 'Start');
     $('new').dataset.busy=String(!!state.launch); $('chat-more').dataset.busy=String(!!state.launch);  // ＋ pulses inside ⋯, so ⋯ does too
-    if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching'; text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
+    if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching' || addedRuns.has('sub'); text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
+    for (const which of Object.keys(ADDED)) paintAdded(which);
   }
   // @beacon[
   //   id=opc-pane@phoneSaveNativeLaunch,
@@ -4333,15 +4335,26 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       newStatus(restore ? 'Default first messages restored.' : 'Default first messages saved, for the phone and the desktop.');
     } catch (e) { newStatus('Default first messages not saved: '+e.message,true); }
   }
-  // A ＋ New Manager launch's first message: the saved default with its number filled in, unless unticked.
-  // Unavailable: the launch goes ahead without one, and says so.
+  // A ＋ New Manager launch's first message: the saved default with its number filled in, unless unticked, then Dan's own
+  // paragraphs from the box under it (firstOpening; empty: the default alone, as before; unticked or unavailable: the
+  // paragraphs alone). Unavailable: the launch goes ahead without one, and says so.
   async function newOpening(name) {
-    if ($('new-opening')?.checked === false) return null;
-    try {
-      const order=globalThis.opcManagerOrder; if (!order?.opening) throw new Error('manager-order.js is not loaded');
-      const text=order.opening((await loadFirstMessages()).manager,name);
-      return text.trim() ? text : null;
-    } catch (e) { notice('First message unavailable ('+e.message+'); '+name+' starts without one.',true); return null; }
+    const added=$('new-added')?.value || '';
+    let text='';
+    if ($('new-opening')?.checked !== false) {
+      try {
+        const order=globalThis.opcManagerOrder; if (!order?.opening) throw new Error('manager-order.js is not loaded');
+        text=order.opening((await loadFirstMessages()).manager,name);
+      } catch (e) { notice('First message unavailable ('+e.message+'); '+name+' starts '+(added.trim() ? 'with your paragraphs alone.' : 'without one.'),true); }
+    }
+    const opening=firstOpening(text,added);
+    return opening.trim() ? opening : null;
+  }
+  // The first message with the words Dan added in the form's own box (manager-order.js firstMessage, one rule for both pages).
+  function firstOpening(text, added, sub=false) {
+    const order=globalThis.opcManagerOrder;
+    if (order?.firstMessage) return order.firstMessage(text,added,sub);
+    return added.trim() ? (text.trim() ? text.replace(/\s+$/,'')+'\n\n' : '')+added.trim() : text;
   }
   function setSubForm(open) { if (!$('sub-form')) return; $('sub-form').hidden=!open; $('new-sub').setAttribute('aria-expanded',String(open)); }
   function subStatus(value, error=false) { notice(value,error,'sub-status'); }
@@ -4349,7 +4362,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
+  //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft and the reason's own box (focused, with Refine, After ---, ⋯ and RA&S: phoneRefineAdded) with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
@@ -4372,24 +4385,162 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // An OpenCode catalog failure already said so here (newStatus writes this box while it is open): keep it in view.
     if ($('sub-status').dataset.error !== 'true')
       subStatus((remembered.length ? 'Claude Managers are unavailable, so the number also counts the ones this phone last saw. ' : '')+
-        'Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
-    box.focus(); try { box.setSelectionRange(box.value.length,box.value.length); } catch (_) { /* focus is enough */ }
+        'Say the reason in its own box (Refine, After --- and RA&S work there as in the text box), choose the runtime, model and thinking, then Send: it starts '+next.name+' with the first message and your reason after it.');
+    // Dan dictates the reason into its own box (a page without it: at the end of the first message, as before).
+    const words=$('sub-added') || box;
+    words.focus(); try { words.setSelectionRange(words.value.length,words.value.length); } catch (_) { /* focus is enough */ }
   }
   // @beacon[
   //   id=opc-pane@phoneLaunchNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sub-session Send uses the selected runtime with its box as close/refusal-reopen owner; the persisted launch owns its edited opening while waiting, then the one Send journal or a handed-back draft owns it, including after reload and when Dan's main draft is nonempty.,
+  //   comment=Sub-session Send uses the selected runtime with its box as close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The persisted launch owns that text while waiting, then the one Send journal or a handed-back draft owns it, including after reload and when Dan's main draft is nonempty; an accepted launch empties both boxes, a refusal keeps them.,
   // ]
   async function phoneLaunchNewSub() {
-    const form=$('sub-form'), name=form.dataset.name, opening=$('sub-text').value;
+    const form=$('sub-form'), name=form.dataset.name, reason=$('sub-added'), opening=firstOpening($('sub-text').value,reason?.value || '',true);
     if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
     if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
-    $('sub-text').blur(); subStatus('');
-    if (await phoneLaunchManager({name,opening,sub:true})) { if (form.hidden) { $('sub-text').value=''; form.dataset.name=''; } }
+    $('sub-text').blur(); reason?.blur(); subStatus('');
+    if (await phoneLaunchManager({name,opening,sub:true})) { if (form.hidden) { $('sub-text').value=''; form.dataset.name=''; if (reason) { reason.value=''; addedAlt.delete('sub'); paintAdded('sub'); } } }
     // The launch's own refusal is already in this box (newStatus); one said elsewhere (the page's status) is copied in.
     else if ($('sub-status').dataset.error !== 'true')
       subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
+  }
+  // ＋ New Manager's Start: the ordinary launch; once accepted, Dan's paragraphs went with its first message, so their box
+  // empties (a refusal reopens the form with them kept).
+  async function phoneLaunchNewBox() {
+    const launched=await phoneLaunchManager(), box=$('new-added');
+    if (launched && $('new-form').hidden && box) { box.value=''; addedAlt.delete('new'); paintAdded('new'); }
+    return launched;
+  }
+  // ---- The words Dan adds when he starts a session: ↳'s reason and ＋'s paragraphs, each in its own box under the first
+  // message, with the text box's Refine, After ---, ⋯ (Paste, Undo Refine) and RA&S; the form's Send/Start is its Send.
+  // One more ordinary host of phoneRefine's pieces: the shared passage rule (refinePassage, breakPassage), the selected
+  // Manager's context read and checks (refineContext, sameManagerTarget), refineRequest and opcRefineCore.callWithRetry with
+  // this browser's settings. The first message itself never goes to Refine; the drafts, their jobs and Send are untouched.
+  const ADDED={sub:{what:'the reason',start:'Send',send:'sub-send',status:'sub-status'},new:{what:'your paragraphs',start:'Start',send:'new-start',status:'new-status'}};
+  // Each box's running Refine ({controller, mode, chained}) and its one other version ({text, kind}: 'original' = before its last
+  // applied Refine, ⋯ → Undo Refine; 'refined' = a result that came after an edit, or the refined text after Undo: Use Refine result).
+  const addedRuns=new Map(), addedAlt=new Map();
+  function addedSay(which, value, error=false) { notice(value,error,ADDED[which].status); }
+  function setAddedMenu(which, open=null) {
+    for (const name of ['more','ras']) {
+      const menu=$(which+'-'+name+'-menu'); if (menu) menu.hidden=open !== name;
+      $(which+'-'+name)?.setAttribute('aria-expanded',String(open === name));
+    }
+  }
+  // Its buttons follow its own run, as the text box's do: the pressed Refine or After --- reads Cancel, RA&S reads Cancel while
+  // its chain refines, and otherwise RA&S shares the form's Start/Send hold (renderNewManager).
+  function paintAdded(which) {
+    if (!$(which+'-added')) return;
+    const run=addedRuns.get(which), alt=addedAlt.get(which), held=!!$(ADDED[which].send)?.disabled;
+    for (const [part,mode,label] of [['refine','refine','Refine'],['after','break','After ---']]) {
+      const button=$(which+'-'+part); if (!button) continue;
+      const mine=!!run && !run.chained && run.mode === mode;
+      text(button,mine ? 'Cancel' : label); button.disabled=!!run && !mine;
+    }
+    const ras=$(which+'-ras');
+    if (ras) { text(ras,run?.chained ? 'Cancel' : 'RA&S'); ras.disabled=run ? !run.chained : held; }
+    const undo=$(which+'-undo');
+    if (undo) { undo.hidden=!alt; text(undo,alt?.kind === 'refined' ? 'Use Refine result' : 'Undo Refine'); undo.disabled=!!run; }
+    if (run) setAddedMenu(which);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRefineAdded,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'new'), one more ordinary host of phoneRefine's pieces: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), the selected Manager's context read and checks (refineContext, sameManagerTarget; the explicit no-context choice and phoneRefine's refusals), refineRequest and opcRefineCore.callWithRetry with this browser's provider, model, key and thinking, Last Refine's record. The first message never goes to Refine; the drafts, their jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine), else it waits as ⋯ → Use Refine result. Its notes go to the form's own status line; the pressed button reads Cancel (a second tap cancels). chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
+  // ]
+  async function phoneRefineAdded(which, mode='refine', chained=false) {
+    const host=ADDED[which], box=$(which+'-added'); if (!host || !box) return 'refused';
+    const running=addedRuns.get(which);
+    if (running) { running.controller.abort(); return 'cancelled'; }
+    const lead=chained ? 'Refine & '+host.start+' · ' : '', stopped=chained ? 'Refine & '+host.start+' stopped · ' : '', after=chained ? ' Nothing started.' : '';
+    const stop=(value,error=true)=>{ addedSay(which,(chained ? 'Refine & '+host.start+' stopped · ' : '')+value+after,error); return 'refused'; };
+    const passage=mode === 'break' ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage;
+    const t=state.target, selection=state.selectionRevision, omit=noContext();
+    if (!original.trim()) return stop('Nothing to Refine yet.',chained);
+    if (!transcription.trim()) return stop((passage.sinceBreak ? 'Nothing after the last ---' : 'The selection is empty')+'; your words are kept.');
+    if (!omit && !registered(t) && !ocReady(t)) return stop('Refine reads the selected Manager’s conversation as its context: choose a validated Manager, or Refine without conversation context (Refine setup) · your words are kept.');
+    if (backendOf(t) === 'opencode' && !omit && !ocReady(t)) return stop('This OpenCode Manager is not validated yet · your words are kept.');
+    const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
+    if (!apiKey) return stop('Refine needs its key: Chat → Refine setup (under the text box) · your words are kept.');
+    const controller=new AbortController(), what=passage.sinceBreak ? 'the part after the last ---' : usingSelection ? 'the selection' : host.what;
+    addedRuns.set(which,{controller,mode,chained}); renderNewManager();
+    try {
+      addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context (explicit choice)…' : '… reading this Manager’s context'));
+      const ctx=omit ? null : await refineContext(t,selection,controller.signal);
+      if (controller.signal.aborted) throw new Error('Refine cancelled');
+      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision) throw new Error('the selected Manager changed');
+      const request=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
+      addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context' : ' with this Manager’s context and your dictionary')+'…');
+      const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking,system:request.system,user:request.user,anthropicUser:request.anthropicUser,
+        routerCache:true,cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
+      if (controller.signal.aborted) throw new Error('Refine cancelled');
+      const cleaned=String(result.text).replace(/\s+$/,''), next=original.slice(0,start)+cleaned+original.slice(end), cache=cacheLine(result.cache);
+      if (!cleaned.trim()) throw new Error('the provider answered with no text');
+      recordLastRefine(cache,result);
+      let outcome='applied';
+      if (box.value !== original) {
+        // Edited while it ran: the edits stay, and the finished result waits in ⋯.
+        addedAlt.set(which,{text:next,kind:'refined'}); outcome='discarded';
+        addedSay(which,stopped+'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'+after,true);
+      } else {
+        box.value=next; addedAlt.set(which,{text:original,kind:'original'});
+        if (end === original.length || passage.sinceBreak) { box.setSelectionRange(next.length,next.length); box.scrollTop=box.scrollHeight; }
+        else box.setSelectionRange(start,start+cleaned.length);
+        addedSay(which,lead+'Refined '+what+'.'+(cache ? ' '+cache : '')+(chained ? ' Starting…' : ' ⋯ → Undo Refine puts back your words.'));
+      }
+      const warn=opcRefineCore.thinkingReminder(thinking); if (warn) $(host.status).append(element('span',warn,'m-think-warn'));
+      return outcome;
+    } catch (e) {
+      if (controller.signal.aborted) { addedSay(which,lead+'Refine cancelled; your words are kept.'+after); return 'cancelled'; }
+      addedSay(which,stopped+'Refine failed: '+e.message+' · your words are kept.'+after,true);
+      return 'failed';
+    } finally { addedRuns.delete(which); renderNewManager(); }
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRefineAddedAndSend,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone RA&S of a session-start box: its menu's Refine, then Send/Start ('refine') or After ---, then Send/Start ('break') runs phoneRefineAdded chained and, only when that Refine applied its result, the form's own launch (↳: phoneLaunchNewSub; ＋: phoneLaunchNewBox), which starts the new sub-session or Manager with the first message and the refined words; never the composer's Send or its selected Manager. Refine's stops start nothing; a launch already starting starts nothing and says so. Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
+  // ]
+  async function phoneRefineAddedAndSend(which, mode='refine') {
+    const release=holdScreenAwake();
+    try {
+      if (await phoneRefineAdded(which,mode,true) !== 'applied') return;
+      if ($(ADDED[which].send)?.disabled) return addedSay(which,'Refined; nothing started: a launch is already starting · tap '+ADDED[which].start+' once it is done.',true);
+      return which === 'sub' ? await phoneLaunchNewSub() : await phoneLaunchNewBox();
+    } finally { release(); }
+  }
+  // ⋯ → Undo Refine or Use Refine result: the box and its other version change places, as a draft chip's menu swaps them.
+  function swapAdded(which) {
+    const box=$(which+'-added'), alt=addedAlt.get(which);
+    if (!box || !alt || addedRuns.has(which)) return;
+    addedAlt.set(which,{text:box.value,kind:alt.kind === 'original' ? 'refined' : 'original'});
+    box.value=alt.text; paintAdded(which);
+    addedSay(which,alt.kind === 'original' ? 'Undo Refine: your words from before it are back; ⋯ → Use Refine result brings the refined text back.' : 'The refined text is back; ⋯ → Undo Refine puts back your words.');
+  }
+  // The two boxes' buttons and menus (phoneStart): a press on them keeps the box's focus and the keyboard up, as the text
+  // box's action row does; a tap outside, Escape (phoneStart's) or a run closes its pop-up.
+  function wireAdded() {
+    for (const which of Object.keys(ADDED)) {
+      const node=part=>$(which+'-'+part), box=node('added'); if (!box) continue;
+      for (const part of ['refine','after','more','ras','ras-refine','ras-break','paste','undo']) node(part)?.addEventListener('pointerdown',event=>event.preventDefault());
+      node('refine').addEventListener('click',paneActivity('refine',()=>phoneRefineAdded(which,'refine')));
+      node('after').addEventListener('click',paneActivity('refine',()=>phoneRefineAdded(which,'break')));
+      const chain=paneActivity('launch',mode=>phoneRefineAddedAndSend(which,mode));
+      node('more').addEventListener('click',()=>setAddedMenu(which,node('more-menu').hidden ? 'more' : null));
+      node('ras').addEventListener('click',()=>addedRuns.get(which)?.chained ? void phoneRefineAdded(which) : setAddedMenu(which,node('ras-menu').hidden ? 'ras' : null));
+      for (const [part,mode] of [['ras-refine','refine'],['ras-break','break']])
+        node(part).addEventListener('click',()=>{ setAddedMenu(which); if (!node('ras').disabled && !addedRuns.has(which)) return chain(mode); });
+      node('paste').addEventListener('click',()=>{ const pasting=phonePaste({box,say:(value,error)=>addedSay(which,value,error)}); setAddedMenu(which); return pasting; });
+      node('undo').addEventListener('click',()=>{ setAddedMenu(which); swapAdded(which); });
+      document.addEventListener('pointerdown',event=>{
+        if ((!node('more-menu').hidden || !node('ras-menu').hidden) && !event.target.closest?.('#m-'+which+'-more, #m-'+which+'-more-menu, #m-'+which+'-ras, #m-'+which+'-ras-menu')) setAddedMenu(which);
+      },true);
+      paintAdded(which);
+    }
   }
   // A first message that could not go out: a Sendable draft, never over Dan's existing words.
   function openingNotSent(id, text, why, error=true, label='First message not sent') {
@@ -5482,26 +5633,26 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phonePaste,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ⋯ → Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened.,
+  //   comment=The ⋯ → Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened. The text box's by default; a session-start box's ⋯ passes its own box and status line (box, say).,
   // ]
-  async function phonePaste() {
-    const box=$('draft');
+  async function phonePaste({box=$('draft'), say=(value,error)=>notice(value,error)}={}) {
+    const main=box === $('draft');
     let pending;
     try { pending=navigator.clipboard.readText(); } // Must start inside the tap's user activation, before any await.
-    catch (e) { return notice('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
+    catch (e) { return say('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
     const original=box.value, start=box.selectionStart, end=box.selectionEnd;
     try {
       const pasted=(await pending).replace(/\r\n?/g,'\n');
-      if (!pasted) return notice('Clipboard is empty.');
+      if (!pasted) return say('Clipboard is empty.');
       // If Dan edited while Safari's Paste bubble was up, paste at his current range.
       const value=box.value, same=value === original, a=same ? start : box.selectionStart, at=same ? end : box.selectionEnd;
       const before=value.slice(0,at), appending=a !== at || at === value.length;
       const gap=!appending || !before.trim() || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
       box.setRangeText(gap+pasted,at,at,'end'); box.setSelectionRange(at+gap.length,at+gap.length+pasted.length);
-      changedDraft(); markBreakButton();
+      if (main) { changedDraft(); markBreakButton(); }
       if (at === value.length) box.scrollTop=box.scrollHeight;
-      notice('Pasted and selected · Refine cleans just this passage.');
-    } catch (e) { notice('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
+      say('Pasted and selected · Refine cleans just this passage.');
+    } catch (e) { say('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
   }
   function wirePasteSelection() {
     const box=$('draft'); let paste=null;
@@ -5667,7 +5818,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('sub-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchNewSub)();});
     $('first-save').addEventListener('click',()=>void saveFirstMessages(false));
     $('first-restore').addEventListener('click',()=>void saveFirstMessages(true));
-    $('new-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchManager)();});
+    $('new-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchNewBox)();});
+    wireAdded();  // ↳'s reason and ＋'s paragraphs: their boxes' Refine, After ---, ⋯ and RA&S
     $('new-runtime').addEventListener('change',()=>{showRuntimePanels();});
     $('new-agent').addEventListener('change',()=>newChoice());
     $('new-oc-model').addEventListener('change',()=>fillOcLaunchVariants());
@@ -5680,7 +5832,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     document.addEventListener('pointerdown',event=>{if (!$('chat-menu').hidden && !event.target.closest?.('#m-chat-menu, #m-chat-more')) setChatMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      const addedMenu=Object.keys(ADDED).find(which=>$(which+'-more-menu')?.hidden === false || $(which+'-ras-menu')?.hidden === false);
+      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
