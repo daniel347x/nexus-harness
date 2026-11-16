@@ -1007,6 +1007,36 @@ def test_login_retained_allocation_is_not_fresh_work(fixture, tmp_path):
     assert record["actions"] == []
 
 
+def test_login_start_less_queue_entry_has_no_fresh_choice(fixture):
+    state, target = login_fixture(fixture)
+    p = fixture["programs"]["programs"][0]
+    p["start"] = None
+    state["programs"][p["key"]].update(state="queued", seats={})
+    pr, _ = problem(fixture, state)
+    fresh = {}
+    row = loop.greedy_fill(pr, fresh_logins=fresh)["programs"][0]
+    assert row["state"] == "waiting"
+    assert "missing start arguments" in row["why"]
+    assert fresh == {}
+
+
+def test_login_summary_preserves_other_pool_advisory_fields(fixture):
+    state, target = login_fixture(fixture)
+    p = fixture["programs"]["programs"][0]
+    p["ladders"]["helpers"] = {"roles": ["helper"], "seats": [{
+        "agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max", "tier": "preferred", "q": 1,
+        "routes": [{"agent": "ds41go-flash", "pool": "ledger"}]}]}
+    fixture["windows"].append({**fixture["windows"][0], "id": "ledger:go/weekly",
+                               "account": "ledger:go", "pool": "ledger"})
+    fixture["prices"]["programs"][p["key"]]["prices"]["deepseek-v4.1-flash@max|helpers"] = {
+        "ledger:go/weekly": {"mean": 0, "p90": 0, "label": "measured"}}
+    pr, _ = problem(fixture, state)
+    fresh = {}
+    row = loop.greedy_fill(pr, fresh_logins=fresh)["programs"][0]
+    assert row["logins"] == {"claude": target, "ledger": "go"}
+    assert fresh[p["key"]] == {"claude": target}
+
+
 def test_login_chatgpt_anchored_edges_resets_and_reanchor(fixture):
     state, _ = login_fixture(fixture, "chatgpt")
     pr, _ = problem(fixture, state)

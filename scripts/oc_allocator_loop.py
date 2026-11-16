@@ -856,7 +856,7 @@ def removal_only_choices(p, removed):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fits one program transactionally across native rooms; exposes fresh positive-work logins and summarizes their earliest expiry rather than the last role visited.,
+#   comment=Fits one program transactionally across native rooms; Claude and ChatGPT summaries choose fresh positive-work logins by earliest expiry while other advisory pool fields stay unchanged.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
     row, now = row_template(p), problem["now"]
@@ -964,11 +964,14 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                 selections.append(clean_seat(chosen, lines=1) if ladder == "implementers" else clean_seat(chosen))
                 if ladder == "implementers":
                     families.add(seat_family(chosen["seat"]))
-                if need > 0 and chosen.get("account") and ":" in chosen["account"]:
+                if chosen.get("account") and ":" in chosen["account"]:
                     pool, login = chosen["account"].split(":", 1)
-                    order = (chosen["_expiry"], login)
-                    if pool not in login_order or order < login_order[pool]:
-                        login_order[pool], logins[pool] = order, login
+                    if pool not in {"claude", "chatgpt"}:
+                        logins[pool] = login
+                    elif need > 0:
+                        order = (chosen["_expiry"], login)
+                        if pool not in login_order or order < login_order[pool]:
+                            login_order[pool], logins[pool] = order, login
             if not good:
                 break
             if override_role:
@@ -987,7 +990,8 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
         if good:
             room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
             if fresh_logins is not None:
-                fresh_logins[p["key"]] = copy.deepcopy(logins)
+                fresh_logins[p["key"]] = {pool: label for pool, label in logins.items()
+                                          if pool in {"claude", "chatgpt"}}
             row.update(seats=selected, role_seats=role_selected, logins=logins, audit_level=level["level"],
                        state="starting" if p["state"] == "queued" else "running",
                        why=rule.get("why") or
@@ -1079,7 +1083,6 @@ def greedy_fill(problem, *, fresh_logins=None):
                 row.update(state="waiting", lines=0, seats={}, role_seats={}, logins={}, why=why)
                 needs.append(why)
                 room = before
-                fresh.pop(p["key"], None)
                 fresh.pop(p["key"], None)
             elif used & started:
                 row.update(state="waiting", lines=0, seats={}, why="one start per pool has already been offered this look")
@@ -1814,7 +1817,8 @@ def decide(problem, last, *, fresh_logins=None):
         answer = module.solve(problem, time_limit=problem["language"]["defaults"]["solve_seconds"])
     if answer.get("schema") == "seat-allocation/2":
         if fresh_logins is not None:
-            fresh_logins.update({r["key"]: copy.deepcopy(r.get("logins") or {})
+            fresh_logins.update({r["key"]: {pool: label for pool, label in (r.get("logins") or {}).items()
+                                           if pool in {"claude", "chatgpt"}}
                                  for r in answer["programs"] if r.get("lines", 0) > 0 and
                                  r["state"] in {"running", "starting"}})
         return answer
