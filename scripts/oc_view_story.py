@@ -1502,11 +1502,14 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
         rows = len(bundle.get("registry") or [])
         head.append(f"## Registry spine · L{spine_line}-{text.count(chr(10), 0, stop) + 1 if stop >= 0 else spine_line}"
                     f" · {rows} Conductor{'s' if rows != 1 else ''}")
-    groups = []
+    # One group per key, in first-appearance order: a Conductor's blocks are contiguous; the no-Conductor history is
+    # one group per origin, whose blocks may interleave (a long program's earlier-record Docks share its clock).
+    groups, by_key = [], {}
     for entry in entries:
-        if not groups or groups[-1]["key"] != entry["group"]:
-            groups.append({"key": entry["group"], "entries": []})
-        groups[-1]["entries"].append(entry)
+        if entry["group"] not in by_key:
+            by_key[entry["group"]] = {"key": entry["group"], "entries": []}
+            groups.append(by_key[entry["group"]])
+        by_key[entry["group"]]["entries"].append(entry)
     for group in groups:
         rows, key = group["entries"], group["key"]
         kinds, origins = defaultdict(int), defaultdict(int)
@@ -1520,6 +1523,8 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
         where = (next(iter(origins)) if len(origins) == 1 else
                  ", ".join(f"{origin} ×{count}" for origin, count in sorted(origins.items(), key=lambda pair: -pair[1])))
         span = rows[0]["block"] + (f"–{rows[-1]['block']}" if len(rows) > 1 else "")
+        if int(rows[-1]["block"][1:]) - int(rows[0]["block"][1:]) + 1 != len(rows):
+            span += " (interleaved with the other origins' blocks)"
         group["heading"] = (f"## {name} · {span} · L{rows[0]['first']}-{rows[-1]['last']} · {len(rows)} block"
                             f"{'s' if len(rows) != 1 else ''} · {_toc_size(sum(entry['characters'] for entry in rows))} · "
                             + ", ".join(f"{count} {kind}" for kind, count in

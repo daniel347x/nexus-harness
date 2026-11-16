@@ -1420,7 +1420,7 @@ def test_packet_toc_walk_back_folds_soft_lines_then_collapses_groups_within_budg
     rows, interface = toc_program()
     packet = S.select_sources(rows, interface, card=CARD)
     toc = S.packet_toc(packet, toc_path="/x/packet-toc.md")
-    folded = S.packet_toc(packet, budget=len(toc["text"]) - 2_000)
+    folded = S.packet_toc(packet, budget=len(toc["text"]) - 2_000, toc_path="/x/packet-toc.md")
     assert len(folded["inline"]) <= len(toc["text"]) - 2_000 and "(folded: " in folded["inline"]
     assert folded["text"] == toc["text"] and folded["measure"]["collapsed"] == 0
     tight = S.packet_toc(packet, budget=1_500, toc_path="/x/packet-toc.md")
@@ -1443,3 +1443,16 @@ def test_packet_toc_names_the_quick_root_note_s_configuration_blocks():
     line = next(entry["line"] for entry in toc["entries"] if entry["handle"] == "[ap:PROG01]")
     assert line.endswith(" · the quick program's configuration and its references: program_interface, policy, "
                          "quick_state")
+
+
+def test_packet_toc_groups_the_no_conductor_history_by_origin_even_when_its_blocks_interleave():
+    rows, interface = program(1)
+    mark = {"dock": uid(900), "handle": "[ap:DOCK01]", "archived": True}
+    for n in range(6):
+        note = node(400 + n, f"NT{n:04d}", f"Note {n}", "Some working detail.", created=NOW - 8000 + n)
+        rows.append({**note, "earlier_record": mark} if n % 2 == 0 else note)
+    packet = S.select_sources(rows, interface, card=CARD)
+    toc = S.packet_toc(packet)
+    headings = [line for line in toc["text"].splitlines() if line.startswith("## History · no Conductor named")]
+    assert len(headings) == 2 and all("(interleaved with the other origins' blocks)" in line for line in headings)
+    assert headings[0].endswith("from [ap:DOCK01] 📦") and headings[1].endswith("from live")
