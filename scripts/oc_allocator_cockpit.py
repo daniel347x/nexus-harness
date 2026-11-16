@@ -185,10 +185,10 @@ def _dry_paragraph(allocation):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders the recorded allocation in Dan's words with every program waiting reason due boundary mode and dry-run paragraph; reuses the unchanged pools section when supplied.,
+#   comment=Renders the recorded allocation in Dan's words with every program waiting reason due boundary mode and dry-run or frozen paragraph; reuses the unchanged pools section when supplied.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render §6.7.2 without I/O, hidden rows or a new decision."""
+    """Render §6.7.2 without I/O, preserving dry-run and frozen explanations."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -262,7 +262,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         lines.append(f"Note: {_text(note)}")
     mode = _mode(allocation, state, index)
     lines.append(f"MODE · {mode}")
-    if mode == "dry run":
+    if mode in ("dry run", "frozen"):
         lines.append(_dry_paragraph(allocation))
     return "\n".join(lines) + "\n"
 

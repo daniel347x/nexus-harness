@@ -179,11 +179,13 @@ def test_cli_wiring_files_and_json_without_any_live_call(usage, ledger, db_path,
         raise AssertionError("No live command belongs in this fixture test.")
     monkeypatch.setattr(oc_allocator, "_launch", forbidden)
     monkeypatch.setenv("OC_USAGE_DB", str(db_path))
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path / "allocator"))
     rc = oc_allocator.main(["status", "--usage", str(u), "--running", str(r), "--out", str(tmp_path / "out"),
                             "--json", "--now", str(NOW)])
     assert rc == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["schema"] == "allocator-status/1"
+    assert doc["pools"]["schema"] == "allocator-status/1"
+    assert doc["allocation"] is None and doc["state"] is None
     assert (tmp_path / "out" / "cockpit.txt").exists()
 
 

@@ -84,6 +84,14 @@ def test_modes(look, state, phrase):
     assert f"MODE · {phrase}" in module().render(look, state, {})
 
 
+def test_frozen_render_keeps_recorded_no_action_paragraph(look):
+    look["dry_run_paragraph"] = "This is a dry run: nothing was sent or launched."
+    text = module().render(look, {"mode": "acting", "frozen": True}, {})
+    assert "MODE · frozen" in text
+    assert text.splitlines()[-1] == look["dry_run_paragraph"]
+    assert text.count(look["dry_run_paragraph"]) == 1
+
+
 def test_pool_slice_is_exactly_line_a(look, usage, ledger, db_path):
     import allocator_status
     from test_allocator_status import running
