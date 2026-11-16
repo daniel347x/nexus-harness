@@ -171,9 +171,10 @@
     await until(() => e.probe.firstMessages.length === 2, 'Held untouched sub-session opening');
     e.probe.firstMessages[1]({manager: 'unused', subSession: 'Reason for {name}: '}); await sleep(30);
     const expected = e.w.opcManagerOrder.opening('Reason for {name}: ', 'Manager-Session-247-a');
-    const box = doc.getElementById('claude-new-sub-text');
-    record('W2 untouched sub-session opening still fills and focuses the end',
-      box.value === expected && doc.activeElement === box && box.selectionStart === expected.length, {value: box.value, expected, caret: box.selectionStart, active: doc.activeElement?.id});
+    const box = doc.getElementById('claude-new-sub-text'), reason = doc.getElementById('claude-new-sub-added');
+    // The opening fills its box; the focus goes to the reason's own box, where Dan dictates (its caret at its end).
+    record('W2 untouched sub-session opening still fills, and the focus goes to the end of the reason’s own box',
+      box.value === expected && doc.activeElement === reason && reason.selectionStart === reason.value.length, {value: box.value, expected, caret: reason.selectionStart, active: doc.activeElement?.id});
     const kept = box.value;
     doc.getElementById('claude-new-sub').click(); await sleep(30);
     record('W2 reopening keeps the sub-session text already in the box', box.value === kept && doc.getElementById('claude-new-sub-form').dataset.name === 'Manager-Session-247-a', {value: box.value});

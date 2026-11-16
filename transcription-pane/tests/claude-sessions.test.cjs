@@ -61,10 +61,10 @@ const openSections=f=>{for(let pass=0;pass<4;pass++){const shut=[...f.el('sessio
 test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
   assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js/);
-  // The only text boxes are New Manager's own launch fields (↳ Sub-session's first message, the default first
-  // messages), hidden until opened: never a second dictation editor.
+  // The only text boxes are New Manager's own launch fields (↳ Sub-session's first message and its reason, ＋'s own
+  // paragraphs, the default first messages), hidden until opened: never a second dictation editor.
   assert.doesNotMatch(html.replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/textarea/);
-  assert.deepEqual([...html.matchAll(/<textarea id="([^"]+)"/g)].map(m=>m[1]),['claude-first-manager','claude-first-sub','claude-new-sub-text']);
+  assert.deepEqual([...html.matchAll(/<textarea id="([^"]+)"/g)].map(m=>m[1]),['claude-new-manager-added','claude-first-manager','claude-first-sub','claude-new-sub-text','claude-new-sub-added']);
   assert.doesNotMatch(source,/function (preview|cropString)\(/);assert.match(source,/opcToolPreview.preview\(/);
 });
 test('T5.7: the one Reload chip is on the ribbon after Subagents and the ★ Starred chip, not inside more info',()=>{

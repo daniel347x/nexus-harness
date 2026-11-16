@@ -1793,7 +1793,11 @@ current behavior only.
   when the editor already holds words; the status says where to select it and Send. Waiting native
   launches keep their UUID and edited first message across desktop and phone reloads, through
   readiness until the Send journal owns it. Nothing is resent automatically. Untick *send its first message* in the form to
-  launch without one. **Default first messages** (folded in the form; the phone's New Manager form
+  launch without one. **Your own paragraphs** (the box under that checkbox, with the same Refine, After ---, ⋯ and
+  RA&S as ↳'s reason box below; RA&S's choices end *then Launch*, *then Start* on the phone) go after the default first
+  message, a blank line between ("What I'd like to do in this session is …"); unticked, they go alone; an empty box
+  sends exactly today's first message. An accepted launch empties the box; a refusal reopens the form with it kept.
+  **Default first messages** (folded in the form; the phone's New Manager form
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
   **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
@@ -1805,10 +1809,23 @@ current behavior only.
   letter the one after the highest letter that number already has (`a` when none; a skipped letter
   stays skipped; `static/manager-order.js` `nextSub`). It opens a box with the sub-session default
   filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
-  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`. Under
-  the text sit **New Manager's own runtime, model and thinking controls** (one set of controls that
+  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`, still
+  editable, and under it **the reason's own box** (focused on open) with the main box's **Refine**,
+  **After ---**, **⋯** (📄 Paste MD on the desktop, Paste on the phone; ↶ Undo Refine or ✨ Use Refine
+  result once there is one) and **RA&S** (*Refine, then Send* / *After ---, then Send*: it refines, and
+  only once that Refine applied starts the sub-session; any stop starts nothing). Desktop keys there:
+  Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine, then Send, the main box's Send keys Send. It is one
+  more ordinary Refine host (`app.js` `refineAdded` / `refineAddedAndSend`, `m.js` `phoneRefineAdded` /
+  `phoneRefineAddedAndSend`): the shared passage rule, the selected Manager's conversation as context
+  (or the explicit no-context choice) and the same request and provider settings as the main box;
+  the first message itself never goes to Refine, and the main draft, its chips and Send are untouched.
+  A result applies only to an unchanged box (the words before it stay as Undo Refine and, on the
+  desktop, in ↩ Originals); an edit meanwhile keeps the edit and parks the result in ⋯. Send's first
+  message is the opening box, then the reason (`manager-order.js` `firstMessage`): a one-line reason
+  right after the colon, anything longer (paragraphs, a heading, a list) after a blank line; an empty
+  reason box sends the opening exactly as before. Under the boxes sit **New Manager's own runtime, model and thinking controls** (one set of controls that
   moves into whichever box is open, desktop and phone alike, so the two never differ; Native Claude
-  and Opus 5.5 / xhigh by default). Dan adds the reason, picks the runtime if Claude is
+  and Opus 5.5 / xhigh by default). Dan says the reason, picks the runtime if Claude is
   not the one that works (OpenCode → persona, catalog model such as `openai/gpt-6.1-sol-fast`,
   thinking such as `xhigh`), and presses **Send**, which launches `Manager-Session-219-b` through
   New Manager's own path and sends that text as its first message (an OpenCode sub-session gets
@@ -4607,8 +4624,9 @@ and its Send. The current Manager keeps running and the draft is untouched.
 The new Manager is selected in the chip row as soon as the host lists it, before it has any
 message, and its first message (the desktop's, above) goes out as soon as it is ready; if you chose
 another Manager meanwhile, your choice wins and nothing is sent. **↳** (⋯, under ＋) is the desktop's
-↳ Sub-session: the next letter of the newest primary chip, its first-message box with room for
-the reason, ＋'s own Runtime and *Model and thinking* under it (Claude by default), then **Send**.
+↳ Sub-session: the next letter of the newest primary chip, its first-message box, the reason's own box
+(focused, with Refine, After ---, ⋯ and RA&S, as on the desktop above), ＋'s own Runtime and *Model and
+thinking* under them (Claude by default), then **Send**. ＋'s form has the same box for your own paragraphs.
 A page loaded while the Claude host is down lists no Claude chip, so ↳ also counts the Claude
 Managers' names from this phone's last good Claude read (`pane_m_v1:claude_manager_names`, display
 names only) and says so. Its state line reads *Getting

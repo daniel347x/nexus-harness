@@ -119,7 +119,8 @@ for (const name of ['openNewManager', 'openNewSub']) {
         f.nm('claude-new-sub-form').ownerDocument = childDocument;
       }
       const done = f.context[name]();
-      const field = f.nm(name === 'openNewManager' ? 'claude-new-name' : 'claude-new-sub-text');
+      // ↳'s focus goes to the reason's own box (the words Dan dictates), under the same guards.
+      const field = f.nm(name === 'openNewManager' ? 'claude-new-name' : 'claude-new-sub-added');
       assert.equal(field.focuses, 0, 'the real form owner is suspended before its focus');
       if (covering === 'item note') f.context.opcNoteEditor = {isOpen: () => true};
       if (covering === 'new focus') f.document.activeElement = {id: 'new input'};
