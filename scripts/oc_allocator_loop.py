@@ -1677,9 +1677,12 @@ def pool_login_room(problem, room, account):
                 blockers.append((2, f"{label} has no paced pool room left in {wid} this period"))
             else:
                 positive = True
-    reason = min(blockers, default=(3, f"{label} has no readable positive paced pool room"))[1]
-    return {"account": account, "label": label, "available": positive and not blockers,
-            "expiry": login_expiry(windows, account), "reset": reset, "reason": reason}
+    available = positive and not blockers
+    expiry = login_expiry(windows, account)
+    reason = (f"{label} has pool room" if available else
+              min(blockers, default=(3, f"{label} has no readable positive paced pool room"))[1])
+    return {"account": account, "label": label, "available": available,
+            "expiry": expiry, "reset": expiry if available and math.isfinite(expiry) else reset, "reason": reason}
 
 
 # @beacon[
@@ -2001,7 +2004,10 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                 action = previous
             outcome = login_outcome(pool, action.get("result", {}), target=target)
             action["outcome"] = outcome
-            line = login_line(action, outcome)
+            line = login_line({**action, "why": why, "at": now}, outcome)
+            if same:
+                at = datetime.fromtimestamp(action["at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                line += f" Prior attempt at {at}; not run again."
             allocation["notes"].append(line)
             if outcome["status"] not in {"switched", "already selected"}:
                 allocation["needs_you"].append(line)

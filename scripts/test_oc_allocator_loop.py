@@ -1524,6 +1524,22 @@ def test_login_refusal_is_not_resent_but_changed_selection_is_new(fixture, tmp_p
     assert "work → third" in calls[-1][1]
 
 
+def test_pool_selector_repeat_shows_current_comparison_without_retry(fixture, tmp_path, monkeypatch):
+    state, target = login_fixture(fixture)
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text="": calls.append(args) or
+                        (manager_result() if args[0] == "steer" else command_result(CLAUDE_OUTCOMES[2][0], code=1)))
+    _, state, _ = run_fixture(fixture, tmp_path, state=state)
+    window = next(w for w in fixture["windows"] if w["account"] == "claude:third")
+    window["resets_at"] += 86400
+    fixture["now"] += 900
+    record, _, cockpit = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 2
+    assert loop.login_reset(window["resets_at"]) in cockpit
+    assert "Prior attempt at" in cockpit and "not run again" in cockpit
+    assert loop.login_reset(window["resets_at"]) in record["paragraph"]
+
+
 @pytest.mark.parametrize("at", ["after_login_switch", "before_state"])
 @pytest.mark.parametrize("pool", ["claude", "chatgpt"])
 def test_login_crash_recovers_notice_without_repeating_switch(fixture, tmp_path, monkeypatch, at, pool):
