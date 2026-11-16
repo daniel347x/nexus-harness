@@ -678,6 +678,62 @@ def test_not_sent_steer_keeps_allocation_and_commitments(fixture, tmp_path, monk
     assert "not yet confirmed" not in record["allocation"]["due_next"][0]["change"]
 
 
+def near_wall_running_problem(fixture):
+    """Audit F1: used 87, current commitments 2 + 10, proposed 4 + 10."""
+    free_preferred(fixture)
+    duplicate_program(fixture)
+    fixture["windows"] = fixture["windows"][:1]
+    w = fixture["windows"][0]
+    w.update(used=87, resets_at=fixture["now"] + 6 * 3600, pace={})
+    fixture["prices"].pop("committed_p90", None)
+    state = seeded(fixture, running=True)
+    state["programs"]["[ap:SECOND]"] = copy.deepcopy(state["programs"]["[ap:EXAMPLE]"])
+    for index, p in enumerate(fixture["programs"]["programs"]):
+        p["ladders"]["implementers"]["seats"] = p["ladders"]["implementers"]["seats"][:1]
+        cell = fixture["prices"]["programs"][p["key"]]["prices"]["gpt-6.1-sol@xhigh|implementers"][w["id"]]
+        cell.update(mean=(2 if index == 0 else 10) / 6, p90=(2 if index == 0 else 10) / 6)
+        saved = state["programs"][p["key"]]
+        saved.update(seats={"implementers": [
+            {"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 1}]},
+            logins={"chatgpt": "personal"}, running_accounts=["chatgpt:personal"],
+            credit_hours={w["id"]: 4 if index == 0 else 0}, credit_rates={w["id"]: 1})
+    pr, _ = problem(fixture, state)
+    assert pr["windows"][0]["committed_p90"] == pytest.approx(12)
+    assert pr["programs"][0]["rule"]["lines"] == 2
+    return pr
+
+
+def test_fill_room_keeps_surviving_commitments_at_wall(fixture):
+    pr = near_wall_running_problem(fixture)
+    rows = loop.greedy_fill(pr)["programs"]
+    wid = pr["windows"][0]["id"]
+    costs = [loop.cost_profile(p, row, pr["windows"], 6).get(wid, [])
+             for p, row in zip(pr["programs"], rows)]
+    total = loop.combined_p90([(sum(mu for mu, _ in parts), loop.combined_p90(parts, .5))
+                              for parts in costs], .25)
+    assert 87 + total <= 100
+    assert rows[0]["lines"] == 1 and rows[1]["lines"] == 1
+    assert all(row["state"] == "running" for row in rows)  # No new pauser.
+
+
+def test_fill_room_seeds_every_running_cost_and_replaces_refit(fixture):
+    pr = near_wall_running_problem(fixture)
+    room = loop.FillRoom(pr)
+    wid = pr["windows"][0]["id"]
+    assert room.used[wid] == pytest.approx(12)
+    assert room.counts["chatgpt"] == 2
+    # Replacing a running entry must release that entry, not its neighbor,
+    # and must not count either program twice when a forecast refit fails.
+    row = loop.fill_program(pr, pr["programs"][0], room)
+    assert row["lines"] == 1
+    assert room.used[wid] == pytest.approx(12)
+    assert room.counts["chatgpt"] == 2
+    # A later refit and reservation is a replacement, not an appended copy.
+    loop.reserve_current(room, pr["programs"][1], pr["programs"][1]["current"])
+    assert room.used[wid] == pytest.approx(12)
+    assert room.counts["chatgpt"] == 2
+
+
 @pytest.mark.parametrize("hours,old,pauses", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
 def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
     free_preferred(fixture)

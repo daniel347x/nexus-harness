@@ -691,12 +691,45 @@ def combined_p90(parts, rho):
                                   rho * sum(sigmas) ** 2)
 
 
+# @beacon[
+#   id=oc-allocator-loop@FillRoom,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Seeds every running period-zero commitment and replaces a refitted program transactionally; native room and correlated p90 include surviving neighbors.,
+# ]
 class FillRoom:
-    """A transaction of native costs; no window or role registry is built here."""
+    """A replaceable transaction of native costs, seeded with all running work."""
 
     def __init__(self, problem):
         self.problem = problem
         self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
+        self.slots, self.account_choices = {}, {}
+        for p in problem["programs"]:
+            if p["state"] == "running":
+                reserve_current(self, p, p["current"])
+        self.external_committed = {}
+        for w in problem["windows"]:
+            groups = [parts for (_program, wid), parts in self.own.items() if wid == w["id"]]
+            known = combined_p90([(sum(mu for mu, _ in parts), combined_p90(parts, .5))
+                                  for parts in groups], .25)
+            self.external_committed[w["id"]] = max(0, w.get("committed_p90", 0) - known)
+
+    def release(self, p):
+        """Remove only this program before replacing its period-zero entry."""
+        key = p["key"]
+        self.own = {pair: parts for pair, parts in self.own.items() if pair[0] != key}
+        self.slots = {pair: count for pair, count in self.slots.items() if pair[0] != key}
+        self.account_choices = {pair: account for pair, account in self.account_choices.items() if pair[0] != key}
+        self.used = {wid: sum(mu for (_program, window), parts in self.own.items()
+                              if window == wid for mu, _ in parts)
+                     for wid in {pair[1] for pair in self.own}}
+        self.counts = {pool: sum(count for (_program, candidate), count in self.slots.items()
+                                if candidate == pool) for pool in {pair[1] for pair in self.slots}}
+        self.logins = {pool: account for (_program, pool), account in sorted(self.account_choices.items())}
+
+    def adopt(self, trial):
+        for name in ("used", "own", "counts", "logins", "slots", "account_choices"):
+            setattr(self, name, getattr(trial, name))
 
     def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
         now = self.problem["now"]
@@ -733,8 +766,8 @@ class FillRoom:
                              sum(x[0] for x in self.own[(program, wid)]) for program in sorted(all_programs)]
             total_high = combined_p90(list(zip(program_means, totals)), 0.25)
             if number(w.get("used")) and number(w.get("limit")):
-                if w["used"] + w.get("in_flight_p90", 0) + max(
-                        w.get("committed_p90", 0), total_high) + reserve(w, now) > cfg["hard_cap"] * w["limit"]:
+                if w["used"] + w.get("in_flight_p90", 0) + self.external_committed.get(
+                        wid, 0) + total_high + reserve(w, now) > cfg["hard_cap"] * w["limit"]:
                     return False, w
                 if not dated(w):
                     if w["used"] >= cfg["window_watch"] * w["limit"]:
@@ -754,8 +787,11 @@ class FillRoom:
         for wid, key, own, total in pending:
             self.own[key], self.used[wid] = own, total
         self.counts[pool] = self.counts.get(pool, 0) + slots
+        key = (p["key"], pool)
+        self.slots[key] = self.slots.get(key, 0) + slots
         if pool == "chatgpt":
             self.logins[pool] = seat.get("account")
+            self.account_choices[key] = seat.get("account")
         return True, None
 
 
@@ -809,8 +845,15 @@ def cost_profile(p, row, windows, hours=1, *, trusted=False):
     return costs
 
 
+# @beacon[
+#   id=oc-allocator-loop@reserve_current,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Replaces one program's standing native costs slots and login in the fill; a forecast failure cannot erase or duplicate its surviving commitment.,
+# ]
 def reserve_current(room, p, row):
-    """Existing allocations consume room even when a forecast cannot refit them."""
+    """Replace a standing reservation, including removal of obsolete windows."""
+    room.release(p)
     hours = (room.problem["periods"][0]["end"] - room.problem["now"]) / 3600
     for wid, parts in cost_profile(p, row, room.problem["windows"], hours).items():
         room.own[(p["key"], wid)] = parts
@@ -822,8 +865,11 @@ def reserve_current(room, p, row):
                           if s["seat"] == assigned.get("seat")), None)
             if route:
                 room.counts[route["pool"]] = room.counts.get(route["pool"], 0) + assigned.get("lines", 1)
+                key = (p["key"], route["pool"])
+                room.slots[key] = room.slots.get(key, 0) + assigned.get("lines", 1)
                 if route["pool"] == "chatgpt":
                     room.logins["chatgpt"] = "chatgpt:" + row.get("logins", {}).get("chatgpt", route["account"].split(":")[-1])
+                    room.account_choices[key] = room.logins["chatgpt"]
 
 
 def row_template(p):
@@ -890,10 +936,11 @@ def removal_only_choices(p, removed):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fits admitted seats with patience and native room and summarizes fresh positive-work logins by expiry; a forecast fallback never revives a stale running zero.,
+#   comment=Replaces only this program's seeded commitment while fitting seats with patience and native room; fresh positive-work logins stay separate and forecast fallback preserves running work.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Fit a start or refit without inventing a forecast-based running pause."""
+    """Replace this entry without releasing any surviving neighbor's work."""
+    room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
     removed = forbidden_assignments(p, p["current"])
@@ -919,6 +966,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                     ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
                     if k in p["pinned_allocation"]})
         row["why"] = "Dan's undo pins the previous allocation for six hours"
+        reserve_current(room, p, row)
         return row
     if p["state"] == "queued" and not rule.get("start_pools"):
         row.update(state="waiting", lines=0, why="its queue turn waits for two unfilled looks on a pool it may use")
@@ -1023,7 +1071,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
             elif selections:
                 selected[ladder] = selections[0]
         if good:
-            room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
+            room.adopt(trial)
             if fresh_logins is not None:
                 fresh_logins[p["key"]] = {pool: label for pool, label in logins.items()
                                           if pool in {"claude", "chatgpt"}}
@@ -1068,7 +1116,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                 smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True,
                                        fresh_logins=fresh_logins)
                 if smaller["state"] == "running" and smaller["lines"]:
-                    room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
+                    room.adopt(trial)
                     return smaller
         until_words = (datetime.fromtimestamp(wait["until"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
                        if number(wait.get("until")) else wait["for"])
@@ -1101,9 +1149,10 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Fills by queue tier expiry speed and native limits; fresh logins exclude retained or start-less work and Extras uses the shared percent landing range without forecast pauses.,
+#   comment=Fills from all running commitments with per-program replacement and native limits; fresh logins exclude retained or start-less work and Extras uses the shared landing range.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
+    """Fill against the complete standing fleet, replacing one program at a time."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
