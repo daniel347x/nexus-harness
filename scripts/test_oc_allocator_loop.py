@@ -613,6 +613,7 @@ def test_observation_repairs_only_impossible_running_zero(fixture, state_name, l
     snapshot = daemon_snapshot()
     compiled = fixture["programs"]["programs"][0]
     compiled.update(key=snapshot["key"], program=snapshot["key"])
+    compiled["hold"] = state_name == "held"
     state = loop.initial_state()
     state["programs"][snapshot["key"]] = {
         **copy.deepcopy(snapshot["current"]), "state": state_name, "lines": lines}
@@ -624,6 +625,36 @@ def test_observation_repairs_only_impossible_running_zero(fixture, state_name, l
     assert state["programs"][snapshot["key"]]["lines"] == expected
     if state_name in {"paused", "halted", "held"}:
         assert state["programs"][snapshot["key"]]["state"] == state_name
+
+
+@pytest.mark.parametrize("has_start", [True, False])
+def test_lifted_hold_rejoins_queue_and_never_steers_an_unstarted_root(fixture, tmp_path,
+                                                                   monkeypatch, has_start):
+    free_preferred(fixture)
+    p = fixture["programs"]["programs"][0]
+    p["hold"] = False
+    if not has_start:
+        p["start"] = None
+    state = seeded(fixture)
+    state["programs"][p["key"]].update(state="held", lines=0)
+    state["pools"] = {}
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, *a, **kw: calls.append(args) or
+                        {"exit_code": 0, "stdout": "", "stderr": "", "error": None})
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    assert record["problem"]["programs"][0]["state"] == "queued"
+    assert record["allocation"]["programs"][0]["state"] == "waiting"
+    assert record["allocation"]["programs"][0]["lines"] == 0 and not calls
+    fixture["now"] += 900
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    row = record["allocation"]["programs"][0]
+    if has_start:
+        assert row["state"] == "starting" and row["lines"] == 1
+        assert len(calls) == 1 and calls[0][0] == "launch" and "--dry-run" in calls[0]
+    else:
+        assert row["state"] == "waiting" and row["lines"] == 0 and not calls
+        assert any("missing start" in text for text in record["allocation"]["needs_you"])
+    assert not any(a["kind"] == "steer" for a in record["actions"])
 
 
 def test_forecast_fallback_keeps_running_positive_with_old_zero(fixture):

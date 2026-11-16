@@ -1972,10 +1972,10 @@ def observed_seat(row):
 #   id=oc-allocator-loop@observe,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds seats and accounts from the running envelope and repairs an impossible running zero from positive primary observations; deliberate zero states and positive ceilings stand.,
+#   comment=Seeds observed seats and repairs impossible running zeros; active holds pauses halts and positive ceilings stand while a released hold rejoins the ordinary queue path.,
 # ]
 def observe(programs, running, state, counts=None):
-    """Repair only stale running zero counts, never a deliberate zero or ceiling."""
+    """Repair running zeros and release lifted holds without bypassing Start."""
     rows = running.get("sessions", [])
     counts = counts or {}
     for p in programs["programs"]:
@@ -1997,6 +1997,8 @@ def observe(programs, running, state, counts=None):
                 if ":" in account:
                     pool, login = account.split(":", 1)
                     saved.setdefault("logins", {})[pool] = login
+        if saved.get("state") == "held" and not p.get("hold"):
+            saved["state"] = "running" if mine or saved.get("started_root") else "queued"
         if "lines" not in saved or (saved.get("state") == "running" and
                                    saved["lines"] == 0 and observed > 0):
             saved["lines"] = observed
