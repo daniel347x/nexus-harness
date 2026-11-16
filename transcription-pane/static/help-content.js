@@ -31,7 +31,7 @@ window.opcHelpContent = {
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
     + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
     + 'the same day · the *Seat allocator* tab, written before the allocator is built: against its design ([ap:ZWZOY2]), your rulings and the build\'s plan, not against code. '
-    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design, then checked against it section by section: the worked examples of the six formats carry the contract\'s own field names, and what this build leaves to a later one (the allocator agent, a sidecar\'s plans) says so. Not against code then. The same evening · its human side (*Who moves a program on*: every state a program can be in, what goes straight to a Conductor, to the Manager or to you, and what is interim today) against the build\'s records and the allocator\'s code on `main` at `51ac7af0`, in its dry run, with the repairs after its first audit still in flight: the *Today* notes will age.',
+    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design, then checked against it section by section: the worked examples of the six formats carry the contract\'s own field names, and what this build leaves to a later one (the allocator agent, a sidecar\'s plans) says so. Not against code then. The same evening · its human side (*Who moves a program on*: every state a program can be in, what goes straight to a Conductor, to the Manager or to you, and what is interim today) against the build\'s records and the allocator\'s code on `main` at `51ac7af0`, in its dry run, with the repairs after its first audit still in flight: the *Today* notes will age. Later that night · its login switches (when Claude and ChatGPT move, what the allocator does acting, in its dry run and frozen, the line the Manager gets and what the Manager may then do) and its *Today* table, against the code on `main` at `7c1686a4`: read, and replayed offline with the build\'s own test stand-ins. One fault found that way is marked *Today*.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -1351,7 +1351,7 @@ window.opcHelpContent = {
         ],
         cards: [
           {cat: 'al-layer', title: 'The allocator', lines: [
-            'Acts by itself, at a look, inside your words: a line to a running program\'s Conductor, a pause and its end, the start of a queue row that is ready to launch. It asks nobody first, and it never lifts anything of yours.',
+            'Acts by itself, at a look, inside your words: a line to a running program\'s Conductor, a pause and its end, the start of a queue row that is ready to launch, a switch to the login whose room resets first. It asks nobody first, and it never lifts anything of yours.',
           ]},
           {cat: 'al-correct', title: 'The Manager', lines: [
             'Acts for you, and holds what the allocator cannot know: what a program is owed, your rulings, where it left off. It writes your words into the pages, keeps the queue ready to launch, and writes the message that restarts a halted program.',
@@ -1386,20 +1386,61 @@ window.opcHelpContent = {
               ['**The start of a queue row that is ready**', 'To the launcher, with the row\'s own arguments.', 'The allocator.', 'No.'],
               ['**The start of a row that is not ready**', 'To the cockpit, under *Needs you*.', 'The Manager: it makes the row ready, or launches the program.', 'It waits for the Manager, who acts on your word.'],
               ['**A restart after your halt**', 'To the Manager, who writes the restart message with the allocation in it.', 'The Manager, then the program\'s Conductor.', 'Yes: for the word that lifts your halt.'],
-              ['**A switch of the Claude login for new work, or of the ChatGPT account**', 'While the allocator is acting: it makes the switch itself and tells the Manager in one line. In a dry run, or frozen: it only recommends the switch to the Manager.', 'The allocator; or the Manager, who is approved to make the switch for you.', 'No.'],
+              ['**A switch of the Claude login for new work, or of the ChatGPT account**', 'While the allocator is acting: it makes the switch itself and tells the Manager in one line. In a dry run, or frozen: it only recommends the switch to the Manager. All of it is under *Login switches*, below.', 'The allocator; or the Manager, who is approved to make the switch for you.', 'No.'],
               ['**A cap reached; room about to expire; lists that leave no seat; a start refused; your pages unread for an hour**', 'To the cockpit, under *Needs you*.', 'You, or the Manager on your word.', 'Only the capped program waits. Nothing else stops.'],
               ['**A correction of yours:** pin, hold, set, never, act, freeze, go, undo', 'You say it to the Manager, or run the command.', 'The Manager or you. The next look reads it.', 'It is yours.'],
               ['**A Conductor\'s trouble with a line:** a seat that will not start, something that looks like a line and is not, your own word against a line', 'One line from the Conductor to the Manager on duty.', 'The Manager: it sets the allocator to match (a hold, a pin), or tells you.', 'Sometimes.'],
             ],
           }},
-          {note: '**Today: the allocator\'s only message to the Manager is about a login.** It tells the Manager in one line when it has switched a login; in a dry run, or frozen, the line recommends the switch and names the command the Manager may run. Everything else the Manager knows of the allocator it reads from the cockpit and from the record of each look. Routing more of the allocator\'s messages through the Manager is an idea of yours still under discussion: nothing of it is built. *Ends when* you rule on it.'},
+          {note: '**Today: the allocator\'s only message to the Manager is about a login.** One line each time it switches a login, or tries to and cannot; in a dry run, or frozen, the line recommends the switch and names the command the Manager may run. Everything else the Manager knows of the allocator it reads from the cockpit and from the record of each look. Routing more of the allocator\'s messages through the Manager is an idea of yours still under discussion: nothing of it is built. *Ends when* you rule on it.'},
+          {group: 'Login switches', sub: 'what the allocator does by itself, then tells the Manager', cat: 'al-layer'},
+          {text: [
+            '**You have three Claude logins and two ChatGPT accounts, each with its own week. The plan spends the room that resets soonest first, so the login in use has to move as a week turns over or a login fills.** The allocator moves it by itself, so that it happens while you are away, and tells the Manager in one line.',
+            '**A switch is for everything, not for one program.** It is the setting you know from the Manager App as *Use ‹login› for new work*, or the active ChatGPT account. It sends no program a line, changes no line count and pauses nothing, whatever becomes of it.',
+          ]},
+          {table: {
+            columns: ['Which', 'When the allocator moves it', 'What the move does', 'The command it runs'],
+            rows: [
+              ['**Claude:** the login for new work', 'At any look, as soon as the plan\'s login is not the one selected.', 'New Claude sessions start on the new login. Sessions already running stay on theirs, and nothing restarts.', '`oc.sh claude_accounts use ‹login›`'],
+              ['**ChatGPT:** the active account', 'When the plan\'s account is not the active one, and only at a **period edge**: the first look that acts after a dry run or a freeze; every six hours, counted from that look; and any look just after either account\'s week has reset. Or at any look, when the active account has reached its [[hard cap]].', 'Every GPT session\'s next call goes to the new account, sessions already running included: ChatGPT has one selector for all of them. The switch proves the new account with one short turn, and switches back if the proof fails.', '`oc.sh chatgpt_accounts use ‹account›`'],
+            ],
+          }},
+          {note: '**The plan\'s login** is, of the logins this look\'s plan put new work on, the one whose room resets soonest. A running program whose allocation simply stands places no new work, so it moves no login by itself. A look that places no new work on Claude, or on ChatGPT, decides no switch there, and says so in a *Note*. ChatGPT waits for an edge because its switch moves running sessions too, and proves the new account each time.'},
+          {table: {
+            columns: ['The allocator is', 'What it does about a login', 'What the Manager gets', 'What you see'],
+            rows: [
+              ['**Acting:** on at least one program, and not frozen', 'Makes the switch itself, before any start or line of that look, so that a program started in the look lands on the new login. One command, written to the look\'s record before it runs, and run once.', 'One line saying what became of it: *switched*, *already selected*, *refused*, *failed* or *outcome unknown*, each with its reason. After anything but the first two, the line also names the command the Manager may run.', 'A *Note* at the foot of the cockpit. After a switch that did not take, the same line under *Needs you* as well, at every look until the plan or the selection changes.'],
+              ['**In its dry run,** or acting on no program', 'Makes no switch. It says *Would switch …*: for ChatGPT too, without waiting for a period edge.', 'One line recommending the switch, with the command. The Manager is approved to run it for you.', '*Would switch …* as a *Note*, and again in the paragraph at the foot of the screen. In the look that sends the line, that paragraph opens *Only one login recommendation went to the Manager; no login was switched and no program was launched.*'],
+              ['**Frozen**', 'The same as in its dry run: no switch, and *Would switch … frozen, nothing run*.', 'The same one-line recommendation. It is the only thing a frozen allocator sends.', 'The same. A freeze stops the allocator\'s own switches, not the Manager\'s: to hold a login where it is, tell the Manager too.'],
+            ],
+          }},
+          {note: '**The line the Manager gets** arrives as *Seat allocator writes: … (from Seat allocator, not Dan)*, to the Manager on duty: the program inbox when one is open, else the current Manager. It is one line, it is recorded, and it is information, never a ruling. It names logins by their labels only. It is sent once for each decision.'},
+          {list: [
+            ['A recommendation, in a dry run', '*Would switch new Claude work third → personal: dry run, nothing run; why: personal\'s room resets first; the allocator would do it at its first acting look; the Manager is approved to carry it out on Dan\'s behalf: bash scripts/oc.sh claude_accounts use personal --json; look 2026-11-17 02:15:00 UTC.*'],
+            ['A switch that took', '*ChatGPT personal → work: switched; why: a period edge; look 2026-11-17 08:30:00 UTC.*'],
+            ['A switch that was refused', '*New Claude work third → personal: refused: Claude account/host transition in progress; retry after it settles; why: personal\'s room resets first; the Manager may run: bash scripts/oc.sh claude_accounts use personal --json; look 2026-11-17 02:15:00 UTC.*'],
+          ]},
+          {text: [
+            '**What the Manager may then do, for you:**',
+            '- **Run the command a recommendation names.** You approved that on 16 November: it needs no further word from you.',
+            '- **After a switch that did not take,** run the command the line names, or find out why first. The allocator itself never tries the same switch again.',
+            '- **Leave it.** Nothing waits on a login: no program is paused and no line changes because a switch was recommended, refused or failed.',
+          ]},
+          {note: '**One decision, acted on once.** A decision is one move: this pool, from this login, to that one. The allocator acts on each once and tells the Manager once. A switch that was refused, that failed or whose outcome is unknown is never retried: it stays under *Needs you* until the plan or the selection changes.'},
+          {note: '**Today: a move the allocator has made once, it does not make again.** Its record of a decision never expires. So when the same move comes round a second time (new Claude work from `third` to `personal` again, a week later), an acting allocator runs nothing and tells nobody, and its *Note* repeats the first switch, *switched*, under the first look\'s time. A recommendation is the same: the cockpit says *Would switch …*, and the Manager is not told a second time. Until it is repaired, a *switched* note that carries an old time, or a *Would switch* that stays, means the Manager should run the command. *Ends when* the build repairs it. It was found on 16 November, while this page was checked against the code, and is not yet on the build\'s list.'},
+          {list: [
+            ['*… waits for a period edge or the active account\'s hard cap; no switch this look*', 'A *Note*: the plan wants the other ChatGPT account, and the switch waits for its edge.'],
+            ['*… no fresh positive-work login choice this look …*', 'A *Note*: this look placed no new work on that pool, so no switch is decided there.'],
+            ['*… selected login is unreadable …*', 'A *Note*: the selection could not be read. Nothing is decided, and nothing pauses.'],
+            ['*… Manager notice was not confirmed: …; never resent*', 'Under *Needs you*: the line did not reach the Manager (none was on duty, or the send was refused). It is not sent again: tell the Manager yourself.'],
+          ]},
           {group: 'What the Manager does, standing', sub: 'for you, and on your word', cat: 'al-correct'},
           {text: [
             '- **Writes your words.** It drafts the *Seat ladders* page for you to correct, proposes a class, a care word and a place in the queue at each launch, and runs your corrections.',
             '- **Keeps the queue ready to launch.** A row the allocator may start by itself needs its `start` arguments: launch mode, authority and model. Writing them is the Manager\'s, on your word.',
             '- **Writes restart messages.** A program under your halt resumes on the Manager\'s message, which carries the allocation and the context only the Manager holds.',
             '- **Is the one Conductors turn to.** A Conductor never asks the allocator anything, and never waits for a line. When a line gives it trouble, it tells the Manager on duty in one line.',
-            '- **May switch a login for you.** In a dry run the allocator only recommends a switch; the Manager is approved to carry it out on your behalf.',
+            '- **May switch a login for you.** In a dry run, or frozen, the allocator only recommends a switch; the Manager is approved to carry it out on your behalf. After a switch the allocator could not make, the Manager may run the command its line names.',
           ]},
           {note: '**Your own word outranks a line.** When you tell a Conductor something yourself, or the Manager relays a ruling of yours, the Conductor follows you on what you named until you lift it, and tells the Manager, so that the allocator can be set to match. A line never overrides you.'},
           {note: '**Going live, step by step,** with the commands (the dry run, `act`, `freeze`, `go`, `undo`), is under *The gentle start*. What can stop a program, and what never does, is under *What can pause a program*.'},
@@ -1407,16 +1448,17 @@ window.opcHelpContent = {
           {table: {
             columns: ['Today', 'What it means for you', 'What ends it'],
             rows: [
-              ['**The allocator is in its dry run, acts on no program, and its timer is not installed.**', 'It changes nothing. A look happens when someone runs one, and the lines it would send are only recorded. Its one message is a login recommendation to the Manager.', 'Your `oc.sh allocator act`, naming a program, and `oc.sh allocator timer install`. The two repairs that were to come first are in: starts (`09a494ea`), and spend counted exactly once (`83961e05`).'],
+              ['**The allocator is in its dry run, acts on no program, and its timer is not installed.**', 'It changes nothing. A look happens when someone runs one, and the lines it would send are only recorded. Its one message is a login recommendation to the Manager.', '`oc.sh allocator act`, naming a program, and `oc.sh allocator timer install`. Your go for both is given (16 November, Daemon fixes first): the build\'s Conductor runs them, telling the Manager first, once a dry look reads right. The three repairs that were to come first are in: starts (`09a494ea`), spend counted exactly once (`83961e05`), and a running program read as holding no lines (`4deee18a`).'],
               ['**Daemon fixes is the first program.**', 'It was under your halt. The Manager restarted it with the allocation from the first live looks: two lines at most, its cast as written. Its lines are still held by hand.', 'Naming it in `oc.sh allocator act`.'],
               ['**No row on the queue page carries start arguments.**', 'Nothing starts by itself. Every start surfaces under *Needs you* and goes through the Manager.', 'The Manager writing them, row by row, on your word.'],
               ['**Both pages are the Manager\'s placeholders.**', 'The seats on the ladders, and the order, the classes and the care words on the queue page, are guesses made for you to correct. The allocator runs them as written.', 'Your corrections.'],
               ['**A program\'s class and care sit on its queue row.**', 'The first hold, pin or set for a program writes a `policy:` block into its root. From then on that block is its whole policy: the row\'s class, care and lines no longer count.', 'The Manager copying the row\'s words into the block with that first correction. In the lasting design the words live in the block.'],
               ['**Every program may run three lines at most.**', 'That is your fixed ceiling, not a measure of the work: the allocator does not know how much work a program has left.', 'The parallelization sidecar, whose plans a later build reads.'],
               ['**There is no solver yet.**', 'Every look is decided by the simple fill down your ladders. *Finishes* shows `? – ?`. *To change it* shows one fixed hint, and no options are worked out at a decision moment.', 'The plan\'s solver, the build\'s next gate.'],
-              ['**The login switch landed today** (`51ac7af0`), **and so far only recommends.**', 'In its dry run the allocator makes no switch: it sends the Manager one line recommending it, and the Manager is approved to make the switch for you. Once it acts, it makes the switch itself and tells the Manager.', 'Your `oc.sh allocator act`.'],
+              ['**The login switch landed today** (`c3f19c09`, `51ac7af0`), **and so far only recommends.**', 'In its dry run the allocator makes no switch: when its plan would move a login, it sends the Manager one line recommending it, and the Manager is approved to make the switch for you. From its first acting look it makes the switch itself and tells the Manager. ChatGPT may move at that very look: it counts as a period edge.', 'The first look after `oc.sh allocator act` names a program: see the first row.'],
+              ['**A login move made once is not made again.**', 'The allocator\'s record of a decision never expires. When the same move comes round a second time it runs nothing and tells nobody, and a recommendation is not repeated to the Manager. What to watch for is under *Login switches*, above.', 'The build repairing it. Found on 16 November, while this page was checked against the code; not yet on the build\'s list.'],
               ['**It sends only run and pause lines, and cannot see a halt.**', 'A halt is always yours, said by you or by the Manager for you. A halted program on the queue looks like one waiting to start.', 'The build reading a halt.'],
-              ['**Known faults, in repair after the first audit.**', 'A send that failed can be recorded as delivered. A start can take a pool past its limit. A short window on a pool a program does not use can cost it a line. A reset does not yet restart a program\'s credit cleanly. Fable\'s own allowance, mixed spend on Go and Kimi\'s month are not fully counted.', 'The repair legs now in flight. This page gets another pass when they land.'],
+              ['**Known faults, in repair after the first audit.**', 'A reset does not yet restart a program\'s credit cleanly. Fable\'s own allowance, mixed spend on Go and Kimi\'s month are not fully counted.', 'The repair legs now in flight. Four repairs are in already. A line whose send was refused is no longer recorded as delivered (`5d3d1cc3`). A pool a program does not use no longer costs it a line (`4deee18a`), nor holds one back when a short window on it is nearly full (`b4d06532`). And near a pool\'s limit the fill now counts every running program\'s commitments, so that none is given a line more than fits (`75167367`). This page gets another pass when the rest land.'],
             ],
           }},
         ],
@@ -1436,7 +1478,7 @@ window.opcHelpContent = {
           {
             id: 'al-freeze', cat: 'al-correct', name: '❄️ Freeze', cmd: 'oc.sh allocator freeze',
             in: '"Freeze."',
-            lives: 'The allocator goes on looking and says what it would do, and changes nothing: no start, no throttle, no seat change, no pause.',
+            lives: 'The allocator goes on looking and says what it would do, and changes nothing: no start, no throttle, no seat change, no pause, no login switch.',
             back: 'Until you say go.',
             brief: [
               {title: 'What it is for', lines: [
@@ -1455,6 +1497,7 @@ window.opcHelpContent = {
             fields: [
               ['Lifting it', '"Go": `oc.sh allocator go`. It returns to the step it was in before the freeze, and the next look acts again.'],
               ['Against a halt', 'A freeze stops the allocator, not your programs. A halt stops one program (below).'],
+              ['Logins', 'A frozen allocator switches no login. When its plan would move one, it still sends the Manager the one-line recommendation, as in its dry run: the only thing it sends while frozen. The Manager is approved to act on it, so to hold a login where it is, tell the Manager too. After *go*, the first look that acts counts as a period edge for ChatGPT.'],
             ],
           },
           {
@@ -1472,6 +1515,8 @@ window.opcHelpContent = {
             ],
             fields: [
               ['If the choice comes back', 'After six hours the allocator may make the same choice again. To rule it out for good, pin the ladder or change a word.'],
+              ['If the line cannot be sent', 'When the send to the Conductor is refused outright, undo says so: *undo for … was not sent; serving allocation unchanged; requested pin lasts six hours*. The allocator goes on counting the allocation the program really has. Your pin stands, so a later look sends the restored allocation.'],
+              ['Not for a login', 'An undo restores a program\'s allocation. It never moves a login back: for that, tell the Manager, or run the account command.'],
               ['Where it is kept', 'In the allocator\'s own state, not in your words: an undo edits no page of yours.'],
             ],
           },
@@ -1714,10 +1759,10 @@ window.opcHelpContent = {
               ['**why …**', 'The setting of yours that caused the choice, the rule that applied, and the break-even that would reverse it: *would go back to Sol if ChatGPT had 6 points more by Wednesday*.', 'The plan\'s own arithmetic, said in your terms.', 'It names the word.'],
               ['**to change it …**', 'One to three one-word changes, each with what it would do: *care careful → 1 line, on Sol only · class important → +1 line on Sol*.', 'The program\'s class and its care, each moved one step and solved again, at the last [[decision moment]]. When that is older than this look, its time is shown.', 'Say the sentence, or run the command.'],
               ['**Waiting**', 'Who waits, for what, and **until when**. Every wait carries an end time or an end condition.', 'One of the four things that can pause a program; or a wait for a preferred seat inside the program\'s patience; or a short window nearly full on its pool.', 'Often one word: *with care flexible it would start now*.'],
-              ['**Due next**', 'The changes already sent to a Conductor and not yet applied, each with the boundary it waits for: the next launch, the next wave boundary, the next handoff. A line whose delivery could not be confirmed reads *sent, not yet confirmed*.', 'Nothing is ever killed, so a decided change waits for its boundary.', 'Undo, or freeze, before it lands.'],
-              ['**Needs you**', 'Short by design: a cap reached; room about to expire with nothing queued that may use it; a seat missing from a ladder that would have helped, with what it would have saved; a start that was refused; your pages unread for more than an hour.', 'Only what a word of yours could change.', 'Answer it, or leave it: nothing stops for it but a capped program.'],
-              ['**Last changes**', 'What the allocator did, newest first, each with an undo.', 'Its own record: one file a look.', 'Undo.'],
-              ['**The mode**', '*Dry run*, *acting on* the programs you named, *acting on all*, or *frozen*. In a dry run the screen ends with one plain paragraph: what it would have done at this look, and why.', 'Your own word: act, freeze, go.', 'See *The gentle start*.'],
+              ['**Due next**', 'The changes already sent to a Conductor and not yet applied, each with the boundary it waits for: the next launch, the next wave boundary, the next handoff. A line whose delivery could not be confirmed reads *sent, not yet confirmed*. One whose send was refused outright reads *not sent; allocation unchanged; never resent*: the allocator goes on counting the allocation the program really has.', 'Nothing is ever killed, so a decided change waits for its boundary.', 'Undo, or freeze, before it lands.'],
+              ['**Needs you**', 'Short by design: a cap reached; room about to expire with nothing queued that may use it; a seat missing from a ladder that would have helped, with what it would have saved; a start that was refused; your pages unread for more than an hour; a login switch the allocator could not make, or a line it could not get to the Manager.', 'Only what a word of yours could change.', 'Answer it, or leave it: nothing stops for it but a capped program.'],
+              ['**Last changes**', 'What the allocator did, newest first, each with an undo. A login switch and its line to the Manager are listed here too, under `login:…` and `manager:login:…`. **Today** each carries an *undo* hint that does not apply: an undo restores a program\'s allocation, never a login.', 'Its own record: one file a look.', 'Undo.'],
+              ['**The mode**', '*Dry run*, *acting on* the programs you named, *acting on all*, or *frozen*. In a dry run, and frozen, the screen ends with one plain paragraph: what it would have done at this look, and why. It opens by saying what went out: nothing, or a login recommendation to the Manager.', 'Your own word: act, freeze, go.', 'See *The gentle start*.'],
             ],
           }},
           {group: 'The labels on a figure', sub: 'how far to trust it'},
@@ -1759,6 +1804,7 @@ window.opcHelpContent = {
             '- **Your pages unread.** When Workflowy cannot be reached, the last good read of your ladders, your queue and each program\'s words stands, with its age shown.',
             '- **A seat with no measured rate.** It is priced from a fallback and marked *prior* or *unmeasured*.',
             '- **No answer from the solver.** The last allocation stands for the programs it covers, and the simple fill down your ladders decides the rest.',
+            '- **A login switch, whatever becomes of it.** Made, refused, failed or unknown: no program is paused and no line changes for it. One that did not take is shown under *Needs you* and told to the Manager.',
           ]},
           {group: 'Small steps', sub: 'why it does not lurch'},
           {text: [
@@ -1789,6 +1835,7 @@ window.opcHelpContent = {
             ],
           }},
           {note: '**No command asks you to confirm.** Each acts at once and prints, in one line, what it changed. The cockpit\'s last line always says which step you are on: *dry run*, *acting on* the programs you named, *acting on all*, or *frozen*.'},
+          {note: '**Logins follow the same steps, with two differences.** In its dry run, and frozen, the allocator still sends one thing: a line to the Manager recommending a login switch its plan would make, which the Manager is approved to carry out for you. And from step 2 it switches logins itself, whichever programs you named: a login is not one program\'s. See *Who moves a program on*, *Login switches*.'},
           {group: 'Before the first look', sub: 'three commands, once', cat: 'al-command'},
           {code: [
             '# where your two pages are (and, if you want the cockpit copied to Workflowy, its node)',
@@ -1799,7 +1846,7 @@ window.opcHelpContent = {
             'oc.sh allocator timer install',
           ]},
           {note: '**The Toolkit text is in place.** You approved it on 16 November: a Conductor that receives a line signed `🎛️ ALLOCATOR` obeys it unasked, at its next start, and stops nothing that is running.'},
-          {note: '**Today: step 1.** The allocator is in its dry run and acts on no program. Its timer is not installed, so a look happens only when someone runs one. Daemon fixes is to be the first program named. `oc.sh allocator setup` answers *not built yet*: the solver is not merged, and nothing else needs it. *Ends when* you say `oc.sh allocator act`.'},
+          {note: '**Today: step 1.** The allocator is in its dry run and acts on no program. Its timer is not installed, so a look happens only when someone runs one. Daemon fixes is to be the first program named. `oc.sh allocator setup` answers *not built yet*: the solver is not merged, and nothing else needs it. *Ends when* `oc.sh allocator act` names a program: your go is given, and the build\'s Conductor runs the command, telling the Manager first, once a dry look reads right.'},
           {group: 'What to check at the dry run', sub: 'a minute, on the first screen'},
           {text: [
             '- **Every pool you own is there, with every window:** Kimi\'s five hours, Go\'s week, Claude\'s own allowance for Fable.',
@@ -2450,9 +2497,9 @@ window.opcHelpContent = {
               ['`oc.sh allocator what-if "[ap:PROG]" care=open`', 'What the allocator would do with one thing different (`care=`, `class=` or `lines=`): it solves again, and prices the answer.', 'No.', 'Built.'],
               ['`oc.sh allocator price --program "[ap:PROG]" …`', 'Prices one plan exactly as given (`--plan FILE`), or a grid of them (`--vary`), a row each. Nothing is solved.', 'No.', 'Built.'],
               ['`oc.sh allocator programs`', 'Shows what the compiler made of each program\'s words: its permitted seats and factors.', 'No.', 'Built.'],
-              ['`oc.sh allocator run`', 'One look, in the mode it is in: a dry run until you say *act*. The timer runs it every 15 minutes.', '**Yes, once it is acting:** a line to a Conductor at its boundary, a start from the queue.', 'Built.'],
+              ['`oc.sh allocator run`', 'One look, in the mode it is in: a dry run until you say *act*. The timer runs it every 15 minutes.', '**Yes, once it is acting:** a line to a Conductor at its boundary, a start from the queue, a login switch. In a dry run, or frozen: only a login recommendation to the Manager.', 'Built.'],
               ['`oc.sh allocator act "[ap:PROG]" …` · `act --all`', 'Names the programs it may act on, by root or by their words on the queue page. `--all` is every program on the queue page.', '**Yes:** its own mode.', 'Built.'],
-              ['`oc.sh allocator freeze` · `go`', 'Stops all acting at once; *go* returns to the mode it was in.', '**Yes:** its own mode.', 'Built.'],
+              ['`oc.sh allocator freeze` · `go`', 'Stops all acting at once; *go* returns to the mode it was in. Frozen, it still sends the Manager a login recommendation.', '**Yes:** its own mode.', 'Built.'],
               ['`oc.sh allocator undo "[ap:PROG]"`', 'Puts a program back on its previous allocation, and holds it there six hours.', '**Yes:** its own record; a line to the Conductor at once, when it is acting.', 'Built.'],
               ['`oc.sh allocator pin` · `hold` · `set` · `never`', 'The corrections that edit your words (see *Overriding and correcting*).', '**Yes:** a program\'s `policy:` block, or the ladders page.', 'Built.'],
               ['`oc.sh allocator timer install` · `remove` · `status`', 'The look every 15 minutes, as a timer of your own user.', 'The timer only.', 'Built.'],
@@ -2520,6 +2567,9 @@ window.opcHelpContent = {
             ['No answer from the solver', 'Not installed, out of time, or no plan that fits: the last allocation stands for the programs it covers, the simple fill decides the rest, and the cockpit says which decided.'],
             ['A start that is refused', 'In its dry run or for real: it is recorded with its output, the program stays queued, and you get a line under *Needs you*.'],
             ['A line that could not be confirmed', 'It is recorded as *sent, not yet confirmed* and never sent again. The next look decides afresh.'],
+            ['A line whose send is refused outright', 'It is recorded as *not sent*: the allocator goes on counting the allocation the program really has, *Due next* says *not sent; allocation unchanged; never resent*, and the same line is not tried again. A different line later is a new decision.'],
+            ['A login switch that is refused, fails, or ends unknown', 'It is recorded with the command\'s own words, shown under *Needs you* with the command the Manager may run, and told to the Manager. The allocator never tries it again, and nothing is paused.'],
+            ['No Manager to tell', 'When the line about a login cannot be delivered, *Needs you* says so, and it is not sent again. The switch itself is not undone.'],
             ['A look that overlaps another, or dies half-way', 'The second look steps aside and writes nothing. After a crash the state is as it was, the action log shows what was sent, and nothing is sent twice.'],
           ]},
         ],
@@ -2704,6 +2754,7 @@ window.opcHelpContent = {
         {term: 'Hold', text: 'A correction for one program: its lines are fixed at the number you say, until you lift it.'},
         {term: 'Halt', also: ['halted', 'restart message'], text: 'Your stop on one program: its Conductor starts nothing new, and what is running lands. Only your word lifts it; the allocator never does. The program then resumes on the Manager\'s restart message, which carries its seat allocation and the context only the Manager holds.'},
         {term: 'Ready to launch', also: ['launch-ready', 'start arguments'], text: 'A queue row that carries `start`: the exact arguments that launch its program, with its launch mode, authority and model. The allocator starts such a row by itself when room has stood unfilled. A row without them surfaces under *Needs you*, and its start goes through the Manager.'},
+        {term: 'Login switch', also: ['period edge', 'login for new work'], text: 'A move of the Claude login that new work starts on, or of the active ChatGPT account, to the login whose room resets soonest. The allocator makes it by itself while it is acting, and tells the Manager in one line; in its dry run, or frozen, it only recommends it, and the Manager is approved to carry it out. Claude moves at any look; ChatGPT only at a period edge (the first acting look, every six hours from it, either account\'s reset) or when the active account reaches its hard cap. It never pauses a program.'},
         {term: 'Undo', text: 'Restores the previous allocation for one program, and pins it for six hours.'},
         {term: 'Gentle start', text: 'How the allocator goes live, in place of a week in shadow: every look is a dry run you glance at, until you name one or two programs it may act on; it widens to all of them on your word; a freeze is always one word away.'},
       ]},

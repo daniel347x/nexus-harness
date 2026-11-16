@@ -264,17 +264,40 @@
       (()=>{const rows=atables('al-numbers')[2].rows.map(r=>r.join('|')).join('\n');return has(rows,/A look\|Every 15 minutes/,/A solve\|At most 10 seconds/,/still pulling ahead/)&&!/Every 6 hours/.test(rows);})()&&
       has(JSON.stringify(asec('al-scripts')),/settings\.json/,/state\.json/,/statements\.json/,/looks\//,/cockpit\.txt/,/oc\.sh allocator set/,/oc_allocator_loop\.py/)&&/section by section/.test(content.checked));
     check('allocator: who moves a program on: every state a program can be in, with who moves it on (the allocator straight to its Conductor, the Manager, or you) and what you see; what goes where; the Manager\'s standing jobs; and what is interim today, each with what ends it',
-      (()=>{const s=asec('al-who'),t=atables('al-who'),notes=JSON.stringify(s.items.filter(i=>i.note));return (s.cards||[]).length===3&&/the allocator, the Manager, or you/.test(s.lead[0])&&/\*\*Today\*\*/.test(s.lead[2])&&t.length===3&&
+      (()=>{const s=asec('al-who'),t=atables('al-who'),notes=JSON.stringify(s.items.filter(i=>i.note));return (s.cards||[]).length===3&&/the allocator, the Manager, or you/.test(s.lead[0])&&/\*\*Today\*\*/.test(s.lead[2])&&t.length===5&&
         t[0].columns.join('|')==='State|How it got there|Who moves it on|What you see'&&t[0].rows.map(r=>r[0].replace(/\*/g,'')).join('|')===
           'Running, under the allocator\'s lines|Waiting|Paused by the allocator|Paused at its own cap|Held in the queue|Halted by you|Queued, ready to launch|Queued, not ready to launch|Not on the queue page|Shown, not touched'&&
         /straight to its Conductor/.test(t[0].rows[0][2])&&/^\*\*You, then the Manager\.\*\*/.test(t[0].rows[5][2])&&/restart message/.test(t[0].rows[5][2])&&/^\*\*The allocator, by itself:\*\*/.test(t[0].rows[6][2])&&
         /^\*\*The Manager\.\*\*/.test(t[0].rows[7][2])&&/missing start arguments \(launch mode, authority and model\)/.test(t[0].rows[7][3])&&
         t[1].columns.join('|')==='What|Where it goes|Who acts on it|Does it wait for you?'&&t[1].rows.length===8&&/Seat allocator writes/.test(t[1].rows[0][1])&&/does not pass through the Manager/.test(t[1].rows[0][3])&&/approved to make the switch for you/.test(t[1].rows[4][2])&&
-        t[2].columns.join('|')==='Today|What it means for you|What ends it'&&t[2].rows.length>=8&&/dry run/.test(t[2].rows[0][0])&&/Daemon fixes/.test(t[2].rows[1][0])&&/three lines at most/.test(JSON.stringify(t[2].rows))&&
+        t[4].columns.join('|')==='Today|What it means for you|What ends it'&&t[4].rows.length>=8&&/dry run/.test(t[4].rows[0][0])&&/Daemon fixes/.test(t[4].rows[1][0])&&/three lines at most/.test(JSON.stringify(t[4].rows))&&
         has(notes,/Today: the allocator cannot see a halt/,/Today: the allocator's only message to the Manager is about a login/,/Your own word outranks a line/)&&(notes.match(/\*Ends when\*/g)||[]).length>=2&&
         has(aunder('al-who','What the Manager does'),/Keeps the queue ready to launch/,/Writes restart messages/);})()&&
       has(JSON.stringify(asec('al-start').items.filter(i=>i.note)),/Today: step 1/,/The Toolkit text is in place/)&&/Today: mind the first correction/.test(JSON.stringify(asec('al-correct').items.filter(i=>i.note)))&&
       ['halt','ready to launch'].every(t=>terms.has(t))&&/Who moves a program on/.test(alloc.glance.why[3])&&/51ac7af0/.test(content.checked));
+    // Checked against the login switch as built (c3f19c09, 51ac7af0) and main at 7c1686a4, by reading and by offline replay.
+    check('allocator: login switches, as built: Claude moves at any look and ChatGPT only at a period edge (the first acting look, every six hours from it, either account\'s reset) or at the active account\'s hard cap; acting it switches before any start or line, in its dry run and frozen it only recommends; the line the Manager gets, what the Manager may then do, what you see; a decision is acted on once, and what is faulty today says so with what ends it',
+      (()=>{const s=asec('al-who'),t=atables('al-who'),login=aunder('al-who','Login switches'),notes=JSON.stringify(s.items.filter(i=>i.note)),today=JSON.stringify(t[4].rows);
+        return s.items.filter(i=>i.group).map(i=>i.group).join('|')==='Every state a program can be in|What goes where|Login switches|What the Manager does, standing|Today'&&
+        t[2].columns.join('|')==='Which|When the allocator moves it|What the move does|The command it runs'&&t[2].rows.length===2&&
+        has(t[2].rows[0].join('|'),/^\*\*Claude:\*\*/,/At any look/,/Sessions already running stay on theirs/,/oc\.sh claude_accounts use/)&&
+        has(t[2].rows[1].join('|'),/^\*\*ChatGPT:\*\*/,/\*\*period edge\*\*/,/first look that acts after a dry run or a freeze/,/every six hours, counted from that look/,/either account's week has reset/,/\[\[hard cap\]\]/,/sessions already running included/,/switches back if the proof fails/,/oc\.sh chatgpt_accounts use/)&&
+        t[3].columns.join('|')==='The allocator is|What it does about a login|What the Manager gets|What you see'&&t[3].rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='Acting: on at least one program, and not frozen|In its dry run, or acting on no program|Frozen'&&
+        has(t[3].rows[0].join('|'),/before any start or line of that look/,/run once/,/\*switched\*, \*already selected\*, \*refused\*, \*failed\* or \*outcome unknown\*/,/under \*Needs you\* as well/)&&
+        has(t[3].rows[1].join('|'),/Makes no switch/,/without waiting for a period edge/,/approved to run it for you/,/Only one login recommendation went to the Manager/)&&
+        has(t[3].rows[2].join('|'),/only thing a frozen allocator sends/,/not the Manager's/)&&
+        has(login,/Use ‹login› for new work/,/pauses nothing/,/Would switch new Claude work third → personal: dry run, nothing run/,/ChatGPT personal → work: switched; why: a period edge/,/the Manager may run: bash scripts\/oc\.sh claude_accounts use personal --json/,
+          /Run the command a recommendation names/,/never tries the same switch again/,/Manager notice was not confirmed/)&&
+        has(notes,/Seat allocator writes: … \(from Seat allocator, not Dan\)/,/the program inbox when one is open, else the current Manager/,/One decision, acted on once/,/Today: a move the allocator has made once, it does not make again/,/or tries to and cannot/)&&(notes.match(/\*Ends when\*/g)||[]).length>=3&&
+        has(aunder('al-who','What the Manager does'),/In a dry run, or frozen, the allocator only recommends a switch/,/After a switch the allocator could not make/)&&
+        has(today,/build's Conductor runs them, telling the Manager first/,/`4deee18a`/,/`5d3d1cc3`/,/A login move made once is not made again/,/`b4d06532`/,/`75167367`/,/`c3f19c09`, `51ac7af0`/)&&
+        !/A send that failed can be recorded as delivered|A start can take a pool past its limit|can cost it a line\. A reset|Your `oc\.sh allocator act`/.test(today)&&!/hold you take off/.test(today)&&/^\*\*You:\*\* take the hold off the row\. Meanwhile the allocator neither starts nor resumes it\.$/.test(t[0].rows[4][2]);})()&&
+      has(aent('al-freeze'),/no login switch/,/the only thing it sends while frozen/)&&has(aent('al-undo'),/was not sent; serving allocation unchanged; requested pin lasts six hours/,/never moves a login back/)&&
+      (()=>{const rows=atables('al-cockpit')[0].rows;return /not sent; allocation unchanged; never resent/.test(rows[8][1])&&/a login switch the allocator could not make/.test(rows[9][1])&&/`login:…`/.test(rows[10][1])&&/In a dry run, and frozen/.test(rows[11][1]);})()&&
+      /A login switch, whatever becomes of it/.test(aunder('al-pause','What never pauses a program'))&&/Logins follow the same steps/.test(JSON.stringify(asec('al-start').items.filter(i=>i.note)))&&
+      has(JSON.stringify(asec('al-missing').items[0].list),/A line whose send is refused outright/,/A login switch that is refused, fails, or ends unknown/,/No Manager to tell/)&&
+      has(JSON.stringify(asec('al-scripts')),/only a login recommendation to the Manager/,/Frozen, it still sends the Manager a login recommendation/)&&
+      ['login switch','period edge'].every(t=>terms.has(t))&&/7c1686a4/.test(content.checked)&&!/receipt/i.test(JSON.stringify(alloc)));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -507,6 +530,15 @@
     const pcock=pal.querySelector('.opc-help-page[data-section="al-cockpit"]'),psample=pcock.querySelector('.opc-help-run');
     check('phone: the cockpit\'s sample screen wraps inside the screen, and each row of its line-by-line table is a card',shown(pcock)&&inside(psample)&&psample.scrollWidth<=psample.clientWidth+1&&
       pw.getComputedStyle(pcock.querySelector('.opc-help-table tbody tr')).display==='block'&&[...pcock.querySelectorAll('.opc-help-table td, .opc-help-note, .opc-help-text')].every(inside)&&
+      pbody.scrollWidth<=pbody.clientWidth+1);
+    pal.querySelectorAll('.opc-help-toc-sec')[1].click();await sleep(10);
+    const pwho=pal.querySelector('.opc-help-page[data-section="al-who"]'),pwt=[...pwho.querySelectorAll('.opc-help-table')],pwrow=n=>pwt[n].querySelector('tbody tr');
+    check('phone: Who moves a program on: its three cards stack in one column, each row of its five tables is a card with a cell under its column\'s name, the examples of the Manager\'s line wrap, and nothing is wider than the screen',
+      shown(pwho)&&!shown(pcock)&&pwt.length===5&&pwt.every((t,n)=>pw.getComputedStyle(pwrow(n)).display==='block'&&rect(pwrow(n).cells[1]).top>=rect(pwrow(n).cells[0]).bottom-1)&&
+      pw.getComputedStyle(pwrow(0).cells[2],'::before').content==='"Who moves it on"'&&pw.getComputedStyle(pwrow(2).cells[1],'::before').content==='"When the allocator moves it"'&&
+      pw.getComputedStyle(pwrow(3).cells[2],'::before').content==='"What the Manager gets"'&&pw.getComputedStyle(pwrow(4).cells[2],'::before').content==='"What ends it"'&&
+      pwho.querySelectorAll('.opc-help-card').length===3&&new Set([...pwho.querySelectorAll('.opc-help-card')].map(c=>Math.round(rect(c).left))).size===1&&
+      [...pwho.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card, .opc-help-cases dt, .opc-help-cases dd')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
       pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[2].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
