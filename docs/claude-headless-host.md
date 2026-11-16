@@ -12,17 +12,13 @@ by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-o
 
 ## Choose the operation
 
-**The channel transport and warm continuity described below apply after the installation restart.**
-That one guarded restart ends pre-channel processes at a settled point and installs the reader and
-hour-long hook wait. Until then, native sessions use the old pipe path; a restart can interrupt them.
-
 | What changed | What to do |
 |---|---|
-| Host Python code | After installation, `bash scripts/oc.sh claude_restart --warm`; no quiet window or Manager end-turn wait. |
+| Host Python code | `bash scripts/oc.sh claude_restart --warm`; no quiet window or Manager end-turn wait. |
 | Claude Code binary | No host restart. Future processes use the selected binary; the automatic stdio probe selects channels or pipe fallback. Running processes keep theirs. |
 | Prompt, settings, role or MCP launch snapshot | Use a new process. Warm adoption preserves existing snapshots; same-UUID resume also preserves its stored snapshot. A fresh conversation takes today's prompt/profile. |
-| Move every process to one account or launch snapshot | The default guarded restart, usually with `--close-idle` and the intended `--account`/Manager options. |
-| Install the channel reader, or roll back to code without it | Guarded restart while the working host can still close its native processes. |
+| Move every process to one account or launch snapshot | The default guarded restart with `--close-idle`: with `--account LABEL` for another login (the current Manager is notified), or plain with `--resume UUID` / `--launch-manager …`. |
+| Roll back to code without the channel reader | Guarded restart while the working host can still close its native processes. |
 
 Every host start, including after a crash, attempts adoption automatically. A passing credential-free
 per-binary probe enables future channel launches; a failed check warns and launches on pipes, never
@@ -402,7 +398,7 @@ Health advertises `forget` in `implemented` and reports exactly
 Further calls join the worker, never wait for it. Reconstruction skips tombstones
 without probes, incidents or record writes; after the socket binds it resumes
 any `forget_pending` work. Shutdown cancels the worker, never waits for deletion
-or refuses a restart. Host-code activation uses `--warm` after the installation restart; guarded
+or refuses a restart. Host-code activation uses `--warm`; guarded
 mode is needed when the native processes themselves must be replaced.
 
 ### U04 controls (exact `execution_id` + current integer `generation` required)
@@ -829,7 +825,7 @@ Recurring selection needs no restart; existing processes continue honestly label
 
 ### Warm host restart: keep work running
 
-After the installation restart installs the channel reader and hour-long hook wait, use:
+Use:
 
 ```bash
 bash scripts/oc.sh claude_restart --warm
@@ -890,16 +886,19 @@ through adoption of its existing process.
 ### Move everything now (restart): Manager-requested maintenance outcome
 
 The default remains **guarded**. Use it to move every process to one account or launch
-snapshot, for the one installation restart, or before rolling back to a host without the
-channel reader. Unlike warm mode it ends native processes after settlement. For example:
+snapshot, or before rolling back to a host without the channel reader. Unlike warm mode it ends
+native processes after settlement. For example:
 
 ```bash
-bash scripts/oc.sh claude_restart --account LABEL --close-idle --resume MANAGER_UUID --notify-manager
+bash scripts/oc.sh claude_restart --account LABEL --close-idle
 ```
 
-`--account`, `--close-idle`, `--resume`, `--launch-manager` and `--notify-manager` belong to
-guarded mode. Combining any of them with `--warm` is an argument error before queue detachment
-or host effects. Ordinary **Use LABEL for new work** remains immediate and restarts nothing.
+An account switch always notifies the current Manager. `--resume UUID` and `--launch-manager …`
+are for a plain restart: with `--account`, `--resume` is noted and not used and `--launch-manager`
+is refused; `--notify-manager` is retired (accepted with a note). `--account`, `--close-idle`,
+`--resume`, `--launch-manager` and `--notify-manager` belong to guarded mode. Combining any of
+them with `--warm` is an argument error before queue detachment or host effects. Ordinary
+**Use LABEL for new work** remains immediate and restarts nothing.
 
 #### Observation-only full restart maintenance
 
@@ -1038,10 +1037,10 @@ the description cap16384, eager tool setting and empty attribution/no-git-instru
 The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations).
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
-as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. After the installation restart,
+as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration.
 Python host-code changes normally use `oc.sh claude_restart --warm`, keeping existing processes and snapshots;
-use the guarded path above to replace those processes. Warm sends no turn. Guarded sends no turn unless its
-explicit account-switch `--notify-manager` option requests the labelled outcome notice above.
+use the guarded path above to replace those processes. Warm sends no turn. A guarded plain restart sends no turn;
+an account switch always sends the current Manager the labelled outcome notice above.
 
 Every Manager launch/resume also generates `agents.json` from `quick-worker/AGENTS.md` via
 `claude_headless.quick_agent.manager_quick_definition`, supplying its file with native `--agents`.
@@ -1671,8 +1670,8 @@ read (or an OpenCode server that cannot be, while an OpenCode child is possible)
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
-`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) need Dan's
-installation restart. Later host-code changes use `--warm`; role-policy JSON applies to the next
+`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) are
+host code, so `--warm` activates a change to them; role-policy JSON applies to the next
 fresh launch of each seat role, never to an adopted process.
 
 ## Verification and activation

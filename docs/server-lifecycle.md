@@ -8,7 +8,8 @@ restarted by OpenCode itself): 127.0.0.1:4096, Basic auth with user `opencode` a
 The command paths below are separate: **`--activate` installs without replacing OpenCode**;
 **`--warm` replaces OpenCode while worker turns run**; the default restart requires a quiet
 OpenCode service and also restarts its proxy. Warm commands apply once the updated scripts are
-installed; they do not require a preliminary cold OpenCode restart.
+installed; they do not require a preliminary cold OpenCode restart. `restart_oc_server.sh --help` prints every
+flag; it takes at most one, and an unknown or second one is refused before anything runs.
 
 ## Activate changes without a restart
 
@@ -84,8 +85,9 @@ The only session refusal is a **running OpenCode Manager conversation**, named w
 on: end that Manager turn and rerun. `manager` and `manager-gpt` are the Manager agents; `manager-quick` is a worker
 subagent, not a Manager conversation. Idle Managers, workers and Claude Code Managers do not hold the restart.
 From inside an OpenCode Manager, queue `oc.sh restart --warm` as the last action and end the turn. The detached
-worker invokes the warm script once after a short launch delay; it does not wait for the fleet to go quiet or apply
-`--timeout`. If that Manager turn is still running, the script refuses and the existing popup reports it.
+worker waits, within `--timeout`, until no OpenCode Manager turn is running (that one included; an unreadable service
+keeps it waiting), then invokes the warm script once; it never waits for workers. A Manager turn still running at the
+timeout ends it with a TIMED OUT popup that names it; a restart that meets another restart's lock says NOT RUN.
 
 `bash scripts/oc_upgrade.sh [VERSION]` (and `--rollback`) uses this warm route automatically. Its pre-upgrade check
 refuses only running OpenCode Managers; `--check` also verifies the native boot-resume path, ten-attempt limit and
@@ -322,9 +324,8 @@ credentials, `PATH`, `HOME`, `XDG_*`, proxy settings. One line names what was dr
 
 ## Claude host: a different warm boundary
 
-The [Claude host](claude-headless-host.md#choose-the-operation) needs one guarded installation restart
-to install its channel reader and hour-long hook wait. **After that installation restart**, host-code
-changes use `bash scripts/oc.sh claude_restart --warm`, including during a Claude Manager turn. Kernel-held
+[Claude host](claude-headless-host.md#choose-the-operation) code changes use
+`bash scripts/oc.sh claude_restart --warm`, including during a Claude Manager turn. Kernel-held
 FIFO input and append-file output let every host start adopt readable live generations automatically,
 with the same native PID, UUID, generation, account and binding; no Manager continuation or notice is sent.
 Required callers wait through the gap; observers or an old context helper can briefly show UNKNOWN.
@@ -336,7 +337,7 @@ cannot read waits for a compatible host or the by-hand `kill <exact pid>` exit, 
 
 A Claude Code binary update alone needs **no host restart**: only future processes use it. Prompt, settings,
 role and MCP launch-snapshot changes also need a new native process; warm adoption preserves old snapshots.
-The default **guarded Claude restart** remains for Move everything now, the installation restart and rollback
+The default **guarded Claude restart** remains for Move everything now and rollback
 to code without the channel reader. Neither OpenCode activation nor its warm restart replaces that host.
 
 Tests (WSL): `python3 -m pytest scripts/test_opencode_server.py -q`.
