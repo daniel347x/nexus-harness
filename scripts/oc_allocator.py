@@ -2808,6 +2808,8 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--window", type=float, default=DEFAULT_EVENT_WINDOW,
                               help=f"hours ahead for clock events (default {DEFAULT_EVENT_WINDOW:g})")
     _read_options(check_parser)
+    import allocator_telemetry
+    allocator_telemetry.add_verb(verbs, _read_options)
     solve_parser = verbs.add_parser("solve", help="fit one seat-allocation-problem/1 file and print its solution")
     solve_parser.add_argument("--file", required=True, help="the seat-allocation-problem/1 JSON file")
     solve_parser.add_argument("--scenarios", type=int, default=3,

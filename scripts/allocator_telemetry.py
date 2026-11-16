@@ -1,0 +1,815 @@
+"""Read-only allocator figures, separate from the /1 solver's rate table.
+
+Public readers take a SQLite connection and an inclusive/exclusive UTC window.
+They do not set pragmas, migrate, write, read a runtime, or consult today's agent
+files. Labels describe evidence, not permission to use a seat. Thin cells remain
+visible. API dollars are the ledger's list-price proxy, not subscription bills.
+
+seat_rates(..., cells=[{role, model, level, provider, account, band}]) also prices
+requested cells with no history. Fallbacks are always labelled unmeasured.
+program_multipliers returns A, the unadjusted fleet forecast F, k and m together.
+Stage 2 can explicitly store that result in its own allocator database using
+store_multiplier_snapshot; none of the CLI paths writes, even to a fixture DB.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+from itertools import combinations
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import statistics
+import time
+
+from usage_db_report import (
+    PRELOAD_REWRITE_AT, RATE_METERS, _pool_fits, iso, quota_fits, rate_band,
+)
+from usage_db_store import DEFAULT_DB
+
+DAY = 86400
+HALF_LIFE = 7 * DAY
+DECAY = math.log(2) / HALF_LIFE
+TOKEN_CLASSES = ("input_uncached", "cache_read", "cache_write", "output", "reasoning")
+BLOCKS = ("implementers", "authors", "findings", "deciding", "conductor", "support", "helpers")
+# Explicit vocabulary, not keyword or title inference. Deliberately differs from
+# SEAT_KINDS and rev 1 of the later contract: Stage 1 follows its piece plan.
+ROLE_BLOCKS = {
+    "implementer": "implementers", "prose worker": "implementers", "quick worker": "implementers",
+    "repair": "implementers", "repair leg": "implementers", "spike": "implementers",
+    "spec author": "authors", "prompt author": "authors", "planner": "authors",
+    "spine planner": "authors", "support planner": "authors",
+    "findings auditor": "findings", "finder": "findings", "reviewer": "findings",
+    "audit shard": "findings", "whole-wave finder": "findings",
+    "focused auditor": "findings", "consolidation auditor": "findings",
+    "strictness pass": "findings",
+    "adjudicator": "deciding", "adjudicator / verdict": "deciding",
+    "verdict": "deciding", "verdict author": "deciding",
+    "conductor": "conductor",
+    "consolidator": "support", "navigator": "support", "recon": "support",
+    "test analyst": "support", "sidecar": "support", "parallelization sidecar": "support",
+    "pre-pass / base": "support", "pre-pass fork": "support",
+    "helper": "helpers", "quick helper": "helpers", "subagent": "helpers",
+}
+
+
+# @beacon[
+#   id=allocator-telemetry@seat_key,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Builds or parses the shared route-free model@level seat key using opaque ledger model ids and explicit thinking levels; Fast remains a separate model.,
+# ]
+def seat_key(model, level=None):
+    """Build model@level, or parse one key to (model, level) when level is omitted.
+
+    Ledger model ids are opaque: no route stripping, aliases, or Fast folding.
+    Unknown/default levels remain explicit rather than acquiring a guessed level.
+    """
+    if level is None:
+        model, sep, level = model.rpartition("@")
+        if not sep:
+            raise ValueError("A seat key must be model@level")
+        return seat_key(model, level).rsplit("@", 1)[0], level
+    if not model or not level or any(c.isspace() or c == "@" for c in model + level):
+        raise ValueError("A seat needs a model id and a thinking level, without spaces or @")
+    return f"{model}@{level}"
+
+
+def _block(role):
+    return ROLE_BLOCKS.get((role or "").casefold(), "unknown")
+
+
+def _weight(stamp, until):
+    return math.exp((stamp - until) * DECAY)
+
+
+def _weighted_hours(start, end, until):
+    return max(0, (_weight(end, until) - _weight(start, until)) / DECAY / 3600)
+
+
+def _label(values):
+    return min(values, key={"unmeasured": 0, "prior": 1, "measured": 2}.get)
+
+
+def _figure(value, calls=0, seat_hours=0, label=None, **evidence):
+    return {"value": value, "label": label or ("measured" if value is not None else "unmeasured"),
+            "calls": calls, "seat_hours": seat_hours, **evidence}
+
+
+def _report(kind, since, until, **contents):
+    if since >= until:
+        raise ValueError("The start of the window must precede its end")
+    return {"schema": f"allocator-telemetry-{kind}/1", "since": iso(since), "until": iso(until),
+            **contents}
+
+
+def _rows(db, since, until):
+    if since >= until:
+        raise ValueError("The start of the window must precede its end")
+    rows = [dict(r) for r in db.execute("""
+        SELECT c.*, s.seat_role, s.program_root, s.stamp_program, s.attribution, p.kind AS program_kind,
+               s.thinking_level AS session_level, s.model AS session_model
+        FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
+        LEFT JOIN programs p ON p.id=s.program_root
+        WHERE c.timestamp>=? AND c.timestamp<? ORDER BY c.session_id,c.timestamp,c.id
+    """, (since, until))]
+    defaults = [r["id"] for r in rows if r["thinking_level"] in (None, "", "default")]
+    exact = {}
+    if defaults:
+        # Exact tap matches can retain the request effort when a native row says
+        # default. No nearest-time matching or contemporary config inference.
+        for r in db.execute("""
+            SELECT t.matched_call,t.payload FROM tap_observations t
+            JOIN calls c ON c.id=t.matched_call
+            WHERE c.timestamp>=? AND c.timestamp<? AND
+                  (c.thinking_level IS NULL OR c.thinking_level IN ('','default'))
+        """, (since, until)):
+            try:
+                payload = json.loads(r["payload"])
+                effort = (payload.get("reasoning") or {}).get("effort")
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if effort and effort != "default":
+                exact.setdefault(r["matched_call"], set()).add(effort)
+    for r in rows:
+        level, evidence = r["thinking_level"], "call"
+        if level in (None, "", "default"):
+            efforts = exact.get(r["id"], set())
+            if len(efforts) == 1:
+                level, evidence = next(iter(efforts)), "exact tap request"
+            elif (not efforts and r["session_model"] == r["model"] and
+                  r["session_level"] not in (None, "", "default")):
+                level, evidence = r["session_level"], "recorded session level"
+            else:
+                level, evidence = level or "unknown", "unresolved"
+        r["level"], r["level_basis"] = level, evidence
+        r["role"] = r["seat_role"] or "unknown"
+        r["seat"] = seat_key(r["model"] or "unknown", level)
+        # program_root is an ownership-group key, NOT necessarily a program.
+        # The ledger also puts Manager conversations and direct jobs under
+        # manager:..., job:..., session:... and unattributed:... roots.
+        root = r["program_root"]
+        r["ownership_root"] = root
+        r["program"] = (r["stamp_program"] or
+                        (root if r["program_kind"] == "program" or
+                         (root or "").startswith("[ap:") else None))
+        r["pool"], r["unit"] = _pool(r["provider"], r["billing_account"])
+    return rows
+
+
+def _pool(provider, account):
+    if provider == "opencode-go":
+        return "ledger:go", "usd"
+    if provider == "zai-coding-plan":
+        return f"zai:{account or 'main'}", "credits"
+    if provider == "kimi-code-plan-global":
+        return f"kimi:{account or 'main'}", "points"
+    names = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "openrouter": "openrouter"}
+    name = names.get(provider, provider or "unknown")
+    return f"{name}:{account or 'unknown'}", "usd" if provider == "openrouter" else "points"
+
+
+def _money(row, fits):
+    api = row["api_proxy_usd"]
+    if row["provider"] == "opencode-go":
+        return api, api
+    if row["provider"] == "openrouter":
+        return api, row["source_cost_usd"]
+    if row["provider"] == "zai-coding-plan":
+        return api, row["glm_credits"]
+    fit = fits.get((row["provider"], row["billing_account"] or
+                    ("main" if row["provider"] == "kimi-code-plan-global" else None)), {})
+    slope = fit.get("points_per_api_proxy_usd")
+    return api, api * slope if api is not None and slope is not None and slope > 0 else None
+
+
+def _priced(rows, fits):
+    for r in rows:
+        r["api"], r["cost"] = _money(r, fits)
+    return rows
+
+
+def _runs(rows, since, until, *, conductor_cut=True):
+    """Partition each session at seat/pool changes, never inventing another leg.
+
+    A run's context band is its median call context, as in usage_db rates.
+    Idle spans belong to the preceding seat. Final recorded duration is included
+    for rates, but not in the separate first-call-to-last-call speed figure.
+    """
+    sessions = defaultdict(list)
+    for r in rows:
+        if conductor_cut and _block(r["role"]) == "conductor" and r["timestamp"] < PRELOAD_REWRITE_AT:
+            continue
+        sessions[r["session_id"]].append(r)
+    result = []
+    for sid, calls in sessions.items():
+        parts = []
+        for r in calls:
+            identity = (r["role"], r["seat"], r["pool"], r["provider"])
+            if not parts or parts[-1][0] != identity:
+                parts.append((identity, []))
+            parts[-1][1].append(r)
+        for i, (identity, members) in enumerate(parts):
+            start = members[0]["timestamp"]
+            end = (parts[i + 1][1][0]["timestamp"] if i + 1 < len(parts) else
+                   max(r["timestamp"] + max(0, r["duration_ms"] or 0) / 1000 for r in members))
+            start, end = max(since, start), min(until, end)
+            contexts = [r["context_tokens"] for r in members if r["context_tokens"] is not None]
+            role, seat, pool, provider = identity
+            result.append({"session_id": sid, "role": role, "block": _block(role),
+                           "seat": seat, "model": members[0]["model"], "level": members[0]["level"],
+                           "provider": provider or "unknown", "pool": pool, "unit": members[0]["unit"],
+                           "band": rate_band(statistics.median(contexts)) if contexts else "unknown",
+                           "start": start, "end": end, "seat_hours": max(0, end - start) / 3600,
+                           "weighted_seat_hours": _weighted_hours(start, end, until),
+                           "program": members[0]["program"], "members": members})
+    return result
+
+
+def _total(members, field, until=None):
+    values = [r[field] for r in members]
+    return (sum(v * (_weight(r["timestamp"], until) if until is not None else 1)
+                for r, v in zip(members, values)) if values and all(v is not None for v in values) else None)
+
+
+def _median(values):
+    return statistics.median(values) if values else None
+
+
+def _weighted_median(values):
+    if not values:
+        return None
+    total, cumulative = sum(w for _, w in values), 0
+    for value, weight in sorted(values):
+        cumulative += weight
+        if cumulative >= total / 2:
+            return value
+
+
+def _rate_row(runs, until):
+    sample = runs[0]
+    row = {k: sample[k] for k in ("role", "block", "seat", "model", "level", "provider", "pool", "unit", "band")}
+    row.update(sessions=len({r["session_id"] for r in runs}), runs=len(runs),
+               calls=sum(len(r["members"]) for r in runs),
+               seat_hours=sum(r["seat_hours"] for r in runs),
+               weighted_seat_hours=sum(r["weighted_seat_hours"] for r in runs))
+    for field, name in (("api", "api_usd"), ("cost", "pool_units")):
+        usable = [(r, _total(r["members"], field), _total(r["members"], field, until))
+                  for r in runs if r["seat_hours"] > 0]
+        usable = [(r, cost, weighted) for r, cost, weighted in usable if cost is not None]
+        hours = sum(r["seat_hours"] for r, _, _ in usable)
+        weighted_hours = sum(r["weighted_seat_hours"] for r, _, _ in usable)
+        n = sum(len(r["members"]) for r, _, _ in usable)
+        sessions = defaultdict(list)
+        for run, cost, _ in usable:
+            sessions[run["session_id"]].append((run, cost))
+        values = [(sum(cost for _, cost in parts) / sum(r["seat_hours"] for r, _ in parts),
+                   _weight(max(r["end"] for r, _ in parts), until)) for parts in sessions.values()]
+        row[name] = {
+            "pooled_mean": _figure(sum(cost for _, _, cost in usable) / weighted_hours
+                                   if weighted_hours else None, n, hours,
+                                   weighted_seat_hours=weighted_hours),
+            "session_median": _figure(_median([v for v, _ in values]), n, hours, sessions=len(values)),
+            "recency_weighted_session_median": _figure(_weighted_median(values), n, hours,
+                                                       sessions=len(values)),
+            "missing_calls": row["calls"] - n,
+        }
+    row["label"] = _label([row[n]["pooled_mean"]["label"] for n in ("api_usd", "pool_units")])
+    row["level_basis"] = sorted({r["level_basis"] for run in runs for r in run["members"]})
+    return row
+
+
+def _key(row):
+    return tuple(row[k] for k in ("role", "seat", "provider", "pool", "band"))
+
+
+def _fallback(db, cell, rate_rows, runs, fits, until):
+    role = cell["role"]
+    pool, unit = _pool(cell["provider"], cell.get("account"))
+    row = {**cell, "block": _block(role), "seat": seat_key(cell["model"], cell["level"]),
+           "pool": pool, "unit": unit, "band": cell.get("band", "unknown"),
+           "calls": 0, "sessions": 0, "seat_hours": 0, "weighted_seat_hours": 0, "label": "unmeasured"}
+    role_runs = [r for r in runs if r["role"] == role and r["seat_hours"] > 0]
+
+    def fleet_rate(target_role):
+        selected = [r for r in runs if r["role"] == target_role and r["seat_hours"] > 0 and
+                    _total(r["members"], "api") is not None]
+        hours = sum(r["weighted_seat_hours"] for r in selected)
+        return sum(_total(r["members"], "api", until) for r in selected) / hours if hours else None
+
+    own = fleet_rate(role)
+    donors = [r for r in rate_rows if r["seat"] == row["seat"] and r["role"] != role and
+              r["api_usd"]["pooled_mean"]["value"] is not None]
+    donors.sort(key=lambda r: (r["pool"] != pool, r["band"] != row["band"],
+                               -r["weighted_seat_hours"], r["role"]))
+    donor = next((r for r in donors if own is not None and fleet_rate(r["role"])), None)
+    values = {"api_usd": None, "pool_units": None}
+    evidence = {}
+    if donor:
+        ratio = own / fleet_rate(donor["role"])
+        for name in values:
+            value = donor[name]["pooled_mean"]["value"]
+            values[name] = value * ratio if value is not None else None
+        if donor["pool"] != pool:
+            # A foreign pool's native units are never copied across currencies.
+            # Its API figure can still supply the first fallback, converted by
+            # the requested pool's own fit (or list-dollar accounting).
+            slope = fits.get((cell["provider"], cell.get("account")), {}).get("points_per_api_proxy_usd")
+            values["pool_units"] = (values["api_usd"] if unit == "usd" else
+                                    values["api_usd"] * slope if unit == "points" and slope and slope > 0
+                                    else None)
+        evidence = {"method": "same seat in another role times the fleet role ratio",
+                    "source_role": donor["role"], "role_ratio": ratio,
+                    "source_pool": donor["pool"], "source_band": donor["band"],
+                    "source_seat_hours": donor["seat_hours"], "role_seat_hours": sum(r["seat_hours"] for r in role_runs)}
+    else:
+        # Price the role's observed token-class mix; no invented tokens per hour.
+        complete = [r for r in role_runs if all(c["usage_known"] for c in r["members"])]
+        hours = sum(r["weighted_seat_hours"] for r in complete)
+        profile = {k: sum((c[k] or 0) * _weight(c["timestamp"], until)
+                          for r in complete for c in r["members"]) / hours if hours else None
+                   for k in TOKEN_CLASSES}
+        prices = [dict(r) for r in db.execute(
+            "SELECT * FROM prices WHERE provider=? AND model=? AND context_min=0",
+            (cell["provider"], cell["model"]))]
+
+        def price(unit_name, period):
+            rates = {r["token_class"]: r["rate"] / r["per_tokens"] for r in prices
+                     if r["unit"].lower() == unit_name and r["period"] == period and r["per_tokens"]}
+            return (sum((v or 0) * rates.get(k, 0) for k, v in profile.items())
+                    if hours and rates and all(not v or k in rates for k, v in profile.items()) else None)
+
+        values["api_usd"] = price("usd", "standard")
+        if unit == "usd":
+            values["pool_units"] = values["api_usd"]
+        elif unit == "credits":
+            from usage_db_prices import is_peak
+            values["pool_units"] = price("credits", "peak" if is_peak(until) else "off-peak")
+        else:
+            fit = fits.get((cell["provider"], cell.get("account")), {})
+            slope = fit.get("points_per_api_proxy_usd")
+            if values["api_usd"] is not None and slope and slope > 0:
+                values["pool_units"] = values["api_usd"] * slope
+        evidence = {"method": "list price times the role's observed tokens per hour",
+                    "role_seat_hours": sum(r["seat_hours"] for r in complete), "tokens_per_hour": profile}
+        if cell["provider"] == "opencode-go" and values["api_usd"] is not None:
+            from usage_db_prices import GO_PEAK_MODELS, is_go_peak
+            factor = 2 if cell["model"] in GO_PEAK_MODELS and is_go_peak(until) else 1
+            values = {k: v * factor if v is not None else None for k, v in values.items()}
+    row["fallback"] = evidence
+    for name, value in values.items():
+        row[name] = {"pooled_mean": _figure(value, label="unmeasured", **evidence),
+                     "session_median": _figure(None), "recency_weighted_session_median": _figure(None),
+                     "missing_calls": 0}
+    return row
+
+
+def _rates(db, rows, since, until, fits, cells=()):
+    runs = _runs(rows, since, until)
+    grouped = defaultdict(list)
+    for run in runs:
+        grouped[_key(run)].append(run)
+    result = [_rate_row(grouped[k], until) for k in sorted(grouped)]
+    measured = list(result)
+    keys = {_key(r) for r in result if r["api_usd"]["pooled_mean"]["value"] is not None}
+    for cell in cells:
+        prior = _fallback(db, cell, measured, runs, fits, until)
+        if _key(prior) not in keys:
+            result = [r for r in result if _key(r) != _key(prior)]
+            result.append(prior)
+            keys.add(_key(prior))
+    return sorted(result, key=_key), runs
+
+
+# @beacon[
+#   id=allocator-telemetry@seat_rates,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads recency-weighted role by model by level pool rates beside session medians; thin cells stay visible and requested missing cells use explicit unmeasured fallbacks.,
+# ]
+def seat_rates(db, since, until, *, cells=()):
+    """Fleet prices with a seven-day half-life and no minimum-sample gate.
+
+    Costs are weighted at call time, hours by the exact exponential integral.
+    Session medians are shown both plain and recency-weighted. Pool and API
+    denominators include only completely priced positive-duration runs; missing
+    calls and all observed hours remain visible beside each result.
+    """
+    fits = _pool_fits(quota_fits(db, since, until))
+    rows = _priced(_rows(db, since, until), fits)
+    rates, _ = _rates(db, rows, since, until, fits, cells)
+    return _report("rates", since, until, rows=rates, half_life_days=7,
+                   conductor_since=iso(max(since, PRELOAD_REWRITE_AT)),
+                   fits=_fit_evidence(fits),
+                   unresolved_level_calls=sum(r["level_basis"] == "unresolved" for r in rows))
+
+
+def _fit_evidence(fits):
+    return [{"provider": provider, "account": account, "window": fit["window"],
+             "points_per_api_proxy_usd": fit["points_per_api_proxy_usd"],
+             "intervals": len(fit["intervals"]), "rmse_points": fit["rmse_points"]}
+            for (provider, account), fit in sorted(fits.items())]
+
+
+# @beacon[
+#   id=allocator-telemetry@role_blocks,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Lists every ledger role against the seven design blocks with window counts; roles outside the explicit registry remain unknown.,
+# ]
+def role_blocks(db, since, until):
+    """Inventory every ledger role, including roles with no calls in the window."""
+    roles = {r[0] or "unknown" for r in db.execute("SELECT DISTINCT seat_role FROM sessions")}
+    calls = _rows(db, since, until)
+    roles.update(r["role"] for r in calls)
+    rows = []
+    for role in sorted(roles):
+        members = [r for r in calls if r["role"] == role]
+        rows.append({"role": role, "block": _block(role), "calls": len(members),
+                     "sessions": len({r["session_id"] for r in members}), "label": "measured",
+                     "mapping": "unknown" if _block(role) == "unknown" else "explicit registry"})
+    return _report("blocks", since, until, rows=rows, blocks=list(BLOCKS))
+
+
+# @beacon[
+#   id=allocator-telemetry@seat_speed,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reports session-leg wall clocks and generated tokens plus seat comparisons only in shared dated UTC hours with ten timed calls per seat; missing clocks are counted.,
+# ]
+def seat_speed(db, since, until):
+    """One session is one leg; seat changes split its observations, not its count.
+
+    Pair only the same role, source and provider, in the same dated UTC hour.
+    There is deliberately no unmatched window-wide tokens-per-second figure.
+    Matched aggregate rates use only common hours; median ratios compare each
+    hour first, as in [ap:QLWOJS] F1. Work sizes are not normalised per piece.
+    """
+    calls = _rows(db, since, until)
+    legs, grouped = [], defaultdict(list)
+    for run in _runs(calls, since, until, conductor_cut=False):
+        members = run["members"]
+        wall = max(r["timestamp"] for r in members) - min(r["timestamp"] for r in members)
+        generated = sum((r["output"] or 0) + (r["reasoning"] or 0) for r in members)
+        known = sum(bool(r["usage_known"]) for r in members)
+        leg = {k: run[k] for k in ("session_id", "role", "block", "seat", "model", "level")}
+        leg.update(calls=len(members), wall_seconds=wall, generated_tokens=generated,
+                   usage_known_calls=known, label="measured" if known == len(members) else "unmeasured")
+        legs.append(leg)
+        grouped[(run["role"], run["seat"])].append(leg)
+    by_seat = []
+    for (role, seat), members in sorted(grouped.items()):
+        by_seat.append({"role": role, "seat": seat, "label": _label([m["label"] for m in members]),
+                        "legs": len({m["session_id"] for m in members}), "runs": len(members),
+                        "calls": sum(m["calls"] for m in members),
+                        "wall_seconds": sum(m["wall_seconds"] for m in members),
+                        "median_wall_seconds": _median([m["wall_seconds"] for m in members]),
+                        "generated_tokens": sum(m["generated_tokens"] for m in members)})
+    hours, coverage = {}, {}
+    for r in calls:
+        cohort = (r["role"], r["source"] or "unknown", r["provider"] or "unknown", r["seat"])
+        cov = coverage.setdefault(cohort, {"calls": 0, "timed_calls": 0, "first_output_unknown_calls": 0})
+        cov["calls"] += 1
+        elapsed = r["streamed_duration_ms"]
+        valid = bool(elapsed and elapsed > 0 and r["usage_known"] and not r["error_code"])
+        if not valid:
+            continue
+        cov["timed_calls"] += 1
+        cov["first_output_unknown_calls"] += r["first_output_ms"] is None
+        hour = int(r["timestamp"] // 3600) * 3600
+        h = hours.setdefault((*cohort, hour), {"calls": 0, "all_tok": 0, "all_ms": 0,
+                                             "gen_tok": 0, "gen_ms": 0, "context": 0})
+        generated = (r["output"] or 0) + (r["reasoning"] or 0)
+        h["calls"] += 1
+        h["all_tok"] += generated
+        h["all_ms"] += elapsed
+        stream = elapsed - (r["first_output_ms"] or 0)
+        if stream > 0:
+            h["gen_tok"] += generated
+            h["gen_ms"] += stream
+        h["context"] += r["context_tokens"] or 0
+    hourly = [{"role": k[0], "source": k[1], "provider": k[2], "seat": k[3], "hour": iso(k[4]),
+               "label": "measured", **h,
+               "stream_tokens_per_second": h["gen_tok"] * 1000 / h["gen_ms"] if h["gen_ms"] else None,
+               "call_tokens_per_second": h["all_tok"] * 1000 / h["all_ms"]}
+              for k, h in sorted(hours.items())]
+    cohorts = defaultdict(dict)
+    for key, h in hours.items():
+        if h["calls"] >= 10 and h["gen_ms"] > 0 and h["gen_tok"] > 0:
+            cohorts[key[:3]].setdefault(key[3], {})[key[4]] = h
+    pairs = []
+    for (role, source, provider), seats in sorted(cohorts.items()):
+        for left, right in combinations(sorted(seats), 2):
+            common = sorted(set(seats[left]) & set(seats[right]))
+            if not common:
+                continue
+            sides = {}
+            for side, seat in (("left", left), ("right", right)):
+                shared = [seats[seat][h] for h in common]
+                sums = {k: sum(h[k] for h in shared) for k in ("calls", "gen_tok", "gen_ms", "all_tok", "all_ms")}
+                sides[side] = {"seat": seat, **sums,
+                               "stream_tokens_per_second": sums["gen_tok"] * 1000 / sums["gen_ms"],
+                               "call_tokens_per_second": sums["all_tok"] * 1000 / sums["all_ms"]}
+            ratios = [(seats[right][h]["gen_tok"] / seats[right][h]["gen_ms"]) /
+                      (seats[left][h]["gen_tok"] / seats[left][h]["gen_ms"]) for h in common]
+            pairs.append({"role": role, "source": source, "provider": provider, "label": "measured",
+                          "hours": [iso(h) for h in common], "matched_hours": len(common), **sides,
+                          "right_over_left_stream_ratio": _median(ratios),
+                          "stream_ratio_range": [min(ratios), max(ratios)],
+                          "right_over_left_call_ratio": _median([
+                              (seats[right][h]["all_tok"] / seats[right][h]["all_ms"]) /
+                              (seats[left][h]["all_tok"] / seats[left][h]["all_ms"]) for h in common])})
+    cov_rows = [{"role": k[0], "source": k[1], "provider": k[2], "seat": k[3], **c,
+                 "untimed_calls": c["calls"] - c["timed_calls"],
+                 "label": "measured" if c["timed_calls"] else "unmeasured"}
+                for k, c in sorted(coverage.items())]
+    return _report("speed", since, until, legs=legs, by_seat=by_seat, hourly=hourly,
+                   pairs=pairs, coverage=cov_rows, minimum_calls_per_seat_hour=10,
+                   notes=["Leg wall clock is first call to last call, not CPU time or a claim of equal work.",
+                          "Missing first-output clocks use request-to-stream-end time and are counted.",
+                          "Only shared dated UTC hours enter a seat comparison; unmatched days are never pooled."])
+
+
+# @beacon[
+#   id=allocator-telemetry@program_multipliers,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Backcasts the same program seats and hours at unadjusted fleet rates and returns weighted actual A forecast F one-day k and bounded m together without writing the ledger.,
+# ]
+def program_multipliers(db, since, until, *, programs=(), pools=()):
+    """Seed m from the ledger, preserving the unadjusted forecast for later checks.
+
+    k is one day of the observed fleet-predicted daily cadence: F divided by
+    the exponentially weighted evidence span in days, from its first seat start
+    to its last seat end. Thus a week supplies about five effective days against
+    one prior day, while an hour stays close to one. No evidence gives m=1.
+    The backcast uses the current fleet table (program included), not a claim of
+    out-of-sample prediction. Stage 2 must store each forecast before its spend.
+    With incomplete prices, retain independently known A and F and calibrate m
+    only on their common completely priced runs; those calibration totals and
+    their missing-call counts are explicit, never presented as the whole program.
+    """
+    fits = _pool_fits(quota_fits(db, since, until))
+    calls = _priced(_rows(db, since, until), fits)
+    rates, _ = _rates(db, calls, since, until, fits)
+    runs = _runs(calls, since, until, conductor_cut=False)
+    lookup = {_key(r): r for r in rates}
+    grouped = defaultdict(list)
+    for run in runs:
+        if run["program"]:
+            grouped[(run["program"], run["pool"])].append(run)
+    for program in programs:
+        for pool in pools:
+            grouped.setdefault((program, pool), [])
+    weighted_days = _weighted_hours(since, until, until) / 24
+    result = []
+    for (program, pool), members in sorted(grouped.items()):
+        actual, forecast, hours, n, missing = 0.0, 0.0, 0.0, 0, 0
+        known_actual, known_forecast = 0.0, 0.0
+        missing_actual, missing_forecast = 0, 0
+        spans = []
+        for run in members:
+            own = _total(run["members"], "cost", until)
+            fleet = lookup.get(_key(run))
+            rate = fleet["pool_units"]["pooled_mean"]["value"] if fleet else None
+            known_actual += sum(c["cost"] * _weight(c["timestamp"], until)
+                                for c in run["members"] if c["cost"] is not None)
+            missing_actual += sum(c["cost"] is None for c in run["members"])
+            can_forecast = rate is not None and run["weighted_seat_hours"] > 0
+            if can_forecast:
+                known_forecast += rate * run["weighted_seat_hours"]
+            else:
+                missing_forecast += len(run["members"])
+            if own is None or rate is None or not run["weighted_seat_hours"]:
+                missing += len(run["members"])
+                continue
+            actual += own
+            # Exact weighted exposure includes every clock hour in the run,
+            # including idle time. No busy-only forecast for Conductors.
+            forecast += rate * run["weighted_seat_hours"]
+            hours += run["seat_hours"]
+            n += len(run["members"])
+            spans.append((run["start"], run["end"]))
+        evidence_days = (_weighted_hours(min(a for a, _ in spans), max(b for _, b in spans), until) / 24
+                         if spans else 0)
+        k = forecast / evidence_days if evidence_days else 0
+        raw = (actual + k) / (forecast + k) if forecast + k else 1.0
+        label = "measured" if n and not missing else "unmeasured" if missing else "prior"
+        result.append({"program": program, "pool": pool, "unit": members[0]["unit"] if members else None,
+                       "label": label, "calls": n, "seat_hours": hours, "missing_calls": missing,
+                       "actual": known_actual if not missing_actual else None,
+                       "forecast": known_forecast if not missing_forecast else None,
+                       "known_actual": known_actual, "known_forecast": known_forecast,
+                       "missing_actual_calls": missing_actual, "missing_forecast_calls": missing_forecast,
+                       "calibration_actual": actual, "calibration_forecast": forecast, "k": k,
+                       "m": min(4.0, max(0.25, raw)), "unbounded_m": raw,
+                       "weighted_window_days": weighted_days, "weighted_evidence_days": evidence_days,
+                       "forecast_basis": "unadjusted fleet backcast"})
+    return _report("multipliers", since, until, rows=result, half_life_days=7)
+
+
+def _daily(db, since, until, *, outside=False):
+    fits = _pool_fits(quota_fits(db, since, until))
+    calls = _priced(_rows(db, since, until), fits)
+    grouped = defaultdict(list)
+    for r in calls:
+        if outside:
+            if r["provider"] != "anthropic" or r["program"]:
+                continue
+        elif not r["program"]:
+            continue
+        grouped[(int(r["timestamp"] // DAY) * DAY, r["program"], r["pool"], r["unit"])].append(r)
+    result = []
+    for (day, program, pool, unit), members in sorted(grouped.items()):
+        conductor = [r for r in members if _block(r["role"]) == "conductor"]
+        row = {"day": iso(day)[:10], "program": program, "pool": pool, "unit": unit, "calls": len(members),
+               "sessions": len({r["session_id"] for r in members})}
+        for field, name in (("api", "api_usd"), ("cost", "pool_units")):
+            total = _total(members, field)
+            share = _total(conductor, field) if conductor else 0
+            row[name] = _figure(total, len(members),
+                                known_subtotal=sum(r[field] or 0 for r in members),
+                                missing_calls=sum(r[field] is None for r in members))
+            row[f"conductor_{name}"] = _figure(share, len(conductor))
+            row[f"conductor_share_{name}"] = _figure(share / total if total and share is not None else
+                                                     0 if total == 0 and share == 0 else None,
+                                                     len(members))
+        row["label"] = _label([row[k]["label"] for k in ("api_usd", "pool_units")])
+        row["roles"] = sorted({r["role"] for r in members})
+        row["unknown_ownership_calls"] = sum(r["attribution"] in (None, "", "unattributed", "unknown")
+                                              for r in members)
+        result.append(row)
+    return result, fits
+
+
+# @beacon[
+#   id=allocator-telemetry@program_daily_costs,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reports each UTC program day and pool in native units and API dollars including the Conductor total and share; incomplete prices remain explicit.,
+# ]
+def program_daily_costs(db, since, until):
+    """Actual spend, all seats included; no post-rewrite cut on historical costs."""
+    rows, fits = _daily(db, since, until)
+    return _report("costs", since, until, rows=rows, fits=_fit_evidence(fits), timezone="UTC")
+
+
+# @beacon[
+#   id=allocator-telemetry@daily_reserve,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Compares all outside-program Claude spend with the fleet-wide ten-point daily reserve; quick programs stay inside programs and meter-fit evidence travels with the figures.,
+# ]
+def daily_reserve(db, since, until):
+    """Every Claude call without program ownership counts, regardless of role.
+
+    Include Managers, native children, forks, forklift agents and quick workers.
+    A program stamp overrides missing inferred ownership. Dollars and points
+    retain their own coverage; an unknown fit never manufactures zero points.
+    """
+    rows, fits = _daily(db, since, until, outside=True)
+    result = []
+    for day in range(int(since // DAY) * DAY, math.ceil(until / DAY) * DAY, DAY):
+        members = [r for r in rows if r["day"] == iso(day)[:10]]
+        n = sum(r["calls"] for r in members)
+        values = {}
+        for name in ("api_usd", "pool_units"):
+            amounts = [r[name]["value"] for r in members]
+            values[name] = _figure(sum(amounts) if all(v is not None for v in amounts) else None, n,
+                                   known_subtotal=sum(r[name]["known_subtotal"] for r in members),
+                                   missing_calls=sum(r[name]["missing_calls"] for r in members))
+        points = values.pop("pool_units")
+        result.append({"day": iso(day)[:10], "calls": n, "label": _label([points["label"], values["api_usd"]["label"]]),
+                       "points": points, **values, "reserve_points": 10,
+                       "points_against_reserve": _figure(points["value"] - 10
+                                                         if points["value"] is not None else None, n),
+                       "partial_day": since > day or until < day + DAY,
+                       "accounts": members})
+    return _report("reserve", since, until, rows=result, fits=_fit_evidence(fits), timezone="UTC",
+                   reserve_points_per_day=10,
+                   notes=["Ten points is fleet-wide, not ten per Claude login.",
+                          "API dollars are list-price proxies; points are conditional meter-fit estimates."])
+
+
+# @beacon[
+#   id=allocator-telemetry@store_multiplier_snapshot,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Explicitly creates an additive allocator forecast table and stores A F k and m together in the caller's database; never invoked by the read-only telemetry CLI.,
+# ]
+def store_multiplier_snapshot(db, report):
+    """Opt-in storage for Stage 2's allocator DB; tests use a temporary DB only.
+
+    The caller owns the transaction. Keep this separate from the live usage
+    ledger: call before/after a look on allocator state, not during telemetry.
+    """
+    db.execute("""CREATE TABLE IF NOT EXISTS allocator_multiplier_snapshots (
+        since TEXT NOT NULL, until TEXT NOT NULL, program TEXT NOT NULL, pool TEXT NOT NULL,
+        actual REAL, forecast REAL, k REAL NOT NULL, m REAL NOT NULL, label TEXT NOT NULL,
+        payload TEXT NOT NULL, PRIMARY KEY (since,until,program,pool))""")
+    before = db.total_changes
+    for row in report["rows"]:
+        db.execute("""INSERT INTO allocator_multiplier_snapshots VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(since,until,program,pool) DO NOTHING""",
+                   (report["since"], report["until"], row["program"], row["pool"],
+                    row["actual"], row["forecast"], row["k"], row["m"], row["label"],
+                    json.dumps(row, sort_keys=True)))
+    return {"stored_rows": db.total_changes - before}
+
+
+def _render(report, kind):
+    lines = [f"ALLOCATOR TELEMETRY · {kind} · {report['since']} to {report['until']}"]
+    if kind == "rates":
+        lines.append("role | seat | pool | context | label | seat-hours | pooled units/h | median units/h | pooled API USD/h")
+        for r in report["rows"]:
+            lines.append(" | ".join(map(str, (r["role"], r["seat"], r["pool"], r["band"], r["label"],
+                round(r["seat_hours"], 3), r["pool_units"]["pooled_mean"]["value"],
+                r["pool_units"]["session_median"]["value"], r["api_usd"]["pooled_mean"]["value"]))))
+    elif kind == "speed":
+        for r in report["by_seat"]:
+            lines.append(f"{r['role']} · {r['seat']} · {r['label']} · {r['legs']} legs · "
+                         f"{r['wall_seconds']:.1f} wall seconds · {r['generated_tokens']} generated tokens")
+        for r in report["pairs"]:
+            lines.append(f"{r['role']} · {r['right']['seat']} / {r['left']['seat']} · measured · "
+                         f"{r['matched_hours']} shared UTC hours · streaming {r['right_over_left_stream_ratio']:.3f}× · "
+                         f"including first output {r['right_over_left_call_ratio']:.3f}×")
+        for c in report["coverage"]:
+            lines.append(f"{c['source']} · {c['role']} · {c['seat']} · "
+                         f"{c['timed_calls']} timed / {c['calls']} calls · {c['untimed_calls']} untimed")
+    elif kind == "blocks":
+        lines.extend(f"{r['role']} → {r['block']} · {r['calls']} calls · {r['sessions']} sessions" for r in report["rows"])
+    elif kind == "multipliers":
+        lines.extend(f"{r['program']} · {r['pool']} · {r['label']} · {r['calls']} calls · "
+                     f"A {r['actual']} · F {r['forecast']} · k {r['k']:.4g} · m {r['m']:.4g}"
+                     for r in report["rows"])
+    elif kind == "costs":
+        lines.extend(f"{r['day']} · {r['program']} · {r['pool']} · {r['label']} · "
+                     f"API USD {r['api_usd']['value']} · {r['unit']} {r['pool_units']['value']} · "
+                     f"Conductor share {r['conductor_share_api_usd']['value']}" +
+                     (f" · known API USD {r['api_usd']['known_subtotal']} · "
+                      f"{r['api_usd']['missing_calls']} calls without dollar prices"
+                      if r["api_usd"]["missing_calls"] else "")
+                     for r in report["rows"])
+    elif kind == "reserve":
+        lines.extend(f"{r['day']} · {r['label']} · {r['calls']} calls · "
+                     f"{r['points']['value']} / 10 points · API USD {r['api_usd']['value']}"
+                     + (f" · known points {r['points']['known_subtotal']} · "
+                        f"{r['points']['missing_calls']} calls without point prices"
+                        if r["points"]["missing_calls"] else "")
+                     + (f" · known API USD {r['api_usd']['known_subtotal']} · "
+                        f"{r['api_usd']['missing_calls']} calls without dollar prices"
+                        if r["api_usd"]["missing_calls"] else "")
+                     + (" · partial day" if r["partial_day"] else "") for r in report["rows"])
+    lines.extend(report.get("notes", []))
+    return "\n".join(lines) + "\n"
+
+
+# @beacon[
+#   id=allocator-telemetry@_command,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Opens one explicit read-only SQLite snapshot and dispatches the requested telemetry figure without invoking the ledger's migrating connection owner.,
+# ]
+def _command(args):
+    from oc_usage_db import stamp
+    try:
+        until = stamp(args.until, time.time()) if args.until else time.time()
+        since = stamp(args.since, until)
+        if since >= until:
+            raise ValueError("--since must precede --until")
+        path = Path(args.db).expanduser().resolve()
+        # Never usage_db_store.connect: it migrates schema and writes pragmas.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")  # One read snapshot while the ledger builder continues.
+            readers = {"rates": seat_rates, "speed": seat_speed, "blocks": role_blocks,
+                       "multipliers": program_multipliers, "costs": program_daily_costs, "reserve": daily_reserve}
+            report = readers[args.figure](db, since, until)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        import sys
+        print(f"oc.sh allocator telemetry: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) if args.json else
+          _render(report, args.figure), end="\n" if args.json else "")
+    return 0
+
+
+# @beacon[
+#   id=allocator-telemetry@add_verb,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Registers allocator telemetry rates speed multipliers costs reserve and blocks as additive read-only verbs; existing pools and usage_db rates are unchanged.,
+# ]
+def add_verb(verbs, read_options):
+    """The Stage 1 verb hook; no solver dependency or live read at import time."""
+    parser = verbs.add_parser("telemetry", help="read-only prices, speed, program costs and the daily reserve")
+    parser.add_argument("figure", choices=("rates", "speed", "multipliers", "costs", "reserve", "blocks"))
+    parser.add_argument("--json", action="store_true", help="print labelled figures and their evidence as JSON")
+    parser.add_argument("--since", default="14d", help="duration or inclusive ISO timestamp (default 14d)")
+    parser.add_argument("--until", help="exclusive ISO timestamp; default now")
+    parser.add_argument("--db", default=os.environ.get("OC_USAGE_DB", str(DEFAULT_DB)),
+                        help="usage ledger path, opened read-only without migrations")
+    parser.set_defaults(handler=_command)
