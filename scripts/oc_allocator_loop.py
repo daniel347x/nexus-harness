@@ -1,0 +1,2068 @@
+"""The allocator's measured rule loop, queue bridge and local record.
+
+Contract: UnitSpec [ap:1J8RYL] rev 1, G1. This fast-path module uses only the
+standard library. Statements and every external action go through oc.sh.
+LANGUAGE belongs to the compiler; fixtures may supply its compiled copy.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import fcntl
+import hashlib
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+
+ROOT = Path(__file__).resolve().parent.parent
+LAUNCHER = ROOT / "scripts" / "oc.sh"
+UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":"))
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def state_dir():
+    return Path(os.environ.get("OC_ALLOCATOR_STATE",
+                               "~/.local/state/opencode-companion/allocator")).expanduser()
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return copy.deepcopy(default)
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(canonical(value) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def initial_state():
+    return {"schema": "allocator-state/1", "mode": "dry_run", "acting_on": [],
+            "frozen": False, "programs": {}, "pools": {}, "last_allocation": None,
+            "last_moment": {}}
+
+
+class LookLock:
+    """flock releases on process death; no heartbeat, age or lease."""
+
+    def __init__(self, directory, *, wait=False):
+        self.directory, self.wait, self.file = Path(directory), wait, None
+
+    def __enter__(self):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.file = (self.directory / "lock").open("a+")
+        deadline = time.monotonic() + (300 if self.wait else 0)
+        while True:
+            try:
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    self.file.close()
+                    raise
+                time.sleep(0.1)
+
+    def __exit__(self, *_):
+        fcntl.flock(self.file, fcntl.LOCK_UN)
+        self.file.close()
+
+
+def language(programs):
+    if programs.get("language") is not None:
+        return programs["language"]
+    return importlib.import_module("oc_allocator_compile").LANGUAGE
+
+
+def defaults(programs):
+    return language(programs)["defaults"]
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def epoch(value):
+    if value is None or number(value):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+
+
+def dated(window):
+    return (window.get("kind") in {"weekly", "monthly", "daily", "period", "cash_day"}
+            and window.get("scope", "account") == "account"
+            and not window.get("opens_at_first_use") and not window.get("rolling")
+            and number(window.get("resets_at")))
+
+
+def reserve(window, now):
+    return float(window.get("reserve_per_day") or 0) * max(
+        0, (window.get("resets_at") or now) - now) / 86400
+
+
+def line_rate(window, now, aim):
+    if not dated(window) or not number(window.get("limit")) or not number(window.get("used")):
+        return None
+    hours = (window["resets_at"] - now) / 3600
+    return ((aim * window["limit"] - window["used"] - reserve(window, now)) / hours
+            if hours > 0 else None)
+
+
+def paced_room(window, end, now, aim):
+    """Cumulative native room, with each reset beginning a fresh allowance."""
+    if not dated(window) or not number(window.get("limit")) or not number(window.get("used")):
+        return None
+    reset = window["resets_at"]
+    if reset <= now:
+        return None                     # A stale old period is not a fresh allowance.
+    duration = window.get("seconds")
+    before = max(0, aim * window["limit"] - window["used"] - reserve(window, now))
+    if end <= reset:
+        return before * max(0, end - now) / (reset - now)
+    if not duration or duration <= 0:
+        return before
+    fresh_rate = max(0, aim * window["limit"] -
+                     float(window.get("reserve_per_day") or 0) * duration / 86400) / duration
+    return before + fresh_rate * (end - reset)
+
+
+# @beacon[
+#   id=oc-allocator-loop@build_problem,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Joins the one Stage 1 window list compiled permissions native prices measured spend and labelled commitments into the version 2 problem; this is the sole Stage 1 field adapter.,
+# ]
+def build_problem(windows, programs, prices, state, now):
+    """The cross-gate join of §6.6; inputs are never mutated.
+
+    prices.programs[key] carries the §6.6 pricing fields. spend, commitments and
+    in-flight totals are native-unit maps, not sums of unlike windows.
+    """
+    cfg = defaults(programs)
+    adapted = []
+    for source in windows:
+        w = copy.deepcopy(source)
+        if w.get("pool") == "openrouter" and str(w.get("source_id", "")).startswith("balance:"):
+            continue                    # The prepaid display is not a second cash-day allowance.
+        for old, new in (("size", "limit"), ("reset", "resets_at"), ("width", "seconds")):
+            if new not in w:
+                w[new] = w.pop(old, None)
+            else:
+                w.pop(old, None)
+        w["resets_at"] = epoch(w.get("resets_at"))
+        w["kind"] = w.get("source_kind", w.get("kind"))
+        if w.get("source_id") == "cash_day" or w["kind"] == "cash":
+            w["kind"] = "cash_day"
+        if str(w.get("scope", "")).startswith("model:"):
+            w["scope"] = "model"
+        if w.get("unit") == "percent":
+            w["unit"] = "points"
+        if w.get("enabled") is False or (w.get("kind") == "wallet" and
+                                        not programs.get("pools", {}).get("wallets") == "on"):
+            continue
+        # Claude extra usage never creates another planned allowance.
+        if w.get("kind") == "wallet" and w.get("pool") == "claude":
+            continue
+        if w.get("conversion"):
+            conv = w["conversion"]
+            if "parent" in conv:
+                conv = {"to": conv["parent"], "ratio": 1 / conv["ratio"],
+                        "basis": conv.get("basis")}
+            elif "to" not in conv and "window" in conv:
+                conv["to"] = conv.pop("window")
+            w["conversion"] = conv
+        w["in_flight_p90"] = prices.get("in_flight_p90", {}).get(w["id"], w.get("in_flight_p90", 0))
+        w["committed_p90"] = prices.get("committed_p90", {}).get(w["id"], w.get("committed_p90", 0))
+        adapted.append(w)
+    adapted.sort(key=lambda w: w["id"])
+    edges = {float(now), now + programs.get("horizon_hours", 168) * 3600}
+    edges.update(now + h * 3600 for h in cfg["period_grid_hours"]
+                 if 0 < h < programs.get("horizon_hours", 168))
+    horizon_end = max(edges)
+    for w in adapted:
+        reset, width = w.get("resets_at"), w.get("seconds")
+        while number(reset) and now < reset < horizon_end:
+            edges.add(reset)
+            if not dated(w) or not width or width <= 0:
+                break
+            reset += width
+    edges = sorted(edges)
+    periods = [{"start": a, "end": b} for a, b in zip(edges, edges[1:])]
+    for w in adapted:
+        w["paced_room"] = [paced_room(w, p["end"], now, cfg["aim"]) for p in periods]
+    rows = []
+    for compiled in sorted(programs.get("programs", []),
+                           key=lambda p: (p["queue_place"], p["key"])):
+        p = copy.deepcopy(compiled)
+        saved = state.get("programs", {}).get(p["key"], {})
+        measured = prices.get("programs", {}).get(p["key"], {})
+        native_prices = copy.deepcopy(measured.get("prices", {}))
+        multipliers = {r["pool"]: r["m"] for r in prices.get("multipliers", {}).get("rows", [])
+                       if r.get("program") == p.get("program")}
+        for ladder, block in p["ladders"].items():
+            for seat in block.get("seats", []):
+                target = native_prices.setdefault(f"{seat['seat']}|{ladder}", {})
+                for w in adapted:
+                    if w.get("model") and w["model"] != seat["seat"].partition("@")[0]:
+                        continue
+                    donors = [r for r in prices.get("rates", {}).get("rows", []) if
+                              r["seat"] == seat["seat"] and r["role"] in block.get("roles", []) and
+                              r["pool"] == w["account"] and r["unit"] == w["unit"] and
+                              r["pool_units"]["pooled_mean"]["value"] is not None]
+                    if not donors or w["id"] in target:
+                        continue
+                    weights = [max(0, r["weighted_seat_hours"]) for r in donors]
+                    denominator = sum(weights)
+                    mean = (sum(r["pool_units"]["pooled_mean"]["value"] * weight
+                                for r, weight in zip(donors, weights)) / denominator if denominator else
+                            donors[0]["pool_units"]["pooled_mean"]["value"])
+                    conversion = w.get("conversion") or {}
+                    if conversion.get("to") and conversion.get("ratio"):
+                        mean /= conversion["ratio"]
+                    mean *= multipliers.get(w["account"], 1)
+                    target[w["id"]] = {"mean": mean, "p90": mean, "label": "prior",
+                                       "basis": "Stage 1 native mean; no measured rate variance"}
+        p.update(state=saved.get("state", "queued"),
+                 current={k: copy.deepcopy(saved.get(k)) for k in
+                          ("lines", "seats", "role_seats", "audit_level", "logins", "since", "last_steer_at")},
+                 credit_hours=copy.deepcopy(saved.get("credit_hours", {})),
+                 multiplier=copy.deepcopy(measured.get("multiplier", multipliers)),
+                 backlog_line_hours=measured.get("backlog_line_hours"),
+                 overhead_seat_hours_per_hour=copy.deepcopy(measured.get(
+                     "overhead_seat_hours_per_hour",
+                     {name: 1.0 for name, block in p["ladders"].items()
+                      if any(str(role).casefold() == "conductor" for role in block.get("roles", []))})),
+                 options=copy.deepcopy(measured.get("options", [])),
+                 prices=native_prices,
+                 speed=copy.deepcopy(measured.get("speed", {})))
+        p["speed"] = {key: (value.get("value") if isinstance(value, dict) else value)
+                      for key, value in p["speed"].items()}
+        p["speed"] = {key: value if number(value) else 1.0 for key, value in p["speed"].items()}
+        p["program"] = saved.get("started_root") or p.get("program")
+        p["current"]["lines"] = saved.get("lines", 0)
+        p["current"]["seats"] = copy.deepcopy(saved.get("seats", {}))
+        p["current"]["role_seats"] = copy.deepcopy(saved.get("role_seats") or {})
+        p["current"]["logins"] = copy.deepcopy(saved.get("logins") or {})
+        p["current"]["final_audit"] = saved.get("final_audit", p.get("final_audit", False))
+        p["measured_spend"] = {}
+        for call in prices.get("priced_cells", []):
+            if call.get("program") != p.get("program"):
+                continue
+            if not number(call.get("cost")):
+                continue
+            for w in adapted:
+                if dated(w) and call["pool"] == w["account"] and call["unit"] == w["unit"]:
+                    p["measured_spend"][w["id"]] = p["measured_spend"].get(w["id"], 0) + call["cost"]
+        for cost in (prices.get("costs", {}).get("rows", []) if "priced_cells" not in prices else []):
+            if cost.get("program") != p.get("program"):
+                continue
+            cell = cost["pool_units"]
+            if cell.get("label") != "measured" or not number(cell.get("value")):
+                continue
+            for w in adapted:
+                if dated(w) and cost["pool"] == w["account"] and cost["unit"] == w["unit"]:
+                    p["measured_spend"][w["id"]] = p["measured_spend"].get(w["id"], 0) + cell["value"]
+        for ladder, block in p["ladders"].items():
+            if not block.get("seats"):
+                continue
+            baseline = block["seats"][0]["seat"]
+            for pair in prices.get("speed", {}).get("pairs", []):
+                if pair["role"] not in block.get("roles", []):
+                    continue
+                left, right, ratio = pair["left"]["seat"], pair["right"]["seat"], pair["right_over_left_call_ratio"]
+                if baseline == left and ratio:
+                    p["speed"].setdefault(right, ratio)
+                elif baseline == right and ratio:
+                    p["speed"].setdefault(left, 1 / ratio)
+        p["rule"] = copy.deepcopy(saved.get("rule", {}))
+        p["wait"] = copy.deepcopy(saved.get("wait"))
+        p["committed_p90"] = copy.deepcopy(measured.get("committed_p90", {}))
+        if "running_accounts" in saved:
+            p["running_accounts"] = sorted({w["account"] for w in adapted if
+                                            set(saved["running_accounts"]) & {w["account"], w["pool"]}})
+        p["pinned_until"] = saved.get("pinned_until")
+        p["pinned_allocation"] = copy.deepcopy(saved.get("pinned_allocation"))
+        rows.append(p)
+    # The commitment join is here too: current period-zero work and the
+    # observed legs still landing are different native-unit commitments.
+    # A missing or unmeasured cell is explicit, never a reason to pause.
+    period_hours = (periods[0]["end"] - now) / 3600
+    current_costs = {p["key"]: cost_profile(p, p["current"], adapted, period_hours, trusted=True)
+                     for p in rows if p["state"] == "running"}
+    flying, unknown_flights = {}, set()
+    by_root = {root: p for p in rows for root in (p["key"], p.get("program")) if root}
+    for session in prices.get("running", {}).get("sessions", []):
+        p = by_root.get(session.get("program"))
+        seat = observed_seat(session)
+        if p is None or seat is None:
+            unknown_flights.add(session.get("sid"))
+            continue
+        role = str(session.get("seat_role") or session.get("role") or "").replace("-", " ").replace("_", " ").casefold()
+        ladder = next((name for name, block in p["ladders"].items() if role in
+                       {str(r).replace("-", " ").replace("_", " ").casefold() for r in block.get("roles", [])}), None)
+        if ladder is None:
+            unknown_flights.add(session.get("sid"))
+            continue
+        for w in adapted:
+            if session.get("pool") not in {w["account"], w["pool"]}:
+                continue
+            cell = p["prices"].get(f"{seat['seat']}|{ladder}", {}).get(w["id"])
+            if cell is None or cell.get("label") == "unmeasured" or not number(cell.get("mean")):
+                unknown_flights.add(session.get("sid"))
+                continue
+            remaining = prices.get("remaining_hours")
+            if not number(remaining):
+                unknown_flights.add(session.get("sid"))
+                continue
+            high = cell["p90"] if number(cell.get("p90")) else cell["mean"]
+            flying.setdefault((p["key"], w["id"]), []).append((cell["mean"] * remaining, high * remaining))
+    for w in adapted:
+        for field, parts in (
+                ("committed_p90", [costs[w["id"]] for costs in current_costs.values() if w["id"] in costs]),
+                ("in_flight_p90", [members for (_key, wid), members in flying.items() if wid == w["id"]])):
+            if field in prices:
+                w[field + "_label"] = prices.get(field + "_label", "prior")
+                continue
+            pairs = [(sum(mu for mu, _ in group), combined_p90(group, 0.5)) for group in parts]
+            w[field] = combined_p90(pairs, 0.25) if pairs else 0
+            w[field + "_label"] = "prior" if pairs else "unmeasured"
+    for p in rows:
+        if "committed_p90" not in prices:
+            p["committed_p90"] = {wid: combined_p90(parts, 0.5)
+                                   for wid, parts in current_costs.get(p["key"], {}).items()}
+        if unknown_flights:
+            p.setdefault("notes", []).append(
+                f"{len(unknown_flights)} running seats have an unmeasured in-flight commitment; nothing pauses for that")
+    caps = {pool: max(0, cap - prices.get("occupied_seats", {}).get(pool, 0))
+            for pool, cap in programs.get("seat_caps", {}).items()}
+    return {"schema": "seat-allocation-problem/2", "now": now, "seed": programs.get("seed", 1),
+            "horizon_hours": programs.get("horizon_hours", 168), "periods": periods,
+            "windows": adapted, "programs": rows,
+            "seat_caps": caps,
+            "kappa_line_hours": cfg["kappa_line_hours"],
+            "language": copy.deepcopy(language(programs)),
+            "rules": copy.deepcopy(programs.get("rules", {}))}
+
+
+# @beacon[
+#   id=oc-allocator-loop@update_credits,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Accrues each account dated-window bucket from measured spend with debt and one day of positive depth; pause and resume preserve the balance.,
+# ]
+def update_credits(problem, state, spend, *, since):
+    now, cfg = problem["now"], problem["language"]["defaults"]
+    dt = max(0, now - since) / 3600
+    for p in problem["programs"]:
+        saved = state["programs"].setdefault(p["key"], {})
+        units = saved.setdefault("credit_units", {})
+        hours = saved.setdefault("credit_hours", {})
+        rates = saved.setdefault("credit_rates", {})
+        resets = saved.setdefault("credit_resets", {})
+        for w in problem["windows"]:
+            if w["account"] not in program_accounts(p, problem["windows"]):
+                continue
+            rate = line_rate(w, now, cfg["aim"])
+            if rate is None:
+                continue
+            wid = w["id"]
+            pace = p["share"] * max(0, rate)
+            old = units.get(wid, hours.get(wid, 0) * rates.get(wid, pace))
+            if resets.get(wid) is not None and resets[wid] != w["resets_at"] and resets[wid] <= now:
+                old = 0                  # Expired room is not banked into the new allowance.
+            amount = spend.get(p["key"], p.get("measured_spend", {})).get(wid, 0)
+            if isinstance(amount, dict):
+                amount = amount.get("value") if amount.get("label") == "measured" else 0
+            amount = amount if number(amount) else 0
+            extra = saved.get("extras", {}).get(wid, 0) + saved.get("extras_rates", {}).get(wid, 0) * dt
+            units[wid] = min(cfg["credit_hours"] * pace, old + pace * dt + extra - amount)
+            hours[wid] = units[wid] / pace if pace > 0 else 0
+            rates[wid], resets[wid] = pace, w["resets_at"]
+        saved["extras"] = {}
+
+
+def program_accounts(p, windows):
+    routes = {route.get("pool") for block in list(p.get("ladders", {}).values()) +
+              list(p.get("role_overrides", {}).values()) for seat in block.get("seats", [])
+              for route in seat.get("routes", [])}
+    return {w["account"] for w in windows if routes & {w["pool"], w["account"]}}
+
+
+def window_ahead(w, now, aim):
+    width = w.get("seconds")
+    if not dated(w) or not width or width <= 0 or w.get("basis") != "measured":
+        return None
+    used = w.get("used")
+    if not number(used) or not number(w.get("limit")) or w["limit"] <= 0:
+        return None
+    elapsed = min(width, max(0, now - (w["resets_at"] - width)))
+    hourly = aim * w["limit"] / (width / 3600)
+    return (used - aim * w["limit"] * elapsed / width) / hourly
+
+
+def landing(w, now):
+    pace = w.get("pace") or {}
+    # Stage 1 and fixture projections are descriptive, never a measured overrun.
+    if number(pace.get("projected_at_reset")):
+        return pace["projected_at_reset"]
+    if number(pace.get("lands")):
+        return pace["lands"]
+    burn = pace.get("burn_per_hour")
+    if burn is None and number(pace.get("burn_per_day")):
+        burn = pace["burn_per_day"] / 24
+    return (w["used"] + burn * max(0, w["resets_at"] - now) / 3600
+            if number(burn) and number(w.get("used")) and dated(w) else None)
+
+
+# @beacon[
+#   id=oc-allocator-loop@apply_rules,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Applies the six measured rules with one-step hysteresis and queue-ordered pauses; stale readings never pause and window watch only prevents starts or increases.,
+# ]
+def apply_rules(problem, state):
+    now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
+    pools, watch, hard = {}, set(), set()
+    for w in windows:
+        aid = w["account"]
+        cell = pools.setdefault(aid, {"ahead": [], "unfilled": [], "until": []})
+        if number(w.get("resets_at")):
+            cell["until"].append(w["resets_at"])
+        ahead = window_ahead(w, now, cfg["aim"])
+        if ahead is not None:
+            cell["ahead"].append(ahead)
+        projected = landing(w, now)
+        if dated(w) and number(projected) and number(w.get("limit")):
+            cell["unfilled"].append(projected < cfg["unfilled"] * w["limit"])
+        readable = number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0
+        if readable and not dated(w) and w["used"] >= cfg["window_watch"] * w["limit"]:
+            watch.add(aid)
+        fresh = w.get("basis") == "measured" and (not dated(w) or w["resets_at"] > now)
+        if readable and fresh and (w["used"] + w.get("in_flight_p90", 0) +
+                                   w.get("committed_p90", 0) + reserve(w, now) >
+                                   cfg["hard_cap"] * w["limit"]):
+            hard.add(aid)
+    turn = set()
+    for aid, cell in pools.items():
+        old = state["pools"].setdefault(aid, {})
+        ahead = max(cell["ahead"], default=None)
+        if ahead is not None and ahead > cfg["wait_hours"] and ahead > old.get("ahead_hours_last", 0):
+            turn.add(aid)
+        old["ahead_hours_last"] = ahead if ahead is not None else old.get("ahead_hours_last", 0)
+        old["unfilled_looks"] = old.get("unfilled_looks", 0) + 1 if cell["unfilled"] and all(cell["unfilled"]) else 0
+    victims = {}
+    for aid in sorted(hard | turn):
+        candidates = [p for p in problem["programs"] if p["state"] == "running" and
+                      aid in (set(p["running_accounts"]) if "running_accounts" in p else program_accounts(p, windows))]
+        # Hard cap removes new commitments, lowest in the queue first.
+        if candidates:
+            targets = sorted(candidates, key=lambda p: (-p["queue_place"], p["key"]))
+            if aid not in hard:
+                targets = targets[:1]
+            remaining = {w["id"]: w.get("committed_p90", 0) for w in windows if w["account"] == aid}
+            for p in targets:
+                victims[p["key"]] = ("hard_cap" if aid in hard else "turn", aid)
+                for wid, value in p.get("committed_p90", {}).items():
+                    if wid in remaining:
+                        remaining[wid] = max(0, remaining[wid] - value)
+                if aid in hard and all(
+                        w["used"] + w.get("in_flight_p90", 0) + remaining[w["id"]] + reserve(w, now) <=
+                        cfg["hard_cap"] * w["limit"] for w in windows if
+                        w["account"] == aid and number(w.get("used")) and number(w.get("limit"))):
+                    break
+    for p in problem["programs"]:
+        saved = state["programs"].setdefault(p["key"], {})
+        credit = saved.get("credit_hours", {})
+        baseline = saved.get("credit_at_last_change", {})
+        accounts = program_accounts(p, windows)
+        lines = saved.get("lines", p["current"]["lines"])
+        rule = {"lines": max(1, lines), "watch": sorted(accounts & watch),
+                "hard": sorted(accounts & hard), "start_pools": [], "extras": False}
+        wait = saved.get("wait")
+        if p["state"] == "halted":
+            rule.update(pause="halt", until=None, why="Dan halted this program; only Dan resumes it")
+        elif p["key"] in victims:
+            reason, aid = victims[p["key"]]
+            ends = pools[aid]["until"]
+            if reason == "turn":
+                ahead = max(pools[aid]["ahead"], default=0)
+                until = now + max(0, ahead) * 3600
+                text = f"{aid} ran {ahead:.2f} h ahead of its line; this program is lowest in queue order there"
+            else:
+                until = min(ends, default=None)
+                text = f"{aid} would pass its hard cap on committed work"
+            rule.update(pause=reason, until=until, why=text, account=aid)
+        elif wait and wait.get("reason") in {"turn", "hard_cap"}:
+            aid = wait.get("account")
+            ahead = max(pools.get(aid, {}).get("ahead", [0]), default=0)
+            if (wait["reason"] == "turn" and ahead > 0) or (wait["reason"] == "hard_cap" and aid in hard):
+                rule.update(pause=wait["reason"], until=wait.get("until"), account=aid,
+                            why=f"waits until {wait.get('until')} for {aid} to return to its line")
+        cap = p.get("cap")
+        if isinstance(cap, dict):
+            spent = saved.get("cap_spend", {})
+            for pool, ceiling in cap.items():
+                relevant = [w for w in windows if w["pool"] == pool and dated(w)]
+                reached = (any(spent.get(w["id"], 0) >= float(str(ceiling).rstrip("%")) *
+                               (w["limit"] / 100 if str(ceiling).endswith("%") else 1)
+                               for w in relevant))
+                if reached:
+                    rule.update(pause="cap", until=None, why=f"Dan's {pool} cap is reached; needs you")
+        if not rule.get("pause"):
+            delta = [credit.get(w["id"], 0) - baseline.get(w["id"], 0)
+                     for w in windows if dated(w) and w["account"] in accounts
+                     and saved.get("credit_rates", {}).get(w["id"], 0) > 0]
+            if delta and min(delta) <= -cfg["throttle_hours"]:
+                rule.update(lines=max(1, lines - 1),
+                            why=f"its bucket fell {cfg['throttle_hours']} h of pace since the last lines change")
+            elif delta and min(delta) >= cfg["throttle_hours"]:
+                rule.update(lines=min(p["max_lines"], lines + 1),
+                            why=f"its bucket gained {cfg['throttle_hours']} h of pace since the last lines change")
+            if p.get("hold_lines") is not None:
+                rule.update(lines=p["hold_lines"], why="Dan holds these lines")
+            if accounts & watch:
+                rule["lines"] = min(rule["lines"], lines) if lines else 0
+            rule["lines"] = min(rule["lines"], p["max_lines"])
+            rule["start_pools"] = sorted(a for a in accounts if a not in watch | hard and
+                                         state["pools"].get(a, {}).get("unfilled_looks", 0) >= 2)
+        saved["rule"] = rule
+        p["rule"], p["credit_hours"] = copy.deepcopy(rule), copy.deepcopy(credit)
+        p["current"]["lines"] = lines
+    return problem
+
+
+def price_cell(p, seat, ladder):
+    return p.get("prices", {}).get(f"{seat['seat']}|{ladder}", {})
+
+
+def routes_for(p, ladder, windows, block=None):
+    rows = []
+    for order, seat in enumerate((block or p["ladders"][ladder]).get("seats", [])):
+        for route in seat.get("routes") or [{"agent": seat["agent"], "pool": None}]:
+            cells = price_cell(p, seat, ladder)
+            matching = [w for w in windows if
+                        (route["pool"] in {w["pool"], w["account"]} if route.get("pool") else w["id"] in cells)]
+            accounts = sorted({w["account"] for w in matching}) or [route.get("pool")]
+            for account in accounts:
+                expiry = min((w["resets_at"] for w in matching if w["account"] == account and
+                              dated(w) and number(w.get("used")) and
+                              number(w.get("limit")) and w["used"] < w["limit"]), default=math.inf)
+                rows.append({**seat, "agent": route["agent"], "account": account,
+                             "pool": route.get("pool"), "_order": order, "_expiry": expiry})
+    return sorted(rows, key=lambda s: (-s["q"], s["_expiry"],
+                                      -p.get("speed", {}).get(s["seat"], 1), s["_order"], s["agent"],
+                                      str(s["account"])))
+
+
+def rolling_peak(window, mean_spend, start, end):
+    """Exact constant first-period profile, at its and history's breakpoints.
+
+    Calls are native window debits. Without call clocks the aggregate is aged
+    evenly over its width, an estimate. First-use windows do not age out.
+    """
+    width = window.get("seconds")
+    if not width or width <= 0 or window.get("opens_at_first_use"):
+        return (window.get("used") or 0) + mean_spend
+    calls = window.get("calls")
+    reading = window.get("observed_at", start)
+    if calls is not None:
+        # A newer meter replaces covered calls; later calls remain incremental.
+        newer = [c for c in calls if c["at"] > reading]
+        covered = [c for c in calls if start - width < c["at"] <= reading]
+        total = sum(c["amount"] for c in covered)
+        if abs(total - (window.get("used") or 0)) < 1e-8:
+            history = covered + newer
+            points = {start, end, start + width, end + width}
+            points.update(c["at"] + width for c in history)
+            points.update(c["at"] for c in history)
+            rate = mean_spend / (end - start) if end > start else 0
+            return max(sum(c["amount"] for c in history if t - width < c["at"] <= t) +
+                       rate * max(0, min(t, end) - max(start, t - width))
+                       for t in sorted(points) if start <= t <= end)
+    points = sorted({start, end, min(end, start + width)})
+    rate = mean_spend / (end - start) if end > start else 0
+    return max((window.get("used") or 0) * max(0, 1 - (t - start) / width) +
+               rate * min(width, max(0, t - start)) for t in points)
+
+
+def combined_p90(parts, rho):
+    mean = sum(p[0] for p in parts)
+    sigmas = [max(0, p90 - mu) / 1.28 for mu, p90 in parts]
+    return mean + 1.28 * math.sqrt((1 - rho) * sum(s * s for s in sigmas) +
+                                  rho * sum(sigmas) ** 2)
+
+
+class FillRoom:
+    """A transaction of native costs; no window or role registry is built here."""
+
+    def __init__(self, problem):
+        self.problem = problem
+        self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
+
+    def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
+        now = self.problem["now"]
+        cfg = self.problem["language"]["defaults"]
+        end = self.problem["periods"][0]["end"]
+        caps = self.problem["seat_caps"]
+        pool = seat.get("pool")
+        if pool == "chatgpt" and self.logins.get(pool) not in (None, seat.get("account")):
+            return False, next((w for w in self.problem["windows"] if
+                                w["account"] == seat.get("account") and dated(w)), None)
+        blocked = p.get("rule", {}).get("watch", []) + p.get("rule", {}).get("hard", [])
+        if seat.get("account") in blocked:
+            return False, next((w for w in self.problem["windows"] if w["account"] == seat["account"]
+                                and not dated(w)), None)
+        if pool in caps and self.counts.get(pool, 0) + slots > caps[pool]:
+            return False, None
+        pending = []
+        for w in self.problem["windows"]:
+            cell = price_cell(p, seat, ladder).get(w["id"])
+            if cell is None or seat.get("account") not in (None, w["account"]):
+                continue
+            if not number(cell.get("mean")):
+                continue                 # An unmeasured price never pauses a program.
+            mean = cell["mean"] * hours
+            high = (cell["p90"] if number(cell.get("p90")) else cell["mean"]) * hours
+            wid, key = w["id"], (p["key"], w["id"])
+            own = [*self.own.get(key, []), (mean, high)]
+            all_programs = {k[0] for k in self.own if k[1] == wid} | {p["key"]}
+            totals = [combined_p90(own if program == p["key"] else self.own[(program, wid)], 0.5)
+                      for program in sorted(all_programs)]
+            total_mean = sum(x[0] for k, parts in self.own.items() if k[1] == wid
+                             for x in parts) + mean
+            program_means = [sum(x[0] for x in own) if program == p["key"] else
+                             sum(x[0] for x in self.own[(program, wid)]) for program in sorted(all_programs)]
+            total_high = combined_p90(list(zip(program_means, totals)), 0.25)
+            if number(w.get("used")) and number(w.get("limit")):
+                if w["used"] + w.get("in_flight_p90", 0) + max(
+                        w.get("committed_p90", 0), total_high) + reserve(w, now) > cfg["hard_cap"] * w["limit"]:
+                    return False, w
+                if not dated(w):
+                    if w["used"] >= cfg["window_watch"] * w["limit"]:
+                        return False, w
+                    if rolling_peak(w, total_mean, now, end) > w["limit"]:
+                        return False, w
+            paced = w.get("paced_room", [None])[0]
+            if dated(w) and number(paced):
+                own_mean = sum(x[0] for x in own)
+                rate = max(0, line_rate(w, now, cfg["aim"]) or 0) * p["share"]
+                available = p["share"] * paced + p.get("credit_hours", {}).get(wid, 0) * rate
+                above_share = extra is True or (isinstance(extra, set) and w["account"] in extra)
+                if total_mean > paced or (not above_share and (own_mean > max(0, available) or
+                                                              p.get("credit_hours", {}).get(wid, 0) < 0)):
+                    return False, w
+            pending.append((wid, key, own, total_mean))
+        for wid, key, own, total in pending:
+            self.own[key], self.used[wid] = own, total
+        self.counts[pool] = self.counts.get(pool, 0) + slots
+        if pool == "chatgpt":
+            self.logins[pool] = seat.get("account")
+        return True, None
+
+
+def release_at(w, now):
+    if w is None:
+        return None
+    if number(w.get("resets_at")) and w["resets_at"] > now:
+        return w["resets_at"]
+    if w.get("seconds") and not w.get("opens_at_first_use"):
+        return now + w["seconds"]
+    return None
+
+
+def seat_family(seat):
+    return importlib.import_module("oc_allocator").model_family(seat.split("@", 1)[0])
+
+
+def clean_seat(seat, *, lines=None):
+    row = {k: seat[k] for k in ("agent", "seat")}
+    if lines is not None:
+        row["lines"] = lines
+    return row
+
+
+def cost_profile(p, row, windows, hours=1, *, trusted=False):
+    """Price existing or proposed allocations in each window, never across units."""
+    costs = {}
+    option = next((o for o in p.get("options", []) if o["audit_level"] == row.get("audit_level")), {"eta": {}})
+    groups = [(name, chosen, p["ladders"].get(name, {}),
+               [r for r in p["ladders"].get(name, {}).get("roles", []) if r not in row.get("role_seats", {})])
+              for name, chosen in row.get("seats", {}).items()]
+    groups += [(p["role_overrides"][role]["ladder"], chosen, p["role_overrides"][role], [role])
+               for role, chosen in (row.get("role_seats") or {}).items() if role in p.get("role_overrides", {})]
+    for ladder, chosen, block, roles in groups:
+        chosen = chosen if isinstance(chosen, list) else [chosen]
+        fraction = len(roles) / max(1, len(p["ladders"].get(ladder, {}).get("roles", [])))
+        for seat in chosen:
+            factor = (seat.get("lines", 1) if ladder == "implementers" else
+                      option.get("eta", {}).get(ladder, 0) * row.get("lines", 0) +
+                      p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0))
+            for w in windows:
+                login = (row.get("logins") or {}).get(w["pool"])
+                if login and w["account"] != f"{w['pool']}:{login}":
+                    continue
+                cell = p.get("prices", {}).get(f"{seat['seat']}|{ladder}", {}).get(w["id"])
+                if (cell is not None and number(cell.get("mean")) and
+                        not (trusted and cell.get("label") == "unmeasured")):
+                    high = cell.get("p90") if number(cell.get("p90")) else cell["mean"]
+                    costs.setdefault(w["id"], []).append((cell["mean"] * hours * factor * fraction,
+                                                          high * hours * factor * fraction))
+    return costs
+
+
+def reserve_current(room, p, row):
+    """Existing allocations consume room even when a forecast cannot refit them."""
+    hours = (room.problem["periods"][0]["end"] - room.problem["now"]) / 3600
+    for wid, parts in cost_profile(p, row, room.problem["windows"], hours).items():
+        room.own[(p["key"], wid)] = parts
+        room.used[wid] = sum(x[0] for key, members in room.own.items() if key[1] == wid for x in members)
+    for ladder, chosen in row.get("seats", {}).items():
+        chosen = chosen if isinstance(chosen, list) else [chosen]
+        for assigned in chosen:
+            route = next((s for s in routes_for(p, ladder, room.problem["windows"])
+                          if s["seat"] == assigned.get("seat")), None)
+            if route:
+                room.counts[route["pool"]] = room.counts.get(route["pool"], 0) + assigned.get("lines", 1)
+                if route["pool"] == "chatgpt":
+                    room.logins["chatgpt"] = "chatgpt:" + row.get("logins", {}).get("chatgpt", route["account"].split(":")[-1])
+
+
+def row_template(p):
+    return {"key": p["key"], "words": p["words"], "class": p["class"], "care": p["care"],
+            "state": "running", "lines": p["rule"].get("lines", p["current"]["lines"]),
+            "audit_level": p["current"].get("audit_level"), "final_audit": p.get("final_audit", False),
+            "seats": {}, "role_seats": {}, "logins": {}, "wait": None,
+            "pace_hours": min(p.get("credit_hours", {}).values(), default=0),
+            "finish": {"median": None, "p90": None}, "why": "", "to_change_it": [],
+            "break_even": "", "changes": [], "steer": None}
+
+
+def fit_line_counts(seats, lines):
+    seats = copy.deepcopy(seats)
+    if not isinstance(seats.get("implementers"), list):
+        return seats
+    left, chosen = max(0, lines), []
+    for row in seats["implementers"]:
+        amount = min(left, row.get("lines", 1))
+        if amount:
+            chosen.append({**row, "lines": amount})
+            left -= amount
+    if left and chosen:
+        chosen[-1]["lines"] += left
+    seats["implementers"] = chosen
+    return seats
+
+
+def forbidden_assignments(p, allocation):
+    """Only allocator-controlled choices; strict blocks remain cast as written."""
+    removed = set()
+    for kind, definitions, assignments in (
+            ("ladder", p["ladders"], allocation.get("seats") or {}),
+            ("role", p.get("role_overrides", {}), allocation.get("role_seats") or {})):
+        for name, chosen in assignments.items():
+            block = definitions.get(name, {})
+            if name not in definitions or block.get("strict"):
+                continue
+            allowed = {seat["seat"] for seat in block.get("seats", [])}
+            chosen = chosen if isinstance(chosen, list) else [chosen]
+            if any(seat["seat"] not in allowed for seat in chosen):
+                removed.add((kind, name))
+    return removed
+
+
+def removal_only_choices(p, removed):
+    """An explicit permission edit does not bypass stability for other choices."""
+    p = copy.deepcopy(p)
+    for kind, definitions, assignments in (
+            ("ladder", p["ladders"], p["current"].get("seats") or {}),
+            ("role", p.get("role_overrides", {}), p["current"].get("role_seats") or {})):
+        for name, chosen in assignments.items():
+            if (kind, name) in removed or name not in definitions:
+                continue
+            chosen = chosen if isinstance(chosen, list) else [chosen]
+            keep = {s["seat"] for s in chosen}
+            definitions[name]["seats"] = [s for s in definitions[name].get("seats", []) if s["seat"] in keep]
+    if p["current"].get("audit_level"):
+        p["audit_level_fixed"] = p["current"]["audit_level"]
+    return p
+
+
+def fill_program(problem, p, room, *, extra=False, _permission_retry=False):
+    row, now = row_template(p), problem["now"]
+    rule = p.get("rule", {})
+    removed = forbidden_assignments(p, p["current"])
+    if removed:
+        p = removal_only_choices(p, removed)
+        if p["current"]["lines"] > 0:
+            row["lines"] = min(row["lines"], p["current"]["lines"])
+    if rule.get("pause"):
+        reason = rule["pause"]
+        row.update(state="halted" if reason == "halt" else "paused", lines=0, why=rule["why"],
+                   seats={}, role_seats={},
+                   wait={"reason": reason, "until": rule.get("until"),
+                         "for": ("Dan answers" if reason == "cap" else
+                                 "room appears on its pool" if reason == "hard_cap" and rule.get("until") is None else
+                                 rule["why"])})
+        return row
+    if p.get("hold") and p["state"] != "running":
+        row.update(state="held", lines=0, why="Dan holds its place in the queue; it is not started or resumed")
+        return row
+    if (p.get("pinned_until") and p["pinned_until"] > now and p.get("pinned_allocation") and
+            not rule.get("watch") and not rule.get("hard") and not removed):
+        row.update({k: copy.deepcopy(p["pinned_allocation"][k]) for k in
+                    ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
+                    if k in p["pinned_allocation"]})
+        row["why"] = "Dan's undo pins the previous allocation for six hours"
+        return row
+    if p["state"] == "queued" and not rule.get("start_pools"):
+        row.update(state="waiting", lines=0, why="its queue turn waits for two unfilled looks on a pool it may use")
+        return row
+    levels = p.get("audit_levels") or [{"level": p["current"].get("audit_level"), "q": 1}]
+    fixed = p.get("audit_level_fixed")
+    if fixed:
+        levels = [a for a in levels if a["level"] == fixed]
+    elif p.get("audit_strict") or p["care"] == "strict":
+        actual = [a for a in levels if a["level"] == p["current"].get("audit_level")]
+        levels = actual or levels
+    levels = sorted(levels, key=lambda a: -a["q"])
+    first_failure, patience_wait = None, None
+    for level in levels:
+        trial = copy.deepcopy(room)
+        selected, logins, families = {}, {}, set()
+        hours = (problem["periods"][0]["end"] - now) / 3600
+        if number(p.get("backlog_line_hours")):
+            hours = min(hours, p["backlog_line_hours"] / max(1, row["lines"]))
+        option = next((o for o in p["options"] if o["audit_level"] == level["level"]), {"eta": {}})
+        overrides = p.get("role_overrides", {})
+        blocks = [(name, {**block, "roles": [role for role in block.get("roles", [])
+                                           if role not in overrides]}, None)
+                  for name, block in p["ladders"].items()]
+        blocks += [(block["ladder"], block, role) for role, block in overrides.items()]
+        deciding = p.get("rules", problem.get("rules", {})).get("deciding_ladders", [])
+        blocks.sort(key=lambda v: (v[0] != "implementers", v[0] in deciding, v[0], v[2] or ""))
+        good = row["lines"] > 0
+        role_selected = {}
+        for ladder, block, override_role in blocks:
+            if not block.get("roles"):
+                continue
+            count = row["lines"] if ladder == "implementers" else 1
+            selections = []
+            for _ in range(count):
+                choices, blocked = [], []
+                for seat in routes_for(p, ladder, problem["windows"], block):
+                    if ladder in deciding and seat_family(seat["seat"]) in families:
+                        continue
+                    # A maker must leave an admitted different-family deciding seat.
+                    if ladder == "implementers" and any(
+                            not any(seat_family(s["seat"]) not in families | {seat_family(seat["seat"])}
+                                    for s in deciding_block.get("seats", []))
+                            for d, deciding_block, _role in blocks if d in deciding and deciding_block.get("roles")):
+                        continue
+                    factor = (1 if ladder == "implementers" else
+                              option.get("eta", {}).get(ladder, 0))
+                    overhead = p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0)
+                    role_share = len(block["roles"]) / max(1, len(p["ladders"][ladder].get("roles", [])))
+                    need = hours * (factor * (row["lines"] if ladder != "implementers" else 1) + overhead) * role_share
+                    candidate = copy.deepcopy(trial)
+                    fits, refused = candidate.take(p, ladder, seat, need, extra=extra)
+                    if fits and p["state"] == "queued" and ladder == "implementers" and (
+                            seat.get("account") not in rule["start_pools"]):
+                        fits = False
+                        refused = next((w for w in problem["windows"] if
+                                        w["account"] == seat.get("account") and dated(w)), None)
+                    if fits:
+                        choices.append((seat, candidate))
+                    else:
+                        blocked.append((seat, refused))
+                if not choices:
+                    good = False
+                    first_failure = blocked[0][1] if blocked else first_failure
+                    break
+                chosen, candidate = choices[0]
+                higher = [(s, w) for s, w in blocked if s["q"] > chosen["q"]]
+                waits = [(release_at(w, now), s, w) for s, w in higher]
+                waits = [(at, s, w) for at, s, w in waits if at is not None and
+                         (at - now) / 3600 <= p["patience_hours"] * math.log2(s["q"] / chosen["q"])]
+                if waits:
+                    at, preferred, w = min(waits, key=lambda v: (v[0], v[1]["agent"]))
+                    patience_wait = {"until": at, "reason": "patience",
+                                     "for": f"{w['account']} resets for {preferred['tier']} {preferred['agent']}"}
+                    good = False
+                    break
+                trial = candidate
+                selections.append(clean_seat(chosen, lines=1) if ladder == "implementers" else clean_seat(chosen))
+                if ladder == "implementers":
+                    families.add(seat_family(chosen["seat"]))
+                if chosen.get("account") and ":" in chosen["account"]:
+                    pool, login = chosen["account"].split(":", 1)
+                    logins[pool] = login
+            if not good:
+                break
+            if override_role:
+                role_selected[override_role] = selections
+            elif ladder == "implementers":
+                merged = {}
+                for s in selections:
+                    key = (s["agent"], s["seat"])
+                    if key not in merged:
+                        merged[key] = s
+                    else:
+                        merged[key]["lines"] += s["lines"]
+                selected[ladder] = list(merged.values())
+            elif selections:
+                selected[ladder] = selections[0]
+        if good:
+            room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
+            row.update(seats=selected, role_seats=role_selected, logins=logins, audit_level=level["level"],
+                       state="starting" if p["state"] == "queued" else "running",
+                       why=rule.get("why") or
+                       (f"strict keeps the cast as written; {p['class']} sets its bucket and patience"
+                        if p["care"] == "strict" else
+                        f"{p['class']} sets its bucket and patience; {p['care']} admits these tiers; expiring room goes first"))
+            q = problem["language"]["tiers"]["acceptable"]["q"]
+            row["break_even"] = f"waits at most {p['patience_hours'] * math.log2(1 / q):.2f} h for preferred over acceptable"
+            row["to_change_it"] = ["care careful → preferred seats only"] if p["care"] != "strict" else []
+            if removed:
+                row["why"] = "Dan's current lists remove the forbidden seat at the next boundary; " + row["why"]
+            if row["state"] == "starting":
+                advances = []
+                for wid, parts in cost_profile(p, row, problem["windows"], hours).items():
+                    w = next(w for w in problem["windows"] if w["id"] == wid)
+                    pace = (line_rate(w, now, problem["language"]["defaults"]["aim"]) or 0) * p["share"]
+                    if pace > 0:
+                        advances.append(sum(mu for mu, _ in parts) / pace)
+                row["pace_hours"] = -max(advances, default=0)
+                row["why"] += "; its first launch is an advance, debited by measured spend at the next look"
+            return row
+    wait = patience_wait or {"until": release_at(first_failure, now), "reason":
+                            "window_watch" if first_failure and not dated(first_failure) else
+                            "hard_cap" if first_failure and number(first_failure.get("used")) and
+                            number(first_failure.get("limit")) and
+                            first_failure["used"] >= first_failure["limit"] else "patience",
+                            "for": (f"{first_failure['id']} has room" if first_failure else
+                                    "an admitted seat has room inside its bucket")}
+    if removed:
+        empty_roles = [role for block in list(p["ladders"].values()) + list(p.get("role_overrides", {}).values())
+                       if not block.get("strict") and not block.get("seats") for role in block.get("roles", [])]
+        if empty_roles:
+            wait = {"until": None, "reason": "patience", "for": "Dan admits a seat for " + ", ".join(empty_roles)}
+        if not _permission_retry:
+            for lines in range(row["lines"] - 1, 0, -1):
+                less = copy.deepcopy(p)
+                less["rule"]["lines"] = lines
+                trial = copy.deepcopy(room)
+                smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True)
+                if smaller["state"] == "running" and smaller["lines"]:
+                    room.used, room.own, room.counts, room.logins = trial.used, trial.own, trial.counts, trial.logins
+                    return smaller
+        until_words = (datetime.fromtimestamp(wait["until"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+                       if number(wait.get("until")) else wait["for"])
+        row.update(state="waiting", lines=0, seats={}, role_seats={}, wait=wait,
+                   why=f"Dan's current lists forbid the previous seat; waits until {until_words} for {wait['for']}")
+    elif p["state"] == "running":
+        # Lack of forecast room, price or solver permission is not a fifth pauser.
+        row.update(lines=(p["rule"]["lines"] if p.get("hold_lines") is not None else
+                          min(p["rule"]["lines"], p["current"]["lines"])),
+                   seats=copy.deepcopy(p["current"]["seats"]),
+                   role_seats=copy.deepcopy(p["current"].get("role_seats") or {}),
+                   logins=copy.deepcopy(p["current"].get("logins") or {}),
+                   audit_level=p["current"]["audit_level"],
+                   why="its running allocation stands; a forecast or missing price never pauses it")
+        if p["rule"].get("why"):
+            row["why"] = p["rule"]["why"] + "; its cast stands"
+        row["seats"] = fit_line_counts(row["seats"], row["lines"])
+        reserve_current(room, p, row)
+    else:
+        until_words = (datetime.fromtimestamp(wait["until"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+                       if number(wait.get("until")) else wait["for"])
+        row.update(state="waiting", lines=0, wait=wait,
+                   why=f"{p['class']} patience and {p['care']} care: waits until {until_words} for {wait['for']}")
+    q = problem["language"]["tiers"]["acceptable"]["q"]
+    row["break_even"] = f"preferred versus acceptable breaks even at {p['patience_hours'] * math.log2(1 / q):.2f} h"
+    return row
+
+
+# @beacon[
+#   id=oc-allocator-loop@greedy_fill,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Fills by queue tier expiry speed and ladder order with native limits and family separation; explicit permission removals cannot re-admit an old seat while ordinary forecasts never pause work.,
+# ]
+def greedy_fill(problem):
+    room = FillRoom(problem)
+    rows, needs, started = [], [], set()
+    for p in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
+        before = copy.deepcopy(room)
+        row = fill_program(problem, p, room)
+        if row["state"] == "starting":
+            used = {w["account"] for w in problem["windows"] if (p["key"], w["id"]) in room.own}
+            used.update(f"{pool}:{login}" for pool, login in row["logins"].items())
+            if used & started:
+                row.update(state="waiting", lines=0, seats={}, why="one start per pool has already been offered this look")
+                room = before
+            else:
+                started.update(used)
+        rows.append(row)
+        for kind, blocks in (("ladder", p["ladders"]), ("role", p.get("role_overrides", {}))):
+            for name, block in blocks.items():
+                if not block.get("strict") and not block.get("seats") and block.get("roles"):
+                    needs.append(f"{p['words']}: Dan's lists leave no admitted seat for " +
+                                 (name if kind == "role" else ", ".join(block["roles"])))
+        if p["rule"].get("pause") == "cap":
+            needs.append(f"{p['words']}: {p['rule']['why']}")
+    # Extras only after all buckets have been offered and no queued program can use the pool.
+    raised = set()
+    for account in sorted({w["account"] for w in problem["windows"]}):
+        windows = [w for w in problem["windows"] if w["account"] == account and dated(w)]
+        if not windows or not all(number(landing(w, problem["now"])) and
+                                  landing(w, problem["now"]) < problem["language"]["defaults"]["unfilled"] * w["limit"]
+                                  for w in windows):
+            continue
+        usable_queue = False
+        for queued in problem["programs"]:
+            if queued["state"] != "queued" or queued.get("hold") or account not in program_accounts(queued, problem["windows"]):
+                continue
+            probe = copy.deepcopy(queued)
+            probe["rule"]["start_pools"] = [account]
+            preview = fill_program(problem, probe, copy.deepcopy(room))
+            if preview["state"] == "starting" or any(
+                    r["key"] == queued["key"] and r["state"] == "starting" for r in rows):
+                usable_queue = True
+                break
+        if usable_queue:
+            continue
+        for p in problem["programs"]:
+            if (p["state"] != "running" or p.get("hard") or p.get("hold_lines") is not None or
+                    p["key"] in raised or p["rule"].get("lines", 0) < p["current"]["lines"]):
+                continue
+            row = next(r for r in rows if r["key"] == p["key"])
+            if row["state"] != "running" or row["lines"] >= p["max_lines"]:
+                continue
+            if account not in program_accounts(p, problem["windows"]):
+                continue
+            more = copy.deepcopy(p)
+            more["rule"]["lines"] = row["lines"] + 1
+            trial = FillRoom(problem)
+            # Refill every other program, including its cap slots and login.
+            for other in rows:
+                if other["key"] != p["key"] and other["lines"]:
+                    other_program = next(item for item in problem["programs"] if item["key"] == other["key"])
+                    reserve_current(trial, other_program, other)
+            candidate = fill_program(problem, more, trial, extra={account})
+            before_cost = cost_profile(p, row, problem["windows"])
+            after_cost = cost_profile(p, candidate, problem["windows"])
+            uses_room = any(w["account"] == account and
+                            sum(mu for mu, _ in after_cost.get(w["id"], [])) >
+                            sum(mu for mu, _ in before_cost.get(w["id"], []))
+                            for w in problem["windows"])
+            if candidate["lines"] > row["lines"] and candidate["seats"] and uses_room:
+                candidate["why"] = "Extras: nothing queued can use the unfilled room; its bucket is a ceiling, not a reservation"
+                rows[rows.index(row)] = candidate
+                room = trial
+                raised.add(p["key"])
+                break
+        amount = sum(max(0, problem["language"]["defaults"]["aim"] * w["limit"] - (w["used"] or 0))
+                     for w in windows[:1])
+        needs.append(f"{account}: {amount:.4g} {windows[0]['unit']} of room would expire; nothing queued can use it")
+    waiting = [{"key": r["key"], **r["wait"]} for r in rows if r["wait"]]
+    dated_changes = [(r["wait"]["until"], r["words"], r["wait"]["for"]) for r in rows
+                     if r["wait"] and number(r["wait"].get("until"))]
+    resets = [(w["resets_at"], w["account"], f"{w['account']} resets") for w in problem["windows"]
+              if number(w.get("resets_at")) and w["resets_at"] > problem["now"]]
+    next_event = min(dated_changes + resets, default=None)
+    pools = []
+    for w in problem["windows"]:
+        if not dated(w):
+            continue
+        projected = landing(w, problem["now"])
+        pools.append({"account": w["account"], "used": w.get("used"), "lands": [projected, projected],
+                      "next_reset": w["resets_at"], "state": "free" if projected is not None and
+                      projected < problem["language"]["defaults"]["unfilled"] * w["limit"] else "on line",
+                      "binding": w["id"], "basis": w.get("basis"), "expiring": None})
+    return {"schema": "seat-allocation/2", "look": problem["now"], "mode": "dry_run", "decider": "greedy",
+            "inputs_sha256": digest(problem),
+            "headline": summary_headline(rows, needs),
+            "next_change": ({"at": next_event[0], "what": next_event[1], "why": next_event[2]}
+                            if next_event else None),
+            "pools": pools, "programs": rows, "waiting": waiting, "due_next": [],
+            "needs_you": needs, "options": [], "actions": [], "notes": []}
+
+
+def summary_headline(rows, needs):
+    running = sum(row["state"] in {"running", "starting"} for row in rows)
+    waiting = sum(row["state"] in {"waiting", "paused", "held", "halted"} for row in rows)
+    return f"{running} running, {waiting} waiting · " + (f"{len(needs)} needs you" if needs else "nothing needs you")
+
+
+# @beacon[
+#   id=oc-allocator-loop@compose_steer,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Composes the locked uppercase ALLOCATOR grammar by role with optional boundary fields; it never sends a message.,
+# ]
+def compose_steer(change):
+    """Canonical §6.8 change dictionary; parse_steer is its exact inverse.
+
+    Required keys: verb, words, program, why, look (UTC minute string).
+    Optional keys: lines, held_by_dan, seats (role expression -> agent rows),
+    audit_level, conductor, until. An omitted field means unchanged.
+    """
+    fields = ["🎛️ ALLOCATOR", change["verb"], f"{change['words']} {change['program']}"]
+    if "lines" in change:
+        fields.append(f"lines {change['lines']}" + (" held by Dan" if change.get("held_by_dan") else ""))
+    if "seats" in change:
+        blocks = []
+        for roles, rows in sorted(change["seats"].items()):
+            blocks.append(roles + " " + " then ".join(
+                row["agent"] + (f" ×{row['lines']}" if "lines" in row else "") for row in rows))
+        fields.append("seats: " + "; ".join(blocks))
+    if "audit_level" in change:
+        fields.append(f"audit {change['audit_level']} from the next wave")
+    if "conductor" in change:
+        fields.append(f"conductor {change['conductor']} at the next handoff")
+    if "until" in change:
+        fields.append("until " + change["until"])
+    return " · ".join([*fields, "why: " + change["why"], "look " + change["look"] + " UTC"])
+
+
+# @beacon[
+#   id=oc-allocator-loop@parse_steer,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Parses every locked steer verb and optional field back to the canonical change dictionary without acting on it.,
+# ]
+def parse_steer(line):
+    match = re.fullmatch(
+        r"🎛️ ALLOCATOR · (run|pause|halt|stop) · (.*?) (\[ap:[A-Z0-9]+\])"
+        r"(.*?) · why: (.*) · look (\d{4}-\d\d-\d\d \d\d:\d\d) UTC", line)
+    if not match:
+        raise ValueError("not a §6.8 allocator line")
+    verb, words, program, body, why, look = match.groups()
+    change = {"verb": verb, "words": words, "program": program, "why": why, "look": look}
+    for field in body.split(" · "):
+        if not field:
+            continue
+        if field.startswith("lines "):
+            parsed = re.fullmatch(r"lines (\d+)( held by Dan)?", field)
+            if not parsed:
+                raise ValueError("malformed lines field")
+            change["lines"] = int(parsed[1])
+            if parsed[2]:
+                change["held_by_dan"] = True
+        elif field.startswith("seats: "):
+            seats = {}
+            for block in field[7:].split("; "):
+                # Agent names are technical atoms; roles are normally spaced prose.
+                parsed = re.fullmatch(r"(.+?) ([^\s;,]+(?: ×\d+)?(?: then [^\s;,]+(?: ×\d+)?)*)", block)
+                if not parsed:
+                    raise ValueError("malformed seats field")
+                rows = []
+                for item in parsed[2].split(" then "):
+                    agent, _, count = item.partition(" ×")
+                    rows.append({"agent": agent, **({"lines": int(count)} if count else {})})
+                seats[parsed[1]] = rows
+            change["seats"] = seats
+        elif field.startswith("audit ") and field.endswith(" from the next wave"):
+            change["audit_level"] = field[6:-19]
+        elif field.startswith("conductor ") and field.endswith(" at the next handoff"):
+            change["conductor"] = field[10:-20]
+        elif field.startswith("until "):
+            change["until"] = field[6:]
+        else:
+            raise ValueError(f"unknown allocator field: {field}")
+    return change
+
+
+def _launch(arguments, text=None):
+    """One command seam: existing JSON reader or Stage 1's text runner.
+
+    Tests replace this one function. There is no alternate steer/launch sender.
+    """
+    if text is None:
+        return importlib.import_module("oc_allocator")._launch(arguments, 120)
+    actuation = importlib.import_module("allocator_actuation")
+    return actuation._invoke(arguments, text)
+
+
+def can_act(state, p):
+    return (state["mode"] == "acting" and not state.get("frozen") and
+            ("*" in state["acting_on"] or p["key"] in state["acting_on"] or p["words"] in state["acting_on"] or
+             p.get("program") in state["acting_on"] or
+             state.get("programs", {}).get(p["key"], {}).get("started_root") in state["acting_on"]))
+
+
+def allocation_fields(row):
+    return {k: copy.deepcopy(row.get(k)) for k in
+            ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")}
+
+
+def seat_value(row, p, hours):
+    """Six-hour accepted value, without speed or expiry trading a tier."""
+    factors = {}
+    for ladder, assigned in row.get("seats", {}).items():
+        assigned = assigned if isinstance(assigned, list) else [assigned]
+        block = p["ladders"].get(ladder, {})
+        total = 0
+        count = 0
+        for seat in assigned:
+            q = next((s["q"] for s in block.get("seats", []) if s["seat"] == seat.get("seat")), 1)
+            weight = seat.get("lines", 1)
+            total += q * weight
+            count += weight
+        value = total / count if count else 1
+        factors[ladder] = value if ladder == "implementers" else 1 - block.get("exposure", 1) * (1 - value)
+    audit_q = next((a["q"] for a in p["audit_levels"] if a["level"] == row.get("audit_level")), 1)
+    accepted = next((o.get("accepted_per_line_hour", 1) for o in p["options"]
+                     if o["audit_level"] == row.get("audit_level")), 1)
+    return hours * row.get("lines", 0) * accepted * audit_q * math.prod(factors.values())
+
+
+def seat_choices(value):
+    return {(ladder, seat["agent"], seat["seat"]) for ladder, selected in (value or {}).items()
+            for seat in (selected if isinstance(selected, list) else [selected])}
+
+
+def keep_stable(row, p, cfg, now):
+    current = p["current"]
+    if forbidden_assignments(p, current):
+        return row
+    changed = (bool(seat_choices(row["seats"]) - seat_choices(current.get("seats"))) or
+               bool(seat_choices(row.get("role_seats")) - seat_choices(current.get("role_seats"))))
+    forced = row["state"] == "paused" or p["rule"].get("hard") or p["rule"].get("watch")
+    if changed and current.get("seats") and row["state"] == "running":
+        since = current.get("since")
+        stand = number(since) and now - since < cfg["seat_stand_hours"] * 3600
+        gain = seat_value(row, p, cfg["seat_stand_hours"]) - (
+            0 if forced else seat_value(current, p, cfg["seat_stand_hours"]))
+        if (stand and not forced) or gain <= cfg["kappa_line_hours"]:
+            row["lines"] = min(row["lines"], current["lines"])
+            row.update(seats=copy.deepcopy(current["seats"]), audit_level=current["audit_level"])
+            row["seats"] = fit_line_counts(row["seats"], row["lines"])
+            row["role_seats"] = copy.deepcopy(current.get("role_seats") or {})
+            row["why"] += "; its seat choice stands until the six-hour stand and payback test allow a change"
+    return row
+
+
+def change_for(row, p, now):
+    """Expand ladders to their page-defined roles; strict fields are absent."""
+    before = p["current"]
+    change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
+              "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
+    permission_wait = row["state"] == "waiting" and bool(forbidden_assignments(p, before))
+    if row["state"] in {"starting", "held", "halted", "not_on_queue"} or (
+            row["state"] == "waiting" and not permission_wait):
+        return None
+    if row["state"] == "paused" or permission_wait:
+        change["verb"] = "pause"
+        wait = row["wait"]
+        change["until"] = (datetime.fromtimestamp(wait["until"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                           if number(wait.get("until")) else wait["for"])
+        return change
+    if row["lines"] != before.get("lines") or p.get("wait"):
+        change["lines"] = row["lines"]
+        if p.get("hold_lines") is not None:
+            change["held_by_dan"] = True
+    seats = {}
+    for ladder, chosen in row["seats"].items():
+        block = p["ladders"].get(ladder, {})
+        if block.get("strict") or chosen == before.get("seats", {}).get(ladder):
+            continue
+        roles = [role for role in block.get("roles", []) if role not in row.get("role_seats", {})]
+        if not roles:
+            continue
+        chosen = chosen if isinstance(chosen, list) else [chosen]
+        conductor = any(str(r).casefold() == "conductor" for r in roles)
+        if conductor:
+            change["conductor"] = chosen[0]["agent"]
+        else:
+            seats[", ".join(roles)] = [{k: s[k] for k in ("agent", "lines") if k in s} for s in chosen]
+    if seats:
+        change["seats"] = seats
+    for role, chosen in row.get("role_seats", {}).items():
+        block = p.get("role_overrides", {}).get(role, {})
+        if block.get("strict") or chosen == before.get("role_seats", {}).get(role):
+            continue
+        if str(role).casefold() == "conductor":
+            change["conductor"] = chosen[0]["agent"]
+        else:
+            change.setdefault("seats", {})[role] = [{k: s[k] for k in ("agent", "lines") if k in s} for s in chosen]
+    if row["audit_level"] != before.get("audit_level") and p["care"] != "strict" and not p.get("audit_strict"):
+        change["audit_level"] = row["audit_level"]
+    return change if set(change) - {"verb", "program", "words", "why", "look"} else None
+
+
+def delivered_fields(row, p):
+    """A pricing choice in a strict block is not a delivered seat change."""
+    after, current = allocation_fields(row), p["current"]
+    for ladder, block in p["ladders"].items():
+        if block.get("strict"):
+            if ladder in current["seats"]:
+                after["seats"][ladder] = copy.deepcopy(current["seats"][ladder])
+            else:
+                after["seats"].pop(ladder, None)
+    after["seats"] = fit_line_counts(after["seats"], after["lines"])
+    for role, block in p.get("role_overrides", {}).items():
+        if block.get("strict"):
+            if role in current.get("role_seats", {}):
+                after["role_seats"][role] = copy.deepcopy(current["role_seats"][role])
+            else:
+                after["role_seats"].pop(role, None)
+    if p["care"] == "strict" or p.get("audit_strict"):
+        after["audit_level"] = current.get("audit_level")
+    return after
+
+
+def semantic_action(kind, key, after, arguments):
+    return digest({"kind": kind, "key": key, "after": after, "arguments": arguments})
+
+
+def attempted_actions(directory):
+    """Replay only the local write-ahead record, never the external command."""
+    actions = []
+    for path in sorted((Path(directory) / "looks").glob("*.json")):
+        if path.name.endswith(".problem.json"):
+            continue
+        record = read_json(path, {})
+        for action in record.get("actions", []):
+            if action.get("attempted"):
+                actions.append(action)
+    return actions
+
+
+def started_root(action):
+    if action.get("result", {}).get("exit_code") != 0:
+        return None
+    if action.get("program"):
+        return action["program"]
+    root = re.search(r"(?m)^\s*(?:✅ root AP-ID:|root)\s*(\[ap:[A-Z0-9]+\])",
+                     action.get("result", {}).get("stdout", ""))
+    return root[1] if root else None
+
+
+# @beacon[
+#   id=oc-allocator-loop@reconcile_actions,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Recovers intentions roots undo history and stability baselines from the write-ahead journal without executing or resending any command.,
+# ]
+def reconcile_actions(state, actions):
+    for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
+        p = state["programs"].setdefault(action["key"], {})
+        if action["kind"] == "steer" and action["at"] >= p.get("last_steer_at", 0):
+            if p.get("lines") != action["after"].get("lines"):
+                p["credit_at_last_change"] = copy.deepcopy(action.get("credit_at_change", p.get("credit_hours", {})))
+            if (seat_choices(action["after"].get("seats")) - seat_choices(p.get("seats")) or
+                    seat_choices(action["after"].get("role_seats")) - seat_choices(p.get("role_seats"))):
+                p["since"] = action["at"]
+            if action.get("before") is not None:
+                p["previous_allocation"] = copy.deepcopy(action["before"])
+            p.update(copy.deepcopy(action["after"]))
+            p["last_steer_at"] = action["at"]
+            p["wait"] = copy.deepcopy(action.get("wait"))
+            p["last_action_id"] = action["id"]
+        if action["kind"] == "start" and action.get("real_attempt"):
+            p["start_attempted"] = True
+            root = action.get("started_root") or started_root(action)
+            if root:
+                p["started_root"] = root
+
+
+# @beacon[
+#   id=oc-allocator-loop@record_action,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Durably records one intent before the sole launcher call and preserves its exact result and steer receipt afterward; it never retries.,
+# ]
+def record_action(record, path, action, *, execute):
+    """Persist intent before the only possible send; persist the result after."""
+    record["actions"].append(action)
+    atomic_json(path, record)
+    if not execute:
+        return action
+    try:
+        result = _launch(action["arguments"], action.get("text", ""))
+    except Exception as exc:
+        result = {"exit_code": None, "stdout": "", "stderr": "", "error": str(exc)}
+    action["result"] = result
+    if action["kind"] == "steer":
+        try:
+            action["receipt"] = importlib.import_module("allocator_actuation")._steer_receipt(result, True)
+        except (ImportError, KeyError):
+            action["receipt"] = {"delivery_state": "unknown", "error": "receipt unavailable; never resend"}
+    atomic_json(path, record)
+    return action
+
+
+def plain_paragraph(allocation, actions, state):
+    steers = [a for a in actions if a["kind"] == "steer"]
+    starts = [a for a in actions if a["kind"] == "start" and not a.get("dry_run")]
+    dry = state["mode"] == "dry_run" or state.get("frozen")
+    lead = "This is a dry run: nothing was sent or launched." if dry else (
+        "Only the programs you named may act; every other proposal stays a dry run.")
+    plans = [f"{a['words']}: {a.get('why', 'its queue turn fits the room')}" for a in steers + starts]
+    return lead + (" I would change " + "; ".join(plans) + "." if dry and plans else
+                   " The proposed changes are " + "; ".join(plans) + "." if plans else
+                   " I would keep the current work as it is; no new change fits this look.")
+
+
+def fallback_render(allocation, state, programs):
+    """One thin landing surface, replaced by G4.render as soon as it exists."""
+    mode = ("frozen" if state.get("frozen") else "dry run" if state["mode"] == "dry_run" else
+            "acting on all" if "*" in state["acting_on"] else "acting on " + ", ".join(state["acting_on"]))
+    lines = [f"ALLOCATOR · {allocation['headline']} · {mode}"]
+    if allocation["next_change"]:
+        event = allocation["next_change"]
+        at = datetime.fromtimestamp(event["at"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+        lines.append(f"Next change: {at} · {event['what']} · {event['why']}")
+    for row in allocation["programs"]:
+        seats = "as written" if row["care"] == "strict" else "; ".join(
+                          f"{ladder}: " + ", ".join(s["agent"] + (f" ×{s['lines']}" if "lines" in s else "")
+                                                  for s in (chosen if isinstance(chosen, list) else [chosen]))
+                          for ladder, chosen in sorted(row["seats"].items())) or "as written"
+        lines += [f"{row['words']} · {row['class']} · {row['care']} · {row['state']} · lines {row['lines']} · {seats}",
+                  f"  why: {row['why']}"]
+    for action in allocation["actions"]:
+        lines.append(("Would send: " if not action.get("attempted") else "Sent once: ") + action["text"]
+                     if action["kind"] == "steer" else
+                     ("Would start: " if not action.get("real_attempt") else "Start attempted once: ") +
+                     " ".join(action["arguments"]))
+    lines += ["Needs you: " + item for item in allocation["needs_you"]]
+    lines += ["Note: " + str(item) for item in allocation["notes"]]
+    return "\n".join(lines) + "\n"
+
+
+def decide(problem, last):
+    try:
+        module = importlib.import_module("oc_allocator_plan")
+    except ModuleNotFoundError as exc:
+        if exc.name != "oc_allocator_plan":
+            raise
+        answer = {"status": "no_solver"}
+    else:
+        answer = module.solve(problem, time_limit=problem["language"]["defaults"]["solve_seconds"])
+    if answer.get("schema") == "seat-allocation/2":
+        return answer
+    allocation = greedy_fill(problem)
+    old = {r["key"]: r for r in (last or {}).get("programs", [])}
+    covered = False
+    for index, row in enumerate(allocation["programs"]):
+        p = next(p for p in problem["programs"] if p["key"] == row["key"])
+        if (row["key"] in old and old[row["key"]].get("state") in {"running", "starting"} and
+                bool(old[row["key"]].get("seats") or old[row["key"]].get("role_seats")) and
+                not p["rule"].get("pause") and p["state"] != "queued" and
+                not forbidden_assignments(p, old[row["key"]]) and not forbidden_assignments(p, p["current"])):
+            # Rules still change lines; solver absence does not replace seats.
+            previous = old[row["key"]]
+            row["seats"] = copy.deepcopy(previous["seats"])
+            row["role_seats"] = copy.deepcopy(previous.get("role_seats") or {})
+            row["logins"] = copy.deepcopy(previous.get("logins") or {})
+            row["audit_level"] = previous["audit_level"]
+            covered = True
+    if covered:
+        allocation["decider"] = "last"
+    allocation["notes"].append(f"solver: {answer.get('status', 'no_solver')}; the last allocation and greedy fill carry on")
+    return allocation
+
+
+def observed_seat(row):
+    model = row.get("model")
+    if isinstance(model, dict):
+        name = model.get("id")
+        level = model.get("variant") or "default"
+    elif isinstance(model, str):
+        name, _, level = model.partition("#")
+        name, level = name.rsplit("/", 1)[-1], level or "default"
+    else:
+        return None
+    if not name or not row.get("agent"):
+        return None
+    return {"agent": row["agent"], "seat": f"{name}@{level}"}
+
+
+# @beacon[
+#   id=oc-allocator-loop@observe,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Seeds current seats and account facts from the running envelope while consuming the landed line counter; pending intentions and known pauses or halts are preserved.,
+# ]
+def observe(programs, running, state, counts=None):
+    rows = running.get("sessions", [])
+    counts = counts or {}
+    for p in programs["programs"]:
+        saved = state["programs"].setdefault(p["key"], {})
+        mine = [r for r in rows if r.get("program") in {p["key"], p.get("program"), saved.get("started_root")}
+                and r.get("program")]
+        if counts.get(p["key"], {}).get("lines") is not None:
+            observed = counts[p["key"]]["lines"]
+        else:
+            roles = {str(r).replace("-", " ").replace("_", " ").casefold()
+                     for r in p["ladders"].get("implementers", {}).get("roles", [])}
+            observed = sum(str(r.get("seat_role") or r.get("role") or "").replace("-", " ").replace(
+                "_", " ").casefold() in roles for r in mine)
+        saved["observed_lines"] = observed
+        if mine:
+            windows_accounts = {r.get("pool") for r in mine if r.get("pool")}
+            saved["running_accounts"] = sorted(windows_accounts)
+            for account in windows_accounts:
+                if ":" in account:
+                    pool, login = account.split(":", 1)
+                    saved.setdefault("logins", {})[pool] = login
+        if "lines" not in saved:
+            saved["lines"] = observed
+        if "state" not in saved or saved["state"] not in {"halted", "paused"}:
+            saved["state"] = "running" if mine or saved.get("started_root") or saved.get("state") == "running" else "queued"
+        if p.get("hold") and not mine:
+            saved["state"] = "held"
+        saved.setdefault("seats", {})
+        saved.setdefault("role_seats", {})
+        if not saved["seats"]:
+            norm = lambda value: str(value).replace("-", " ").replace("_", " ").casefold()
+            for ladder, block in p["ladders"].items():
+                candidates = [r for r in mine if norm(r.get("seat_role") or r.get("role")) in
+                              {norm(role) for role in block.get("roles", [])}]
+                chosen = [seat for r in sorted(candidates, key=lambda r: r["sid"])
+                          if (seat := observed_seat(r))]
+                if not chosen:
+                    continue
+                if ladder == "implementers":
+                    groups = {}
+                    for seat in chosen:
+                        key = seat["seat"], seat["agent"]
+                        groups.setdefault(key, {**seat, "lines": 0})["lines"] += 1
+                    saved["seats"][ladder] = list(groups.values())
+                else:
+                    saved["seats"][ladder] = chosen[0]
+            for role, block in p.get("role_overrides", {}).items():
+                chosen = [seat for r in mine if norm(r.get("seat_role") or r.get("role")) == norm(role)
+                          and (seat := observed_seat(r))]
+                if chosen:
+                    saved["role_seats"][role] = [{**seat, **({"lines": 1} if block["ladder"] == "implementers" else {})}
+                                                 for seat in chosen]
+        saved.setdefault("audit_level", p.get("audit_level_fixed"))
+        saved.setdefault("since", running.get("asOf", 0) / 1000)
+
+
+def latest_record(directory, state):
+    return read_json(Path(directory) / state["last_allocation"], {}) if state.get("last_allocation") else {}
+
+
+# @beacon[
+#   id=oc-allocator-loop@perform_look,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The locked look transaction records exact inputs and proposed actions before the sole sender then renders once and atomically writes state last; crash recovery never resends.,
+# ]
+def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
+    """Locked caller owns the transaction. crash is a test-only fault hook."""
+    state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
+    for p in programs["programs"]:
+        if not p.get("program"):
+            old_key = p["key"]
+            p["key"] = "queue:" + digest({"words": p["words"], "start": p.get("start")})
+            for name in ("programs", "spend"):
+                if old_key in prices.get(name, {}):
+                    prices[name][p["key"]] = prices[name].pop(old_key)
+    history = attempted_actions(directory)
+    reconcile_actions(state, history)
+    observe(programs, running, state, counts)
+    initial = build_problem(windows, programs, prices, state, now)
+    spend = prices.get("spend", {p["key"]: p["measured_spend"] for p in initial["programs"]})
+    update_credits(initial, state, spend, since=state.get("last_look_at", now))
+    for key, amounts in spend.items():
+        saved = state["programs"].setdefault(key, {})
+        for wid, value in amounts.items():
+            value = value.get("value", 0) if isinstance(value, dict) else value
+            if number(value):
+                saved.setdefault("cap_spend", {})[wid] = saved.setdefault("cap_spend", {}).get(wid, 0) + value
+    problem = build_problem(windows, programs, prices, state, now)
+    apply_rules(problem, state)
+    last = latest_record(directory, state)
+    allocation = decide(problem, last.get("allocation"))
+    allocation["mode"] = "frozen" if state.get("frozen") else state["mode"]
+    allocation["notes"].extend(prices.get("notes", []))
+    allocation["notes"].extend(f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", []))
+    allocation["notes"].extend(f"Unresolved seat: {entry.get('entry')} in {entry.get('where')}"
+                                for entry in programs.get("unresolved", []))
+    if programs.get("statements_read_at") is not None:
+        age = max(0, now - programs["statements_read_at"])
+        allocation["notes"].append(f"statements age: {age / 60:.1f} min")
+        if age > 3600:
+            allocation["needs_you"].append(f"statements are {age / 3600:.2f} h old; last good statements still stand")
+    context = copy.deepcopy(prices.get("context") or {
+        "now": now, "windows": problem["windows"], "rates": prices.get("rates", {}),
+        "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
+                        for r in prices.get("multipliers", {}).get("rows", [])},
+        "seed": problem["seed"], "runs": 200, "horizon_hours": problem["horizon_hours"]})
+    context["programs"] = copy.deepcopy(problem["programs"])
+    context["windows"] = copy.deepcopy(problem["windows"])
+    record = {"look": now, "allocation": allocation, "actions": [], "paragraph": "",
+              "problem": problem, "context": context, "evaluator_context": context, "programs": programs,
+              "statements": copy.deepcopy(prices.get("statements")),
+              "inputs": prices.get("input_basis", {})}
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
+    relative = Path("looks") / (stamp + ".json")
+    path = Path(directory) / relative
+    suffix = 0
+    while path.exists():
+        suffix += 1
+        relative = Path("looks") / (stamp + f"-{suffix}.json")
+        path = Path(directory) / relative
+    atomic_json(path.with_suffix(".problem.json"), problem)
+    cfg = problem["language"]["defaults"]
+    previous_ids = {}
+    for a in sorted(history, key=lambda a: (a["at"], a["id"])):
+        previous_ids[a["key"]] = a["id"]
+    for row in allocation["programs"]:
+        p = next(p for p in problem["programs"] if p["key"] == row["key"])
+        keep_stable(row, p, cfg, now)
+        saved = state["programs"][p["key"]]
+        if row["state"] == "starting" and p.get("start"):
+            arguments = list(p["start"])
+            after = allocation_fields(row)
+            ident = semantic_action("start", p["key"], after, arguments)
+            if saved.get("start_attempted") or ident == previous_ids.get(p["key"]):
+                row.update(state="waiting", lines=0, seats={}, role_seats={})
+                row["why"] += "; a previous start was attempted; it is never resent"
+                allocation["needs_you"].append(
+                    f"{p['words']}: inspect the previous start receipt; the allocator will not resend it")
+                continue
+            action = {"id": ident + ":dry", "kind": "start", "key": p["key"], "words": p["words"],
+                      "program": p.get("program"),
+                      "at": now, "arguments": arguments + ([] if "--dry-run" in arguments else ["--dry-run"]),
+                      "text": "", "after": after, "attempted": False, "dry_run": True}
+            record_action(record, path, action, execute=True)
+            result = action.get("result", {})
+            if result.get("exit_code") != 0:
+                allocation["needs_you"].append(f"{p['words']}: start dry run refused: " +
+                                               (result.get("stderr") or result.get("stdout") or
+                                                result.get("error") or "unknown result").strip())
+                row["state"] = "waiting"
+                continue
+            real = {**action, "id": ident, "arguments": arguments, "dry_run": False,
+                    "attempted": can_act(state, p), "real_attempt": can_act(state, p)}
+            real.pop("result", None)
+            record_action(record, path, real, execute=real["attempted"])
+            if real["attempted"]:
+                saved["start_attempted"] = True
+                if real.get("result", {}).get("exit_code") == 0:
+                    saved["started_root"] = started_root(real)
+                    real["started_root"] = saved["started_root"]
+                    if not saved["started_root"]:
+                        allocation["needs_you"].append(
+                            f"{p['words']}: the start succeeded but its new root was not printed in a known receipt")
+                else:
+                    row.update(state="waiting", lines=0, seats={}, role_seats={})
+                    allocation["needs_you"].append(f"{p['words']}: start refused or unconfirmed; never resent: " +
+                                                   str(real.get("result")))
+                if crash:
+                    crash("after_action")
+            continue
+        change = change_for(row, p, now)
+        if change is None:
+            continue
+        row["steer"] = compose_steer(change)
+        exceptional = (change["verb"] == "pause" or p["rule"].get("hard") or p["rule"].get("watch") or
+                       bool(forbidden_assignments(p, p["current"])))
+        last_at = saved.get("last_steer_at")
+        if not exceptional and number(last_at) and now - last_at < cfg["dwell_minutes"] * 60:
+            row["changes"].append({"what": "the dwell holds this line", "applies_at": "next launch"})
+            continue
+        after = delivered_fields(row, p)
+        args = ["steer", change["program"], "--writes", "--file", "-", "--record"]
+        ident = semantic_action("steer", p["key"], {"allocation": after, "verb": change["verb"]}, args)
+        if ident == previous_ids.get(p["key"]):
+            row["changes"].append({"what": "sent, not yet confirmed; never resent", "applies_at": "next launch"})
+            continue
+        action = {"id": ident, "kind": "steer", "key": p["key"], "words": p["words"],
+                  "at": now, "arguments": args, "text": row["steer"], "why": row["why"], "after": after,
+                  "before": allocation_fields(p["current"]),
+                  "credit_at_change": copy.deepcopy(saved.get("credit_hours", {})),
+                  "wait": ({**row["wait"], "account": p["rule"].get("account")} if row["wait"] else None),
+                  "attempted": can_act(state, p)}
+        record_action(record, path, action, execute=action["attempted"])
+        if action["attempted"]:
+            saved["previous_allocation"] = allocation_fields(p["current"])
+            if saved.get("lines") != row["lines"]:
+                saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
+            if (seat_choices(after.get("seats")) - seat_choices(saved.get("seats")) or
+                    seat_choices(after.get("role_seats")) - seat_choices(saved.get("role_seats"))):
+                saved["since"] = now
+            saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
+            if saved.get("pinned_until") and saved["pinned_until"] > now and (
+                    p["rule"].get("hard") or p["rule"].get("watch")):
+                saved["pinned_allocation"] = copy.deepcopy(after)
+            saved["state"] = "paused" if row["state"] in {"paused", "waiting"} else row["state"]
+            if crash:
+                crash("after_action")
+    for p in problem["programs"]:
+        row = next(r for r in allocation["programs"] if r["key"] == p["key"])
+        saved = state["programs"][p["key"]]
+        saved["extras_rates"] = {}
+        if (row["why"].startswith("Extras:") and can_act(state, p) and
+                saved.get("lines") == row["lines"] and saved.get("seats") == row["seats"]):
+            for wid, parts in cost_profile(p, row, problem["windows"]).items():
+                w = next(w for w in problem["windows"] if w["id"] == wid)
+                rate = line_rate(w, now, cfg["aim"])
+                if rate is not None:
+                    saved["extras_rates"][wid] = max(0, sum(mu for mu, _ in parts) - p["share"] * max(0, rate))
+    # Running programs not on the queue are observed, never steered.
+    queued = {state["programs"].get(p["key"], {}).get("started_root") or p.get("program") or p["key"]
+              for p in programs["programs"]}
+    for key in sorted({r.get("program") for r in running.get("sessions", []) if r.get("program")} - queued):
+        stray = {"key": key, "words": key, "class": "ordinary", "care": "strict",
+                 "current": {"lines": 0}, "rule": {"lines": 0}}
+        row = row_template(stray)
+        row.update(state="not_on_queue", why="not on Dan's queue; counted in the meters and left alone")
+        row["lines"] = (counts or {}).get(key, {}).get("lines") or 0
+        allocation["programs"].append(row)
+    allocation["actions"] = copy.deepcopy(record["actions"])
+    pending = {}
+    for action in sorted(history + record["actions"], key=lambda a: (a["at"], a["id"])):
+        if action.get("attempted") and action["kind"] == "steer":
+            pending[action["key"]] = action
+    allocation["due_next"] = [{"key": a["key"], "change": a["text"] + " · sent, not yet confirmed at its boundary",
+                               "at": "next launch", "sent": a["at"]}
+                              for a in pending.values()]
+    allocation["headline"] = summary_headline(allocation["programs"], allocation["needs_you"])
+    record["paragraph"] = plain_paragraph(allocation, record["actions"], state)
+    allocation["dry_run_paragraph"] = record["paragraph"]
+    used_cockpit = True
+    try:
+        renderer = importlib.import_module("oc_allocator_cockpit").render
+    except ModuleNotFoundError as exc:
+        if exc.name != "oc_allocator_cockpit":
+            raise
+        renderer = fallback_render
+        used_cockpit = False
+    cockpit = renderer(allocation, state, programs)
+    if not used_cockpit and (state["mode"] == "dry_run" or state.get("frozen")):
+        cockpit = cockpit.rstrip() + "\n\n" + record["paragraph"] + "\n"
+    (Path(directory) / "cockpit.txt").write_text(cockpit, encoding="utf-8")
+    state.update(last_allocation=str(relative), last_look_at=now)
+    atomic_json(path, record)
+    if crash:
+        crash("before_state")
+    atomic_json(Path(directory) / "state.json", state)
+    return record, state, cockpit
+
+
+# @beacon[
+#   id=oc-allocator-loop@read_telemetry,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads Stage 1 reports and already-priced calls since the last look using B's long-window fit on one read-only ledger snapshot; no second query or pricing implementation.,
+# ]
+def read_telemetry(programs, since, now):
+    """Only Stage 1 functions query and price the read-only ledger.
+
+    [ap:MSRRLF] permits B's private priced-cell seam until it gains a public
+    function: short-interval calls use the usable long-window quota fit.
+    """
+    import sqlite3
+    from contextlib import closing
+    telemetry = importlib.import_module("allocator_telemetry")
+    with closing(sqlite3.connect(Path(os.environ.get("OC_USAGE_DB", str(telemetry.DEFAULT_DB))).expanduser(
+            ).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        fits = telemetry._pool_fits(telemetry.quota_fits(db, now - 14 * 86400, now))
+        cells = telemetry._priced(telemetry._rows(db, since, now), fits)
+        return {"rates": telemetry.seat_rates(db, now - 14 * 86400, now),
+                "speed": telemetry.seat_speed(db, now - 14 * 86400, now),
+                "multipliers": telemetry.program_multipliers(db, now - 14 * 86400, now),
+                "priced_cells": cells,
+                "reserve": telemetry.daily_reserve(db, now - 7 * 86400, now)}
+
+
+def read_statements(directory):
+    try:
+        return _launch(["allocator_statements", "read"])
+    except Exception as exc:
+        previous = read_json(Path(directory) / "statements.json")
+        if previous is None:
+            raise ValueError(f"no statements reader or last good statements: {exc}") from exc
+        return previous
+
+
+def read_live(args, state):
+    now = args.now if args.now is not None else time.time()
+    statements = read_json(args.statements) if args.statements else None
+    if args.programs:
+        programs = read_json(args.programs)
+    else:
+        statements = statements or read_statements(state_dir())
+        programs = importlib.import_module("oc_allocator_compile").compile_programs(
+            statements, {}, str(ROOT / "agents" / "agent"))
+    programs.setdefault("seat_caps", copy.deepcopy(importlib.import_module("oc_allocator").STANDING_SEAT_CAPS))
+    if args.prices:
+        prices = read_json(args.prices)
+    else:
+        import sqlite3
+        try:
+            prices = read_telemetry(programs, state.get("last_look_at", now), now)
+        except (sqlite3.Error, OSError) as exc:
+            prices = {"notes": [f"telemetry unreadable: {exc}; rates stay unmeasured and nothing pauses for it"]}
+    try:
+        running = read_json(args.running) if args.running else _launch(
+            ["view", "--running", "--json", "--no-workflowy"])
+    except Exception as exc:
+        running = {"sessions": [], "notes": [f"running observation unreadable: {exc}"]}
+        prices.setdefault("notes", []).extend(running["notes"])
+    queue_roots = {p.get("program") for p in programs["programs"] if p.get("program")}
+    queue_roots.update(p.get("started_root") for p in state.get("programs", {}).values() if p.get("started_root"))
+    occupied = {}
+    for row in running.get("sessions", []):
+        if row.get("program") in queue_roots:
+            continue
+        pool = str(row.get("pool") or "").split(":", 1)[0]
+        if pool in programs["seat_caps"]:
+            occupied[pool] = occupied.get(pool, 0) + 1
+    prices["occupied_seats"] = occupied
+    prices["running"] = running
+    prices["remaining_hours"] = importlib.import_module("oc_allocator").DEFAULT_REMAINING_HOURS
+    if args.windows:
+        windows = read_json(args.windows)
+    else:
+        usage = read_json(args.usage) if args.usage else _launch(["usage", "--json"])
+        windows_module = importlib.import_module("allocator_windows")
+        allocator = importlib.import_module("oc_allocator")
+        weights = {}
+        for day in prices.get("reserve", {}).get("rows", []):
+            for row in day.get("accounts", []):
+                amount = row["pool_units"].get("value")
+                if number(amount):
+                    weights[row["pool"]] = weights.get(row["pool"], 0) + amount
+        cash = {}
+        # Today's cash includes all seats, not just programs.
+        if not args.prices:
+            try:
+                ledger = _launch(["usage_db", "query", "SELECT billing_account, SUM(source_cost_usd) AS spend "
+                                 "FROM calls WHERE provider='openrouter' AND timestamp >= "
+                                 + str(int(now // 86400) * 86400) + " GROUP BY billing_account", "--json"])
+                cash = {a["id"]: 0 for a in usage.get("subscriptions", {}).get("accounts", [])
+                        if a.get("provider") == "openrouter"}
+                for row in ledger if isinstance(ledger, list) else ledger.get("rows", []):
+                    cash["openrouter:" + (row.get("billing_account") or "main")] = row["spend"]
+            except Exception as exc:
+                prices.setdefault("notes", []).append(f"cash spend is unmeasured: {exc}")
+        provider_data = copy.deepcopy(importlib.import_module("allocator_providers").load_provider_data())
+        for key in ("claude_reserve_points_a_day", "openrouter_dollars_a_day"):
+            if key in programs.get("pools", {}):
+                provider_data["defaults"][key] = programs["pools"][key]
+        windows = windows_module.build_windows(
+            usage, now=now, ledger_settings=allocator._ledger_settings(), provider_data=provider_data,
+            reserve_weights=weights, reserve_account=running.get("claude_default_for_new_work"), cash_spend=cash)
+    counts = {}
+    if not args.running:
+        try:
+            actuation = importlib.import_module("allocator_actuation")
+        except ModuleNotFoundError:
+            pass
+        else:
+            roots = {p["key"]: p["program"] for p in programs["programs"] if p.get("program")}
+            roots.update({r["program"]: r["program"] for r in running.get("sessions", []) if r.get("program")})
+            for key, root in sorted(roots.items()):
+                counts[key] = actuation.count_lines(root)
+    if not args.prices:
+        try:
+            evaluator = importlib.import_module("oc_allocator_price")
+        except ModuleNotFoundError:
+            prices.setdefault("notes", []).append("the evaluator is not built yet; audit option ratios are not measured")
+        else:
+            preview = build_problem(windows, programs, prices, state, now)
+            context = {"now": now, "windows": preview["windows"], "rates": prices.get("rates", {}),
+                       "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
+                                       for r in prices.get("multipliers", {}).get("rows", [])},
+                       "seed": 1, "runs": 200, "horizon_hours": 168}
+            prices["context"] = context
+            for p in programs["programs"]:
+                inputs = evaluator.option_ratios(p, context)
+                prices.setdefault("programs", {}).setdefault(p["key"], {}).update(
+                    {k: inputs[k] for k in ("options", "prices", "speed")})
+                prices.setdefault("notes", []).extend(inputs.get("fallbacks", []))
+    prices["input_basis"] = {
+        "windows": str(args.windows) if args.windows else "live Stage 1 windows",
+        "programs": str(args.programs) if args.programs else "live statements compiled by G2",
+        "prices": str(args.prices) if args.prices else "live Stage 1 telemetry",
+        "running": str(args.running) if args.running else "live running envelope",
+    }
+    prices["statements"] = copy.deepcopy(statements)
+    return windows, programs, prices, running, counts, now
+
+
+# @beacon[
+#   id=oc-allocator-loop@main_run,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Runs one locked look from live readers or explicitly labelled fixture files; journals actions before submission and writes state last with dry run at install.,
+# ]
+def main_run(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator run", description="One look in the current mode.")
+    for name in ("windows", "programs", "prices", "usage", "running", "statements"):
+        parser.add_argument("--" + name, help=f"read {name} from this labelled input file")
+    parser.add_argument("--now", type=float, help="look time in epoch seconds, for a reproducible fixture")
+    args = parser.parse_args(argv)
+    directory = state_dir()
+    try:
+        with LookLock(directory):
+            state = read_json(directory / "state.json", initial_state())
+            windows, programs, prices, running, counts, now = read_live(args, state)
+            if not any(number(w.get("used")) and number(w.get("limit", w.get("size"))) for w in windows):
+                print("run: no meter readable at all", file=sys.stderr)
+                return 2
+            _record, _state, cockpit = perform_look(windows, programs, prices, running, state, directory,
+                                                   now, counts=counts)
+            print(cockpit, end="")
+            return 0
+    except BlockingIOError:
+        print("run: another look holds the lock")
+        return 3
+    except (ImportError, ValueError, OSError) as exc:
+        print(f"run: {exc}", file=sys.stderr)
+        return 2
+
+
+# @beacon[
+#   id=oc-allocator-loop@timer,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Installs removes or reports the one systemd user timer for a look every fifteen minutes; it never changes acting mode.,
+# ]
+def timer(action):
+    unit = "opencode-allocator"
+    def systemctl(*args):
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
+    if action == "install":
+        UNIT_DIR.mkdir(parents=True, exist_ok=True)
+        (UNIT_DIR / f"{unit}.service").write_text(
+            "[Unit]\nDescription=The seat allocator's look\n\n[Service]\nType=oneshot\n"
+            f"ExecStart=/bin/bash \"{LAUNCHER}\" allocator run\nTimeoutStartSec=0\n", encoding="utf-8")
+        (UNIT_DIR / f"{unit}.timer").write_text(
+            "[Unit]\nDescription=The seat allocator every fifteen minutes\n\n[Timer]\n"
+            "OnCalendar=*-*-* *:00,15,30,45:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n",
+            encoding="utf-8")
+        for command in (["daemon-reload"], ["enable", "--now", f"{unit}.timer"]):
+            result = systemctl(*command)
+            if result.returncode:
+                print((result.stderr or result.stdout).strip())
+                return result.returncode
+        print("installed the allocator timer; its mode is unchanged")
+    elif action == "remove":
+        result = systemctl("disable", "--now", f"{unit}.timer")
+        for suffix in ("service", "timer"):
+            (UNIT_DIR / f"{unit}.{suffix}").unlink(missing_ok=True)
+        systemctl("daemon-reload")
+        print("removed the allocator timer; its state and records stay")
+    else:
+        result = systemctl("list-timers", "--all", f"{unit}.timer")
+        print((result.stdout or result.stderr).strip())
+        return result.returncode
+    return 0
+
+
+# @beacon[
+#   id=oc-allocator-loop@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Applies act freeze go and six-hour undo under the state lock without confirmation; undo uses the same journal and steer path as a look.,
+# ]
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="oc.sh allocator")
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    act = verbs.add_parser("act", help="act on these queue roots or words, or all")
+    act.add_argument("programs", nargs="*")
+    act.add_argument("--all", action="store_true")
+    verbs.add_parser("freeze", help="keep looking but act on nothing")
+    verbs.add_parser("go", help="return to the mode before freeze")
+    undo = verbs.add_parser("undo", help="restore the previous allocation and pin it six hours")
+    undo.add_argument("program")
+    schedule = verbs.add_parser("timer", help="the systemd user timer")
+    schedule.add_argument("action", choices=("install", "remove", "status"))
+    args = parser.parse_args(argv)
+    if args.verb == "timer":
+        return timer(args.action)
+    directory = state_dir()
+    try:
+        with LookLock(directory, wait=True):
+            state = read_json(directory / "state.json", initial_state())
+            reconcile_actions(state, attempted_actions(directory))
+            if args.verb == "act":
+                if not args.all and not args.programs:
+                    parser.error("act needs queue roots or words, or --all")
+                state.update(mode="acting", acting_on=["*"] if args.all else args.programs)
+                text = "acting on all" if args.all else "acting on " + ", ".join(args.programs)
+            elif args.verb == "freeze":
+                state["frozen"] = True
+                text = "frozen; looks continue and nothing acts"
+            elif args.verb == "go":
+                state["frozen"] = False
+                text = ("dry run" if state["mode"] == "dry_run" else "acting on all" if
+                        "*" in state["acting_on"] else "acting on " + ", ".join(state["acting_on"]))
+            else:
+                record = latest_record(directory, state)
+                allocation = record.get("allocation", {})
+                row = next((p for p in allocation.get("programs", []) if
+                            args.program in {p["key"], p["words"]}), None)
+                key = row["key"] if row else args.program
+                saved = state["programs"].get(key, {})
+                previous = saved.get("previous_allocation")
+                if previous is None:
+                    print(f"undo: no previous allocation for {args.program}")
+                    return 2
+                now = time.time()
+                cfg = record["problem"]["language"]["defaults"]
+                saved.update(pinned_until=now + cfg["seat_stand_hours"] * 3600,
+                             pinned_allocation=copy.deepcopy(previous))
+                if row and row["state"] != "not_on_queue" and can_act(state, row):
+                    p = next(p for p in record["problem"]["programs"] if p["key"] == key)
+                    restored = {**row, **copy.deepcopy(previous), "state": "running",
+                                "why": "Dan undoes the last change and pins the previous allocation for six hours"}
+                    change = change_for(restored, {**p, "current": allocation_fields(saved)}, now)
+                    if change:
+                        args_out = ["steer", key, "--writes", "--file", "-", "--record"]
+                        action = {"id": digest({"undo": key, "at": now}), "kind": "steer", "key": key,
+                                  "words": row["words"], "at": now, "after": previous, "before": allocation_fields(row),
+                                  "arguments": args_out, "text": compose_steer(change), "wait": None, "attempted": True}
+                        undo_record = {"look": now, "actions": [], "allocation": allocation, "paragraph": "Dan's undo"}
+                        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
+                        record_action(undo_record, directory / "looks" / (stamp + "-undo.json"), action, execute=True)
+                        saved.update(copy.deepcopy(previous), last_steer_at=now)
+                text = f"restored {args.program}; pinned for six hours"
+            atomic_json(directory / "state.json", state)
+            print(text)
+            return 0
+    except BlockingIOError:
+        print(f"{args.verb}: the state lock stayed busy for five minutes", file=sys.stderr)
+        return 3

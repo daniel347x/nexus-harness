@@ -2786,7 +2786,57 @@ def _read_options(parser: argparse.ArgumentParser) -> None:
                         help="where the agent files are (default: this repository's agents/agent)")
 
 
+# @beacon[
+#   id=oc-allocator@main,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=Routes the original version 1 verbs and the lazy version 2 gate handlers; Stage 1 hooks stay additive and status keeps its pools handler until the cockpit exists.,
+# ]
 def main(argv: list[str] | None = None) -> int:
+    import importlib
+    import importlib.util
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    dispatch = {
+        "programs": ("oc_allocator_compile", "main", "G2"),
+        "price": ("oc_allocator_price", "main", "G2"),
+        "run": ("oc_allocator_loop", "main_run", "G1"),
+        "setup": ("oc_allocator_plan", "setup", "G3"),
+        "replay": ("oc_allocator_replay", "main", "G4"),
+        **{verb: ("oc_allocator_loop", None, "G1") for verb in ("act", "freeze", "go", "undo", "timer")},
+        **{verb: ("oc_allocator_cockpit", None, "G4") for verb in
+           ("status", "why", "what-if", "pin", "never", "hold", "set")},
+    }
+
+    def handoff(verb, arguments, row=None):
+        module_name, handler, gate = row or dispatch[verb]
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name:
+                raise
+            if "--help" in arguments or "-h" in arguments:
+                print(f"usage: oc.sh allocator {verb} [options]\n\n{verb}: not built yet ({gate})")
+                return 0
+            print(f"{verb}: not built yet ({gate})")
+            return 2
+        return getattr(module, handler or "main")(arguments if handler else [verb, *arguments])
+
+    status_fallback = (importlib.util.find_spec("oc_allocator_cockpit") is None and
+                       importlib.util.find_spec("allocator_status") is not None)
+    if argv and argv[0] in dispatch and not (argv[0] == "status" and status_fallback):
+        return handoff(argv[0], argv[1:])
+    if argv and argv[0] == "solve":
+        file_arg = next((value.split("=", 1)[1] for value in argv if value.startswith("--file=")), None)
+        if "--file" in argv and argv.index("--file") + 1 < len(argv):
+            file_arg = argv[argv.index("--file") + 1]
+        if file_arg:
+            try:
+                schema = _load_json(file_arg, "--file").get("schema")
+            except InputError:
+                schema = None          # The original handler keeps its existing error.
+            if schema == "seat-allocation-problem/2":
+                return handoff("solve", argv[1:], ("oc_allocator_plan", "main", "G3"))
     parser = argparse.ArgumentParser(
         prog="oc.sh allocator",
         description="The seat allocator's deterministic fit and its meters (design page 2, [ap:F2VZM6]).",
@@ -2796,6 +2846,9 @@ def main(argv: list[str] | None = None) -> int:
     verbs = parser.add_subparsers(dest="verb", required=True)
     import allocator_actuation
     allocator_actuation.add_verb(verbs, _read_options)
+    for verb, (_module, _handler, gate) in dispatch.items():
+        if verb != "status" or not status_fallback:
+            verbs.add_parser(verb, add_help=False, help=f"the {gate} {verb} handler (loaded only when called)")
     pools_parser = verbs.add_parser(
         "pools", help="write the pools and rates half of a problem from the meters, the rate table and the running "
                       "sessions")
@@ -2807,8 +2860,9 @@ def main(argv: list[str] | None = None) -> int:
     pools_parser.add_argument("--no-speed", action="store_true",
                               help="write no speed (every agent 1.0) instead of usage_db's relative tokens a second")
     _read_options(pools_parser)
-    import allocator_status
-    allocator_status.add_verb(verbs, _read_options)
+    if status_fallback:
+        import allocator_status
+        allocator_status.add_verb(verbs, _read_options)
     check_parser = verbs.add_parser(
         "check", help="re-project the allocation in force against fresh meters and running sessions (no model call)")
     check_parser.add_argument("--allocation", required=True,
