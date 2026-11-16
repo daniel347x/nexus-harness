@@ -636,6 +636,48 @@ def test_forecast_fallback_keeps_running_positive_with_old_zero(fixture):
     assert row["state"] == "running" and row["lines"] > 0
 
 
+@pytest.mark.parametrize("crash_after_send", [False, True])
+def test_not_sent_steer_keeps_allocation_and_commitments(fixture, tmp_path, monkeypatch,
+                                                       crash_after_send):
+    free_preferred(fixture)
+    fixture["prices"].pop("committed_p90", None)
+    fixture["windows"][0]["used"] = 99
+    fixture["programs"]["programs"][0]["hard"] = True
+    state = seeded(fixture, running=True)
+    state.update(mode="acting", acting_on=["[ap:EXAMPLE]"])
+    before = {"implementers": [
+        {"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 2}]}
+    state["programs"]["[ap:EXAMPLE]"].update(lines=2, seats=before,
+                                          logins={"chatgpt": "personal"})
+    original = copy.deepcopy(state)
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append(args) or
+                        {"exit_code": None, "stdout": "", "stderr": "", "error": "not started",
+                         "not_started": True})
+    if crash_after_send:
+        def crash(phase):
+            if phase == "after_action":
+                raise RuntimeError("fixture crash after receipt")
+        with pytest.raises(RuntimeError, match="fixture crash"):
+            run_fixture(fixture, tmp_path, state=state, crash=crash)
+        state = original
+    else:
+        record, state, _ = run_fixture(fixture, tmp_path, state=state)
+        assert record["actions"][0]["receipt"]["delivery_state"] == "not sent"
+        assert state["programs"]["[ap:EXAMPLE]"]["lines"] == 2
+        assert state["programs"]["[ap:EXAMPLE]"]["state"] == "running"
+    fixture["now"] += 900
+    record, state, _ = run_fixture(fixture, tmp_path, state=state)
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    assert saved["state"] == "running" and saved["lines"] == 2
+    assert saved["seats"] == before
+    assert not saved.get("wait") and not saved.get("last_steer_at")
+    assert record["problem"]["programs"][0]["committed_p90"]
+    assert len(calls) == 1  # A refusal is not permission to resend.
+    assert "not sent" in record["allocation"]["due_next"][0]["change"]
+    assert "not yet confirmed" not in record["allocation"]["due_next"][0]["change"]
+
+
 @pytest.mark.parametrize("hours,old,pauses", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
 def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
     free_preferred(fixture)
@@ -1526,6 +1568,26 @@ def test_allocator_undo_sends_with_its_own_identity(fixture, tmp_path, monkeypat
     assert calls[0][0] == ["steer", "[ap:EXAMPLE]", "--allocator", "--writes", "--file", "-", "--record"]
     assert loop.parse_steer(calls[0][1])["verb"] == "run"
     assert loop.parse_steer(calls[0][1])["lines"] == 2
+
+
+def test_not_sent_undo_keeps_serving_allocation(fixture, tmp_path, monkeypatch, capsys):
+    state = seeded(fixture, running=True)
+    state.update(mode="acting", acting_on=["*"], last_allocation="looks/example.json")
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved["role_seats"] = {}
+    saved["previous_allocation"] = {"lines": 2, "seats": {}, "audit_level": "standard"}
+    pr, _ = problem(fixture, state)
+    row = {**loop.row_template(pr["programs"][0]), **loop.allocation_fields(saved)}
+    loop.atomic_json(tmp_path / "looks/example.json", {"allocation": {"programs": [row]}, "problem": pr})
+    loop.atomic_json(tmp_path / "state.json", state)
+    monkeypatch.setattr(loop.time, "time", lambda: fixture["now"])
+    monkeypatch.setattr(loop, "_launch", lambda *a, **kw: {
+        "exit_code": None, "stdout": "", "stderr": "", "error": "not started", "not_started": True})
+    assert loop.main(["undo", "[ap:EXAMPLE]"]) == 0
+    saved = read_json(tmp_path / "state.json")["programs"]["[ap:EXAMPLE]"]
+    assert saved["lines"] == 1 and not saved.get("last_steer_at")
+    assert saved["pinned_allocation"]["lines"] == 2  # Dan's requested pin remains.
+    assert "not sent" in capsys.readouterr().out
 
 
 def test_timer_temporary_units_and_stubbed_systemctl(tmp_path, monkeypatch):

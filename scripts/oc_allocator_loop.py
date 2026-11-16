@@ -1479,9 +1479,10 @@ def started_root(action):
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers program intentions and login edge anchors from the journal without executing anything; login switches and Manager notices never become program state.,
+#   comment=Recovers uncertain program intentions and login edge anchors without resending; a definite not-sent steer never changes the saved allocation.,
 # ]
 def reconcile_actions(state, actions):
+    """Recover journaled intentions, excluding a steer known not to have sent."""
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
         if action["kind"] not in {"steer", "start"}:
             if (state["mode"] == "acting" and not state.get("frozen") and
@@ -1489,6 +1490,8 @@ def reconcile_actions(state, actions):
                     max(state.get("last_look_at", 0), state.get("chatgpt_edge_reset_at", 0))
                     and number(action.get("edge_anchor"))):
                 state["chatgpt_edge_anchor"] = action["edge_anchor"]
+            continue
+        if action["kind"] == "steer" and action.get("receipt", {}).get("delivery_state") == "not sent":
             continue
         p = state["programs"].setdefault(action["key"], {})
         if action["kind"] == "steer" and action["at"] >= p.get("last_steer_at", 0):
@@ -2010,14 +2013,15 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Debits unseen priced calls once and journals fresh login switches or Manager recommendations before program actions; saves the bounded spend cursor and state last without resending after a crash.,
+#   comment=Debits unseen spend and journals login and program actions before submission; definite not-sent steers preserve allocation and remain visible while state and cursor are saved last.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend ids with their credit and cap debits, and state last.
 
     Login actions precede program launches and never mutate program state.
     Fresh positive-work choices are separate from historical fallback. Steers
-    and Manager notices speak as Seat allocator; crash is a test-only hook.
+    and Manager notices speak as Seat allocator. Definite not-sent steers do
+    not apply their intentions; crash is a test-only hook.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     for p in programs["programs"]:
@@ -2153,7 +2157,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                   "wait": ({**row["wait"], "account": p["rule"].get("account")} if row["wait"] else None),
                   "attempted": can_act(state, p)}
         record_action(record, path, action, execute=action["attempted"])
-        if action["attempted"]:
+        if action["attempted"] and action.get("receipt", {}).get("delivery_state") != "not sent":
             saved["previous_allocation"] = allocation_fields(p["current"])
             if saved.get("lines") != row["lines"]:
                 saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
@@ -2165,8 +2169,8 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                     p["rule"].get("hard") or p["rule"].get("watch")):
                 saved["pinned_allocation"] = copy.deepcopy(after)
             saved["state"] = "paused" if row["state"] in {"paused", "waiting"} else row["state"]
-            if crash:
-                crash("after_action")
+        if action["attempted"] and crash:
+            crash("after_action")
     for p in problem["programs"]:
         row = next(r for r in allocation["programs"] if r["key"] == p["key"])
         saved = state["programs"][p["key"]]
@@ -2193,7 +2197,10 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     for action in sorted(history + record["actions"], key=lambda a: (a["at"], a["id"])):
         if action.get("attempted") and action["kind"] == "steer":
             pending[action["key"]] = action
-    allocation["due_next"] = [{"key": a["key"], "change": a["text"] + " · sent, not yet confirmed at its boundary",
+    allocation["due_next"] = [{"key": a["key"], "change": a["text"] + (
+                                " · not sent; allocation unchanged; never resent" if
+                                a.get("receipt", {}).get("delivery_state") == "not sent" else
+                                " · sent, not yet confirmed at its boundary"),
                                "at": "next launch", "sent": a["at"]}
                               for a in pending.values()]
     allocation["headline"] = summary_headline(allocation["programs"], allocation["needs_you"])
@@ -2444,13 +2451,14 @@ def timer(action):
 #   id=oc-allocator-loop@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies act freeze go and six-hour undo under the state lock; freeze clears the ChatGPT edge anchor while login recommendations remain permitted and undo keeps the allocator voice.,
+#   comment=Applies modes and six-hour undo under the lock; freeze clears the ChatGPT edge anchor and a refused undo preserves the serving allocation while keeping Dan's pin.,
 # ]
 def main(argv=None):
     """Mode commands and journaled undo; freeze leaves only login recommendations.
 
     Clearing the ChatGPT anchor makes the next acting look a first period edge,
-    even if freeze and go occur between timer looks.
+    even if freeze and go occur between timer looks. A definitely unsent undo
+    keeps Dan's requested pin but does not claim its allocation was delivered.
     """
     parser = argparse.ArgumentParser(prog="oc.sh allocator")
     verbs = parser.add_subparsers(dest="verb", required=True)
@@ -2501,6 +2509,7 @@ def main(argv=None):
                 cfg = record["problem"]["language"]["defaults"]
                 saved.update(pinned_until=now + cfg["seat_stand_hours"] * 3600,
                              pinned_allocation=copy.deepcopy(previous))
+                undo_not_sent = False
                 if row and row["state"] != "not_on_queue" and can_act(state, row):
                     p = next(p for p in record["problem"]["programs"] if p["key"] == key)
                     restored = {**row, **copy.deepcopy(previous), "state": "running",
@@ -2514,8 +2523,11 @@ def main(argv=None):
                         undo_record = {"look": now, "actions": [], "allocation": allocation, "paragraph": "Dan's undo"}
                         stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
                         record_action(undo_record, directory / "looks" / (stamp + "-undo.json"), action, execute=True)
-                        saved.update(copy.deepcopy(previous), last_steer_at=now)
-                text = f"restored {args.program}; pinned for six hours"
+                        undo_not_sent = action.get("receipt", {}).get("delivery_state") == "not sent"
+                        if not undo_not_sent:
+                            saved.update(copy.deepcopy(previous), last_steer_at=now)
+                text = (f"undo for {args.program} was not sent; serving allocation unchanged; requested pin lasts six hours"
+                        if undo_not_sent else f"restored {args.program}; pinned for six hours")
             atomic_json(directory / "state.json", state)
             print(text)
             return 0
