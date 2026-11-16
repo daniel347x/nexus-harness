@@ -280,7 +280,8 @@ def _rolling_existing(window, now, at):
 def _refusal(window, rule, amount, until=None):
     return {"fits": False, "refused_by": window.get("id") if window else None,
             "rule": rule, "until": until,
-            "short_by": {"amount": max(0, amount), "unit": window.get("unit") if window else "seats"}}
+            "short_by": {"amount": max(0, amount), "unit": window.get("unit") if window else "seats",
+                         "label": "prior"}}
 
 
 def _seat_rules(plan, program):

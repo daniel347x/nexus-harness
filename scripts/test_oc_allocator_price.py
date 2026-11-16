@@ -93,7 +93,7 @@ def test_hard_cap_reserve_inflight_and_native_shortfall():
     assert kernel(window(), profile)["fits"]
     refused = kernel(window(in_flight_p90=25), profile)
     assert refused == {"fits": False, "refused_by": "pool:main/weekly", "rule": "hard_cap",
-                       "until": 3600, "short_by": {"amount": 5.0, "unit": "points"}}
+                       "until": 3600, "short_by": {"amount": 5.0, "unit": "points", "label": "prior"}}
     assert not kernel(window(reserve_per_day=600), profile)["fits"]
     assert kernel(window(used=49.9), [{"start": 0, "end": 3600, "mean": 50, "p90": 50}])["fits"]
 

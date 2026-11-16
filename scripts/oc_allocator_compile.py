@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+from datetime import date, datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -61,6 +63,23 @@ LANGUAGE = {
 
 def state_dir() -> Path:
     return Path(os.environ.get("OC_ALLOCATOR_STATE", "~/.local/state/opencode-companion/allocator")).expanduser()
+
+
+def _jsonable(value):
+    """Keep extra YAML scalars as deterministic JSON data, not parse refusals."""
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_jsonable(item) for item in value), key=lambda item: json.dumps(item, sort_keys=True))
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 def care_value(value, where="care") -> tuple[str, int]:
@@ -308,7 +327,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles ordinal ladders cast variants role overrides and standing filters with stable words-and-start queue identities; program care or an explicit strict audits exception pins the audit level and unresolved names stay visible.,
+#   comment=Compiles ordinal ladders cast variants role overrides and standing filters with stable queue identities and JSON-safe extra YAML text; program care or a strict audits exception pins the audit level and unresolved names stay visible.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -320,7 +339,10 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     Only program care or an explicit audits exception sets audit_strict; a
     strict findings or deciding ladder does not freeze the audit level.
     Rootless entries keep their identity when Dan changes their queue order.
+    Extra YAML dates and sets remain printable JSON text or data, never a
+    reason to reject an otherwise readable page.
     """
+    statements = _jsonable(statements)
     block = statements.get("ladders", {}).get("block") or {}
     ladders = block.get("seat_ladders") or {}
     roles = block.get("roles") or {}

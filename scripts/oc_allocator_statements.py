@@ -24,7 +24,7 @@ from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, Sequence
 
 from oc_common import Workflowy, extract_yaml_block
 from oc_view_research import company_facing
-from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir
+from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, _jsonable
 from oc_allocator import AGENTS_DIR, READ_TIMEOUT, _launch
 
 
@@ -130,7 +130,7 @@ async def _program(wf, root, running=None):
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads ladders queue root policy and the root's declared StageConfiguration cast through the shared client and YAML reader with child discovery only when no handle is declared; a complete good read atomically replaces the last good statements.,
+#   comment=Reads statements and declared cast handles through the shared client and YAML reader and keeps extra YAML scalars JSON-safe; only a complete good read atomically replaces the last good statements.,
 # ]
 async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1, with last-good retention on any failed read.
@@ -139,6 +139,7 @@ async def read(wf, configured=None, *, now=None, out=None, running=None):
     A missing cast is represented honestly, for cast or running-session priors.
     The optional running observation comes through the existing launcher.
     A declared StageConfiguration handle is read directly, never found by title.
+    Extra YAML scalar types are recorded as JSON data rather than rejected.
     """
     configured = _settings(configured)
     _, ladders_note = await wf.read_note(configured["ladders"])
@@ -151,12 +152,12 @@ async def read(wf, configured=None, *, now=None, out=None, running=None):
         root = entry.get("program")
         if root and root not in programs:
             programs[root] = await _program(wf, root, running)
-    result = {
+    result = _jsonable({
         "schema": "allocator-statements/1", "read_at": time.time() if now is None else now,
         "ladders": {"handle": configured["ladders"], "block": ladders},
         "queue": {"handle": configured["queue"], "entries": entries},
         "programs": programs, "errors": [],
-    }
+    })
     _atomic_json(state_dir() / "statements.json", result)
     if out is not None and Path(out).resolve() != (state_dir() / "statements.json").resolve():
         _atomic_json(out, result)

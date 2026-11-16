@@ -213,6 +213,14 @@ def test_unknown_ladder_key_is_recorded_as_text(statements, agents):
     assert run(statements, agents)["programs"][0]["ladders"]["builders"]["text"] == {"Dan's note": "Try this after lunch."}
 
 
+def test_extra_yaml_dates_and_sets_remain_json_data(statements, agents):
+    statements["ladders"]["block"]["rules"].update(yaml.safe_load("reviewed: 2026-11-16\nnotes: !!set {one: null, two: null}\n"))
+    result = run(statements, agents)
+    assert result["rules"]["reviewed"] == "2026-11-16"
+    assert result["rules"]["notes"] == ["one", "two"]
+    json.dumps(result, sort_keys=True, allow_nan=False)
+
+
 @pytest.mark.parametrize("strict", ["strict", 10])
 def test_explicit_audits_exception_pins_the_level(statements, agents, strict):
     statements["programs"]["[ap:P]"]["policy"]["exceptions"] = {"audits": {"care": strict}}

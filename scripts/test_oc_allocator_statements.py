@@ -87,6 +87,14 @@ def test_declared_stage_configuration_is_read_without_title_discovery(tmp_path, 
     assert result["programs"]["[ap:P]"]["cast"] == [{"role": "implementer", "agent": "sol"}]
 
 
+def test_unknown_yaml_date_does_not_refuse_a_good_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    wf = fixture_read()
+    wf.notes["ladders"] = wf.notes["ladders"].replace("roles:", "reviewed: 2026-11-16\nroles:")
+    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
+    assert result["ladders"]["block"]["reviewed"] == "2026-11-16"
+
+
 @pytest.mark.parametrize("bad_key", ["seat_ladders", "allocator_queue"])
 def test_bad_statement_preserves_last_good(tmp_path, monkeypatch, bad_key):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
