@@ -1121,6 +1121,241 @@ def manager_result():
         "✅ delivered: Claude received message msg_login_notice\n"), code=0)
 
 
+def pool_login_fixture(fixture):
+    data = json.loads(FIXTURE.with_name("pool-login-2227.json").read_text())
+    pr, _ = problem(fixture)
+    pr.update(now=data["now"], periods=[{"start": data["now"], "end": data["period_end"]}],
+              windows=copy.deepcopy(data["windows"]), programs=[])
+    for source in data["standing"]:
+        seat = {"agent": "conductor", "seat": "claude-opus-5-5@xhigh",
+                "tier": "preferred", "q": 1, "routes": [{"agent": "conductor", "pool": "claude"}]}
+        pr["programs"].append({
+            "key": source["key"], "state": "running", "credit_hours": {"claude:third/weekly": source["credit_hours"]},
+            "current": {"lines": source["lines"], "audit_level": "standard", "logins": {"claude": "third"},
+                        "seats": {"conductor": {"agent": seat["agent"], "seat": seat["seat"]}}},
+            "ladders": {"conductor": {"roles": ["Conductor"], "seats": [seat]}},
+            "overhead_seat_hours_per_hour": {"conductor": 1},
+            "prices": {seat["seat"] + "|conductor": {"claude:third/weekly": {
+                "mean": source["mean"], "p90": source["p90"], "label": "prior"}}}})
+    return pr, data
+
+
+def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", frozen=False):
+    state = loop.initial_state()
+    state.update(mode=mode, frozen=frozen, acting_on=["*"] if mode == "acting" else [])
+    record = {"look": pr["now"], "actions": [], "allocation": {
+        "mode": "frozen" if frozen else mode, "programs": [], "notes": [], "needs_you": []}}
+    calls = []
+    def invoke(args, text=""):
+        calls.append((args, text))
+        if args[0] == "steer":
+            return manager_result()
+        payload = copy.deepcopy(CLAUDE_OUTCOMES[0][0] if args[0] == "claude_accounts" else CHATGPT_OUTCOMES[0][0])
+        if args[0] == "claude_accounts":
+            payload["account"]["label"] = args[2]
+        else:
+            payload["label"] = args[2]
+        return command_result(payload)
+    monkeypatch.setattr(loop, "_launch", invoke)
+    loop.perform_login_switches(record, tmp_path / "look.json", pr, data["running"], state,
+                                [], {}, data["fresh_logins"], set())
+    return record, calls
+
+
+@pytest.mark.parametrize("case", ["manager readings", "exact sidecar"])
+def test_pool_selector_keeps_third_despite_program_debt(fixture, tmp_path, monkeypatch, case):
+    pr, data = pool_login_fixture(fixture)
+    if case == "manager readings":
+        pr["now"] = 1794868500
+        pr["periods"][0]["start"] = pr["now"]
+        for w in pr["windows"]:
+            w["paced_room"] = [loop.paced_room(w, data["period_end"], pr["now"], .95)]
+            if w["id"] == "claude:third/weekly":
+                w["lands"] = [76, 76]
+            elif w["id"] == "claude:personal/weekly":
+                w["lands"] = [116, 116]
+    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
+    assert calls == []
+    notes = "\n".join(record["allocation"]["notes"])
+    assert "New Claude work stays on third" in notes
+    assert "2026-11-22 07:00:00 UTC" in notes
+    assert "ChatGPT stays on personal" in notes
+    assert "2026-11-22 06:32:18 UTC" in notes
+    assert "personal's room resets first" not in notes
+
+
+@pytest.mark.parametrize("case", ["selected is empty", "earlier room exists"])
+@pytest.mark.parametrize("pool", ["claude", "chatgpt"])
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+def test_pool_selector_switches_for_pool_facts_with_true_why(fixture, tmp_path, monkeypatch, case, pool, mode):
+    pr, data = pool_login_fixture(fixture)
+    pr["programs"] = []
+    if pool == "claude":
+        selected, target = ("third", "personal") if case == "selected is empty" else ("work", "third")
+    else:
+        selected, target = ("personal", "work") if case == "selected is empty" else ("work", "personal")
+    field = "claude_default_for_new_work" if pool == "claude" else "chatgpt_active"
+    data["running"][field] = selected
+    data["fresh_logins"] = {"advice": {pool: selected}}
+    if case == "selected is empty":
+        w = next(w for w in pr["windows"] if w["account"] == f"{pool}:{selected}" and loop.dated(w))
+        w["used"], w["paced_room"] = 100, [0]
+    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch, mode=mode)
+    assert len(calls) == (2 if mode == "acting" else 1)
+    assert calls[-1][0][0:2] == ["steer", "--manager"]
+    if mode == "acting":
+        assert calls[0][0][0:3] == [pool + "_accounts", "use", target]
+        assert record["actions"][0]["outcome"]["status"] == "switched"
+    notice = next(a for a in record["actions"] if a["kind"] == "login_notice")
+    assert notice["pool"] == pool and notice["target"] == target
+    assert f"{selected} → {target}" in notice["text"]
+    assert "pool room" in notice["why"]
+    assert "resets at 2026-" in notice["why"]
+    assert ("hard cap" if case == "selected is empty" else "before") in notice["why"]
+    assert notice["why"] in notice["text"]
+
+
+def test_pool_selector_does_not_require_program_login_advice(fixture, tmp_path, monkeypatch):
+    pr, data = pool_login_fixture(fixture)
+    pr["programs"], data["fresh_logins"] = [], {}
+    data["running"]["claude_default_for_new_work"] = "personal"
+    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
+    assert len(calls) == 1
+    assert record["actions"][0]["target"] == "third"
+
+
+@pytest.mark.parametrize("constraint", ["paced room", "standing pace", "commitment", "in flight",
+                                       "reserve", "watch", "another dated window"])
+def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, monkeypatch, constraint):
+    pr, data = pool_login_fixture(fixture)
+    data["fresh_logins"] = {"wrong advice": {"claude": "third"}}
+    w = next(w for w in pr["windows"] if w["id"] == "claude:third/weekly")
+    if constraint == "paced room":
+        w["paced_room"] = [0]
+    elif constraint == "standing pace":
+        w["paced_room"] = [loop.FillRoom(pr).used[w["id"]]]
+    elif constraint == "commitment":
+        w["committed_p90"] = 100
+    elif constraint == "in flight":
+        w["in_flight_p90"] = 100
+    elif constraint == "reserve":
+        w["reserve_per_day"] = 100
+    elif constraint == "watch":
+        model = next(w for w in pr["windows"] if w["id"] == "claude:third/weekly:fable")
+        model["used"] = 90
+    else:
+        pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "paced_room": [0]})
+    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
+    assert len(calls) == 1
+    assert record["actions"][0]["target"] == "personal"
+    reason = record["actions"][0]["why"]
+    assert ("window watch" if constraint == "watch" else
+            "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "paced pool room") in reason
+
+
+def test_pool_selector_forecast_and_bucket_debt_do_not_move_fleet(fixture, tmp_path, monkeypatch):
+    pr, data = pool_login_fixture(fixture)
+    for p in pr["programs"]:
+        p["credit_hours"] = {w["id"]: -10000 for w in pr["windows"]}
+    for w in pr["windows"]:
+        w["lands"] = [1000, 1000]
+    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
+    assert calls == []
+    assert "stays on third" in "\n".join(record["allocation"]["notes"])
+
+
+def test_pool_selector_no_room_changes_nothing(fixture, tmp_path, monkeypatch):
+    pr, data = pool_login_fixture(fixture)
+    for w in pr["windows"]:
+        if loop.dated(w):
+            w["paced_room"] = [0]
+    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
+    assert calls == [] and record["actions"] == []
+    assert all("no login with pool room" in line for line in record["allocation"]["notes"])
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture, tmp_path, monkeypatch, mode):
+    pr, data = pool_login_fixture(fixture)
+    pr["programs"] = []
+    pr["windows"] = [w for w in pr["windows"] if w["pool"] == "claude"]
+    state = loop.initial_state()
+    state.update(mode=mode, acting_on=["*"] if mode == "acting" else [])
+    calls, history, notices = [], [], []
+    def invoke(args, text=""):
+        calls.append((args, text))
+        if args[0] == "steer":
+            notices.append(text)
+            return manager_result()
+        payload = copy.deepcopy(CLAUDE_OUTCOMES[0][0])
+        payload["account"]["label"] = args[2]
+        return command_result(payload)
+    monkeypatch.setattr(loop, "_launch", invoke)
+    moves = [("third", "personal"), ("personal", "work"), ("work", "third")] * 2
+    moves += [("third", "personal"), ("personal", "third"), ("third", "personal")]
+    start = pr["now"]
+    for index, (selected, target) in enumerate(moves):
+        # Three distinct reset orders per week, then an in-week round trip.
+        pr["now"] = start + (index // 3) * 7 * 86400 + (index % 3) * 86400
+        for repeat in range(2):
+            pr["now"] += repeat * 60
+            pr["periods"] = [{"start": pr["now"], "end": pr["now"] + 21600}]
+            order = [target] + [label for label in ("third", "personal", "work") if label != target]
+            for w in pr["windows"]:
+                w["resets_at"] = pr["now"] + (order.index(w["account"].split(":")[1]) + 1) * 86400
+                w["paced_room"] = [loop.paced_room(w, pr["periods"][0]["end"], pr["now"], .95)]
+            running = {"claude_default_for_new_work": selected, "chatgpt_active": None}
+            record = {"look": pr["now"], "actions": [], "allocation": {
+                "mode": mode, "notes": [], "needs_you": [], "programs": []}}
+            path = tmp_path / "looks" / f"{index}-{repeat}.json"
+            loop.perform_login_switches(record, path, pr, running, state, history, {}, {}, set())
+            loop.atomic_json(path, record)
+            history = loop.attempted_actions(tmp_path)
+            state["last_look_at"] = pr["now"]
+            assert len(notices) == index + 1
+    assert len(notices) == len(moves)
+    switches = [a for a in history if a["kind"] == "login_switch"]
+    assert len(switches) == (len(moves) if mode == "acting" else 0)
+    assert len({a["id"] for a in history}) == len(history)
+    assert all(f"{selected} → {target}" in notice
+               for (selected, target), notice in zip(moves, notices))
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "acting"])
+@pytest.mark.parametrize("changed", ["selection", "target"])
+def test_login_move_can_return_after_a_no_switch_look(fixture, tmp_path, monkeypatch, mode, changed):
+    pr, data = pool_login_fixture(fixture)
+    pr["programs"] = []
+    pr["windows"] = [w for w in pr["windows"] if w["pool"] == "claude"]
+    state = loop.initial_state()
+    state.update(mode=mode, acting_on=["*"] if mode == "acting" else [])
+    calls, history, last = [], [], {}
+    def invoke(args, text=""):
+        calls.append(args)
+        if args[0] == "steer":
+            return manager_result()
+        payload = copy.deepcopy(CLAUDE_OUTCOMES[0][0])
+        payload["account"]["label"] = args[2]
+        return command_result(payload)
+    monkeypatch.setattr(loop, "_launch", invoke)
+    middle = ("personal", "personal") if changed == "selection" else ("third", "third")
+    for index, (selected, target) in enumerate([("third", "personal"), middle,
+                                               ("third", "personal"), ("third", "personal")]):
+        pr["now"] += 60
+        order = [target] + [label for label in ("third", "personal", "work") if label != target]
+        for w in pr["windows"]:
+            w["resets_at"] = pr["now"] + (order.index(w["account"].split(":")[1]) + 1) * 86400
+        record = {"look": pr["now"], "actions": [], "allocation": {
+            "mode": mode, "notes": [], "needs_you": [], "programs": []}}
+        loop.perform_login_switches(record, tmp_path / f"{index}.json", pr,
+                                    {"claude_default_for_new_work": selected}, state,
+                                    history, last, {}, set())
+        history += [a for a in record["actions"] if a.get("attempted")]
+        last = record
+    assert sum(args[0] == "steer" for args in calls) == 2
+    assert sum(args[0] == "claude_accounts" for args in calls) == (2 if mode == "acting" else 0)
+
+
 CLAUDE_OUTCOMES = [
     ({"action": "default_only", "changed": True, "restarted": False,
       "account": {"label": "third", "email": "private@example.test"}}, 0, "switched"),
@@ -1363,14 +1598,13 @@ def test_login_claude_inconsistent_success_is_uncertain(payload):
     assert loop.login_outcome("claude", command_result(payload), target="third")["status"] == "uncertain"
 
 
-def test_login_plan_expiry_and_label_ties_are_shared_with_routes(fixture):
+def test_pool_selector_expiry_and_label_ties_are_shared_with_routes(fixture):
     state, _ = login_fixture(fixture)
     pr, _ = problem(fixture, state)
     windows = pr["windows"]
-    fresh = {"one": {"claude": "personal"}, "two": {"claude": "third"}}
-    assert loop.planned_logins(fresh, windows) == {"claude": "third"}
+    assert loop.pool_login_targets(pr)[0] == {"claude": "third"}
     windows[0]["resets_at"] = windows[1]["resets_at"]
-    assert loop.planned_logins(fresh, windows) == {"claude": "personal"}
+    assert loop.pool_login_targets(pr)[0] == {"claude": "personal"}
 
 
 def test_login_retained_allocation_is_not_fresh_work(fixture, tmp_path):
@@ -1383,10 +1617,11 @@ def test_login_retained_allocation_is_not_fresh_work(fixture, tmp_path):
     previous["programs"][0]["logins"] = {"claude": "personal"}
     loop.atomic_json(tmp_path / "looks/old.json", {"allocation": previous, "problem": pr})
     state["last_allocation"] = "looks/old.json"
+    fixture["running"]["claude_default_for_new_work"] = "third"
     record, _, cockpit = run_fixture(fixture, tmp_path, state=state)
     assert record["allocation"]["programs"][0]["logins"]["claude"] == "personal"
     assert record["fresh_logins"] == {}
-    assert "retained allocation is not a switch plan" in cockpit
+    assert "New Claude work stays on third" in cockpit
     assert record["actions"] == []
 
 

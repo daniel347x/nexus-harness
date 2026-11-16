@@ -1642,18 +1642,93 @@ def record_action(record, path, action, *, execute):
 
 
 # @beacon[
-#   id=oc-allocator-loop@planned_logins,
+#   id=oc-allocator-loop@pool_login_room,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Chooses one login per switchable pool from fresh positive-work fill choices only using the same dated-window expiry and label tie as route ordering; history is not a new plan.,
+#   comment=Reads marginal pool room from the fill's standing native reservations paced limits reserve watch rolling profile and correlated hard-cap commitments; never reads a program bucket.,
 # ]
-def planned_logins(fresh_logins, windows):
-    result = {}
+def pool_login_room(problem, room, account):
+    """A positive native-room test, before any program's share or credit."""
+    now, cfg = problem["now"], problem["language"]["defaults"]
+    windows = [w for w in problem["windows"] if w["account"] == account]
+    label = account.split(":", 1)[1]
+    reset = min((w["resets_at"] for w in windows if dated(w)), default=None)
+    blockers, positive = [], False
+    for w in windows:
+        wid = w["id"]
+        if number(w.get("used")) and number(w.get("limit")):
+            groups = [parts for (_program, window), parts in room.own.items() if window == wid]
+            standing = combined_p90([(sum(mu for mu, _ in parts), combined_p90(parts, .5))
+                                     for parts in groups], .25)
+            high = room.external_committed.get(wid, 0) + standing
+            wall_room = cfg["hard_cap"] * w["limit"] - (
+                w["used"] + w.get("in_flight_p90", 0) + high + reserve(w, now))
+            if wall_room <= 0:
+                blockers.append((0, f"{label} reached its hard cap on {wid} after in-flight work, commitments and reserve"))
+            if not dated(w):
+                if w["used"] >= cfg["window_watch"] * w["limit"]:
+                    blockers.append((1, f"{label} is on {cfg['window_watch']:.0%} window watch on {wid}"))
+                end = problem["periods"][0]["end"]
+                if rolling_peak(w, room.used.get(wid, 0), now, end) >= w["limit"]:
+                    blockers.append((0, f"{label} has no pool room in the rolling limit {wid}"))
+        paced = (w.get("paced_room") or [None])[0]
+        if dated(w) and number(paced):
+            if paced - room.used.get(wid, 0) <= 0:
+                blockers.append((2, f"{label} has no paced pool room left in {wid} this period"))
+            else:
+                positive = True
+    reason = min(blockers, default=(3, f"{label} has no readable positive paced pool room"))[1]
+    return {"account": account, "label": label, "available": positive and not blockers,
+            "expiry": login_expiry(windows, account), "reset": reset, "reason": reason}
+
+
+# @beacon[
+#   id=oc-allocator-loop@pool_login_targets,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Chooses each global selector's earliest-resetting login with pool room using the fill's standing reservations and expiry order; program login advice and bucket debt cannot move the fleet.,
+# ]
+def pool_login_targets(problem):
+    room = FillRoom(problem)
+    states = {account: pool_login_room(problem, room, account) for account in sorted({
+        w["account"] for w in problem["windows"] if w["pool"] in {"claude", "chatgpt"}})}
+    targets = {}
     for pool in ("claude", "chatgpt"):
-        labels = {row[pool] for row in fresh_logins.values() if row.get(pool) is not None}
-        if labels:
-            result[pool] = min(labels, key=lambda label: (login_expiry(windows, f"{pool}:{label}"), label))
-    return result
+        eligible = [row for account, row in states.items() if account.startswith(pool + ":") and row["available"]]
+        if eligible:
+            targets[pool] = min(eligible, key=lambda row: (row["expiry"], row["label"]))["label"]
+    return targets, states
+
+
+def login_reset(reset):
+    return (datetime.fromtimestamp(round(reset), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            if number(reset) else "an unreadable reset time")
+
+
+# @beacon[
+#   id=oc-allocator-loop@login_pool_reason,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Explains the actual selected and target pool-room comparison with both reset times or the selected login's concrete refusing window; never assumes a later login resets first.,
+# ]
+def login_pool_reason(pool, selected, target, states):
+    chosen = states[f"{pool}:{target}"]
+    target_words = f"{target} has pool room and resets at {login_reset(chosen['reset'])}"
+    current = states.get(f"{pool}:{selected}")
+    if selected == target:
+        others = [row for account, row in states.items() if account.startswith(pool + ":") and
+                  row["available"] and row["label"] != target]
+        later = "; ".join(f"{row['label']} resets at {login_reset(row['reset'])}"
+                          for row in sorted(others, key=lambda row: (row["expiry"], row["label"])))
+        return target_words + ", the earliest reset with pool room" + ("; " + later if later else "")
+    if current is None:
+        return f"{selected} has no readable pool-room window; {target_words}"
+    if not current["available"]:
+        return f"{current['reason']}; {selected} resets at {login_reset(current['reset'])}; {target_words}"
+    current_words = f"{selected}, which has pool room and resets at {login_reset(current['reset'])}"
+    if chosen["expiry"] < current["expiry"]:
+        return f"{target_words}, before {current_words}"
+    return f"{target_words}; {current_words} has the same expiry, so {target} wins the label tie"
 
 
 # @beacon[
@@ -1817,6 +1892,7 @@ def login_notice(record, path, action, known_ids, history=()):
     notice = {**{key: action[key] for key in
                  ("pool", "selected", "target", "decision_kind", "mode", "why")},
               "id": ident, "kind": "login_notice", "key": "manager:login:" + action["pool"],
+              "decision_action_id": action["id"], "decision_sequence": action.get("decision_sequence", 0),
               "words": "Manager login notice", "at": record["look"], "text": line, "summary": line,
               "arguments": ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"],
               "attempted": True}
@@ -1829,14 +1905,24 @@ def login_notice(record, path, action, known_ids, history=()):
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Acts once per fresh login decision before program launches or recommends in dry run and frozen; journals each switch and Manager line first and never retries pauses or changes program lines on failure.,
+#   comment=Acts once per current global pool-room decision before program launches or recommends in dry run and frozen; recurring moves get new journal identities after another pool decision and reasons use the actual reset comparison.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
+    """Program login choices are advice only; deduplication is the latest pool decision.
+
+    Each recurrence has its own instance id, so a prior week's notice cannot
+    suppress this week's move. The same live decision is still never retried.
+    """
     allocation, now = record["allocation"], problem["now"]
     acting = state["mode"] == "acting" and not state.get("frozen") and bool(state.get("acting_on"))
     edge = chatgpt_period_edge(problem, state, last)
     record["chatgpt_edge_anchor"] = state.get("chatgpt_edge_anchor")
     known = {action["id"] for action in history}
+    latest = {}
+    for action in sorted(history, key=lambda a: (a["at"], a.get("decision_sequence", 0), a["id"])):
+        if (action["kind"] == "login_switch" or
+                action["kind"] == "login_notice" and action.get("decision_kind") == "recommendation"):
+            latest[action["pool"]] = action
     # A crash can leave a written switch without its Manager notice. Complete
     # only that notice, never the switch, even if the live selection has moved.
     for action in history:
@@ -1846,37 +1932,67 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                     not in {"switched", "already selected"}):
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history)
-    choices = planned_logins(fresh_logins, problem["windows"])
+    choices, pool_states = pool_login_targets(problem)
     for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
+        previous = latest.get(pool)
+        comparison = {"selected": running.get(field), "target": choices.get(pool),
+                      "decision": "switch" if acting else "recommendation",
+                      "latest_action": previous["id"] if previous else None}
+        record.setdefault("login_comparisons", {})[pool] = comparison
         if pool not in choices:
+            reasons = "; ".join(row["reason"] for account, row in pool_states.items()
+                                if account.startswith(pool + ":"))
+            subject = "New Claude work" if pool == "claude" else "ChatGPT"
             allocation["notes"].append(
-                f"{pool}: no fresh positive-work login choice this look; a retained allocation is not a switch plan")
+                f"{subject} has no login with pool room this look: {reasons or 'no pool windows were readable'}; no switch decided")
             continue
         selected, target = running.get(field), choices[pool]
         if selected is None:
             allocation["notes"].append(f"{pool}: selected login is unreadable; no switch decided and nothing paused")
             continue
+        why = login_pool_reason(pool, selected, target, pool_states)
         if selected == target:
+            subject = "New Claude work" if pool == "claude" else "ChatGPT"
+            allocation["notes"].append(f"{subject} stays on {selected}: {why}.")
             continue
         capped = f"chatgpt:{selected}" in hard
         if pool == "chatgpt" and acting and not (edge or capped):
             allocation["notes"].append(
-                f"ChatGPT {selected} → {target}: waits for a period edge or the active account's hard cap; no switch this look")
+                f"ChatGPT {selected} → {target}: waits for a period edge or the active account's hard cap; why: {why}; no switch this look")
             continue
         kind = "switch" if acting else "recommendation"
-        ident = digest({"pool": pool, "selected": selected, "target": target, "decision": kind})
-        why = (f"{selected} reached its hard cap" if pool == "chatgpt" and capped else
-               "a period edge" if pool == "chatgpt" else f"{target}'s room resets first")
+        same = previous is not None and (
+            previous["selected"], previous["target"], previous["decision_kind"]) == (selected, target, kind)
+        observed = last.get("login_comparisons", {}).get(pool, {})
+        completed_after = previous is not None and (
+            previous["at"] < last.get("look", -math.inf) or
+            observed.get("latest_action") == previous["id"])
+        if same and completed_after and (
+                observed.get("selected") is not None and observed["selected"] != selected or
+                observed.get("target") is not None and observed["target"] != target or
+                observed.get("decision") is not None and observed["decision"] != kind):
+            same = False
+        sequence = previous.get("decision_sequence", 0) if same else (
+            previous.get("decision_sequence", 0) + 1 if previous else 1)
+        if same:
+            ident = (previous["id"] if kind == "switch" else
+                     previous.get("decision_action_id") or previous["id"].removeprefix("notice:"))
+        else:
+            decision = digest({"pool": pool, "selected": selected, "target": target, "decision": kind})
+            ident = digest({"decision": decision, "sequence": sequence,
+                            "previous": previous["id"] if previous else None})
+        if pool == "chatgpt" and (edge or not acting):
+            why += "; a period edge" if acting else "; the first acting look is a period edge"
         action = {"id": ident, "kind": "login_switch", "key": f"login:{pool}", "pool": pool,
                   "words": "new Claude work" if pool == "claude" else "ChatGPT",
                   "selected": selected, "target": target, "decision_kind": kind,
                   "mode": allocation["mode"] if acting else "frozen" if state.get("frozen") else "dry_run",
                   "why": why, "at": now, "text": "",
                   "edge_anchor": state.get("chatgpt_edge_anchor"),
+                  "decision_sequence": sequence,
                   "arguments": login_arguments(pool, target), "attempted": True}
         if acting:
-            previous = next((a for a in history if a["id"] == ident), None)
-            if previous is None:
+            if not same:
                 record_action(record, path, action, execute=True)
                 known.add(ident)
                 if crash:
@@ -1892,6 +2008,7 @@ def perform_login_switches(record, path, problem, running, state, history, last,
         else:
             allocation["notes"].append(login_line(action))
         login_notice(record, path, action, known, history)
+        comparison["latest_action"] = action["id"] if acting else "notice:" + action["id"]
 
 
 # @beacon[
@@ -1952,7 +2069,7 @@ def fallback_render(allocation, state, programs):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses the solver or the last allocation with a fresh greedy fill; exposes positive-work login choices separately so a historical fallback cannot drive a switch.,
+#   comment=Uses the solver or the last allocation with a fresh greedy fill; exposes fresh program login advice while the global selector independently follows pool room.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
     try:
