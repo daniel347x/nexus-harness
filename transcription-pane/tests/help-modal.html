@@ -47,10 +47,11 @@
       JSON.stringify(content.glance.columns)===JSON.stringify(['Kind','Modes','The long answer lives','What comes back to the caller'])&&
       content.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='A job>jobs|A question or a look>questions|A message>messages'&&
       content.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&content.glance.whyTitle&&content.glance.why.length===3&&/tool mode/.test(content.glance.why[2]));
-    check('content: two tabs, the kinds then the Glossary; the sections match the table\'s rows, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
-      content.tabs.length===2&&kinds.sections.length>=3&&gloss.id==='glossary'&&
+    check('content: two tabs, the kinds then the Glossary; the sections match the table\'s rows, then the boom stage by stage, then the asides ('+kinds.sections.map(s=>s.id).join(' · ')+')',
+      content.tabs.length===2&&kinds.sections.length>=4&&gloss.id==='glossary'&&
       kinds.sections.slice(0,3).map(s=>s.id+':'+s.title).join('|')==='jobs:Jobs|questions:Questions or looks|messages:Messages'&&
-      kinds.sections.slice(3).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
+      kinds.sections[3].id==='boom-stages'&&!kinds.sections[3].aside&&
+      kinds.sections.slice(4).every(s=>s.aside)&&kinds.columns.join('|')==='The prompt goes in|The long answer lives|What comes back');
     check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=17&&new Set(ids).size===ids.length&&
       all.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])));
     check('content: Jobs runs workers first, then the forklift, a plain note, the quick program, then inside a program',
@@ -102,6 +103,57 @@
       /the card/.test(all.find(e=>e.id==='no-summary-boom').brief[0].title)&&/not the program's root note, which can run to hundreds of KB/.test(said('no-summary-boom'))&&
       /`oc\.sh card`/.test(said('no-summary-boom'))&&/refused past 1,400/.test(said('no-summary-boom'))&&/Three ways to boom one program/.test(said('no-summary-boom'))&&
       /a short message prints whole/.test(said('no-summary-boom'))&&/would recurse/.test(said('no-summary-boom')));
+    // ---- The boom, stage by stage: what each of its readers receives (the code at companion main 75603a9)
+    const stages=kinds.sections.find(s=>s.id==='boom-stages')||{items:[],lead:[]},stageTables=stages.items.filter(i=>i.table).map(i=>i.table);
+    const under=name=>{const at=stages.items.findIndex(i=>i.group&&i.group.includes(name));let out='';
+      for(let i=at+1;at>=0&&i<stages.items.length&&!stages.items[i].group;i++)out+=JSON.stringify(stages.items[i]);return out;};
+    const has=(text,...patterns)=>patterns.every(p=>p.test(text));
+    check('content: The boom, stage by stage is a section of its own, with no entries: two modes, one material; the two modes on one table (under, over, the threshold: 300K, and 250K by default); then its two footnotes, the delta (*) and the thread (†)',
+      kinds.sections.indexOf(stages)===3&&stages.title==='The boom, stage by stage'&&!entriesOf(stages).length&&(stages.cards||[]).length===2&&
+      /Two modes, one material/.test(stages.lead[0])&&has(stages.lead.join(' '),/Both are fed the same material/,/only two boom modes that call a frontier model/)&&
+      stages.items.findIndex(i=>i.table)===1&&stageTables[0].columns.join('|')==='|Under the threshold|Over the threshold|The threshold'&&stageTables[0].rows.length===2&&
+      stageTables.every(t=>t.rows.every(r=>r.length===t.columns.length&&r.every(Boolean)))&&
+      has(stageTables[0].rows[0].join('\n'),/^\*\*Standing account\*\*/,/No gatherer: the writer reads the whole packet/,/about 450K tokens/,/a delta\*\./,/\*\*300K tokens\*\*/)&&
+      has(stageTables[0].rows[1].join('\n'),/^\*\*Tool mode\*\*/,/The gatherer still runs/,/about 200K tokens/,/\*\*250K tokens by default\*\*/,/`medium` 150K/)&&
+      (()=>{const notes=stages.items.filter(i=>i.note).map(i=>i.note);return notes.length===3&&has(notes[0],/no threshold changes what it is given/,/700K tokens/,/375K by default/)&&
+        has(notes[1],/^\* \*\*The standing account's \[\[delta\]\]\*\*/,/three deltas/,/a day old/)&&has(notes[2],/^† \*\*Tool mode's \[\[thread\]\]:\*\*/,/last ten/,/80K tokens/,/--standalone/);})());
+    check('content: who is handed what, the four readers side by side: the frame to all four, inline and whole; the references block never to the writer; the sessions index to tool mode only; the table of contents to gatherers only; the packet a file for a gatherer',
+      stageTables[1].columns.length===5&&(()=>{const row=name=>stageTables[1].rows.find(r=>r[0].includes(name))||[];
+        return row('The frame').slice(1).every(c=>c==='Inline, whole.')&&/^Never/.test(row('references block')[1])&&row('references block').slice(2).every(c=>c==='Inline.')&&
+          /^Never/.test(row('sessions index')[1])&&/^Never/.test(row('sessions index')[2])&&row('sessions index').slice(3).every(c=>c==='Inline.')&&
+          /^Never/.test(row('table of contents')[1])&&/132,000/.test(row('table of contents')[2])&&/^Never/.test(row('table of contents')[4])&&
+          /A file, whole/.test(row('The packet')[2])&&has(row('The packet')[3],/A file, whole/,/264,000/)&&/Only over 300K tokens/.test(row('Runs')[2]);})());
+    check('content: the packet holds the program\'s own material only (nothing merely referenced is rendered), earlier-record Docks included; what is guaranteed and what is soft; earlier plans labelled not current, one live ConductorState',
+      has(under('The packet'),/own material only/,/earlier-record Dock/,/Nothing merely referenced is ever rendered into it/,/\(not current\)/,/the one live ConductorState/,
+        /Guaranteed, whatever the size/,/\*\*Soft:\*\*/,/400,000 characters/,/100,000 characters/,/## Source qualifications/));
+    check('content: the always-read frame: the Card whole, the SkyView, every current Brief, a quick program\'s assignment; always inline, never only in a file; every reader, the same text; the fallback only past half the ceiling (770,000 · 412,500)',
+      has(under('always-read frame'),/each part whole/,/📇 Card/,/\[\[SkyView\]\]/,/every current \[\[Brief\]\]/,/original assignment/,/Always inline in the prompt, never only in a file/,
+        /every reader, the same text/,/never depends on a gatherer/,/770,000 characters/,/412,500/,/never cropped/));
+    check('content: the references block: Part A parsed never pasted, the curated DECISION list (only what the packet neither carries nor names); every gatherer and the answering agent, never the standing account\'s writer, and why',
+      has(under('references block'),/outside it/,/Part A: what the StageConfiguration names/,/`policy:` block/,/Parsed, never pasted/,/curated DECISION list/,/neither carries nor names/,
+        /Never the DECISION's body/,/every gatherer, in both modes/,/tool mode's answering agent/,/Who does not:\*\* the standing account's writer/,/no tools to open them/,/never capped, never cropped/));
+    check('content: what tool mode adds (an index of the program\'s sessions only, the thread, the question last) and the delta\'s two files; the thresholds with their numbers, and none on what a gatherer may read',
+      has(under('What tool mode adds'),/one part, the program's sessions/,/The standing account gets no index/,/`earlier N`/,/`C0001`/)&&
+      has(under('Routing by size'),/characters ÷ 2\.2/,/300K tokens/,/250K by default/,/About 450K tokens/,/0\.8 × D/,/700K tokens/,/1\.5 × D/,/No limit: the whole packet file/,/132,000 characters inline/,/264,000 characters/));
+    check('content: the table of contents: gatherers only, block ids (B0001, in each block\'s own heading), a line\'s grammar, its groups, the 132,000 budget and the walk-back (DECISION and FINAL lines last, the oldest first; the current records never), packet-toc.md',
+      has(under('The table of contents'),/For gatherers only/,/never the writer, never the answering agent/,/`B0001`/,/`### B0001 · …`/,/‹id› L‹first›-‹last› ‹size› ‹kind› ‹handle› ‹title›/,/`DECISION\+`/,
+        /`packet-toc\.md`/,/132,000 characters/,/keeps its DECISION and FINAL\/PREFIX lines/,/the oldest first/,/Never folded or collapsed, at any size/,/by reference/));
+    check('content: a small program\'s packet inline (the outside job only, at most 264,000 characters, byte for byte the file); the gatherer hands over a list, not a write-up, and Python renders every item',
+      has(under('inline packet'),/`outside` job only/,/264,000 characters/,/byte for byte the file/,/\*\*Never\*\* on the `select` job/)&&
+      /a list, not a write-up/.test(JSON.stringify(stages))&&has(under('What the gatherer hands over'),/`ap HANDLE`/,/`symbol NAME`/,/beacon\.snippet/,/`earlier N` \(tool mode\)/,/three places only/)&&
+      has(under('How Python renders the list'),/Python fetches every item/,/already in the packet/,/SECTION 3\/12/,/Research source gap/,/## Gathered for this question/,/view_run --measure/));
+    check('content: each reader\'s prompt in order (inline or a file), the ceiling\'s steps and what is never dropped, and the headings above every block',
+      (()=>{const order=stageTables.find(t=>t.columns[0]==='Reader')||{rows:[]},heads=stageTables.find(t=>t.columns[0]==='Where')||{rows:[]};
+        return order.rows.length===6&&has(order.rows[2].join('\n'),/over 300K only/,/`# The frame` → `# The references` → the table of contents/)&&
+          has(order.rows[3].join('\n'),/job `outside`/,/`# The packet`/)&&has(order.rows[5].join('\n'),/answering agent/,/`## Gathered for this question`/,/your question, last/)&&
+          heads.rows.length===7&&has(JSON.stringify(heads),/### B0412 · decision/,/### C0001/,/SECTION 3\/12/,/\[snippet:/,/Research source gap/);})()&&
+      has(under('The ceiling'),/One trim turn/,/the oldest evidence is dropped/,/Never dropped:\*\* the frame/,/every DECISION/,/no model is called/));
+    check('content: the boom\'s other entries agree: tool mode\'s under-threshold case is never called the direct route; both modes read the earlier-record Docks; the look-or-ask table says what each is handed; the Glossary has the new words',
+      !/direct route/i.test(everything)&&!/which the standing account does not read/.test(everything)&&/as for the standing account/.test(said('tool-mode'))&&
+      has(said('tool-mode'),/whole \[\[packet\]\] as a file/,/\[\[references block\]\]/,/\[\[table of contents\]\]/)&&has(said('verbose-boom'),/\[\[packet\]\]/,/always-read \[\[frame\]\]/,/The boom, stage by stage/)&&
+      boomTable.rows.some(r=>r[0]==='What it is handed'&&/\[\[packet\]\]/.test(r[1])&&/\[\[references block\]\]/.test(r[2]))&&
+      ['packet','frame','references block','curated decision list','table of contents','block id','inline packet','earlier-record dock','manifest','dossier','delta','ceiling','decision','final']
+        .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -141,8 +193,8 @@
     check('desktop: below, a table of contents on the left and one section on the right, most of the width ('+Math.round(rect(main()).width/box().width*100)+'%)',
       shown(toc())&&rect(toc()).right<=rect(main()).left+1&&Math.abs(rect(toc()).top-rect(main()).top)<2&&rect(main()).width>=box().width*.72&&
       rect(toc()).top>=rect(q('.opc-help-tabs')).bottom-1);
-    check('desktop: the contents list Jobs, Questions or looks, Messages, then Doorbells and Edge cases; Jobs is on show with its entries listed',
-      secs().map(s=>s.querySelector('b').textContent).join('|')==='Jobs|Questions or looks|Messages|Doorbells|Edge cases'&&current()==='jobs'&&
+    check('desktop: the contents list Jobs, Questions or looks, Messages and The boom, stage by stage, then Doorbells and Edge cases; Jobs is on show with its entries listed',
+      secs().map(s=>s.querySelector('b').textContent).join('|')==='Jobs|Questions or looks|Messages|The boom, stage by stage|Doorbells|Edge cases'&&current()==='jobs'&&
       qa('.opc-help-toc-items').filter(shown).length===1&&qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item').length===7&&
       qa('.opc-help-page').filter(shown).length===1&&shown(pageOf('jobs'))&&qa('tbody tr',table())[0].classList.contains('opc-help-here'));
     const entries=id=>qa('details.opc-help-entry',pageOf(id)),entry=id=>q('#opc-help-e-'+id);
@@ -207,10 +259,20 @@
       entries('messages').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='steer steer-manager'&&entries('messages').every(e=>/delivery confirmation/.test(cells(e)[2].textContent))&&
       main().scrollTop===0&&qa('tbody tr',table())[2].classList.contains('opc-help-here'));
     secs()[3].click();await sleep(10);
+    const sp=()=>pageOf('boom-stages'),spTables=()=>qa('.opc-help-table',sp());
+    check('desktop: The boom, stage by stage, a section of its own above the rule: the two modes on one table, its three notes, who is handed what, then every stage under its own heading; no entry rows, no row of the organizing table marked, the page never wider',
+      current()==='boom-stages'&&shown(sp())&&!secs()[3].classList.contains('opc-help-aside')&&secs()[4].classList.contains('opc-help-aside')&&
+      !qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here'))&&!q('.opc-help-cols',sp())&&!qa('details.opc-help-entry',sp()).length&&
+      qa('.opc-help-card',sp()).length===2&&spTables().length===stageTables.length&&
+      qa('thead th',spTables()[0]).map(t=>t.textContent).join('|')==='|Under the threshold|Over the threshold|The threshold'&&qa('tbody tr',spTables()[0]).length===2&&
+      qa('thead th',spTables()[1]).length===5&&qa('.opc-help-note',sp()).length===3&&/^\* The standing account/.test(qa('.opc-help-note',sp())[1].textContent)&&/^† Tool mode/.test(qa('.opc-help-note',sp())[2].textContent)&&
+      qa('.opc-help-group',sp()).length===stages.items.filter(i=>i.group).length&&/Stage 1 · The packet/.test(qa('.opc-help-group',sp())[2].textContent)&&
+      /Stage 11 · The ceiling/.test(sp().textContent)&&main().scrollTop===0&&main().scrollHeight>main().clientHeight&&main().scrollWidth<=main().clientWidth+1);
+    secs()[4].click();await sleep(10);
     check('desktop: Doorbells, out of the way at the end of the contents: a table of the wait, when it rings and what it carries',current()==='doorbells'&&
       qa('.opc-help-table thead th',pageOf('doorbells')).map(t=>t.textContent).join('|')==='The wait|Rings when|Carries'&&qa('.opc-help-table tbody tr',pageOf('doorbells')).length>=5&&
       !qa('tbody tr',table()).some(r=>r.classList.contains('opc-help-here')));
-    secs()[4].click();await sleep(10);
+    secs()[5].click();await sleep(10);
     check('desktop: Edge cases, last: named cases, asking a busy agent among them',current()==='edges'&&qa('.opc-help-cases dt',pageOf('edges')).length>=6&&
       /middle of its work/.test(q('.opc-help-cases dt',pageOf('edges')).textContent));
 
@@ -279,6 +341,12 @@
       [...pask.querySelectorAll('.opc-help-fields dd, .opc-help-block')].every(n=>n.scrollWidth<=n.clientWidth+1&&inside(n))&&pbody.scrollWidth<=pbody.clientWidth+1);
     pask.querySelector('summary .opc-help-term').click();await sleep(10);
     check('phone: a tap on a term shows its definition inside the screen',shown(pq('.opc-help-tip'))&&rect(pq('.opc-help-tip')).left>=0&&rect(pq('.opc-help-tip')).right<=pw.innerWidth+1&&pask.open);
+    pov.querySelectorAll('.opc-help-toc-sec')[3].click();await sleep(10);
+    const pst=pq('.opc-help-page[data-section="boom-stages"]'),pmodes=pst.querySelector('.opc-help-table tbody tr');
+    check('phone: The boom, stage by stage: each row of its tables is a card, a cell under its column\'s name, and nothing is wider than the screen',shown(pst)&&!shown(pask)&&
+      pw.getComputedStyle(pmodes).display==='block'&&pw.getComputedStyle(pmodes.cells[1],'::before').content==='"Under the threshold"'&&
+      pw.getComputedStyle(pmodes.cells[3],'::before').content==='"The threshold"'&&rect(pmodes.cells[2]).top>=rect(pmodes.cells[1]).bottom-1&&
+      [...pst.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card')].every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[1].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
