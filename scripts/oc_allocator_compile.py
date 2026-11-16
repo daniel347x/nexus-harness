@@ -1,0 +1,432 @@
+"""Dan's words and lists into allocator-programs/1, without Workflowy or a solver.
+
+Contract [ap:1J8RYL] rev 1, §5.4 and §6.2–§6.5. The page owns every
+ladder name and role mapping. LANGUAGE owns the vocabulary and its numbers.
+Unknown page keys are text; unresolved seats are reported, not guessed.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from oc_allocator import Agents, AGENTS_DIR, RULES, model_family, provider_families, _group_of, _ledger_settings
+
+
+# @beacon[
+#   id=oc-allocator-compile@LANGUAGE,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The allocator's one language table: ordinal classes tiers care audit levels and derived defaults from the locked contract.,
+# ]
+LANGUAGE = {
+    "classes": {
+        "critical": {"share": 1.0, "patience_hours": 12, "acceptable_after_hours": 4, "last_resort_after_hours": 12},
+        "important": {"share": 1 / 2, "patience_hours": 36, "acceptable_after_hours": 12, "last_resort_after_hours": 36},
+        "ordinary": {"share": 1 / 3, "patience_hours": 72, "acceptable_after_hours": 23, "last_resort_after_hours": 72},
+        "background": {"share": 1 / 4, "patience_hours": 168, "acceptable_after_hours": 54, "last_resort_after_hours": 168},
+    },
+    "tiers": {
+        "preferred": {"rating_band": [1, 3], "rating": 1, "q": 1.0},
+        "acceptable": {"rating_band": [4, 6], "rating": 4, "q": 0.8},
+        "last_resort": {"rating_band": [7, 9], "rating": 7, "q": 0.5},
+    },
+    "care": {
+        "strict": {"importance": 10, "band": [10, 10]},
+        "careful": {"importance": 8, "band": [8, 9]},
+        "flexible": {"importance": 5, "band": [5, 7]},
+        "open": {"importance": 2, "band": [1, 4]},
+    },
+    "audit_levels": {
+        "thorough": {"each": "dual", "repair_rounds": 2, "wave": False},
+        "standard": {"each": "single", "repair_rounds": 1, "wave": False},
+        "light": {"each": None, "repair_rounds": 1, "wave": True},
+    },
+    "audit_add_on": "final",
+    "defaults": {
+        "class": "ordinary", "care": "strict", "queue_decay": 0.9,
+        "aim": 0.95, "hard_cap": 1.0, "window_watch": 0.9, "unfilled": 0.9,
+        "throttle_hours": 4, "wait_hours": 3, "credit_hours": 24,
+        "seat_stand_hours": 6, "dwell_minutes": 45, "kappa_line_hours": 0.25,
+        "near_tie": 0.01, "max_lines": 3, "look_minutes": 15, "solve_seconds": 10,
+        "period_grid_hours": [6, 12, 18, 24, 36, 48, 72, 96, 120, 144, 168],
+    },
+}
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("OC_ALLOCATOR_STATE", "~/.local/state/opencode-companion/allocator")).expanduser()
+
+
+def care_value(value, where="care") -> tuple[str, int]:
+    if value in LANGUAGE["care"] if isinstance(value, str) else False:
+        return value, LANGUAGE["care"][value]["importance"]
+    if type(value) is int and 1 <= value <= 10:
+        return next((name, value) for name, row in LANGUAGE["care"].items()
+                    if row["band"][0] <= value <= row["band"][1])
+    raise ValueError(f"{where}: use strict, careful, flexible, open, or an importance from 1 to 10")
+
+
+def rating_tier(rating) -> str | None:
+    if type(rating) is not int or not 1 <= rating <= 10:
+        raise ValueError("ratings: use a rating from 1 to 10")
+    return next((name for name, row in LANGUAGE["tiers"].items()
+                 if row["rating_band"][0] <= rating <= row["rating_band"][1]), None)
+
+
+def _role(value) -> str:
+    # StageConfiguration identifiers use underscores; ledger labels use spaces.
+    return " ".join(str(value).replace("_", " ").casefold().split())
+
+
+class SeatCatalog:
+    """Resolve names exactly, then quick-NAME, or every route of model@level.
+
+    Agents owns the model reader and the allocator's existing provider-prefix
+    mapping owns the pools, including registry-defined ledger providers.
+    """
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.agents = Agents(self.directory)
+        families = provider_families()
+        for account, settings in _ledger_settings().items():
+            families[account.split(":", 1)[-1]] = tuple(f"{p}/" for p in settings.get("providers", []))
+        self.table = sorted(((prefix, pool) for pool, prefixes in families.items()
+                             for prefix in prefixes), key=lambda item: (-len(item[0]), item))
+        self.cache = {}
+
+    def route(self, name):
+        if name in self.cache:
+            return self.cache[name]
+        model = self.agents.model(name, "seat")
+        text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
+        line = re.search(r"^model:\s*(\S+)", text, re.M)
+        ref = line.group(1).strip("'\"")
+        level = ref.partition("#")[2] or "default"
+        result = {"agent": name, "seat": f"{model.rsplit('/', 1)[-1]}@{level}",
+                  "model": model, "pool": _group_of(self.table, model)}
+        self.cache[name] = result
+        return result
+
+    def resolve(self, entry):
+        if not isinstance(entry, str):
+            return []
+        if "@" in entry:
+            routes = []
+            for file in sorted(self.directory.glob("*.md")):
+                try:
+                    route = self.route(file.stem)
+                except (ValueError, OSError):
+                    continue
+                if route["seat"] == entry:
+                    routes.append(route)
+            return routes
+        for name in (entry, f"quick-{entry}"):
+            try:
+                return [self.route(name)]
+            except (ValueError, OSError):
+                continue
+        return []
+
+
+def _listed(block, catalog, unresolved, where):
+    """Canonical seats, with ratings overriding tiers even across route aliases."""
+    rows = {}
+    for tier, language in LANGUAGE["tiers"].items():
+        entries = block.get(tier, [])
+        entries = [entries] if isinstance(entries, str) else entries or []
+        for entry in entries:
+            _enter(rows, entry, language["rating"], catalog, unresolved, where, "ladder")
+    for entry, rating in (block.get("ratings") or {}).items():
+        rating_tier(rating)
+        routes = catalog.resolve(entry)
+        if not routes:
+            unresolved.append({"entry": entry, "where": where})
+        for route in routes:
+            old = rows.get(route["seat"])
+            if old:
+                old["rating"] = rating
+                _add_route(old, route)
+            else:
+                _enter(rows, entry, rating, catalog, unresolved, where, "ladder")
+    return rows
+
+
+def _add_route(row, route):
+    out = {key: route[key] for key in ("agent", "pool")}
+    if out not in row["routes"]:
+        row["routes"].append(out)
+
+
+def _enter(rows, entry, rating, catalog, unresolved, where, source):
+    routes = catalog.resolve(entry)
+    if not routes:
+        unresolved.append({"entry": entry, "where": where})
+    for route in routes:
+        seat = route["seat"]
+        if seat not in rows:
+            rows[seat] = {"agent": entry, "seat": seat, "rating": rating,
+                          "routes": [], "source": source, "family": model_family(route["model"])}
+        _add_route(rows[seat], route)
+
+
+def _keys(entries, catalog, unresolved, where):
+    result = set()
+    for entry in entries or []:
+        routes = catalog.resolve(entry)
+        if not routes:
+            unresolved.append({"entry": entry, "where": where})
+        result.update(route["seat"] for route in routes)
+    return result
+
+
+def _cast_rows(data, supplied):
+    if isinstance(supplied, dict):
+        supplied = supplied.get("cast")
+    rows = supplied if supplied is not None else data.get("cast", [])
+    if not rows:
+        rows = data.get("running_sessions", [])
+    return rows if isinstance(rows, list) else []
+
+
+def _strict_seats(rows, roles, catalog, unresolved, where, fallback):
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or _role(row.get("role")) not in {_role(r) for r in roles}:
+            continue
+        if row.get("agent") and catalog.resolve(row["agent"]):
+            _enter(result, row["agent"], 1, catalog, unresolved, where, "cast")
+        elif row.get("model"):
+            ref = row["model"]
+            level = row.get("variant") or row.get("level") or ref.partition("#")[2] or "default"
+            seat = f"{ref.split('#')[0].rsplit('/', 1)[-1]}@{level}"
+            _enter(result, seat, 1, catalog, unresolved, where, "cast")
+            if seat not in result:
+                result[seat] = {"agent": row.get("agent"), "seat": seat, "rating": 1, "routes": [],
+                                "source": "cast", "family": model_family(ref), "label": "prior"}
+    if not result:
+        # A price prior, not permission to send a different seat.
+        result = copy.deepcopy({k: v for k, v in fallback.items() if v["rating"] == 1})
+        for row in result.values():
+            row.update(source="cast", label="prior")
+    return result
+
+
+def _exceptions(policy, block, roles, groups):
+    result = {}
+    exceptions = policy.get("exceptions") or {}
+    for group, members in groups.items():
+        if block in members:
+            result.update(exceptions.get(group) or {})
+    result.update(exceptions.get(block) or {})
+    for role in roles:
+        for key, value in exceptions.items():
+            if _role(key) == _role(role):
+                result.update(value or {})
+    return result
+
+
+def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
+           where, company, deciding, cash_routes, sensitive=False):
+    care, importance = care_value(exception.get("care", importance), where)
+    strict = importance == 10
+    if sensitive:
+        strict = False
+        care, importance = "careful", LANGUAGE["care"]["careful"]["importance"]
+        exception = {}
+    if strict:
+        seats = _strict_seats(strict_rows, roles, catalog, unresolved, where, base)
+    else:
+        seats = copy.deepcopy(base)
+        lowest = max((row["rating"] for row in base.values()
+                      if row["rating"] < 10 and row["rating"] + importance <= 11), default=1)
+        if "only" in exception:
+            only = {}
+            for entry in exception["only"] or []:
+                _enter(only, entry, lowest, catalog, unresolved, where, "exception")
+            for key, row in only.items():
+                if key in base:
+                    row.update(rating=base[key]["rating"])
+            seats = only
+        never = _keys(exception.get("never"), catalog, unresolved, where)
+        for entry in exception.get("add") or []:
+            additions = {}
+            _enter(additions, entry, lowest, catalog, unresolved, where, "exception")
+            for key, row in additions.items():
+                if "only" not in exception or key in seats:
+                    seats.setdefault(key, row)
+        seats = {key: row for key, row in seats.items()
+                 if key not in never and row["rating"] < 10 and row["rating"] + importance <= 11}
+        if sensitive:
+            seats = {key: row for key, row in seats.items() if rating_tier(row["rating"]) == "preferred"}
+    out, removed = [], []
+    for seat, row in seats.items():
+        rule = None
+        if company and row["family"] in RULES["no_chinese"]:
+            rule = "rule:company_facing"
+        elif deciding and row["family"] != "claude" and seat not in base:
+            rule = "rule:deciding"
+        if rule:
+            removed.append({"seat": seat, "rule": rule})
+            continue
+        row = copy.deepcopy(row)
+        if cash_routes is not None:
+            row["routes"] = [r for r in row["routes"] if r["pool"] != "openrouter" or r["agent"] in cash_routes]
+            if not row["routes"] and row["source"] != "cast":
+                continue
+        tier = rating_tier(row["rating"]) or "preferred"
+        row.update(tier=tier, q=LANGUAGE["tiers"][tier]["q"])
+        out.append(row)
+    out.sort(key=lambda row: row["rating"])  # stable: page order wins inside a tier
+    return {"roles": list(roles), "care": care, "importance": importance,
+            "strict": strict, "seats": out, "removed": removed}
+
+
+# @beacon[
+#   id=oc-allocator-compile@compile_programs,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Compiles page-owned ladders role mappings and program policy with binding lists ordinal care cast strictness role overrides sensitive pieces and the standing seat filters; reports unresolved names without guessing.,
+# ]
+def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
+    """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
+
+    Family separation is an allocation constraint, emitted as a rule rather than
+    deleting valid alternatives prematurely. Role exceptions stay role-local
+    (Conductor ruling [ap:SD8G8S]), never the union of their admitted seats.
+    """
+    block = statements.get("ladders", {}).get("block") or {}
+    ladders = block.get("seat_ladders") or {}
+    roles = block.get("roles") or {}
+    groups = block.get("groups") or {}
+    rules = block.get("rules") or {}
+    deciding = rules.get("deciding_ladders") or []
+    catalog = SeatCatalog(agents_dir)
+    unresolved, programs = [], []
+    cash = rules.get("cash_routes")
+    cash_routes = None if cash is None else {r["agent"] for entry in cash for r in catalog.resolve(entry)}
+    for place, entry in enumerate(statements.get("queue", {}).get("entries") or [], 1):
+        root = entry.get("program")
+        key = root or entry.get("key") or f"queue:{place}"
+        data = statements.get("programs", {}).get(root) or {}
+        policy = data.get("policy")
+        policy = entry if not policy else policy
+        class_name = policy.get("class", LANGUAGE["defaults"]["class"])
+        if class_name not in LANGUAGE["classes"]:
+            raise ValueError(f"{key}.policy.class: use critical, important, ordinary, or background")
+        class_row = LANGUAGE["classes"][class_name]
+        care, importance = care_value(policy.get("care", LANGUAGE["defaults"]["care"]), f"{key}.policy.care")
+        if not roles:
+            care, importance = care_value("strict")
+        notes = []
+        if not roles:
+            notes.append("No roles mapping: every program keeps its cast as written (strict).")
+        if not deciding:
+            notes.append("No rules.deciding_ladders designation; no ladder is inferred from a role name.")
+        rows = _cast_rows(data, (cast or {}).get(root))
+        company = bool(data.get("company_facing"))
+        program = {
+            "key": key, "program": root, "words": entry.get("words") or data.get("title") or key,
+            "queue_place": place, "queue_weight": LANGUAGE["defaults"]["queue_decay"] ** (place - 1),
+            "class": class_name, "share": class_row["share"], "patience_hours": class_row["patience_hours"],
+            "care": care, "importance": importance, "company_facing": company,
+            "hard": bool(policy.get("hard", False)), "cap": (policy.get("bucket") or {}).get("cap"),
+            "hold": bool(entry.get("hold", False)), "hold_lines": policy.get("hold_lines"),
+            "max_lines": policy.get("max_lines", LANGUAGE["defaults"]["max_lines"]),
+            "sensitive": policy.get("sensitive") or [], "start": entry.get("start"),
+            "audit_levels": [], "audit_level_fixed": policy.get("audit_level"),
+            "audit_strict": importance == 10, "final_audit": bool(policy.get("final_audit", False)),
+            "ladders": {}, "role_overrides": {}, "sensitive_ladders": {},
+            "cast": copy.deepcopy(rows), "unmapped_roles": [], "notes": notes,
+            "rules": {"company_facing": True, "deciding_ladders": deciding, "different_families": True},
+        }
+        share = (policy.get("bucket") or {}).get("share", class_row["share"])
+        if isinstance(share, str) and "/" in share:
+            numerator, denominator = share.split("/", 1)
+            share = float(numerator) / float(denominator)
+        program["share"] = float(share)
+        for tier, language in LANGUAGE["tiers"].items():
+            level = (block.get("audit_levels") or {}).get(tier)
+            levels = [level] if isinstance(level, str) else level or []
+            for level in levels:
+                if level in LANGUAGE["audit_levels"] and (importance == 10 or language["rating"] + importance <= 11):
+                    program["audit_levels"].append({"level": level, "tier": tier, "q": language["q"]})
+        for name, raw in ladders.items():
+            definition = raw or {}
+            mapped = [role for role, ladder in roles.items() if ladder == name]
+            tiers = definition.get("company_facing", definition) if company else definition
+            base = _listed(tiers or {}, catalog, unresolved, f"seat_ladders.{name}")
+            exception = _exceptions(policy, name, [], groups)
+            if not roles or not mapped:
+                exception = {**exception, "care": "strict"}
+            args = (rows, mapped, catalog, unresolved, f"{key}.{name}",
+                    company, name in deciding, cash_routes)
+            admitted = _admit(base, exception, importance, *args)
+            admitted["exposure"] = definition.get("exposure", 1.0)
+            program["ladders"][name] = admitted
+            if program["sensitive"]:
+                program["sensitive_ladders"][name] = {
+                    **_admit(base, {}, importance, *args, sensitive=True),
+                    "exposure": admitted["exposure"],
+                }
+            for role in mapped:
+                specific = _exceptions(policy, name, [role], groups)
+                if specific != exception:
+                    role_args = (rows, [role], catalog, unresolved, f"{key}.{role}",
+                                 company, name in deciding, cash_routes)
+                    program["role_overrides"][role] = {
+                        **_admit(base, specific, importance, *role_args), "ladder": name,
+                        "exposure": admitted["exposure"],
+                    }
+        for row in rows:
+            role = row.get("role", "")
+            if not any(_role(role) == _role(r) and target in ladders for r, target in roles.items()):
+                program["unmapped_roles"].append(role)
+                notes.append(f"Unmapped role {role}: keeps its cast as written (strict).")
+        if program["sensitive"]:
+            program["sensitive_audit_level"] = "thorough"
+        programs.append(program)
+    unique = {json.dumps(row, sort_keys=True): row for row in unresolved}
+    return {
+        "schema": "allocator-programs/1", "compiled_at": statements.get("read_at"),
+        "statements_read_at": statements.get("read_at"), "programs": programs,
+        "unresolved": list(unique.values()), "language": copy.deepcopy(LANGUAGE),
+        "roles": copy.deepcopy(roles), "groups": copy.deepcopy(groups),
+        "rules": copy.deepcopy(rules), "pools": copy.deepcopy(block.get("pools") or {}),
+        "text": {key: copy.deepcopy(value) for key, value in block.items()
+                 if key not in {"seat_ladders", "roles", "groups", "audit_levels", "rules", "pools"}},
+    }
+
+
+# @beacon[
+#   id=oc-allocator-compile@main,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The programs verb reads saved statements and compiles allocator-programs/1 on the fast path without Workflowy.,
+# ]
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="oc.sh allocator programs", description=__doc__)
+    parser.add_argument("--statements", "--file", default=str(state_dir() / "statements.json"))
+    parser.add_argument("--cast", help="optional JSON mapping from program to cast rows")
+    parser.add_argument("--agents-dir", default=str(AGENTS_DIR))
+    parser.add_argument("--out")
+    parser.add_argument("--json", action="store_true", help="emit allocator-programs/1 (also the default)")
+    args = parser.parse_args(argv)
+    try:
+        statements = json.loads(Path(args.statements).read_text(encoding="utf-8"))
+        cast = json.loads(Path(args.cast).read_text(encoding="utf-8")) if args.cast else {}
+        result = compile_programs(statements, cast, args.agents_dir)
+        text = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+        else:
+            print(text, end="")
+        return 0
+    except (OSError, ValueError, TypeError) as error:
+        print(f"programs: {error}", file=sys.stderr)
+        return 2
