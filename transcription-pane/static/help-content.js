@@ -31,7 +31,7 @@ window.opcHelpContent = {
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
     + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
     + 'the same day · the *Seat allocator* tab, written before the allocator is built: against its design ([ap:ZWZOY2]), your rulings and the build\'s plan, not against code. '
-    + 'Whatever the build has not locked is marked provisional there.',
+    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design; its worked examples are not yet checked against the contract field by field, and say so.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -1054,17 +1054,17 @@ window.opcHelpContent = {
           {group: 'Once', sub: 'the setup page, *Seat ladders*', cat: 'al-once'},
           {
             id: 'al-ladders', cat: 'al-once', name: '🪜 Seat ladders', tag: 'for each role, the seats you allow, in three tiers',
-            in: 'For each role, which seats may fill it, each placed in **preferred**, **acceptable** or **last resort**, in your order. A seat is a model at a thinking level.',
+            in: 'For each role, which seats may fill it, each placed in **preferred**, **acceptable** or **last resort**. A seat is a model at a thinking level.',
             lives: 'Which seats can ever appear in that role, and how long a program waits for a better one. **A seat you do not list never runs.**',
             back: 'Until you move a seat. A change applies to every program from the next look.',
             brief: [
               {title: 'What a ladder is', lines: [
-                'One ladder for each block of roles: implementers, authors, findings, deciding, the Conductor, support, helpers. On each, you drag the seats you would allow into three tiers. The Manager drafts all of them from today\'s cast; you correct the draft.',
-                'A seat is written `model@level`, with no route: `gpt-6.1-sol@xhigh`. The allocator picks the [[pool]] itself (DeepSeek on Go, or on OpenRouter) by room and price.',
+                'One ladder for each kind of role. The example page has eleven: the Conductor, implementers, findings, deciding, support, helpers, and five for authors, each filled on its own (prompt authors, consolidators, spec authors, planners, prose writers). On each, you drag the seats you would allow into three tiers. The Manager drafts all of them from today\'s cast; you correct the draft.',
+                'A seat is written `model@level`, with no route: `gpt-6.1-sol@xhigh`. The allocator picks the [[pool]] itself (DeepSeek on Go, or on OpenRouter) by room and price. A seat may also be written by its CAST agent name (`sol61-xhigh`).',
               ]},
               {title: 'What a tier means', lines: [
                 'A tier is not a score. It says **how long a program will wait for something better**, and the wait depends on the program\'s [[class]]: an ordinary program takes an *acceptable* seat only when its *preferred* one is more than about 23 hours away, and a *last resort* only after three days. The table at the foot of this page gives every case.',
-                'Inside a tier, your order breaks ties: the seat listed first is taken first.',
+                'Inside a tier, the seat whose pool has room that expires soonest is used first; speed decides only between seats equal on that. Your ruling.',
               ]},
               {title: 'Three rules above every ladder', lines: [
                 'They are never traded, whatever a ladder or a program says:',
@@ -1083,16 +1083,16 @@ window.opcHelpContent = {
               '    last_resort: [grok-4.7@high, deepseek-v4.1-flash@max]',
             ],
             fields: [
-              ['Where it lives', 'One page, *Seat ladders*, with a block a script reads. Its home is not decided yet (**provisional**).'],
+              ['Where it lives', 'One Workflowy page, *Seat ladders* (format `seat-ladders/1`), with a block a script reads. You tell the allocator once where it and the queue page are: `oc.sh allocator_statements settings`.'],
               ['Moving a seat', 'Say it ("move Kimi to last resort for implementers"), or edit the page. It takes effect at the next look, and only at a seat\'s next launch: nothing running is touched.'],
               ['An unlisted seat', 'Never used, by any program, at any care. When one would have helped, the [[cockpit]] names it under *Needs you*, with what it would have saved.'],
               ['A standing ruling of yours', 'For implementers, Grok is never placed above GLM. GLM (plain or Pro, not its fast variant) is acceptable.'],
               ['Your 1 to 10 ratings', 'Still accepted, as a second spelling: 1 to 3 is preferred, 4 to 6 acceptable, 7 to 9 last resort, 10 never.'],
             ],
             fine: [
-              '- The roles in each block, as the design has them (the build is still deciding between seven blocks and six: **provisional**): *implementers* are the implementer and the prose worker; *authors* the spec author, the prompt author and the planner; *findings* every finder of defects; *deciding* the adjudicator and every verdict; then the *Conductor*, *support* and *helpers*.',
+              '- Which role uses which ladder is data on the page itself, yours to edit. In the example: *implementers* serve the implementer, a quick worker and a repair leg; *spec authors* also the pre-pass; *planners* also the sidecar; *findings* the findings auditor and the whole-wave finder; *deciding* the adjudicator, the focused auditor and the single auditor; *support* the test analyst and the navigator. A role the page leaves out gets no seat choice: it keeps its cast as written, and the cockpit names it.',
               '- The cast a program was seeded with stays where it is, in its [[StageConfiguration]]. That cast is what *strict* means.',
-              '- How much one role\'s seat matters to the outcome ships with the system and is not asked of you: a Conductor, an implementer and the checkers count fully; a helper barely.',
+              '- How much a ladder\'s seat matters to the outcome is on the page too, with defaults you need not touch: a Conductor, an implementer and the checkers count fully; support a quarter; a helper a tenth.',
               '- A fast variant is a seat of its own: `gpt-6.1-sol-fast@xhigh` is not `gpt-6.1-sol@xhigh`. Matched hour by hour, Sol Fast streams about 1.3 times ordinary Sol.',
               '- A DeepSeek Conductor may be listed as a last resort; the design recommends one trial program first, on a program that is not company-facing.',
               '- The seats and levels in the examples only make them concrete. The page is yours to correct, and the exact spelling of each model in a seat is the build\'s to lock (**provisional**).',
@@ -1151,7 +1151,7 @@ window.opcHelpContent = {
                 'A quick program is a program: it runs on its own share, not on your reserve.',
               ]},
               {title: 'The cash line', lines: [
-                'OpenRouter is a prepaid balance, not a weekly allowance, so it is never filled to 85%. It follows your dollars a day. Other wallets (Claude\'s extra usage, Kimi\'s wallet) are off.',
+                'OpenRouter is a prepaid balance, not a weekly allowance, so it is not paced toward a reset. It follows your dollars a day. Other wallets (Claude\'s extra usage, Kimi\'s wallet) are off.',
               ]},
             ],
             fields: [
@@ -1180,7 +1180,7 @@ window.opcHelpContent = {
               ]},
               {title: 'A share is a ceiling, not a reservation', lines: [
                 'A share caps what a program may spend. It does not hold room empty for it. The next queued program starts whenever a pool is unfilled, and the lowest in the queue waits only when the pool has really run ahead.',
-                'Why: replayed on three weeks of your real usage, shares held as reservations landed the pools at 67 to 74%, because a program rarely uses its whole share. As ceilings they landed at 85 to 86%.',
+                'Why: replayed on three weeks of your real usage, shares held as reservations landed the pools at 67 to 74%, because a program rarely uses its whole share. As ceilings they landed at 85 to 86%, within a point of the 85% the replay aimed at. (Your aim is now 95%.)',
               ]},
             ],
             runLabel: 'How it is written',
@@ -1194,7 +1194,7 @@ window.opcHelpContent = {
               ['Above its share', 'Only when room would otherwise expire and nothing queued may use it: then running programs are raised above their shares, in queue order, and you are told.'],
             ],
             fine: [
-              '- The share is of each pool\'s *moving* line: the pace that lands that pool at 85% by its own reset, recomputed at every look. It is never a fixed weekly amount.',
+              '- The share is of each pool\'s *moving* line: the pace that lands that pool at 95% by its own reset, recomputed at every look. It is never a fixed weekly amount.',
               '- The patience figures are defaults, yours to tune (see *Every derived number*).',
               '- A share you mark *hard* is never exceeded, even for room that would otherwise expire.',
               '- A program\'s first burst at launch, which cannot be split, is shown as an *advance* against its pace and repaid from its share. It is not a breach of the share (**provisional**).',
@@ -1225,12 +1225,12 @@ window.opcHelpContent = {
               '  care: flexible         # strict | careful | flexible | open   (or 1 to 10)',
             ],
             fields: [
-              ['As a number', 'Your importance of avoiding risk from 1 to 10 is still accepted: 10 is strict, 8 careful, 5 flexible, 2 open. The rule is the same one: a seat may be used when its rating plus the importance is at most 11. The numbers keep all ten steps; the words are the everyday spelling.'],
+              ['As a number', 'Your importance of avoiding risk from 1 to 10 is still accepted: 10 is strict, 8 or 9 careful, 5 to 7 flexible, 1 to 4 open. One rule serves words and numbers: a seat may be used when its rating plus the importance is at most 11. So your numbers are finer than the words, and agree with them at 8, 5 and 2.'],
               ['Which setting wins', 'The narrowest: a piece\'s flag, then a role\'s exception, then its block\'s, then the program\'s care.'],
               ['No care stated', '*Strict*.'],
             ],
             fine: [
-              '- **Provisional:** the key that carries the care word in the `policy:` block is not locked (`profile` is already taken there, by quick programs).',
+              '- **Provisional:** the examples here write the `policy:` block as the design did (`class`, `care`, `exceptions`). The build\'s contract fixes its keys; this page is not yet checked against it key by key.',
               '- Care changes what is admitted. It never loosens a limit, a list or one of the three rules above every ladder.',
             ],
           },
@@ -1256,7 +1256,7 @@ window.opcHelpContent = {
               'Queue the archiving restart: ordinary, careful, after daemon fixes.',
             ],
             fields: [
-              ['Where it lives', 'The queue page: every program, running or waiting, in your order, with its two words. Its format and its home are not decided yet (**provisional**).'],
+              ['Where it lives', 'The queue page (format `allocator-queue/1`): every program, running or waiting, in your order. **A program that is not on it is never touched by the allocator.**'],
               ['Kept ready to launch', 'On your word, the Manager keeps each queued program launch-ready, so a start at 3 AM needs nothing from you.'],
               ['A program launched with no place', 'The Manager proposes one at launch.'],
             ],
@@ -1283,7 +1283,7 @@ window.opcHelpContent = {
                 '- **Sensitive pieces:** "U07 is sensitive". Those pieces run on first-choice seats with thorough audits, whatever the program\'s care. The sidecar may flag them too.',
               ]},
               {title: '"Or" is not "and"', lines: [
-                '"Astra **or** Fable" is one seat, chosen from two. "Astra **and** Fable" is two passes: findings on one, adjudication on the other. The form asks which you mean, so that a dual audit is never quietly turned into one reviewer.',
+                '"Astra **or** Fable" is one seat, chosen from two: one ladder\'s list of both. "Astra **and** Fable" is two passes under thorough audits: the findings ladder pinned to one, the deciding ladder to the other. The cockpit names both forms in words, so that a dual audit is never quietly turned into one reviewer.',
               ]},
             ],
             runLabel: 'How it is written',
@@ -1301,7 +1301,7 @@ window.opcHelpContent = {
               '  bucket: {cap: "5% of a week"}                     # optional',
             ],
             fields: [
-              ['The design\'s own spellings', '`audits: {care: strict}` narrows one block. `implementers: {add: [deepseek-v4.1-flash@max], never: [glm-5.3@max]}` admits one seat and removes another. The keyword for "exactly these", and the form for "or" against "and", are the build\'s to lock (**provisional**).'],
+              ['The design\'s own spellings', '`audits: {care: strict}` narrows one group of ladders (a group, such as *audits* for findings and deciding, is named on the ladders page). `{only: […]}` is exactly these seats; `{add: […]}` and `{never: […]}` admit one seat and remove another. The contract fixes these words; the implementation may still differ (**provisional**).'],
               ['One program, or every program', 'An exception changes this program only. To change every program, move the seat on its ladder (see *Overriding and correcting*).'],
               ['A list with nothing available', 'The block waits; nothing else is substituted. The cockpit names the list as the reason.'],
             ],
@@ -1321,7 +1321,7 @@ window.opcHelpContent = {
             ],
           }},
           {note: '**How to read it.** An ordinary program whose preferred seat frees in 18 hours waits for it; if it frees in four days, the program takes the acceptable seat now. A critical program takes the acceptable seat in both cases. The care word decides whether the lesser seat exists for the program at all: under *careful* there is no acceptable seat to take, so it waits. These are the only judgment numbers in the allocator, and you can change them (see *Every derived number*).'},
-          {note: '**Your 1 to 10 numbers still work, as a second spelling.** A seat rated 1 to 3 is preferred, 4 to 6 acceptable, 7 to 9 last resort, 10 never. An importance of 10 is strict, 8 careful, 5 flexible, 2 open. One rule joins them: a seat may be used when its rating plus the program\'s importance is at most 11. So Sol at max (your 1) is preferred, Sol at high (your 4) acceptable, a DeepSeek implementer (your 7) a last resort.'},
+          {note: '**Your 1 to 10 numbers still work, as a second spelling.** A seat rated 1 to 3 is preferred, 4 to 6 acceptable, 7 to 9 last resort, 10 never. An importance of 10 is strict, 8 or 9 careful, 5 to 7 flexible, 1 to 4 open. One rule joins them: a seat may be used when its rating plus the program\'s importance is at most 11. So Sol at max (your 1) is preferred, Sol at high (your 4) acceptable, a DeepSeek implementer (your 7) a last resort.'},
         ],
       },
       {
@@ -1333,7 +1333,7 @@ window.opcHelpContent = {
           'None of them kills anything: a correction takes effect at a seat\'s next launch, and legs already running land. Two more sentences change nothing at all and only answer: *why*, and *what if*.',
         ],
         items: [
-          {note: '**Provisional.** The sentences and what each does are the design\'s, and settled. The command names keep the design\'s for now: the build has built `oc.sh allocator status` first, and its contract decides the rest.'},
+          {note: '**Provisional.** The sentences and what each does are settled, and the build\'s contract keeps these command names (lifting a freeze is `oc.sh allocator go`). Until a command is built, say the sentence to the Manager.'},
           {group: 'Stop it, or step back', sub: 'the lightest corrections', cat: 'al-correct'},
           {
             id: 'al-freeze', cat: 'al-correct', name: '❄️ Freeze', cmd: 'oc.sh allocator freeze',
@@ -1511,7 +1511,7 @@ window.opcHelpContent = {
               ['The same numbers as the solver', 'A plan you priced by hand and the plan the solver chose are compared on the same [[price tag|price tags]].'],
             ],
             fine: [
-              '- **Provisional:** the design calls the pricing command `allocator price`, and lists `what-if` among the cockpit\'s commands. The build decides the verbs and the `--vary` grammar.',
+              '- Both verbs are in the build\'s contract: `allocator price` prices one plan or a sweep (`--vary`), and `allocator what-if` asks the cockpit the same question.',
             ],
           },
           {note: '**One program, or every program.** Pin, hold, halt and a changed word touch one program. *Never* and *move a seat* edit a ladder, so they touch every program. Freeze touches the allocator itself.'},
@@ -1533,8 +1533,8 @@ window.opcHelpContent = {
             'Due next:    Docs sweep +1 line on DeepSeek, at its next launch',
             '',
             'POOLS                 used     lands, if nothing changes   resets       state',
-            'Claude (3 logins)     21·3·0   83–86%                      work 16:00   on line · your 10 a day held back',
-            'ChatGPT (2 accounts)  6·0      84–87%                      Sun 06:32    on line',
+            'Claude (3 logins)     21·3·0   93–96%                      work 16:00   on line · your 10 a day held back',
+            'ChatGPT (2 accounts)  6·0      94–97%                      Sun 06:32    on line',
             'Kimi                  12       61%                         9 Dec        free · five-hour window at 1%',
             'GLM                   4        48%                         Sun 23:24    free',
             'Grok                  1        9%                          Sun 13:53    free · about 60 points expire Sunday: no open program has work for them',
@@ -1598,13 +1598,13 @@ window.opcHelpContent = {
           {table: {
             columns: ['What pauses it', 'When it fires', 'What stops', 'How it ends', 'What you see'],
             rows: [
-              ['**1 · A pool\'s hard cap**', 'What is already committed on that pool would pass 95%: what is used, the legs in flight and the next stretch (both taken high, at their 90th percentile), and your reserve up to the reset.', 'No new leg starts on that pool, for the lowest program in the queue first.', 'At that pool\'s reset, or as soon as room appears.', '*hard cap on ChatGPT until Sun 06:32*'],
+              ['**1 · A pool\'s hard cap**', 'What is already committed on that pool would pass its limit, 100%, counted high: what is used, the legs in flight and the next stretch (both at their 90th percentile), and your reserve up to the reset.', 'No new leg starts on that pool, for the lowest program in the queue first.', 'At that pool\'s reset, or as soon as room appears.', '*hard cap on ChatGPT until Sun 06:32*'],
               ['**2 · Its turn in the queue**', 'A pool\'s **measured** spend has run more than three hours of its line ahead. Never a forecast.', 'The lowest program in your queue on that pool starts nothing new there.', 'When the pool is back on its line.', '*its turn: Claude ran 3.4 h ahead of its line at 14:30; resumes about 17:00*'],
               ['**3 · Its own cap**', 'The cap you gave that program is reached.', 'That program.', 'When you answer: raise the cap, or let it end.', 'A line under *Needs you*.'],
               ['**4 · Your halt**', 'You said halt.', 'That program quiesces.', 'When you resume it. The allocator never does.', '*halted by you*'],
             ],
           }},
-          {note: '**A window nearly full counts with the first.** Any [[window]] of a pool at 90% (a five-hour window, say) holds new launches on that pool until the window rolls. It is the same cause as the hard cap, a pool\'s limit, and it names its end the same way.'},
+          {note: '**A short window nearly full counts with the first.** A [[window]] that has no paced line (a rolling five-hour window, say) holds new launches on its pool at 90%, until it rolls. It is the same cause as the hard cap, a pool\'s limit, and it names its end the same way.'},
           {note: '**A wait for a better seat is not one of the four.** A program may wait for a seat it prefers when that seat\'s pool frees within the program\'s [[patience]]. That is the plan\'s choice inside your own words, it always carries its end (*waits 5.5 h for chatgpt:personal\'s reset*), and one word of yours ends it sooner (*with care flexible it would start now*).'},
           {group: 'What never pauses a program', sub: 'each has cost a real run, or would have'},
           {text: [
@@ -1693,7 +1693,7 @@ window.opcHelpContent = {
         lead: [
           '**Six formats carry your words down to the solver and its answer back up.** Three are yours, to read and to edit: the *Seat ladders* page, a program\'s `policy:` block, the queue page. Three are the scripts\', written for each other at every solve: the [[price tag]], the [[problem file]], the [[allocation]].',
           'This page follows one program, **Conversation view: ordinary, flexible, second in your queue**, through all six, with a small example at each stage.',
-          '**Provisional, everything below your words.** The build is locking these formats now. The shapes shown are the design\'s proposals: a field name may change, a field may move. What each format is for, who writes it and who reads it will not.',
+          '**Provisional, everything below your words.** The build\'s contract locked these formats after this page was written. The shapes shown are the design\'s proposals, not yet checked against the contract field by field: a field name may differ, a field may have moved. What each format is for, who writes it and who reads it stands.',
         ],
         cards: [
           {cat: 'al-once', title: 'Yours: three formats you can read and edit', lines: [
@@ -1716,6 +1716,7 @@ window.opcHelpContent = {
               ['**6 · The allocation**', 'The answer, with its reasons: for each program its lines, audit level, seats and pool, or a wait with its end; and its *why*, *to change it* and *due next* lines.', 'The solver. Between solves the rule loop moves lines inside it.', 'The cockpit, and the one line each Conductor is sent.', 'At every solve.'],
             ],
           }},
+          {note: '**Their names in the build\'s contract:** `seat-ladders/1`, the `policy:` block\'s keys, `allocator-queue/1`, `allocator-price-tag/1` (a sweep is `allocator-sweep/1`), `seat-allocation-problem/2` and `seat-allocation/2`. The examples on this page were written from the design, before the contract was locked: read a field name here as an illustration, and the contract as the authority, until this page has been checked against it field by field.'},
           {group: 'Format 1 · The Seat ladders page', sub: 'yours, once: orderings, and two numbers', cat: 'al-once'},
           {code: [
             'seat_ladders:',
@@ -1723,9 +1724,11 @@ window.opcHelpContent = {
             '    preferred:   [gpt-6.1-sol@max, gpt-6.1-sol@xhigh]',
             '    acceptable:  [gpt-6.1-sol@high, glm-5.3@max, kimi-k3.1@max]',
             '    last_resort: [grok-4.7@high, deepseek-v4.1-flash@max]',
-            '  authors:                   # spec author, prompt author, planner',
-            '    preferred:   [claude-opus-5-5@max]',
-            '    acceptable:  [claude-opus-5-5@xhigh]',
+            '  prompt_authors: {preferred: [claude-opus-5-5@max], acceptable: [claude-opus-5-5@xhigh]}',
+            '  consolidators:  {preferred: [claude-opus-5-5@xhigh]}',
+            '  spec_authors:   {preferred: [claude-opus-5-5@max], acceptable: [claude-opus-5-5@xhigh]}',
+            '  planners:       {preferred: [claude-opus-5-5@xhigh]}',
+            '  prose_writers:  {preferred: [claude-opus-5-5@max]}',
             '  findings:                  # every finder of defects',
             '    preferred:   [gpt-6.1-sol@max, gpt-6-astra@max]',
             '    acceptable:  [claude-opus-5-5@max]',
@@ -1753,7 +1756,8 @@ window.opcHelpContent = {
             '  wallets: off               # Claude\'s extra usage, Kimi\'s wallet',
           ]},
           {text: [
-            '- **What it says:** for each block of roles, which seats may fill it, and in which order of liking. Nothing about how much room each has, what each costs or how fast it is: those are measured.',
+            '- **What it says:** for each ladder, which seats may fill its roles, and in which tier. Nothing about how much room each has, what each costs or how fast it is: those are measured.',
+            '- **Authors are five ladders, each filled on its own.** Which role uses which ladder, the groups of ladders an exception may name, and how much each ladder\'s seat matters are data on the same page, not shown here.',
             '- **What is not on it never runs.** Grok is on the implementers\' ladder here only as a last resort, below GLM: your ruling.',
             '- **A seat has no route.** `deepseek-v4.1-flash@max` may run on Go or on OpenRouter; the allocator picks the pool.',
             '- **This page is an illustration,** set out the way the Manager drafts yours from today\'s cast. The seats, their levels and their tiers are yours to correct.',
@@ -1863,8 +1867,8 @@ window.opcHelpContent = {
             '      size: 100 points',
             '      used: 6',
             '      resets: Mon 21:18',
-            '      aim: 85%               # the line the pool is paced to',
-            '      hard_cap: 95%          # on what is already committed',
+            '      aim: 95%               # the line the pool is paced to',
+            '      hard_cap: 100%         # on what is already committed, counted high',
             '  programs:',
             '    - name: Conversation view',
             '      share: 1/3             # from class: ordinary',
@@ -1886,7 +1890,7 @@ window.opcHelpContent = {
             '- **Three things meet in it:** your compiled words (shares, patience, queue weights, permitted seats and their factors), the meters (every window with its size, what is used and its reset) and the price tags.',
             '- **The periods are the plan\'s clock:** about fourteen stretches from now to seven days out, cut wherever a pool window resets. That is how "wait for the reset, or substitute now" becomes something a solver can decide.',
             '- **Nothing in it is a weight you set.** Every number is a share or a factor read off one of your words, a reading from a meter, or a measured rate.',
-            '- **Today\'s solver reads an earlier file** (`seat-allocation-problem/1`: one look, one window a pool). The build replaces it; the new file\'s name and fields are not locked.',
+            '- **Today\'s solver reads an earlier file** (`seat-allocation-problem/1`: one look, one window a pool). The build\'s is `seat-allocation-problem/2`, and its answer `seat-allocation/2`.',
           ]},
           {group: 'Format 6 · The allocation, and the line a Conductor is sent', sub: 'the answer, with its reasons', cat: 'al-format'},
           {code: [
@@ -1912,11 +1916,12 @@ window.opcHelpContent = {
             '- **Each running program\'s Conductor is sent one line** when its row changes, to read and obey at its next boundary:',
           ]},
           {code: [
-            'Lines allowed: 2 · audit: thorough · implementers: Sol xhigh ×1, then GLM max ×1 · why: ChatGPT\'s weekly line',
+            '🎛️ ALLOCATOR · run · conversation view [ap:ROOT] · lines 2 · seats: implementer sol61-xhigh ×1 then glm53-max ×1 · why: its third of ChatGPT\'s line carries one line; GLM is acceptable and free · look 2026-11-16 15:45 UTC',
           ]},
           {text: [
             '- **When a change lands:** a seat, at that seat\'s next launch; lines, at the next launch; an audit level, at the next wave boundary. Nothing running is killed, and a halt quiesces.',
-            '- **Provisional:** the line\'s wording, how it is signed, and the Toolkit text that lets a Conductor obey it are the build\'s; the last of these waits on your word.',
+            '- **Four verbs:** *run* (at most that many lines from the next launch: a start, a throttle and a resume are all *run*), *pause* (start nothing new, until a named event), *halt* (yours: only you resume) and *stop*. A field left out means unchanged.',
+            '- **It is signed `🎛️ ALLOCATOR` and sent as information, never in your voice.** The Toolkit text that makes that marker binding on a Conductor waits on your word. At most one line a program a look, and 45 minutes between two lines to one program; a pause, a halt and a change forced by a hard cap go at once.',
           ]},
         ],
       },
@@ -1950,13 +1955,13 @@ window.opcHelpContent = {
             rows: [
               ['**Throttle**', 'A program\'s credit has fallen four hours of pace below where it stood at its last change, or has risen as far.', 'One line fewer, or one more, at the next launch. Never more than one step a look.'],
               ['**Wait your turn**', 'A pool\'s **measured** spend is more than three hours of its line ahead.', 'The lowest program in the queue on that pool starts nothing new there. It resumes when the pool is back on its line.'],
-              ['**Window watch**', 'Any window of a pool reaches 90%.', 'No new launch on that pool until the window rolls.'],
-              ['**Hard cap**', 'What is already committed on a pool would pass 95%.', 'No new leg on that pool, for the lowest in the queue first.'],
+              ['**Window watch**', 'A window with no paced line (a rolling five-hour window) reaches 90%.', 'No new launch on that pool until the window rolls.'],
+              ['**Hard cap**', 'What is already committed on a pool would pass its limit, 100%, counted high.', 'No new leg on that pool, for the lowest in the queue first.'],
               ['**Start**', 'A pool\'s room has stood unfilled for two looks, and a queued program fits.', 'It starts at its share: one start per pool per look.'],
               ['**Extras**', 'Room is unfilled and nothing queued may use it.', 'Running programs are raised above their shares, in queue order, and you are told what would otherwise expire.'],
             ],
           }},
-          {note: '**Provisional:** the build also takes a *payback test* from another design: the loop sends a Conductor a change only when the change is real, has had time to settle, and will repay the cost of a relaunch before its cause ends. Its thresholds are not locked.'},
+          {note: '**A change is sent to a Conductor only when it pays back:** it is a real change, 45 minutes have passed since the last line to that program, and the move will repay the cost of a relaunch before its cause ends. A pause, a halt and a change forced by a hard cap go at once.'},
           {group: 'The plan', sub: 'across every pool\'s resets, solved on events', cat: 'al-layer'},
           {text: [
             '- **The week is cut into about fourteen periods:** at now, at every pool-window reset inside seven days, and on a coarse grid between them (6, 12, 18, 24, 36, 48, 72 hours …).',
@@ -1969,7 +1974,7 @@ window.opcHelpContent = {
           ]},
           {group: 'The efficient set', sub: 'the genuinely different options', cat: 'al-layer'},
           {text: [
-            'At a decision moment the same plan is solved several times, each time under a slightly different reading of your words: patience halved and doubled; care one tier stricter and one looser; the queue counted more steeply and more gently. Answers that repeat, or that another answer beats on every count, are dropped.',
+            'At a decision moment the same plan is solved several times, each time with one program\'s class, or its care, moved one step. Answers that repeat, or that another answer beats on every count, are dropped.',
             'What is left, usually four to eight plans, is the [[efficient set]]: no plan in it is beaten by another on everything. Three to five are shown, each with one line of consequence: the work done this week, the room that expires on each pool, the share of work on lesser seats, who waits and until when, the finish dates.',
           ]},
           {group: 'Where a forecast may act, and where it may not', sub: 'uncertainty, in three places'},
@@ -2122,7 +2127,7 @@ window.opcHelpContent = {
         sub: 'the scripts and the solver, big picture first',
         lead: [
           '**One evaluator prices any plan, one solver decides, one loop holds, and one screen shows it.** Everything runs through `oc.sh allocator ‹verb›`.',
-          '**Provisional.** Today `pools`, `check` and `solve` exist, on the earlier solver, and `status` is being built first. Every other verb below keeps the design\'s name until the build\'s contract locks it.',
+          '**Provisional.** Today `pools`, `check` and `solve` exist, on the earlier solver. The build\'s contract fixes the other verbs below; one that is not built yet says so. The implementation may still differ.',
         ],
         items: [
           {group: 'The pieces', sub: 'what gets built, and the command that reaches each', cat: 'al-command'},
@@ -2144,15 +2149,18 @@ window.opcHelpContent = {
             columns: ['Command', 'What it does', 'Changes anything?', 'Today'],
             rows: [
               ['`oc.sh allocator status`', 'Prints the cockpit, and writes it to a local file at every look.', 'No.', 'Being built first.'],
-              ['`oc.sh allocator why "[ap:PROG]"`', 'Says why a program runs as it does, or waits: the rule, the reading, the time, and the word of yours behind it.', 'No.', 'The design\'s name.'],
-              ['`oc.sh allocator what-if …` · `allocator price …`', 'Prices one plan or a grid of them for one program, a row each.', 'No.', 'The design\'s names.'],
+              ['`oc.sh allocator why "[ap:PROG]"`', 'Says why a program runs as it does, or waits: the rule, the reading, the time, and the word of yours behind it.', 'No.', 'The contract\'s name.'],
+              ['`oc.sh allocator what-if …` · `allocator price …`', 'Prices one plan or a grid of them for one program, a row each.', 'No.', 'The contract\'s names.'],
               ['`oc.sh allocator pools`', 'Lists every pool with its windows, what is used, its reset and its measured rates.', 'No.', 'Exists; it is being widened to every window.'],
-              ['`oc.sh allocator programs`', 'Shows what the compiler made of each program\'s words: its permitted seats and factors.', 'No.', 'The design\'s name.'],
+              ['`oc.sh allocator programs`', 'Shows what the compiler made of each program\'s words: its permitted seats and factors.', 'No.', 'The contract\'s name.'],
               ['`oc.sh allocator solve`', 'Solves one problem file and prints the allocation.', 'No: it prints. The loop acts.', 'Exists, on the earlier solver and file.'],
               ['`oc.sh allocator check`', 'One look by the rules, on fresh meters: what would change, and why.', 'No.', 'Exists, in an earlier form.'],
-              ['`oc.sh allocator run`', 'The loop itself, on a timer: a look every 15 minutes, a solve on events, a line to each Conductor at its boundary, starts from the queue.', '**Yes:** this is the allocator acting. Its first look is a dry run.', 'The design\'s name.'],
-              ['`oc.sh allocator freeze` · `undo` · `pin` · `hold` · `never`', 'The corrections (see *Overriding and correcting*).', '**Yes:** each edits a standing word of yours, or stops the allocator.', 'The design\'s names.'],
-              ['`oc.sh allocator replay`', 'Runs real history again under the rules, and reports where each pool would have landed.', 'No.', 'The design\'s name.'],
+              ['`oc.sh allocator run`', 'The loop itself, on a timer: a look every 15 minutes, a solve on events, a line to each Conductor at its boundary, starts from the queue.', '**Yes:** this is the allocator acting. Its first look is a dry run.', 'The contract\'s name.'],
+              ['`oc.sh allocator act` · `go` · `timer`', 'The gentle start\'s steps: *act* names the programs it may act on, *go* lifts a freeze, *timer* installs the look every 15 minutes.', '**Yes.**', 'The contract\'s names.'],
+              ['`oc.sh allocator setup`', 'Makes the solver\'s own environment (HiGHS). Without it the rule loop carries on, filling seats down your ladders.', 'No.', 'The contract\'s name.'],
+              ['`oc.sh allocator_statements settings`', 'Tells the allocator where your Seat ladders page and your queue page are.', 'Its own settings only.', 'The contract\'s name.'],
+              ['`oc.sh allocator freeze` · `undo` · `pin` · `hold` · `never`', 'The corrections (see *Overriding and correcting*).', '**Yes:** each edits a standing word of yours, or stops the allocator.', 'The contract\'s names.'],
+              ['`oc.sh allocator replay`', 'Runs real history again under the rules, and reports where each pool would have landed.', 'No.', 'The contract\'s name.'],
             ],
           }},
           {group: 'The files', sub: 'where each thing lives', cat: 'al-command'},
@@ -2170,14 +2178,14 @@ window.opcHelpContent = {
           {group: 'The solver library', sub: 'why a library, and which', cat: 'al-command'},
           {text: [
             '- **A standard solver replaces the hand-written search.** With a separate seat for every role and wide ladders, a search of the old kind could not prove a best answer even at five programs, and landed 5 to 8% short on average. A library proves it at twelve programs in about 0.16 seconds.',
-            '- **Which:** HiGHS, with OR-Tools CP-SAT as the alternative, as one pinned dependency. A one-day test of the whole model at 12 to 20 programs decides. If it misses about a second, the design falls back to two smaller solves: the plan across resets first, then lines and seats inside it.',
+            '- **Which:** HiGHS, in an environment of its own that `oc.sh allocator setup` makes. Without it, or when a solve runs out of time, the rule loop\'s own fill and the last allocation carry on.',
             '- **The same answer every time:** a fixed seed, then the tie rules.',
             '- **Enumeration stays where it is the right tool:** the evaluator\'s sweeps, and the efficient set.',
           ]},
           {group: 'The replay as a regression check', sub: 'a threshold is moved on evidence'},
           {text: [
             '- **What it is:** three weeks of your real usage, hour by hour, run again under the allocator\'s rules, with every program on its own share.',
-            '- **What it has already settled:** shares as ceilings (pools land at 85 to 86%) against reservations (67 to 74%); waiting on measured spend (about 8 waits a week) against waiting on a forecast (58 to 90); a band that keeps a program\'s lines to about one change a week.',
+            '- **What it has already settled:** shares as ceilings (pools land at 85 to 86%, on the 85% aim the replay used) against reservations (67 to 74%); waiting on measured spend (about 8 waits a week) against waiting on a forecast (58 to 90); a band that keeps a program\'s lines to about one change a week.',
             '- **What it is for from now on:** kept as a command, so that a change to a rule or a threshold is checked against the same history before it reaches your programs. The build\'s bar: replaying history\'s own decisions lands each pool within 3 points of where it really landed.',
             '- **What it is not:** it ranks rules. It does not calibrate them to the hour, and it cannot say how a program behaves on a seat it has never run on.',
           ]},
@@ -2198,7 +2206,7 @@ window.opcHelpContent = {
             ['A seat with no measured rate', 'It is priced from the same model in another role, else from its list price, and marked *unmeasured* in the cockpit and in every sweep.'],
             ['A seat that is on no ladder', 'It is never used. When one would have helped, the cockpit names the one that would have helped most, and what it would have saved.'],
             ['A program with no words', 'It runs as *ordinary* and *strict*: today\'s behaviour, the cast as written. The Manager proposes words at launch.'],
-            ['A quick program, which has no sidecar', 'It is priced by lines from the fleet\'s history of that kind of work, on its own share, like any program.'],
+            ['A program with no sidecar plans yet, and every quick program', 'It may run from one line to three, priced from the fleet\'s history of that kind of work, on its own share.'],
             ['A stale or missing sidecar report', 'The allocation in force stands, the program is priced at the lines it has, and the sidecar is started again.'],
             ['No answer from the solver', 'The last allocation stands and the rule loop carries on. The cockpit says so.'],
           ]},
@@ -2228,9 +2236,9 @@ window.opcHelpContent = {
           {table: {
             columns: ['Number', 'Value', 'What it does', 'To change it'],
             rows: [
-              ['The aim for a pool', '85% by its reset', 'The line every pool is paced to.', 'Your ruling, yours to rule again.'],
-              ['The hard cap', '95%, on what is already committed, counted high', 'Above it no new leg starts on that pool.', 'The build\'s.'],
-              ['Window watch', '90% of any one window', 'Holds new launches on that pool until the window rolls.', 'The build\'s.'],
+              ['The aim for a pool', '95% by its reset', 'The line every pool is paced to. It does not move with the burn.', 'Your ruling, yours to rule again.'],
+              ['The hard cap', '100% of the limit, on what is already committed, counted high', 'Above it no new leg starts on that pool.', 'The build\'s.'],
+              ['Window watch', '90%, on a window with no paced line', 'Holds new launches on that pool until the window rolls.', 'The build\'s.'],
               ['Your Claude reserve', '10 points a day', 'Held back before any share is cut.', 'Yours: one of your two numbers.'],
               ['The cash line', '$20 a day on OpenRouter', 'All the cash pool may spend in a day.', 'Yours: the other one.'],
               ['Kimi\'s seat cap', '4 lines at once', 'At four seats Kimi\'s five-hour window fills in about four hours.', 'The registry.'],
@@ -2244,6 +2252,8 @@ window.opcHelpContent = {
               ['Wait your turn', '3 hours of line ahead, measured', 'The lowest program on a pool waits only past this.', 'The build\'s, on the replay. At 6 hours: fewer waits, the same landing.'],
               ['Before a start', 'Room unfilled for 2 looks; 1 start per pool per look', 'Keeps a queue from starting all at once.', 'The build\'s.'],
               ['A seat choice stands', '6 hours', 'Unless a hard cap forces a change.', 'The build\'s.'],
+              ['Between two lines to one Conductor', '45 minutes', 'A change is sent only once it will repay a relaunch. A pause, a halt and a hard cap go at once.', 'The build\'s.'],
+              ['Lines, before a sidecar\'s plans exist', '1 to 3', 'How wide a program may run until its sidecar has proposed plans.', 'The build\'s.'],
               ['An undo holds', '6 hours', 'The restored choice is pinned that long.', 'The build\'s.'],
               ['A solve, at least', 'Every 6 hours', 'Even when no event asks for one.', 'The build\'s.'],
               ['Saved credit', 'At most one day of pace', 'How much unspent share a program may carry forward.', 'The build\'s.'],
@@ -2358,14 +2368,14 @@ window.opcHelpContent = {
         {term: 'Receipt', text: 'A word the scripts use for several things, none of them an answer: a forklift\'s report Anchor Point; the id of a sent message, which `--wait-on` takes to re-attach; the record of a test run. This Help says *report* and *delivery confirmation* instead.'},
       ]},
       {title: 'The seat allocator: your words', terms: [
-        {term: 'Seat ladder', also: ['seat ladders', 'ladder', 'ladders'], text: 'For one block of roles (implementers, authors, findings, deciding, the Conductor, support, helpers), the seats you allow, in three tiers and in your order. A seat that is on no ladder never runs. You state the ladders once, on the *Seat ladders* page.'},
+        {term: 'Seat ladder', also: ['seat ladders', 'ladder', 'ladders'], text: 'For one kind of role (implementers, findings, deciding, the Conductor, support, helpers, and five kinds of author), the seats you allow, in three tiers. A seat that is on no ladder never runs. You state the ladders once, on the *Seat ladders* page, which also says which role uses which ladder.'},
         {term: 'Seat tier', also: ['tier', 'tiers', 'preferred', 'acceptable', 'last resort'], text: 'Where a seat stands on its ladder: *preferred*, *acceptable* or *last resort*. A tier is not a score. It sets how long a program waits for a better seat before taking this one: for an ordinary program, 23 hours for an acceptable seat and three days for a last resort. Unlisted means never.'},
         {term: 'Audit ladder', also: ['audit level', 'audit levels', 'thorough', 'standard', 'light'], text: 'Your order of preference among three audit levels. *Thorough*: findings and adjudication after every piece. *Standard*: one audit after every piece. *Light*: one audit of the whole wave. A level is chosen like a seat, inside what a program\'s care admits, and changes only at a wave boundary.'},
         {term: 'Class', also: ['classes', 'critical', 'important', 'ordinary', 'background'], text: 'A program\'s one word for how much it matters now: *critical*, *important*, *ordinary* or *background*. It sets two things: the program\'s share of each pool\'s line (1, ½, ⅓, ¼) and its patience (12 hours, 36 hours, 3 days, 7 days).'},
         {term: 'Care', also: ['care word', 'strict', 'careful', 'flexible', 'open'], text: 'A program\'s one word for your importance of avoiding risk: how far down each ladder the allocator may go. *Strict*: the cast exactly as written. *Careful*: preferred seats only. *Flexible*: acceptable seats too. *Open*: last resorts too. It admits or excludes seats; it weighs nothing.'},
         {term: 'Patience', text: 'How long a program waits for a better seat, in hours, set by its class. Later work loses half its value every *patience* hours. So an ordinary program (3 days) takes an acceptable seat only when its preferred one is more than about 23 hours away.'},
         {term: 'Share', also: ['bucket', 'shares', 'buckets'], text: 'The most a program may spend of each pool\'s line, set by its class: the whole line, a half, a third or a quarter. A ceiling, not a reservation: it holds no room empty. Also called the program\'s bucket.'},
-        {term: 'Line', also: ['lines', 'pool\'s line', 'parallel line'], text: 'Two things, told apart by what owns them. **A pool\'s line** is its pace: the rate of spend that lands the pool at 85% by its own reset, recomputed at every look. **A program\'s lines** are its pieces of work in flight at once, each with every seat that serves it: "3 lines" is how wide the program runs.'},
+        {term: 'Line', also: ['lines', 'pool\'s line', 'parallel line'], text: 'Two things, told apart by what owns them. **A pool\'s line** is its pace: the rate of spend that lands the pool at 95% by its own reset, recomputed at every look. **A program\'s lines** are its pieces of work in flight at once, each with every seat that serves it: "3 lines" is how wide the program runs.'},
         {term: 'The queue', also: ['queue', 'place in the queue'], text: 'Your one ordered list of programs, running and waiting. It decides who starts first when room appears, who wins a contested pool, and who waits first when a pool has run ahead of its line. Only you reorder it.'},
         {term: 'Exception', also: ['exceptions', 'permitted list', 'permitted lists'], text: 'A setting for one block, one role or one piece of one program, in its `policy:` block: a care word, a list of permitted seats, an audit level, a piece marked sensitive. A list binds: only its seats can run there.'},
         {term: 'Reserve', also: ['Claude reserve'], text: 'About 10 Claude points a day held back for your own work (your Managers, their forks and quick workers), before any program\'s share is cut. Counted once across the three logins. One of your two numbers.'},
@@ -2379,7 +2389,7 @@ window.opcHelpContent = {
       {title: 'The seat allocator: how it works', terms: [
         {term: 'Pool', also: ['pools'], text: 'One subscription account the allocator spends from: a Claude login, a ChatGPT account, Kimi, GLM, Grok, DeepSeek on OpenCode Go, or OpenRouter cash. Each has its own unit (points, credits, dollars) and its own windows.'},
         {term: 'Window', also: ['windows', 'five-hour window'], text: 'One real limit of a pool, over one stretch of time: a week, a month, any five hours, a model\'s own allowance, a cash day. Each window is its own limit, in its own unit, with its own reset. A pool has several.'},
-        {term: 'Hard cap', text: 'A pool window\'s outer limit: what is already committed (what is used, the legs in flight and the next stretch, counted high, plus your reserve) may not pass 95%. Above it no new leg starts on that pool. One of the four things that can pause a program.'},
+        {term: 'Hard cap', text: 'A pool window\'s outer limit: what is already committed (what is used, the legs in flight and the next stretch, counted high, plus your reserve) may not pass the window\'s limit. Above it no new leg starts on that pool. One of the four things that can pause a program.'},
         {term: 'Rule loop', also: ['look', 'looks', 'the loop'], text: 'The script that runs every 15 minutes. Each run is a look: on fresh meters, by fixed rules, it moves a program\'s lines by one, makes the lowest program in the queue wait its turn, or starts the next one. It acts on measured spend only, never on a forecast.'},
         {term: 'The plan', also: ['plan across resets'], text: 'The solver\'s layout of every program\'s work across the coming week, cut at every pool-window reset. It is solved again whenever something changes, and only its first stretch is acted on.'},
         {term: 'Credit', text: 'For one program on one pool: what its share has allowed so far, less what it has spent. The rule loop moves a program\'s lines once its credit has drifted four hours of pace.'},
