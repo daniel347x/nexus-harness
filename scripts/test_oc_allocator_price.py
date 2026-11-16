@@ -275,6 +275,14 @@ def test_role_seats_are_not_unioned_with_the_ladder(plan, context):
     assert price.price(plan, context)["fits_now"]["rule"] == "rule:deciding"
 
 
+def test_omitting_role_seats_does_not_waive_a_role_exception(plan, context):
+    context["program"]["role_overrides"] = {
+        "implementer": {"ladder": "implementers", "roles": ["implementer"],
+                        "seats": [selected("glm-test@max", "zai")]},
+    }
+    assert price.fits_now(plan, context)["rule"] == "care"
+
+
 def test_unused_ladder_default_does_not_join_effective_maker_families(plan, context):
     maker = selected("glm-test@max", "zai")
     context["program"]["role_overrides"] = {

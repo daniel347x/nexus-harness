@@ -287,6 +287,13 @@ def _refusal(window, rule, amount, until=None):
 def _seat_rules(plan, program):
     deciding = program.get("rules", {}).get("deciding_ladders", [])
     chosen = {**plan.get("seats", {}), **plan.get("role_seats", {})}
+    for role, override in program.get("role_overrides", {}).items():
+        if any(_role(key) == _role(role) for key in chosen):
+            continue
+        allowed = {row["seat"] for row in override.get("seats", [])}
+        inherited = _choices(plan.get("seats", {}).get(override.get("ladder")))
+        if any(row.get("seat") not in allowed for row in inherited):
+            return _refusal(None, "care", 1)
     for name, selected in chosen.items():
         definition = program.get("role_overrides", {}).get(name) or program.get("ladders", {}).get(name) or {}
         admitted = {row["seat"] for row in definition.get("seats", [])}
@@ -354,7 +361,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks the plan's native debits at exact breakpoints with correlated p90 commitments reserve buckets and effective role seats; unrelated windows and unused ladder defaults never become extra refusals.,
+#   comment=Checks native debits and declared or inherited role choices at exact breakpoints with correlated p90 reserve and buckets; unrelated windows and unused ladder defaults never become extra refusals.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -365,6 +372,7 @@ def fits_now(plan, context, profiles=None):
     Family checks use the event's effective role seats, never their union
     with unused ladder defaults.
     A window the plan does not debit cannot refuse this plan.
+    Omitting role_seats does not waive a role's admission constraint.
     Unknown prices are not a reason to refuse a plan or pause a program.
     """
     program = _program(plan, context)
