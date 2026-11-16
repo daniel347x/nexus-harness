@@ -8,13 +8,14 @@ Status/recover retain its mode and operation ID. Guarded mode below moves/ends p
 
 claude_restart.sh refuses (exit 3) while any session is unsettled, and the Manager's own turn IS one. So this script
 detaches one operation-keyed job and returns QUEUED, not restarted. Only typed same-ID
-pre-stop own-turn/settlement/transition-lock holds retry. Permanent or unknown refusals and
+pre-stop settlement/transition-lock holds retry. Permanent or unknown refusals and
 post-stop outcomes do not blindly rerun argv. A viable replacement is observed by the engine
 beyond the pre-stop queue budget. Popups use its service/Manager/notice facts, not option text.
 
   oc.sh claude_restart --close-idle                                   # restart only; Dan opens a New Manager
   oc.sh claude_restart --close-idle --resume ‹uuid›                    # and resume this same conversation
   oc.sh claude_restart --close-idle --launch-manager --model claude-opus-5-5 --effort high
+  oc.sh claude_restart --account ‹label› --close-idle                 # switch login; the current Manager is notified
 
 Every argument except --timeout and --interval is passed to claude_restart.sh unchanged. In guarded mode, run it as
 the LAST action of the turn; warm mode has no end-turn wait. Log: /tmp/opencode/oc_claude_restart.log
@@ -119,7 +120,7 @@ def retryable(envelope):
     retry = envelope.get('retry') or {}
     return (retry.get('safe_pre_stop_retry') is True and
         envelope.get('requested_transition') == 'refused' and
-        retry.get('classification') in ('own_turn', 'settlement', 'transition_lock') and
+        retry.get('classification') in ('settlement', 'transition_lock') and
         envelope.get('phase') in ('waiting', 'settling') and
         not any(effect.get('kind') in ('host_signal', 'selector_commit', 'start_host')
                 for effect in envelope.get('effects') or []))

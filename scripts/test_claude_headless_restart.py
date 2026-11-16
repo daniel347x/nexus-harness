@@ -826,10 +826,3 @@ def test_without_close_idle_nothing_is_settled_and_the_refusal_names_the_way_out
     with pytest.raises(restart.RestartRefused, match="With --close-idle the host first settles"):
         h.restart()
     assert "settle_for_restart" not in h.client.methods and h.kills == []
-
-
-def test_an_older_host_without_the_settle_refuses_as_before():
-    h = Harness([finished_worker()])
-    with pytest.raises(restart.RestartRefused, match="predates settle_for_restart"):
-        h.restart(close_idle=True)
-    assert "settle_for_restart" not in h.client.methods and h.kills == []

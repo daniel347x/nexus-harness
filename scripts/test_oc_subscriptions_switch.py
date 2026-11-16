@@ -93,8 +93,7 @@ def test_claude_migrate_is_manager_action_with_exact_command_and_no_engine(monke
     result = subs.switch_account("claude:work", mode="migrate")
     assert result["phase"] == "manager_action" and not result["ok"] and not result["attempted"]
     assert result["from"] == "claude:third" and result["proof"] is None
-    assert result["command"] == ("oc.sh claude_restart --account work --close-idle "
-                                 "--resume ‹EXACT_MANAGER_UUID› --notify-manager")
+    assert result["command"] == "oc.sh claude_restart --account work --close-idle"
     assert "last act" in result["detail"] and "did not restart" in result["detail"]
 
 
@@ -239,7 +238,7 @@ def test_use_command_json_text_manager_action_and_input_error(monkeypatch, capsy
     monkeypatch.setattr(subs, "switch_account", lambda ref, mode=None: {
         "schemaVersion": 1, "ok": False, "id": ref, "mode": "migrate", "phase": "manager_action",
         "attempted": False, "from": "claude:third", "detail": "Manager action required",
-        "proof": None, "command": "oc.sh claude_restart --account work --close-idle --resume ‹EXACT_MANAGER_UUID› --notify-manager",
+        "proof": None, "command": "oc.sh claude_restart --account work --close-idle",
         "native": {}})
     assert subs.main(["use", "claude:work", "--mode", "migrate"]) == 1
     lines = capsys.readouterr().out.splitlines()

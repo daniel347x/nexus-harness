@@ -160,9 +160,11 @@ def descendants(pid):
 def stop_idle(client, execution_id):
     """SIGTERM one Claude Code process that is provably idle but held only by a stale host marker.
 
-    Mirrors the host's own restart process-tree proof (settle_for_restart): every idle condition
-    holds, the PID is this conversation's own `claude` process, and its only descendant is the
-    context MCP helper. Anything else refuses and changes nothing. An explicit control (§10.3): its
+    Mirrors the host's process-tree proof (the one settle_for_restart uses), not its hold rule:
+    settle_for_restart stops only a session held by the unknown task level alone, while this tool
+    exists for a stale marker other than that one. Every idle condition holds, the PID is this
+    conversation's own `claude` process, and its only descendant is the context MCP helper.
+    Anything else refuses and changes nothing. An explicit control (§10.3): its
     own record read and `close_input` wait out a host restart; the re-checks and exit polling stay
     fast observers.
     """

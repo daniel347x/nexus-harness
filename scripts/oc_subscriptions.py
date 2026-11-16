@@ -1359,8 +1359,7 @@ def _switch_claude(item: Account, mode: str, expected_active: str | None,
             previous_label = ctx.selected_account().get("label")
         except Exception:  # noqa: BLE001
             previous_label = None
-        command = (f"oc.sh claude_restart --account {item.label} --close-idle "
-                   "--resume ‹EXACT_MANAGER_UUID› --notify-manager")
+        command = f"oc.sh claude_restart --account {item.label} --close-idle"
         return _switch_result(
             item, mode, "manager_action", False, f"claude:{previous_label}" if previous_label else None,
             "the Manager must run this guarded Claude migration as the last act of its turn; "
