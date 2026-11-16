@@ -31,7 +31,7 @@ window.opcHelpContent = {
     + '2026-11-16 · what the boom\'s readers receive, stage by stage, against `oc_view_story.py`, `oc_view_research.py`, `oc_view_sources.py`, `oc_view_run.py`, '
     + '`oc_view_summary.py`, `oc_view_answer.py`, `oc_view_cache.py` and `oc_pack.py` at `75603a9`; '
     + 'the same day · the *Seat allocator* tab, written before the allocator is built: against its design ([ap:ZWZOY2]), your rulings and the build\'s plan, not against code. '
-    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design, then checked against it section by section: the worked examples of the six formats carry the contract\'s own field names, and what this build leaves to a later one (the allocator agent, a sidecar\'s plans) says so. Not against code, but for one thing: the build\'s first stage had just been merged, so `oc.sh allocator status` (the pools, read-only) exists.',
+    + 'Corrected the same day to the build\'s locked contract ([ap:1J8RYL] rev 1) where it differs from the design, then checked against it section by section: the worked examples of the six formats carry the contract\'s own field names, and what this build leaves to a later one (the allocator agent, a sidecar\'s plans) says so. Not against code then. The same evening · its human side (*Who moves a program on*: every state a program can be in, what goes straight to a Conductor, to the Manager or to you, and what is interim today) against the build\'s records and the allocator\'s code on `main` at `51ac7af0`, in its dry run, with the repairs after its first audit still in flight: the *Today* notes will age.',
   glance: {
     title: 'At a glance',
     sub: 'three kinds, one rule each',
@@ -1021,7 +1021,7 @@ window.opcHelpContent = {
           '**A limit is never traded, and only the first stretch is acted on.** The rest of the week is a forecast, solved again at the next look.',
         ]},
         {section: 'al-agent', kind: 'The allocator agent', sub: 'a frontier model, at decision moments only · a later build', cells: [
-          'Later: which of a few genuinely different options to run, when two of your own values pull against each other. **In this build nothing is chosen for you:** the options are worked out and shown, each with the one command that applies it.',
+          'Later: which of a few genuinely different options to run, when two of your own values pull against each other. **In this build nothing is chosen for you:** the options are worked out and shown, each with the one command that applies it. **Today** not even that: the options come with the solver, which is not merged.',
           'Only at a [[decision moment]]: a start or a queue change, a reset within a day with room at stake, a program made to wait or paused, once a day.',
           '**It picks among priced options and never invents one.** Until it is built you are the only chooser, and the routine look keeps the default answer.',
         ]},
@@ -1031,6 +1031,7 @@ window.opcHelpContent = {
         '**What it optimizes, in one sentence:** the most finished work, counted for more the sooner it is done, the higher its program stands in your queue, and the better you like the seat it ran on. No limit is ever traded for any of that.',
         '**Why there are no weights:** the one trade nobody can weigh, a better seat against time, is stated in hours of waiting. An ordinary program waits up to about 23 hours for its preferred seat; a critical one about 4. Those are numbers you can check, and change.',
         '**Why it stays calm:** only four things can pause a program (a pool\'s hard cap, its turn in the queue, its own cap, your halt), and each says when it ends. A freeze is always one word away.',
+        '**Who moves a program on:** a running program gets its lines straight from the allocator. A start, and a restart after your halt, pass through the Manager. A halt, a cap and a word are yours. See *Who moves a program on*.',
       ],
     },
     sections: [
@@ -1270,6 +1271,7 @@ window.opcHelpContent = {
               ['Where it lives', 'The queue page (format `allocator-queue/1`): every program, running or waiting, in your order. **A program that is not on it is never touched by the allocator.** It is still counted, and the cockpit lists it under *not on the queue*.'],
               ['Kept ready to launch', 'On your word, the Manager keeps each queued program launch-ready, so a start at 3 AM needs nothing from you: its row carries the exact `oc.sh` arguments that start it. The allocator tries them as a dry run first. A start that is refused stays queued, and you get a line under *Needs you*.'],
               ['Holding a place', '`hold: true` on its row keeps a program\'s place, while the allocator neither starts nor resumes it.'],
+              ['Today', 'No row on your queue page carries start arguments yet, so nothing starts by itself: each start surfaces under *Needs you* and goes through the Manager. A row without them is passed over, and the next row in your order may take the pool. *Ends when* the Manager writes them.'],
               ['A program launched with no place', 'The Manager proposes one at launch.'],
             ],
             fine: [
@@ -1339,6 +1341,87 @@ window.opcHelpContent = {
         ],
       },
       {
+        id: 'al-who',
+        title: 'Who moves a program on',
+        sub: 'the allocator, the Manager, or you',
+        lead: [
+          '**When a program of yours stops, starts, waits or resumes, one of three hands did it, and one of three moves it on: the allocator, the Manager, or you.** This page says which, state by state.',
+          '**The short rule.** A program that is running gets its lines straight from the allocator: no Manager in between, and no waiting for you. Getting a program going (a first start, a restart after your halt) passes through the Manager, unless its row on the queue page already carries everything a start needs. Lifting a halt, answering a cap and changing a word are yours alone.',
+          'A line marked **Today** says how things stand now, and what ends it. Everything else on this page is the lasting design. The *Today* lines were true on 16 November 2026, with the build in repair after its first audit: expect them to change.',
+        ],
+        cards: [
+          {cat: 'al-layer', title: 'The allocator', lines: [
+            'Acts by itself, at a look, inside your words: a line to a running program\'s Conductor, a pause and its end, the start of a queue row that is ready to launch. It asks nobody first, and it never lifts anything of yours.',
+          ]},
+          {cat: 'al-correct', title: 'The Manager', lines: [
+            'Acts for you, and holds what the allocator cannot know: what a program is owed, your rulings, where it left off. It writes your words into the pages, keeps the queue ready to launch, and writes the message that restarts a halted program.',
+          ]},
+          {cat: 'al-program', title: 'You', lines: [
+            'Your halt, your hold, your cap, your words. Nothing but your own word ends them. The cockpit\'s *Needs you* is the whole list of what is waiting for you.',
+          ]},
+        ],
+        items: [
+          {group: 'Every state a program can be in', sub: 'how it got there, who moves it on, what you see', cat: 'al-program'},
+          {table: {
+            columns: ['State', 'How it got there', 'Who moves it on', 'What you see'],
+            rows: [
+              ['**Running, under the allocator\'s lines**', 'It is on your queue page, it has work in flight, and the allocator is acting on it.', '**The allocator, straight to its Conductor.** One line at a look, when something changes: *run*, with its lines and seats. The Conductor obeys at its next start and stops nothing that is running. Nobody else is in the path.', 'Its row under *Programs*, with its *why*. A line sent and not yet applied shows under *Due next*.'],
+              ['**Waiting**', 'The plan chose to wait for a seat the program prefers, or a short window on its pool is nearly full.', '**The allocator,** by itself, when the wait ends. You can end it sooner with one word: its care, or its class.', 'Under *Waiting*, with the reason and the time it ends.'],
+              ['**Paused by the allocator**', 'Its turn to wait (a pool ran ahead, measured), or a pool\'s hard cap: a *pause* line went straight to its Conductor.', '**The allocator,** by itself: a *run* line, once the pool is back on its line or has room.', 'Under *Waiting*: *its turn …*, or *hard cap … until …*.'],
+              ['**Paused at its own cap**', 'The cap you gave that program is reached.', '**You:** raise the cap, or let it end.', 'A line under *Needs you*.'],
+              ['**Held in the queue**', 'Its queue row says `hold: true`: your word, written by you or the Manager.', '**You:** take the hold off the row. Meanwhile the allocator neither starts nor resumes it.', '*Dan holds its place in the queue; it is not started or resumed.*'],
+              ['**Halted by you**', 'You said halt, to its Conductor or through the Manager.', '**You, then the Manager.** Only your word lifts a halt. The Manager then writes the restart message. It carries the seat allocation from the allocator\'s latest look, and what only the Manager holds: what the program is owed, your rulings since, where it resumes. From then on its lines come straight from the allocator.', 'See the *Today* note below: the allocator cannot yet see a halt.'],
+              ['**Queued, ready to launch**', 'Its queue row carries `start`: the exact arguments that launch it, with its launch mode, its authority and its model.', '**The allocator, by itself:** when a pool it may use has stood unfilled for two looks, in your queue order, one start per pool per look. It tries the start as a dry run first. The program\'s first *run* line follows at the next look.', 'The start, under *Last changes*. A start that is refused: a line under *Needs you*.'],
+              ['**Queued, not ready to launch**', 'Its queue row has no `start` arguments.', '**The Manager.** When its turn comes the allocator launches nothing and says so under *Needs you*; the next row in your order may take the pool. The Manager then makes the row ready, or launches the program, on your word.', '*‹its words›: missing start arguments (launch mode, authority and model)*, under *Needs you*.'],
+              ['**Not on the queue page**', 'Nobody has given it a row.', '**You or the Manager:** add the row. Until then it is counted, since it spends from the pools, and left alone.', '*not on Dan\'s queue; counted in the meters and left alone.*'],
+              ['**Shown, not touched**', 'The allocator is in its dry run, or frozen, or acting only on programs you named, and this is not one of them.', '**You:** `oc.sh allocator act` naming it, or `go` after a freeze. Its Conductor carries on under the last line it has, or under its own policy if it never had one. It never waits for a line.', 'The last line of the screen: *dry run*, *frozen* or *acting on …*. In a dry run, also the paragraph of what it would have done.'],
+            ],
+          }},
+          {note: '**Today: the allocator cannot see a halt.** No code reads one yet. A halted program that is on your queue page looks to it like one waiting to start: it shows as *waiting* (*its queue turn waits for two unfilled looks …*), and when its turn comes it surfaces under *Needs you* for want of start arguments. So its restart reaches the Manager, which is where it belongs. Name a halted program in `oc.sh allocator act` only after its restart has landed. *Ends when* the build teaches the allocator to read a halt.'},
+          {group: 'What goes where', sub: 'straight to a Conductor, to the Manager first, or to you', cat: 'al-correct'},
+          {table: {
+            columns: ['What', 'Where it goes', 'Who acts on it', 'Does it wait for you?'],
+            rows: [
+              ['**A line to a running program:** its lines, its seats, a pause and its end', 'Straight to that program\'s Conductor, as a message signed `🎛️ ALLOCATOR`. It reads *Seat allocator writes: … (from Seat allocator, not Dan)*.', 'The Conductor, at its next start.', 'No. And it does not pass through the Manager.'],
+              ['**The start of a queue row that is ready**', 'To the launcher, with the row\'s own arguments.', 'The allocator.', 'No.'],
+              ['**The start of a row that is not ready**', 'To the cockpit, under *Needs you*.', 'The Manager: it makes the row ready, or launches the program.', 'It waits for the Manager, who acts on your word.'],
+              ['**A restart after your halt**', 'To the Manager, who writes the restart message with the allocation in it.', 'The Manager, then the program\'s Conductor.', 'Yes: for the word that lifts your halt.'],
+              ['**A switch of the Claude login for new work, or of the ChatGPT account**', 'While the allocator is acting: it makes the switch itself and tells the Manager in one line. In a dry run, or frozen: it only recommends the switch to the Manager.', 'The allocator; or the Manager, who is approved to make the switch for you.', 'No.'],
+              ['**A cap reached; room about to expire; lists that leave no seat; a start refused; your pages unread for an hour**', 'To the cockpit, under *Needs you*.', 'You, or the Manager on your word.', 'Only the capped program waits. Nothing else stops.'],
+              ['**A correction of yours:** pin, hold, set, never, act, freeze, go, undo', 'You say it to the Manager, or run the command.', 'The Manager or you. The next look reads it.', 'It is yours.'],
+              ['**A Conductor\'s trouble with a line:** a seat that will not start, something that looks like a line and is not, your own word against a line', 'One line from the Conductor to the Manager on duty.', 'The Manager: it sets the allocator to match (a hold, a pin), or tells you.', 'Sometimes.'],
+            ],
+          }},
+          {note: '**Today: the allocator\'s only message to the Manager is about a login.** It tells the Manager in one line when it has switched a login; in a dry run, or frozen, the line recommends the switch and names the command the Manager may run. Everything else the Manager knows of the allocator it reads from the cockpit and from the record of each look. Routing more of the allocator\'s messages through the Manager is an idea of yours still under discussion: nothing of it is built. *Ends when* you rule on it.'},
+          {group: 'What the Manager does, standing', sub: 'for you, and on your word', cat: 'al-correct'},
+          {text: [
+            '- **Writes your words.** It drafts the *Seat ladders* page for you to correct, proposes a class, a care word and a place in the queue at each launch, and runs your corrections.',
+            '- **Keeps the queue ready to launch.** A row the allocator may start by itself needs its `start` arguments: launch mode, authority and model. Writing them is the Manager\'s, on your word.',
+            '- **Writes restart messages.** A program under your halt resumes on the Manager\'s message, which carries the allocation and the context only the Manager holds.',
+            '- **Is the one Conductors turn to.** A Conductor never asks the allocator anything, and never waits for a line. When a line gives it trouble, it tells the Manager on duty in one line.',
+            '- **May switch a login for you.** In a dry run the allocator only recommends a switch; the Manager is approved to carry it out on your behalf.',
+          ]},
+          {note: '**Your own word outranks a line.** When you tell a Conductor something yourself, or the Manager relays a ruling of yours, the Conductor follows you on what you named until you lift it, and tells the Manager, so that the allocator can be set to match. A line never overrides you.'},
+          {note: '**Going live, step by step,** with the commands (the dry run, `act`, `freeze`, `go`, `undo`), is under *The gentle start*. What can stop a program, and what never does, is under *What can pause a program*.'},
+          {group: 'Today', sub: 'what is interim on 16 November 2026, and what ends each', cat: 'al-format'},
+          {table: {
+            columns: ['Today', 'What it means for you', 'What ends it'],
+            rows: [
+              ['**The allocator is in its dry run, acts on no program, and its timer is not installed.**', 'It changes nothing. A look happens when someone runs one, and the lines it would send are only recorded. Its one message is a login recommendation to the Manager.', 'Your `oc.sh allocator act`, naming a program, and `oc.sh allocator timer install`. The two repairs that were to come first are in: starts (`09a494ea`), and spend counted exactly once (`83961e05`).'],
+              ['**Daemon fixes is the first program.**', 'It was under your halt. The Manager restarted it with the allocation from the first live looks: two lines at most, its cast as written. Its lines are still held by hand.', 'Naming it in `oc.sh allocator act`.'],
+              ['**No row on the queue page carries start arguments.**', 'Nothing starts by itself. Every start surfaces under *Needs you* and goes through the Manager.', 'The Manager writing them, row by row, on your word.'],
+              ['**Both pages are the Manager\'s placeholders.**', 'The seats on the ladders, and the order, the classes and the care words on the queue page, are guesses made for you to correct. The allocator runs them as written.', 'Your corrections.'],
+              ['**A program\'s class and care sit on its queue row.**', 'The first hold, pin or set for a program writes a `policy:` block into its root. From then on that block is its whole policy: the row\'s class, care and lines no longer count.', 'The Manager copying the row\'s words into the block with that first correction. In the lasting design the words live in the block.'],
+              ['**Every program may run three lines at most.**', 'That is your fixed ceiling, not a measure of the work: the allocator does not know how much work a program has left.', 'The parallelization sidecar, whose plans a later build reads.'],
+              ['**There is no solver yet.**', 'Every look is decided by the simple fill down your ladders. *Finishes* shows `? – ?`. *To change it* shows one fixed hint, and no options are worked out at a decision moment.', 'The plan\'s solver, the build\'s next gate.'],
+              ['**The login switch landed today** (`51ac7af0`), **and so far only recommends.**', 'In its dry run the allocator makes no switch: it sends the Manager one line recommending it, and the Manager is approved to make the switch for you. Once it acts, it makes the switch itself and tells the Manager.', 'Your `oc.sh allocator act`.'],
+              ['**It sends only run and pause lines, and cannot see a halt.**', 'A halt is always yours, said by you or by the Manager for you. A halted program on the queue looks like one waiting to start.', 'The build reading a halt.'],
+              ['**Known faults, in repair after the first audit.**', 'A send that failed can be recorded as delivered. A start can take a pool past its limit. A short window on a pool a program does not use can cost it a line. A reset does not yet restart a program\'s credit cleanly. Fable\'s own allowance, mixed spend on Go and Kimi\'s month are not fully counted.', 'The repair legs now in flight. This page gets another pass when they land.'],
+            ],
+          }},
+        ],
+      },
+      {
         id: 'al-correct',
         title: 'Overriding and correcting',
         sub: 'one sentence to the Manager, or one command',
@@ -1348,6 +1431,7 @@ window.opcHelpContent = {
         ],
         items: [
           {note: '**The commands are the build\'s contract\'s.** Each acts at once, prints in one line what it changed, and asks for no confirmation. One that is not built yet says so and changes nothing: until then, say the sentence to the Manager. All of them are on one table at the foot of this page.'},
+          {note: '**Today: mind the first correction to a program.** A program\'s class and care sit on its queue row until its root has a `policy:` block. The first hold, pin or set writes that block, and from then on the block is the program\'s whole policy: the row\'s class, care and lines stop counting. So have the Manager copy the row\'s words into the block with that first correction. *Ends when* each program\'s words are in its own block.'},
           {group: 'Stop it, or step back', sub: 'the lightest corrections', cat: 'al-correct'},
           {
             id: 'al-freeze', cat: 'al-correct', name: '❄️ Freeze', cmd: 'oc.sh allocator freeze',
@@ -1448,7 +1532,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Its credit', 'Kept. A halted or paused program resumes where it stood: stopping never resets its share or its cap.'],
-              ['How you say it', 'To the Manager, as today: the build\'s contract gives the allocator no halt command of its own. The allocator sees the program as halted, leaves it alone, and gives its room to the queue.'],
+              ['How you say it', 'To the Manager, as today: the allocator has no halt command, and it never resumes a halt. Restarting is the Manager\'s: its restart message carries the allocation and the context only it holds (see *Who moves a program on*). **Today** the allocator cannot see a halt at all: a halted program on the queue looks to it like one waiting to start.'],
             ],
           },
           {group: 'Change your words', sub: 'for one program, or for every program', cat: 'al-correct'},
@@ -1588,7 +1672,7 @@ window.opcHelpContent = {
           {group: 'A sample screen', sub: 'an illustration: the figures are made up, the parts are the contract\'s'},
           {code: [
             'ALLOCATOR · Mon 16 Nov 15:45 · 4 running, 2 waiting · nothing needs you',
-            'Next change: 21:18, chatgpt:personal resets → Unified archiving starts on Sol',
+            'Next change expected: 21:18, chatgpt:personal resets → Unified archiving starts on Sol',
             '',
             'POOLS                 used     lands, if nothing changes   resets       state',
             'Claude (3 logins)     21·3·0   93–96%                      work 16:00   on line · your 10 a day held back',
@@ -1645,7 +1729,7 @@ window.opcHelpContent = {
             '- **Estimate,** on a pool: it has no meter (Go). **Stale:** its meter could not be read, so the last reading is carried forward and our own calls are added. Nothing is paused for either.',
           ]},
           {note: '**Every line can be answered with one sentence.** The sentences, with how long each one stands, are under *Overriding and correcting*. What can stop a program, and what never does, is under *What can pause a program*.'},
-          {note: '**The parts are the contract\'s; the wording of a line is still the build\'s.** The cockpit is the last piece to be built, with this sample as its target, so a line may be worded or placed a little differently. What will not change: every choice names the word of yours behind it, every wait names its end, and the next change is announced before it lands. `oc.sh allocator status` prints the screen from the latest look; with `--publish` it also writes it to its Workflowy node, which otherwise happens hourly at most.'},
+          {note: '**The parts are the contract\'s; the wording of a line is still the build\'s.** The cockpit is built now, with this sample as its target, and words a line a little differently: it heads each part with its columns, and prints *why* and *to change it* on one line. **Today** *finishes* shows `? – ?` and *to change it* one fixed hint, until the solver lands. What will not change: every choice names the word of yours behind it, every wait names its end, and the next change is announced before it lands. `oc.sh allocator status` prints the screen from the latest look; with `--publish` it also writes it to its Workflowy node, which otherwise happens hourly at most.'},
         ],
       },
       {
@@ -1714,7 +1798,8 @@ window.opcHelpContent = {
             '# a look every 15 minutes; until you say act, every look is a dry run',
             'oc.sh allocator timer install',
           ]},
-          {note: '**One thing has to be in place before step 2:** the Toolkit text that tells a Conductor to obey a line signed `🎛️ ALLOCATOR`. It is applied on your word. A dry run does not need it. Acting does: until then a Conductor may treat the allocator\'s line as information.'},
+          {note: '**The Toolkit text is in place.** You approved it on 16 November: a Conductor that receives a line signed `🎛️ ALLOCATOR` obeys it unasked, at its next start, and stops nothing that is running.'},
+          {note: '**Today: step 1.** The allocator is in its dry run and acts on no program. Its timer is not installed, so a look happens only when someone runs one. Daemon fixes is to be the first program named. `oc.sh allocator setup` answers *not built yet*: the solver is not merged, and nothing else needs it. *Ends when* you say `oc.sh allocator act`.'},
           {group: 'What to check at the dry run', sub: 'a minute, on the first screen'},
           {text: [
             '- **Every pool you own is there, with every window:** Kimi\'s five hours, Go\'s week, Claude\'s own allowance for Fable.',
@@ -2098,7 +2183,8 @@ window.opcHelpContent = {
             '- **Seats are named by role,** because a Conductor dispatches by role: the allocator turns each ladder into the roles mapped to it. Whole seats, in fill order.',
             '- **When a change lands:** a seat, at that seat\'s next launch; lines, at the next launch; an audit level, at the next wave boundary; a Conductor, at its next handoff. Nothing running is killed, and a halt quiesces.',
             '- **A start is not a line.** The launcher starts the program from its queue row; its first *run* line follows at the next look.',
-            '- **It is signed `🎛️ ALLOCATOR` and sent as information, never in your voice.** The Toolkit text that makes that marker binding on a Conductor is applied on your word. Until it is, a Conductor may treat the line as information: so that text has to be in place before you first let the allocator act.',
+            '- **It is signed `🎛️ ALLOCATOR` and sent in the allocator\'s own name, never in your voice.** It reads *Seat allocator writes: … (from Seat allocator, not Dan)*. The Toolkit tells every Conductor to obey an authentic line unasked, at its next start; you approved that text on 16 November.',
+            '- **Today** the allocator sends only *run* and *pause*. *Halt* and *stop* are in the line\'s grammar, and a Conductor knows them, but no rule sends them yet: a halt reaches a Conductor from you or the Manager. *Ends when* the build reads a halt.',
             '- **At most one line a program a look, and 45 minutes between two lines to one program.** A pause, a halt, a stop and a change forced by a hard cap or a window watch go at once. A seat change is sent only if it pays back: over the next six hours it must gain more than a relaunch costs.',
           ]},
         ],
@@ -2153,6 +2239,7 @@ window.opcHelpContent = {
             '- **That reach past the resets is what the cockpit\'s line on the next change is made of,** and what lets the plan itself decide "wait for GPT, or use GLM now" instead of a fixed threshold (see *How it chooses*).',
             '- **Past the week nothing is forecast.** Each pool is held to its line, and the queue refills what a finished program leaves.',
             '- **It is small and exact.** On the design\'s tests a standard solver library proved the best plan for twenty programs in about a tenth of a second; the build\'s own bar is about a second for twelve. The same input always gives the same answer.',
+            '- **Today** the solver is not merged: every look is decided by the simple fill, below. *Ends when* the solver lands, the build\'s next gate.',
             '- **It does not thrash,** though it is solved every 15 minutes: a seat choice stands six hours unless a hard cap or a window watch forces it, each change costs the plan a quarter of a line-hour, and the lines to a Conductor are spaced as above.',
           ]},
           {group: 'Without the solver · the simple fill', sub: 'what decides until it is plugged in, and whenever it gives no answer', cat: 'al-layer'},
@@ -2171,6 +2258,7 @@ window.opcHelpContent = {
             'At a [[decision moment]], for each program concerned, the same plan is solved again with that program\'s class moved one step (more urgent, then less urgent) and its care moved one step (stricter, then looser): up to four neighbours. Answers that repeat are dropped: an option has to differ in lines, in seats or in who waits.',
             'What is left is the [[efficient set]] for that program: at most four options beside the answer in force. Each carries one line of consequence (the work done this week, the room that expires on each pool, the share of work on lesser seats, who waits and until when, the finish dates) and **the one command that applies it**, for instance `oc.sh allocator set "[ap:PROG]" care open`.',
             '**The routine look keeps the default answer. Nothing is applied without your command.** The same neighbours feed each program\'s *to change it* line in the cockpit, so that line is never a guess.',
+            '**Today** this is not built: the options come with the solver. Until it lands, a look records no options, and *to change it* carries one fixed hint. *Ends when* the solver lands.',
           ]},
           {group: 'Where a forecast may act, and where it may not', sub: 'uncertainty, in three places'},
           {text: [
@@ -2209,6 +2297,7 @@ window.opcHelpContent = {
               ['**If you do nothing**', 'Nothing changes: your words stand, and the plan under them goes on.', 'For a background program, the agent\'s pick runs. For any other, your last choice holds.'],
             ],
           }},
+          {note: '**Today** the middle column is still ahead of the code: the options are worked out by the plan\'s solver, which is not merged. Until it lands, nothing is listed at a decision moment and nothing is chosen. *Ends when* the solver lands.'},
           {group: 'The decision moments', sub: 'the only times the options are worked out', cat: 'al-layer'},
           {table: {
             columns: ['Decision moment', 'What is at stake', 'For example'],
@@ -2334,7 +2423,7 @@ window.opcHelpContent = {
         sub: 'the scripts and the solver, big picture first',
         lead: [
           '**One evaluator prices any plan, one solver decides, one loop holds, and one screen shows it.** Everything runs through `oc.sh allocator ‹verb›`. One more script reads your pages, and writes them on your own commands: `oc.sh allocator_statements`.',
-          '**The names are the build\'s locked contract\'s; the code is still being built.** Today four verbs exist: `pools`, `check` and `solve`, on the earlier solver, which stay as they are; and `status`, which so far shows every pool window and each running program\'s spend, and acts on nothing. A verb whose part has not landed changes nothing: the contract has it print *not built yet*. Where the code comes out different from its contract, the build reports it and this page is corrected.',
+          '**The names are the build\'s locked contract\'s; the code is still being built.** **Today** almost every verb below is built. Two are not: `setup`, and `solve` for the new problem file. Both wait for the plan\'s solver, and say *not built yet*. `pools`, `check` and `solve` for the earlier file stay as they are. Where the code comes out different from its contract, the build reports it and this page is corrected.',
         ],
         items: [
           {group: 'The pieces', sub: 'what gets built, and the command that reaches each', cat: 'al-command'},
@@ -2356,22 +2445,22 @@ window.opcHelpContent = {
           {table: {
             columns: ['Command', 'What it does', 'Changes anything?', 'Today'],
             rows: [
-              ['`oc.sh allocator status`', 'Prints the cockpit from the latest look. With `--publish`, also writes it to its Workflowy node.', 'No.', 'Exists, in its first form: every pool window and each running program\'s spend, read-only. The programs\' reasons and the corrections come with the rest of the cockpit.'],
-              ['`oc.sh allocator why "[ap:PROG]"`', 'Says why a program runs as it does, or waits: the rule, the reading, the time, the word of yours behind it, and its break-even.', 'No.', 'In the contract.'],
-              ['`oc.sh allocator what-if "[ap:PROG]" care=open`', 'What the allocator would do with one thing different (`care=`, `class=` or `lines=`): it solves again, and prices the answer.', 'No.', 'In the contract.'],
-              ['`oc.sh allocator price --program "[ap:PROG]" …`', 'Prices one plan exactly as given (`--plan FILE`), or a grid of them (`--vary`), a row each. Nothing is solved.', 'No.', 'In the contract.'],
-              ['`oc.sh allocator programs`', 'Shows what the compiler made of each program\'s words: its permitted seats and factors.', 'No.', 'In the contract.'],
-              ['`oc.sh allocator run`', 'One look, in the mode it is in: a dry run until you say *act*. The timer runs it every 15 minutes.', '**Yes, once it is acting:** a line to a Conductor at its boundary, a start from the queue.', 'In the contract.'],
-              ['`oc.sh allocator act "[ap:PROG]" …` · `act --all`', 'Names the programs it may act on, by root or by their words on the queue page. `--all` is every program on the queue page.', '**Yes:** its own mode.', 'In the contract.'],
-              ['`oc.sh allocator freeze` · `go`', 'Stops all acting at once; *go* returns to the mode it was in.', '**Yes:** its own mode.', 'In the contract.'],
-              ['`oc.sh allocator undo "[ap:PROG]"`', 'Puts a program back on its previous allocation, and holds it there six hours.', '**Yes:** its own record; a line to the Conductor at once, when it is acting.', 'In the contract.'],
-              ['`oc.sh allocator pin` · `hold` · `set` · `never`', 'The corrections that edit your words (see *Overriding and correcting*).', '**Yes:** a program\'s `policy:` block, or the ladders page.', 'In the contract.'],
-              ['`oc.sh allocator timer install` · `remove` · `status`', 'The look every 15 minutes, as a timer of your own user.', 'The timer only.', 'In the contract.'],
-              ['`oc.sh allocator setup`', 'Makes the solver\'s own environment (HiGHS). Without it the rule loop carries on, filling seats down your ladders.', 'That environment only.', 'In the contract.'],
-              ['`oc.sh allocator_statements settings …`', 'Tells the allocator where your Seat ladders page and your queue page are, and where to publish the cockpit.', 'Its own settings only.', 'In the contract.'],
-              ['`oc.sh allocator_statements read`', 'Reads your three statements into one file, as the look does.', 'No.', 'In the contract.'],
-              ['`oc.sh allocator replay`', 'Runs real history again under the rules, and reports where each pool would have landed.', 'No.', 'In the contract.'],
-              ['`oc.sh allocator solve --file …`', 'Solves one problem file and prints the answer: the plan for a `seat-allocation-problem/2` file, the earlier solver for a `/1` file.', 'No: it prints.', 'Exists, for the earlier file.'],
+              ['`oc.sh allocator status`', 'Prints the cockpit from the latest look. With `--publish`, also writes it to its Workflowy node.', 'No.', 'Built.'],
+              ['`oc.sh allocator why "[ap:PROG]"`', 'Says why a program runs as it does, or waits: the rule, the reading, the time, the word of yours behind it, and its break-even.', 'No.', 'Built.'],
+              ['`oc.sh allocator what-if "[ap:PROG]" care=open`', 'What the allocator would do with one thing different (`care=`, `class=` or `lines=`): it solves again, and prices the answer.', 'No.', 'Built.'],
+              ['`oc.sh allocator price --program "[ap:PROG]" …`', 'Prices one plan exactly as given (`--plan FILE`), or a grid of them (`--vary`), a row each. Nothing is solved.', 'No.', 'Built.'],
+              ['`oc.sh allocator programs`', 'Shows what the compiler made of each program\'s words: its permitted seats and factors.', 'No.', 'Built.'],
+              ['`oc.sh allocator run`', 'One look, in the mode it is in: a dry run until you say *act*. The timer runs it every 15 minutes.', '**Yes, once it is acting:** a line to a Conductor at its boundary, a start from the queue.', 'Built.'],
+              ['`oc.sh allocator act "[ap:PROG]" …` · `act --all`', 'Names the programs it may act on, by root or by their words on the queue page. `--all` is every program on the queue page.', '**Yes:** its own mode.', 'Built.'],
+              ['`oc.sh allocator freeze` · `go`', 'Stops all acting at once; *go* returns to the mode it was in.', '**Yes:** its own mode.', 'Built.'],
+              ['`oc.sh allocator undo "[ap:PROG]"`', 'Puts a program back on its previous allocation, and holds it there six hours.', '**Yes:** its own record; a line to the Conductor at once, when it is acting.', 'Built.'],
+              ['`oc.sh allocator pin` · `hold` · `set` · `never`', 'The corrections that edit your words (see *Overriding and correcting*).', '**Yes:** a program\'s `policy:` block, or the ladders page.', 'Built.'],
+              ['`oc.sh allocator timer install` · `remove` · `status`', 'The look every 15 minutes, as a timer of your own user.', 'The timer only.', 'Built.'],
+              ['`oc.sh allocator setup`', 'Makes the solver\'s own environment (HiGHS). Without it the rule loop carries on, filling seats down your ladders.', 'That environment only.', 'Not built yet: it comes with the solver.'],
+              ['`oc.sh allocator_statements settings …`', 'Tells the allocator where your Seat ladders page and your queue page are, and where to publish the cockpit.', 'Its own settings only.', 'Built.'],
+              ['`oc.sh allocator_statements read`', 'Reads your three statements into one file, as the look does.', 'No.', 'Built.'],
+              ['`oc.sh allocator replay`', 'Runs real history again under the rules, and reports where each pool would have landed.', 'No.', 'Built.'],
+              ['`oc.sh allocator solve --file …`', 'Solves one problem file and prints the answer: the plan for a `seat-allocation-problem/2` file, the earlier solver for a `/1` file.', 'No: it prints.', 'Built for the earlier file. For the new one, not built yet: the solver.'],
               ['`oc.sh allocator pools` · `check`', 'The earlier solver\'s companions. *pools* writes the pools half of its problem file from the meters; *check* re-projects the allocation in force against fresh meters.', 'No.', 'Exist, and stay as they are.'],
             ],
           }},
@@ -2613,6 +2702,8 @@ window.opcHelpContent = {
         {term: 'Freeze', text: 'One word that stops the allocator, not your programs: it goes on looking and saying what it would do, and acts on nothing, until you say go.'},
         {term: 'Pin', text: 'A correction for one program: one ladder keeps its cast as written ("pin its implementers"). It writes a strict care for that ladder, and stands until you remove it.'},
         {term: 'Hold', text: 'A correction for one program: its lines are fixed at the number you say, until you lift it.'},
+        {term: 'Halt', also: ['halted', 'restart message'], text: 'Your stop on one program: its Conductor starts nothing new, and what is running lands. Only your word lifts it; the allocator never does. The program then resumes on the Manager\'s restart message, which carries its seat allocation and the context only the Manager holds.'},
+        {term: 'Ready to launch', also: ['launch-ready', 'start arguments'], text: 'A queue row that carries `start`: the exact arguments that launch its program, with its launch mode, authority and model. The allocator starts such a row by itself when room has stood unfilled. A row without them surfaces under *Needs you*, and its start goes through the Manager.'},
         {term: 'Undo', text: 'Restores the previous allocation for one program, and pins it for six hours.'},
         {term: 'Gentle start', text: 'How the allocator goes live, in place of a week in shadow: every look is a dry run you glance at, until you name one or two programs it may act on; it widens to all of them on your word; a freeze is always one word away.'},
       ]},

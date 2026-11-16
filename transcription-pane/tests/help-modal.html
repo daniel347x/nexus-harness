@@ -165,13 +165,13 @@
       alloc.title==='Seat allocator'&&alloc.columns.join('|')==='You say|What it changes|How long it stands'&&
       alloc.glance.columns.join('|')==='Who decides|What|When|Its one rule'&&
       alloc.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='You>al-state|The rule loop>al-layers|The plan>al-layers|The allocator agent>al-agent'&&
-      alloc.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&alloc.glance.why.length===3&&
-      has(alloc.glance.why.join(' '),/most finished work/,/hours of waiting/,/only four things can pause a program/)&&
+      alloc.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&alloc.glance.why.length===4&&
+      has(alloc.glance.why.join(' '),/most finished work/,/hours of waiting/,/only four things can pause a program/,/straight from the allocator/)&&
       alloc.sections.every(s=>s.id.startsWith('al-'))&&aall.every(e=>e.id.startsWith('al-'))&&
       new Set([...ids,...aall.map(e=>e.id)]).size===ids.length+aall.length&&!alloc.sections.some(s=>kinds.sections.some(k=>k.id===s.id)));
-    check('allocator: its sections in your order of care: the human interface (what you state, overriding, the cockpit, what can pause, the gentle start, a week), the formats, the layers (what runs when, the agent, how it chooses), then the asides ('+alloc.sections.map(s=>s.id).join(' · ')+')',
-      alloc.sections.map(s=>s.id).join(' ')==='al-state al-correct al-cockpit al-pause al-start al-week al-formats al-layers al-agent al-chooses al-scripts al-missing al-numbers'&&
-      alloc.sections.slice(0,10).every(s=>!s.aside)&&alloc.sections.slice(10).every(s=>s.aside));
+    check('allocator: its sections in your order of care: the human interface (what you state, who moves a program on, overriding, the cockpit, what can pause, the gentle start, a week), the formats, the layers (what runs when, the agent, how it chooses), then the asides ('+alloc.sections.map(s=>s.id).join(' · ')+')',
+      alloc.sections.map(s=>s.id).join(' ')==='al-state al-who al-correct al-cockpit al-pause al-start al-week al-formats al-layers al-agent al-chooses al-scripts al-missing al-numbers'&&
+      alloc.sections.slice(0,11).every(s=>!s.aside)&&alloc.sections.slice(11).every(s=>s.aside));
     check('allocator: every entry has an id, a category, a name and the three cells; what you state runs once (ladders, audit ladder, two numbers) then per program (class, care, queue, lists); the corrections run lightest first, then the two questions that change nothing ('+aall.length+' entries)',
       aall.length>=17&&aall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
       entriesOf(asec('al-state')).map(e=>e.id).join(' ')==='al-ladders al-audits al-two-numbers al-class al-care al-queue al-lists'&&
@@ -194,7 +194,7 @@
       has(aent('al-what-if'),/same \[\[evaluator\]\] the solver uses/,/lines, audit level, the implementers' seat, care, class/,/oc\.sh allocator price --program/));
     check('allocator: the cockpit is a worked example and a line-by-line table, its parts in the contract\'s order (the headline, next change and why, pools and every window, why, to change it, waiting, due next, needs you, last changes, the mode); only four things pause a program, each with its end, and a forecast never does; the gentle start has four steps and no week in shadow; a week walked through',
       (()=>{const code=(asec('al-cockpit').items.find(i=>i.code)||{code:[]}).code.join('\n'),t=atables('al-cockpit')[0];
-        return has(code,/nothing needs you/,/^Next change:/m,/^POOLS/m,/^PROGRAMS/m,/^WAITING/m,/^DUE NEXT/m,/^NEEDS YOU/m,/^LAST CHANGES/m,/^MODE/m,/why: /,/to change it: /,/five-hour window/)&&!raw(code)&&
+        return has(code,/nothing needs you/,/^Next change expected:/m,/^POOLS/m,/^PROGRAMS/m,/^WAITING/m,/^DUE NEXT/m,/^NEEDS YOU/m,/^LAST CHANGES/m,/^MODE/m,/why: /,/to change it: /,/five-hour window/)&&!raw(code)&&
           !!t&&t.rows.map(r=>r[0]).join('|')==='**The headline**|**Next change, and why**|**Pools**|**Every window**|**A program\'s row**|**why …**|**to change it …**|**Waiting**|**Due next**|**Needs you**|**Last changes**|**The mode**';})()&&
       (()=>{const t=atables('al-pause')[0];return /A forecast alone never does/.test(asec('al-pause').lead[0])&&!!t&&t.rows.length===4&&
         t.rows.map(r=>r[0]).join('|')==='**1 · A pool\'s hard cap**|**2 · Its turn in the queue**|**3 · Its own cap**|**4 · Your halt**'&&t.rows.every(r=>r.length===5&&r.every(Boolean))&&
@@ -263,6 +263,18 @@
         has(code,/oc\.sh allocator_statements settings --ladders/,/oc\.sh allocator setup/,/oc\.sh allocator timer install/)&&!raw(code);})()&&
       (()=>{const rows=atables('al-numbers')[2].rows.map(r=>r.join('|')).join('\n');return has(rows,/A look\|Every 15 minutes/,/A solve\|At most 10 seconds/,/still pulling ahead/)&&!/Every 6 hours/.test(rows);})()&&
       has(JSON.stringify(asec('al-scripts')),/settings\.json/,/state\.json/,/statements\.json/,/looks\//,/cockpit\.txt/,/oc\.sh allocator set/,/oc_allocator_loop\.py/)&&/section by section/.test(content.checked));
+    check('allocator: who moves a program on: every state a program can be in, with who moves it on (the allocator straight to its Conductor, the Manager, or you) and what you see; what goes where; the Manager\'s standing jobs; and what is interim today, each with what ends it',
+      (()=>{const s=asec('al-who'),t=atables('al-who'),notes=JSON.stringify(s.items.filter(i=>i.note));return (s.cards||[]).length===3&&/the allocator, the Manager, or you/.test(s.lead[0])&&/\*\*Today\*\*/.test(s.lead[2])&&t.length===3&&
+        t[0].columns.join('|')==='State|How it got there|Who moves it on|What you see'&&t[0].rows.map(r=>r[0].replace(/\*/g,'')).join('|')===
+          'Running, under the allocator\'s lines|Waiting|Paused by the allocator|Paused at its own cap|Held in the queue|Halted by you|Queued, ready to launch|Queued, not ready to launch|Not on the queue page|Shown, not touched'&&
+        /straight to its Conductor/.test(t[0].rows[0][2])&&/^\*\*You, then the Manager\.\*\*/.test(t[0].rows[5][2])&&/restart message/.test(t[0].rows[5][2])&&/^\*\*The allocator, by itself:\*\*/.test(t[0].rows[6][2])&&
+        /^\*\*The Manager\.\*\*/.test(t[0].rows[7][2])&&/missing start arguments \(launch mode, authority and model\)/.test(t[0].rows[7][3])&&
+        t[1].columns.join('|')==='What|Where it goes|Who acts on it|Does it wait for you?'&&t[1].rows.length===8&&/Seat allocator writes/.test(t[1].rows[0][1])&&/does not pass through the Manager/.test(t[1].rows[0][3])&&/approved to make the switch for you/.test(t[1].rows[4][2])&&
+        t[2].columns.join('|')==='Today|What it means for you|What ends it'&&t[2].rows.length>=8&&/dry run/.test(t[2].rows[0][0])&&/Daemon fixes/.test(t[2].rows[1][0])&&/three lines at most/.test(JSON.stringify(t[2].rows))&&
+        has(notes,/Today: the allocator cannot see a halt/,/Today: the allocator's only message to the Manager is about a login/,/Your own word outranks a line/)&&(notes.match(/\*Ends when\*/g)||[]).length>=2&&
+        has(aunder('al-who','What the Manager does'),/Keeps the queue ready to launch/,/Writes restart messages/);})()&&
+      has(JSON.stringify(asec('al-start').items.filter(i=>i.note)),/Today: step 1/,/The Toolkit text is in place/)&&/Today: mind the first correction/.test(JSON.stringify(asec('al-correct').items.filter(i=>i.note)))&&
+      ['halt','ready to launch'].every(t=>terms.has(t))&&/Who moves a program on/.test(alloc.glance.why[3])&&/51ac7af0/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -392,7 +404,7 @@
     check('desktop: the Seat allocator tab shows its own organizing table in place of the kinds\' (four deciders, a row each, the bar naming it), its own contents ('+asecs().length+' sections, the asides under a rule) and What you state on show with its seven entries under the tab\'s own three columns',
       tabs()[1].getAttribute('aria-selected')==='true'&&shown(ap())&&!shown(pane())&&shown(aglance())&&!shown(glance())&&rect(aglance()).bottom<=rect(q('.opc-help-tabs')).top+1&&
       qa('tbody tr',aglance()).map(r=>r.querySelector('th button').textContent).join('|')==='You|The rule loop|The plan|The allocator agent'&&
-      qa('thead th',aglance()).map(t=>t.textContent).join('|')===alloc.glance.columns.join('|')&&/four deciders/.test(q('.opc-help-glance-toggle').textContent)&&qa('li',q('.opc-help-why',aglance())).length===3&&
+      qa('thead th',aglance()).map(t=>t.textContent).join('|')===alloc.glance.columns.join('|')&&/four deciders/.test(q('.opc-help-glance-toggle').textContent)&&qa('li',q('.opc-help-why',aglance())).length===4&&
       asecs().length===alloc.sections.length&&acurrent()==='al-state'&&qa('.opc-help-page',ap()).filter(shown).length===1&&shown(pageOf('al-state'))&&
       qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',ap()).length===7&&qa('.opc-help-toc-rule',ap()).length===1&&
       qa('tbody tr',aglance())[0].classList.contains('opc-help-here')&&qa('details.opc-help-entry',pageOf('al-state')).length===7&&
@@ -404,7 +416,7 @@
     q('th button',qa('tbody tr',aglance())[3]).click();await sleep(10);
     check('desktop: a row of the allocator\'s table opens its section (the allocator agent), marks only that row, and the contents follow',acurrent()==='al-agent'&&shown(pageOf('al-agent'))&&!shown(pageOf('al-state'))&&
       qa('tbody tr',aglance()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,false,true'&&amain().scrollTop===0);
-    asecs()[2].click();await sleep(10);
+    asecs()[3].click();await sleep(10);
     const cock=pageOf('al-cockpit'),sample=q('.opc-help-run',cock);
     check('desktop: the cockpit\'s sample screen is one block, shown as written, above its line-by-line table; the page never widens',acurrent()==='al-cockpit'&&!!sample&&sample.tagName==='PRE'&&
       /^ALLOCATOR · /.test(sample.textContent)&&sample.querySelectorAll('span').length>20&&!!(sample.compareDocumentPosition(q('.opc-help-table',cock))&4)&&
@@ -491,7 +503,7 @@
       pw.getComputedStyle(parow).display==='block'&&pw.getComputedStyle(parow.cells[3],'::before').content==='"Its one rule"'&&[...parow.cells].every(inside)&&
       new Set([...pal.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pal.querySelector('.opc-help-page[data-section="al-state"]'))&&
       pbody.scrollWidth<=pbody.clientWidth+1);
-    pal.querySelectorAll('.opc-help-toc-sec')[2].click();await sleep(10);
+    pal.querySelectorAll('.opc-help-toc-sec')[3].click();await sleep(10);
     const pcock=pal.querySelector('.opc-help-page[data-section="al-cockpit"]'),psample=pcock.querySelector('.opc-help-run');
     check('phone: the cockpit\'s sample screen wraps inside the screen, and each row of its line-by-line table is a card',shown(pcock)&&inside(psample)&&psample.scrollWidth<=psample.clientWidth+1&&
       pw.getComputedStyle(pcock.querySelector('.opc-help-table tbody tr')).display==='block'&&[...pcock.querySelectorAll('.opc-help-table td, .opc-help-note, .opc-help-text')].every(inside)&&
