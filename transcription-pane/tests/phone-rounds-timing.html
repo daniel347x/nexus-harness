@@ -1,0 +1,147 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPad and iPhone: the Rounds sheet opens, scrolls and closes quickly, and the opt-in ⏱ timing readout measures it — actual modules, real device metrics</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;position:fixed;left:0;top:0;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<script>
+// Dan's iPad Pro 12.9" (1024×1366 portrait, 1366×1024 landscape) and his iPhone (390×844), one page each: the ACTUAL m.html,
+// m.css, m.js, seen-latest.js, marks.js and rounds-timing.js over inert host IO and a Manager conversation shaped like
+// Manager-Session-291 (60 rounds, about 360 rows: the newest 100 on the page, the rest read as the lean outline, rounds unread
+// after the read store's baseline). With the opt-in flag (pane_m_v1:rounds_timing, what /m?timing=1 stores) a trusted touch on
+// the Rounds pill opens the sheet, the list is scrolled to its top, a trusted touch on Close closes it; the readout must have
+// measured all three, its line must stay out of the sheet's way, and (generous headless bounds, not native iPad timings) the
+// open and close must each finish within 2 s. Without the flag the module does nothing at all and the sheet works as before.
+// The device size comes from the driver's deviceRequest (Chrome's device metrics), else the frame is sized.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),timings={};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=600)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error(what+' did not settle');};
+  const frames=n=>new Promise(r=>{const step=()=>n-->0?requestAnimationFrame(step):r();step();});
+  const frame=document.getElementById('phone');
+  let sized=0,tapped=0;
+  async function size([width,height]){
+    if(window.nativeTapDriver){const token='size-'+(++sized);window.deviceRequest={width,height,mobile:true,token};await until(()=>window.deviceApplied===token,'the device size');}
+    else{frame.style.width=width+'px';frame.style.height=height+'px';}
+  }
+  // A trusted touch tap (the driver's Input.dispatchTouchEvent) where the driver answers, else a click: the frame fills the page.
+  async function tap(node){
+    const r=node.getBoundingClientRect(),x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2);
+    if(window.nativeTapDriver){window.tapped=false;window.tapAt={x,y,kind:'touch'};await until(()=>window.tapped===true,'a trusted tap');}
+    else node.click();
+    tapped++;
+  }
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const files=await Promise.all(['m.html','m.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+      'refine-defaults.js','refine-core.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','marks.js','seen-latest.js','vendor/highlight.min.js','diff-view.js',
+      'quota-halt.js','manager-order.js','status-toast.js','m.js','rounds-timing.js'].map(read));
+    const [html,css,glareCss,toastCss,...scripts]=files,timing=scripts.pop(),app=scripts.pop();
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const uuid='29129129-1291-4291-8291-291291291291',T0=1794779800,SINCE=T0+1500;
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
+      scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Manager-Session-291',createdAt:'2026-11-15T22:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // 60 rounds: Dan's message, two tool calls with their result carriers, the answer, the receipt (6 rows each, 360 rows).
+    const E=[];const add=(kind,extra={})=>{const n=E.length,e={uuid:'u-'+n,recordRef:'r-'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:T0+n*10,...extra};
+      if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:claude:cc-'+uuid+'@u-'+n,ref:'ref-'+n};E.push(e);return e;};
+    for(let i=1;i<=60;i++){
+      add('user',{text:'# R'+i+'\nDan asks about round '+i+'. '+'He dictates a few sentences about what he wants next. '.repeat(1+i%4)});
+      for(let k=0;k<2;k++){const n=E.length;add('assistant',{calls:[{block:0,id:'c'+n,name:'Bash',callRef:'cr'+n,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}
+      const answer='R'+i+' answer. '+'The Manager explains what it found and what it will do about it. '.repeat(3+i%5);
+      add('assistant',{text:answer});add('result',{text:answer,receipt:{subtype:'success',is_error:false}});
+    }
+    const fixture=window.roundsTiming={errors:[],requests:[],E,reads:{},since:SINCE};
+    const mock=(on)=>`
+      const fixture=parent.roundsTiming;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map(${on?"[['pane_m_v1:rounds_timing','1']]":''});
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:t=>{fixture.copied=t;return Promise.resolve();}}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const identity=()=>({targetRef:'target-${uuid}',executionId:'cc-${uuid}',generation:1,uuid:'${uuid}',source:'host',role:'Manager'});
+      const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,text:e.text,
+        calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),E=fixture.E;
+        let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'){
+          const at=q.cursor?E.length:q.fromSeq!==undefined?Math.min(E.length,Number(q.fromSeq)):E.length-100,end=Math.min(E.length,at+100),more=end<E.length;
+          const rows=E.slice(at,end).map(e=>q.lean?lean(e):{...e});
+          data=env({...identity(),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events:rows,eventUpdates:[],deltaCursor:'delta',
+            hasMore:more,rowsAhead:more,nextCursor:more?'more':null,status:'complete',...(q.lean?{lean:true}:{})});
+        }else if(u.pathname==='/api/claude/state'){
+          data=env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
+            liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,background_tasks:{},
+              controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
+        }else if(u.pathname==='/api/marks/round-reads'){
+          if(options.method==='POST'){const b=JSON.parse(options.body||'{}');for(const [k,v] of Object.entries(b.set||{}))fixture.reads[k]={read:v,at:0};}
+          data={schemaVersion:1,kind:'round-reads',session:'claude:cc-${uuid}',since:fixture.since,revision:'r'+Object.keys(fixture.reads).length,reads:fixture.reads};
+        }else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        else if(u.pathname==='/api/claude/receipt')data=env({...identity(),receipt:null});
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...identity(),controlReceipt:null});
+        else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    async function boot(dims,on){
+      await size(dims);await sleep(150);
+      fixture.api=null;fixture.errors.length=0;
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[css,glareCss,toastCss].map(x=>'<style>'+x+'</style>').join('')+'</head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock(on),...scripts,app+'\nfixture.api=phoneManager;',timing].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);
+      await until(()=>fixture.api,'the actual page start');
+      const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id);
+      await until(()=>el('managers')?.children.length>0,'the Manager list');
+      el('managers').children[0].click();
+      await until(()=>el('messages').querySelectorAll('article').length>=20&&!el('latest').hidden,'the conversation');
+      // The Manager conversation's background outline (the rounds above the window) arrives before Dan taps.
+      await until(()=>(fixture.api.state.rounds?.rounds?.length||0)>=60,'the whole conversation\'s rounds');
+      await sleep(300);
+      return {w,d,el};
+    }
+    for(const [label,dims] of [['iPad portrait',[1024,1366]],['iPad landscape',[1366,1024]],['iPhone',[390,844]]]){
+      const {w,d,el}=await boot(dims,true),T=w.opcRoundsTiming,readout=d.getElementById('m-rounds-timing');
+      record(label+': the flag turns the readout on (its one line at the top, taps passing through it)',!!T&&!!readout&&w.getComputedStyle(readout).pointerEvents==='none'&&
+        readout.getBoundingClientRect().top<40&&readout.getBoundingClientRect().height<40);
+      await tap(el('latest'));
+      await until(()=>T.measures().some(m=>m.kind==='open'),label+' open measured',400);
+      const open=T.measures().find(m=>m.kind==='open'),list=el('rounds-list');
+      timings[label+' open']=open.totalMs;
+      record(label+': the sheet is open with every round listed, and the open measured end to end ('+JSON.stringify({totalMs:open.totalMs,workMs:open.workMs,paintMs:open.paintMs,rows:open.rowsFinal})+')',
+        el('rounds').hidden===false&&list.childElementCount>=100&&open.rowsFinal===list.childElementCount&&open.totalMs!==null&&open.workMs!==null&&open.paintMs!==null);
+      record(label+': the open finishes within 2 s (headless bound; it was 0.1–0.4 s in Chrome and WebKit, 20 s on Dan\'s iPad)',open.totalMs<2000);
+      const close=el('rounds-close'),copy=readout.querySelector('button'),a=close.getBoundingClientRect(),b=copy.getBoundingClientRect();
+      record(label+': the readout\'s Copy never covers the sheet\'s Close',a.bottom<=b.top||b.bottom<=a.top||a.right<=b.left||b.right<=a.left);
+      // Scroll the list to its top, as a finger would, then close it with a trusted tap on Close.
+      const t0=performance.now();list.scrollTop=0;list.dispatchEvent(new w.Event('scroll'));await frames(2);await sleep(300);
+      timings[label+' scroll']=Math.round(performance.now()-t0);
+      await tap(close);
+      await until(()=>T.measures().some(m=>m.kind==='close'),label+' close measured',400);
+      const shut=T.measures().find(m=>m.kind==='close');timings[label+' close']=shut.totalMs;
+      record(label+': Close closes the sheet, measured, with the time it stayed open, its list scrolls and stalls ('+JSON.stringify({totalMs:shut.totalMs,sheetOpen:shut.sheetOpen})+')',
+        el('rounds').hidden===true&&shut.how==='Close'&&shut.totalMs!==null&&shut.sheetOpen&&shut.sheetOpen.listScrolls>=1&&shut.sheetOpen.stalls.maxMs<1000);
+      record(label+': the close finishes within 2 s (headless bound; 3–4 s on Dan\'s iPad)',shut.totalMs<2000);
+      const report=JSON.parse(T.report());
+      record(label+': the report carries the device facts and both measurements ('+JSON.stringify(report.facts.window)+', phone layout '+report.facts.phoneLayout+')',
+        report.facts.window[0]===dims[0]&&report.facts.window[1]===dims[1]&&report.facts.phoneLayout===(Math.min(...dims)<500)&&report.measures.length===2&&
+        /open/.test(readout.textContent)&&/close/.test(readout.textContent));
+      await tap(copy);await until(()=>fixture.copied,label+' copy');
+      record(label+': Copy puts the whole report on the clipboard',JSON.parse(fixture.copied).roundsTiming===1);fixture.copied=null;
+      record(label+': no page errors',fixture.errors.length===0);
+    }
+    // Off (no flag): the module does nothing; the sheet opens and closes exactly as before.
+    {
+      const {w,d,el}=await boot([1024,1366],false);
+      record('off: no readout, no style, no API',w.opcRoundsTiming===null&&!d.getElementById('m-rounds-timing')&&!d.getElementById('m-rounds-timing-style'));
+      await tap(el('latest'));await until(()=>el('rounds').hidden===false,'off: the sheet opens');
+      await tap(el('rounds-close'));await until(()=>el('rounds').hidden===true,'off: the sheet closes');
+      record('off: the sheet opens and closes as before, still no readout',!d.getElementById('m-rounds-timing')&&fixture.errors.length===0);
+    }
+  } catch (e) { record(String(e.stack||e),false); }
+  const failed=checks.filter(c=>!c.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks,timings},null,1);
+  document.body.dataset.testPassed=String(failed===0&&checks.length>0);
+})();
+</script>
