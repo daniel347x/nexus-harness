@@ -215,6 +215,9 @@ def test_missing_meter_values_are_unmeasured_not_zero_or_an_error(plan, context,
     assert tag["windows"][0]["share_of_room_label"] == "unmeasured"
     assert tag["figures"]["work"]["done_line_hours"]["label"] == "unmeasured"
     assert tag["figures"]["repair_rounds"]["label"] == "unmeasured"
+    context["windows"][0].update(resets_at=context["now"], seconds=None)
+    assert price.price(plan, context)["windows"][0]["share_of_room"] is None
+    assert context["windows"][0][missing] is None
 
 
 def test_option_ratios_native_prices_and_matched_speed(context):
@@ -315,6 +318,10 @@ def test_an_unrelated_exhausted_pool_cannot_refuse_the_plan(plan, context):
         "limit": 100, "used": 99, "resets_at": None, "seconds": 18000,
     })
     assert price.price(plan, context)["fits_now"]["fits"]
+    context["windows"][-1]["used"] = None
+    tag = price.price(plan, context)
+    assert tag["fits_now"]["fits"]
+    assert tag["figures"]["work"]["done_line_hours"]["label"] == "prior"
 
 
 def test_role_seats_are_not_unioned_with_the_ladder(plan, context):

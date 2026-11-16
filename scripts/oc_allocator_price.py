@@ -777,7 +777,10 @@ def _price(plan, context, shared):
             "label": label,
         }
         all_labels.append(label)
-        if not _readable_window(window):
+        if not _readable_window(window) and (
+            native[window["id"]]["mean"] is None or native[window["id"]]["p90"] is None
+            or native[window["id"]]["mean"] > 0 or native[window["id"]]["p90"] > 0
+        ):
             all_labels.append("unmeasured")
             fallbacks.add(f"{window['id']}: meter reading is missing; room is unmeasured and no refusal is inferred")
     backlog = program.get("backlog_line_hours", context.get("backlog_line_hours"))
@@ -807,6 +810,7 @@ def _price(plan, context, shared):
     allocation_label = weakest(*all_labels)
     for window in context.get("windows", []):
         row = native[window["id"]]
+        unused = row["mean"] == 0 and row["p90"] == 0
         reserve = window.get("reserve_per_day", 0) * max(0, (window.get("resets_at") or cuts[-1]) - context["now"]) / 86400
         room = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - window["used"] - reserve) \
             if _readable_window(window) else None
@@ -817,10 +821,12 @@ def _price(plan, context, shared):
         windows.append({
             "window": window["id"], "unit": window["unit"],
             "spend": {"mean": mean, "p90": p90, "label": weakest(row["label"], allocation_label)},
-            "share_of_room": share_spend / room if share_spend is not None and room else 0.0 if share_spend == 0 else None,
+            "share_of_room": 0.0 if unused else (
+                (share_spend / room if share_spend is not None and room else
+                 0.0 if share_spend == 0 else None) if _readable_window(window) else None),
             "share_of_room_label": weakest(row["label"], allocation_label,
                                            ("measured" if window.get("basis") == "measured" else "prior")
-                                           if _readable_window(window) else "unmeasured"),
+                                           if _readable_window(window) else "prior" if unused else "unmeasured"),
             "profile_basis": _profile_basis(window),
             "periods": [{**r, "label": weakest(row["label"], allocation_label)} for r in histories[window["id"]]],
         })
