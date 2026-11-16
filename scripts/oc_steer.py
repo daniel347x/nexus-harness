@@ -1089,16 +1089,21 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager targets retain current/inbox/primary routing and caller-based steering rights through oc_managers; non-Manager caps and record placement stay unchanged. Existing sender labels and reopen instructions stay intact; --allocator replaces only the composed sender with Seat allocator and no reply route. Delivery and record recovery use the same backend owners.,
+#   comment=Manager targets retain shared current/inbox/primary routing and delivery; --allocator uses non-Manager automation rights without borrowing a caller stamp while retaining the caller's record home and its fixed Seat allocator label.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None) -> int:
     """One session steering a Manager: rules first (nothing sent on a refusal), then run_claude / run_opencode.
     `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
-    --allocator changes the message label, not these caller-based routing rights."""
+    --allocator is automation, not the calling Manager: use the existing
+    non-Manager target rights without a Manager sender stamp. Keep the actual
+    caller for record placement; all other callers retain their old policy.
+    """
     state = await oc_managers.manager_state(who=who)
     who = state["caller"]
-    non = oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    allocator = getattr(args, "allocator", False)
+    non = allocator or oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    caller_label = ALLOCATOR_SENDER if allocator else who.get("label", "the caller")
     under = getattr(args, "under", None)
 
     def refused(line: str, target: str | None = None, instead: str | None = None, sender: str | None = None) -> int:
@@ -1106,7 +1111,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         to = (f"Manager-Session-{target}" if target else "the current primary" if primary
               else "the Manager on duty" if current else handle)
         print(f"STEER → {to}"
-              + (f"   from Manager-Session-{sender}" if sender else f"   from {who['label']}" if non else ""))
+              + (f"   from Manager-Session-{sender}" if sender else f"   from {caller_label}" if non else ""))
         print(f"REFUSED: {line}. Nothing sent.")
         if instead:
             print(f"Steer the current Manager (Manager-Session-{instead}) instead:\n  "
@@ -1118,10 +1123,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     sender = note = None
     warnings: list[str] = []
     if non:
-        if args.session is not None:
+        if args.session is not None and not allocator:
             return refused(oc_managers.sender_identity(state, args.session, "--session")[1])
         if under:
-            return refused(f"--under is a Manager's own ruling under a recorded delegation; {who['label']} is not "
+            return refused(f"--under is a Manager's own ruling under a recorded delegation; {caller_label} is not "
                            "a Manager")
     else:
         nnn, source = stamp or manager_session_and_source(args)
@@ -1137,15 +1142,16 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
-    rule = oc_managers.steer_rule(state, sender, tid, who=who if non else None) if tid and (sender or non) else None
+    policy_who = {"kind": "session"} if allocator else who
+    rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
         return refused(why if not tid else note if rule is None else rule["why"], tid,
                        rule and rule["instead"], sender)
     if non and args.rules:
-        return refused(f"{who['label']} never rules a Manager, so send it as a message (--asks): rulings come from "
+        return refused(f"{caller_label} never rules a Manager, so send it as a message (--asks): rulings come from "
                        "Dan, through a Manager", tid)
     if non and len(text) > MANAGER_CAP:
-        return refused(f"the message is {len(text):,} characters, and one from {who['label']} to a Manager is at most "
+        return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
                        f"{MANAGER_CAP:,}: put the detail in a node and pass its handle", tid)
     if note:
         print(note)
@@ -1157,7 +1163,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     reopen = (f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed. Reopen it first (its "
               "leading 🔚 back to 🟢 with node.update_emoji, as SUB-SESSIONS [ap:M8T0EO] says), then proceed."
               if rule["reopen"] else None)
-    origin = (f"{who['label']} ({who['kind']}, not a Manager)" if non
+    origin = (f"{ALLOCATOR_SENDER} (automation, not Dan)" if allocator else
+              f"{who['label']} ({who['kind']}, not a Manager)" if non
               else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
     header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← {origin}",
               f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else []) + [f"⚠️  {w}" for w in warnings]
@@ -1175,7 +1182,12 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         else:
             record_parent, record_where = await manager_record_home(state, t)
         header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
-    if non:
+    if allocator:
+        v = voice(who, False, None, allocator=True)
+        message = compose(f"{reopen}\n\n{text}" if reopen else text, False, None, sender=v["sender"])
+        kind = v["kind"]
+        record_name = f"📨 Steer · for Manager-Session-{tid} · from {ALLOCATOR_SENDER} · {today()}"
+    elif non:
         message = compose_manager(text, False, None, label=who["label"], reply=who.get("reply"))
         kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
@@ -1184,11 +1196,6 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         kind = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
                 f" · from Manager-Session-{sender}")
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
-    if getattr(args, "allocator", False):
-        v = voice(who, False, None, allocator=True)
-        message = compose(f"{reopen}\n\n{text}" if reopen else text, False, None, sender=v["sender"])
-        kind = v["kind"]
-        record_name = f"📨 Steer · for Manager-Session-{tid} · from {ALLOCATOR_SENDER} · {today()}"
     ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
            "record_where": record_where, "record_name": record_name}
     short = f"Manager-Session-{tid}"

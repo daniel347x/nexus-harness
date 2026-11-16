@@ -354,6 +354,31 @@ def ask_manager(env, **kw):
     return steer(env, **{"program": None, "manager": "current", "rules": False, "asks": True, "session": None, **kw})
 
 
+@pytest.mark.parametrize("inbox", [False, True])
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("caller", ["session-less", "Manager", "Conductor", "worker"])
+def test_allocator_manager_route_uses_automation_not_caller_stamp(env, monkeypatch, inbox, dry_run, caller):
+    who = (oc_managers.caller_identity(env={}, runtime=None) if caller == "session-less" else
+           {"Manager": MANAGER, "Conductor": CONDUCTOR, "worker": WORKER}[caller])
+    managers = manager_world(env, monkeypatch, who, inbox=inbox)
+    monkeypatch.setattr(oc_steer, "manager_session_and_source",
+                        lambda *args: pytest.fail("Seat allocator must not borrow a Manager sender stamp"))
+    code, out = ask_manager(env, allocator=True, dry_run=dry_run)
+    target = "260-a" if inbox else "260"
+    assert code == 0, out
+    message = f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)"
+    assert "Seat allocator writes" in out and "is you" not in out
+    if dry_run:
+        assert env.sent == [] and env.recorded == []
+        assert message in out and "DRY RUN" in out
+    else:
+        assert env.sent == [(managers[target]["id"], message, "steer")]
+        assert env.stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
+        home = "[ap:SOCK09]" if caller == "worker" else "wn-uuid" if caller == "Conductor" else (
+            "u-a" if inbox else "dock-260")
+        assert env.recorded[0][1]["parent"] == home
+
+
 def test_bare_manager_from_a_conductor_reaches_the_inbox_labelled_and_always_recorded(env, monkeypatch):
     mgrs = manager_world(env, monkeypatch, CONDUCTOR)
     code, out = ask_manager(env)
