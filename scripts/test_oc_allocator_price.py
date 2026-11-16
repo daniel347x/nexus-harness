@@ -255,6 +255,15 @@ def test_one_login_and_model_window_only_charge_the_matching_seat(plan, context)
     assert by_id["claude:main/model"]["spend"]["mean"] == 0
 
 
+def test_an_unrelated_exhausted_pool_cannot_refuse_the_plan(plan, context):
+    context["windows"].append({
+        "id": "other:main/five_hour", "account": "other:main", "pool": "other",
+        "unit": "points", "scope": "account", "kind": "rolling_5h",
+        "limit": 100, "used": 99, "resets_at": None, "seconds": 18000,
+    })
+    assert price.price(plan, context)["fits_now"]["fits"]
+
+
 def test_role_seats_are_not_unioned_with_the_ladder(plan, context):
     context["program"]["role_overrides"] = {
         "adjudicator": {"ladder": "deciding", "roles": ["adjudicator"],

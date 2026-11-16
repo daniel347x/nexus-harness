@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -307,7 +308,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles page-owned ladders with ordinal choices cast variants role overrides sensitive pieces and standing filters; program care or an explicit strict audits exception pins the audit level while unknown text and unresolved names stay visible.,
+#   comment=Compiles ordinal ladders cast variants role overrides and standing filters with stable words-and-start queue identities; program care or an explicit strict audits exception pins the audit level and unresolved names stay visible.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -318,6 +319,7 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     Explicit cast model and variant fields win over the wrapper's defaults.
     Only program care or an explicit audits exception sets audit_strict; a
     strict findings or deciding ladder does not freeze the audit level.
+    Rootless entries keep their identity when Dan changes their queue order.
     """
     block = statements.get("ladders", {}).get("block") or {}
     ladders = block.get("seat_ladders") or {}
@@ -338,7 +340,11 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
             cash_routes.update(r["agent"] for r in routes)
     for place, entry in enumerate(statements.get("queue", {}).get("entries") or [], 1):
         root = entry.get("program")
-        key = root or entry.get("key") or f"queue:{place}"
+        key = root or entry.get("key")
+        if not key:
+            identity = json.dumps({"words": entry.get("words"), "start": entry.get("start")},
+                                  ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            key = "queue:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
         data = statements.get("programs", {}).get(root) or {}
         policy = data.get("policy")
         policy = (policy or {}) if data.get("policy_present", bool(policy)) else entry

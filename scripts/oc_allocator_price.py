@@ -352,7 +352,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks native limits at exact breakpoints with correlated p90 commitments reserve buckets and effective per-role seat rules rather than unused ladder defaults; names a refusal without pausing anything.,
+#   comment=Checks the plan's native debits at exact breakpoints with correlated p90 commitments reserve buckets and effective role seats; unrelated windows and unused ladder defaults never become extra refusals.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -362,6 +362,7 @@ def fits_now(plan, context, profiles=None):
     P90 aggregation uses rho 0.5 inside a program and 0.25 across programs.
     Family checks use the event's effective role seats, never their union
     with unused ladder defaults.
+    A window the plan does not debit cannot refuse this plan.
     Unknown prices are not a reason to refuse a plan or pause a program.
     """
     program = _program(plan, context)
@@ -372,7 +373,7 @@ def fits_now(plan, context, profiles=None):
     profiles = profiles if profiles is not None else context.get("profiles", {})
     for window in context.get("windows", []):
         profile = [r for r in profiles.get(window["id"], []) if r.get("p90") is not None]
-        if not profile:
+        if not profile or not any(r["p90"] > 0 for r in profile):
             continue
         limit, used = window["limit"], window.get("used", 0)
         end = max(r["end"] for r in profile)

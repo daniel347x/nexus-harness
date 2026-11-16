@@ -228,6 +228,17 @@ def test_a_strict_ladder_does_not_infer_a_strict_audit_level(statements, agents)
     assert not p["audit_strict"]
 
 
+def test_rootless_entry_identity_survives_queue_reordering(statements, agents):
+    first = {"words": "first job", "start": ["quick", "first"], "care": "open"}
+    second = {"words": "second job", "start": ["quick", "second"], "care": "open"}
+    statements["queue"]["entries"] = [first, second]
+    before = run(statements, agents)["programs"][0]
+    statements["queue"]["entries"] = [second, first]
+    after = run(statements, agents)["programs"][1]
+    assert before["key"] == after["key"]
+    assert before["queue_weight"] == 1 and after["queue_weight"] == 0.9
+
+
 def test_same_inputs_same_bytes_and_no_input_mutation(statements, agents):
     before = copy.deepcopy(statements)
     first = json.dumps(run(statements, agents), sort_keys=True)
