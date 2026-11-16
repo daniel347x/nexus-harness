@@ -1,5 +1,5 @@
 ---
-description: '[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.2 on Dan''s Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder''s AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py). Anthropic recommends extra-high (xhigh) thinking, not max, for the best outcomes with Fable 5.2.'
+description: '[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.2 on Dan''s Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder''s AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py).'
 mode: subagent
 model: anthropic/claude-fable-5-2#medium
 backend: claude-code

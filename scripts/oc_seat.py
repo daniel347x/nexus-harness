@@ -4277,8 +4277,8 @@ def main() -> int:
                        "worker (a quick program's socket route [ap:XUWU84]); with "
                        "--fork-self: either runtime's Manager forking itself")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41go-flash · quick-ds41-flash on OpenCode; "
-                   "quick-opus55-‹level› · quick-fable51-‹level› · quick-fable52-‹level› (medium|high|xhigh|max; Fable 5.2: xhigh, "
-                   "not max, per Anthropic) · quick-haiku55-‹level› "
+                   "quick-opus55-‹level› · quick-fable51-‹level› · quick-fable52-‹level› (medium|high|xhigh|max) · "
+                   "quick-haiku55-‹level› "
                    "(low|medium|high|xhigh|max) on Claude Code, Dan's Max subscription; a quick helper defaults to "
                    "quick-ds41go-flash (OpenCode Go; quick-ds41-flash on OpenRouter its fallback) in every program, "
                    "quick job, fork, forklift and Manager-direct job, and to "
@@ -4292,7 +4292,7 @@ def main() -> int:
                    "model and level (no id: the script finds the Manager from its own environment). ONE background "
                    "call with --title (no job text, no stdin, no socket): its job is the conversation and its result "
                    "its final message; the call is its doorbell. A Claude Manager's fork takes --model "
-                   "anthropic/M[#level] to run on another model (e.g. anthropic/claude-fable-5-2 --variant xhigh): "
+                   "anthropic/M[#level] to run on another model (e.g. anthropic/claude-fable-5-2):"
                    "a cold cache, its first call writes the conversation again")
     q.add_argument("--forklift", action="store_true", help="with the one-call --fork-self: the fork is a FORKLIFT that "
                    "prepares and launches the one program asked for; the call rings at launch by default, or at once "

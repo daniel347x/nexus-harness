@@ -23,9 +23,8 @@ Everything is checked before the first write:
            and collapses duplicate nodes. Omitted maps are inferred from repositories named in the job, using
            system.config.get's project_maps_location; missing/unreadable evidence never stops the launch. --no-map
            omits them. policy.maps records every map; policy.map keeps the first (null with no maps).
-           A Claude worker (--worker quick-opus55-‹level›, quick-fable51-‹level› or quick-fable52-‹level›, medium|high|xhigh|max
-           (Fable 5.2: xhigh, not max, per Anthropic): Claude Code on
-           Dan's Max subscription, id cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
+           A Claude worker (--worker quick-opus55-‹level›, quick-fable51-‹level› or quick-fable52-‹level›, medium|high|xhigh|max:
+           Claude Code on Dan's Max subscription, id cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
            prompt, a usable host and the Max quota guard and seat cap. A Claude Conductor (--model anthropic/claude-…
            --variant LEVEL: Claude Code on Max, id cc-…, bound as `execution:` in the registry) is checked the same way:
            its level, the composed Conductor prompt, the host and the quota guard.

@@ -995,7 +995,7 @@ Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 the model, so it prints `[claude-code:unrecognized_model]` on stderr (kept raw, harmless) and assumes a 200K
 window that refuses a longer turn: every launch carries `UNRECOGNIZED_MODEL_ENV`
 (`CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000`, `DISABLE_COMPACT=1`), which gives it its real 1M until Claude Code
-knows it. For the best outcomes with Fable 5.2, use extra-high (`xhigh`) thinking, not max. Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
+knows it. Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
 separately qualified; this is no automatic billing/fallback promise. Context uses the live native window.
 
 Crash = accepted unfinished input + proved PID exit, **even exit0**. Drain buffered results before
@@ -1406,8 +1406,8 @@ restart (`oc.sh claude_restart --warm`).
   fixed, with no forced replacement.
 
 **`oc_seat` and `oc_quick` on top (callers unchanged).** `oc_seat quick --agent quick-opus55-‹level›`
-or `quick-fable51-‹level›` / `quick-fable52-‹level›` (medium · high · xhigh · max; Fable 5.2 is best at
-xhigh, not max), or any quick agent with `--model anthropic/…`, starts a Claude quick
+or `quick-fable51-‹level›` / `quick-fable52-‹level›` (medium · high · xhigh · max),
+or any quick agent with `--model anthropic/…`, starts a Claude quick
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
 `variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. A helper's agent
