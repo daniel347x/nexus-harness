@@ -1197,12 +1197,13 @@ def test_measure_exits_1_over_the_ceiling_and_2_when_the_run_packet_or_manifest_
 
 SEALED_BRIEF_DIGESTS = {  # retaken by the boom input changes (the table of contents' conventions, the symbol line, the
     # first message's sentence, the FINAL and leg lists moved into the table), then by its Leg 2 (the conventions name
-    # the walk-back: DECISION and FINAL/PREFIX lines fold last, the oldest first): the sealed boom's brief stays byte for byte
-    "plain": "0540cc3e52fc58fad4e061d71e5c798a26594b37f1589ebda5f09eb4dc6d8c91",
-    "question": "3799be81010e0f6d79a2821d833e279f895bc3265ebe1a8c710639235c5279b1",
-    "finals": "7017895dead95f76cd20883cba00a0afcd929d99c64e66415dd4269decf175bf",
-    "delta": "b68c57d56122c4890d897a09847440e711c03c1736ba6f33e8a8ae733199515d",
-    "nochinese": "03db29a3982893be64f0b367fa2f33b9ed745d073ad63588a501b14db2bf7232",
+    # the walk-back: DECISION and FINAL/PREFIX lines fold last, the oldest first) and Leg 3 (the walk-back never
+    # touches the current overlays either): the sealed boom's brief stays byte for byte
+    "plain": "47438f03b362650e54a40f9a71f295dedaece216ce074fe6346129790abb9d2d",
+    "question": "0bdb2cca93d283bb34f474b0a3edf87d688d19ae92e7ef1c32c4e5c1aec4b179",
+    "finals": "cb00bc52b95cd9dcd69eb64c9d7221d2fd9d1492b9664aa9c93326258407d9b7",
+    "delta": "eb2f258e6f1e1ce4d310076815f4068e78b706110d56e43e6acf1d6f463ac499",
+    "nochinese": "c4d382a21ee1f2e8a255e188ab6eb9496c801542229041968017abcc5e5cc3f7",
 }
 
 

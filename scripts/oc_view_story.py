@@ -1381,7 +1381,8 @@ TOC_CONVENTIONS = (
     "field of the block's own `### B0001 · ` heading: use it to find a block, never as a manifest locator (a manifest "
     "keeps `ap HANDLE` and `render node read` windows) and never outside this run. Lines are 1-based, as `sed -n` and "
     "`rg -n` print them (OpenCode's read tool counts its offset differently). Over its inline budget the table "
-    "shortens, never touching the frame: soft lines (human accounts, working notes) fold first, then the largest "
+    "shortens, never touching the frame or the current plan and record overlays (the live plan, scopes, Ledger, "
+    "ConductorState, StageConfiguration and program root): soft lines (human accounts, working notes) fold first, then the largest "
     "groups collapse but keep their DECISION and FINAL/PREFIX lines, and those fold last, the oldest first by creation "
     "time, a group's into one line such as `(folded: 3 DECISION, 1 FINAL, B0412–B0420, created 2026-10-28 – "
     "2026-10-30: …)`; every folded or collapsed line is in packet-toc.md, the file the table's head names. "
@@ -1453,17 +1454,20 @@ def _toc_origin(origin):
 #   id=oc-view-story@packet_toc,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The gatherer's table of contents of the packet file, built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget in three steps, never the orientation (soft lines folded into their group's heading, the group with the most first; then the largest groups collapsed, all but their DECISION and FINAL/PREFIX lines; those last, TOC_LAST's kinds, oldest first by creation time, each group's folded ones one line with their counts, ids and dates), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
+#   comment=The gatherer's table of contents of the packet file, built from exactly the text written to it (line feeds as the file has them) and its selected items in one pass: one line per block (id, 1-based line range, size in characters, kind, handle, title cropped at 128 or a DECISION's at 256; a FINAL's scope, a leg Result's leg, unit and note lines, the StageConfiguration's and the program root's configuration), under one heading per section and Conductor (no Conductor named split by origin: live, an earlier-record Dock with 📦 when archived, or by reference), one line each for the registry spine, the current material and the Source qualifications; the inline form walks back to the budget in three steps, never the orientation or the current overlays, which stay whole even past the budget (soft lines folded into their group's heading, the group with the most first; then the largest groups collapsed, all but their DECISION and FINAL/PREFIX lines; those last, TOC_LAST's kinds, oldest first by creation time, each group's folded ones one line with their counts, ids and dates), the full form lists everything; a block it cannot find, or a note line that looks like a block heading, is named.,
 # ]
 def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET, listed=()) -> dict:
-    """→ {"text" (the whole table, for packet-toc.md), "inline" (within `budget` characters), "entries", "measure"}.
+    """→ {"text" (the whole table, for packet-toc.md), "inline" (within `budget` characters unless what is never
+    moved passes it alone), "entries", "measure"}.
 
     `text` is exactly what the packet file holds (default: the bundle's text with its line feeds normalized, as
     oc_view_research._write writes it); `path` and `toc_path` are named in the table's head; `listed` holds the ids
     of the DECISIONs the curated DECISION list names (their kind reads `DECISION+`).
 
     A table within `budget` goes inline whole. Over it, the walk-back (Dan, 2026-11-16: recency decides which
-    DECISIONs go) takes one step at a time until it fits, never touching the orientation: (1) the soft lines (human
+    DECISIONs go) takes one step at a time until it fits, never touching the orientation or the current overlays
+    (the live plan, scopes, Ledger, ConductorState, StageConfiguration, program root): when nothing else is left to
+    fold and the table is still over, it stops, and those two groups stay whole past the budget. (1) the soft lines (human
     accounts, working notes, every soft block) of the group with the most fold into one `(folded: …)` line; (2) when
     no soft line is left, the group whose other lines still shown are the largest collapses into one `(collapsed: …)`
     line, its lines of TOC_LAST's kinds (DECISION, FINAL, current PREFIX, history summary) staying; (3) when nothing
@@ -1607,7 +1611,9 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 
     full = compose()
     inline, fold, collapse, retired = full, set(), set(), set()
-    movable = [position for position, group in enumerate(groups) if group["key"][0] != "orientation"]
+    # Never moved: the orientation (the frame) and the current overlays (the live plan, scopes, Ledger, ConductorState,
+    # the StageConfiguration and the program root; Dan's item 10: the gatherer sees the program's configuration).
+    movable = [position for position, group in enumerate(groups) if group["key"][0] not in ("orientation", "overlays")]
     last = sorted((entry for position in movable for entry in groups[position]["entries"] if entry["kind"] in TOC_LAST),
                   key=lambda entry: (entry["created"] is None, entry["created"] or 0, entry["block"]))
     while len(inline) > budget:

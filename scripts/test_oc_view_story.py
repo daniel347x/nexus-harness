@@ -1426,11 +1426,12 @@ def test_packet_toc_walk_back_folds_soft_lines_then_collapses_groups_within_budg
     assert folded["text"] == toc["text"] and folded["measure"]["collapsed"] == 0
     tight = S.packet_toc(packet, budget=1_500, toc_path="/x/packet-toc.md")
     assert len(tight["inline"]) <= 1_500 or tight["measure"]["foldedLast"] == sum(
-        1 for entry in tight["entries"] if entry["group"][0] != "orientation" and entry["kind"] in S.TOC_LAST)
+        1 for entry in tight["entries"] if entry["group"][0] not in ("orientation", "overlays")
+        and entry["kind"] in S.TOC_LAST)
     # The table file is named once, in the head; the collapse lines no longer repeat it (Leg 2).
     assert "(collapsed: its " in tight["inline"] and tight["inline"].count("/x/packet-toc.md") == 1
     for entry in tight["entries"]:
-        if entry["group"][0] == "orientation":
+        if entry["group"][0] in ("orientation", "overlays"):  # the overlays too since Leg 3
             assert entry["line"] in tight["inline"]
 
 
@@ -1476,14 +1477,46 @@ def test_packet_toc_walk_back_folds_decision_and_final_lines_last_and_the_oldest
         shown = set(toc["inline"].split("\n"))
         gone = [entry for entry in last if entry["line"] not in shown]
         assert gone == last[:len(gone)] and len(gone) == toc["measure"]["foldedLast"]  # the oldest first
-        if gone:  # only once every other line outside the orientation is folded or collapsed
+        if gone:  # only once every other line outside the orientation and the overlays is folded or collapsed
             folding += 1
             assert not [entry for entry in toc["entries"] if entry["line"] in shown and
-                        entry["group"][0] != "orientation" and entry["kind"] not in S.TOC_LAST]
+                        entry["group"][0] not in ("orientation", "overlays") and entry["kind"] not in S.TOC_LAST]
         if len(gone) < len(last):
             assert len(toc["inline"]) <= budget
-        assert all(entry["line"] in shown for entry in toc["entries"] if entry["group"][0] == "orientation")
+        assert all(entry["line"] in shown for entry in toc["entries"]
+                   if entry["group"][0] in ("orientation", "overlays"))
     assert folding > 1
+
+
+def test_packet_toc_walk_back_never_folds_or_collapses_the_current_overlays_even_past_the_budget():
+    rows, interface = walk_program()
+    interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
+    rows[0] = root(interface)
+    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+             node(30, "WAVE01", "Wave 1 · the live scope", "The scope now.", tags=["prog-scope"]),
+             node(31, "LEDG01", "📒 Ledger · what is owed", "Owed: the soak.", tags=["prog-ledger"])]
+    packet = S.select_sources(rows, interface, card=CARD)
+    whole = S.packet_toc(packet, toc_path="/x/packet-toc.md")
+    overlays = [entry for entry in whole["entries"] if entry["group"] == ("overlays",)]
+    assert {"program root", "StageConfiguration", "scope", "Ledger"} <= {entry["kind"] for entry in overlays}
+    heading = next(line for line in whole["text"].split("\n") if line.startswith("## Current plan and record overlays"))
+    walked = 0
+    for budget in range(len(whole["text"]), 0, -40):
+        toc = S.packet_toc(packet, toc_path="/x/packet-toc.md", budget=budget)
+        lines = toc["inline"].split("\n")
+        at = lines.index(heading)  # whole, right under its heading: never a fold or collapse line there
+        assert lines[at + 1:at + 1 + len(overlays)] == [entry["line"] for entry in overlays]
+        walked += toc["inline"] != toc["text"]
+    assert walked > 1
+    # Past the budget: everything else folds and collapses as far as it can, then the walk-back stops; the
+    # orientation and the overlays stay whole and the inline table runs over.
+    tight = S.packet_toc(packet, toc_path="/x/packet-toc.md", budget=1)
+    assert len(tight["inline"]) > 1 and tight["measure"]["foldedLast"] == sum(
+        1 for entry in whole["entries"] if entry["kind"] in S.TOC_LAST)
+    assert all(entry["line"] in tight["inline"].split("\n") for entry in whole["entries"]
+               if entry["group"][0] in ("orientation", "overlays"))
+    assert not [entry for entry in whole["entries"] if entry["group"][0] not in ("orientation", "overlays")
+                and entry["line"] in tight["inline"].split("\n")]
 
 
 def test_packet_toc_fold_line_names_each_group_s_count_ids_and_creation_dates():

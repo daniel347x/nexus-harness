@@ -519,7 +519,8 @@ gatherer in both modes and both tool jobs) has one line per packet block, `‹id
 names it; a 📦 for an archived node), under one heading per section and Conductor saying where its blocks came from
 (live, an earlier-record Dock with 📦 when archived, or by reference), and one line each for the registry spine, the
 current material and the Source qualifications. Inline it walks back to 132,000 characters, one step at a time and
-never the orientation: soft lines fold into one line under their heading (the group with the most first), then the
+never the orientation or the current overlays (the live plan, scopes, Ledger, ConductorState, StageConfiguration and
+program root: those two groups stay whole, past the budget if they alone pass it): soft lines fold into one line under their heading (the group with the most first), then the
 largest groups collapse but keep their DECISION and FINAL/PREFIX lines, and those fold last, the oldest first by
 creation time (`TOC_LAST`), each group's into one `(folded: 3 DECISION, 1 FINAL, B0412–B0420, created 2026-10-28 –
 2026-10-30: …)` line. Every folded or collapsed line is in the whole table, `packet-toc.md` beside
