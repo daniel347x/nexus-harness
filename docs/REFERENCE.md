@@ -347,7 +347,10 @@ source gaps included. Agents pass the question on stdin with a quoted heredoc. *
 question boom, `--find` and any `--wait`/`--wait-on` in the background** (Claude Code: Bash `run_in_background: true`, `timeout: 3600000`;
 OpenCode: the shell tool's `background: true`) and answers Dan meanwhile: the command's end is its doorbell. Only a
 compact `oc.sh view` (no `-v`) stays in the foreground; it returns in seconds. A fork boom may wait in its own
-foreground (`--wait 540`): it blocks nobody.
+foreground (`--wait 540`): it blocks nobody. **What each reader receives, stage by stage** (the packet, the
+always-read frame, the references block, the table of contents, each threshold, how the gatherer's list becomes the
+writer's or the answering agent's prompt) is set out for Dan in the Manager App's ❓ Help, *The boom, stage by stage*
+(`transcription-pane/static/help-content.js`, section `boom-stages`); the paragraphs below are the operator's detail.
 
 ```bash
 oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'
@@ -557,7 +560,8 @@ The owner reads the packet with the program's earlier-record Docks and builds, f
 the deterministic **other-sources index** (`other_sources`: Part B, the program's sessions with role, model and
 liveness), kept as `other-sources.md`/`.json` in the run's scratch and appended to orientation after the frame, the
 block first: the gatherer and the answering agent read both inline, and neither part is ever listed twice. Then **the gatherer always
-runs** (`quick-grok47sub-xhigh`): at or under D (route `direct`, job `outside`) the whole packet goes to the
+runs** (`quick-grok47sub-xhigh`): at or under D (job `outside`; the receipt's route `direct` says only that the
+packet is not filtered, never that no gatherer ran) the whole packet goes to the
 answering agent and the gatherer brings what lies outside it (the references' items, code, session histories, the
 program's agents' answers), with a packet of at most 264,000 characters (`INLINE_PACKET_CHARACTERS`) also inline in
 its first message under `# The packet`, byte for byte the file; over D (route `gathered`, job `select`) it also selects packet evidence, FINALs first.

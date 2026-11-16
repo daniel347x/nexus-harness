@@ -135,7 +135,8 @@ frame inline, then the references block (what the StageConfiguration and the DEC
 writer's) and the packet's table of contents (whole in packet-toc.md); at or under D a packet of at most 264,000
 characters is inline too. A question with several programs, or none, is refused; with no question, -v shows every program's standing account. A question
 first passes one small sealed call that picks, from the program's last 10 stored questions, those it follows up on,
-reading their whole answers; they are attached verbatim with their answers and join its cache key; a --standalone
+reading their whole answers (past 80K tokens across those ten no call is made: the gatherer picks from all of them);
+they are attached verbatim with their answers and join its cache key; a --standalone
 question skips that call and is never offered to it. Its answer has its own key (the question plus the "tools"
 marker), is shown at once when stored and never rebuilt on its own; --refresh asks again. Questions unused for 7 days
 are swept, so a follow-up sees only that week's. The agents and models: --research-agent, --answer-agent,
@@ -1737,7 +1738,9 @@ def main(argv: list[str] | None = None) -> None:
                          "under the no-Chinese rule always quick-haiku55-high")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
                     help="a question (tool mode): the follow-up combiner, one sealed call on Max that picks the "
-                         "earlier questions a question follows up on: a Claude model id with an optional level "
+                         "earlier questions a question follows up on (from the program's last 10; past 80K tokens "
+                         "across them and their answers no call is made and the gatherer picks): a Claude model id "
+                         "with an optional level "
                          f"(default: OC_VIEW_COMBINER_MODEL, else {TOOL_COMBINER_MODEL}; an unsuffixed model takes "
                          "xhigh); anything else refuses")
     ap.add_argument("--check-model", metavar="MODEL[:EFFORT]", type=_check_model, default=None,
