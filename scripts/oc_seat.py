@@ -4292,7 +4292,7 @@ def main() -> int:
                    "model and level (no id: the script finds the Manager from its own environment). ONE background "
                    "call with --title (no job text, no stdin, no socket): its job is the conversation and its result "
                    "its final message; the call is its doorbell. A Claude Manager's fork takes --model "
-                   "anthropic/M[#level] to run on another model (e.g. anthropic/claude-fable-5-2):"
+                   "anthropic/M[#level] to run on another model (e.g. anthropic/claude-fable-5-2): "
                    "a cold cache, its first call writes the conversation again")
     q.add_argument("--forklift", action="store_true", help="with the one-call --fork-self: the fork is a FORKLIFT that "
                    "prepares and launches the one program asked for; the call rings at launch by default, or at once "
