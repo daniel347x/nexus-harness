@@ -180,6 +180,27 @@ def test_display18_pool_words_match_pools_without_changing_gates(fixture, used, 
     assert loop.unfilled(pr["windows"][0], pr["now"], .9) is (projections["h6"] < 90)
 
 
+def test_display18_records_only_the_windows_behind_a_line_cut(fixture):
+    free_preferred(fixture)
+    w = fixture["windows"][0]
+    state = seeded(fixture, running=True)
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=[w["account"]], credit_hours={w["id"]: -5},
+        credit_rates={w["id"]: 1}, credit_at_last_change={w["id"]: 0})
+    pr, _ = problem(fixture, state)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["lines"] == 1
+    assert row.get("binding_windows") == [w["id"]]
+
+
+def test_display18_records_the_window_that_sets_patience(fixture):
+    pr, _ = problem(fixture)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["wait"]["reason"] == "patience"
+    assert row["wait"].get("window") == fixture["windows"][0]["id"]
+    assert row.get("binding_windows") == [fixture["windows"][0]["id"]]
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)

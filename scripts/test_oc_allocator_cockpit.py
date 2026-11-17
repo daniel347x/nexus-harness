@@ -230,13 +230,53 @@ def test_why_reads_only_record_and_state(home, monkeypatch, look, capsys):
     saved_record(home, look)
     forbid_commands(monkeypatch)
     before = snapshot(home)
-    assert module().main(["why", "[ap:VIEW]"]) == 0
+    assert module().main(["why", "[ap:VIEW]", "--all"]) == 0
     assert snapshot(home) == before
     text = capsys.readouterr().out
     assert "care flexible" in text and "6 more points" in text
     assert "Reading at" in text and "stale" in text
     assert "chatgpt:personal/weekly" in text
     assert "measured" not in "\n".join(line for line in text.splitlines() if line.startswith("Reading at"))
+
+
+def test_display18_why_shows_binding_readings_and_all_is_complete(home, monkeypatch, look, capsys):
+    record = saved_record(home, look)
+    windows = [
+        {"id": f"pool:main/{name}", "used": i, "limit": 100, "unit": "points",
+         "basis": "measured", "observed_at": look["look"], "resets_at": look["look"] + 3600}
+        for i, name in enumerate(("weekly", "monthly", "five_hour"))]
+    row = record["allocation"]["programs"][0]
+    row["binding_windows"] = [w["id"] for w in windows[:2]]
+    record["context"]["windows"] = windows
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["why", row["key"]]) == 0
+    text = capsys.readouterr().out
+    readings = [line for line in text.splitlines() if line.startswith("Reading at")]
+    assert len(readings) == 2
+    assert all(any(w["id"] in line for line in readings) for w in windows[:2])
+    assert "1 other reading" in text and "--all" in text
+    assert module().main(["why", row["key"], "--all"]) == 0
+    assert len([line for line in capsys.readouterr().out.splitlines() if line.startswith("Reading at")]) == 3
+    assert snapshot(home) == before
+
+
+def test_display18_why_labels_missing_binding_in_legacy_look(home, monkeypatch, look, capsys):
+    record = saved_record(home, look)
+    for row in record["allocation"]["programs"]:
+        row.pop("binding", None)
+        row.pop("binding_windows", None)
+        if row.get("wait"):
+            row["wait"].pop("window", None)
+    record["allocation"]["waiting"] = []
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    forbid_commands(monkeypatch)
+    assert module().main(["why", "[ap:VIEW]"]) == 0
+    text = capsys.readouterr().out
+    assert "binding reading was not recorded" in text
+    assert "--all" in text
+    assert not any(line.startswith("Reading at") for line in text.splitlines())
 
 
 def gates(monkeypatch, look, seen):

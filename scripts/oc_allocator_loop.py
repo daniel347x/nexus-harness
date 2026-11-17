@@ -760,10 +760,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies current scope-local walls and six-hour gates; only line-scaling credit drives throttle steps while human pool words share the POOLS display meaning.,
+#   comment=Applies unchanged scope-local walls and six-hour gates while recording the windows behind pauses and line steps; human pool words share the POOLS display meaning.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep rules unchanged and seat-local; describe pools with the POOLS vocabulary."""
+    """Keep rules seat-local and record their causal readings without changing gates."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -834,6 +834,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
         lines = saved.get("lines", p["current"]["lines"])
         rule = {"lines": max(1, lines), "watch": sorted(accounts & watch),
                 "hard": sorted(accounts & hard), "start_pools": [],
+                "binding_windows": [],
                 "watch_windows": [w["id"] for w in watch_windows if w["account"] in accounts],
                 "hard_windows": [w["id"] for w in hard_windows if w["account"] in accounts]}
         wait = saved.get("wait")
@@ -850,12 +851,24 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 until = min(ends, default=None)
                 text = f"{aid} would pass its hard cap on committed work"
             rule.update(pause=reason, until=until, why=text, account=aid)
+            own = [w for w in windows if w["account"] == aid and not window_stale(w, now)]
+            rule["binding_windows"] = [
+                w["id"] for w in own if
+                (window_ahead(w, now, cfg["aim"]) == max(pools[aid]["ahead"], default=None)
+                 if reason == "turn" else
+                 number(w.get("used")) and number(w.get("limit")) and
+                 w["used"] + w.get("in_flight_p90", 0) + w.get("committed_p90", 0) +
+                 reserve(w, now) > cfg["hard_cap"] * w["limit"])]
         elif wait and wait.get("reason") in {"turn", "hard_cap"}:
             aid = wait.get("account")
             ahead = max(pools.get(aid, {}).get("ahead", [0]), default=0)
             if (wait["reason"] == "turn" and ahead > 0) or (wait["reason"] == "hard_cap" and aid in hard):
                 rule.update(pause=wait["reason"], until=wait.get("until"), account=aid,
                             why=f"waits until {wait.get('until')} for {aid} to return to its line")
+                rule["binding_windows"] = [w["id"] for w in windows if w["account"] == aid and
+                                          not window_stale(w, now) and
+                                          (wait.get("window") == w["id"] or
+                                           window_ahead(w, now, cfg["aim"]) == ahead)]
         cap = p.get("cap")
         if isinstance(cap, dict):
             spent = saved.get("cap_spend", {})
@@ -866,6 +879,9 @@ def apply_rules(problem, state, *, hard_accounts=None):
                                for w in relevant))
                 if reached:
                     rule.update(pause="cap", until=None, why=f"Dan's {pool} cap is reached; needs you")
+                    rule["binding_windows"] = [w["id"] for w in relevant if
+                        spent.get(w["id"], 0) >= float(str(ceiling).rstrip("%")) *
+                        (w["limit"] / 100 if str(ceiling).endswith("%") else 1)]
         if not rule.get("pause"):
             binding_accounts = active_accounts(p, windows)
             total_delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
@@ -892,6 +908,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 causes = [w for w in windows if w["id"] in delta]
                 step = "gained"
             if step:
+                rule["binding_windows"] = [w["id"] for w in causes]
                 from oc_allocator_cockpit import _landing_text, _number
                 facts = []
                 for w in causes:
@@ -912,6 +929,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
                                f" so it {action}")
             if p.get("hold_lines") is not None:
                 rule.update(lines=p["hold_lines"], why="Dan holds these lines")
+                rule["binding_windows"] = []
             rule["lines"] = min(rule["lines"], p["max_lines"])
             rule["start_pools"] = sorted(a for a in accounts if a not in watch | hard and
                                          state["pools"].get(a, {}).get("unfilled_looks", 0) >= 2)
@@ -1278,6 +1296,7 @@ def row_template(p):
             "state": "running", "lines": p["rule"].get("lines", p["current"]["lines"]),
             "audit_level": p["current"].get("audit_level"), "final_audit": p.get("final_audit", False),
             "seats": {}, "role_seats": {}, "logins": {}, "wait": None,
+            "binding_windows": list(p["rule"].get("binding_windows", [])),
             "pace_hours": min(p.get("credit_hours", {}).values(), default=0),
             "finish": {"median": None, "p90": None}, "why": "", "to_change_it": [],
             "break_even": "", "changes": [], "steer": None}
@@ -1340,10 +1359,10 @@ def removal_only_choices(p, removed):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Refits admitted work with scope-local forced exceptions; capped model or product seats follow the withdrawn-seat substitution or wait path while unrelated work keeps its stability.,
+#   comment=Refits admitted work unchanged and records the windows behind waits or failed fits; capped scopes use the withdrawn-seat path while unrelated work keeps its stability.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Refit work; a capped scoped seat follows the existing withdrawal path."""
+    """Refit work unchanged and retain the causal readings for its explanation."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
@@ -1358,7 +1377,9 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
         reason = rule["pause"]
         row.update(state="halted" if reason == "halt" else "paused", lines=0, why=rule["why"],
                    seats={}, role_seats={},
-                   wait={"reason": reason, "until": rule.get("until"),
+                    wait={"reason": reason, "until": rule.get("until"),
+                          "window": next(iter(row["binding_windows"]), None),
+                          "account": rule.get("account"),
                          "for": ("Dan answers" if reason == "cap" else
                                  "room appears on its pool" if reason == "hard_cap" and rule.get("until") is None else
                                  rule["why"])})
@@ -1373,6 +1394,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                     ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
                     if k in p["pinned_allocation"]})
         row["why"] = "Dan's undo pins the previous allocation for six hours"
+        row["binding_windows"] = []
         reserve_current(room, p, row)
         if fresh_logins is not None:
             fresh_logins.pop(p["key"], None)
@@ -1451,6 +1473,7 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                 if waits:
                     at, preferred, w = min(waits, key=lambda v: (v[0], v[1]["agent"]))
                     patience_wait = {"until": at, "reason": "patience",
+                                     "window": w["id"],
                                      "for": f"{w['account']} resets for {preferred['tier']} {preferred['agent']}"}
                     good = False
                     break
@@ -1510,11 +1533,15 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                 row["pace_hours"] = -max(advances, default=0)
                 row["why"] += "; its first launch is an advance, debited by measured spend at the next look"
             return row
+    binding = (patience_wait or {}).get("window") or (first_failure or {}).get("id")
+    if binding and binding not in row["binding_windows"]:
+        row["binding_windows"].append(binding)
     wait = patience_wait or {"until": release_at(first_failure, now), "reason":
                             "window_watch" if first_failure and not dated(first_failure) else
                             "hard_cap" if first_failure and number(first_failure.get("used")) and
                             number(first_failure.get("limit")) and
-                            first_failure["used"] >= first_failure["limit"] else "patience",
+                             first_failure["used"] >= first_failure["limit"] else "patience",
+                             "window": (first_failure or {}).get("id"),
                             "for": (f"{first_failure['id']} has room" if first_failure else
                                     "an admitted seat has room inside its bucket")}
     if removed:

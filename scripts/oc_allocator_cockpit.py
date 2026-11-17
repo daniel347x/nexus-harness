@@ -644,10 +644,10 @@ def _find_program(program, allocation):
 #   id=oc-allocator-cockpit@why,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains a recorded choice with actual seat identities sentence waits local note times and one audit comparison pointer beside its corrections; keeps grouped notes and performs no writes or commands.,
+#   comment=Explains a saved choice with its causal window readings and local times; all other readings remain reachable with --all and no command or write is performed.,
 # ]
 def why(args):
-    """Explain the recorded choice in local human wording with the same complete Note block."""
+    """Show the causal saved readings by default, with every reading reachable through --all."""
     state, record, allocation, _, gaps = _latest(_directory())
     row = _find_program(args.program, allocation)
     if not row:
@@ -677,16 +677,30 @@ def why(args):
     windows = (record.get("context") or record.get("evaluator_context") or {}).get("windows", [])
     if not windows:
         windows = record.get("problem", {}).get("windows", [])
-    binding = (row.get("wait") or {}).get("window") or row.get("binding")
+    binding = set(row.get("binding_windows") or [])
+    legacy = row.get("binding")
+    binding.update(legacy if isinstance(legacy, list) else [legacy] if legacy else [])
+    if wait.get("window"):
+        binding.add(wait["window"])
+    show_all = getattr(args, "all", False)
+    shown = 0
     for window in windows:
-        if binding and window.get("id") != binding:
+        if not show_all and window.get("id") not in binding:
             continue
+        shown += 1
         print(f"Reading at {_when(window.get('observed_at', allocation.get('look')))}: {window['id']}"
               f" · {_number(window.get('used'))}/{_number(window.get('limit', window.get('size')))}"
               f" {window.get('unit', 'unit not recorded')} · {window.get('basis', 'basis not recorded')}"
               f" · resets {_when(window.get('resets_at', window.get('reset')))}")
     if not windows:
         print("Reading: the look did not retain its meter readings; no observation is inferred.")
+    elif not show_all:
+        if not shown:
+            print("Reading: the binding reading was not recorded; no observation is inferred.")
+        omitted = len(windows) - shown
+        if omitted:
+            print(f"{omitted} other {'reading is' if omitted == 1 else 'readings are'} saved; "
+                  f"use why {args.program} --all to see every reading.")
     saved = state.get("programs", {}).get(_key(row), {})
     if saved.get("pinned_until"):
         print(f"Undo holds its previous allocation until {_when(saved['pinned_until'])}")
@@ -919,7 +933,7 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit verbs with the same one-line description in their parent and per-verb help; lazy gate imports and the fast path still open no Workflowy client.,
+#   comment=Parses cockpit verbs with useful parent and per-verb help plus why --all for every saved reading; lazy gates still open no Workflowy client.,
 # ]
 def main(argv=None):
     """Give each cockpit verb its own help description without importing its handler's dependencies."""
@@ -937,6 +951,7 @@ def main(argv=None):
     show.set_defaults(handler=status)
     explain = command("why", "the setting, rule, reading and break-even of a recorded choice")
     explain.add_argument("program")
+    explain.add_argument("--all", action="store_true", help="show every saved reading, not just binding windows")
     explain.set_defaults(handler=why)
     counter = command("what-if", "re-solve the recorded problem; change nothing anywhere")
     counter.add_argument("program")
