@@ -4,7 +4,8 @@
    section, or the Glossary.
    Wide (over 1240 px): a section's rows line up under one column header. Narrower: each row's cells carry their own label.
    A short or narrow window (860 px high or 1000 px wide, and under): the table is no longer pinned; the whole Help scrolls
-   as one, the tabs and the contents staying in view. Phone (760 px and under): one column, the contents a row of chips. */
+   as one, the tabs and the contents staying in view. Phone (760 px and under): one column, the contents a row of chips,
+   and under it, in a tab that asks (`jump`), a second row for the open section's group headings, kept in view. */
 .opc-help-overlay { --h-panel: #1a202b; --h-sunk: #151a23; --h-raise: #232b3a; --h-line: #394254; --h-hair: #2b3343;
   --h-text: #e6eaf1; --h-soft: #bcc6d8; --h-faint: #8d97a9; --h-accent: #8fb8ff; --h-pick: #2d3a4f; --h-code: rgba(0, 0, 0, .36);
   --h-cols: minmax(220px, 1.1fr) 1fr 1.15fr 1.15fr; --h-tabs: 43px; --c: #c9d3e6;
@@ -116,6 +117,19 @@
 .opc-help-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 14px 0 6px; font-size: 12.5px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; color: var(--c); }
 .opc-help-group span { font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--h-faint); }
 .opc-help-note { margin: 0 0 6px; padding: 7px 12px 7px 16px; border: 1px dashed var(--h-line); border-radius: 8px; font-size: 13.5px; color: var(--h-soft); }
+/* A marked note, told from a lasting one at a glance: what is true only for now (Today), what is not built (Not yet),
+   what is still to be ruled (Not settled). Its badge names the mark. */
+.opc-help-note[data-mark] { --m: #9aa5b8; padding-left: 12px; border-style: solid; border-color: var(--h-hair); border-left: 4px solid var(--m); border-radius: 0 8px 8px 0; background: rgba(255, 255, 255, .022); }
+.opc-help-note[data-mark="today"] { --m: #e6c65c; }
+.opc-help-note[data-mark="not-settled"] { --m: #f58fb5; }
+.opc-help-mark { display: inline-block; margin-right: 8px; padding: 0 8px; border-radius: 999px; background: var(--m); color: #10151d; font-size: 11px; font-weight: 750; letter-spacing: .06em; line-height: 1.6; text-transform: uppercase; vertical-align: 1px; white-space: nowrap; }
+/* The chips that jump to a long section's group headings (a tab's `jump`): under the section's definition. */
+.opc-help-jump { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 2px; }
+.opc-help-jump-label { margin-right: 2px; font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--h-faint); }
+.opc-help-jump button { padding: 3px 11px; border: 1px solid var(--h-line); border-radius: 999px; font-size: 12.5px; color: var(--h-soft); white-space: nowrap; }
+.opc-help-jump button::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 2px; background: var(--c); }
+.opc-help-jump button:hover { border-color: var(--h-accent); color: var(--h-text); }
+.opc-help-group { scroll-margin-top: 40px; }
 
 /* An entry: closed, one row (its name, then the three cells); open, the brief, the mechanics, the fine print. */
 .opc-help-entry { margin: 0 0 6px; border: 1px solid var(--h-hair); border-left: 4px solid var(--c); border-radius: 0 8px 8px 0; background: rgba(255, 255, 255, .022); scroll-margin-top: 38px; }
@@ -202,7 +216,7 @@
   .opc-help-toc { position: sticky; top: var(--h-tabs); flex-shrink: 0; max-height: calc(100vh - 150px); border-right: 0; background: none; }
   .opc-help-main { overflow: visible; border-left: 1px solid var(--h-line); min-height: 60vh; }
   .opc-help-cols { top: var(--h-tabs); }
-  .opc-help-entry { scroll-margin-top: calc(var(--h-tabs) + 40px); }
+  .opc-help-entry, .opc-help-group { scroll-margin-top: calc(var(--h-tabs) + 40px); }
 }
 /* Phone: one scrolling column. The organizing table and the doorbell table become cards, a cell under its column's name. */
 @media (max-width: 760px) {
@@ -234,6 +248,12 @@
   .opc-help-toc-sec span { display: none; }
   .opc-help-main { min-height: 0; padding: 0 9px 14px; border-left: 0; }
   .opc-help-entry { scroll-margin-top: calc(var(--h-tabs) + 6px); }
+  /* A long section's group headings: a second row of chips, kept in view under the tabs while the section scrolls. */
+  .opc-help-jump { position: sticky; top: var(--h-tabs); z-index: 2; flex-wrap: nowrap; margin: 8px -9px 4px; padding: 7px 9px; overflow-x: auto; scrollbar-width: none;
+    border-top: 1px solid var(--h-hair); border-bottom: 1px solid var(--h-line); background: var(--h-panel); }
+  .opc-help-jump-label { display: none; }
+  .opc-help-jump button { flex: none; padding: 5px 11px; font-size: 13px; }
+  .opc-help-group, .opc-help-jumps .opc-help-entry { scroll-margin-top: calc(var(--h-tabs) + 50px); }
   .opc-help-entry > summary { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 9px 10px; }
   .opc-help-cell, .opc-help-small .opc-help-cell { padding-left: 0; font-size: 14px; }
   .opc-help-ebody { padding: 2px 10px 12px; }
