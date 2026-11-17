@@ -47,18 +47,15 @@ def _basis(account):
 
 
 def _reserve_shares(accounts, total, weights, selected):
+    """Hold the fleet reserve on this look's new-work login; old weights are ignored."""
     claude = [a for a in accounts if a.get("provider") == "claude"]
-    shares = {a["id"]: max(0, number((weights or {}).get(a["id"],
-                          (weights or {}).get((a.get("account") or {}).get("label")))) or 0) for a in claude}
-    denominator = sum(shares.values())
-    if denominator:
-        return {key: total * value / denominator for key, value in shares.items()}, "outside-program routing"
     chosen = next((a for a in claude if selected in (a["id"], (a.get("account") or {}).get("label"))), None)
     chosen = chosen or next((a for a in claude if (a.get("account") or {}).get("active") is True), None)
     if chosen is None and claude:
         chosen = min(claude, key=lambda a: (min((_reset(w.get("resets_at")) or float("inf")
                                                 for w in a.get("windows") or []), default=float("inf")), a["id"]))
-    return {a["id"]: total if a is chosen else 0 for a in claude}, "new-work login (no routing history)"
+    basis = f"new-work login {chosen['id']}" if chosen else "new-work login unavailable"
+    return {a["id"]: total if a is chosen else 0 for a in claude}, basis
 
 
 def _conversion(account, raw, data):
@@ -180,7 +177,7 @@ def _finish(row, now):
 #   id=allocator-windows@build_windows,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds every account's independent windows and visible off-wallets from the normalized snapshot with shared Claude reserve exact single-allowance Go dollar displays and explicit parent conversions; acts on nothing.,
+#   comment=Builds every independent window and visible off-wallet with the fleet Claude reserve on the current new-work login; preserves exact Go dollars and parent conversions without acting.,
 # ]
 def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dict | None = None,
                   provider_data: dict | None = None, reserve_weights: dict | None = None,
@@ -190,7 +187,8 @@ def build_windows(usage: dict, *, now: float | None = None, ledger_settings: dic
     ``estimated_calls`` are incremental native-unit rows: window id, unit, at
     (epoch seconds) and amount. A newer meter watermark replaces covered calls.
     ``cash_spend`` is today's account-bound ledger spend; missing stays unknown.
-    Reserve routing weights are outside-program Claude spend over seven days.
+    The Claude reserve follows the login selected when the look starts. A
+    switch moves it on the next look; historical routing weights are ignored.
     """
     now = time.time() if now is None else now
     data = load_provider_data() if provider_data is None else provider_data

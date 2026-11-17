@@ -2803,7 +2803,7 @@ def perform_overhead_notices(record, path, problem, history, last):
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Follows fresh period-zero account choices and the largest Claude new-work share; keeps reference pool readings separate and preserves ChatGPT edges journals and deduplicated Manager notices.,
+#   comment=Follows fresh period-zero account choices and the largest Claude work share; names the current reserve and next-look move while preserving ChatGPT edges journals and Manager dedupe.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
     """Fresh plan choices select new work; deduplication is the latest pool decision.
@@ -2867,6 +2867,19 @@ def perform_login_switches(record, path, problem, running, state, history, last,
         if amounts:
             choices[pool] = min(amounts, key=lambda label: (
                 -amounts[label], login_expiry(problem["windows"], f"{pool}:{label}"), label))
+    for window in problem["windows"]:
+        daily = window.get("reserve_per_day", 0)
+        if window["pool"] != "claude" or not daily:
+            continue
+        account = window["account"]
+        note = f"Your Claude reserve: {daily:g} points a day on {account} for this look."
+        target = choices.get("claude")
+        if target and account != f"claude:{target}":
+            note += f" A switch of new work moves it to claude:{target} from the next look; no extra solve."
+        allocation["notes"].append(note)
+        for row in allocation.get("pools", []):
+            if row.get("binding") == window["id"]:
+                row["reserve_per_day"] = daily
     unknown = {key: names for value in pool_states.values()
                for key, names in value.get("unknown_standing", {}).items()}
     for key, names in sorted(unknown.items()):

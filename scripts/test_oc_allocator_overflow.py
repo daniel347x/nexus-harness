@@ -205,3 +205,15 @@ def test_overflow_no_fresh_work_never_invents_a_pool_target(fixture, tmp_path):
     assert not record["actions"]
     assert record["login_comparisons"]["claude"]["target"] is None
     assert "no fresh period-0" in " ".join(record["allocation"]["notes"])
+
+
+def test_overflow_reserve_line_names_current_login_and_next_look_move(fixture, tmp_path):
+    pr, record, fresh = plan_login_record(fixture, "claude", [("work", 3)])
+    for w in pr["windows"]:
+        w["reserve_per_day"] = 10 if w["account"] == "claude:personal" else 0
+    loop.perform_login_switches(record, tmp_path / "look.json", pr,
+                                {"claude_default_for_new_work": "personal"}, loop.initial_state(),
+                                [], {}, fresh, set())
+    notes = "\n".join(record["allocation"]["notes"])
+    assert "Your Claude reserve: 10 points a day on claude:personal" in notes
+    assert "claude:work from the next look" in notes

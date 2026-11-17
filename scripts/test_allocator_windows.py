@@ -138,12 +138,22 @@ def test_units_are_never_summed_and_input_is_not_mutated(usage, ledger):
 
 
 def test_reserve_is_ten_points_across_claude_not_per_login(usage, ledger):
-    rows = build(usage, ledger, reserve_weights={"personal": 3, "work": 1})
+    rows = build(usage, ledger, reserve_weights={"personal": 3, "work": 1}, reserve_account="work")
     weekly = [r for r in rows if r["provider"] == "claude" and r["scope"] == "account"]
     assert sum(r["reserve_per_day"] for r in weekly) == 10
     assert {r["account"]: r["reserve_per_day"] for r in weekly} == {
-        "claude:personal": 7.5, "claude:work": 2.5, "claude:third": 0}
+        "claude:personal": 0, "claude:work": 10, "claude:third": 0}
     assert all(r["reserve_per_day"] == 0 for r in rows if r["kind"] == "model_allowance")
+
+
+@pytest.mark.parametrize("selected", ["personal", "work", "third"])
+def test_overflow_reserve_ignores_last_weeks_spend_and_names_selected_login(usage, ledger, selected):
+    rows = build(usage, ledger, reserve_weights={"third": 999}, reserve_account=selected)
+    weekly = [r for r in rows if r["provider"] == "claude" and r["scope"] == "account"]
+    assert {r["account"]: r["reserve_per_day"] for r in weekly} == {
+        f"claude:{label}": 10 if label == selected else 0 for label in ("personal", "work", "third")}
+    chosen = next(r for r in weekly if r["reserve_per_day"])
+    assert f"claude:{selected}" in chosen["reserve_basis"]
 
 
 def test_reserve_without_history_uses_new_work_login(usage, ledger):
