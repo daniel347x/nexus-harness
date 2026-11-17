@@ -196,9 +196,9 @@
       const paint=()=>JSON.stringify({session:reads.session(),total:rounds().total,pill:(page.pill||page.badge).textContent,
         keys:rounds().rounds.map(entry=>[entry.info.readKey,entry.read]),rows:el(device==='phone'?'messages':'events').textContent});
       const openA=async()=>{if(device==='phone'){page.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:M.sessionRef,scopeRef:M.scopes[0].scopeRef,
-          executionId:M.executionId,uuid:M.uuid,source:'host',title:M.title,label:'Manager'}},{readOnly:true});await until(()=>page.has('Fifth answer')&&page.settled(),'CV-06 A reopen');}else await page.open('s1','Fifth answer');await reads.refresh();await sleep(40);};
+          executionId:M.executionId,uuid:M.uuid,source:'host',title:M.title,label:'Manager',role:M.role}},{readOnly:true});await until(()=>page.has('Fifth answer')&&page.settled(),'CV-06 A reopen');}else await page.open('s1','Fifth answer');await reads.refresh();await sleep(40);};
       const openB=async()=>{if(device==='phone'){const m=F.M2;page.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:m.sessionRef,scopeRef:m.scopes[0].scopeRef,
-          executionId:m.executionId,uuid:m.uuid,source:'host',title:m.title,label:'Manager'}});await until(()=>page.api.state.viewing&&page.has('Btwo answer')&&page.settled(),'CV-06 B open');}
+          executionId:m.executionId,uuid:m.uuid,source:'host',title:m.title,label:'Manager',role:m.role}});await until(()=>page.api.state.viewing&&page.has('Btwo answer')&&page.settled(),'CV-06 B open');}
         else await page.open('s3','Btwo answer');await until(()=>reads.session()===B.session&&rounds().total===2,'CV-06 B marks');await sleep(40);};
       const tapMark=async()=>{(page.pill||page.badge).click();await until(()=>!el('rounds-seen').hidden&&!el('rounds-seen').disabled,'CV-06 offered command');el('rounds-seen').click();};
       const posts=()=>reader.requests.filter(r=>r.method==='POST'&&r.path==='/api/marks/round-reads');

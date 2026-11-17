@@ -712,7 +712,9 @@
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
-    const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.trim()===text);
+    // A row's own prose, without the controls the reply's end keeps in its last line (the ● and the ↩ at its room).
+    const rowText=node=>{const p=node?.querySelector('.m-prose');if(!p)return '';const c=p.cloneNode(true);c.querySelectorAll('.m-read-room').forEach(x=>x.remove());return c.textContent.trim();};
+    const rowOf=text=>[...el('messages').children].find(n=>rowText(n)===text);
     const starOf=text=>rowOf(text)?.querySelector('.m-head .m-star');
     const bar=()=>el('messages').querySelector('details.m-tool');
     await until(()=>api&&el('managers').querySelectorAll('[data-execution-id]').length===2,'Managers');
@@ -1030,7 +1032,7 @@
     check('phone: Show in conversation opens another Manager read-only at exactly the starred row: viewed, not selected, the draft and saved target as they were '+
       JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,from:chat().from,flashed:flashed?.querySelector('.m-prose')?.textContent}),
       api.state.viewing?.executionId===B.executionId&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched'&&
-      flashed?.querySelector('.m-prose')?.textContent.trim()==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('target').hidden);
+      rowText(flashed)==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('target').hidden);
     // Show from the collapsed row left it collapsed: the ★ tab comes back to the same list.
     el('view-starred').click();await sleep(30);
     check('phone: after Show from a collapsed entry the ★ tab comes back to the list, the entry still collapsed',api.state.view==='starred'&&!sheet.hidden&&item(bKey)&&!item(bKey).dataset.open);
@@ -1048,13 +1050,13 @@
     await api.leaveViewer();await until(()=>settled(),'back before live jump');
     const historyToLive=await api.showItem(bKey,PS.stars[bKey]);await sleep(40);
     record('phone: a History-set star at 443 finds live row 5, not its saved coordinate',historyToLive&&chat()?.reader.backend==='claude'&&
-      d.querySelector('.m-flash .m-prose')?.textContent.trim()==='B answer five'&&api.state.selected===A.executionId&&el('draft').value==='my draft, untouched');
+      rowText(d.querySelector('.m-flash'))==='B answer five'&&api.state.selected===A.executionId&&el('draft').value==='my draft, untouched');
     // The host's retained tombstone can still be on screen, even though History.prunedAt is not filled in yet.
     const hb=archive(PS,CB.session,bKey);PS.trimmed[CB.session]=true;
     const beforeTrimRead=phoneFixture.requests.length,beforeJumpPosts=PS.posts.length;
     const trimmed=await api.showItem(bKey,PS.stars[bKey]);await sleep(40);
     record('phone: a trimmed Claude already on screen opens History, not its still-listed live tombstone',trimmed&&chat()?.reader.backend==='history'&&
-      api.state.viewing?.key===CB.session&&d.querySelector('.m-flash .m-prose')?.textContent.trim()==='Annual report: the exact saved item'&&
+      api.state.viewing?.key===CB.session&&rowText(d.querySelector('.m-flash'))==='Annual report: the exact saved item'&&
       !phoneFixture.requests.slice(beforeTrimRead).some(u=>u.startsWith('/api/claude/events'))&&PS.posts.length===beforeJumpPosts);
     const reportSession='claude:cc-cccccccc-cccc-4ccc-8ccc-cccccccccccc',reportKey='item:'+reportSession+'@msg_report',ha=archive(PS,reportSession,reportKey);
     PS.items[reportKey]={entry:{kind:'message',backend:'claude',seq:443,excerpt:'Annual report'},body:{kind:'message',text:'Annual report: the exact saved item'}};
@@ -1063,7 +1065,7 @@
     await until(()=>settled()&&chat().reader.backend==='history','History tail');
     api.starred('all');await sleep(30);await openItem(reportKey);item(reportKey).querySelector('.opc-stars-show').click();await sleep(160);
     record('phone: from the ★ list while reading History, live 443 resolves to History 230, outside its newest page',
-      chat()?.reader.backend==='history'&&chat()?.from===210&&d.querySelector('.m-flash .m-prose')?.textContent.trim()==='Annual report: the exact saved item'&&sheet.hidden&&
+      chat()?.reader.backend==='history'&&chat()?.from===210&&rowText(d.querySelector('.m-flash'))==='Annual report: the exact saved item'&&sheet.hidden&&
       PS.readerCalls.some(r=>r.backend==='history'&&r.address[0]===reportSession)&&PS.stars[reportKey].seq===443&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     const ocSession='opencode:ses_report123456',ocKey='item:'+ocSession+'@msg_report/prt_report',ho=archive(PS,ocSession,ocKey,true);
     PS.items[ocKey]={entry:{kind:'call',backend:'opencode',seq:443,excerpt:'Annual tool'},body:{kind:'call',name:'Bash',input:'annual report'}};
