@@ -392,6 +392,8 @@ class _Model:
     group_routes: dict = field(default_factory=dict)
     deviations: dict = field(default_factory=dict)
     canonical_origins: set | None = None
+    standing_slots: dict = field(default_factory=dict)
+    standing_logins: set = field(default_factory=set)
 
     def var(self, upper, name, integral=False):
         col = len(self.lower)
@@ -537,6 +539,8 @@ class _Highs:
 
 
 def _period_limit(problem, program, start, end, index):
+    if program.get("preview_only"):
+        return 0  # Its own illustration is greedy; no proposed work enters this model.
     rule = program.get("rule", {})
     reason = rule.get("pause")
     if reason and (reason in ("halt", "cap") or rule.get("until") is None or start < rule["until"]):
@@ -557,6 +561,8 @@ def _period_limit(problem, program, start, end, index):
 def _route_allowed(problem, program, route, seat, start, index, *, primary=False):
     """Apply current pool or scoped facts; stale native readings never refuse."""
     from oc_allocator_price import window_stale
+    if program.get("preview_only"):
+        return False
     if index:
         return True
     rule = program.get("rule", {})
@@ -732,7 +738,7 @@ def _charge(model, i, t, block, seat, route, hours):
 #   id=oc-allocator-plan@_extras_pairs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses the rule loop's Extras owner after bucket offers; only positive actionable queued use closes an account and every causal throttle account must qualify before restoration.,
+#   comment=Uses the rule loop's Extras owner after real bucket offers; previews never claim room and only positive actionable queued use closes an account before causal throttle restoration.,
 # ]
 def _extras_pairs(problem):
     """Ask G1's single Extras owner after its ordinary bucket offers.
@@ -743,6 +749,8 @@ def _extras_pairs(problem):
     choice is not a queued claim on that account.
     """
     from oc_allocator_loop import FillRoom, cost_accounts, extras_pools, fill_program, program_accounts
+    problem = {**problem, "programs": [
+        {**p, "can_act": False} if p.get("preview_only") else p for p in problem["programs"]]}
     room, rows, started = FillRoom(problem), [], set()
     for program in sorted(problem["programs"], key=lambda p: (p["queue_place"], p["key"])):
         before = copy.deepcopy(room)
@@ -759,7 +767,7 @@ def _extras_pairs(problem):
             room = before
     available = extras_pools(problem, room, rows)
     return {(i, window["id"]) for i, program in enumerate(problem["programs"])
-            if (program.get("state") == "running" and not program.get("hard") and
+            if (program.get("state") == "running" and not program.get("preview_only") and not program.get("hard") and
                 program.get("hold_lines") is None and not program.get("rule", {}).get("pause") and
                 not ((program.get("pinned_until") or 0) > problem["now"]))
             for account in available.keys() & program_accounts(program, problem["windows"])
@@ -784,9 +792,31 @@ def _extras_limit(problem, program, index, extras, limit):
     return min(program["max_lines"], limit + 1) if limit >= current and accounts else limit
 
 
+def _reserve_preview(model, i, program, standing):
+    """Keep real standing costs and slots, never a preview's proposed changes."""
+    if program.get("state") != "running":
+        return
+    fixed = model.var(1, f"standing preview|{i}")
+    model.lower[fixed] = 1
+    for window in model.problem["windows"]:
+        parts = standing.own.get((program["key"], window["id"]), [])
+        if not parts:
+            continue
+        pair = i, window["id"], 0
+        model.spend[pair] = {fixed: sum(mean for mean, _ in parts)}
+        model.atoms[pair] = {(component, "standing"): {fixed: (high - mean) / 1.28}
+                             for component, (mean, high) in enumerate(parts) if high > mean}
+    for (key, pool), slots in standing.slots.items():
+        if key == program["key"] and slots:
+            model.standing_slots.setdefault(pool, {})[fixed] = slots
+    for (key, pool), account in standing.account_choices.items():
+        if key == program["key"] and pool == "chatgpt":
+            model.standing_logins.add(account)
+
+
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF):
-    """Build both stages with G1's causal restoration and bucket-first Extras."""
-    from oc_allocator_loop import capped_assignments
+    """Optimize real proposals with causal Extras and fixed standing previews."""
+    from oc_allocator_loop import capped_assignments, FillRoom
     periods = periods or problem["periods"]
     model = _Model(problem, periods, relaxed)
     model.extras = _extras_pairs(problem)
@@ -794,12 +824,17 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
     now = problem["now"]
     chatgpt = {}
     starts = {}
+    standing = FillRoom(problem) if any(p.get("preview_only") for p in problem["programs"]) else None
     for i, program in enumerate(problem["programs"]):
         _check_time(deadline, "building a program", model)
         blocks = model.blocks[i] = _blocks(program)
         choices = {name: _routes(problem, program, block) for name, block in blocks.items()}
         options = _options(program)
         model.primary[i], model.work[i] = {}, {}
+        if program.get("preview_only"):
+            model.lines[i] = model.var(0, f"preview has no proposed lines|{i}")
+            _reserve_preview(model, i, program, standing)
+            continue
         backlog = program.get("backlog_line_hours")
         current = (program.get("current") or {}) if program.get("state") == "running" else {}
         duration0 = (periods[0]["end"] - periods[0]["start"]) / 3600
@@ -856,7 +891,7 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                             chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
                         model.row(-INF, 0, {col: 1, chatgpt[account]: -max(1, upper)},
                                   f"global ChatGPT selector|{i}|{name}|{account}")
-                    if program.get("state") == "queued":
+                    if program.get("state") == "queued" and not program.get("preview_only"):
                         slot = starts.setdefault(route["account"], {})
                         # The same program can use several ladders on one pool.
                         if i not in slot:
@@ -1037,12 +1072,16 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                         _charge(model, i, t, name, seat, route, {col: duration * ratio * blocks[name]["fraction"]})
         if _number(backlog):
             model.row(-INF, backlog, model.work[i], f"finite backlog|{i}")
+    for account in sorted(model.standing_logins):
+        if account not in chatgpt:
+            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+        model.lower[chatgpt[account]] = 1
     if chatgpt:
         model.row(-INF, 1, {col: 1 for col in chatgpt.values()}, "one global ChatGPT account in period zero")
     for account, programs in starts.items():
         model.row(-INF, 1, {col: 1 for col in programs.values()}, f"one queued start per account|{account}")
     for pool, cap in problem.get("seat_caps", {}).items():
-        terms = {}
+        terms = dict(model.standing_slots.get(pool, {}))
         for (i, name, key, account), (col, _, route) in model.selections.items():
             if route["pool"] != pool:
                 continue
@@ -1192,6 +1231,8 @@ def _window_limits(model, first_room):
                     model.row(-INF, room, mean, f"paced mean|{window['id']}|{t}", resource=True)
                     if _bucket(window):
                         for i, program in enumerate(problem["programs"]):
+                            if program.get("preview_only"):
+                                continue
                             own, _ = _sum_spend(model, window, fractions, i)
                             if not own:
                                 continue
@@ -1215,6 +1256,8 @@ def _window_limits(model, first_room):
                     model.row(-INF, max(0.0, cfg["hard_cap"] * limit - base - reserve), mean,
                               f"dated mean limit|{window['id']}|{t}", resource=True)
         for i, program in enumerate(problem["programs"]):
+            if program.get("preview_only"):
+                continue
             if first_room is not None:
                 mean = model.spend.get((i, window["id"], 0), {})
                 if mean:
@@ -1473,6 +1516,8 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
     if not run.phase("buckets", primary, protect=False):
         return run
     for i, terms in model.primary.items():
+        if model.problem["programs"][i].get("preview_only"):
+            continue
         value = _dot(terms, run.values)
         model.row(value - 1e-6 * max(1.0, abs(value)), INF, terms, f"bucket result floor|{i}")
     if model.extras:
@@ -1515,13 +1560,20 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
     return run
 
 
-def _profiles(model, values, i=None, *, first_only=False):
+def _profiles(model, values, i=None, *, first_only=False, projected_only=False):
+    """Expose proposed spend separately from real standing preview commitments."""
     result = {}
     for window in model.problem["windows"]:
         for t, period in enumerate(model.periods):
             if first_only and t:
                 break
             mean, atoms = _sum_spend(model, window, {t: 1}, i)
+            if projected_only and i is None:
+                for pi, program in enumerate(model.problem["programs"]):
+                    if program.get("preview_only"):
+                        own, _ = _sum_spend(model, window, {t: 1}, pi)
+                        _add(mean, own, -1)
+                        atoms.pop(pi, None)
             if not mean:
                 continue
             mu = max(0.0, _dot(mean, values))
@@ -1601,7 +1653,16 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
     from oc_allocator_price import window_stale
     now = problem["now"]
     rows, forecasts, needs = [], {}, []
+    previews = {p["key"] for p in problem["programs"] if p.get("preview_only")}
+    if previews:
+        from oc_allocator_loop import greedy_fill
+        illustrated = greedy_fill(problem)
+        preview_rows = {r["key"]: r for r in illustrated["programs"] if r["key"] in previews}
     for i, program in enumerate(problem["programs"]):
+        if program.get("preview_only"):
+            rows.append({**preview_rows[program["key"]], "preview_only": True, "preview_decider": "greedy"})
+            forecasts[program["key"]] = []
+            continue
         row = row_template(program)
         if program.get("sensitive"):
             row["sensitive"] = {
@@ -1727,7 +1788,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         rows.append(row)
     waiting = [{"key": row["key"], **row["wait"]} for row in rows if row.get("wait")]
     events = [(row["wait"]["until"], row["words"], row["wait"]["for"]) for row in rows
-              if row.get("wait") and _number(row["wait"].get("until"))]
+              if not row.get("preview_only") and row.get("wait") and _number(row["wait"].get("until"))]
     for program in problem["programs"]:
         forecast = forecasts[program["key"]]
         for before, after in zip(forecast, forecast[1:]):
@@ -1780,10 +1841,20 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                                     for stage, run in stages},
                    "canonicalizations": {stage: run.canonicalizations for stage, run in stages},
                    "forecasts": forecasts,
-                   "profiles": {p["key"]: _profiles(look, look_run.values, i, first_only=True)
-                                for i, p in enumerate(problem["programs"])},
-                   "fleet_profiles": _profiles(look, look_run.values, first_only=True),
-                   "plan_profiles": _profiles(plan, plan_run.values)}})
+                    "profiles": {p["key"]: {} if p.get("preview_only") else
+                                 _profiles(look, look_run.values, i, first_only=True)
+                                 for i, p in enumerate(problem["programs"])},
+                    "fleet_profiles": _profiles(look, look_run.values, first_only=True, projected_only=True),
+                    "plan_profiles": _profiles(plan, plan_run.values, projected_only=True)}})
+    if previews:
+        answer["solver"].update(
+            preview_deciders={key: "greedy" for key in sorted(previews)},
+            objective_programs=[p["key"] for p in problem["programs"] if not p.get("preview_only")],
+            standing_profiles={p["key"]: _profiles(look, look_run.values, i, first_only=True)
+                               for i, p in enumerate(problem["programs"])
+                               if p.get("preview_only") and p.get("state") == "running"},
+            capacity_profiles=_profiles(look, look_run.values, first_only=True))
+        answer["notes"].append("Mixed-look preview rows use the greedy fill; only real proposals enter the solver proofs")
     return answer
 
 
@@ -1791,7 +1862,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Proves the continuous reset plan then validates whole line choices with explicit MIP bounds and gaps; only the whole line step may return a feasible deadline incumbent.,
+#   comment=Proves the continuous plan and validates whole line choices with explicit bounds; mixed-look previews stay greedy illustrations while actual standing work remains reserved.,
 # ]
 def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True) -> dict:
     """Never raise at G1's seam or publish unproved required criteria.
@@ -1801,6 +1872,8 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
     ``required_criteria_accepted`` exposes that amended policy separately from
     ``required_criteria_proved`` and the all-stages ``proved`` flag.
     Native terminations and any canonical wait probes remain in the answer.
+    Mixed-look preview rows use G1's greedy illustration outside the solve;
+    their actual running costs and slots remain fixed native commitments.
     ``prune_seats=False`` disables R2 dominance but retains the pre-R2
     coalescing of exact-equivalent free choices, with every incumbent kept.
     """

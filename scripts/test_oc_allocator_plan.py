@@ -126,6 +126,8 @@ def kernel_check(p, answer):
     by_key = {row["key"]: row for row in answer["programs"]}
     eligible_extras = plan._extras_pairs(p)
     for index, program_row in enumerate(p["programs"]):
+        if program_row.get("preview_only"):
+            continue  # A greedy illustration is not one of the solver's proposed plans.
         row = by_key[program_row["key"]]
         context_program = copy.deepcopy(program_row)
         context_program["extras"] = {}
@@ -146,7 +148,8 @@ def kernel_check(p, answer):
             for other in p["programs"]:
                 if other["key"] == program_row["key"]:
                     continue
-                parts = profiles[other["key"]].get(w["id"], [])
+                parts = (profiles.get(other["key"], {}) or
+                         answer["solver"].get("standing_profiles", {}).get(other["key"], {})).get(w["id"], [])
                 if parts:
                     others.append({"mean": sum(part["mean"] for part in parts),
                                    "p90": price.aggregate_p90(parts)})
@@ -1217,3 +1220,81 @@ def test_ruling4_stale_forecast_never_closes_current_extras_or_earns_expiry():
     route = plan._routes(pr, p, plan._blocks(p)["implementers"])[0]["routes"][0]
     assert plan._expiry(pr, route, NOW) == 6
     assert (0, old["id"]) not in plan._extras_pairs(pr)
+
+
+def solver_ruling5_problem(*, queued=False, mixed=True):
+    """The loop's own mixed-look fixture, already marked as perform_look does."""
+    import test_oc_allocator_loop as loop_tests
+    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    state = loop_tests.ruling5_fixture(fixture, queued=queued)
+    pr, _ = loop_tests.problem(fixture, state)
+    for p in pr["programs"]:
+        p["can_act"] = mixed and p["key"] in state["acting_on"]
+        if mixed and not p["can_act"]:
+            p["preview_only"] = True
+        p["patience_hours"] = compiler.LANGUAGE["classes"][p["class"]]["patience_hours"]
+        for block in p["ladders"].values():
+            for chosen in block["seats"]:
+                chosen.setdefault("rating", compiler.LANGUAGE["tiers"][chosen["tier"]]["rating"])
+    return pr
+
+
+@solver
+@pytest.mark.parametrize("queued", [False, True])
+def test_ruling5_queued_preview_takes_no_extras_start_slot_or_capacity(queued):
+    pr = solver_ruling5_problem(queued=queued)
+    answer = solved(pr)
+    preview, actual = answer["programs"]
+    greedy_preview, greedy_actual = loop.greedy_fill(pr)["programs"]
+    assert preview["state"] == greedy_preview["state"] == "starting"
+    assert preview["lines"] == greedy_preview["lines"] == 1
+    assert actual["state"] == greedy_actual["state"] == ("starting" if queued else "running")
+    assert actual["lines"] == greedy_actual["lines"] == (1 if queued else 2)
+    assert preview.get("preview_only") is True and preview.get("preview_decider") == "greedy"
+    assert answer["headline"].startswith("1 running")
+    assert answer["solver"]["profiles"][preview["key"]] == {}
+    assert answer["solver"]["forecasts"][preview["key"]] == []
+    assert answer["solver"]["objective_programs"] == [actual["key"]]
+    model = plan._build_model(pr, relaxed=True)
+    assert not any(row.name.startswith("one queued start") and "|0|" in row.name for row in model.rows)
+    assert not any(name.startswith("start|0|") for name in model.names)
+    assert not model.primary[0]
+
+
+@solver
+@pytest.mark.parametrize("slots", [1, 2])
+def test_ruling5_running_preview_keeps_actual_native_costs_and_slots(slots):
+    preview = program("[ap:PREVIEW]", work=None, choices=[seat(SOL, "chatgpt")])
+    preview.update(state="running", preview_only=True, can_act=False, max_lines=1, share=1)
+    preview["rule"]["lines"] = 1
+    preview["current"].update(
+        lines=1, seats={"implementers": [{"agent": SOL, "seat": SOL, "lines": 1}]},
+        logins={"chatgpt": "personal"})
+    actual = program("[ap:ACTUAL]", work=None, choices=[seat(SOL, "chatgpt")])
+    actual.update(queue_place=2, can_act=True, max_lines=1, share=1)
+    pr = problem([preview, actual], [window("chatgpt:personal", reset=6, limit=1000)], horizon=6)
+    pr["seat_caps"]["chatgpt"] = slots
+    for p in pr["programs"]:
+        p["prices"][f"{SOL}|implementers"]["chatgpt:personal/weekly"].update(mean=1, p90=1)
+    answer = solved(pr)
+    rows = {r["key"]: r for r in answer["programs"]}
+    assert rows[actual["key"]]["lines"] == (1 if slots == 2 else 0)
+    assert rows[preview["key"]]["lines"] == 1 and rows[preview["key"]]["preview_decider"] == "greedy"
+    standing = answer["solver"]["standing_profiles"][preview["key"]]["chatgpt:personal/weekly"]
+    assert sum(part["mean"] for part in standing) == pytest.approx(6)
+    proposed = answer["solver"]["fleet_profiles"].get("chatgpt:personal/weekly", [])
+    assert sum(part["mean"] for part in proposed) == pytest.approx(6 if slots == 2 else 0, abs=2e-5)
+    capacity = answer["solver"]["capacity_profiles"]["chatgpt:personal/weekly"]
+    assert sum(part["mean"] for part in capacity) == pytest.approx(12 if slots == 2 else 6, abs=2e-5)
+
+
+@solver
+def test_ruling5_all_dry_run_keeps_the_shared_solver_simulation():
+    pr = solver_ruling5_problem(mixed=False)
+    answer = solved(pr)
+    assert not any(row.get("preview_only") or row.get("preview_decider") for row in answer["programs"])
+    preview, actual = answer["programs"]
+    assert preview["state"] == "starting" and preview["lines"] == 1
+    assert actual["lines"] == 1
+    assert answer["headline"].startswith("2 running")
+    assert "standing_profiles" not in answer["solver"]
