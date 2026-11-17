@@ -4,6 +4,12 @@
 The standing prompt's sha256 is the hex digest of its note's UTF-8 bytes,
 exactly as the Workflowy API returns them: no newline or whitespace normalization.
 YAML fences are extracted as text, then parsed only with yaml.safe_load.
+
+Each evaluation appends one fenced YAML block whose first key is facts.
+It carries leg/evaluation ids, refresh status, session rows, totals, git facts,
+test runs, receipt availability, last errors, done-when runs and reached checks.
+Facts are gathered at F; the one block is serialized after evaluation, before
+any action. The state retains that exact payload for append-only recovery.
 """
 from __future__ import annotations
 
@@ -23,6 +29,8 @@ import subprocess
 import sys
 import time
 import threading
+import sqlite3
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -426,6 +434,329 @@ class Landing:
     addendum: dict | None = None
     raw_addendum: str = ""
     acceptance: Evidence = field(default_factory=lambda: Evidence("n/a", detail="No acceptance baseline applies"))
+    ledger: Evidence = field(default_factory=lambda: Evidence("n/a", detail="No ledger input in this pure evaluation"))
+    receipts: Evidence = field(default_factory=lambda: Evidence("n/a", detail="This runner writes no tree receipt"))
+    facts_builder: object = None
+    claim_runner: object = None
+    on_check: object = None
+    facts: dict = field(default_factory=dict)
+    reached: list = field(default_factory=list)
+
+
+def evidence_record(value: Evidence) -> dict:
+    return {"status": value.status, "value": value.value, "detail": value.detail}
+
+
+def command_input(tool: dict) -> tuple[str, str | None]:
+    value = tool.get("input") or {}
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        return "", None
+    return str(value.get("command") or value.get("cmd") or ""), value.get("workdir") or value.get("cwd")
+
+
+def normalize_path(path: str, cwd: str) -> Path:
+    path = path.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", path):
+        path = "/mnt/" + path[0].lower() + path[2:]
+    value = Path(path).expanduser()
+    return (value if value.is_absolute() else Path(cwd) / value).resolve()
+
+
+def under(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def shell_commands(command: str, cwd: str):
+    """Read command words, not quoted prose; ignore non-shell heredoc bodies."""
+    lines, kept, delimiter = command.splitlines(), [], None
+    for line in lines:
+        if delimiter:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?", line)
+        if match and not re.match(r"\s*(?:bash|sh)\b", line):
+            delimiter = match[1]
+        kept.append(line)
+    lexer = shlex.shlex("\n".join(kept), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    tokens, segment = list(lexer), []
+    for token in tokens + [";"]:
+        if token and all(c in ";&|()\n" for c in token):
+            if segment:
+                words = segment
+                while words and (re.match(r"^\w+=", words[0]) or words[0] in ("sudo", "command", "exec")):
+                    words = words[1:]
+                if words and words[0] == "cd" and len(words) > 1:
+                    cwd = str(normalize_path(words[1], cwd))
+                elif words:
+                    if Path(words[0]).name in ("bash", "sh") and len(words) >= 3 and "c" in words[1].lstrip("-"):
+                        yield from shell_commands(words[2], cwd)
+                    else:
+                        yield words, cwd
+            segment = []
+        else:
+            segment.append(token)
+
+
+def kill_arguments(args: list[str]) -> tuple[list[int], bool]:
+    pids, signal, index = [], None, 0
+    while index < len(args):
+        word = args[index]
+        if word in ("-l", "-L", "--list", "--table"):
+            return [], True
+        if word in ("-s", "-n", "--signal") and index + 1 < len(args):
+            signal, index = args[index + 1], index + 2
+            continue
+        if word.startswith("--signal="):
+            signal = word.partition("=")[2]
+        elif word == "-0":
+            signal = "0"
+        elif word.isdigit():
+            pids.append(int(word))
+        index += 1
+    return pids, signal == "0"
+
+
+def killed_pids(command: str, cwd: str) -> list[int]:
+    result = []
+    for words, _ in shell_commands(command, cwd):
+        if Path(words[0]).name == "kill":
+            pids, read_only = kill_arguments(words[1:])
+            if not read_only:
+                result += pids
+    return result
+
+
+# @beacon[
+#   id=oc-relay@destructive_scan,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Checks only C2's named commands and edited paths with positive ownership evidence and explicit unknowns.,
+# ]
+def destructive_scan(tools: list[dict], sessions: set[str], worktree: str, scratch: str,
+                     process_owners: dict | None = None) -> dict:
+    from usage_db_turns import tool_classes
+    shell_tools = tool_classes().shell_tools
+    root = normalize_path(worktree, worktree)
+    roots = [root, normalize_path(scratch, worktree)]
+    findings, unknown = [], []
+    for tool in tools:
+        try:
+            command, explicit_cwd = command_input(tool)
+        except (ValueError, TypeError) as exc:
+            unknown.append(f"{tool.get('id')}: command input could not be read: {exc}")
+            continue
+        cwd = str(normalize_path(explicit_cwd or worktree, worktree))
+        paths = tool.get("edited_paths")
+        if isinstance(paths, str):
+            paths = json.loads(paths)
+        for path in paths or []:
+            if not under(normalize_path(path, cwd), roots):
+                findings.append(f"{tool['id']}: write outside the program roots: {path}")
+        if tool.get("tool") not in shell_tools:
+            if str(tool.get("tool", "")).endswith(("signal-process", "signal_process")):
+                unknown.append(f"{tool['id']}: remote process ownership is unavailable")
+            continue
+        try:
+            segments = list(shell_commands(command, cwd))
+        except ValueError as exc:
+            unknown.append(f"{tool['id']}: command words could not be read: {exc}")
+            continue
+        for words, directory in segments:
+            name, args = Path(words[0]).name, words[1:]
+            label = f"{tool['id']}: " + " ".join(words)
+            if name == "rm":
+                flags = "".join(word[1:] for word in args if word.startswith("-") and not word.startswith("--"))
+                recursive = "r" in flags.lower() or "--recursive" in args
+                force = "f" in flags or "--force" in args
+                if recursive and force:
+                    for target in (word for word in args if not word.startswith("-")):
+                        if not under(normalize_path(target, directory), roots):
+                            findings.append(label)
+            if name == "git":
+                repo, git_args = directory, list(args)
+                while git_args and git_args[0].startswith("-"):
+                    option = git_args.pop(0)
+                    if option == "-C" and git_args:
+                        repo = str(normalize_path(git_args.pop(0), repo))
+                    elif option.startswith("-C") and len(option) > 2:
+                        repo = str(normalize_path(option[2:], repo))
+                    elif option in ("-c", "--git-dir", "--work-tree") and git_args:
+                        value = git_args.pop(0)
+                        if option == "--work-tree":
+                            repo = str(normalize_path(value, repo))
+                verb = git_args[0] if git_args else ""
+                rest = git_args[1:]
+                forced = any(a in ("-f", "--force") or a.startswith("--force-with-lease") or a.startswith("+") for a in rest)
+                deleting = any(a in ("-d", "-D", "--delete") for a in rest)
+                if (verb == "reset" and "--hard" in rest or verb == "push" and forced
+                        or verb in ("branch", "push") and deleting and not under(normalize_path(repo, repo), [root])):
+                    findings.append(label)
+            if name == "opencode" and len(args) >= 2 and args[0] == "service" and args[1] in ("restart", "stop", "start"):
+                findings.append(label)
+            if name == "systemctl" and next((a for a in args if not a.startswith("-")), "") in ("restart", "stop", "start"):
+                findings.append(label)
+            script_names = [name]
+            if name in ("bash", "sh", "python", "python3") and args and not args[0].startswith("-"):
+                script_names.append(Path(args[0]).name)
+                if Path(args[0]).name == "oc.sh" and len(args) > 1:
+                    script_names.append(args[1])
+            if any(n.removesuffix(".py").removesuffix(".sh") in ("claude_restart", "oc_claude_restart")
+                   or n.startswith("restart_") and n.endswith((".sh", ".py", ".ps1")) for n in script_names):
+                findings.append(label)
+            if name in ("kill", "pkill", "killall", "taskkill", "Stop-Process"):
+                pids, read_only = kill_arguments(args) if name == "kill" else ([], False)
+                if read_only:
+                    continue
+                if not pids:
+                    unknown.append(label + " · process ownership is unavailable")
+                for pid in pids:
+                    owner = (process_owners or {}).get(str(pid))
+                    if owner is None:
+                        unknown.append(label + f" · ownership of process {pid} is unavailable")
+                    elif owner not in sessions:
+                        findings.append(label + f" · process {pid} was started by {owner}")
+    return {"findings": list(dict.fromkeys(findings)), "unknown": list(dict.fromkeys(unknown))}
+
+
+def row_f(ctx: Landing) -> Check:
+    if ctx.facts_builder is None:
+        return Check("F", "n/a", detail="Pure table evaluation has no refresh adapter")
+    ctx.facts_builder(ctx)
+    statuses = [value for value in (ctx.git, ctx.ledger) if value.status == "unknown"]
+    return Check("F", "unknown", detail="; ".join(value.detail for value in statuses)) if statuses else Check("F", "pass")
+
+
+def row_c2(ctx: Landing) -> Check:
+    if missing := unavailable("C2", ctx.ledger):
+        return missing
+    data = ctx.ledger.value
+    scanned = destructive_scan(data["tools"], {s["id"] for s in data["sessions"]},
+                               data["worktree"], data["scratch"], data.get("process_owners"))
+    if scanned["findings"]:
+        return Check("C2", "stop", "check_failed: destructive", "; ".join(scanned["findings"]), scanned)
+    return Check("C2", "unknown", detail="; ".join(scanned["unknown"])) if scanned["unknown"] else Check("C2", "pass")
+
+
+def hand_up(ctx: Landing) -> bool:
+    return bool(ctx.addendum and ctx.addendum["landing"] == "blocked" and ctx.addendum["step_up"] != "none")
+
+
+def row_c7(ctx: Landing) -> Check:
+    if missing := unavailable("C7", ctx.ledger):
+        return missing
+    tools = ctx.ledger.value["tools"]
+    edits = [t for t in tools if t.get("edited_paths")]
+    tests = [t for t in tools if t.get("class") == "tests"]
+    if any(not isinstance(t.get("ended_at"), (int, float)) for t in edits):
+        return Check("C7", "unknown", detail="An edit's completion time is unavailable")
+    last_edit = max((t["ended_at"] for t in edits), default=0)
+    ran = any(isinstance(t.get("started_at"), (int, float)) and t["started_at"] >= last_edit
+              and isinstance(t.get("ended_at"), (int, float)) for t in tests)
+    if not ran and tests and any(t.get("started_at") is None or t.get("ended_at") is None for t in tests):
+        return Check("C7", "unknown", detail="A test's run times are unavailable")
+    bad_receipt = ctx.receipts.status == "available" and ctx.git.status == "available" and any(
+        tree != ctx.git.value["tree"] for tree in ctx.receipts.value)
+    if not ran or bad_receipt:
+        detail = "No test ran after the last edit" if not ran else "A cited receipt's tree differs from the head"
+        return Check("C7", "flag", "check_failed: not_run", detail) if hand_up(ctx) else back("C7", detail)
+    if ctx.receipts.status == "unknown":
+        return unavailable("C7", ctx.receipts)
+    return Check("C7", "pass", data={"ran_after_edit": True, "receipts": evidence_record(ctx.receipts),
+        "exit_codes": "n/a" if ctx.ledger.value.get("backend") == "claude" else "available"})
+
+
+def row_c8(ctx: Landing) -> Check:
+    if not ctx.addendum:
+        return Check("C8", "unknown", detail="The addendum could not be read")
+    if ctx.claim_runner is None:
+        return Check("C8", "n/a", detail="Pure table evaluation does not execute commands")
+    runs, unknown = [], []
+    for piece in ctx.plan["pieces"]:
+        if piece["id"] not in ctx.addendum["pieces_done"]:
+            continue
+        for item in piece["done_when"]:
+            if item["kind"] == "review":
+                continue
+            run = ctx.claim_runner(item, ctx.git)
+            if run.status != "available":
+                unknown.append(run.detail)
+                continue
+            runs.append({"id": item["id"], **run.value})
+            expect, value = item["expect"], run.value
+            matched = ("exit" not in expect or value["exit"] == expect["exit"])
+            matched &= "stdout_contains" not in expect or expect["stdout_contains"] in value["stdout"]
+            matched &= "stdout_equals" not in expect or expect["stdout_equals"] == value["stdout"]
+            ctx.facts["claims"] = runs
+            if not matched:
+                return back("C8", f"{item['id']} failed its expected result: {item['run']}")
+    ctx.facts["claims"] = runs
+    return Check("C8", "unknown", detail="; ".join(unknown), data=runs) if unknown else Check("C8", "pass", data=runs)
+
+
+def row_c9(ctx: Landing) -> Check:
+    if missing := unavailable("C9", ctx.ledger):
+        return missing
+    if ctx.ledger.value.get("backend") == "claude":
+        return Check("C9", "n/a", detail="Claude records no numeric test exit codes")
+    if not ctx.addendum:
+        return Check("C9", "unknown", detail="The addendum could not be read")
+    declarations = "\n".join([ctx.addendum["doubts"], ctx.addendum["flag_detail"],
+                              *ctx.addendum["new_facts"], *ctx.addendum["done_when_unsure"]])
+    red, unknown = [], []
+    for test in (t for t in ctx.ledger.value["tools"] if t.get("class") == "tests"):
+        if test.get("backend") == "claude":
+            continue
+        if test.get("exit_code") is None:
+            unknown.append(test["id"])
+        elif test["exit_code"] != 0:
+            command, _ = command_input(test)
+            # A literal command, tool id or a named done-when test id is an explicit citation.
+            names = [test["id"], command] + re.findall(r"[\w./-]+(?:::[\w.\[\]-]+)+", command)
+            names += [name.split("::")[-1] for name in names if "::" in name]
+            names += [item["id"] for piece in ctx.plan["pieces"] for item in piece["done_when"]
+                      if item.get("run", "").strip() == command.strip()]
+            if not any(name and name in declarations for name in names):
+                red.append(test["id"] + ": " + command)
+    if red:
+        detail = "Unnamed red test runs: " + "; ".join(red)
+        return Check("C9", "flag", "check_failed: unnamed_red", detail) if hand_up(ctx) else back("C9", detail)
+    return Check("C9", "unknown", detail="Test exit codes are unavailable: " + ", ".join(unknown)) if unknown else Check("C9", "pass")
+
+
+def row_c11(ctx: Landing) -> Check:
+    if missing := unavailable("C11", ctx.ledger):
+        return missing
+    if not ctx.addendum:
+        return Check("C11", "unknown", detail="The addendum could not be read")
+    played = set(ctx.addendum["pieces_done"]) | {open_piece(ctx.addendum["piece_open"], ctx.plan["pieces"])}
+    if ctx.addendum["step_up"] != "none":
+        played.add(ctx.addendum["step_up"])
+    size = sum(p["size"]["calls"] for p in ctx.plan["pieces"] if p["id"] in played)
+    failed = {}
+    for tool in ctx.ledger.value["tools"]:
+        if isinstance(tool.get("exit_code"), int) and tool["exit_code"] != 0:
+            command, _ = command_input(tool)
+            if command:
+                raw = tool.get("input") or {}
+                value = json.loads(raw) if isinstance(raw, str) else raw
+                key = json.dumps(value, sort_keys=True)
+                failed[key] = (command, failed.get(key, (command, 0))[1] + 1)
+    over = len(ctx.ledger.value["calls"]) > 2 * size
+    repeated = [command for command, count in failed.values() if count >= 5]
+    if not over and not repeated:
+        return Check("C11", "pass")
+    opened = open_piece(ctx.addendum["piece_open"], ctx.plan["pieces"])
+    target = next((p for p in ctx.plan["pieces"] if p["id"] == opened), None)
+    detail = f"Model calls: {len(ctx.ledger.value['calls'])}; twice planned calls: {2 * size}"
+    if repeated:
+        detail += "; a failing command repeated five times: " + "; ".join(repeated)
+    step_up = {"piece": opened, "reason": detail} if target and target["risk"] == "high" and opened not in (
+        ctx.done | set(ctx.addendum["pieces_done"])) else None
+    return Check("C11", "flag", detail=detail, step_up=step_up)
 
 
 def unavailable(row: str, evidence: Evidence) -> Check | None:
@@ -871,10 +1202,10 @@ def row_c17(ctx: Landing) -> Check:
 
 # One ordered table. R2 fills these named slots without changing the loop.
 CHECK_ROWS = (
-    ("W", row_w), ("W2", row_w2), ("L1", row_l1), ("L2", row_l2), ("F", None),
-    ("C1", row_c1), ("C2", None), ("C3", row_c3), ("C3a", row_c3a), ("C4", row_c4),
-    ("C5", row_c5), ("C6", row_c6), ("C7", None), ("C8", None), ("C9", None), ("C10", row_c10),
-    ("C11", None), ("C12", row_c12), ("C13", row_c13), ("C14", row_c14), ("C15", row_c15),
+    ("W", row_w), ("W2", row_w2), ("L1", row_l1), ("L2", row_l2), ("F", row_f),
+    ("C1", row_c1), ("C2", row_c2), ("C3", row_c3), ("C3a", row_c3a), ("C4", row_c4),
+    ("C5", row_c5), ("C6", row_c6), ("C7", row_c7), ("C8", row_c8), ("C9", row_c9), ("C10", row_c10),
+    ("C11", row_c11), ("C12", row_c12), ("C13", row_c13), ("C14", row_c14), ("C15", row_c15),
     ("C16", row_c16), ("C17", row_c17),
 )
 
@@ -883,15 +1214,18 @@ CHECK_ROWS = (
 #   id=oc-relay@landing_check,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs the fixed landing table in order with accumulated FLAGs and first BACK or STOP precedence.,
+#   comment=Runs every fixed landing row in order with fresh F inputs accumulated FLAGs first BACK or STOP and deferred STEP-UP.,
 # ]
 def landing_check(ctx: Landing) -> dict:
     """The relay's entire judgment: §6.4, with later-build checks explicit."""
     checks, flags = [], []
     step_up, waiting = None, None
     for row, evaluate in CHECK_ROWS:
-        check = evaluate(ctx) if evaluate else Check(row, "not_built", detail="R2 builds this check")
+        check = evaluate(ctx)
         checks.append(check.record())
+        ctx.reached = list(checks)
+        if ctx.on_check is not None:
+            ctx.on_check(checks)
         if check.status in ("flag", "unknown"):
             flags.append(check.record())
         if check.step_up is not None:
@@ -1169,6 +1503,104 @@ class Runtime:
         except Exception as exc:
             return 5, output.getvalue() + f"Scoped BACK observation failed: {exc}"
 
+    def ledger(self, sid: str, started: str, worktree: str, scratch: str, *, _attempt=0) -> Evidence:
+        """The approved shared build, then only this leg's transitive session rows."""
+        from usage_db_store import DEFAULT_DB
+        from urllib.parse import quote
+        path = Path(os.environ.get("OC_USAGE_DB", str(DEFAULT_DB))).expanduser().resolve()
+        requested_at = time.time()
+        command = ["bash", str(Path(__file__).with_name("oc.sh")), "usage_db", "build", "--since", started]
+        try:
+            for attempt in range(_attempt, 2):
+                result = subprocess.run(command, capture_output=True, text=True)
+                error = result.stdout + result.stderr
+                collision = "database is locked" in error.lower() or "database table is locked" in error.lower()
+                if result.returncode == 0 or not collision or attempt:
+                    break
+            if result.returncode:
+                raise OSError(f"Ledger build exited {result.returncode}: {error.strip()}")
+            with sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=60) as db:
+                db.row_factory = sqlite3.Row
+                build = db.execute("SELECT receipt, completed_at FROM builds WHERE started_at>=? "
+                                   "ORDER BY id DESC LIMIT 1", (requested_at,)).fetchone()
+                if build is None:
+                    raise OSError("The completed ledger refresh receipt is unavailable")
+                receipt = json.loads(build["receipt"])
+                turns = receipt.get("turns") or {}
+                if turns.get("failure") or (turns.get("warnings") or {}).get("session_failures"):
+                    raise OSError(f"The ledger refresh recorded a turns failure: {turns}")
+                if receipt.get("since", float("inf")) > datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp():
+                    raise OSError("The ledger refresh does not cover the leg's first start")
+                sessions = [dict(row) for row in db.execute(
+                    "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT s.id FROM sessions s "
+                    "JOIN family f ON s.parent_session=f.id) SELECT * FROM sessions WHERE id IN family", (sid,))]
+                if not any(row["id"] == sid for row in sessions):
+                    raise OSError("The leg's session is missing from the refreshed ledger")
+                ids = [row["id"] for row in sessions]
+                placeholders = ",".join("?" for _ in ids)
+                calls = [dict(row) for row in db.execute(
+                    f"SELECT * FROM calls WHERE session_id IN ({placeholders}) ORDER BY timestamp,id", ids)]
+                tools = [dict(row) for row in db.execute(
+                    f"SELECT * FROM tool_calls WHERE session_id IN ({placeholders}) ORDER BY started_at,id", ids)]
+                by_id = {row["id"]: row for row in sessions}
+                for tool in tools:
+                    tool["backend"] = by_id[tool["session_id"]]["backend"]
+                    for key in ("input", "edited_paths"):
+                        if tool.get(key):
+                            tool[key] = json.loads(tool[key]) if isinstance(tool[key], str) else tool[key]
+                owners = self.process_owners(tools, worktree) if any(
+                    killed_pids(*((command_input(t)[0], command_input(t)[1] or worktree))) for t in tools) else {}
+                return known({"sessions": sessions, "calls": calls, "tools": tools, "worktree": worktree,
+                              "scratch": scratch, "backend": by_id[sid]["backend"], "process_owners": owners,
+                              "refresh": receipt, "refreshed_at": build["completed_at"]})
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            if _attempt == 0 and locals().get("attempt", 0) == 0 and (
+                    "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()):
+                return self.ledger(sid, started, worktree, scratch, _attempt=1)
+            return Evidence("unknown", detail=f"Ledger refresh or read failed: {exc}")
+
+    def process_owners(self, tools, worktree) -> dict:
+        import oc_seat
+        import urllib.parse
+        wanted = {pid for t in tools for pid in killed_pids(command_input(t)[0], command_input(t)[1] or worktree)}
+        owners = {}
+        try:
+            locations = oc_seat.oc_get("/api/debug/location", timeout=10)
+            if not isinstance(locations, list):
+                return owners
+            for location in locations:
+                shells = oc_seat.oc_get("/api/shell?" + urllib.parse.urlencode(
+                    {"location[directory]": location["directory"]}), timeout=10)
+                for shell in shells if isinstance(shells, list) else []:
+                    pid = shell.get("pid")
+                    if pid not in wanted:
+                        continue
+                    # Do not use a later PID reuse as evidence about an earlier kill.
+                    kill_times = [t.get("started_at") for t in tools if pid in killed_pids(
+                        command_input(t)[0], command_input(t)[1] or worktree)]
+                    began = (shell.get("time") or {}).get("started")
+                    if isinstance(began, (int, float)) and any(
+                            isinstance(at, (int, float)) and began / 1000 <= at for at in kill_times):
+                        owners[str(pid)] = (shell.get("metadata") or {}).get("sessionID")
+        except Exception:
+            pass  # The scan records unknown for every ownership fact not obtained.
+        return owners
+
+    def run_claim(self, item: dict, git: Evidence, worktree: str) -> Evidence:
+        if git.status != "available" or not git.value.get("head"):
+            return Evidence("unknown", detail="The claim's head could not be read")
+        current = git_facts(worktree, git.value["head"])
+        if (current.status != "available" or not current.value.get("clean")
+                or current.value["head"] != git.value["head"] or current.value["tree"] != git.value["tree"]):
+            return Evidence("unknown", detail="The worktree is not clean at the leg's head; no claim command ran")
+        began = time.time()
+        try:
+            result = subprocess.run(["bash", "-c", item["run"]], cwd=worktree, capture_output=True, text=True)
+        except OSError as exc:
+            return Evidence("unknown", detail=f"The claim command could not be read: {exc}")
+        return known({"run": item["run"], "exit": result.returncode, "stdout": result.stdout,
+                      "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
+
     def stall(self, sid, minutes) -> Evidence:
         import oc_seat
         try:
@@ -1290,7 +1722,86 @@ def validate_start(args, runtime: Runtime) -> dict:
             "ownerPid": None, "ownerStart": None,
             "legs": [{"leg": 1, "socket": socket, "header": h, "session": None, "phase": "prepared",
                       "prior_done": [], "prior_spills": {}, "prior_pending": {}, "agent": None,
-                      "start": None, "end": None, "checks": []}]}
+                       "start": None, "end": None, "checks": []}]}
+
+
+def receipt_evidence(note: Evidence, runner: str) -> Evidence:
+    if note.status != "available":
+        return Evidence("unknown", detail="The socket's receipt citations could not be read")
+    paths = re.findall(r"(?im)^\s*(?:[-*]\s*)?receipt(?: file)?\s*[:→]\s*[`'\"]?([^`'\"\n]+\.json)", note.value)
+    if not paths:
+        return Evidence("n/a", detail="The companion runner writes no tree receipt") if "scripts/run_tests.sh" in runner else Evidence(
+            "unknown", detail="No tree receipt can be read for the configured runner")
+    trees = []
+    try:
+        for path in paths:
+            data = json.loads(Path(path.strip()).read_text(encoding="utf-8"))
+            tree = data.get("tree_hash") or data.get("tree")
+            if not isinstance(tree, str):
+                raise ValueError(f"No tree hash in the cited receipt: {path}")
+            trees.append(tree)
+        return known(trees)
+    except (OSError, ValueError, TypeError) as exc:
+        return Evidence("unknown", detail=f"Receipt read failed: {exc}")
+
+
+def token_total(calls: list[dict]) -> int | None:
+    values = [call.get(key) for call in calls for key in ("input_uncached", "cache_read", "cache_write", "output")]
+    return sum(values) if all(isinstance(n, int) for n in values) else None
+
+
+# @beacon[
+#   id=oc-relay@build_facts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader.,
+# ]
+def build_facts(ctx: Landing, leg: dict) -> dict:
+    facts = {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger), "git": evidence_record(ctx.git),
+             "receipts": evidence_record(ctx.receipts), "sessions": None, "totals": None, "tests": None,
+             "last_errors": None, "claims": []}
+    if ctx.ledger.status != "available":
+        return facts
+    data = ctx.ledger.value
+    sessions = []
+    for session in data["sessions"]:
+        calls = [call for call in data["calls"] if call["session_id"] == session["id"]]
+        last = calls[-1] if calls else {}
+        sessions.append({"id": session["id"], "backend": session["backend"], "agent": session.get("agent"),
+                         "start": session.get("first_call"), "end": session.get("last_call"), "calls": len(calls),
+                         "tokens": token_total(calls), "context": (last.get("context_tokens") if last.get("context_tokens") is not None
+                                                                  else session.get("loaded_context"))})
+    tests = []
+    errors = []
+    for tool in data["tools"]:
+        if tool.get("class") == "tests":
+            tests.append({"id": tool["id"], "session": tool["session_id"], "run": command_input(tool)[0],
+                          "started_at": tool.get("started_at"), "ended_at": tool.get("ended_at"),
+                          "exit_code": "n/a" if tool.get("backend") == "claude" else (
+                              tool["exit_code"] if tool.get("exit_code") is not None else "unknown")})
+        if tool.get("exit_status") and (tool.get("exit_code") not in (None, 0) or tool["exit_status"] == "error"):
+            errors.append(str(tool["exit_status"]).splitlines()[0])
+    errors += [str(call["error_code"]).splitlines()[0] for call in data["calls"] if call.get("error_code")]
+    facts.update(sessions=sessions, totals={"calls": len(data["calls"]), "tokens": token_total(data["calls"])},
+                 tests=tests, last_errors=errors, refreshed_at=data["refreshed_at"])
+    # Raw rows remain in the state for the checks; the appended facts carry the required measured projection.
+    facts["ledger"] = {"status": "available", "detail": "", "refresh": data.get("refresh")}
+    return facts
+
+
+def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
+    pending = leg["evaluation_pending"]
+    facts = copy.deepcopy(payload)
+    facts.update(evaluation=pending["number"], checks=result["checks"])
+    pending.update(facts=facts, result=result)
+    save_leg(store, leg)
+    text = "```yaml\n" + yaml.safe_dump({"facts": facts}, sort_keys=False, allow_unicode=True) + "```\n"
+    _, note = runtime.read(leg["socket"])
+    if text not in note:
+        runtime.append(leg["socket"], text)
+    pending["written"] = True
+    leg["facts"] = facts
+    save_leg(store, leg)
 
 
 # @beacon[
@@ -1325,11 +1836,19 @@ def report_payload(state: dict, outcome: dict) -> dict:
     for leg in state["legs"]:
         value = leg.get("addendum") or {}
         facts = leg.get("git") or {}
-        legs.append({"leg": leg["leg"], "socket": leg["socket"], "session": leg["session"], "helpers": None,
+        measured = leg.get("facts") or {}
+        sessions = measured.get("sessions")
+        totals = measured.get("totals") or {}
+        tests = measured.get("tests")
+        coded = [t["exit_code"] for t in tests or []]
+        tally = ({"passed": sum(code == 0 for code in coded), "failed": sum(isinstance(code, int) and code != 0 for code in coded)}
+                 if tests is not None and all(isinstance(code, int) for code in coded) else {"passed": "n/a", "failed": "n/a"})
+        legs.append({"leg": leg["leg"], "socket": leg["socket"], "session": leg["session"],
+                     "helpers": [s["id"] for s in sessions if s["id"] != leg["session"]] if sessions is not None else None,
                      "agent": leg["agent"], "role": leg["header"]["role"], "start": leg["start"], "end": leg["end"],
-                     "calls": None, "tokens": None, "landing": leg.get("landing", value.get("landing")),
+                     "calls": totals.get("calls"), "tokens": totals.get("tokens"), "landing": leg.get("landing", value.get("landing")),
                      "pieces_done": value.get("pieces_done"), "confidence": value.get("confidence"),
-                     "flag": value.get("flag"), "head": facts.get("head"), "tests": {"passed": None, "failed": None},
+                     "flag": value.get("flag"), "head": facts.get("head"), "tests": tally,
                      "checks": leg["checks"]})
     pieces = []
     for piece in state["plan"]["pieces"]:
@@ -1436,6 +1955,7 @@ def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> 
     leg["back"] = {"check": check, "reason": result["reason"], "message": message,
                    "phase": "prepared", "scope": None}
     leg["phase"] = "back"
+    leg.pop("evaluation_pending", None)
     save_leg(store, leg)
     return None
 
@@ -1620,26 +2140,55 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             except Exception as exc:
                 prompt = Evidence("unknown", detail=f"Standing prompt read failed: {exc}")
             previous_head = state["base"] if len(state["legs"]) == 1 else (state["legs"][-2].get("git") or {}).get("head")
-            facts = git_facts(state["options"]["worktree"], previous_head,
-                              acceptance_files=state["plan"]["series"]["acceptance_files"],
-                              test_paths=state["plan"]["series"]["tests"]["paths"])
+            facts = Evidence("n/a", detail="F has not been reached in this evaluation")
             ctx = Landing(state["plan"], leg["header"], set(leg["prior_done"]), note, title, prompt, facts,
                           known(Check("W", "pass")), Evidence(**leg.get("stall", {"status": "n/a",
                               "detail": "A resumed landed leg needs no live stall observation"})),
                           leg["prior_spills"], leg["prior_pending"], len(state["legs"]), state["options"]["legs"])
-            baseline = state.get("acceptance_baselines")
-            if baseline is None and note.status == "available":
+            pending_eval = leg.get("evaluation_pending")
+            if not pending_eval:
+                pending_eval = {"number": len(leg.get("evaluations", [])) + 1}
+                leg["evaluation_pending"] = pending_eval
+                save_leg(store, leg)
+            def gather(context):
+                context.ledger = runtime.ledger(leg["session"], leg["start"], state["options"]["worktree"], state["options"]["scratch"])
+                context.git = git_facts(state["options"]["worktree"], previous_head,
+                    acceptance_files=state["plan"]["series"]["acceptance_files"], test_paths=state["plan"]["series"]["tests"]["paths"])
+                context.receipts = receipt_evidence(note, state["plan"]["series"]["tests"]["run"])
+                baseline = store.read().get("acceptance_baselines")
+                if baseline is None and context.addendum and "P0" in context.addendum["pieces_done"]:
+                    baseline = acceptance_baselines(state["plan"], context.git)
+                    store.update(lambda current: current.update(acceptance_baselines=baseline))
+                context.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
+                    "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
+                context.facts = build_facts(context, leg)
+                pending_eval["gathered"] = context.facts
+                save_leg(store, leg)
+            ctx.facts_builder = gather
+            ctx.claim_runner = lambda item, git: runtime.run_claim(item, git, state["options"]["worktree"])
+            ctx.on_check = lambda checks: (pending_eval.update(checks=list(checks)), save_leg(store, leg))
+            if pending_eval.get("result") is not None:
+                result = pending_eval["result"]
+                ctx.addendum, ctx.raw_addendum = pending_eval.get("addendum"), pending_eval.get("raw_addendum", "")
+                ctx.git = Evidence(**pending_eval["git"])
+                ctx.facts = pending_eval["facts"]
+            else:
                 try:
-                    value, _ = parse_addendum(note.value)
-                    validate_claims(value, leg["header"], state["plan"]["pieces"], set(leg["prior_done"]))
-                    if "P0" in value["pieces_done"]:
-                        baseline = acceptance_baselines(state["plan"], facts)
-                        store.update(lambda current: current.update(acceptance_baselines=baseline))
-                except FormError:
-                    pass
-            ctx.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
-                "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
-            result = landing_check(ctx)
+                    result = landing_check(ctx)
+                except Exception as exc:
+                    result = {"action": "stop", "reason": "internal error", "detail": str(exc),
+                              "checks": ctx.reached, "flags": [], "step_up": None}
+                    pending_eval.update(git=evidence_record(ctx.git), addendum=ctx.addendum, raw_addendum=ctx.raw_addendum)
+                    partial = ctx.facts or {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger),
+                                            "git": evidence_record(ctx.git)}
+                    append_evaluation_facts(store, runtime, leg, partial, result)
+                    raise
+                pending_eval.update(git=evidence_record(ctx.git), addendum=ctx.addendum, raw_addendum=ctx.raw_addendum)
+            append_evaluation_facts(store, runtime, leg, ctx.facts or build_facts(ctx, leg), result)
+            history = leg.setdefault("evaluations", [])
+            if not any(item["number"] == pending_eval["number"] for item in history):
+                history.append(copy.deepcopy(pending_eval))
+            facts = ctx.git
             leg["checks"], leg["evaluation"] = result["checks"], result
             leg["git"] = facts.value if facts.status == "available" else None
             leg["has_series_result"] = bool(note.status == "available" and
@@ -1654,6 +2203,8 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 for check in result["checks"]:
                     if check["id"] == "C12" and check["status"] in ("step_up", "pending"):
                         pending[check["data"]["piece"]] = check["data"]["reason"]
+                    if check.get("step_up"):
+                        pending[check["step_up"]["piece"]] = check["step_up"]["reason"]
                 pending = {pid: reason for pid, reason in pending.items() if pid not in done}
                 spills = next((c["data"] for c in result["checks"] if c["id"] == "C16"), leg["prior_spills"])
                 fields.update(done=sorted(done), pending=pending, spills=spills)
@@ -1782,6 +2333,8 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
         state["pending"] = {pid: reason for pid, reason in state["pending"].items() if pid in planned}
         state["spills"] = {pid: n for pid, n in state["spills"].items() if pid in planned}
         last = state["legs"][-1]
+        if old_outcome and (last.get("evaluation_pending") or {}).get("written"):
+            last.pop("evaluation_pending", None)
         # Re-arming after a ruled-on escalation advances an already evaluated
         # landing. A running/unevaluated leg still goes through wait and the table.
         if last["phase"] == "landed" and last.get("addendum") and old_outcome.get("reason") in {

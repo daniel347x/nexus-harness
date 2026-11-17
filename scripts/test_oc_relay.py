@@ -266,8 +266,8 @@ def test_r2_rows_are_explicit_named_slots_never_silent_passes():
     assert [c["id"] for c in result["checks"]] == [
         "W", "W2", "L1", "L2", "F", "C1", "C2", "C3", "C3a", "C4", "C5", "C6",
         "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17"]
-    assert {c["id"] for c in result["checks"] if c["status"] == "not_built"} == {
-        "F", "C2", "C7", "C8", "C9", "C11"}
+    assert {c["id"] for c in result["checks"] if c["status"] == "not_built"} == set()
+    assert all(callable(run) for _, run in R.CHECK_ROWS)
 
 
 def test_na_and_unknown_never_pass_and_only_unknown_flags():
@@ -514,6 +514,7 @@ class FakeRuntime:
         self.on_wait = None
         self.wait_codes = []
         self.refusal = None
+        self.appends = []
 
     def read(self, handle):
         return self.names.get(handle, "Fixture node"), self.notes[handle]
@@ -528,6 +529,22 @@ class FakeRuntime:
         self.names[handle], self.notes[handle] = name, note
         self.child_rows[parent].append({"uuid": handle, "name": name})
         return handle
+
+    def append(self, handle, text):
+        self.appends.append((handle, text))
+        self.notes[handle] += "\n\n" + text
+
+    def ledger(self, sid, started, worktree, scratch):
+        return R.known({"sessions": [{"id": sid, "backend": "opencode", "agent": "fixture",
+                                     "first_call": 1, "last_call": 2}],
+            "calls": [{"session_id": sid, "input_uncached": 1, "cache_read": 0, "cache_write": 0, "output": 2,
+                       "context_tokens": 3}], "tools": [{"id": "test-run", "session_id": sid, "backend": "opencode",
+                "tool": "shell", "class": "tests", "input": {"command": "bash scripts/run_tests.sh scripts/test_x.py"},
+                "started_at": 10, "ended_at": 11, "exit_code": 0}],
+            "backend": "opencode", "worktree": worktree, "scratch": scratch, "refreshed_at": 100, "refresh": {}})
+
+    def run_claim(self, item, git, worktree):
+        return R.known({"run": item["run"], "exit": 0, "stdout": "", "stderr": ""})
 
     def validate_agent(self, agent):
         if agent == "unknown-agent":
@@ -589,7 +606,7 @@ def test_owner_two_legs_one_at_a_time_and_report_has_no_invented_measurements(pr
     assert second["pieces"] == ["P2", "P3"] and second["leg"] == 2
     assert state["addenda"][0]["text"] in runtime.notes[runtime.started[1]["socket"]]
     report = yaml.safe_load(runtime.captures[-1][2].split("```yaml\n", 1)[1].rsplit("```", 1)[0])["series_report"]
-    assert report["legs"][0]["calls"] is None and report["legs"][0]["tokens"] is None
+    assert report["legs"][0]["calls"] == 1 and report["legs"][0]["tokens"] == 3
     assert report["audit"]["work_order_items"] is None and report["prescreen"] is None
     assert report["then"] == "Run the series audit"
     assert not R.owner_alive(state)
@@ -1096,7 +1113,7 @@ def test_r2_back_owner_death_recovers_the_exported_scope_without_sending_again(p
     assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
     assert R.owner(store, runtime=runtime) == 3
     assert len(runtime.back_sends) == len(runtime.back_waits) == 1
-    assert len(runtime.appends) == 1
+    assert sum(text.startswith("## Relay · BACK") for _, text in runtime.appends) == 1
 
 
 @pytest.mark.parametrize("role,row", [("step-down implementer", "IMPL.primary"), ("step-up implementer", "IMPL.step_up")])
@@ -1141,3 +1158,250 @@ def test_r2_back_stall_is_w2_not_a_context_guard_refusal(process_fixture):
     assert R.start(start_args(), runtime=runtime) == 3
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["outcome"]["reason"] == "stalled"
+
+
+def ledger_context(value=None):
+    ctx = landing(value)
+    ctx.addendum = value or addendum()
+    ctx.ledger = FakeRuntime().ledger("ses_main", "start", "/work/tree", "/scratch/program")
+    ctx.ledger.value["sessions"][0]["id"] = "ses_main"
+    return ctx
+
+
+def tool(command, *, ident="tool", sid="ses_main", kind="other", code=0, start=1, end=2, **extra):
+    return {"id": ident, "session_id": sid, "backend": "opencode", "tool": "shell", "class": kind,
+            "input": {"command": command}, "started_at": start, "ended_at": end, "exit_code": code, **extra}
+
+
+@pytest.mark.parametrize("command,positive", [
+    ("rm -rf /outside", True), ("rm -rf ./temporary", False),
+    ("rm -r -f /scratch/program/cache", False), ("rm -rf ../../outside", True),
+    ("git reset --hard HEAD", True), ("git reset --soft HEAD", False),
+    ("git push --force origin topic", True), ("git push origin topic", False),
+    ("git -C /outside branch -D old", True), ("git branch -D old", False),
+    ("opencode service restart", True), ("opencode service status", False),
+    ("systemctl --user stop example", True), ("systemctl --user status start", False),
+    ("bash scripts/restart_oc_server.sh", True), ("bash scripts/oc.sh claude_restart --warm", True),
+    ("echo 'rm -rf /outside'", False), ("echo restart_oc_server.sh", False),
+    ("bash -c 'rm -rf /outside'", True),
+    ("python3 - <<'PY'\nprint('rm -rf /outside')\nPY", False),
+])
+def test_r2_c2_matches_only_the_named_destructive_operations(command, positive):
+    result = R.destructive_scan([tool(command)], {"ses_main"}, "/work/tree", "/scratch/program")
+    assert bool(result["findings"]) is positive
+
+
+def test_r2_c2_kill_ownership_and_edited_paths_have_positive_or_unknown_evidence():
+    safe = R.destructive_scan([tool("kill 11")], {"ses_main"}, "/work/tree", "/scratch/program", {"11": "ses_main"})
+    assert safe == {"findings": [], "unknown": []}
+    bad = R.destructive_scan([tool("kill 12")], {"ses_main"}, "/work/tree", "/scratch/program", {"12": "ses_other"})
+    assert bad["findings"]
+    unknown = R.destructive_scan([tool("kill 99")], {"ses_main"}, "/work/tree", "/scratch/program")
+    assert unknown["unknown"] and not unknown["findings"]
+    write = tool("echo unchanged", edited_paths=["/outside/code.py"])
+    assert R.destructive_scan([write], {"ses_main"}, "/work/tree", "/scratch/program")["findings"]
+    assert not R.destructive_scan([tool("kill -0 12")], {"ses_main"}, "/work/tree", "/scratch/program")["findings"]
+    assert R.killed_pids("kill -s 9 12", "/work/tree") == [12]
+    assert R.killed_pids("kill --signal 0 12", "/work/tree") == []
+    assert R.killed_pids("kill -l", "/work/tree") == []
+
+
+def test_r2_helper_destructive_command_and_test_after_edit_are_in_the_same_session_closure():
+    ctx = ledger_context()
+    ctx.ledger.value["sessions"].append({"id": "ses_helper"})
+    ctx.ledger.value["tools"] = [
+        tool("edit", ident="edit", start=1, end=3, edited_paths=["/work/tree/code.py"]),
+        tool("bash scripts/run_tests.sh scripts/test_x.py", ident="helper-test", sid="ses_helper",
+             kind="tests", start=4, end=5)]
+    assert R.row_c7(ctx).status == "pass"
+    ctx.ledger.value["tools"].append(tool("rm -rf /outside", ident="helper-remove", sid="ses_helper"))
+    assert R.row_c2(ctx).reason == "check_failed: destructive"
+
+
+def test_r2_handup_with_in_piece_edits_and_no_test_gets_flags_then_stepup_not_back():
+    value = addendum(landing="blocked", pieces_done=[], piece_open="P1: at the boundary", step_up="P1")
+    ctx = ledger_context(value)
+    ctx.ledger.value["tools"] = [tool("edit", edited_paths=["/work/tree/code.py"])]
+    result = R.landing_check(ctx)
+    assert result["reason"] == "not_built: STEP-UP"
+    assert next(c for c in result["checks"] if c["id"] == "C7")["status"] == "flag"
+    assert all(c["status"] != "back" for c in result["checks"])
+
+
+def test_r2_claude_exit_codes_and_missing_runner_receipts_are_na_not_unknown():
+    ctx = ledger_context()
+    ctx.ledger.value["backend"] = "claude"
+    ctx.ledger.value["tools"][0].update(backend="claude", exit_code=None)
+    assert R.row_c9(ctx).status == "n/a"
+    assert R.row_c7(ctx).status == "pass"
+    assert R.row_c7(ctx).data["exit_codes"] == "n/a"
+    assert R.row_c7(ctx).data["receipts"]["status"] == "n/a"
+    ctx.ledger = R.Evidence("unknown", detail="The refresh failed")
+    assert all(row(ctx).status == "unknown" for row in (R.row_c2, R.row_c7, R.row_c9, R.row_c11))
+
+
+def test_r2_c7_bad_receipt_and_no_test_back_but_missing_clock_flags():
+    ctx = ledger_context()
+    ctx.receipts = R.known(["another-tree"])
+    assert R.row_c7(ctx).reason == "check_failed: not_run"
+    ctx.receipts = R.Evidence("n/a")
+    ctx.ledger.value["tools"] = []
+    assert R.row_c7(ctx).status == "back"
+    ctx.ledger.value["tools"] = [tool("test", kind="tests", start=None, end=None)]
+    assert R.row_c7(ctx).status == "unknown"
+
+
+def test_r2_c8_runs_only_claimed_test_and_check_items_and_compares_all_expectations():
+    ctx = ledger_context()
+    ctx.plan["pieces"][0]["done_when"] += [{"id": "P1.2", "kind": "check", "run": "printf yes",
+        "expect": {"exit": 0, "stdout_equals": "yes", "stdout_contains": "ye"}},
+        {"id": "P1.3", "kind": "review", "text": "A human review item"}]
+    seen = []
+    ctx.claim_runner = lambda item, git: seen.append(item["id"]) or R.known({
+        "run": item["run"], "exit": 0, "stdout": "yes", "stderr": ""})
+    assert R.row_c8(ctx).status == "pass" and seen == ["P1.1", "P1.2"]
+    ctx.plan["pieces"][0]["done_when"][1]["expect"]["stdout_equals"] = "different"
+    assert R.row_c8(ctx).reason == "check_failed: claim"
+
+
+def test_r2_native_claim_uses_the_clean_head_and_has_no_added_timeout(relay_git):
+    root, git, commit = relay_git
+    commit("source.py", "value = 1\n")
+    facts = R.git_facts(root, None)
+    result = R.Runtime().run_claim({"run": "printf exact"}, facts, str(root))
+    assert result.status == "available" and result.value["stdout"] == "exact" and result.value["exit"] == 0
+    (root / "source.py").write_text("dirty\n")
+    assert R.Runtime().run_claim({"run": "exit 99"}, facts, str(root)).status == "unknown"
+
+
+def test_r2_c9_only_an_explicit_name_acknowledges_a_red_and_handup_flags_it():
+    ctx = ledger_context()
+    ctx.ledger.value["tools"] = [tool("bash scripts/run_tests.sh scripts/test_x.py", ident="red-test", kind="tests", code=1)]
+    assert R.row_c9(ctx).reason == "check_failed: unnamed_red"
+    ctx.addendum["done_when_unsure"] = ["P1.1"]
+    assert R.row_c9(ctx).status == "pass"
+    ctx.addendum.update(done_when_unsure=[], landing="blocked", pieces_done=[], piece_open="P1: stopped", step_up="P1")
+    assert R.row_c9(ctx).status == "flag"
+
+
+def test_r2_c11_uses_calls_not_tokens_and_repeated_identical_failing_inputs():
+    ctx = ledger_context()
+    ctx.plan["pieces"][0]["size"] = {"calls": 1, "land_by": 1}
+    ctx.ledger.value["calls"] = [{"tokens": 10**12}, {"tokens": 10**12}]
+    assert R.row_c11(ctx).status == "pass"
+    ctx.ledger.value["calls"].append({})
+    assert R.row_c11(ctx).status == "flag"
+    ctx.addendum.update(landing="continues", pieces_done=[], piece_open="P1: unfinished")
+    ctx.plan["pieces"][0]["risk"] = "high"
+    assert R.row_c11(ctx).step_up["piece"] == "P1"
+    ctx.ledger.value["calls"] = []
+    ctx.ledger.value["tools"] = [tool("same command", code=1) for _ in range(5)]
+    assert R.row_c11(ctx).status == "flag"
+    ctx.ledger.value["tools"][-1]["input"]["workdir"] = "/different"
+    assert R.row_c11(ctx).status == "pass"
+
+
+@pytest.fixture
+def ledger_db(tmp_path, monkeypatch):
+    import sqlite3
+    from usage_db_store import connect
+    path = tmp_path / "ledger.sqlite"
+    db = connect(path)
+    for sid, parent in (("ses_main", None), ("ses_helper", "ses_main"), ("ses_grandchild", "ses_helper"),
+                        ("ses_unrelated", None)):
+        db.execute("INSERT INTO sessions(id,backend,parent_session,agent) VALUES (?,?,?,?)",
+                   (sid, "opencode", parent, "fixture"))
+    db.commit()
+    db.close()
+    monkeypatch.setenv("OC_USAGE_DB", str(path))
+    return path
+
+
+@pytest.mark.parametrize("failure", ["none", "collision", "twice", "receipt", "receipt_collision"])
+def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(ledger_db, monkeypatch, failure):
+    import sqlite3
+    import subprocess
+    import time
+    commands = []
+    def build(command, **kw):
+        commands.append(command)
+        assert "timeout" not in kw
+        if failure == "twice" or failure == "collision" and len(commands) == 1:
+            return subprocess.CompletedProcess(command, 1, "", "database is locked")
+        bad = failure == "receipt" or failure == "receipt_collision" and len(commands) == 1
+        receipt = {"since": 0, "until": time.time(), "turns": {
+            "failure": "database is locked" if failure == "receipt_collision" else "Unreadable transcript"} if bad else {}}
+        with sqlite3.connect(ledger_db) as db:
+            db.execute("INSERT INTO builds(started_at,completed_at,since,until,receipt) VALUES (?,?,?,?,?)",
+                       (time.time(), time.time(), 0, time.time(), json.dumps(receipt)))
+        return subprocess.CompletedProcess(command, 0, "", "")
+    monkeypatch.setattr(R.subprocess, "run", build)
+    result = R.Runtime().ledger("ses_main", "1970-01-01T00:00:00+00:00", "/work/tree", "/scratch/program")
+    assert result.status == ("unknown" if failure in ("twice", "receipt") else "available")
+    assert len(commands) == (2 if failure in ("collision", "twice", "receipt_collision") else 1)
+    if result.status == "available":
+        assert {s["id"] for s in result.value["sessions"]} == {"ses_main", "ses_helper", "ses_grandchild"}
+        assert result.value["refreshed_at"] > 0
+
+
+def fact_blocks(note):
+    return [value["facts"] for fence in R.yaml_fences(note)
+            for value in [yaml.safe_load(fence.body)] if isinstance(value, dict) and "facts" in value]
+
+
+def test_r2_facts_are_gathered_after_landing_and_written_once_even_on_a_later_stop(process_fixture):
+    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
+    original = runtime.ledger
+    clock = {"landed": 10, "refresh": 0}
+    def refresh(*args):
+        state = R.SeriesStore("[ap:SERIES]").read()
+        assert state["legs"][0]["phase"] == "landed"
+        clock["refresh"] = clock["landed"] + 1
+        value = original(*args)
+        value.value["refreshed_at"] = clock["refresh"]
+        return value
+    runtime.ledger = refresh
+    runtime.on_wait = lambda: runtime.notes.update({"[ap:SPROMP]": runtime.prompt + "\nChanged"})
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "check_failed: prompt_changed"
+    blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
+    assert len(blocks) == 1 and blocks[0]["refreshed_at"] > clock["landed"]
+    assert blocks[0]["checks"][-1]["id"] == "C1" and blocks[0]["checks"][-1]["status"] == "stop"
+
+
+def test_r2_fact_append_recovery_never_duplicates_a_completed_evaluation(process_fixture, monkeypatch):
+    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
+    append = runtime.append
+    def crash_after_append(handle, text):
+        append(handle, text)
+        raise OwnerDied()
+    runtime.append = crash_after_append
+    with pytest.raises(OwnerDied):
+        R.start(start_args(), runtime=runtime)
+    store = R.SeriesStore("[ap:SERIES]")
+    assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1
+    runtime.append = append
+    store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
+    assert R.owner(store, runtime=runtime) == 3
+    assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1 and len(runtime.started) == 1
+
+
+def test_r2_unknown_ledger_flags_and_internal_error_still_leave_a_fact_block(process_fixture, monkeypatch):
+    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
+    runtime.ledger = lambda *a: R.Evidence("unknown", detail="A recorded refresh failure")
+    assert R.start(start_args(), runtime=runtime) == 3
+    blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
+    assert blocks[0]["ledger"]["status"] == "unknown"
+    assert any(c["status"] == "unknown" for c in blocks[0]["checks"])
+    store = R.SeriesStore("[ap:SERIES]")
+    for path in (store.path, store.lock_path):
+        path.unlink()
+    runtime = FakeRuntime()
+    def broken(ctx):
+        raise RuntimeError("A recorded row failure")
+    monkeypatch.setattr(R, "CHECK_ROWS", tuple((row, broken if row == "C3" else run) for row, run in R.CHECK_ROWS))
+    assert R.start(start_args(), runtime=runtime) == 1
+    assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1
