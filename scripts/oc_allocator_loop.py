@@ -761,10 +761,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps scoped walls and line gates unchanged while naming line and total credit as over its share or in hand; signed Conductor notice balances retain their meaning.,
+#   comment=Closes overrun logins to first-stretch work instead of pausing programs; retains ranked turn closures and saved waits until recovery while every scoped wall and line-credit gate still binds.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep rule gates unchanged and explain line and total credit in Dan's words."""
+    """Close routes before either decider tries the other admitted logins and seats."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -816,7 +816,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 targets = targets[:1]
             remaining = {w["id"]: w.get("committed_p90", 0) for w in windows if w["account"] == aid}
             for p in targets:
-                victims[p["key"]] = ("hard_cap" if aid in hard else "turn", aid)
+                victims.setdefault(p["key"], {})[aid] = "hard_cap" if aid in hard else "turn"
                 for wid, value in p.get("committed_p90", {}).items():
                     if wid in remaining:
                         remaining[wid] = max(0, remaining[wid] - value)
@@ -839,38 +839,37 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 "watch_windows": [w["id"] for w in watch_windows if w["account"] in accounts],
                 "hard_windows": [w["id"] for w in hard_windows if w["account"] in accounts]}
         wait = saved.get("wait")
+        # The first-stretch route gate already serves both deciders and lifts
+        # stability only for a change that actually relieves this account.
+        closures = {aid: item["reason"] for aid, item in
+                    saved.get("rule", {}).get("closed_routes", {}).items()}
+        if wait and wait.get("reason") in {"turn", "hard_cap"} and wait.get("account"):
+            closures[wait["account"]] = wait["reason"]
+        closures.update(victims.get(p["key"], {}))
+        closures.update({aid: "hard_cap" for aid in accounts & hard})
+        closed = {}
+        for aid, reason in sorted(closures.items()):
+            ahead = max(pools.get(aid, {}).get("ahead", []), default=0)
+            if aid not in accounts or not (
+                    reason == "turn" and ahead > 0 or reason == "hard_cap" and aid in hard):
+                continue
+            until = (now + ahead * 3600 if reason == "turn" else
+                     min(pools[aid]["until"], default=None))
+            text = (f"{aid} ran {ahead:.2f} h ahead of its line; this program waits by rank there"
+                    if reason == "turn" else f"{aid} would pass its hard cap on committed work")
+            own = [w for w in windows if w["account"] == aid and not window_stale(w, now)]
+            bindings = [w["id"] for w in own if
+                        (window_ahead(w, now, cfg["aim"]) == ahead if reason == "turn" else
+                         number(w.get("used")) and number(w.get("limit")) and
+                         w["used"] + w.get("in_flight_p90", 0) + w.get("committed_p90", 0) +
+                         reserve(w, now) > cfg["hard_cap"] * w["limit"])]
+            closed[aid] = {"reason": reason, "until": until, "binding_windows": bindings,
+                           "why": text + "; closed to new work for the first stretch"}
+        if closed:
+            rule["closed_routes"] = closed
+        rule["hard"] = sorted(set(rule["hard"]) | closed.keys())
         if p["state"] == "halted":
             rule.update(pause="halt", until=None, why="Dan halted this program; only Dan resumes it")
-        elif p["key"] in victims:
-            reason, aid = victims[p["key"]]
-            ends = pools[aid]["until"]
-            if reason == "turn":
-                ahead = max(pools[aid]["ahead"], default=0)
-                until = now + max(0, ahead) * 3600
-                text = f"{aid} ran {ahead:.2f} h ahead of its line; this program is lowest in queue order there"
-            else:
-                until = min(ends, default=None)
-                text = f"{aid} would pass its hard cap on committed work"
-            rule.update(pause=reason, until=until, why=text, account=aid)
-            own = [w for w in windows if w["account"] == aid and not window_stale(w, now)]
-            rule["binding_windows"] = [
-                w["id"] for w in own if
-                (window_ahead(w, now, cfg["aim"]) == max(pools[aid]["ahead"], default=None)
-                 if reason == "turn" else
-                 number(w.get("used")) and number(w.get("limit")) and
-                 w["used"] + w.get("in_flight_p90", 0) + w.get("committed_p90", 0) +
-                 reserve(w, now) > cfg["hard_cap"] * w["limit"])]
-        elif wait and wait.get("reason") in {"turn", "hard_cap"}:
-            aid = wait.get("account")
-            ahead = max(pools.get(aid, {}).get("ahead", [0]), default=0)
-            if (wait["reason"] == "turn" and ahead > 0) or (wait["reason"] == "hard_cap" and aid in hard):
-                from oc_allocator_cockpit import _when
-                rule.update(pause=wait["reason"], until=wait.get("until"), account=aid,
-                            why=f"waits until {_when(wait.get('until'))} for {aid} to return to its line")
-                rule["binding_windows"] = [w["id"] for w in windows if w["account"] == aid and
-                                          not window_stale(w, now) and
-                                          (wait.get("window") == w["id"] or
-                                           window_ahead(w, now, cfg["aim"]) == ahead)]
         cap = p.get("cap")
         if isinstance(cap, dict):
             spent = saved.get("cap_spend", {})
@@ -947,7 +946,13 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 rule["binding_windows"] = []
             rule["lines"] = min(rule["lines"], p["max_lines"])
             rule["start_pools"] = sorted(a for a in accounts if a not in watch | hard and
+                                         a not in closed and
                                          state["pools"].get(a, {}).get("unfilled_looks", 0) >= 2)
+            if closed:
+                rule["why"] = "; ".join([*(item["why"] for item in closed.values()),
+                                         *([rule["why"]] if rule.get("why") else [])])
+                rule["binding_windows"] = sorted(set(rule["binding_windows"]) |
+                    {wid for item in closed.values() for wid in item["binding_windows"]})
         saved["rule"] = rule
         p["rule"], p["credit_hours"] = copy.deepcopy(rule), copy.deepcopy(credit)
         p["current"]["lines"] = lines

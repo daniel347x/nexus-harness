@@ -1298,8 +1298,8 @@ def test_reset_baseline_alone_never_causes_a_throttle_cut(fixture):
     assert saved["credit_at_last_change"][w["id"]] == 0
 
 
-@pytest.mark.parametrize("hours,old,pauses", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
-def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
+@pytest.mark.parametrize("hours,old,closes", [(3, 2, False), (3.001, 2, True), (4, 4, False), (4, 5, False)])
+def test_turn_measured_threshold_and_rising(fixture, hours, old, closes):
     free_preferred(fixture)
     duplicate_program(fixture)
     w = fixture["windows"][0]
@@ -1312,7 +1312,8 @@ def test_turn_measured_threshold_and_rising(fixture, hours, old, pauses):
         saved["running_accounts"] = [w["account"]]
     state["pools"][w["account"]]["ahead_hours_last"] = old
     p, _ = problem(fixture, state)
-    assert bool(p["programs"][1]["rule"].get("pause")) == pauses
+    assert (w["account"] in p["programs"][1]["rule"]["hard"]) == closes
+    assert not p["programs"][1]["rule"].get("pause")
     assert not p["programs"][0]["rule"].get("pause")
 
 
@@ -1344,13 +1345,15 @@ def test_window_watch_no_pause_no_increase(fixture, used, watch):
     assert bool(p["programs"][0]["rule"]["watch"]) == watch
 
 
-@pytest.mark.parametrize("commit,pauses", [(0, False), (.001, True)])
-def test_hard_cap_at_one_hundred_not_ninety_five(fixture, commit, pauses):
+@pytest.mark.parametrize("commit,closes", [(0, False), (.001, True)])
+def test_hard_cap_at_one_hundred_not_ninety_five(fixture, commit, closes):
     state = seeded(fixture, running=True)
     state["programs"]["[ap:EXAMPLE]"]["running_accounts"] = [fixture["windows"][0]["account"]]
     fixture["prices"]["committed_p90"][fixture["windows"][0]["id"]] = commit
     p, _ = problem(fixture, state)
-    assert (p["programs"][0]["rule"].get("pause") == "hard_cap") == pauses
+    assert any(item["reason"] == "hard_cap" for item in
+               p["programs"][0]["rule"].get("closed_routes", {}).values()) == closes
+    assert not p["programs"][0]["rule"].get("pause")
 
 
 def test_program_cap_and_halt(fixture):
@@ -4002,7 +4005,7 @@ def test_window_watch_really_blocks_an_increase(fixture):
     assert loop.greedy_fill(pr)["programs"][0]["lines"] == 1
 
 
-def test_hard_cap_pauses_lowest_first_not_every_program(fixture):
+def test_hard_cap_closes_login_not_every_program(fixture):
     free_preferred(fixture)
     duplicate_program(fixture)
     state = seeded(fixture, running=True)
@@ -4014,8 +4017,8 @@ def test_hard_cap_pauses_lowest_first_not_every_program(fixture):
     w["committed_p90"] = 2
     fixture["prices"]["programs"]["[ap:SECOND]"]["committed_p90"] = {w["id"]: 2}
     pr, _ = problem(fixture, state)
-    assert pr["programs"][1]["rule"].get("pause") == "hard_cap"
-    assert not pr["programs"][0]["rule"].get("pause")
+    assert pr["programs"][1]["rule"]["closed_routes"][w["account"]]["reason"] == "hard_cap"
+    assert all(not p["rule"].get("pause") for p in pr["programs"])
 
 
 def test_strict_never_sends_seat_or_audit_fields(fixture):
@@ -4281,7 +4284,7 @@ def test_g4_gets_exact_snapshots_and_one_paragraph(fixture, tmp_path, monkeypatc
     assert cockpit.count(record["paragraph"]) == 1
 
 
-def test_turn_pause_retains_its_binding_pool_until_back_on_line(fixture):
+def test_turn_wait_retains_its_closed_login_until_back_on_line(fixture):
     free_preferred(fixture)
     w = fixture["windows"][0]
     total_hours = w["seconds"] / 3600
@@ -4293,10 +4296,12 @@ def test_turn_pause_retains_its_binding_pool_until_back_on_line(fixture):
         wait={"reason": "turn", "until": fixture["now"] + 7200, "account": w["account"]})
     state["pools"][w["account"]]["ahead_hours_last"] = 3
     pr, _ = problem(fixture, state)
-    assert pr["programs"][0]["rule"]["pause"] == "turn"
+    assert w["account"] in pr["programs"][0]["rule"]["hard"]
+    assert not pr["programs"][0]["rule"].get("pause")
     w["used"] = .95 * w["limit"] * elapsed / total_hours
     pr, _ = problem(fixture, state)
     assert not pr["programs"][0]["rule"].get("pause")
+    assert w["account"] not in pr["programs"][0]["rule"]["hard"]
 
 
 def test_standing_seat_cap_includes_outside_queue(fixture):
