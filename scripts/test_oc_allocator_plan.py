@@ -1167,3 +1167,53 @@ def test_ruling2_pool_wide_watch_still_blocks_new_opus_and_fable():
     p["rule"].update(lines=1, watch=["claude:third"], watch_windows=[], start_pools=[])
     pr["windows"][0]["used"] = 91
     assert solved(pr)["programs"][0]["lines"] == loop.greedy_fill(pr)["programs"][0]["lines"] == 0
+
+
+@solver
+@pytest.mark.parametrize("kind,basis,reset,used", [
+    ("rolling_5h", "measured", -1 / 3600, 95),
+    ("weekly", "stale", 24, 100)])
+def test_ruling4_stale_and_past_reset_readings_only_warn(kind, basis, reset, used):
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    p.update(max_lines=1, share=1)
+    old = window("chatgpt:personal", reset=reset, kind=kind, used=used, suffix="old",
+                 seconds=18000 if kind == "rolling_5h" else 604800)
+    old.update(basis=basis, in_flight_p90=20, committed_p90=20)
+    pr = problem([p], [window("chatgpt:personal", reset=6, limit=10000), old], horizon=6)
+    item = pr["programs"][0]
+    state = loop.initial_state()
+    loop.apply_rules(pr, state)
+    loop.apply_rules(pr, state)
+    assert not item["rule"]["watch"] and not item["rule"]["hard"] and not item["rule"].get("pause")
+    assert loop.greedy_fill(pr)["programs"][0]["state"] == "starting"
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] == 1
+    warnings = [note for note in answer["notes"] if old["id"] in note and "stale or past-reset" in note]
+    assert len(warnings) == 1 and "no decision uses it" in warnings[0]
+    model = plan._build_model(pr, relaxed=True)
+    assert not any(old["id"] in row.name for row in model.rows)
+    assert not any(old["id"] in risk.name for risk in model.risks)
+    route = plan._routes(pr, item, plan._blocks(item)["implementers"])[0]["routes"][0]
+    assert plan._availability(pr, item, route, NOW, NOW + 21600, 0, 6)[0]
+    only_old = {**pr, "windows": [pr["windows"][1]]}
+    assert plan._expiry(only_old, route, NOW) == math.inf
+    assert plan._room(pr, pr["windows"][1], NOW, NOW + 21600, 0)[:2] == (None, 0)
+    if kind == "weekly":
+        assert next(pool for pool in answer["pools"] if pool["binding"] == old["id"])["state"] == "unmeasured"
+
+
+@solver
+def test_ruling4_stale_forecast_never_closes_current_extras_or_earns_expiry():
+    pr = parity_running_problem(cut=False)
+    old = copy.deepcopy(pr["windows"][0])
+    old.update(id="chatgpt:personal/old", basis="stale", used=100, resets_at=NOW + 3600)
+    old["pace"] = {"projected_percent_at_reset": {"h1": 200, "h6": 200, "h24": 200}}
+    old["lands"] = [200, 200]
+    pr["windows"].append(old)
+    p = pr["programs"][0]
+    p["prices"][f"{SOL}|implementers"][old["id"]] = {"mean": .01, "p90": .01, "label": "measured"}
+    answer = solved(pr)
+    assert answer["programs"][0]["lines"] == loop.greedy_fill(pr)["programs"][0]["lines"] == 2
+    route = plan._routes(pr, p, plan._blocks(p)["implementers"])[0]["routes"][0]
+    assert plan._expiry(pr, route, NOW) == 6
+    assert (0, old["id"]) not in plan._extras_pairs(pr)

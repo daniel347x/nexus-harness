@@ -110,13 +110,18 @@ def _bucket(window):
 def _pin_is_forced(problem, program):
     """Only limits on the actual current or pinned work can lift Dan's pin."""
     from oc_allocator_loop import forced_accounts
-    return bool(forced_accounts(program, problem["windows"]) or
+    from oc_allocator_price import window_stale
+    windows = [w for w in problem["windows"] if not window_stale(w, problem["now"])]
+    return bool(forced_accounts(program, windows) or
                 program.get("pinned_allocation") and forced_accounts(
-                    {**program, "current": program["pinned_allocation"]}, problem["windows"]))
+                    {**program, "current": program["pinned_allocation"]}, windows))
 
 
 def _segment(window, at, now):
-    """The allowance containing at; no stale reset is invented or refunded."""
+    """The allowance containing at; a stale reading supplies no dated allowance."""
+    from oc_allocator_price import window_stale
+    if window_stale(window, now):
+        return now, None, True
     reset = window.get("resets_at")
     if not _number(reset) or reset <= now:
         return now, None, True
@@ -131,9 +136,11 @@ def _segment(window, at, now):
 
 def _room(problem, window, start, end, period):
     """Read the adapter's cumulative pace, localized at each allowance reset."""
+    from oc_allocator_price import window_stale
     now = problem["now"]
     begin, reset, initial = _segment(window, start, now)
-    if not _dated(window) or reset is None or not _number(window.get("limit")) or not _number(window.get("used")):
+    if (window_stale(window, now) or not _dated(window) or reset is None or
+            not _number(window.get("limit")) or not _number(window.get("used"))):
         return None, 0.0, begin, initial
     cfg = problem["language"]["defaults"]
     used = window["used"] if initial else 0.0
@@ -219,10 +226,13 @@ def _options(program):
 
 
 def _expiry(problem, route, start):
+    """Prefer only current dated subscription room, never an old meter."""
+    from oc_allocator_price import window_stale
     deadlines = []
     for window in problem["windows"]:
         if (window["account"] != route["account"] or not _dated(window) or
-                window.get("kind") == "cash_day" or window["id"] not in route["prices"]):
+                window.get("kind") == "cash_day" or window["id"] not in route["prices"] or
+                window_stale(window, problem["now"])):
             continue
         _, reset, _ = _segment(window, start, problem["now"])
         if reset is not None and _number(window.get("limit")) and (
@@ -232,8 +242,9 @@ def _expiry(problem, route, start):
 
 
 def _availability(problem, program, route, start, end, period, needed_hours):
-    """Solo room and releases from this route's own model or product limits."""
+    """Solo room from current route-local readings; stale limits only warn."""
     from oc_allocator_loop import rolling_peak
+    from oc_allocator_price import window_stale
     rule = program.get("rule", {})
     cfg = problem["language"]["defaults"]
     releases = []
@@ -248,7 +259,7 @@ def _availability(problem, program, route, start, end, period, needed_hours):
             reset = start + width if _number(width) and width > 0 and not window.get("opens_at_first_use") else None
         releases.append(reset)
     for window in problem["windows"]:
-        if window["account"] != route["account"]:
+        if window["account"] != route["account"] or window_stale(window, problem["now"]):
             continue
         cell = route["prices"].get(window["id"])
         relevant = cell is not None or window["id"] in route["unknown"]
@@ -544,13 +555,16 @@ def _period_limit(problem, program, start, end, index):
 
 
 def _route_allowed(problem, program, route, seat, start, index, *, primary=False):
-    """Apply pool facts to the pool, scoped facts only to matching native debits."""
+    """Apply current pool or scoped facts; stale native readings never refuse."""
+    from oc_allocator_price import window_stale
     if index:
         return True
     rule = program.get("rule", {})
     if route["account"] in rule.get("hard", []):
         return False
     for window in problem["windows"]:
+        if window_stale(window, problem["now"]):
+            continue
         if window["id"] not in route["prices"] and window["id"] not in route["unknown"]:
             continue
         if window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
@@ -1094,11 +1108,15 @@ def _external_commitments(problem, window):
 
 
 def _window_limits(model, first_room):
-    """§6.11: selected-seat native allowances, mean buckets and breakpoint walls."""
-    from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS
+    """§6.11: current selected-seat limits; old meters add one warning, no row."""
+    from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS, window_stale
     problem, periods = model.problem, model.periods
     now, cfg = problem["now"], problem["language"]["defaults"]
     for window in problem["windows"]:
+        if window_stale(window, now):
+            model.notes.add(
+                f"{window['id']}: stale or past-reset reading; unmeasured for this look, no decision uses it")
+            continue
         if not _number(window.get("limit")) or not _number(window.get("used")):
             model.notes.add(f"{window['id']}: the unreadable meter supplies no invented refusal")
             continue
@@ -1580,6 +1598,7 @@ def _stage_proof(model, run):
 
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
     from oc_allocator_loop import digest, landing, row_template, summary_headline, unfilled
+    from oc_allocator_price import window_stale
     now = problem["now"]
     rows, forecasts, needs = [], {}, []
     for i, program in enumerate(problem["programs"]):
@@ -1723,7 +1742,8 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         projected = landing(window, now)
         pools.append({"account": window["account"], "used": window.get("used"),
                       "lands": projected or [None, None], "next_reset": window["resets_at"],
-                      "state": "free" if unfilled(window, now, problem["language"]["defaults"]["unfilled"]) else "on line",
+                      "state": "unmeasured" if window_stale(window, now) else "free" if
+                      unfilled(window, now, problem["language"]["defaults"]["unfilled"]) else "on line",
                       "binding": window["id"], "basis": window.get("basis"), "expiring": None})
     event = min(events, default=None)
     stages = (("joined", plan_run),) if method == "joined" else (("plan", plan_run), ("one look", look_run))
@@ -1937,13 +1957,14 @@ def efficient_set(problem: dict, program: str, *, variants=None) -> list:
 
 def _room_left(problem, allocation):
     """Native room left in the priced forecast; unknown cost is never zero."""
-    from oc_allocator_price import window_scope_matches
+    from oc_allocator_price import window_scope_matches, window_stale
     result = []
     for window in problem["windows"]:
         if (not _bucket(window) or window["kind"] == "cash_day" or window["resets_at"] <= problem["now"] or
                 window["resets_at"] > problem["now"] + problem["horizon_hours"] * 3600):
             continue
-        unknown = not _number(window.get("used")) or not _number(window.get("limit"))
+        unknown = (window_stale(window, problem["now"]) or
+                   not _number(window.get("used")) or not _number(window.get("limit")))
         spent = 0.0
         for program in problem["programs"]:
             blocks = _blocks(program)
