@@ -148,3 +148,60 @@ def test_overflow_fallback_never_restores_a_closed_historical_login(fixture):
     assert answer["decider"] == "greedy"
     assert answer["programs"][0]["logins"]["chatgpt"] == "work"
     assert fresh["[ap:EXAMPLE]"]["chatgpt"] == "work"
+
+
+def plan_login_record(fixture, pool, choices):
+    state, _ = login_fixture(fixture, pool)
+    pr, _ = problem(fixture, state)
+    p = pr["programs"][0]
+    pr["windows"].append({**pr["windows"][0], "id": f"{pool}:work/weekly",
+                          "account": f"{pool}:work", "used": 0,
+                          "resets_at": pr["now"] + 72 * 3600})
+    rows, fresh, forecasts = [], {}, {}
+    for index, (label, hours) in enumerate(choices):
+        key = f"planned program {index}"
+        row = {**loop.row_template(p), "key": key, "state": "running", "lines": 1,
+               "seats": copy.deepcopy(p["current"]["seats"]), "logins": {pool: label}}
+        rows.append(row)
+        fresh[key] = {pool: label}
+        forecasts[key] = [{"seat_hours": {"implementers": {f"seat|{pool}:{label}": hours}}}]
+    record = {"look": pr["now"], "actions": [], "allocation": {
+        "mode": "dry_run", "decider": "solver", "programs": rows, "notes": [], "needs_you": [],
+        "solver": {"forecasts": forecasts}}}
+    return pr, record, fresh
+
+
+@pytest.mark.parametrize("pool", ["claude", "chatgpt"])
+def test_overflow_selected_login_follows_plan_not_earliest_room(fixture, tmp_path, pool):
+    pr, record, fresh = plan_login_record(fixture, pool, [("work", 3)])
+    running = {"claude_default_for_new_work": "personal", "chatgpt_active": "personal"}
+    loop.perform_login_switches(record, tmp_path / "look.json", pr, running, loop.initial_state(),
+                                [], {}, fresh, set())
+    assert record["login_comparisons"][pool]["target"] == "work"
+    assert record["actions"][0]["target"] == "work"
+    assert "period-0 plan" in record["actions"][0]["why"]
+    assert f"{pool}:work" in record["actions"][0]["why"]
+
+
+@pytest.mark.parametrize("hours", [(2, 8), (5, 5)])
+def test_overflow_claude_most_new_work_then_earliest_reset(fixture, tmp_path, hours):
+    pr, record, fresh = plan_login_record(fixture, "claude", list(zip(("personal", "work"), hours)))
+    loop.perform_login_switches(record, tmp_path / "look.json", pr,
+                                {"claude_default_for_new_work": "third"}, loop.initial_state(),
+                                [], {}, fresh, set())
+    assert record["login_comparisons"]["claude"]["target"] == "work"
+    assert record["login_comparisons"]["claude"]["planned_seat_hours"] == {
+        "personal": hours[0], "work": hours[1]}
+    assert "most new Claude work" in record["actions"][0]["why"]
+    if hours[0] == hours[1]:
+        assert "earliest reset" in record["actions"][0]["why"]
+
+
+def test_overflow_no_fresh_work_never_invents_a_pool_target(fixture, tmp_path):
+    pr, record, _ = plan_login_record(fixture, "claude", [])
+    loop.perform_login_switches(record, tmp_path / "look.json", pr,
+                                {"claude_default_for_new_work": "personal"}, loop.initial_state(),
+                                [], {}, {}, set())
+    assert not record["actions"]
+    assert record["login_comparisons"]["claude"]["target"] is None
+    assert "no fresh period-0" in " ".join(record["allocation"]["notes"])

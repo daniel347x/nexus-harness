@@ -2401,10 +2401,10 @@ def pool_login_room(problem, room, account, *, seat=None, new_work=None):
 #   id=oc-allocator-loop@pool_login_targets,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Chooses the earliest login with mean room to its aim after complete standing work; optional canonical scope cannot let one model's allowance move unrelated work.,
+#   comment=Reads earliest aim-room targets and complete standing facts for explanations only; the new-work selector follows the decider rather than this reference reading.,
 # ]
 def pool_login_targets(problem, *, seat=None):
-    """Select new work by the common aim-room reading; ChatGPT edges remain outside."""
+    """Read reference aim-room targets; these never override the period-zero plan."""
     room = FillRoom(problem)
     states = {account: pool_login_room(problem, room, account, seat=seat) for account in sorted({
         w["account"] for w in problem["windows"] if w["pool"] in {"claude", "chatgpt"}})}
@@ -2425,11 +2425,24 @@ def login_reset(reset):
 #   id=oc-allocator-loop@login_pool_reason,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains the actual aim-room comparison and both labelled local reset times or the refusing window; never substitutes a projection or assumes a later login resets first.,
+#   comment=Explains the plan-selected login and its new-work hours with labelled resets; keeps aim-room readings as reference facts rather than a selector or expiry wall.,
 # ]
-def login_pool_reason(pool, selected, target, states):
-    """Explain the common mean-room target with its actual local reset comparison."""
+def login_pool_reason(pool, selected, target, states, *, planned_work=None, decider=None):
+    """Explain a plan choice, or the reference mean-room comparison when read alone."""
     chosen = states[f"{pool}:{target}"]
+    if planned_work is not None:
+        work = planned_work[target]
+        why = f"the {decider or 'decider'} period-0 plan selects {pool}:{target} for {work:.6g} new seat-hours"
+        if pool == "claude":
+            why += "; it carries the most new Claude work, ties by earliest reset"
+        why += f"; {target} resets at {login_reset(chosen['reset'])}"
+        current = states.get(f"{pool}:{selected}")
+        if selected != target and current:
+            why += f"; {selected} resets at {login_reset(current['reset'])}"
+            if not current["available"]:
+                why += f"; {current['reason']}"
+        why += f"; reference pool reading: {chosen['reason']} (the plan, not this reading, selects the login)"
+        return why
     target_words = (f"{target} has pool room to its {chosen.get('aim', .95):.0%} line after mean standing work"
                     f" and resets at {login_reset(chosen['reset'])}")
     current = states.get(f"{pool}:{selected}")
@@ -2790,10 +2803,10 @@ def perform_overhead_notices(record, path, problem, history, last):
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Acts once per common aim-room decision with complete standing facts and explicit unknowns; keeps ChatGPT edges and journals the same shared Manager recommendation with local human times.,
+#   comment=Follows fresh period-zero account choices and the largest Claude new-work share; keeps reference pool readings separate and preserves ChatGPT edges journals and deduplicated Manager notices.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
-    """Program login choices are advice only; deduplication is the latest pool decision.
+    """Fresh plan choices select new work; deduplication is the latest pool decision.
 
     Each recurrence has its own instance id, so a prior week's notice cannot
     suppress this week's move. The same live decision is still never retried.
@@ -2819,7 +2832,41 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                     not in {"switched", "already selected"}):
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history)
-    choices, pool_states = pool_login_targets(problem)
+    _reference_targets, pool_states = pool_login_targets(problem)
+    work = {"claude": {}, "chatgpt": {}}
+    programs = {p["key"]: p for p in problem["programs"]}
+    forecasts = allocation.get("solver", {}).get("forecasts", {})
+    for row in allocation["programs"]:
+        if (row.get("preview_only") or row.get("lines", 0) <= 0 or
+                row["state"] not in {"running", "starting"}):
+            continue
+        fresh = fresh_logins.get(row["key"], {})
+        first = next(iter(forecasts.get(row["key"], [])), None)
+        for pool, label in fresh.items():
+            if pool not in work or row.get("logins", {}).get(pool) != label:
+                continue
+            account = f"{pool}:{label}"
+            if first is not None:
+                hours = sum(value for cells in first.get("seat_hours", {}).values()
+                            for route, value in cells.items() if route.rsplit("|", 1)[-1] == account)
+            else:
+                p = programs.get(row["key"])
+                hours = 0
+                if p:
+                    duration = (problem["periods"][0]["end"] - now) / 3600
+                    for ladder, chosen, block, roles in allocation_groups(p, row):
+                        for seat in chosen if isinstance(chosen, list) else [chosen]:
+                            if any(route["account"] == account for route in
+                                   routes_for(p, ladder, problem["windows"], block)
+                                   if route["seat"] == seat.get("seat")):
+                                hours += duration * work_factor(p, row, ladder, seat, roles)
+            if hours > 0:
+                work[pool][label] = work[pool].get(label, 0) + hours
+    choices = {}
+    for pool, amounts in work.items():
+        if amounts:
+            choices[pool] = min(amounts, key=lambda label: (
+                -amounts[label], login_expiry(problem["windows"], f"{pool}:{label}"), label))
     unknown = {key: names for value in pool_states.values()
                for key, names in value.get("unknown_standing", {}).items()}
     for key, names in sorted(unknown.items()):
@@ -2830,6 +2877,7 @@ def perform_login_switches(record, path, problem, running, state, history, last,
     for pool, field in (("claude", "claude_default_for_new_work"), ("chatgpt", "chatgpt_active")):
         previous = latest.get(pool)
         comparison = {"selected": running.get(field), "target": choices.get(pool),
+                       "planned_seat_hours": copy.deepcopy(work[pool]),
                        "decision": "switch" if acting else "recommendation",
                        "latest_action": previous["id"] if previous else None,
                        "accounts": {account: {**copy.deepcopy(value),
@@ -2838,17 +2886,16 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                                     if account.startswith(pool + ":")}}
         record.setdefault("login_comparisons", {})[pool] = comparison
         if pool not in choices:
-            reasons = "; ".join(row["reason"] for account, row in pool_states.items()
-                                if account.startswith(pool + ":"))
             subject = "New Claude work" if pool == "claude" else "ChatGPT"
             allocation["notes"].append(
-                f"{subject} has no login with pool room this look: {reasons or 'no pool windows were readable'}; no switch decided")
+                f"{subject} has no fresh period-0 work selected by the decider; no switch decided")
             continue
         selected, target = running.get(field), choices[pool]
         if selected is None:
             allocation["notes"].append(f"{pool}: selected login is unreadable; no switch decided and nothing paused")
             continue
-        why = login_pool_reason(pool, selected, target, pool_states)
+        why = login_pool_reason(pool, selected, target, pool_states,
+                                planned_work=work[pool], decider=allocation.get("decider"))
         if selected == target:
             subject = "New Claude work" if pool == "claude" else "ChatGPT"
             allocation["notes"].append(f"{subject} stays on {selected}: {why}.")
@@ -3000,8 +3047,8 @@ def decide(problem, last, *, fresh_logins=None):
         answer = module.solve(problem, time_limit=problem["language"]["defaults"]["solve_seconds"])
     if answer.get("schema") == "seat-allocation/2":
         for row in answer["programs"]:
-            p = next(p for p in problem["programs"] if p["key"] == row["key"])
-            if (row["state"] == "waiting" and not row.get("lines") and
+            p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
+            if (p is not None and row["state"] == "waiting" and not row.get("lines") and
                     p.get("rule", {}).get("closed_routes") and p["state"] in {"running", "paused"}):
                 wait = allocation_wait(p, problem["windows"], problem["now"])
                 solved_until = (row.get("wait") or {}).get("until")

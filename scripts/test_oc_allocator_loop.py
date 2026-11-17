@@ -2191,11 +2191,21 @@ def pool_login_fixture(fixture):
     return pr, data
 
 
+def planned_login_allocation(fresh, mode):
+    """Supply a positive period-zero plan, not unacted pool-selection advice."""
+    return {"mode": mode, "decider": "solver", "notes": [], "needs_you": [],
+            "programs": [{"key": key, "state": "running", "lines": 1, "logins": logins}
+                         for key, logins in fresh.items()],
+            "solver": {"forecasts": {key: [{"seat_hours": {
+                "implementers": {f"seat|{pool}:{label}": .1 for pool, label in logins.items()}}}]
+                for key, logins in fresh.items()}}}
+
+
 def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", frozen=False):
     state = loop.initial_state()
     state.update(mode=mode, frozen=frozen, acting_on=["*"] if mode == "acting" else [])
-    record = {"look": pr["now"], "actions": [], "allocation": {
-        "mode": "frozen" if frozen else mode, "programs": [], "notes": [], "needs_you": []}}
+    record = {"look": pr["now"], "actions": [], "allocation":
+              planned_login_allocation(data["fresh_logins"], "frozen" if frozen else mode)}
     calls = []
     def invoke(args, text=""):
         calls.append((args, text))
@@ -2215,7 +2225,7 @@ def run_pool_login_decision(pr, data, tmp_path, monkeypatch, *, mode="dry_run", 
 
 
 @pytest.mark.parametrize("case", ["manager readings", "exact sidecar"])
-def test_pool_selector_keeps_third_despite_program_debt(fixture, tmp_path, monkeypatch, case):
+def test_plan_selector_follows_personal_despite_earlier_third_room(fixture, tmp_path, monkeypatch, case):
     pr, data = pool_login_fixture(fixture)
     if case == "manager readings":
         pr["now"] = 1794868500
@@ -2227,19 +2237,19 @@ def test_pool_selector_keeps_third_despite_program_debt(fixture, tmp_path, monke
             elif w["id"] == "claude:personal/weekly":
                 w["lands"] = [116, 116]
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
-    assert calls == []
+    assert len(calls) == 1
     notes = "\n".join(record["allocation"]["notes"])
-    assert "New Claude work stays on third" in notes
+    assert "new Claude work third → personal" in notes
     assert loop.login_reset(loop.epoch("2026-11-22T07:00:00Z")) in notes
     assert "ChatGPT stays on personal" in notes
     assert loop.login_reset(loop.epoch("2026-11-22T06:32:18Z")) in notes
-    assert "personal's room resets first" not in notes
+    assert "period-0 plan selects claude:personal" in notes
 
 
 @pytest.mark.parametrize("case", ["selected is empty", "earlier room exists"])
 @pytest.mark.parametrize("pool", ["claude", "chatgpt"])
 @pytest.mark.parametrize("mode", ["dry_run", "acting"])
-def test_pool_selector_switches_for_pool_facts_with_true_why(fixture, tmp_path, monkeypatch, case, pool, mode):
+def test_plan_selector_switches_to_decided_login_with_true_why(fixture, tmp_path, monkeypatch, case, pool, mode):
     pr, data = pool_login_fixture(fixture)
     pr["programs"] = []
     if pool == "claude":
@@ -2248,7 +2258,7 @@ def test_pool_selector_switches_for_pool_facts_with_true_why(fixture, tmp_path, 
         selected, target = ("personal", "work") if case == "selected is empty" else ("work", "personal")
     field = "claude_default_for_new_work" if pool == "claude" else "chatgpt_active"
     data["running"][field] = selected
-    data["fresh_logins"] = {"advice": {pool: selected}}
+    data["fresh_logins"] = {"planned work": {pool: target}}
     if case == "selected is empty":
         w = next(w for w in pr["windows"] if w["account"] == f"{pool}:{selected}" and loop.dated(w))
         w["used"], w["paced_room"] = 100, [0]
@@ -2264,22 +2274,22 @@ def test_pool_selector_switches_for_pool_facts_with_true_why(fixture, tmp_path, 
     assert "pool room" in notice["why"]
     assert "resets at " + loop.login_reset(next(
         w["resets_at"] for w in pr["windows"] if w["account"] == f"{pool}:{target}" and loop.dated(w))) in notice["why"]
-    assert ("hard cap" if case == "selected is empty" else "before") in notice["why"]
+    assert ("hard cap" if case == "selected is empty" else "period-0 plan") in notice["why"]
     assert notice["why"] in notice["text"]
 
 
-def test_pool_selector_does_not_require_program_login_advice(fixture, tmp_path, monkeypatch):
+def test_plan_selector_requires_fresh_program_work(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
     pr["programs"], data["fresh_logins"] = [], {}
     data["running"]["claude_default_for_new_work"] = "personal"
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
-    assert len(calls) == 1
-    assert record["actions"][0]["target"] == "third"
+    assert calls == [] and record["actions"] == []
+    assert record["login_comparisons"]["claude"]["target"] is None
 
 
 @pytest.mark.parametrize("constraint", ["aim room", "standing mean", "commitment", "in flight",
                                        "reserve", "watch", "another dated window"])
-def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, monkeypatch, constraint):
+def test_reference_pool_reading_retains_each_native_constraint(fixture, tmp_path, monkeypatch, constraint):
     pr, data = pool_login_fixture(fixture)
     data["fresh_logins"] = {"wrong advice": {"claude": "third"}}
     w = next(w for w in pr["windows"] if w["id"] == "claude:third/weekly")
@@ -2300,12 +2310,13 @@ def test_pool_selector_respects_each_native_pool_constraint(fixture, tmp_path, m
                               "reserve_per_day": 0, "in_flight_p90": 0, "committed_p90": 0})
     else:
         pr["windows"].append({**w, "id": "claude:third/monthly", "kind": "monthly", "used": 95})
-    record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
-    assert len(calls) == 1
-    assert record["actions"][0]["target"] == "personal"
-    reason = record["actions"][0]["why"]
+    targets, readings = loop.pool_login_targets(pr)
+    assert targets["claude"] == "personal"
+    assert not readings["claude:third"]["available"]
+    reason = readings["claude:third"]["reason"]
     assert ("window watch" if constraint == "watch" else
-            "hard cap" if constraint in {"commitment", "in flight", "reserve"} else "pool room to its 95% line") in reason
+            "hard cap" if constraint in {"commitment", "in flight", "reserve", "another dated window"} else
+            "pool room to its 95% line") in reason
 
 
 def ruling2_fixture(fixture, used=91, scope="model:Fable"):
@@ -2808,6 +2819,7 @@ def test_ruling5_all_dry_run_retains_its_shared_preview(fixture, tmp_path, monke
 
 def test_pool_selector_forecast_and_bucket_debt_do_not_move_fleet(fixture, tmp_path, monkeypatch):
     pr, data = pool_login_fixture(fixture)
+    data["fresh_logins"] = {"planned work": {"claude": "third", "chatgpt": "personal"}}
     for p in pr["programs"]:
         p["credit_hours"] = {w["id"]: -10000 for w in pr["windows"]}
     for w in pr["windows"]:
@@ -2822,12 +2834,14 @@ def test_pool_selector_no_room_changes_nothing(fixture, tmp_path, monkeypatch):
     for w in pr["windows"]:
         if loop.dated(w):
             w["used"] = .95 * w["limit"] - loop.reserve(w, pr["now"]) + .01
+    assert loop.pool_login_targets(pr)[0] == {}
+    data["fresh_logins"] = {}  # The decider has no work on any login.
     record, calls = run_pool_login_decision(pr, data, tmp_path, monkeypatch)
     assert calls == [] and record["actions"] == []
     login_notes = [line for line in record["allocation"]["notes"]
                    if line.startswith(("New Claude work", "ChatGPT"))]
     assert len(login_notes) == 2
-    assert all("no login with pool room" in line for line in login_notes)
+    assert all("no fresh period-0" in line for line in login_notes)
 
 
 @pytest.mark.parametrize("mode", ["dry_run", "acting"])
@@ -2861,10 +2875,10 @@ def test_login_moves_recur_over_two_weeks_and_an_inside_week_round_trip(fixture,
                 w["resets_at"] = pr["now"] + (order.index(w["account"].split(":")[1]) + 1) * 86400
                 w["paced_room"] = [loop.paced_room(w, pr["periods"][0]["end"], pr["now"], .95)]
             running = {"claude_default_for_new_work": selected, "chatgpt_active": None}
-            record = {"look": pr["now"], "actions": [], "allocation": {
-                "mode": mode, "notes": [], "needs_you": [], "programs": []}}
+            fresh = {"planned work": {"claude": target}}
+            record = {"look": pr["now"], "actions": [], "allocation": planned_login_allocation(fresh, mode)}
             path = tmp_path / "looks" / f"{index}-{repeat}.json"
-            loop.perform_login_switches(record, path, pr, running, state, history, {}, {}, set())
+            loop.perform_login_switches(record, path, pr, running, state, history, {}, fresh, set())
             flush_settled_notices(record, path, state, history)
             loop.atomic_json(path, record)
             history = loop.attempted_actions(tmp_path)
@@ -2902,11 +2916,11 @@ def test_login_move_can_return_after_a_no_switch_look(fixture, tmp_path, monkeyp
         order = [target] + [label for label in ("third", "personal", "work") if label != target]
         for w in pr["windows"]:
             w["resets_at"] = pr["now"] + (order.index(w["account"].split(":")[1]) + 1) * 86400
-        record = {"look": pr["now"], "actions": [], "allocation": {
-            "mode": mode, "notes": [], "needs_you": [], "programs": []}}
+        fresh = {"planned work": {"claude": target}}
+        record = {"look": pr["now"], "actions": [], "allocation": planned_login_allocation(fresh, mode)}
         loop.perform_login_switches(record, tmp_path / f"{index}.json", pr,
                                     {"claude_default_for_new_work": selected}, state,
-                                    history, last, {}, set())
+                                    history, last, fresh, set())
         flush_settled_notices(record, tmp_path / f"{index}.json", state, history)
         history += [a for a in record["actions"] if a.get("attempted")]
         last = record
@@ -3200,7 +3214,7 @@ def test_login_retained_allocation_is_not_fresh_work(fixture, tmp_path):
     record, _, cockpit = run_fixture(fixture, tmp_path, state=state)
     assert record["allocation"]["programs"][0]["logins"]["claude"] == "personal"
     assert record["fresh_logins"] == {}
-    assert "New Claude work stays on third" in cockpit
+    assert "New Claude work has no fresh period-0" in cockpit
     assert record["actions"] == []
 
 
