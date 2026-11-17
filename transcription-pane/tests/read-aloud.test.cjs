@@ -2311,10 +2311,10 @@ test('U59 C9: structured local calendar, unknown dates and long optional labels 
     let view = rig.api.open({ ...spec, doc: rig.page.doc }); await until(() => view.player?.playing);
     assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, 0, 'unknown raw time never parses the caption');
     const facts = { time: null, conversation: 'Conversation '.repeat(90), document: 'Document '.repeat(90), modifiedAt: NATIVE.time,
-      section: { position: 2, count: 9, title: 'Section label '.repeat(90) }, transition: 'wrapped', more: 13 };
+      section: { position: 2, count: 9, title: 'Section label '.repeat(90) }, transition: 'wrapped', below: 13 };
     view = rig.api.open({ ...spec, playlist: { kind: 'items', state: () => null, leadIn: () => facts }, doc: rig.page.doc }); await until(() => view.player?.playing);
     const cue = rig.requests.find(r => r.path === '/api/read-aloud/cue').body.text;
-    assert.ok(cue.length > 0 && cue.length <= 240); assert.match(cue, /Back to the oldest unread/); assert.match(cue, /Section 2 of 9/); assert.match(cue, /13 more unread replies/);
+    assert.ok(cue.length > 0 && cue.length <= 240); assert.match(cue, /Back to the oldest unread/); assert.match(cue, /Section 2 of 9/); assert.match(cue, /13 more unread below\./);
     assert.match(cue, /Last changed/); assert.doesNotMatch(cue, /No known native time|Yesterday at 9/);
   } finally { rig.close(); }
 });
@@ -2403,7 +2403,7 @@ test('U59 C2/C4: the actual one-ahead handover reuses one first-section plan wit
   rig.save(current);
   const foundation = rig.context.opcReadAloudDoc; let plans = 0;
   rig.context.opcReadAloudDoc = { ...foundation, prepare(input) { plans++; return foundation.prepare(input); } };
-  const facts = { time: future.time, conversation: 'Captured conversation', document: null, modifiedAt: null, section: null, transition: 'wrapped', more: 4 };
+  const facts = { time: future.time, conversation: 'Captured conversation', document: null, modifiedAt: null, section: null, transition: 'wrapped', below: 4 };
   let obtains = 0;
   const playlist = { kind: 'rounds', state: () => ({ position: null, count: null, previous: false, next: true, more: 4, upcoming: rig.api.itemKey(future),
     labels: { previous: null, next: 'Next unread', markNext: 'Read & next' } }), prepare: () => { obtains++; return future; },
@@ -2420,7 +2420,7 @@ test('U59 C2/C4: the actual one-ahead handover reuses one first-section plan wit
     assert.equal(opened.spec.native.key.message, future.message); assert.equal(opened.spec.part, 'text');
     assert.equal(opened.spec.native.key.part, future.part); assert.equal(opened.audio, view.audio);
     const cue = rig.requests.filter(r => r.path === '/api/read-aloud/cue').at(-1).body.text;
-    assert.match(cue, /Back to the oldest unread/); assert.match(cue, /Section 1 of/); assert.match(cue, /4 more unread replies/);
+    assert.match(cue, /Back to the oldest unread/); assert.match(cue, /Section 1 of/); assert.match(cue, /Four more unread below\./);
     assert.equal(rig.page.audios.length, 1);
   } finally { rig.close(); }
 });
@@ -2440,19 +2440,55 @@ test('U59 C4 baseline mechanism: an oversized native rewrite saves a bounded sec
 test('U59 C3/C9: legacy lead-in count belongs to the returned reading and its winning adapter, not the previous reply', async () => {
   const rig = documentRig(), spec = { ...NATIVE, text: 'Current source.' };
   rig.save(spec);
-  const legacy = { state: () => ({ next: true, upcoming: 'future', more: 9 }), go() {} };
+  const legacy = { state: () => ({ next: true, upcoming: 'future', more: 9, below: 5 }), go() {} };
   const view = rig.api.open({ ...spec, next: legacy, doc: rig.page.doc });
   try {
     await until(() => view.player?.playing);
     let nextCalls = 0;
-    const next = { ...NATIVE, message: 'future', text: 'Future source.', next: { state() { nextCalls++; return { more: 2 }; } } };
-    assert.equal(view.playlist.leadIn(next).more, 2);
+    const next = { ...NATIVE, message: 'future', text: 'Future source.', next: { state() { nextCalls++; return { more: 2, below: 1 }; } } };
+    assert.equal(view.playlist.leadIn(next).below, 1);
     assert.equal(view.playlist.leadIn(next).time, NATIVE.time);
     const calls = nextCalls;
-    assert.equal(view.playlist.leadIn({ ...next, playlist: { state: () => ({ more: 3 }) } }).more, 3);
+    assert.equal(view.playlist.leadIn({ ...next, playlist: { state: () => ({ more: 3, below: 0 }) } }).below, 0);
     assert.equal(nextCalls, calls, 'playlist wins; the legacy state is not also read');
-    assert.equal(view.playlist.leadIn({ ...next, next: null }).more, null, 'unsupported future counts stay unknown');
-    assert.equal(view.playlist.leadIn(view.spec).more, 9, 'the initial reading still uses its own count');
+    assert.equal(view.playlist.leadIn({ ...next, next: null }).below, null, 'unsupported future counts stay unknown');
+    assert.equal(view.playlist.leadIn({ ...next, next: { state: () => ({ more: 7 }) } }).below, null, 'the button\'s every-other-unread count is never the lead-in\'s');
+    assert.equal(view.playlist.leadIn(view.spec).below, 5, 'the initial reading still uses its own count');
+    assert.equal(rig.page.body.querySelector('.ra-next-unread').textContent, 'Next unread · 9 more', 'the button label keeps its own count');
+  } finally { rig.close(); }
+});
+
+for (const [below, expected] of [[0, null], [null, null], [1, 'One more unread below.'], [2, 'Two more unread below.'], [12, 'Twelve more unread below.'], [13, '13 more unread below.']])
+  test('Lead-in: the unread below the reading only, ' + below + ' → ' + (expected || 'no count sentence'), async () => {
+    const rig = documentRig({ failCue: true, saved: { pane_read_aloud_lead_ins_v1: 'on' } }), spec = { ...NATIVE, text: 'Source.' };
+    rig.save(spec);
+    const facts = { time: NATIVE.time, conversation: null, document: null, modifiedAt: null, section: null, transition: 'start', below, more: 9 };
+    const view = rig.api.open({ ...spec, playlist: { kind: 'items', state: () => null, leadIn: () => facts }, doc: rig.page.doc });
+    try {
+      await until(() => view.player?.playing);
+      const cue = rig.requests.find(r => r.path === '/api/read-aloud/cue').body.text;
+      assert.match(cue, / at /, 'the date still leads');
+      assert.doesNotMatch(cue, /replies|9 more/, 'never the count of every other unread reply');
+      if (expected) assert.ok(cue.endsWith('. ' + expected), cue); else assert.doesNotMatch(cue, /unread/);
+    } finally { rig.close(); }
+  });
+
+for (const which of ['first lead-in', 'Auto-play countdown cue']) test('Lead-in: the ' + which + ' plays at the current playback speed, as the reading does', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_lead_ins_v1: 'on', pane_read_aloud_rate_v1: '1.75', pane_read_aloud_autoplay_v1: which === 'first lead-in' ? 'off' : 'on' } });
+  const spec = { ...NATIVE, text: 'Source.' };
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc, next: { state: () => ({ next: true, upcoming: null, more: 1, below: 1 }), go() { return null; } } });
+  try {
+    const audio = view.audio;
+    await until(() => rig.urls.get(audio.src)?.role === 'cue');
+    if (which !== 'first lead-in') {
+      endPageAudio(audio); // the opening lead-in ends; the reading plays
+      await until(() => rig.urls.get(audio.src)?.role === 'reading' && view.player?.playing);
+      audio.defaultPlaybackRate = audio.playbackRate = 1; // whatever the element held before (a new src resets it on Safari)
+      endPageAudio(audio); await until(() => String(rig.urls.get(audio.src)?.request?.id || '').includes('read-aloud-cue'));
+    }
+    assert.equal(view.rate, 1.75);
+    assert.equal(audio.playbackRate, 1.75); assert.equal(audio.defaultPlaybackRate, 1.75);
   } finally { rig.close(); }
 });
 

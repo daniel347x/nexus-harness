@@ -526,6 +526,16 @@
     const before = at > 0 ? list.slice(0, at).find(unread) : null;
     return before ? {entry: before, wrapped: true} : null;
   }
+  // @beacon[
+  //   id=opc-pane@unreadBelow,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Read Aloud's spoken lead-in count (both pages): how many unread finished rounds come after round id in the one rounds ledger's conversation order, by the Rounds pill's own definitions (entry.read === false; the round under way is never in the list). Never the ones above it, and not the screen's ↑/↓ split. Null when the ledger does not hold round id.,
+  // ]
+  function unreadBelow(rounds, id) {
+    const list = rounds?.rounds || [], at = list.findIndex(entry => entry.id === id);
+    return at < 0 ? null : list.slice(at + 1).filter(entry => entry.read === false).length;
+  }
   // A message as its preview shows it: a line for each of its lines, blank lines, code fences and rules dropped, Markdown's
   // heading and quote marks, bold, code ticks and link targets left out, a list bullet as •.
   const RULE = /^[\s|:-]*-{3,}[\s|:-]*$|^\s*(?:[*_]\s*){3,}$/;
@@ -771,5 +781,5 @@
     return placeRounds(list, list.querySelector('[data-state="first"]') ? 'first' : at);
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, undoToast, firstLine,
-    readReplies, roundOf, nextUnread, PULSE_MS, UNDO_MS});
+    readReplies, roundOf, nextUnread, unreadBelow, PULSE_MS, UNDO_MS});
 })();

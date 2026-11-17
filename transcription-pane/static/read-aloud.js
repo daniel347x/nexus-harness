@@ -223,7 +223,7 @@
   //   id=opc-pane@readAloudPlaylist,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The sole optional playlist normalization: explicit rounds/sections/items wins; legacy next qualifies its upcoming text reply with captured native scope and maps mark to markCurrent. Lead-in time/count come from the returned reading and its winning owner, never the previous reply's count or a parsed notice. State stays synchronous and null inactive; no page round decisions move here.,
+  //   comment=The sole optional playlist normalization: explicit rounds/sections/items wins; legacy next qualifies its upcoming text reply with captured native scope and maps mark to markCurrent. Lead-in time and unread-below count (the owner state's below, never its more) come from the returned reading and its winning owner, never the previous reply's count or a parsed notice. State stays synchronous and null inactive; no page round decisions move here.,
   // ]
   function playlistFor(spec) {
     if (spec.playlist) return spec.playlist;
@@ -242,16 +242,18 @@
       go: ({ direction, mark, open }) => direction === 'next' ? legacy.go({ markCurrent: mark, open }) : null,
       leadIn(next) {
         const same = keyString(next) === keyString(spec) && next.text === spec.text;
-        let more = null;
+        let below = null;
         try {
           const owner = next.playlist || next.next || (same ? legacy : null);
-          more = owner?.state?.()?.more ?? null;
+          below = owner?.state?.()?.below ?? null;
         } catch (_) {}
         return { time: rawTime(next.time), conversation: null, document: null, modifiedAt: null, section: null,
-          transition: same ? 'start' : rawTime(next.time) !== null && spec.time !== null && next.time < spec.time ? 'wrapped' : 'next', more };
+          transition: same ? 'start' : rawTime(next.time) !== null && spec.time !== null && next.time < spec.time ? 'wrapped' : 'next', below };
       } };
   }
   function playlistState(adapter) { try { return adapter?.state?.() || null; } catch (_) { return null; } }
+  // The lead-in's unread-below count as it is spoken at the start of a sentence ("Two more unread below."); past twelve, digits.
+  const COUNT_WORDS = [null, 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve'];
   function leadInsOn() { return setting(LEAD_KEY, 'on') !== 'off'; }
   function localDate(seconds, now = new Date()) {
     if (rawTime(seconds) === null) return '';
@@ -267,7 +269,7 @@
   //   id=opc-pane@readAloudLeadIn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Composes only structured native/playlist metadata into a nonempty optional cue: browser-local calendar/time and known document/section/count facts, with optional labels shortened to the existing 240-character route budget. Unknown dates stay unknown; body and saved heading speech never enter this text.,
+  //   comment=Composes only structured native/playlist metadata into a nonempty optional cue: browser-local calendar/time and known document/section facts, then the unread replies below this one only ("Two more unread below."; none or unknown: no sentence, never the ones above), with optional labels shortened to the existing 240-character route budget. Unknown dates stay unknown; body and saved heading speech never enter this text. The player speaks it at the current playback speed (playCue).,
   // ]
   function leadInText(facts) {
     if (!facts) return '';
@@ -278,7 +280,7 @@
     if (time) bits.push(time + '.');
     if (modified) bits.push('Last changed ' + modified + '.');
     if (facts.section) bits.push('Section ' + facts.section.position + ' of ' + facts.section.count + '.');
-    if (typeof facts.more === 'number') bits.push(facts.more + ' more unread replies.');
+    if (Number.isSafeInteger(facts.below) && facts.below > 0) bits.push((COUNT_WORDS[facts.below] || String(facts.below)) + ' more unread below.');
     for (const label of [facts.conversation, facts.document, facts.section?.title]) if (typeof label === 'string' && label.trim()) optional.push(label.trim().replace(/\s+/g, ' '));
     let text = bits.join(' ');
     for (let i = 0; i < optional.length; i++) {
@@ -828,7 +830,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice; default-on origin-local spoken lead-ins, independent of local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice; default-on origin-local spoken lead-ins, spoken at the current playback speed; the switch is separate from the local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -871,7 +873,7 @@
       label('Listening prompt'), line(promptReset),
       element(doc, 'p', 'New readings use section headings. A saved prompt override can keep the older plain-text rewrite; restoring these defaults affects this browser only, not Refine or saved audio.', 'ra-set-hint'),
       label('Playback in this browser'), line(leadToggle),
-      element(doc, 'p', 'Spoken lead-ins default on. This does not change speed, Auto-play next, read marks or shared rewrite/voice settings.', 'ra-set-hint'),
+      element(doc, 'p', 'Spoken lead-ins (the date, and how many unread replies are below) default on and play at the current speed. This switch does not change speed, Auto-play next, read marks or shared rewrite/voice settings.', 'ra-set-hint'),
       status);
     let view = null, busy = false;
     const say = (text, kind = '') => { status.textContent = text; status.dataset.kind = kind; };
@@ -1195,7 +1197,7 @@
     //   id=opc-pane@readAloudAdmit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. Ordered internal sections retain captured native context and distinct outer-round commands; indivisible exceptions never readmit.,
+    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]
     async function admit(target, generation) {
       setState('Preparing document Contents…');
@@ -1224,7 +1226,9 @@
         leadIn(next) { const section = plan.sections[next[SECTION].index], continuing = sectionStates.some(Boolean); return { time: spec.native?.time ?? null, conversation: incomingFacts?.conversation ?? null,
           document: spec.document ? spec.title || null : null, modifiedAt: spec.document?.modifiedAt ?? null,
           section: { position: section.index + 1, count: plan.sections.length, title: section.title },
-          transition: continuing ? 'next' : incomingFacts?.transition || 'start', more: continuing ? null : incomingFacts?.more ?? null }; } };
+          // The first section says the reading's unread-below count: the navigation's facts, else (opened directly) its own round's.
+          transition: continuing ? 'next' : incomingFacts?.transition || 'start', below: continuing ? null : (incomingFacts || ownFacts())?.below ?? null }; } };
+      function ownFacts() { try { return outer?.leadIn?.(spec) || null; } catch (_) { return null; } }
       paintContents(); paintNext(); view.paint();
       plan.titled.then(() => { if (!view.closed && view.plan === plan) paintContents(); }, () => {});
       if (target.document) {
@@ -1246,7 +1250,7 @@
         const facts = view.playlist?.leadIn?.(target);
         if (facts) return facts;
       } catch (_) {}
-      return { time: target.native?.time ?? target.time, conversation: null, document: null, modifiedAt: null, section: null, transition: 'start', more: null };
+      return { time: target.native?.time ?? target.time, conversation: null, document: null, modifiedAt: null, section: null, transition: 'start', below: null };
     }
     async function start({ regenerate = false, noContext = false, target = reading } = {}) {
       commandIntent++; dropAhead(); stopCountdown();
@@ -1435,6 +1439,7 @@
     function stopCountdown() { const had = !!countdown; view.interruptCue?.(); return had; }
     // The spoken cue plays in this player's own (unlocked) element, the finished reading's handlers set aside meanwhile so
     // its end is not taken for the reading's; Cancel, the countdown's end or playing again stops it and gives them back.
+    // Every cue (the lead-in, the Auto-play countdown cue) plays at the current playback speed, as the reading does.
     let cue = null, playbackIntent = 0, pendingSpeech = null;
     view.interruptCue = (navigation = true) => {
       playbackIntent++;
@@ -1449,7 +1454,11 @@
       return new Promise(resolve => {
         cue = { url, owned, resolve, ended: audio.onended, play: audio.onplay, pause: audio.onpause, error: audio.onerror };
         audio.onended = audio.onerror = () => stopCue(); audio.onplay = audio.onpause = null;
-        try { audio.src = url; const p = audio.play(); if (p && p.catch) p.catch(() => { if (cue?.url === url) stopCue(); }); } catch (_) { stopCue(); }
+        try {
+          audio.src = url;
+          audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
+          const p = audio.play(); if (p && p.catch) p.catch(() => { if (cue?.url === url) stopCue(); });
+        } catch (_) { stopCue(); }
       });
     }
     function stopCue() {

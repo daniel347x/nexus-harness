@@ -1881,7 +1881,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneReadAloudNext,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The player's ✓ Read & next and Next unread on the phone (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation (managerChat, D1) while the message read belongs to a finished round of the conversation still in Chat (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (phoneJumpRound; no read state changes). Never touches the draft, its focus or the keyboard shell.,
+  //   comment=The player's ✓ Read & next and Next unread on the phone (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation (managerChat, D1) while the message read belongs to a finished round of the conversation still in Chat (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, the unread replies after it alone (seen-latest.js unreadBelow) for the spoken lead-in, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (phoneJumpRound; no read state changes). Never touches the draft, its focus or the keyboard shell.,
   // ]
   function phoneReadAloudNext(chat, event) {
     const conversation=thinkingMemory(chat).conversation, uuid=event.uuid;
@@ -1903,10 +1903,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     };
     return {
       // more: the unread replies left besides this one, from the pill's own count (state.rounds.total), less this round while unread.
+      // below: the unread replies after this one only (seen-latest.js unreadBelow), the count the spoken lead-in says.
       // upcoming: the reply Next unread would play now (its uuid), the one the player prepares ahead.
       state() { const at=current(), found=at && opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable);
         return at ? {read:at.entry.read,next:!!found,upcoming:found ? found.entry.info.reply.uuid : null,
-          more:Math.max(0,(state.rounds?.total || 0)-(at.entry.read === false ? 1 : 0))} : null; },
+          more:Math.max(0,(state.rounds?.total || 0)-(at.entry.read === false ? 1 : 0)),below:opcSeenLatest.unreadBelow(state.rounds,at.entry.id)} : null; },
       // The reading Next unread would open now, without marking, opening or moving anything: pre-fetching's target.
       async prepare() { const at=current(), found=at && opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable); return found ? reading(at,found) : null; },
       async go({markCurrent=false,open}={}) {

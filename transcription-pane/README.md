@@ -3329,8 +3329,11 @@ and read by ElevenLabs in a pop-over player.
   ElevenLabs is called only on Test, ↻ Load voices and playback.
   **Spoken lead-ins** is separate and origin-local (`pane_read_aloud_lead_ins_v1`, `on`/`off`, default on even when
   storage is unavailable), alongside the existing local rate and default-off Auto-play opt-in. It speaks known raw
-  reading date/time, transition/count, document last-change/name and section n/N/title facts, never a date guessed from
-  a caption. Browser-local Today/Yesterday/weekday/older date/year wording omits unknown times. Switching speech off
+  reading date/time, transition, document last-change/name and section n/N/title facts, never a date guessed from
+  a caption, then how many unread replies are below this one ("Two more unread below.": `seen-latest.js`
+  `unreadBelow`, by the Rounds pill's definitions; none below says no count, and the ones above are never counted; the
+  Next unread button keeps its own count). Every lead-in, and the Auto-play cue, plays at the player's current speed,
+  as the reading does. Browser-local Today/Yesterday/weekday/older date/year wording omits unknown times. Switching speech off
   stops cue speech, not the visual countdown, rate or mark opt-in. Cue and first-part preparation run concurrently,
   but actual sources/handlers sequence on the one unlocked element under latest playback intent; taps, pause, restart,
   close, Regenerate and switches cannot be taken over by an old cue. Optional cue failure falls through to the usable
