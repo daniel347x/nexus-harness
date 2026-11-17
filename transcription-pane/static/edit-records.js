@@ -4,11 +4,10 @@
  * including when no durable version has ever held them. Replacing that memory tuple keeps those words until a
  * verified recovery owner has them. Moving them into unverified current text, in this record or another, is not that transfer.
  * Total write failure is still not a promise that a reload can recover them.
- * A non-consuming copy remembers the exact source witness and the older same-owner witnesses present then.
- * Explicit settlement may remove only that captured witness after the adopter's durable tuple with the recovered
- * base is verified, and then leaves a text-equals-base evidence revision of that edit id under the settling tab.
- * That key is not the source tab's next revision, so a source publication during the finish cannot be overwritten
- * and cannot overwrite the marker. Opening never settles. The older keys stay; they are not rewritten or rediscovered later.
+ * A copy, restore or switch records on that edit's own tuple every version it took over: the version copied or
+ * adopted, the window edit that adoption displaced, and the sets those versions already carried. A deliberate finish
+ * ends exactly that set and nothing outside it. Ending evidence is written before removal, under the settling tab,
+ * never as another tab's next key. Opening never settles. Absent the field, a record settles as before.
  * The editor owns UI/jobs; this module alone owns persisted note edits and their memory-only counterparts. */
 (function (root) {
   'use strict';
@@ -26,10 +25,27 @@
   }
 
   // @beacon[
+  //   id=opc-pane@automaticCandidates,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Automatic current-draft rule shared by Edit Note and the owner tests: newest revision per id and owner, except an unresolved revision shadowed by a higher text-equals-base revision of that same id. It does not search by note key, text, age or liveness, and it does not remove anything.,
+  // ]
+  function automaticCandidates(entries) {
+    if (!Array.isArray(entries)) return [];
+    return entries.filter(entry => {
+      const record = entry && entry.record;
+      if (!record) return false;
+      const newerSame = entries.some(other => other && other.record && other.record.id === record.id && other.record.owner === record.owner && other.record.rev > record.rev);
+      const shadowed = record.text !== record.base && entries.some(other =>
+        other && other.record && other.record.id === record.id && other.record.text === other.record.base && other.record.rev > record.rev);
+      return !newerSame && !shadowed;
+    });
+  }
+  // @beacon[
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A non-consuming copy keeps the exact source witness and the older same-owner witnesses captured then. Explicit settlement may remove only that captured witness after the adopter's durable tuple with the recovered base is verified, then writes one text-equals-base evidence revision of that edit id under the settling tab, never the source tab's next physical key, so protected history stays in Recovery and is not the next automatic current draft. A newer source revision keeps its own key and is left alone, including a publication that lands during that evidence write. Failed persistence or unreadable storage keeps the complete memory record and the source; a never-durable original or parked string is retained until a verified recovery owner holds those exact words, including when a later write succeeds. Equality with unverified current text, in this record or another, is not that transfer. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A copy, restore or switch stores that edit's take-over set on its own tuple: the version copied or adopted, the window edit that adoption displaced, and the sets those versions already carried. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, writing text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -74,8 +90,8 @@
         if (!groups.has(entry.record.id)) groups.set(entry.record.id, []);
         groups.get(entry.record.id).push(entry);
       }
-      // Only surviving newer tuples may own an earlier full original. In particular, a resolved entry removed in
-      // this very sweep cannot be used as evidence to remove the last original alongside it.
+      // Only a surviving newer protected field may release an earlier full original. Current text does not: the next
+      // finish can replace it. A resolved entry removed in this sweep cannot release the last original alongside it.
       for (const entries of groups.values()) {
         entries.sort((a, b) => b.record.rev - a.record.rev);
         const retained = new Set();
@@ -84,7 +100,9 @@
           const r = entry.record, protectedWords = [r.original, r.parked].filter(text => text != null);
           const eligible = !recoverable(r) || (newer && protectedWords.every(text => retained.has(text)));
           if (eligible && !referenced(entry) && remove(entry.witness)) { newer = true; continue; }
-          for (const text of words(r)) retained.add(text);
+          // Current text does not release an older original or parked word. Save or Cancel can replace that text,
+          // and a sole original would then be gone. Only a surviving protected field is a lasting holder.
+          for (const text of [r.original, r.parked]) if (text != null) retained.add(text);
           newer = true;
         }
       }
@@ -110,6 +128,8 @@
       do { id = String(random()); } while (live.has(id) || keys().some(key => key.startsWith(prefix + component(id) + '~')));
       const record = { id, owner, targetKind: fields.targetKind || 'note', key: String(fields.key ?? ''), base: fields.base ?? null,
         text: String(fields.text ?? fields.base ?? ''), original: fields.original ?? null, parked: fields.parked ?? null, rev: 0, at: now() };
+      const carried = takenOverList(fields);
+      if (carried.length) record.takenOver = carried;
       const state = { record, kept: false, witness: null };
       live.set(id, state);
       return state;
@@ -281,11 +301,84 @@
       });
       return !!witness && get(witness.key) === witness.value;
     }
-    // Automatic reopen copies a foreign recovery without consuming it, and remembers that exact source witness
-    // plus the older same-owner witnesses present at that moment. Explicit Restore adopts at once: complete copy
-    // first, then only that source version. A later explicit Save or Cancel may finish the remembered witness
-    // the same way, without searching by note key or text. A newer source-tab revision always has a different
-    // physical key and is never that witness.
+    // Absent, empty or damaged provenance is no set. Old records therefore settle exactly as before.
+    function takenOverList(record) {
+      if (!record || !Array.isArray(record.takenOver)) return [];
+      const out = [];
+      for (const item of record.takenOver) {
+        if (!item || typeof item.id !== 'string' || !item.id || typeof item.owner !== 'string' || !item.owner || !Number.isSafeInteger(item.rev)) continue;
+        const witness = item.witness && typeof item.witness.key === 'string' && typeof item.witness.value === 'string'
+          ? { key: item.witness.key, value: item.witness.value } : null;
+        const history = Array.isArray(item.history) ? item.history.filter(part => part && typeof part.key === 'string' && typeof part.value === 'string')
+          .map(part => ({ key: part.key, value: part.value })) : [];
+        out.push({
+          id: item.id, owner: item.owner, rev: item.rev, key: typeof item.key === 'string' ? item.key : '',
+          targetKind: kinds.has(item.targetKind) ? item.targetKind : 'note',
+          base: item.base ?? null, original: item.original ?? null, parked: item.parked ?? null, witness, history,
+        });
+      }
+      return out;
+    }
+    function describeVersion(entry) {
+      if (!entry || !valid(entry.record)) return null;
+      const witness = entry.witness && typeof entry.witness.key === 'string' && typeof entry.witness.value === 'string'
+        ? { key: entry.witness.key, value: entry.witness.value } : null;
+      return {
+        id: entry.record.id, owner: entry.record.owner, rev: entry.record.rev, key: entry.record.key,
+        targetKind: entry.record.targetKind, base: entry.record.base, original: entry.record.original,
+        parked: entry.record.parked ?? null, witness, history: witness ? capturedHistory(entry) : [],
+      };
+    }
+    // Captured now, from the versions in hand. Not a later search by note key, text, age or liveness.
+    function captureSet(entry, displaced) {
+      const set = [];
+      const seen = new Set();
+      const add = item => {
+        if (!item) return;
+        const mark = item.witness ? item.witness.key : item.id + '~' + item.owner + '~' + item.rev;
+        if (seen.has(mark)) return;
+        seen.add(mark);
+        set.push(item);
+      };
+      add(describeVersion(entry));
+      for (const item of takenOverList(entry && entry.record)) add(item);
+      const same = displaced && valid(displaced.record) && displaced.record.id === entry.record.id &&
+        displaced.record.owner === entry.record.owner && displaced.record.rev === entry.record.rev;
+      if (displaced && valid(displaced.record) && !same) {
+        add(describeVersion(displaced));
+        for (const item of takenOverList(displaced.record)) add(item);
+      }
+      return set;
+    }
+    function outsideNewer(version, setKeys) {
+      const newer = item => item && item.record && item.record.id === version.id && item.record.owner === version.owner &&
+        item.record.rev > version.rev && !(item.witness && setKeys.has(item.witness.key));
+      return stored().some(newer) || [...live.values()].some(state => newer({ record: state.record, witness: state.witness }));
+    }
+    function wordsHeld(version) {
+      const needed = [version.original, version.parked].filter(text => text != null);
+      return !needed.length || needed.every(text => heldElsewhere(text, version.id));
+    }
+    // A version we must not remove still has to stop being the automatic current. Evidence carries its protected words.
+    // The revision stays under this settling tab and above every in-set revision, and it does not pass an outsider.
+    function shadowVersion(version, set) {
+      if (!version) return true;
+      const ceiling = Math.max(version.rev, ...set.filter(item => item.id === version.id).map(item => item.rev));
+      const outsider = stored().find(item => item.record.id === version.id && item.record.rev > version.rev &&
+        !set.some(entry => entry.witness && entry.witness.key === item.witness.key));
+      if (outsider && outsider.record.rev <= ceiling) return true;
+      if (stored().some(item => item.record.id === version.id && item.record.text === item.record.base && item.record.rev > ceiling)) return true;
+      const base = typeof version.base === 'string' ? version.base : '';
+      const witness = writeSettledEvidence({
+        id: version.id, owner, targetKind: version.targetKind || 'note', key: version.key || '',
+        base, text: base, original: version.original, parked: version.parked ?? null,
+        rev: ceiling + 1, at: now(),
+      });
+      return !!witness && get(witness.key) === witness.value;
+    }
+    // Automatic reopen copies without consuming, and the new tuple names the version it took over plus that version's
+    // own set. Explicit Restore adopts at once: complete copy first, then only that source version, and keeps the
+    // displaced window edit in the set instead of forgetting it. A later finish ends that set without searching.
     function restore(source, options = {}) {
       if (options.settleCopied) return settleCopied(typeof source === 'string' ? source : source?.record?.id);
       const consume = options.consume !== false;
@@ -293,55 +386,56 @@
       if (!valid(entry?.record)) return null;
       const state = live.get(entry.record.id);
       if (state && state.record.owner === owner && state.record.rev === entry.record.rev) return outcome(state);
-      const result = begin(entry.record);
-      const created = result?.record ? live.get(result.record.id) : null;
-      if (created && entry.witness && created.record.id !== entry.record.id) {
-        created.copiedFrom = {
-          id: entry.record.id, owner: entry.record.owner, rev: entry.record.rev,
-          base: entry.record.base, original: entry.record.original, parked: entry.record.parked ?? null,
-          witness: { key: entry.witness.key, value: entry.witness.value },
-          history: capturedHistory(entry),
-        };
-      }
-      if (consume && result.outcome === 'kept' && entry.witness) {
-        remove(entry.witness);
-        if (created) created.copiedFrom = null;
-      }
+      const takenOver = captureSet(entry, options.displaced);
+      const result = begin({ ...entry.record, takenOver });
+      if (consume && result && result.outcome === 'kept' && entry.witness) remove(entry.witness);
       return result;
     }
-    // Finish the exact source captured when this record was copied. Not a foreign-version search: the witness
-    // was stored on this live state at copy time. Failure keeps that source and does not throw. Once that
-    // witness is gone, protected history captured with it is settled as evidence under this tab rather than left
-    // as the next automatic current draft. That evidence does not occupy the source tab's next key.
+    // End exactly the set stored on this edit. Evidence is written before any removal. Failure keeps every source
+    // and does not throw. A second finish does not rediscover a set: the field is cleared only after success.
     function settleCopied(id) {
       const state = live.get(id);
-      const copied = state?.copiedFrom;
-      if (!copied?.witness) return null;
-      const needed = [copied.original, copied.parked].filter(text => text != null);
-      const durableBase = (record, witness) => !!witness && get(witness.key) === witness.value && record?.base === copied.base;
+      const set = takenOverList(state && state.record);
+      if (!state || !set.length) return null;
+      const immediate = set[0];
+      const durableBase = (record, witness) => !!witness && get(witness.key) === witness.value && record && record.base === immediate.base;
       const adopterKept = durableBase(state.record, state.kept ? state.witness : null) || stored().some(entry =>
         entry.record.id === state.record.id && entry.record.owner === owner && durableBase(entry.record, entry.witness));
-      // Protected words must already sit on a verified record other than the source. The source itself is not that owner.
-      const protectedElsewhere = !needed.length || needed.every(text => {
-        for (const other of live.values()) {
-          if (other.record.id === copied.id) continue;
-          if (![other.record.text, other.record.original, other.record.parked].includes(text)) continue;
-          if (other.kept && other.witness && get(other.witness.key) === other.witness.value) return true;
+      if (!adopterKept || (state.witness && set.some(item => item.witness && item.witness.key === state.witness.key))) {
+        return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
+      }
+      if (immediate.witness) {
+        const current = get(immediate.witness.key);
+        if (current !== null && current !== immediate.witness.value) { delete state.record.takenOver; return outcome(state); }
+      }
+      const setKeys = new Set(set.filter(item => item.witness).map(item => item.witness.key));
+      const kept = { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
+      for (const version of set) {
+        if (!version.witness || outsideNewer(version, setKeys)) continue;
+        if (!settleProtectedHistory(version)) return kept;
+      }
+      for (const version of set) {
+        if (wordsHeld(version) || outsideNewer(version, setKeys)) continue;
+        if (!shadowVersion(version, set)) return kept;
+      }
+      for (const version of set) {
+        if (!version.witness) {
+          if (wordsHeld(version) && version.owner === owner && version.id !== state.record.id) {
+            const liveState = live.get(version.id);
+            if (liveState && liveState.record.rev === version.rev) live.delete(version.id);
+          }
+          continue;
         }
-        return stored().some(entry => entry.record.id !== copied.id && words(entry.record).includes(text));
-      });
-      if (!adopterKept || !protectedElsewhere || (state.witness && copied.witness.key === state.witness.key)) {
-        return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
+        if (!wordsHeld(version)) continue;
+        const current = get(version.witness.key);
+        if (current !== null && current !== version.witness.value) continue;
+        if (current !== null && !remove(version.witness)) return kept;
+        if (version.owner === owner && version.id !== state.record.id) {
+          const liveState = live.get(version.id);
+          if (liveState && liveState.record.rev === version.rev) live.delete(version.id);
+        }
       }
-      const current = get(copied.witness.key);
-      if (current !== null && current !== copied.witness.value) { state.copiedFrom = null; return outcome(state); }
-      if (current !== null && !remove(copied.witness)) {
-        return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
-      }
-      if (!settleProtectedHistory(copied)) {
-        return { outcome: 'memoryOnly', record: copy(state.record), witness: copy(state.witness), sourceKept: true };
-      }
-      state.copiedFrom = null;
+      delete state.record.takenOver;
       return outcome(state);
     }
     // Explicit settlement/discard removes only the captured version. A unique full original or parked result cannot
@@ -363,9 +457,9 @@
       retire();
       return removed;
     }
-    return Object.freeze({ begin, read, transition, restore, clear });
+    return Object.freeze({ begin, read, transition, restore, clear, automaticCandidates });
   }
-  const api = Object.freeze({ create });
+  const api = Object.freeze({ create, automaticCandidates });
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.opcEditRecords = api;
 })(globalThis);

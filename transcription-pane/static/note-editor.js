@@ -86,7 +86,7 @@
   //   id=opc-pane@settleNoteEdit,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save or Cancel may also finish the exact source version copied into that edit, after its durable tuple with the recovered base is verified, and leaves protected older source history as Recovery rather than the next automatic draft; failure keeps the source and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so later input, Save and close/reopen keep working. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
+  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save, Cancel, Delete and Send all end that edit's take-over set through the owner, after its durable tuple with the recovered base is verified, and leave protected words in Recovery rather than as the next automatic draft; failure keeps the set and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so later input, Save and close/reopen keep working. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
   // ]
   function settleEdit(open, captured = open.edit, settled = open.noteText) {
     // Explicit Save/Cancel only. Opening, Escape and close do not call this. Failure keeps the copied source.
@@ -156,7 +156,7 @@
         button.disabled = !!open.run || !!open.writing || !!open.picker || open.saving;
         button.addEventListener('click', () => {
           writeDraft(open);
-          const restored = edits().restore(entry, { consume: true });
+          const restored = edits().restore(entry, { consume: true, displaced: open.edit });
           open.edit = restored; open.saved = restored.record.base;
           if (action) open.edit = edits().transition(restored.record.id, { text, original: restored.record.text });
           open.box.value = open.edit.record.text;
@@ -881,7 +881,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one desktop/phone Edit Note window with unchanged caller/context gestures message view length and Delete confirmation. Prefix discovery restores words with their own base; automatic opening non-consumingly copies foreign recovery while explicit Restore can adopt a verified exact version. Only the newest unresolved revision of an edit is automatic current text. A higher-revision text-equals-base record of that edit id, including protected source history finished under the settling tab, shadows older unresolved history so it stays in Recovery and is not offered as the current draft; it does not hide a newer source revision. Durable Undo parked results and all recovery versions use the existing recovery surface without an opening gate. Save/Cancel settle their edit and may finish the exact copied source version; Escape and close keep an unresolved source. Failed local settlement stays memory-only and does not refuse Save. Existing background run refusal and listener retirement remain.,
+  //   comment=Opens the one desktop/phone Edit Note window with unchanged caller/context gestures message view length and Delete confirmation. Prefix discovery restores words with their own base; automatic opening non-consumingly copies foreign recovery while explicit Restore can adopt a verified exact version. Automatic current text is the owner's selection rule: newest unresolved revision per edit, with a higher text-equals-base revision of that id shadowing older history so it stays in Recovery. That marker does not hide a newer source revision. Durable Undo parked results and all recovery versions use the existing recovery surface without an opening gate. Save, Cancel, Delete and Send end the edit's take-over set; Escape and close keep an unresolved source. Failed local settlement stays memory-only and does not refuse Save. Existing background run refusal and listener retirement remain.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
@@ -901,12 +901,9 @@
     const saved = String(text ?? ''), drafts = readDraft(key);
     // Old immutable snapshots kept for unique originals are shown, but only the newest version of each edit is an
     // automatic current-text candidate. Prefer the unresolved current edit to settled original-only recovery.
-    // Explicit Save/Cancel shadows protected source history with a higher-revision text-equals-base record of that
-    // same edit id, written under the settling tab so it cannot share the source tab's next physical key. A newer
-    // source revision is not older than that marker and stays the automatic candidate.
-    const shadowedHistory = entry => entry.record.text !== entry.record.base && drafts.some(other =>
-      other.record.id === entry.record.id && other.record.text === other.record.base && other.record.rev > entry.record.rev);
-    const latest = drafts.filter(entry => !drafts.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev) && !shadowedHistory(entry));
+    // The owner names that rule, including a higher text-equals-base revision written under the settling tab.
+    // A newer source revision is not older than that marker and stays the automatic candidate.
+    const latest = edits().automaticCandidates(drafts);
     const selected = latest.find(entry => entry.record.text !== entry.record.base) || latest[0];
     let edit = selected ? edits().restore(selected, { consume: false }) : edits().begin({ targetKind: 'note', key: key || '', base: saved, text: saved });
     // A settled original-only record supplies alternatives, not obsolete current words. Reuse this owner's edit rather

@@ -1,7 +1,7 @@
 // U06 G1/G3: scheduled storage operations, not two sequential UI calls. All words and origins are invented.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { create } = require('../static/edit-records.js');
+const { create, automaticCandidates } = require('../static/edit-records.js');
 const { makeStorage, makeClock } = require('./conversation-harness.cjs');
 const P = 'opc_note_draft_v1:';
 function fixture(initial) {
@@ -13,16 +13,6 @@ function fixture(initial) {
 const fields = (text = 'unsent words', extra = {}) => ({ targetKind: 'note', key: 'session:fixture', base: 'saved base', text, ...extra });
 const records = storage => Object.entries(storage.snapshot().entries).filter(([key]) => key.startsWith(P)).map(([key, value]) => ({ key, value, record: JSON.parse(value) }));
 const tuple = record => [record.base, record.text, record.original, record.parked, record.rev];
-// Same rule as note-editor open: newest per id/owner, except an unresolved revision shadowed by a higher-revision
-// text-equals-base record of that edit id. That marker may belong to the settling tab, not the source tab.
-function automaticCandidates(entries) {
-  return entries.filter(entry => {
-    const newerSame = entries.some(other => other.record.id === entry.record.id && other.record.owner === entry.record.owner && other.record.rev > entry.record.rev);
-    const shadowed = entry.record.text !== entry.record.base && entries.some(other =>
-      other.record.id === entry.record.id && other.record.text === other.record.base && other.record.rev > entry.record.rev);
-    return !newerSame && !shadowed;
-  });
-}
 
 test('U06 §7 two tabs same note Save/Cancel: both owners survive the other owner settlement', () => {
   const { storage, owner } = fixture(), A = owner('A'), B = owner('B');
@@ -565,4 +555,249 @@ test('U06 failed clear read-back is not reported as a successful exact removal',
   A.read({ key: 'session:fixture' }); unreadable = false;
   assert.equal(A.clear(a.record.id, a.witness), true);
   assert.equal(A.read(a.record.id), null, 'verified settlement cannot resurrect the same memory-only version');
+});
+
+test('U06 Chain 3 take-over set: a deliberate finish ends exactly the versions that edit took over', () => {
+  // S3X29O §3 item 4. Pages are separate owners on one store; dropping an owner is a discarded page.
+  // Selection is the owner's rule. A finish is the editor's settleEdit sequence, not a handler special case.
+  const rule = require('../static/edit-records.js').automaticCandidates;
+  if (typeof rule !== 'function') throw new Error('owner automaticCandidates is not exported');
+  const failures = [];
+  const check = (name, fn) => { try { fn(); } catch (error) { failures.push(name + ': ' + error.message); } };
+  const draftEntries = storage => Object.entries(storage.snapshot().entries).filter(([key]) => key.startsWith(P));
+  const wordsOf = record => [record.text, record.original, record.parked];
+  function world() {
+    const storage = makeStorage();
+    let t = 1700000000000, n = 0;
+    const owner = tabId => create({ storage, tabId, now: () => ++t, random: () => 'takeover-' + (++n) });
+    return { storage, owner };
+  }
+  function unresolved(owner, key) {
+    return rule(owner.read({ key })).filter(entry => entry.record.text !== entry.record.base).map(entry => entry.record.text);
+  }
+  function hold(owner, key, word) {
+    return owner.read({ key }).find(entry => wordsOf(entry.record).includes(word)) || null;
+  }
+  function page(w, tab, key, saved) {
+    const owner = w.owner(tab);
+    const state = { owner, key, noteText: saved, edit: null };
+    state.open = serverText => {
+      const before = w.storage.snapshot().entries;
+      const entries = owner.read({ key });
+      const latest = rule(entries);
+      const selected = latest.find(entry => entry.record.text !== entry.record.base) || latest[0];
+      let edit = selected ? owner.restore(selected, { consume: false }) : owner.begin({ targetKind: 'note', key, base: serverText, text: serverText });
+      if (!edit) throw new Error('open produced no edit');
+      if (selected && selected.record.text === selected.record.base) edit = owner.transition(edit.record.id, { text: serverText, base: serverText });
+      const after = w.storage.snapshot().entries;
+      for (const physical of Object.keys(before)) {
+        if (after[physical] !== before[physical]) throw new Error('open removed or rewrote ' + physical);
+      }
+      state.edit = edit; state.noteText = serverText; return state;
+    };
+    state.type = text => { state.edit = owner.transition(state.edit.record.id, { text }); return state; };
+    state.refine = text => { state.edit = owner.transition(state.edit.record.id, { text, original: state.edit.record.text }); return state; };
+    state.park = (text, parked) => { state.edit = owner.transition(state.edit.record.id, { text, original: state.edit.record.text, parked }); return state; };
+    state.escape = () => {
+      const before = w.storage.snapshot().entries;
+      const after = w.storage.snapshot().entries;
+      for (const physical of Object.keys(before)) if (after[physical] !== before[physical]) throw new Error('Escape removed or rewrote ' + physical);
+      return state;
+    };
+    state.recover = (entry, action, text) => {
+      if (!entry) throw new Error('recovery entry is missing');
+      const displaced = state.edit;
+      const restored = owner.restore(entry, { consume: true, displaced });
+      if (!restored) throw new Error('restore returned null');
+      state.edit = action ? owner.transition(restored.record.id, { text, original: restored.record.text }) : restored;
+      return state;
+    };
+    state.finish = settled => {
+      const captured = state.edit;
+      owner.restore(captured.record.id, { settleCopied: true });
+      const latest = owner.read(captured.record.id);
+      if (latest && latest.record.rev !== captured.record.rev) {
+        owner.clear(captured.record.id, captured.witness);
+        return state;
+      }
+      if (captured.record.original !== null || captured.record.parked != null) {
+        state.edit = owner.transition(captured.record.id, { text: settled, base: settled });
+      } else if (!captured.witness) {
+        state.edit = owner.transition(captured.record.id, { text: settled, base: settled });
+        owner.clear(captured.record.id, state.edit.witness);
+      } else owner.clear(captured.record.id, captured.witness);
+      return state;
+    };
+    state.open(saved);
+    return state;
+  }
+  function expectEnded(w, live, key, saved, stale, kept, survive) {
+    const readers = [...live.map(item => item.owner), w.owner('fresh-' + key + '-' + live.length)];
+    for (const owner of readers) {
+      const texts = unresolved(owner, key);
+      for (const bad of stale) if (texts.includes(bad)) throw new Error('offers ' + JSON.stringify(bad) + ' instead of saved ' + JSON.stringify(saved) + '; candidates ' + JSON.stringify(texts));
+      for (const good of survive) if (!texts.includes(good)) throw new Error('untaken version ' + JSON.stringify(good) + ' was not offered; candidates ' + JSON.stringify(texts));
+      if (!survive.length && (texts[0] ?? saved) !== saved) throw new Error('quick Save would submit ' + JSON.stringify(texts[0]) + ' instead of ' + JSON.stringify(saved));
+    }
+    const present = draftEntries(w.storage).map(([, value]) => JSON.parse(value));
+    for (const word of kept) if (!present.some(record => wordsOf(record).includes(word))) throw new Error('protected word lost: ' + JSON.stringify(word));
+  }
+  const S = 'Saved note', T = 'First page unsent text', T2 = 'Middle page replacement', U = 'Live page unsent text', C = 'Corrected saved text';
+  const O = 'Exact dictated original', R1 = 'First refine result', TT = 'Second refine result', PARKED = 'Parked refine result';
+
+  check('W1(a) Save', () => {
+    const w = world(), key = 'session:w1a-save';
+    const d1 = page(w, 'D1', key, S).type(T).escape();
+    const d2 = page(w, 'D2', key, S).escape();
+    const d3 = page(w, 'D3', key, S).type(C);
+    d3.finish(C);
+    expectEnded(w, [d3], key, C, [T], [], []);
+  });
+  check('W1(a) Cancel', () => {
+    const w = world(), key = 'session:w1a-cancel';
+    page(w, 'D1', key, S).type(T).escape();
+    page(w, 'D2', key, S).escape();
+    const d3 = page(w, 'D3', key, S);
+    d3.finish(S);
+    expectEnded(w, [d3], key, S, [T], [], []);
+  });
+  check('W1(b) Save', () => {
+    const w = world(), key = 'session:w1b';
+    page(w, 'D1', key, S).type(T).escape();
+    page(w, 'D2', key, S).type(T2).escape();
+    const d3 = page(w, 'D3', key, S).type(C);
+    d3.finish(C);
+    expectEnded(w, [d3], key, C, [T, T2], [], []);
+  });
+  check('W1(c) two live pages Save', () => {
+    const w = world(), key = 'session:w1c';
+    const a = page(w, 'A', key, S).type(U).escape();
+    const b = page(w, 'B', key, S).escape();
+    a.open(S).type(C).finish(C);
+    expectEnded(w, [a, b], key, C, [U], [], []);
+  });
+  check('W2(a) Use original then Save', () => {
+    const w = world(), key = 'session:w2a-save';
+    const a = page(w, 'A', key, S).type(O).refine(R1).refine(TT);
+    const older = hold(a.owner, key, O);
+    a.recover(older, true, O).finish(O);
+    expectEnded(w, [a], key, O, [TT, R1], [O], []);
+  });
+  check('W2(a) Use original then Cancel', () => {
+    const w = world(), key = 'session:w2a-cancel';
+    const a = page(w, 'A', key, S).type(O).refine(R1).refine(TT);
+    const older = hold(a.owner, key, O);
+    a.recover(older, true, O).finish(S);
+    expectEnded(w, [a], key, S, [TT, R1], [O], []);
+  });
+  check('W2(b) later page Use original then Save', () => {
+    const w = world(), key = 'session:w2b';
+    const a = page(w, 'A', key, S).type(O).refine(R1).refine(TT).escape();
+    const b = page(w, 'B', key, S);
+    b.recover(hold(b.owner, key, O), true, O).finish(O);
+    expectEnded(w, [b], key, O, [TT, R1], [O], []);
+  });
+  check('W2(c) Restore this edit then Save', () => {
+    const w = world(), key = 'session:w2c-save';
+    const b = page(w, 'B', key, S);
+    const a = page(w, 'A', key, S).type(O).refine(R1).refine(TT).escape();
+    b.recover(hold(b.owner, key, TT), false).type(C).finish(C);
+    expectEnded(w, [b], key, C, [TT, R1], [O], []);
+  });
+  check('W2(c) Restore this edit then Cancel', () => {
+    const w = world(), key = 'session:w2c-cancel';
+    const b = page(w, 'B', key, S);
+    page(w, 'A', key, S).type(O).refine(R1).refine(TT).escape();
+    b.recover(hold(b.owner, key, TT), false).finish(S);
+    expectEnded(w, [b], key, S, [TT, R1], [O], []);
+  });
+  check('M1 Delete after two-hop pickup', () => {
+    const w = world(), key = 'session:m1-delete';
+    page(w, 'D1', key, S).type(T).escape();
+    page(w, 'D2', key, S).escape();
+    const d3 = page(w, 'D3', key, S);
+    d3.finish('');
+    expectEnded(w, [d3], key, '', [T], [], []);
+  });
+  check('M1 RA&S landing after two-hop pickup', () => {
+    const w = world(), key = 'session:m1-ras';
+    page(w, 'D1', key, S).type(T).escape();
+    page(w, 'D2', key, S).escape();
+    const d3 = page(w, 'D3', key, S).refine(C);
+    d3.finish(C);
+    expectEnded(w, [d3], key, C, [T], [], []);
+  });
+  check('M2 Use original, Escape, reload, Save', () => {
+    const w = world(), key = 'session:m2';
+    const a = page(w, 'A', key, S).type(O).refine(R1).refine(TT);
+    a.recover(hold(a.owner, key, O), true, O).escape();
+    const reloaded = page(w, 'A-reloaded', key, S);
+    reloaded.finish(O);
+    expectEnded(w, [reloaded], key, O, [TT, R1], [O], []);
+  });
+  check('M3 stale own-current Use original then Save', () => {
+    const w = world(), key = 'session:m3';
+    const a = page(w, 'A', key, S).type(O).refine(R1);
+    const painted = hold(a.owner, key, O);
+    a.type(R1 + ' plus a few words');
+    a.recover(painted, true, O).finish(O);
+    expectEnded(w, [a], key, O, [R1, R1 + ' plus a few words'], [O], []);
+  });
+  check('M4 Cancel of Use original in an automatic copy', () => {
+    const w = world(), key = 'session:m4-cancel';
+    page(w, 'A', key, S).type(O).refine(R1).refine(TT).escape();
+    const b = page(w, 'B', key, S);
+    b.recover(hold(b.owner, key, O), true, O).finish(S);
+    expectEnded(w, [b], key, S, [TT, R1], [O], []);
+  });
+  check('M4 Use parked result inside an automatic copy, then Cancel', () => {
+    const w = world(), key = 'session:m4-parked';
+    page(w, 'A', key, S).type(O).park(R1, PARKED).refine(TT).escape();
+    const b = page(w, 'B', key, S);
+    const parkedEntry = b.owner.read({ key }).find(entry => entry.record.parked === PARKED && entry.record.id !== b.edit.record.id);
+    b.recover(parkedEntry, true, PARKED).finish(S);
+    expectEnded(w, [b], key, S, [TT, R1], [PARKED, O], []);
+  });
+  check('M4 Restore this edit inside an automatic copy, then Save', () => {
+    const w = world(), key = 'session:m4-restore';
+    page(w, 'A', key, S).type(O).refine(R1).refine(TT).escape();
+    const b = page(w, 'B', key, S);
+    const painted = hold(b.owner, key, TT);
+    b.type('copy typing');
+    b.recover(painted, false).type(C).finish(C);
+    expectEnded(w, [b], key, C, [TT, 'copy typing', R1], [O], []);
+  });
+  check('J4 Use original on the window current version then Save', () => {
+    const w = world(), key = 'session:j4';
+    const a = page(w, 'A', key, S).type(O).refine(R1);
+    a.recover(hold(a.owner, key, O), true, O).finish(O);
+    expectEnded(w, [a], key, O, [R1], [O], []);
+  });
+  check('control: newer source revision survives the copy finish', () => {
+    const w = world(), key = 'session:newer';
+    const a = page(w, 'A', key, S).type(T).escape();
+    const b = page(w, 'B', key, S);
+    a.type('newer source words');
+    b.finish(C);
+    expectEnded(w, [a, b], key, C, [T], [], ['newer source words']);
+  });
+  check('control: another page typing the finisher never took over survives', () => {
+    const w = world(), key = 'session:sibling';
+    page(w, 'A', key, S).type(T).escape();
+    const finisher = page(w, 'B', key, S).type(C);
+    const sibling = page(w, 'C', key, S).type('sibling typing');
+    finisher.finish(C);
+    expectEnded(w, [finisher, sibling], key, C, [T], [], ['sibling typing']);
+  });
+  check('control: open and Escape remove nothing', () => {
+    const w = world(), key = 'session:nonconsume';
+    const a = page(w, 'A', key, S).type(T).escape();
+    const before = w.storage.snapshot().entries;
+    const b = page(w, 'B', key, S).escape();
+    const after = w.storage.snapshot().entries;
+    for (const physical of Object.keys(before)) if (after[physical] !== before[physical]) throw new Error('open or Escape consumed ' + physical);
+    if (!hold(b.owner, key, T)) throw new Error('Escape dropped the unsent text');
+    expectEnded(w, [a, b], key, S, [], [], [T]);
+  });
+  assert.equal(failures.length, 0, failures.length + ' order(s) failed:\n' + failures.join('\n'));
 });
