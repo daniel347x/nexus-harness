@@ -1013,3 +1013,5 @@ def test_only_the_whole_line_step_may_return_a_deadline_incumbent(monkeypatch):
     phase = next(r for r in answer["solver"]["criteria"] if r["stage"] == "one look" and r["name"] == "buckets")
     assert phase["status"] == "best_found" and phase["bound"] is not None
     assert phase["gap"] is not None and "Time limit" in phase["termination"]
+    assert "Time limit" in phase["native_termination"]
+    assert "best found" in answer["programs"][0]["why"]

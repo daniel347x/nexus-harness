@@ -1293,6 +1293,7 @@ class _Run:
         proved = False
         while True:
             values, optimal, termination, bound = self.backend.run(objective, self.deadline)
+            native_termination = termination
             if values is None:
                 break
             violated = []
@@ -1342,7 +1343,7 @@ class _Run:
                             "bound": _clean(bound) if _number(bound) else None,
                             "gap": _clean(gap) if gap is not None else None,
                             "proved": proved, "status": "proved" if proved else "best_found",
-                            "required": required, "termination": termination,
+                            "required": required, "termination": termination, "native_termination": native_termination,
                             "protection_tolerance": margin})
         self.seconds[name] = time.perf_counter() - started
         if self.values is not None and protect and objective:
@@ -1642,6 +1643,8 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         if ((program.get("pinned_until") or 0) > now and program.get("pinned_allocation") and
                 not _pin_is_forced(problem, program)):
             row["why"] = f"Dan's undo pins the previous allocation until {program['pinned_until']}"
+        if not look_run.required_proved and row["state"] in ("running", "starting"):
+            row["why"] += "; whole line choices are best found, with bounds and gaps recorded"
         if _number(backlog):
             completed = 0.0
             for period in forecast:
