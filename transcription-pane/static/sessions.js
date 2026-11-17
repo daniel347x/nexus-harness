@@ -1248,7 +1248,9 @@
     }
     // A card's Keep (the marks layer's stars kind: {mark} on an active star only, Keep never inventing a star) or its Clear
     // and Undo (the card routes, which unstar or restar whole entries in the same ★ file, after which the stars kind reads
-    // it again), in order with every other ★ write (starWrite). No second store or JS grouping rule.
+    // it again), in order with every other ★ write (starWrite). The clear reply's reconciled entries are the whole
+    // retained stars of requested cores an earlier clear had already removed (a lost reply's evidence), so Undo keeps
+    // its exact entries either way. No second store or JS grouping rule.
     async function changeProgramCards(action,cores,cleared=null) {
       if(state.archive || !marks)return;
       const cards=state.cards,keys=cores.map(core=>'program:'+core),cardUndo=action==='restore' && cards.undo.includes(cleared); // not a seal's Undo
@@ -1264,7 +1266,7 @@
         const data=await starWrite(()=>state.archive?null:json('/api/program-cards/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},Infinity));
         if(data===null)return;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
         await loadStars();
-        if(action==='clear' && data.cleared?.length)cards.undo.push(data.cleared);
+        if(action==='clear'){const entries=[...(data.cleared||[]),...(data.reconciled||[])];if(entries.length)cards.undo.push(entries);}
         if(action==='restore' && cards.undo.at(-1)===cleared)cards.undo.pop();
       } catch(e) {notice('Card action was not saved: '+e.message,true);}
       finally {

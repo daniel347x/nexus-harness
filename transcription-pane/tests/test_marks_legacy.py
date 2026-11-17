@@ -19,6 +19,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import marks
+import mark_document
 import mark_files
 import server
 from bookmarks import Bookmarks
@@ -394,6 +395,330 @@ class PinKinds(Twins):
         assert registry.kind('view-roots').store is server._view_roots
         assert registry.kind('view-roots').metadata is not None
         assert set(marks.KINDS) == {'round-reads', 'view-saved', 'stars', 'showcase', 'bookmarks', 'session-notes', 'view-roots'}
+
+
+BATCH = {'schemaVersion': 1,
+         'pins': {'program:BATCH1': {'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'},
+                  SESSION: {'pinned_at': 1600000001}},
+         'lineage': {'from': 'cut-over 2026-10-31', 'at': 1600000002},
+         'retained': {'program:GONE01': {'pinned_at': 1500000000, 'extra': [1, 2]}}}
+
+
+class PromisedBatches(Twins):
+    """U16: one POST set over a PinsKind store is one promised batch — every key validated first,
+    one publication under the store's existing locks, an operation receipt with per-key prior and
+    result values, and 502 unconfirmed (the uncertain receipt, never a partial commit, never an
+    invented success) when the one publication itself fails. A no-effect set on a damaged file
+    answers 502 read-failure, as a GET does, and publishes nothing."""
+
+    def batch_set(self, changes, operationId='op-1', kind='stars'):
+        body = {'schemaVersion': 1, 'set': changes}
+        if operationId is not None:
+            body['operationId'] = operationId
+        return self.new.request(f'/api/marks/{kind}', 'POST', body)
+
+    def test_a_multi_key_set_publishes_once_and_answers_a_confirmed_receipt(self):
+        self.seed('stars', BATCH)
+        real, calls = mark_files.publish, []
+        path = self.new.path('stars')
+
+        def counting(target, body):
+            calls.append(target)
+            return real(target, body)
+        with patch.object(mark_files, 'publish', counting):
+            status, reply = self.batch_set({'program:BATCH2': {}, 'program:GONE01': {}, 'program:BATCH1': None})
+        assert status == 200, reply
+        assert calls == [path], 'one promised batch publishes exactly once'
+        receipt = reply['operation']
+        assert (receipt['id'], receipt['kind'], receipt['entity'], receipt['status']) == ('op-1', 'stars', None, 'confirmed')
+        assert 'error' not in receipt and list(receipt['keys']) == ['program:BATCH2', 'program:GONE01', 'program:BATCH1']
+        fresh = reply['entries']['program:BATCH2']['pinned_at']
+        assert receipt['keys']['program:BATCH2'] == {'prior': None, 'result': {'pinned_at': fresh}, 'status': 'confirmed'}
+        assert receipt['keys']['program:GONE01']['prior'] is None
+        assert receipt['keys']['program:GONE01']['result'] == {'pinned_at': 1500000000, 'extra': [1, 2]}
+        assert receipt['keys']['program:BATCH1']['prior'] == {'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'}
+        assert receipt['keys']['program:BATCH1']['result'] is None
+        # The reply's entries and revision are the batch's own committed witness.
+        assert reply['entries'] == json.loads(self.new.bytes('stars'))['pins']
+        assert reply['revision'] == marks.mark_document._stamp(path)
+        assert json.loads(self.new.bytes('stars'))['retained']['program:BATCH1']['note'] == 'kept'
+
+    def test_a_receipt_without_a_client_id_gets_a_server_id_and_per_key_kinds_stay_exact(self):
+        self.seed('stars', BATCH)
+        status, reply = self.batch_set({'program:BATCH2': {}}, operationId=None)
+        assert status == 200 and isinstance(reply['operation']['id'], str) and reply['operation']['id']
+        for bad in ('', 7, 'x' * 4097):
+            assert self.batch_set({'program:BATCH2': {}}, operationId=bad)[1]['status'] == 'schema'
+        # U04's note path and U03's view-roots keep their exact body grammar: no operationId.
+        for kind, changes in (('session-notes', {SESSION: {'note': 'x'}}), ('view-roots', {'view:node:ap:ROOTA1': {'note': 'x'}})):
+            status, reply = self.new.request(f'/api/marks/{kind}', 'POST', {'schemaVersion': 1, 'operationId': 'op-1', 'set': changes})
+            assert (status, reply['status']) == (400, 'schema'), (kind, reply)
+
+    def test_showcase_and_bookmarks_sets_answer_the_same_receipt(self):
+        for kind, key in (('showcase', SESSION), ('bookmarks', OTHER)):
+            with self.subTest(kind=kind):
+                status, reply = self.batch_set({key: {}}, kind=kind)
+                assert status == 200, reply
+                assert reply['operation']['status'] == 'confirmed'
+                assert reply['operation']['keys'][key] == {'prior': None, 'result': reply['entries'][key], 'status': 'confirmed'}
+
+    def test_a_later_key_validation_failure_refuses_the_whole_batch_before_any_lock(self):
+        self.seed('stars', BATCH)
+        before = self.new.bytes('stars')
+
+        def refused(target, body):
+            raise AssertionError('a refused batch must not publish')
+        with patch.object(mark_files, 'publish', refused):
+            status, reply = self.batch_set({'program:BATCH2': {}, 'program:oops': {}})
+        assert (status, reply['status']) == (400, 'schema')
+        assert self.new.bytes('stars') == before
+
+    def test_a_failed_publication_answers_uncertain_with_no_partial_commit(self):
+        self.seed('stars', BATCH)
+        before = self.new.bytes('stars')
+
+        def failing(target, body):
+            raise OSError('publication refused')
+        with patch.object(mark_files, 'publish', failing):
+            status, reply = self.batch_set({'program:BATCH2': {}, 'program:BATCH1': None})
+        # Today's client reads only the HTTP status: 200 let the press look saved. Base answered 502.
+        assert status == 502, reply
+        assert (reply['schemaVersion'], reply['status'], reply['kind']) == (1, 'unconfirmed', 'stars')
+        assert reply['error'] == 'the store could not confirm the save; nothing was half-applied'
+        receipt = reply['operation']
+        assert (receipt['id'], receipt['kind'], receipt['entity'], receipt['status']) == ('op-1', 'stars', None, 'uncertain')
+        assert 'OSError' in receipt['error']
+        assert receipt['keys']['program:BATCH2']['prior'] is None
+        assert receipt['keys']['program:BATCH1']['prior'] == {'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'}
+        for key in ('program:BATCH2', 'program:BATCH1'):
+            assert receipt['keys'][key]['status'] == 'uncertain' and 'result' not in receipt['keys'][key]
+        assert self.new.bytes('stars') == before  # nothing was half-applied
+        assert reply['entries'] == json.loads(before)['pins']  # an honest fresh read, never a guess
+        assert 'revision' in reply
+
+    def test_a_failed_publication_whose_fresh_read_fails_invents_no_entries(self):
+        """Publication fails, then the one fresh read fails: 502 and the receipt, with no invented entries."""
+        self.seed('stars', BATCH)
+        before = self.new.bytes('stars')
+
+        def failing(target, body):
+            raise OSError('publication refused')
+
+        real = marks.PinsKind.current
+
+        def fail_once(kind):
+            fail_once.calls += 1
+            if fail_once.calls == 1:
+                raise mark_document.ReadFailure('stars cannot be read: injected one-time read failure')
+            return real(kind)
+        fail_once.calls = 0
+
+        with patch.object(mark_files, 'publish', failing), patch.object(marks.PinsKind, 'current', fail_once):
+            status, reply = self.batch_set({'program:BATCH2': {}})
+        assert status == 502, reply
+        assert reply['status'] == 'unconfirmed'
+        assert reply['error'] == 'the store could not confirm the save; nothing was half-applied'
+        receipt = reply['operation']
+        assert (receipt['id'], receipt['kind'], receipt['entity'], receipt['status']) == ('op-1', 'stars', None, 'uncertain')
+        assert 'OSError' in receipt['error']
+        assert receipt['keys']['program:BATCH2']['prior'] is None and 'result' not in receipt['keys']['program:BATCH2']
+        assert 'entries' not in reply and 'revision' not in reply
+        assert reply['kind'] == 'stars'
+        assert self.new.bytes('stars') == before
+        assert fail_once.calls == 1  # the one injected read is the failure branch's fresh read, not a second guess
+
+    def test_a_failed_publication_that_a_fresh_read_proves_committed_answers_confirmed(self):
+        """The file was replaced and the raise was after that: a fresh read of every result answers 200 confirmed."""
+        self.seed('stars', BATCH)
+        real = mark_files.publish
+
+        def wrote_then_failed(target, body):
+            real(target, body)
+            raise OSError('read-back refused')
+
+        with patch.object(mark_files, 'publish', wrote_then_failed):
+            status, reply = self.batch_set({'program:BATCH2': {}, 'program:BATCH1': None})
+        assert status == 200, reply
+        receipt = reply['operation']
+        assert receipt['status'] == 'confirmed' and 'error' not in receipt and receipt['id'] == 'op-1'
+        assert receipt['keys']['program:BATCH2']['result'] == reply['entries']['program:BATCH2']
+        assert receipt['keys']['program:BATCH1']['result'] is None
+        assert 'program:BATCH1' not in reply['entries'] and 'program:BATCH2' in reply['entries']
+        on_disk = json.loads(self.new.bytes('stars'))['pins']
+        assert 'program:BATCH2' in on_disk and 'program:BATCH1' not in on_disk
+
+    def test_a_resent_operation_reconciles_against_what_committed(self):
+        self.seed('stars', BATCH)
+        body = {'schemaVersion': 1, 'operationId': 'op-9', 'set': {'program:BATCH2': {}, 'program:BATCH1': None}}
+        first = self.new.request('/api/marks/stars', 'POST', body)[1]
+        again = self.new.request('/api/marks/stars', 'POST', body)[1]  # the first reply was lost
+        assert again['operation']['id'] == 'op-9' and again['operation']['status'] == 'confirmed'
+        assert again['operation']['keys']['program:BATCH1']['prior'] is None  # already unstarred
+        assert again['operation']['keys']['program:BATCH2']['prior'] == first['operation']['keys']['program:BATCH2']['result']
+        # The resent receipt still carries the whole retained entry as evidence for an exact Undo.
+        assert json.loads(self.new.bytes('stars'))['retained']['program:BATCH1']['note'] == 'kept'
+
+    def test_the_batch_reply_is_its_own_committed_witness_not_a_post_lock_reread(self):
+        self.seed('stars', BATCH)
+        store = self.new.stores['stars']
+        other = SessionPins(store.path, store.lock_path, clock=Clock(1800000000))
+        locked, real_publish = mark_files.locked, mark_files.publish
+        started, done, failures, worker = [False], threading.Event(), [], [None]
+        who = threading.local()  # the request thread versus the second writer it schedules
+
+        def second():
+            who.later = True
+            try:
+                other.set('program:LATER1')
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+
+        @contextmanager
+        def scheduled(lock):
+            with locked(lock):
+                yield
+            if not getattr(who, 'later', False) and started[0]:
+                assert done.wait(3), 'the second writer finishes after the batch releases its flock'
+
+        def publishing(target, body):
+            real_publish(target, body)
+            if target == store.path and not getattr(who, 'later', False) and not started[0]:
+                started[0] = True
+                worker[0] = threading.Thread(target=second)
+                worker[0].start()
+
+        with patch.object(mark_files, 'locked', scheduled), patch.object(mark_files, 'publish', publishing):
+            status, reply = self.batch_set({'program:BATCH2': {}})
+        worker[0].join(3)
+        assert done.is_set() and not failures
+        assert status == 200
+        assert 'program:BATCH2' in reply['entries'] and 'program:LATER1' not in reply['entries']
+        assert reply['operation']['keys']['program:BATCH2']['result'] == reply['entries']['program:BATCH2']
+        assert reply['revision'] != marks.mark_document._stamp(store.path)  # a later writer moved the file on
+        assert 'program:LATER1' in json.loads(self.new.bytes('stars'))['pins']  # it did commit, after the witness
+
+
+    def test_a_restarted_server_reads_exactly_what_the_receipt_confirmed(self):
+        self.seed('stars', BATCH)
+        status, reply = self.batch_set({'program:BATCH2': {}, 'program:BATCH1': None})
+        assert status == 200
+        store = self.new.stores['stars']
+        fresh = SessionPins(store.path, store.lock_path)  # what a restarted pane server would construct
+        assert fresh.all() == reply['entries']
+        standing = fresh.standing()
+        assert standing['state'] == 'ok'  # the lineage R4 trusts survived the batch
+        assert json.loads(self.new.bytes('stars'))['lineage'] == BATCH['lineage']
+        assert json.loads(self.new.bytes('stars'))['retained']['program:BATCH1'] == {
+            'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'}
+
+    def test_a_no_effect_set_on_a_damaged_file_answers_read_failure(self):
+        """Four no-effect sets × two damage shapes: 502 read-failure, file untouched, one copy, no canonical publish.
+
+        Red before the fix (the route confirms an empty document). Green after.
+        """
+        cases = (
+            ('stars', 'truncated', None),
+            ('stars', 'non-object', None),
+            ('stars', 'truncated', {'mark': 'keep'}),
+            ('stars', 'non-object', {'mark': 'keep'}),
+            ('showcase', 'truncated', None),
+            ('showcase', 'non-object', None),
+            ('bookmarks', 'truncated', None),
+            ('bookmarks', 'non-object', None),
+        )
+        for kind, shape, value in cases:
+            with self.subTest(kind=kind, shape=shape, value=value):
+                payload = self.new.stores[kind]._payload
+                document = {'schemaVersion': 1, payload: {PROGRAM: {'pinned_at': 1}, OTHER: {'pinned_at': 2}}}
+                self.seed(kind, document)
+                status, initial = self.kind(kind)
+                assert status == 200 and PROGRAM in initial['entries'] and OTHER in initial['entries'], initial
+                path = self.new.path(kind)
+                healthy = path.read_bytes()
+                damaged = healthy[:-1] if shape == 'truncated' else b'[1, 2]'
+                for stale in path.parent.glob(path.name + '.unreadable-*'):
+                    stale.unlink()
+                path.write_bytes(damaged)
+                calls = []
+                real = mark_files.publish
+
+                def recording(target, body):
+                    calls.append(Path(target))
+                    return real(target, body)
+
+                with patch.object(mark_files, 'publish', recording):
+                    status, reply = self.batch_set({PROGRAM: value}, kind=kind)
+                copies = list(path.parent.glob(path.name + '.unreadable-*'))
+                assert status == 502, reply
+                assert reply['schemaVersion'] == 1 and reply['status'] == 'read-failure', reply
+                assert 'entries' not in reply and 'operation' not in reply and 'revision' not in reply, reply
+                assert reply['error'].startswith(f'{kind} cannot be read: '), reply['error']
+                if shape == 'non-object':
+                    assert reply['error'] == f'{kind} cannot be read: expected a JSON object', reply['error']
+                assert path.read_bytes() == damaged
+                assert len(copies) == 1 and copies[0].read_bytes() == damaged
+                assert path not in calls, calls
+
+    def test_a_no_effect_set_on_a_healthy_file_answers_the_in_lock_witness(self):
+        """Control: a no-effect set on a healthy file stays 200 confirmed, from the file, and publishes nothing."""
+        self.seed('stars', {'schemaVersion': 1, 'pins': {PROGRAM: {'pinned_at': 1}, OTHER: {'pinned_at': 2}}})
+        path = self.new.path('stars')
+        before = path.read_bytes()
+
+        def refused(target, body):
+            raise AssertionError('a no-effect set on a healthy file publishes nothing')
+
+        with patch.object(mark_files, 'publish', refused):
+            status, reply = self.batch_set({'program:CCCCCC': None})
+        assert status == 200, reply
+        assert reply['operation']['status'] == 'confirmed'
+        assert reply['entries'] == json.loads(before)['pins']
+        assert reply['revision'] == marks.mark_document._stamp(path)
+        assert path.read_bytes() == before
+
+    def test_a_no_effect_set_on_an_absent_file_answers_confirmed_empty(self):
+        """Control: a no-effect set on an absent file stays 200 confirmed, entries {}, and creates nothing."""
+        path = self.new.path('stars')
+        assert not path.exists()
+
+        def refused(target, body):
+            raise AssertionError('a no-effect set on an absent file publishes nothing')
+
+        with patch.object(mark_files, 'publish', refused):
+            status, reply = self.batch_set({'program:CCCCCC': None})
+        assert status == 200, reply
+        assert reply['entries'] == {} and reply['operation']['status'] == 'confirmed'
+        assert reply['revision'] == '0'
+        assert not path.exists()
+
+    def test_a_changing_set_on_a_damaged_file_preserves_then_publishes(self):
+        """Control: a changing ★ on a damaged file stays U03's preserve-then-replace, 200 confirmed."""
+        self.seed('stars', {'schemaVersion': 1, 'pins': {PROGRAM: {'pinned_at': 1}, OTHER: {'pinned_at': 2}}})
+        path = self.new.path('stars')
+        damaged = path.read_bytes()[:-1]
+        for stale in path.parent.glob(path.name + '.unreadable-*'):
+            stale.unlink()
+        path.write_bytes(damaged)
+        calls = []
+        real = mark_files.publish
+
+        def recording(target, body):
+            calls.append(Path(target))
+            return real(target, body)
+
+        with patch.object(mark_files, 'publish', recording):
+            status, reply = self.batch_set({'program:CCCCCC': {}})
+        copies = list(path.parent.glob(path.name + '.unreadable-*'))
+        assert status == 200, reply
+        assert reply['operation']['status'] == 'confirmed'
+        assert 'program:CCCCCC' in reply['entries']
+        assert reply['entries'] == json.loads(path.read_bytes())['pins']
+        assert reply['revision'] == marks.mark_document._stamp(path)
+        assert path.read_bytes() != damaged
+        assert len(copies) == 1 and copies[0].read_bytes() == damaged
+        assert path in calls
 
 
 def root(handle, **extra):
