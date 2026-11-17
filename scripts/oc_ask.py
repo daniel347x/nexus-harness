@@ -451,11 +451,21 @@ def checked_answer(check: dict | None, read_window, opened_turn: bool | None, *,
             f"taken; its later messages: `{check['later']}`*")
 
 
+# @beacon[
+#   id=opc@ask_context_reading,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Builds the existing question guard reading from measured usage and session identity; a Conductor uses its own target rather than a worker cutoff and launch overrides remain authoritative.,
+# ]
 def context_reading(*, report: dict | None = None, messages: list[dict] | None = None,
-                    model: dict | None = None) -> dict | None:
+                    model: dict | None = None, session: dict | None = None) -> dict | None:
     """The target's measured context, the measure context_status uses → {"used", "window", "handoff", "land_by"}, or
     None when unknown. Claude: the host's context report (oc_claude.context_report). OpenCode: its last completed
-    assistant message's tokens (oc_seat.seat_context) against oc_common.context_profile, the window from the catalog."""
+    assistant message's tokens (oc_seat.seat_context) against oc_common.context_profile, the window from the catalog.
+    Conductors use their effective role target for both existing guard lines, never a lower worker land-by.
+    Primary and worker defaults retain the handoff/land-by pair; a launch target takes precedence."""
+    from oc_common import context_role
+    role = (report or {}).get("profile_role") or context_role(session or report or {})
     if report is not None:
         window, used = report.get("window_tokens"), report.get("occupancy_tokens")
         if not report.get("ok") or type(window) is not int or window <= 0 or type(used) is not int:
@@ -470,15 +480,32 @@ def context_reading(*, report: dict | None = None, messages: list[dict] | None =
         if not used:
             return None
         profile = context_profile(mid)
-    return {"used": used, "window": window, "handoff": profile_target(profile, window, worker=False),
-            "land_by": profile_target(profile, window, worker=True)}
+    raw_target = ((report or {}).get("target") or {}).get("fraction")
+    if raw_target is None:
+        raw_target = (session or {}).get("context_target", ((session or {}).get("metadata") or {}).get("context_target"))
+    try:
+        override = float(raw_target)
+        if not 0 < override <= 1:
+            override = None
+    except (TypeError, ValueError):
+        override = None
+    handoff = profile_target(profile, window, worker=False)
+    land_by = profile_target(profile, window, worker=True)
+    if role == "conductor":
+        handoff = land_by = override if override is not None else profile_target(profile, window, role=role)
+    elif override is not None:
+        if role == "worker":
+            land_by = override
+        else:
+            handoff, land_by = override, max(override, land_by)
+    return {"used": used, "window": window, "handoff": handoff, "land_by": land_by}
 
 
 # @beacon[
 #   id=oc_ask@context_guard,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The context guard before a question is sent ([ap:GMOCN3] §9.6, [ap:1WSNYO]): at or above the target's handoff fraction one ⚠️ line, then it sends; at or above its land-by fraction Refused (exit 4) with Dan's remedy unless --force-context; an unknown reading never refuses.,
+#   comment=The existing question guard uses context_reading role-aware lines; warns at handoff and refuses at land-by unless --force-context while unknown usage never refuses and Conductors never inherit a lower worker cutoff.,
 # ]
 def context_guard(sid: str, reading: dict | None, *, force: bool = False, out=print) -> None:
     """At or above the target's land-by fraction: Refused (exit 4), with Dan's remedy, unless `force` (--force-context)
@@ -1010,7 +1037,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One question sent once with the true sender, never into a turn in progress: a busy target is refused before anything is sent (exit 4, with the same command plus --when-idle 300 and a --max of at least 540 ready to run, its Conductor's relay and its history), or waited for with --when-idle; the context guard first; Claude through the only-if-idle Send on a host advertising it (else the client-side gate), OpenCode with delivery queue and its own msg_ id. The window rule: every assistant text from the question to the end of the turn it opened or the next prompt (a notification is a step), labelled by combined; --check-answer's sealed checker may take the answer sooner. Live-copy refusal before send, a native-id History re-wait after trimming. The moment it is sent: one flushed `📨 sent` line (receipt and exact --wait-on re-attach), the ledger entry (opened_turn, whenIdle, check), then the 💬 Q&A written as waiting; whoever collects the answer fills it in. Exit 0/2/4/5, never restore or resend.,
+#   comment=One question sent once with the true sender after the existing busy and role-aware context checks; Claude keeps only-if-idle Send and OpenCode its delivery queue. Preserve the full answer window and optional checker; publish the sent receipt ledger and waiting Q&A once and re-wait through History after trimming. Never restore or resend.,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -1093,7 +1120,7 @@ def ask(a: argparse.Namespace) -> int:
         else:
             def guard(record: dict) -> None:
                 try:
-                    reading = context_reading(report=oc_claude.context_report(host, sid, record))
+                    reading = context_reading(report=oc_claude.context_report(host, sid, record), session=record)
                 except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
                     reading = None
                 context_guard(sid, reading, force=a.force_context)
@@ -1132,7 +1159,7 @@ def ask(a: argparse.Namespace) -> int:
             def guard(session: dict) -> None:
                 try:
                     reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
-                                              model=session.get("model") or {})
+                                              model=session.get("model") or {}, session=session)
                 except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
                     reading = None
                 context_guard(sid, reading, force=a.force_context)

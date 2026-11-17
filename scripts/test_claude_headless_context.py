@@ -70,7 +70,7 @@ def test_unknown_and_stale_occupancy_still_report_the_actual_clock(monkeypatch):
             'local': '2026-11-17 02:52:00 EST', 'timezone': 'America/New_York'}
 
 
-@pytest.mark.parametrize('role,expected,crossed', [('Manager', .60, True), ('conductor', .60, True),
+@pytest.mark.parametrize('role,expected,crossed', [('Manager', .60, True), ('conductor', .70, False),
     ('worker', .65, False), ('helper', .65, False), ('base', .65, False)])
 def test_shared_profile_role_targets_no_catalog_or_cumulative(role, expected, crossed):
     result = normalize(measured_row(role), BODY, {})
@@ -87,11 +87,42 @@ def test_model_without_a_row_uses_the_shared_fallback():
 
 
 @pytest.mark.parametrize('target', [.4, 1, .01])
-def test_explicit_launch_target_beats_both_roles(target):
-    for role in ('Manager', 'worker'):
+def test_explicit_launch_target_beats_every_role(target):
+    for role in ('Manager', 'conductor', 'worker', 'helper'):
         result = normalize(measured_row(role, target=target), BODY, {})
         assert result['target']['fraction'] == target
         assert result['target']['source'] == 'launch context_target'
+
+
+@pytest.mark.parametrize('model,conductor,primary,worker,window', [
+    ('claude-opus-5-5', .70, .60, .65, 1000000),
+    ('gpt-6.1-sol', .70, .65, .70, 872000),
+    ('grok-4.7', .90, .90, .90, 500000),
+    ('unlisted-model', .70, .60, .65, 1000000),
+])
+def test_role_target_and_source_are_explicit(model, conductor, primary, worker, window):
+    for role, profile_role, fraction, source in (
+        ('conductor', 'conductor', conductor, 'profile conductor'),
+        ('Manager', 'primary', primary, 'profile handoff'),
+        ('worker', 'worker', worker, 'profile land_by'),
+    ):
+        result = previous_call_report(row(role, model), BODY['apiUsage'], '2026-11-17T00:00:00Z', window)
+        assert result['profile_role'] == profile_role
+        assert result['target']['fraction'] == fraction
+        assert result['target']['source'] == source
+        assert result['target']['tokens'] == round(window * fraction)
+
+
+def test_native_report_rereads_the_authoritative_table_on_every_call(tmp_path, monkeypatch):
+    import oc_common
+    table = tmp_path / 'context-status.ts'
+    monkeypatch.setattr(oc_common, 'CONTEXT_PROFILE_FILE', table)
+    for fraction in (.70, .75):
+        table.write_text('// <context-profiles>\nconst CONTEXT_PROFILE_DATA = ' +
+                         json.dumps([{'name': 'fixture', 'match': '.*', 'conductor': fraction,
+                                      'handoff': .60, 'land_by': .65}]) + '\n// </context-profiles>')
+        result = normalize(measured_row('conductor'), BODY, {})
+        assert result['target']['fraction'] == fraction
 
 
 @pytest.mark.parametrize('target', [0, -1, 1.01, True, '0.4', float('nan'), float('inf')])

@@ -284,8 +284,9 @@ def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(en
     assert env.host.launched["labels"]["quick_program"] is True
 
 
-def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps_the_same(env, monkeypatch):
-    assert launch(target=0.4)[0] == 0
+@pytest.mark.parametrize("target", [None, 0.4, 0.6, 0.7])
+def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps_the_same(env, monkeypatch, target):
+    assert launch(target=target)[0] == 0
     first = rows_of(env.wf.note)[2]
     eid2 = oc_binding.row_session_id(first)
     # crash resume: the HOST resumes the same conversation (same id, next generation); the registry is untouched
@@ -303,7 +304,7 @@ def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps
     assert rows[2]["state"] == "stopped" and "handed off to -003" in env.wf.note
     assert oc_binding.row_session_id(rows[2]) == eid2                                 # the predecessor stays bound
     p = env.host.launched
-    assert (p["model"], p["effort"], p["context_target"]) == ("claude-opus-5-5", "xhigh", 0.4)
+    assert (p["model"], p["effort"], p["context_target"]) == ("claude-opus-5-5", "xhigh", target)
     assert rows[3]["authority"] == AUTH
     assert asyncio.run(oc_common.current_conductor(PROG)) == (eid3, 3)
 

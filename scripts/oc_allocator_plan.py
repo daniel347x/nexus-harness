@@ -1607,16 +1607,17 @@ def _overlap_fractions(periods, start, end):
 #   id=oc-allocator-plan@window_limits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps every native reset and rolling breakpoint; ChatGPT uses shared reset-local funding rows while each selected physical account retains its 95% line and p90 hard wall.,
+#   comment=Keeps every native window and bucket hard; records the account-local plan targets and their zero-room clamps so only that handoff can round when a whole seat needs it.,
 # ]
 def _window_limits(model, first_room):
-    """§6.11 at actual resets; stale meters warn without binding."""
+    """Keep §6.11 hard and identify only the plan-to-look targets that may round."""
     from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS, window_stale
     problem, periods = model.problem, model.periods
     if not hasattr(model, "fleet"):
         from oc_allocator_loop import ChatGPTFleet
         model.fleet = ChatGPTFleet(problem)
     now, cfg = problem["now"], problem["language"]["defaults"]
+    model.room_targets, model.room_clamps = {}, {}
     for window in problem["windows"]:
         if window_stale(window, now):
             model.notes.add(
@@ -1743,9 +1744,11 @@ def _window_limits(model, first_room):
                     slack = VALUE_TOL * max(1.0, window["limit"]) if allowance > 0 else 0.0
                     model.row(-INF, allowance + slack,
                               mean, f"plan gives one-look room|{i}|{window['id']}", resource=True)
+                    model.room_targets[len(model.rows) - 1] = (i, window["id"], allowance, window["limit"])
                     if allowance == 0:
                         for col, coef in mean.items():
                             if coef > 0:
+                                model.room_clamps.setdefault(col, model.upper[col])
                                 model.upper[col] = 0.0
             cap = (program.get("cap") or {}).get(window["pool"])
             if cap is not None:
@@ -1997,6 +2000,7 @@ class _Run:
         self.canonicalizations = []
 
     def phase(self, name, objective, *, protect=True):
+        """Check and protect an ordered criterion, including necessary plan-room rounding."""
         if not self.required_accepted:
             return False
         started = time.perf_counter()
@@ -2041,7 +2045,7 @@ class _Run:
         gap = (max(0.0, bound - value) / max(1.0, abs(value))
                if _number(bound) and value is not None else None)
         proved = bool(proved and gap is not None and gap <= 1e-6)
-        required = name in ("buckets", "primary value", "expiry") or name.startswith("extras · ")
+        required = name in ("plan room rounding", "buckets", "primary value", "expiry") or name.startswith("extras · ")
         margin = 1e-6 * max(1.0, abs(value)) if value is not None else 0.0
         self.complete = self.complete and proved
         if required and not proved:
@@ -2118,12 +2122,17 @@ def _canonicalize(run):
 
 
 def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
+    """Minimize any necessary handoff rounding before the unchanged ordered criteria."""
     run = _Run(model, deadline)
+    rounding = getattr(model, "room_rounding", {})
+    if rounding and not run.phase("plan room rounding", rounding):
+        return run
     primary = {}
     for terms in model.primary.values():
         _add(primary, terms)
     if not run.phase("buckets", primary, protect=False):
         return run
+    bucket_phase = run.phases[-1]
     for i, terms in model.primary.items():
         if model.problem["programs"][i].get("preview_only"):
             continue
@@ -2143,9 +2152,9 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
     else:
         value = _dot(primary, run.values)
         model.row(value - 1e-6 * max(1.0, abs(value)), INF, primary, "protected primary value")
-        run.phases.append({**run.phases[0], "name": "primary value",
-                           "termination": ("Reused proved bucket optimum" if run.phases[0]["proved"] else
-                                           "Reused feasible bucket incumbent")})
+        run.phases.append({**bucket_phase, "name": "primary value",
+                           "termination": ("Reused proved bucket optimum" if bucket_phase["proved"] else
+                                            "Reused feasible bucket incumbent")})
     run.primary_lines = {i: run.values[col] for i, col in model.lines.items()}
     run.primary_work = {i: sum(run.values[flow["column"]] for flow in model.flow_groups.get((i, 0), []))
                         for i in model.lines}
@@ -2220,8 +2229,131 @@ def _period_output(model, values, i, t):
             "seat_hours": seats}
 
 
+def _elastic_room_targets(model):
+    """Remove only target clamps and charge dimensionless overage, never native units together."""
+    model.room_rounding, model.room_slacks = {}, {}
+    for col, upper in model.room_clamps.items():
+        model.upper[col] = upper
+    for index, (i, wid, allowance, limit) in model.room_targets.items():
+        row = model.rows[index]
+        slack = model.var(INF, f"plan room rounding|{i}|{wid}")
+        row.terms[slack] = -1
+        model.room_rounding[slack] = -1 / (limit if limit > 0 else 1)
+        model.room_slacks[i, wid] = {
+            "column": slack, "target": allowance, "allowed": row.upper,
+            "unit": next(w["unit"] for w in model.problem["windows"] if w["id"] == wid)}
+
+
+def _funding_obstruction(model, i):
+    """Name excluding windows after earlier ranks' forced costs, or the joint funding limits."""
+    windows = {w["id"]: w for w in model.problem["windows"]}
+    groups = {}
+    for (pi, block, _key, _account), (col, _seat, _route) in model.selections.items():
+        if model.upper[col] >= 1:
+            groups.setdefault((pi, block), []).append(col)
+    forced = {}
+    for pi in model.lines:
+        active = next((col for col, name in enumerate(model.names) if name == f"active|{pi}"), None)
+        if active is None or model.lower[active] < 1:
+            continue
+        floor = next((row.lower for row in model.rows if row.name == f"rule lines with Extras|{pi}"), 0)
+        for block in model.blocks[pi]:
+            forced[pi, block] = floor if model.blocks[pi][block]["ladder"] == "implementers" else 1
+    direct = []
+    for name in model.blocks[i]:
+        choices = [(col, account) for (pi, block, _key, account), (col, _seat, _route)
+                   in model.selections.items() if pi == i and block == name and model.upper[col] >= 1]
+        failures = []
+        for col, account in choices:
+            excluded = []
+            for row in model.rows:
+                cost = row.terms.get(col, 0)
+                if (cost <= 0 or not math.isfinite(row.upper) or
+                        not (row.resource or row.name.startswith("remaining seat cap|")) or
+                        any(value < 0 for value in row.terms.values())):
+                    continue
+                other = math.fsum(
+                    count * min((row.terms.get(term, 0) for term in groups.get(key, [])), default=0)
+                    for key, count in forced.items() if key != (i, name))
+                if cost + other > row.upper + FEASIBILITY_TOL * _row_scale(row.terms):
+                    wid = next((wid for wid in windows if f"|{wid}|" in row.name or
+                                row.name.endswith(f"|{wid}")), None)
+                    excluded.append({
+                        "kind": "bucket" if row.bucket else "window" if wid else "seat cap",
+                        "window": wid, "account": account, "row": row.name,
+                        "cost": cost, "other_forced_cost": other, "allowance": row.upper})
+            if excluded:
+                failures.append(min(excluded, key=lambda item: (
+                    item["kind"] != "bucket", item["window"] is None, item["row"])))
+        if choices and len(failures) == len(choices):
+            return {"block": name, "limits": failures, "joint": False}
+        direct.extend(failures)
+    relevant = sorted({wid for (pi, wid, t), terms in model.spend.items() if pi == i and t == 0 and terms})
+    return {"block": None, "limits": direct, "windows": relevant, "joint": True}
+
+
+# @beacon[
+#   id=oc-allocator-plan@yield_forced_activity,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Checks forced activity in rank order against the same physical rows and buckets without plan targets; only unfundable forced lines yield and every probe shares the look deadline.,
+# ]
+def _yield_forced_activity(model, deadline):
+    """Retain a positive floor whenever admitted activity fits, never choose a voluntary wait.
+
+    This is a feasibility screen, not another value objective or an Extras
+    grant. Earlier ranks keep their admitted floors while later ranks are
+    checked. Bucket ceilings and every native row remain in the screen; only
+    the plan-to-look targets are absent. A one-line probe also fixes activity
+    to one, so a fractional activation cannot conceal an unfunded Conductor.
+    """
+    floors = {int(row.name.rsplit("|", 1)[1]): index for index, row in enumerate(model.rows)
+              if row.name.startswith("rule lines with Extras|") and row.lower > 0}
+    if not floors:
+        return {}
+    probe = copy.deepcopy(model)
+    for index in probe.room_targets:
+        probe.rows[index].upper = INF
+    for col, upper in probe.room_clamps.items():
+        probe.upper[col] = upper
+    for item in getattr(probe, "room_slacks", {}).values():
+        probe.upper[item["column"]] = 0
+    for index in floors.values():
+        probe.rows[index].lower = 0
+    changes = {}
+    for i, index in floors.items():
+        _check_time(deadline, "checking fundable forced activity", model)
+        original = model.rows[index].lower
+        active = probe.names.index(f"active|{i}")
+        probe.lower[active] = 1
+        proofs = []
+        for minimum in dict.fromkeys((original, 1.0)):
+            probe.rows[index].lower = minimum
+            check = _Run(probe, deadline)
+            check.phase("fundable forced activity", {}, protect=False)
+            funded = check.values is not None and _feasible(probe, check.values)
+            proofs.append({"lines": minimum, "funded": funded, "termination": check.termination,
+                           "proved": check.phases[-1]["proved"]})
+            if funded:
+                if minimum != original:
+                    changes[i] = {"from": original, "to": minimum, "proofs": proofs}
+                break
+            if check.termination != "Infeasible":
+                return None
+        else:
+            changes[i] = {"from": original, "to": 0, "proofs": proofs,
+                          "obstruction": _funding_obstruction(probe, i)}
+            probe.rows[index].lower = 0
+            probe.lower[active] = 0
+            probe.upper[probe.lines[i]] = 0
+    for i, change in changes.items():
+        model.rows[floors[i]].lower = change["to"]
+    return changes
+
+
 def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonical_origins=None,
            extras_order=DEFAULT_EXTRAS_ORDER, prune_seats=True, quality_state_cap=48):
+    """Keep feasible stages byte-identical; yield only an impossible forced-activity first phase."""
     started = time.perf_counter()
     periods = None if relaxed or joined else problem["periods"][:1]
     model = _build_model(problem, relaxed=relaxed, periods=periods, first_room=first_room,
@@ -2230,6 +2362,17 @@ def _stage(problem, deadline, *, relaxed, first_room=None, joined=False, canonic
     model.whole_line_step = not relaxed and not joined
     built = time.perf_counter()
     run = _ordered_solve(model, deadline, extras_order=extras_order)
+    if ((model.whole_line_step or relaxed) and run.termination == "Infeasible" and
+            run.phases and run.phases[0]["name"] == "buckets"):
+        failed = run
+        if model.whole_line_step:
+            _elastic_room_targets(model)
+        yielded = _yield_forced_activity(model, deadline)
+        if yielded is not None and (model.whole_line_step or yielded):
+            model.activity_yields = yielded
+            model.failed_target_phase = failed.phases
+            run = _ordered_solve(model, deadline, extras_order=extras_order)
+            run.cuts += failed.cuts
     timings = {"build_seconds": built - started, "phases": run.seconds,
                "total_seconds": time.perf_counter() - started}
     return model, run, timings
@@ -2314,10 +2457,10 @@ def _label_formulation(answer, stages, forecast=None):
 #   id=oc-allocator-plan@allocation,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes solved choices with native binding readings and debt versus actual Extras grants; shares the loop's wait patience and pool words without changing solved work.,
+#   comment=Publishes native choices and necessary plan-room rounding; an unfundable forced floor names its bucket or physical windows and waits by rank without changing any solved work.,
 # ]
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
-    """Publish solved work with the loop's causal readings and human row vocabulary."""
+    """Publish native work, rounding evidence and a causal ranked wait for unfunded activity."""
     from oc_allocator_loop import (
         allocation_wait, capped_assignments, digest, extras_context, forbidden_assignments, landing,
         patience_words, pool_state, row_template, summary_headline, wait_words, withdrawn_seat_reason)
@@ -2485,6 +2628,34 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 needs.append(f"{program['words']}: missing start arguments (launch mode, authority and model)")
             elif program.get("state") == "queued" and not rule.get("start_pools"):
                 why = "its queue turn waits for two unfilled looks on a pool it may use"
+            funding = (getattr(look, "activity_yields", {}).get(i) or
+                       getattr(plan, "activity_yields", {}).get(i))
+            if funding and funding["to"] == 0:
+                obstruction = funding["obstruction"]
+                limits = obstruction["limits"]
+                ids = sorted({item["window"] for item in limits if item.get("window")} or
+                             set(obstruction.get("windows", [])))
+                reference = next((w for w in problem["windows"] if w["id"] in ids), None)
+                wait = allocation_wait(program, problem["windows"], now, reference)
+                wait["until"] = until
+                bucket = any(item["kind"] == "bucket" for item in limits)
+                names = ", ".join(ids)
+                if obstruction["joint"]:
+                    where = f"its buckets and physical windows together ({names})"
+                elif bucket:
+                    where = f"its bucket on {names}"
+                elif names:
+                    where = f"the physical windows {names}"
+                else:
+                    where = "the remaining permitted routes and seat caps"
+                block = (obstruction.get("block") or "").removeprefix("role:").replace("_", " ")
+                subject = f"{block} seat" if block else "seat"
+                wait.update(reason="bucket" if bucket else wait["reason"],
+                            window=reference["id"] if reference else wait.get("window"),
+                            account=reference["account"] if reference else wait.get("account"),
+                            **{"for": where + " to have room"})
+                why = f"no permitted {subject} fits {where}; waits by rank; " + wait_words(wait)
+                row["binding_windows"] = sorted(set(row["binding_windows"]) | set(ids))
             row.update(lines=0, state="waiting", why=why,
                        wait=wait)
         row["break_even"] = patience_words(program, problem["language"])
@@ -2564,6 +2735,26 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                                  for i, p in enumerate(problem["programs"])},
                     "fleet_profiles": _profiles(look, look_run.values, first_only=True, projected_only=True),
                     "plan_profiles": _profiles(plan, plan_run.values, projected_only=True)}})
+    yields = {}
+    for stage, model in (("plan", plan), ("one look", look)):
+        for i, change in getattr(model, "activity_yields", {}).items():
+            yields.setdefault(problem["programs"][i]["key"], {})[stage] = change
+    if yields:
+        answer["solver"]["forced_activity_yields"] = yields
+    if getattr(look, "room_slacks", None):
+        rounding = []
+        for (i, wid), item in sorted(look.room_slacks.items()):
+            spent = _dot(look.spend.get((i, wid, 0), {}), look_run.values)
+            slack = look_run.values[item["column"]]
+            if slack > 0 or spent > item["allowed"]:
+                rounding.append({
+                    "program": problem["programs"][i]["key"], "window": wid, "unit": item["unit"],
+                    "target": _clean(item["target"]), "allowance": _clean(item["allowed"]),
+                    "spend": _clean(spent), "over_plan_share": _clean(max(0, spent - item["target"])),
+                    "slack": _clean(slack), "used": _clean(max(0, spent - item["allowed"]))})
+        answer["solver"]["plan_room_rounding"] = {
+            "penalty_basis": "Each overage divided by its own window limit; native units are not added.",
+            "rows": rounding, "zero_target_attempt": look.failed_target_phase}
     if previews:
         answer["solver"].update(
             preview_deciders={key: "greedy" for key in sorted(previews)},
@@ -2580,7 +2771,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps the exact network inside the measured look budget and sparsely labels capped first-order tails beyond it; both stages retain native windows proof policies and standing commitments.,
+#   comment=Preserves feasible native answers; both stages yield only unfundable forced activity while the whole-line look may round plan targets within the same deadline and unchanged windows and buckets.,
 # ]
 def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True,
           quality_state_cap: int = 48) -> dict:
@@ -2591,6 +2782,11 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
     ``required_criteria_accepted`` exposes that amended policy separately from
     ``required_criteria_proved`` and the all-stages ``proved`` flag.
     Native terminations and any canonical wait probes remain in the answer.
+    An infeasible first phase may yield only unfundable forced activity, by
+    rank, inside the same physical limits and bucket ceilings. The whole-line
+    phase may also round the plan's account-local targets; necessary normalized
+    slack precedes the existing criteria. Windows and buckets never gain slack.
+    Already feasible looks take the unchanged path and keep their exact bytes.
     Mixed-look preview rows use G1's greedy illustration outside the solve;
     their actual running costs and slots remain fixed native commitments.
     ``prune_seats=False`` disables R2 dominance but retains the pre-R2

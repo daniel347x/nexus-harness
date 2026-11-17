@@ -1,7 +1,7 @@
 """test_context_profiles.py — the context_status profile table (plugins/context-status.ts, Manager-Session-150).
 
-Every model the cast uses gets its own row (never the fallback); GPT hands off at 65% and lands by 70%, other models
-retain 60% / 65%, and Grok keeps its already-cut window target; no row carries a token price line (the plan's
+Every model the cast uses gets its own row (never the fallback); Conductors target 70%, primary/worker pairs retain
+60% / 65% (GPT 65% / 70%), and Grok keeps 90% in its already-cut window; no row carries a token price line (the plan's
 872K is a config limit, not a number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads the same
 table.
 """
@@ -12,10 +12,12 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from oc_common import context_profile, context_profiles, profile_target  # noqa: E402
+from oc_common import context_profile, context_profiles, context_role, profile_target  # noqa: E402
 
 AGENTS = HERE.parent / "agents" / "agent"
 
@@ -68,6 +70,28 @@ class ContextProfiles(unittest.TestCase):
                     self.assertEqual((r["handoff"], r["land_by"]), (0.65, 0.70))
                 else:
                     self.assertEqual((r["handoff"], r["land_by"]), (0.60, 0.65))
+                self.assertEqual(r["conductor"], max(0.70, r["handoff"]))
+                self.assertEqual(profile_target(r, 1_000_000, role="conductor"), r["conductor"])
+
+    def test_optional_conductor_field_defaults_without_changing_other_roles(self):
+        for handoff in (0.60, 0.65, 0.90):
+            prof = {"handoff": handoff, "land_by": 0.65}
+            self.assertEqual(profile_target(prof, 1_000_000, role="conductor"), max(0.70, handoff))
+            self.assertEqual(profile_target(prof, 1_000_000, role="primary"), handoff)
+            self.assertEqual(profile_target(prof, 1_000_000, role="worker"), 0.65)
+        self.assertEqual(profile_target({"handoff_tokens": 800000}, 1_000_000, role="conductor"), 0.8)
+        self.assertEqual(profile_target({"conductor": 0.75}, 1_000_000, role="conductor"), 0.75)
+
+    def test_context_role_uses_native_and_opencode_identity_not_titles(self):
+        for session, expected in [
+            ({"role": "conductor"}, "conductor"), ({"role": "Manager"}, "primary"),
+            ({"role": "worker"}, "worker"), ({"role": "helper"}, "worker"), ({"role": "base"}, "worker"),
+            ({"metadata": {"kind": "conductor"}}, "conductor"), ({"agent": "conductor"}, "conductor"),
+            ({"agent": "manager"}, "primary"), ({"title": "[ap:PROG]-001 Conductor"}, "primary"),
+            ({"agent": "conductor", "metadata": {"kind": "seat"}}, "worker"),
+            ({"agent": "conductor", "parentID": "ses_parent"}, "worker"),
+        ]:
+            self.assertEqual(context_role(session), expected)
 
     def test_gpt_uses_the_real_window(self):
         for mid in ("gpt-6-astra", "gpt-6.1-sol", "openai/gpt-6.1-sol", "gpt-6.1-sol-fast", "gpt-6-luna"):
@@ -100,8 +124,31 @@ class ContextProfiles(unittest.TestCase):
             self.assertEqual((win, lb), (1_000_000, 0.40))
             _, win, lb = oc_seat.seat_context([], "grok-4.7", land_by=0.5)
             self.assertEqual((win, lb), (500000, 0.5))
+            for role, expected in (("conductor", 0.70), ("primary", 0.60), ("worker", 0.65)):
+                self.assertEqual(oc_seat.seat_context([], "claude-opus-5-5", role=role)[2], expected)
+            self.assertEqual(oc_seat.seat_context([], "claude-opus-5-5", role="conductor", target=0.60)[2], 0.60)
+            self.assertEqual(oc_seat.seat_context([], "grok-4.7", role="conductor")[1:], (500000, 0.90))
         finally:
             oc_seat.catalog_window = real
+
+    def test_resume_check_uses_the_sessions_role_and_preserves_its_stamp(self):
+        import oc_seat
+        messages = [{"type": "assistant", "time": {"completed": 1}, "tokens": {"input": 660000}}]
+        for kind, target, expected in [
+            ("conductor", None, 0), ("seat", None, 3), ("primary", None, 3),
+            ("conductor", .60, 3), ("conductor", .75, 0),
+        ]:
+            session = {"model": {"providerID": "mock", "id": "claude-opus-5-5"},
+                       "metadata": {"kind": kind, "context_target": target}}
+            args = SimpleNamespace(sid="ses_fixture", row=None, model=None, variant=None, window=None,
+                                   land_by=None, check_only=True, force=False, extend=False)
+            with patch.object(oc_seat, "checked_row", side_effect=lambda row, **kw: row), \
+                 patch.object(oc_seat, "resolve_sid", side_effect=lambda sid: sid), \
+                 patch.object(oc_seat, "oc_request", return_value=(200, session)), \
+                 patch.object(oc_seat, "oc_status", return_value=(True, {})), \
+                 patch.object(oc_seat, "oc_messages", return_value=messages), \
+                 patch.object(oc_seat, "catalog_window", return_value=1_000_000):
+                self.assertEqual(oc_seat.cmd_resume(args), expected)
 
 
 if __name__ == "__main__":

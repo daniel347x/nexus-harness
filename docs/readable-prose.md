@@ -55,10 +55,10 @@ Targeted offline check: `node --test scripts/test_readable_prose.mjs`.
 ## GPT context targets
 
 The single GPT row in `plugins/context-status.ts` advises primary sessions to
-hand off at 65% and workers to land by 70% of their real window (566,800 and
-610,400 tokens on the 872K plan window). `oc_common.context_profile`, seat resume
+hand off at 65%, Conductors at 70%, and workers to land by 70% of their real window
+(566,800 and 610,400 tokens on the 872K plan window). `oc_common.context_profile`, seat resume
 and the Claude host read that same table; there is no second GPT target constant.
-Other model profiles and explicit argument/launch target overrides are unchanged.
+Conductor targets are separate from primary/worker targets; explicit argument/launch target overrides win.
 These are advisory targets: finish the coherent piece in hand, not a new refusal,
 context truncation or forced compaction.
 
@@ -70,7 +70,8 @@ under the previous rule. Shorter joins remain possible. This is not a hard safe
 boundary or a claim that a provider/model emission bug is eliminated.
 
 Install through the same `--activate` command. The tool's profile table hot-loads
-for existing sessions; script callers read it from disk. A session already given
-an explicit launch target keeps that override. Existing history is never trimmed.
-Targeted check: `python3 -m pytest scripts/test_context_profiles.py -q` (also
+for existing sessions; script callers read it from disk. The Claude host loads role-selection
+code at startup (`oc.sh claude_restart --warm`), then reads the table on every report.
+A session already given an explicit launch target keeps that override. Existing history is never trimmed.
+Targeted check: `bash scripts/run_tests.sh scripts/test_context_profiles.py` (also
 executes the actual TypeScript tool tests).
