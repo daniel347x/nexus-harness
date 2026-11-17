@@ -850,6 +850,27 @@ def test_direct_loop_render_uses_observed_state_when_compiled_programs_have_no_c
     assert "I would pause conversation view." in text
 
 
+@pytest.mark.parametrize("source", ["current", "row"])
+def test_fix20_paragraph_and_row_use_observed_two_not_saved_zero(display_0245, source):
+    f = display_0245
+    row = f["allocation"]["programs"][1]
+    program = f["programs"]["programs"][1]
+    saved = {"state": "running", "lines": 0, "observed_lines": 2}
+    program["current"] = copy.deepcopy(saved)
+    row.update(state="running", lines=1)
+    if source == "row":
+        row["observed"] = copy.deepcopy(saved)
+    before = copy.deepcopy(f)
+    paragraph = module()._dry_paragraph(f["allocation"], {program["key"]: program})
+    assert "I would run daemon fixes at 1 line instead of 2 lines." in paragraph
+    assert "instead of 0 lines" not in paragraph
+    text = module().render(f["allocation"], {"mode": "dry_run"}, f["programs"])
+    line = next(line for line in text.splitlines() if line.startswith("daemon fixes · "))
+    assert "2 lines · would run 1 line" in line
+    assert "I would run daemon fixes at 1 line instead of 2 lines." in text
+    assert f == before
+
+
 @pytest.fixture
 def local_clock(monkeypatch):
     with monkeypatch.context() as clock:

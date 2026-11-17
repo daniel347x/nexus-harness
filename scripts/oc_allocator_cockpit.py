@@ -304,10 +304,10 @@ def _note_lines(notes):
 #   id=oc-allocator-cockpit@dry_paragraph,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Summarizes observed-to-proposed changes in short sentences without repeating why lines; legacy prose keeps its facts with local timestamps and complete reasons remain above.,
+#   comment=Compares proposals with the shared observed-line projection rather than a saved serving cap; keeps short sentences and all legacy facts with local timestamps.,
 # ]
 def _dry_paragraph(allocation, compiled_index=None):
-    """Summarize proposals briefly; full reasons and login recommendations stay above."""
+    """Compare with observed lines on every call path; full reasons remain above."""
     proposals = []
     observed_any = False
     for row in allocation.get("programs") or []:
@@ -348,11 +348,15 @@ def _dry_paragraph(allocation, compiled_index=None):
 
 
 def _observation(row, compiled):
-    """Only saved observations count as facts in a nonacting view."""
+    """Prefer the saved observation count over the previous allocation's line cap."""
     if row.get("observed") is not None:
-        return row["observed"]
-    current = compiled.get("current") or {}
-    return {**current, "state": current.get("state", compiled.get("state"))}
+        observed = dict(row["observed"])
+    else:
+        current = compiled.get("current") or {}
+        observed = {**current, "state": current.get("state", compiled.get("state"))}
+    if observed.get("observed_lines") is not None:
+        observed["lines"] = observed["observed_lines"]
+    return observed
 
 
 def _would(row, observed):
