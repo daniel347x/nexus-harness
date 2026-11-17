@@ -1,5 +1,6 @@
 """All corrections use a fake Workflowy. Nothing here can write a live note."""
 import asyncio
+import copy
 import json
 from pathlib import Path
 
@@ -93,6 +94,87 @@ def test_unknown_yaml_date_does_not_refuse_a_good_read(tmp_path, monkeypatch):
     wf.notes["ladders"] = wf.notes["ladders"].replace("roles:", "reviewed: 2026-11-16\nroles:")
     result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
     assert result["ladders"]["block"]["reviewed"] == "2026-11-16"
+
+
+CONDUCTOR_CASES = json.loads(
+    (Path(__file__).parent / "fixtures/allocator/compile/conductor-envelope.json").read_text(encoding="utf-8")
+)["cases"]
+
+
+@pytest.mark.parametrize("case", CONDUCTOR_CASES, ids=lambda case: case["name"])
+def test_running_conductor_envelope_reaches_compiler_and_cockpit(case, agents):
+    import oc_allocator_compile as compile
+    import oc_allocator_cockpit as cockpit
+
+    # A wrapper with a different model and level must not supply a missing cast.
+    (agents / "conductor.md").write_text("---\nmodel: anthropic/claude-test#high\n---\n")
+    root = "[ap:P]"
+    running = {"sessions": [{"program": root, "role": "conductor", "agent": "conductor", **case["session"]}]}
+    original = copy.deepcopy(running)
+    wf = FakeWorkflowy({root: ""})
+    data = run(statements._program(wf, root, running))
+    assert data["conductor_model"] == case["expected_model"]
+    assert data["cast"] == [{"role": "Conductor", "model": case["expected_model"]}]
+    assert data["running_sessions"] == original["sessions"]
+    assert running == original and not wf.calls
+
+    compiled = compile.compile_programs({
+        "ladders": {"block": {
+            "seat_ladders": {"conductor": {"preferred": ["conductor"]}},
+            "roles": {"Conductor": "conductor"},
+        }},
+        "queue": {"entries": [{"program": root}]}, "programs": {root: data},
+    }, {}, str(agents))["programs"][0]
+    cast = compiled["cast"]
+    assert len(cast) == 1 and cast[0].get("seat") == case["expected_seat"]
+    selected = {"seats": {"conductor": {"agent": "conductor", "seat": "claude-opus-5-5@xhigh"}}}
+    display = cockpit._seats(selected, compiled)
+    if case["expected_seat"] is None:
+        assert "seat" not in cast[0] and not cast[0].get("routes")
+        assert display == "conductor: claude-opus-5-5@xhigh (cast unreadable)"
+    elif case["expected_seat"] == "claude-opus-5-5@xhigh":
+        assert cast[0]["routes"] == [{"agent": None, "pool": "claude"}]
+        assert display == "as written"
+    else:
+        assert display == "conductor: claude-opus-5-5@xhigh"
+
+
+@pytest.mark.parametrize("source", ["policy", "program interface"])
+def test_declared_conductor_model_still_precedes_running_fallback(source):
+    note = "```yaml\npolicy: {conductor_model: anthropic/declared-model#max}\n```\n"
+    if source == "program interface":
+        note += ("```yaml\nprogram_interface:\n  sessions:\n"
+                 "    - execution: {model: anthropic/interface-model, variant: high}\n```\n")
+    running = {"sessions": [{"program": "p", "role": "conductor", "model": {
+        "providerID": "anthropic", "id": "claude-opus-5-5", "variant": "xhigh",
+    }}]}
+    result = run(statements._program(FakeWorkflowy({"p": note}), "p", running))
+    expected = "anthropic/interface-model#high" if source == "program interface" else "anthropic/declared-model#max"
+    assert result["conductor_model"] == expected
+    assert result["cast"] == [{"role": "Conductor", "model": expected}]
+
+
+def test_running_conductor_fallback_keeps_last_matching_session():
+    def session(program, role, model_id, variant):
+        return {"program": program, "role": role, "model": {
+            "providerID": "anthropic", "id": model_id, "variant": variant,
+        }}
+
+    running = {"sessions": [
+        session("p", "conductor", "older-model", "high"),
+        session("p", "Conductor", "claude-opus-5-5", "xhigh"),
+        session("other", "conductor", "other-program", "max"),
+        session("p", "implementer", "worker-model", "max"),
+    ]}
+    result = run(statements._program(FakeWorkflowy({"p": ""}), "p", running))
+    assert result["conductor_model"] == "anthropic/claude-opus-5-5#xhigh"
+    assert result["running_sessions"] == [row for row in running["sessions"] if row["program"] == "p"]
+
+
+@pytest.mark.parametrize("running", [None, {"sessions": [{"program": "other", "role": "conductor"}]}])
+def test_no_observed_conductor_does_not_invent_a_cast_row(running):
+    result = run(statements._program(FakeWorkflowy({"p": ""}), "p", running))
+    assert result["conductor_model"] is None and result["cast"] == []
 
 
 @pytest.mark.parametrize("bad_key", ["seat_ladders", "allocator_queue"])

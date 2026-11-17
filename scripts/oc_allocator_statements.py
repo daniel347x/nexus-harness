@@ -81,7 +81,14 @@ def _required(note, key, where):
     return block
 
 
+# @beacon[
+#   id=oc-allocator-statements@program,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Joins policy and declared cast with the running Conductor's provider id and thinking level; accepts legacy modelID and leaves missing identities unreadable.,
+# ]
 async def _program(wf, root, running=None):
+    """Keep declared model precedence; normalize the running envelope without guessing."""
     title, note = await wf.read_note(root)
     policy_block = extract_yaml_block(note, "policy") or {}
     policy = policy_block.get("policy") or {}
@@ -118,10 +125,18 @@ async def _program(wf, root, running=None):
     if current and not result["conductor_model"]:
         model = current[-1].get("model")
         if isinstance(model, dict):
-            model = f"{model.get('providerID')}/{model.get('modelID')}"
+            provider = model.get("providerID")
+            identifier = model.get("id") or model.get("modelID")
+            variant = model.get("variant")
+            readable = all(isinstance(value, str) and value.strip() and value not in ("?", "None", "unknown")
+                           for value in (provider, identifier))
+            model = f"{provider}/{identifier}" if readable else None
+            if model and variant:
+                model += f"#{variant}"
         result["conductor_model"] = model
     result["running_sessions"] = [row for row in (running or {}).get("sessions", []) if row.get("program") == root]
-    if result["conductor_model"]:
+    if result["conductor_model"] or current:
+        # Preserve the observed role even when its identity cannot be compared.
         result["cast"].append({"role": "Conductor", "model": result["conductor_model"]})
     return result
 
