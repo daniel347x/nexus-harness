@@ -1,0 +1,8 @@
+{
+  "purpose": "Six open-care programs prefer Kimi; standing handoffs never lend a seat before it is free.",
+  "cap": 4,
+  "programs": 6,
+  "kimi": "kimi-k3.1-pro@max",
+  "opus": "claude-opus-5-5@xhigh",
+  "outside_sessions": 2
+}

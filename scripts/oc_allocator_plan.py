@@ -1479,12 +1479,20 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         model.row(-INF, 1, {col: 1 for col in programs.values()}, f"one queued start per account|{account}")
     for pool, cap in problem.get("seat_caps", {}).items():
         terms = dict(model.standing_slots.get(pool, {}))
+        # Standing handoff seats are not transferable in period zero. Each
+        # working block pays only for additions above its own standing booking.
+        booked = sum(pools.get(pool, 0) for program in problem["programs"]
+                     for pools in program.get("seat_cap_standing", {}).values())
+        if any("seat_cap_standing" in p for p in problem["programs"]):
+            terms = {}
+        additions = {}
         for (i, name, key, account), (col, _, route) in model.selections.items():
             if route["pool"] != pool:
                 continue
             block = model.blocks[i][name]
+            group = additions.setdefault((i, name), {})
             if block["ladder"] == "implementers":
-                terms[col] = 1
+                group[col] = 1
                 continue
             program = problem["programs"][i]
             options = _options(program)
@@ -1494,7 +1502,7 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
             if not occupied_levels:
                 continue
             if len(occupied_levels) == len(options):
-                terms[col] = 1
+                group[col] = 1
                 continue
             occupied = model.var(1, f"occupied support|{i}|{name}|{key}|{account}", True)
             model.row(-INF, 0, {occupied: 1, col: -1}, f"occupied support needs its seat|{i}|{name}|{key}")
@@ -1502,15 +1510,24 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                       f"occupied support needs an active audit|{i}|{name}|{key}")
             gate = {occupied: -1, col: 1, **{audit: 1 for audit in occupied_levels}}
             model.row(-INF, 1, gate, f"active support occupies a slot|{i}|{name}|{key}")
-            terms[occupied] = 1
-        model.row(-INF, cap, terms, f"remaining seat cap|{pool}|0")
+            group[occupied] = 1
+        for (i, name), group in additions.items():
+            standing = problem["programs"][i].get("seat_cap_standing", {}).get(name, {}).get(pool, 0)
+            if not standing:
+                _add(terms, group)
+            else:
+                extra = model.var(INF, f"new capped seats|{pool}|{i}|{name}")
+                model.row(-INF, standing, {**group, extra: -1},
+                          f"standing capped seats stay booked|{pool}|{i}|{name}")
+                terms[extra] = 1
+        model.row(-INF, max(0, cap - booked), terms, f"remaining seat cap|{pool}|0")
         for t, period in enumerate(periods[1:], 1):
             duration = (period["end"] - period["start"]) / 3600
             terms = {}
             for (i, pt, name, key, account), hours in model.hours.items():
                 if pt == t and any(w["account"] == account and w["pool"] == pool for w in problem["windows"]):
                     _add(terms, hours, 1 / duration)
-            model.row(-INF, cap, terms, f"remaining seat cap|{pool}|{t}", resource=True)
+            model.row(-INF, max(0, cap), terms, f"remaining seat cap|{pool}|{t}", resource=True)
     _window_limits(model, first_room)
     _check_time(deadline, "finishing the model", model)
     return model

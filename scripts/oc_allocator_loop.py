@@ -334,7 +334,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native debits overhead and captured observations with explicitly labelled ChatGPT same-plan priors; target-account measurements win and missing source prices stay visible.,
+#   comment=Joins native prices and labelled ChatGPT priors with capped-pool standing bookings; observed sessions are matched once and departing seats stay booked until a later look confirms freedom.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -593,15 +593,15 @@ def build_problem(windows, programs, prices, state, now):
         if unknown_flights:
             p.setdefault("notes", []).append(
                 f"{len(unknown_flights)} running seats have an unmeasured in-flight commitment; nothing pauses for that")
-    caps = {pool: max(0, cap - prices.get("occupied_seats", {}).get(pool, 0))
-            for pool, cap in programs.get("seat_caps", {}).items()}
-    return {"schema": "seat-allocation-problem/2", "now": now, "seed": programs.get("seed", 1),
+    problem = {"schema": "seat-allocation-problem/2", "now": now, "seed": programs.get("seed", 1),
             "horizon_hours": programs.get("horizon_hours", 168), "periods": periods,
             "windows": adapted, "programs": rows,
-            "seat_caps": caps,
+            "seat_caps": copy.deepcopy(programs.get("seat_caps", {})),
             "kappa_line_hours": cfg["kappa_line_hours"],
             "language": copy.deepcopy(language(programs)),
             "rules": copy.deepcopy(programs.get("rules", {}))}
+    book_seat_caps(problem, prices)
+    return problem
 
 
 # @beacon[
@@ -1169,7 +1169,7 @@ def standing_allocation(p, current):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices standing work on its captured accounts without seeding the fresh ChatGPT fleet lock; new choices share one account and every scoped watch and p90 wall still binds.,
+#   comment=Keeps departing capped seats booked while pricing standing work on captured accounts; new choices share one ChatGPT account and every native watch and p90 wall still binds.,
 # ]
 class FillRoom:
     """Keep captured native bookings separate from the one fresh ChatGPT account lock."""
@@ -1178,6 +1178,7 @@ class FillRoom:
         self.problem = problem
         self.used, self.own, self.counts, self.logins = {}, {}, {}, {}
         self.slots, self.account_choices = {}, {}
+        self.cap_taken = {}
         self.standing_unknowns = {}
         for p in problem["programs"]:
             if p["state"] == "running":
@@ -1199,19 +1200,29 @@ class FillRoom:
         self.standing_unknowns.pop(key, None)
         self.own = {pair: parts for pair, parts in self.own.items() if pair[0] != key}
         self.slots = {pair: count for pair, count in self.slots.items() if pair[0] != key}
+        self.cap_taken = {pair: count for pair, count in self.cap_taken.items() if pair[0] != key}
         self.account_choices = {pair: account for pair, account in self.account_choices.items() if pair[0] != key}
         self.used = {wid: sum(mu for (_program, window), parts in self.own.items()
                               if window == wid for mu, _ in parts)
                      for wid in {pair[1] for pair in self.own}}
         self.counts = {pool: sum(count for (_program, candidate), count in self.slots.items()
                                 if candidate == pool) for pool in {pair[1] for pair in self.slots}}
+        self.cap_counts()
         self.logins = {pool: account for (_program, pool), account in sorted(self.account_choices.items())}
 
     def adopt(self, trial):
-        for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns"):
+        for name in ("used", "own", "counts", "logins", "slots", "account_choices", "standing_unknowns", "cap_taken"):
             setattr(self, name, getattr(trial, name))
 
-    def take(self, p, ladder, seat, hours, *, slots=1, extra=False):
+    def cap_counts(self):
+        """A departing block cannot lend its standing slot to another block."""
+        base = {(p["key"], name, pool): count for p in self.problem["programs"]
+                for name, pools in p.get("seat_cap_standing", {}).items() for pool, count in pools.items()}
+        for pool in self.problem.get("seat_caps", {}):
+            self.counts[pool] = sum(max(base.get(key, 0), self.cap_taken.get(key, 0))
+                                    for key in base.keys() | self.cap_taken.keys() if key[2] == pool)
+
+    def take(self, p, ladder, seat, hours, *, slots=1, extra=False, cap_key=None):
         # A dormant support choice still binds quality and permission, not room.
         if hours <= 0:
             return True, None
@@ -1232,8 +1243,13 @@ class FillRoom:
             return False, next((w for w in self.problem["windows"] if w["account"] == seat["account"] and
                                 number(w.get("used")) and number(w.get("limit")) and
                                 w["used"] >= cfg["window_watch"] * w["limit"]), None)
-        if pool in caps and self.counts.get(pool, 0) + slots > caps[pool]:
-            return False, None
+        cap_pair = (p["key"], cap_key or ladder, pool)
+        if pool in caps:
+            base = p.get("seat_cap_standing", {}).get(cap_key or ladder, {}).get(pool, 0)
+            taken = self.cap_taken.get(cap_pair, 0)
+            increase = max(base, taken + slots) - max(base, taken)
+            if increase and self.counts.get(pool, 0) + increase > caps[pool]:
+                return False, None
         pending = []
         for w in self.problem["windows"]:
             if window_stale(w, now):
@@ -1282,6 +1298,9 @@ class FillRoom:
         for wid, key, own, total in pending:
             self.own[key], self.used[wid] = own, total
         self.counts[pool] = self.counts.get(pool, 0) + slots
+        if pool in caps:
+            self.cap_taken[cap_pair] = self.cap_taken.get(cap_pair, 0) + slots
+            self.cap_counts()
         key = (p["key"], pool)
         self.slots[key] = self.slots.get(key, 0) + slots
         if pool == "chatgpt":
@@ -1328,6 +1347,142 @@ def work_factor(p, row, ladder, seat, roles):
               option.get("eta", {}).get(ladder, 0) * row.get("lines", 0) +
               p.get("overhead_seat_hours_per_hour", {}).get(ladder, 0))
     return factor * len(roles) / max(1, len(p["ladders"].get(ladder, {}).get("roles", [])))
+
+
+def capped_bookings(problem, p, row):
+    """Read working capped blocks and exact seat tickets from recorded choices."""
+    bookings, tickets = {}, []
+    for ladder, chosen, block, roles in allocation_groups(p, row):
+        name = ("role:" + roles[0] if len(roles) == 1 and
+                roles[0] in (row.get("role_seats") or {}) else ladder)
+        for seat in chosen if isinstance(chosen, list) else [chosen]:
+            if work_factor(p, row, ladder, seat, roles) <= 0:
+                continue
+            routes = [s for s in routes_for(p, ladder, problem["windows"], block)
+                      if s["seat"] == seat.get("seat")]
+            pool = next((s["pool"] for s in routes if s["agent"] == seat.get("agent")), None)
+            if pool is None:
+                cells = price_cell(p, seat, ladder)
+                pool = next((w["pool"] for w in problem["windows"] if w["id"] in cells), None)
+            pool = str(pool or "").split(":", 1)[0]
+            if pool not in problem.get("seat_caps", {}):
+                continue
+            count = seat.get("lines", 1) if ladder == "implementers" else 1
+            pools = bookings.setdefault(name, {})
+            pools[pool] = pools.get(pool, 0) + count
+            tickets.extend((pool, seat["seat"], tuple(str(r).replace("_", " ").replace("-", " ").casefold()
+                                                      for r in roles)) for _ in range(count))
+    return bookings, tickets
+
+
+# @beacon[
+#   id=oc-allocator-loop@book_seat_caps,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Matches every capped session against one recorded working seat; unmatched queue and outside sessions reduce new room while standing handoff bookings remain nontransferable.,
+# ]
+def book_seat_caps(problem, prices):
+    """Freeze physical occupancy for this look; only a later observation frees it."""
+    limits = problem.setdefault("seat_cap_limits", copy.deepcopy(problem.get("seat_caps", {})))
+    tickets, roots = {}, {}
+    for p in problem["programs"]:
+        for root in (p["key"], p.get("program")):
+            if root:
+                roots[root] = p["key"]
+        current, _ = standing_allocation(p, p["current"])
+        booked, tickets[p["key"]] = capped_bookings(problem, p, current) if p["state"] == "running" else ({}, [])
+        p["seat_cap_standing"] = booked
+    occupied = {}
+    sessions = (prices.get("running") or {}).get("sessions")
+    if sessions is None:
+        occupied.update(prices.get("occupied_seats") or {})
+    else:
+        seen = set()
+        for session in sessions:
+            sid = session.get("sid")
+            if sid and sid in seen:
+                continue
+            if sid:
+                seen.add(sid)
+            pool = str(session.get("pool") or "").split(":", 1)[0]
+            if pool not in limits:
+                continue
+            key = roots.get(session.get("program"))
+            seat = observed_seat(session)
+            role = str(session.get("seat_role") or session.get("role") or "").replace(
+                "_", " ").replace("-", " ").casefold()
+            match = next((t for t in tickets.get(key, []) if t[0] == pool and
+                          seat and t[1] == seat["seat"] and role in t[2]), None)
+            if match:
+                tickets[key].remove(match)
+            else:
+                occupied[pool] = occupied.get(pool, 0) + 1
+    problem["seat_cap_occupied"] = occupied
+    problem["seat_caps"] = {pool: max(0, cap - occupied.get(pool, 0)) for pool, cap in limits.items()}
+    problem["seat_cap_notes"] = []
+    for pool, cap in limits.items():
+        standing = sum(pools.get(pool, 0) for p in problem["programs"]
+                       for pools in p["seat_cap_standing"].values())
+        total = standing + occupied.get(pool, 0)
+        if total > cap:
+            problem["seat_cap_notes"].append(
+                f"{pool.title()} is over its {cap}-seat cap: {total} standing or observed seats; "
+                "standing work stays and new seats use the next permitted pool")
+
+
+# @beacon[
+#   id=oc-allocator-loop@enforce_seat_caps,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Rechecks the union of standing and proposed capped seats after every override; prefers the decider choice then admitted overflow without lending a departing handoff slot.,
+# ]
+def enforce_seat_caps(problem, allocation, *, preferred=None, fresh_logins=None):
+    """One final cap authority for looks and undo; no new pause or refusal gate."""
+    room = FillRoom(problem)
+    preferred = {r["key"]: r for r in (preferred or {}).get("programs", [])}
+    for row in allocation["programs"]:
+        p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
+        if p is None:
+            continue
+        room.release(p)
+        def excess(candidate):
+            booked, _ = capped_bookings(problem, p, candidate) if candidate.get("lines", 0) > 0 and (
+                candidate.get("state") in {"running", "starting"}) else ({}, [])
+            bad = set()
+            for pool, cap in problem.get("seat_caps", {}).items():
+                increase = sum(max(0, pools.get(pool, 0) -
+                                   p.get("seat_cap_standing", {}).get(name, {}).get(pool, 0))
+                               for name, pools in booked.items())
+                if increase and room.counts.get(pool, 0) + increase > cap:
+                    bad.add(pool)
+            return bad
+        bad = excess(row)
+        if bad:
+            original = preferred.get(row["key"])
+            if original and not excess(original):
+                row.update(copy.deepcopy(original))
+                reserve_current(room, p, row)
+            else:
+                overflow = copy.deepcopy(p)
+                overflow.update(pinned_until=None, pinned_allocation=None)
+                replacement = fill_program(problem, overflow, room, extra=set(row.get("extras_accounts", [])),
+                                           fresh_logins=fresh_logins)
+                row.update(replacement)
+            for pool in sorted(bad):
+                limit = problem.get("seat_cap_limits", problem["seat_caps"])[pool]
+                count = "four" if limit == 4 else str(limit)
+                row["why"] += (f"; {pool.title()} is full: {count} seats already booked or observed; "
+                               "its next permitted seat is used until a handoff frees room")
+            row["changes"].append({"what": "the seat cap takes precedence over the stand or undo",
+                                   "applies_at": "next handoff"})
+            if fresh_logins is not None:
+                fresh_logins[row["key"]] = {pool: label for pool, label in row.get("logins", {}).items()
+                                            if pool in {"claude", "chatgpt"}}
+        elif row.get("lines", 0) > 0 and row.get("state") in {"running", "starting"}:
+            reserve_current(room, p, row)
+    allocation.setdefault("notes", []).extend(
+        n for n in problem.get("seat_cap_notes", []) if n not in allocation.get("notes", []))
+    allocation["waiting"] = [{"key": r["key"], **r["wait"]} for r in allocation["programs"] if r.get("wait")]
 
 
 def cost_profile(p, row, windows, hours=1, *, trusted=False):
@@ -1469,12 +1624,15 @@ def forced_accounts(p, windows=(), after=None):
 #   id=oc-allocator-loop@reserve_current,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Replaces native costs and working slots with optional recorded-cast completion for standing work; dormant choices take no slot and missing identities remain explicit.,
+#   comment=Replaces native costs and working slots with optional recorded-cast completion; capped standing slots remain booked across departures and dormant choices take no slot.,
 # ]
 def reserve_current(room, p, row, *, complete=False):
     """Replace work; complete only retained standing facts, never a new proposed cast."""
     row, unknown = standing_allocation(p, row) if complete else (row, [])
     room.release(p)
+    for name, pools in capped_bookings(room.problem, p, row)[0].items():
+        for pool, count in pools.items():
+            room.cap_taken[p["key"], name, pool] = count
     if unknown:
         room.standing_unknowns[p["key"]] = unknown
     hours = (room.problem["periods"][0]["end"] - room.problem["now"]) / 3600
@@ -1496,6 +1654,7 @@ def reserve_current(room, p, row, *, complete=False):
                 if route["pool"] == "chatgpt":
                     room.logins["chatgpt"] = "chatgpt:" + row.get("logins", {}).get("chatgpt", route["account"].split(":")[-1])
                     room.account_choices[key] = room.logins["chatgpt"]
+    room.cap_counts()
 
 
 def row_template(p):
@@ -1750,7 +1909,8 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                     role_share = len(block["roles"]) / max(1, len(p["ladders"][ladder].get("roles", [])))
                     need = hours * (factor * (row["lines"] if ladder != "implementers" else 1) + overhead) * role_share
                     candidate = copy.deepcopy(trial)
-                    fits, refused = candidate.take(p, ladder, seat, need, extra=extra)
+                    fits, refused = candidate.take(p, ladder, seat, need, extra=extra,
+                                                   cap_key=f"role:{override_role}" if override_role else ladder)
                     if fits and p["state"] == "queued" and ladder == "implementers" and (
                             seat.get("account") not in rule["start_pools"]):
                         fits = False
@@ -3454,7 +3614,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins rules and previews before deciding and books structured Extras; ranked pause actions retain the binding account and login notices share one changed-set Manager message.,
+#   comment=Joins rules and previews before deciding then rechecks capped seats after stability and overrides; handoff slots remain booked and login notices share one changed-set Manager message.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
@@ -3466,6 +3626,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     Saved waits retain the decider's binding account when a route was closed.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
+    prices["running"] = copy.deepcopy(running)
     for p in programs["programs"]:
         if not p.get("program"):
             old_key = p["key"]
@@ -3544,9 +3705,11 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     previous_ids = {}
     for a in sorted(history, key=lambda a: (a["at"], a["id"])):
         previous_ids[a["key"]] = a["id"]
+    preferred = copy.deepcopy(allocation)
     for row in allocation["programs"]:
         p = next(p for p in problem["programs"] if p["key"] == row["key"])
         keep_stable(row, p, cfg, now, windows=problem["windows"])
+    enforce_seat_caps(problem, allocation, preferred=preferred, fresh_logins=fresh_logins)
     perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
                           hard_accounts, crash=crash)
     perform_overhead_notices(record, path, problem, history, last)
@@ -3762,16 +3925,8 @@ def read_live(args, state):
     except Exception as exc:
         running = {"sessions": [], "notes": [f"running observation unreadable: {exc}"]}
         prices.setdefault("notes", []).extend(running["notes"])
-    queue_roots = {p.get("program") for p in programs["programs"] if p.get("program")}
-    queue_roots.update(p.get("started_root") for p in state.get("programs", {}).values() if p.get("started_root"))
-    occupied = {}
-    for row in running.get("sessions", []):
-        if row.get("program") in queue_roots:
-            continue
-        pool = str(row.get("pool") or "").split(":", 1)[0]
-        if pool in programs["seat_caps"]:
-            occupied[pool] = occupied.get(pool, 0) + 1
-    prices["occupied_seats"] = occupied
+    # The problem join matches all observations against recorded working seats.
+    # Queue membership alone is not evidence that a session is already booked.
     prices["running"] = running
     prices["remaining_hours"] = importlib.import_module("oc_allocator").DEFAULT_REMAINING_HOURS
     if args.windows:
@@ -3924,7 +4079,7 @@ def timer(action):
 #   id=oc-allocator-loop@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies modes and six-hour undo under the lock; freeze clears the ChatGPT edge anchor and a refused undo preserves the serving allocation while keeping Dan's pin.,
+#   comment=Applies modes and six-hour undo under the lock with the shared capped-seat recheck; full pools use admitted overflow and a definitely unsent undo preserves the serving allocation.,
 # ]
 def main(argv=None):
     """Mode commands and journaled undo; freeze leaves only login recommendations.
@@ -3983,10 +4138,32 @@ def main(argv=None):
                 saved.update(pinned_until=now + cfg["seat_stand_hours"] * 3600,
                              pinned_allocation=copy.deepcopy(previous))
                 undo_not_sent = False
+                # Undo uses the same post-override cap owner as a normal look.
+                # Its recorded observations stay booked until the next look.
+                cap_problem = copy.deepcopy(record["problem"])
+                cap_problem["now"] = now
+                for program in cap_problem["programs"]:
+                    current = state["programs"].get(program["key"], {})
+                    program["current"] = {**program["current"], **allocation_fields(current)}
+                    program["state"] = current.get("state", program["state"])
+                book_seat_caps(cap_problem, {"occupied_seats": cap_problem.get("seat_cap_occupied", {})})
+                cap_allocation = copy.deepcopy(allocation)
+                for candidate in cap_allocation.get("programs", []):
+                    current = state["programs"].get(candidate["key"], {})
+                    candidate.update(allocation_fields(current))
+                    candidate["state"] = current.get("state", candidate["state"])
+                    if candidate["key"] == key:
+                        candidate.update(copy.deepcopy(previous), state="running",
+                                         why="Dan undoes the last change and pins the previous allocation for six hours")
+                enforce_seat_caps(cap_problem, cap_allocation)
+                restored = next((r for r in cap_allocation.get("programs", []) if r["key"] == key), None)
+                if restored:
+                    previous = allocation_fields(restored)
+                    saved["pinned_allocation"] = copy.deepcopy(previous)
                 if row and row["state"] != "not_on_queue" and can_act(state, row):
                     p = next(p for p in record["problem"]["programs"] if p["key"] == key)
-                    restored = {**row, **copy.deepcopy(previous), "state": "running",
-                                "why": "Dan undoes the last change and pins the previous allocation for six hours"}
+                    restored = restored or {**row, **copy.deepcopy(previous), "state": "running",
+                                            "why": "Dan undoes the last change and pins the previous allocation for six hours"}
                     change = change_for(restored, {**p, "current": allocation_fields(saved)}, now)
                     if change:
                         args_out = ["steer", key, "--allocator", "--writes", "--file", "-", "--record"]
