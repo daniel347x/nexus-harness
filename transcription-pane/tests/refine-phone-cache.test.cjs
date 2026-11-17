@@ -34,7 +34,7 @@ function phoneFixture() {
         usage:{cache_read_input_tokens:31000,cache_creation_input_tokens:1400,cache_creation:{ephemeral_1h_input_tokens:1400}}}));
     }};
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=target;ctx.phone.state.selected=target.executionId;
   return {ctx,el,store,requests,bodies,setHistory(value,ends){text=value;boundaries=ends;},async refine(value='raw words'){
     el('m-draft').value=value;el('m-draft').setSelectionRange(0,0);await ctx.phone.refine();
@@ -59,4 +59,15 @@ test('phone budgeted choice is explicit and malformed cache hints cannot block u
   assert.ok(contentText(f.bodies[0].messages[0].content).includes(history));
   f.setHistory(history,'not a boundary list');await f.refine('more dictation');
   assert.ok(contentText(f.bodies[1].messages[0].content).includes(history));
+});
+
+test('U32: the phone resolves its Refine model and parts through the one resolver', async()=>{
+  const f=phoneFixture(); await f.refine();
+  assert.equal(f.bodies[0].model,'claude-opus-5-5','a fresh origin takes the shared default, as before');
+  assert.match(f.bodies[0].system[0].text,/RAW VOICE-DICTATED/,'the four parts resolve as on the desktop');
+  f.store.set('refine_anthropic_model','claude-my-own-tuned'); await f.refine();
+  assert.equal(f.bodies[1].model,'claude-my-own-tuned','a saved model id is an explicit override, catalogue or not');
+  f.store.delete('refine_anthropic_model'); f.store.set('refine_anthropic_models_list','["claude-haiku-4-5"]');
+  await f.refine();
+  assert.equal(f.bodies[2].model,'claude-opus-5-5','no saved model: the shared default, no longer the list head');
 });

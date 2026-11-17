@@ -99,8 +99,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // "Catching up", never a warning, and never a reason to blank rows, disable a button or change Send/Refine.
   const DAMAGED_ROWS = 'stored rows for this conversation are damaged; showing what the raw log allows';
   const REFUSED = new Set([400,403,404,405,409,413]);
-  const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
-  const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
+  const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
     refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
@@ -149,6 +148,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try { write(key,value); return true; }
     catch (e) { notice('Setting is only on this page: '+e.message,true,'setup-status'); return false; }
   }
+  // The one resolver's storage adapter for this page (refine-settings.js): reads honour the
+  // in-page config overlay, writes go through saveSetting so a failed store still lands on
+  // this page and says so. No local default table or fallback remains in m.js.
+  const resolverStorage = {
+    getItem: (key) => setting(key, null),
+    setItem: (key, value) => { if (!saveSetting(key, value)) throw new Error('browser storage failed'); },
+    removeItem: (key) => { state.config.delete(key); try { localStorage.removeItem(key); } catch (_) {} },
+  };
   function saveDraft(text=$('draft').value) {
     // The saved draft belongs to the selected target: a Claude executionId (never an OpenCode ses_ id here), and the
     // backend-qualified selection key separately for the OpenCode journal's exact-target checks.
@@ -3058,11 +3065,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } finally { if (state.sending === flight) state.sending=false; renderState(); renderJournals(); }
   }
 
-  function provider() { const p=setting('refine_provider','anthropic'); return Object.hasOwn(DEFAULT_MODELS,p) ? p : 'anthropic'; }
+  // Thin delegates to the one resolver (refine-settings.js): the names and return shapes
+  // stay, so U11's passage (refineContext/phoneRefine and its own reads) needs no edit.
+  function provider() { return opcRefineResolver.resolveRefineSettings(resolverStorage, 'm').provider; }
   function model(p) {
-    const saved=setting('refine_'+p+'_model'); if (saved?.trim()) return saved;
-    try { const models=JSON.parse(setting('refine_'+p+'_models_list','[]')); if (Array.isArray(models) && typeof models[0] === 'string' && models[0].trim()) return models[0]; } catch (_) {}
-    return DEFAULT_MODELS[p];
+    return opcRefineResolver.modelFor(resolverStorage, p).model;
   }
   function dictionary() {
     const terms=JSON.parse(setting('refine_dictionary','[]'));
@@ -3070,9 +3077,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return terms;
   }
   function parts() {
-    const part=(key,def,required) => { const saved=setting(key); return saved === null || (required && !saved.includes(required)) ? def : saved; };
-    return {system:part('refine_system_prompt',REFINE_DEFAULT_SYSTEM_PROMPT),context:part('refine_context_preamble',REFINE_DEFAULT_CONTEXT_PREAMBLE,'{{context}}'),
-      transcription:part('refine_transcription_preamble',REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,'{{transcription}}'),finalfence:part('refine_final_fence',REFINE_DEFAULT_FINAL_FENCE)};
+    const resolved = opcRefineResolver.resolveRefineSettings(resolverStorage, 'm').parts;
+    return {system:resolved.system, context:resolved.context, transcription:resolved.transcription, finalfence:resolved.finalfence};
   }
   function showSetup() {
     const p=provider(); $('provider').value=p; $('model').value=model(p); $('key').value=setting('refine_'+p+'_api_key','');
@@ -3083,10 +3089,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try {
       const data=JSON.parse($('import').value);
       if (!data || Array.isArray(data) || typeof data !== 'object') throw new Error('Paste a settings JSON object');
-      let count=0, saved=true;
-      for (const [key,value] of Object.entries(data)) if (IMPORTABLE.test(key) && typeof value === 'string') { saved=saveSetting(key,value) && saved; count++; }
-      showSetup(); $('import').value=''; notice('Imported '+count+' Refine settings (dictionary included when exported).'+
-        (saved ? '' : ' Browser storage failed; some settings are only on this page.'),!saved,'setup-status');
+      const result=opcRefineResolver.importCompatible(resolverStorage,data);  // one codec; the deprecated dictionary is quietly ignored
+      showSetup(); $('import').value='';
+      notice('Imported '+result.imported+' Refine settings.'
+        +(result.ignored.length ? ' The deprecated protected-terms list is no longer used; it was ignored.' : '')
+        +(result.stored ? '' : ' Browser storage failed; some settings are only on this page.'),!result.stored,'setup-status');
     } catch (e) { notice('Import not applied: '+e.message,true,'setup-status'); }
   }
   // Beneath a completed Refine's line, at xhigh or max: the red reminder of that costly level; the next notice replaces it.
