@@ -1303,8 +1303,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   existing locks, and the reply carries an `operation` receipt — the operation's `id` (an optional `operationId` in the
   body, else a server name), the captured kind, `confirmed` or `uncertain`, and per key the `prior` entry and, when
   confirmed, the `result` entry (`null` an absent entry; an uncertain key carries no `result`: unknown is never spelled
-  as absent). A failed publication answers `uncertain` with the pre-batch priors and an honest fresh read: no partial
-  commit ever existed, and whether the document was replaced whole stays unknown — never a false failure. Repeating an
+  as absent). A failed publication answers 502 `unconfirmed` (the store could not confirm the save; nothing was half-applied) with the `uncertain` receipt — pre-batch priors, no invented result — and an honest fresh read when that read works, so today's client shows the save was not confirmed. Whether the document was replaced whole stays unknown; a fresh read that proves every key's result committed answers 200 `confirmed` instead. Repeating an
   `operationId` reconciles against what actually committed. `session-notes` and `view-roots` keep their own per-key
   locked replies (their note paths above). The Programs rows (desktop and phone, live and 📦 History) read and write ★, 📌, 🔖 and
   📝 only through these kinds (`sessions.js` `adoptMarks`, one cadence for all four), and View its Recent roots. The routes

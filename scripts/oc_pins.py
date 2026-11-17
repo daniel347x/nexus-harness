@@ -140,7 +140,7 @@ class SessionPins:
     #   id=opc-history@SessionPins.apply_batch,
     #   slice_labels=opc-history,opc-marks,
     #   kind=ast,
-    #   comment=The marks layer's one promised batch over the star store's existing thread lock and WSL flock: one strict fresh read, each per-key change (from _set_change/_mark_change) applied in order to the same in-batch document, one publication, and the reply — per-key prior and result entries, the active entries and the change witness — captured while the locks still hold. A failed publication answers published=False with the priors: never a partial commit, never a false failure.,
+    #   comment=The marks layer's one promised batch over the star store's existing thread lock and WSL flock: one strict fresh read, each per-key change (from _set_change/_mark_change) applied in order to the same in-batch document, one publication, and the reply — per-key prior and result entries, the active entries and the change witness — captured while the locks still hold. A failed publication answers published=False with the priors: never a partial commit; whether the file was replaced stays unknown, and the marks route reports that unconfirmed save as a failure unless a fresh read proves the keys committed.,
     # ]
     def apply_batch(self, changes):
         """One promised batch (the marks layer's set): both locks and one strict fresh read, each
@@ -148,7 +148,8 @@ class SessionPins:
         of them changed. Answers each key's entry as it was read (prior) and as the batch left it
         (result), the document's active entries and its change witness, captured while the locks
         still hold. A failed publication answers published=False with the prior values: the
-        document was never half-applied, and whether it was replaced whole stays honestly unknown."""
+        document was never half-applied, and whether it was replaced whole stays honestly unknown.
+        The marks route reports that as 502 unconfirmed unless a fresh read proves the keys committed."""
         with self.lock:
             with self._sidecar():
                 self._stamp = None

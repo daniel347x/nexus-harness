@@ -56,11 +56,16 @@ def _number(value):
 
 
 class MarkError(Exception):
-    """A refused or failed mark request: the route answers {schemaVersion, status, error} with `code`."""
+    """A refused or failed mark request: the route answers {schemaVersion, status, error} with `code`.
 
-    def __init__(self, code, status, message):
+    payload, when set, is merged into that envelope. A failed promised-batch publication carries
+    its operation receipt there, and the fresh entries when that read works. No payload leaves
+    every other kind's envelope bytes unchanged.
+    """
+
+    def __init__(self, code, status, message, payload=None):
         super().__init__(message)
-        self.code, self.status = code, status
+        self.code, self.status, self.payload = code, status, payload
 
 
 class Query(dict):
@@ -304,21 +309,35 @@ def operation_receipt(operation, kind, entity, outcomes, status, error=None):
     return receipt
 
 
+def _results_committed(entries, outcomes):
+    """True when a fresh read shows every key's in-batch result exactly (None means absent)."""
+    if not isinstance(entries, dict) or not outcomes:
+        return False
+    for key, _prior, result in outcomes:
+        if result is None:
+            if key in entries:
+                return False
+        elif entries.get(key) != result:
+            return False
+    return True
+
+
 # @beacon[
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers uncertain — no partial commit — never a false failure. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
+#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
 # ]
 class LegacyKind:
     """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
 
     A kind declares its write promise: ``'batch'`` — one POST set is one promised mutation of the
     kind's one document, every key validated first and then applied and published by one store batch
-    callback under the store's existing locks, the reply carrying the operation receipt — or
-    ``'per-key'`` — independent per-key locked mutations, each answering its own locked result
-    (``session-notes``' C8 saves, ``view-roots``' per-op snapshots), whose grammar and replies stay
-    exactly as their owning units left them.
+    callback under the store's existing locks, the reply carrying the operation receipt. A failed
+    publication answers 502 unconfirmed with that receipt, unless a fresh read proves the keys
+    committed. ``'per-key'`` is independent per-key locked mutations, each answering its own
+    locked result (``session-notes``' C8 saves, ``view-roots``' per-op snapshots), whose grammar
+    and replies stay exactly as their owning units left them.
     """
 
     name = None
@@ -384,9 +403,13 @@ class LegacyKind:
 
     def write(self, shard, body):
         """One promised batch: every key validates first, then one store batch callback applies
-        them all and publishes once under the store's existing locks. The reply is that batch's
-        receipt — per-key prior and result values, confirmed — beside the committed entries and
-        revision captured under the same lock, never a post-lock reread."""
+        them all and publishes once under the store's existing locks. A published batch answers
+        200 with that batch's receipt — per-key prior and result values, confirmed — beside the
+        committed entries and revision captured under the same lock, never a post-lock reread.
+        A failed publication is 502 unconfirmed: the uncertain receipt (priors, the store's error,
+        no invented result), plus a fresh read's entries when that read works, so today's client
+        shows the save was not confirmed and nothing was half-applied. A fresh read that proves
+        every key's result committed answers 200 confirmed instead."""
         try:
             changes = [(key, self.prepare(key, value)) for key, value in body['set'].items()]
         except LookupError as error:
@@ -399,15 +422,25 @@ class LegacyKind:
             reply = self.envelope(batch['revision'], batch['entries'])
             return {**reply, 'operation': operation_receipt(operation, self.name, None,
                                                             batch['outcomes'], 'confirmed')}
-        # The one publication failed: no partial commit ever existed, but whether the document was
-        # replaced whole stays honestly unknown. Say uncertain with the pre-batch prior values, and
-        # the entries a fresh read can still answer (omitted when it cannot).
+        # The one publication failed. Nothing was half-applied, but whether the file was replaced
+        # stays unknown. One fresh read: prove every key's result committed, or answer 502 with
+        # the uncertain receipt and that read's entries only when the read itself worked.
+        fresh = None
         try:
-            reply = self.read(None, None)
+            fresh = self.read(None, None)
         except MarkError:
-            reply = {'schemaVersion': 1, 'kind': self.name}
-        return {**reply, 'operation': operation_receipt(operation, self.name, None, batch['outcomes'],
-                                                        'uncertain', batch['error'])}
+            fresh = None
+        if fresh is not None and _results_committed(fresh.get('entries'), batch['outcomes']):
+            return {**fresh, 'operation': operation_receipt(operation, self.name, None,
+                                                            batch['outcomes'], 'confirmed')}
+        receipt = operation_receipt(operation, self.name, None, batch['outcomes'],
+                                    'uncertain', batch['error'])
+        payload = {'kind': self.name, 'operation': receipt}
+        if isinstance(fresh, dict) and 'entries' in fresh:
+            payload['revision'] = fresh['revision']
+            payload['entries'] = fresh['entries']
+        raise MarkError(502, 'unconfirmed',
+                        'the store could not confirm the save; nothing was half-applied', payload)
 
 
 class PinsKind(LegacyKind):

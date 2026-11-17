@@ -19,6 +19,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import marks
+import mark_document
 import mark_files
 import server
 from bookmarks import Bookmarks
@@ -406,8 +407,8 @@ BATCH = {'schemaVersion': 1,
 class PromisedBatches(Twins):
     """U16: one POST set over a PinsKind store is one promised batch — every key validated first,
     one publication under the store's existing locks, an operation receipt with per-key prior and
-    result values, and uncertain (never a false failure, never a partial commit) when the one
-    publication itself fails."""
+    result values, and 502 unconfirmed (the uncertain receipt, never a partial commit, never an
+    invented success) when the one publication itself fails."""
 
     def batch_set(self, changes, operationId='op-1', kind='stars'):
         body = {'schemaVersion': 1, 'set': changes}
@@ -479,15 +480,71 @@ class PromisedBatches(Twins):
             raise OSError('publication refused')
         with patch.object(mark_files, 'publish', failing):
             status, reply = self.batch_set({'program:BATCH2': {}, 'program:BATCH1': None})
-        assert status == 200, reply  # today: 502, a false failure after earlier keys committed
+        # Today's client reads only the HTTP status: 200 let the press look saved. Base answered 502.
+        assert status == 502, reply
+        assert (reply['schemaVersion'], reply['status'], reply['kind']) == (1, 'unconfirmed', 'stars')
+        assert reply['error'] == 'the store could not confirm the save; nothing was half-applied'
         receipt = reply['operation']
-        assert receipt['status'] == 'uncertain' and 'OSError' in receipt['error'] and receipt['id'] == 'op-1'
+        assert (receipt['id'], receipt['kind'], receipt['entity'], receipt['status']) == ('op-1', 'stars', None, 'uncertain')
+        assert 'OSError' in receipt['error']
+        assert receipt['keys']['program:BATCH2']['prior'] is None
         assert receipt['keys']['program:BATCH1']['prior'] == {'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'}
         for key in ('program:BATCH2', 'program:BATCH1'):
             assert receipt['keys'][key]['status'] == 'uncertain' and 'result' not in receipt['keys'][key]
         assert self.new.bytes('stars') == before  # nothing was half-applied
         assert reply['entries'] == json.loads(before)['pins']  # an honest fresh read, never a guess
+        assert 'revision' in reply
+
+    def test_a_failed_publication_whose_fresh_read_fails_invents_no_entries(self):
+        """Publication fails, then the one fresh read fails: 502 and the receipt, with no invented entries."""
+        self.seed('stars', BATCH)
+        before = self.new.bytes('stars')
+
+        def failing(target, body):
+            raise OSError('publication refused')
+
+        real = marks.PinsKind.current
+
+        def fail_once(kind):
+            fail_once.calls += 1
+            if fail_once.calls == 1:
+                raise mark_document.ReadFailure('stars cannot be read: injected one-time read failure')
+            return real(kind)
+        fail_once.calls = 0
+
+        with patch.object(mark_files, 'publish', failing), patch.object(marks.PinsKind, 'current', fail_once):
+            status, reply = self.batch_set({'program:BATCH2': {}})
+        assert status == 502, reply
+        assert reply['status'] == 'unconfirmed'
+        assert reply['error'] == 'the store could not confirm the save; nothing was half-applied'
+        receipt = reply['operation']
+        assert (receipt['id'], receipt['kind'], receipt['entity'], receipt['status']) == ('op-1', 'stars', None, 'uncertain')
+        assert 'OSError' in receipt['error']
+        assert receipt['keys']['program:BATCH2']['prior'] is None and 'result' not in receipt['keys']['program:BATCH2']
+        assert 'entries' not in reply and 'revision' not in reply
         assert reply['kind'] == 'stars'
+        assert self.new.bytes('stars') == before
+        assert fail_once.calls == 1  # the one injected read is the failure branch's fresh read, not a second guess
+
+    def test_a_failed_publication_that_a_fresh_read_proves_committed_answers_confirmed(self):
+        """The file was replaced and the raise was after that: a fresh read of every result answers 200 confirmed."""
+        self.seed('stars', BATCH)
+        real = mark_files.publish
+
+        def wrote_then_failed(target, body):
+            real(target, body)
+            raise OSError('read-back refused')
+
+        with patch.object(mark_files, 'publish', wrote_then_failed):
+            status, reply = self.batch_set({'program:BATCH2': {}, 'program:BATCH1': None})
+        assert status == 200, reply
+        receipt = reply['operation']
+        assert receipt['status'] == 'confirmed' and 'error' not in receipt and receipt['id'] == 'op-1'
+        assert receipt['keys']['program:BATCH2']['result'] == reply['entries']['program:BATCH2']
+        assert receipt['keys']['program:BATCH1']['result'] is None
+        assert 'program:BATCH1' not in reply['entries'] and 'program:BATCH2' in reply['entries']
+        on_disk = json.loads(self.new.bytes('stars'))['pins']
+        assert 'program:BATCH2' in on_disk and 'program:BATCH1' not in on_disk
 
     def test_a_resent_operation_reconciles_against_what_committed(self):
         self.seed('stars', BATCH)

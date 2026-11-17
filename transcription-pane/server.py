@@ -2920,7 +2920,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
+    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -2948,7 +2948,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self._bounded_json(handler.body_limit)
             return self._json(200, handler.write(handler.shard_of(body), body))
         except (marks.MarkError, ReaderError) as error:
-            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+            body = {'schemaVersion': 1, 'status': error.status, 'error': str(error)}
+            extra = getattr(error, 'payload', None)
+            if extra:
+                body.update(extra)
+            return self._json(error.code, body)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
