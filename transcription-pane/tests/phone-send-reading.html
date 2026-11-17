@@ -23,7 +23,8 @@
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','drafts.js'].map(read));
     const app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const uuid='55555555-5555-4555-8555-555555555555',other='66666666-6666-4666-8666-666666666666';
-    const fx=window.sendFixture={errors:[],requests:[],unknown:[],calls:[],posts:[],receipts:new Map(),total:300,tail:100,epoch:'epoch-1',gen:1,extra:new Map()};
+    const fx=window.sendFixture={errors:[],requests:[],unknown:[],calls:[],posts:[],receipts:new Map(),total:300,tail:100,epoch:'epoch-1',gen:1,extra:new Map(),
+      pin:{leafRef:'leaf-ref-frozen',fileEpoch:'file-epoch-frozen',contextIdentity:'context-identity-frozen'}};
     // Manager A at its current generation (a reconnect issues new handles), and Manager B, another conversation.
     fx.A=()=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:fx.gen,targetRef:'target-a-'+fx.gen,sessionRef:'session-a-'+fx.gen,
       scopes:[{label:'main',scopeRef:'main-a-'+fx.gen}],title:'Manager-Session-243',createdAt:'2026-11-01T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
@@ -79,6 +80,13 @@
         const to=[fx.B,C].find(m=>m.executionId===(q.executionId||body?.executionId))||A;
         if(u.pathname==='/api/claude/sessions')return json(env({sessions:[A,fx.B,C],hasMore:false,status:'complete'}));
         if(u.pathname==='/api/claude/state')return json(env({...to,liveState:{native_session_state:'idle',primary_turn_open:false}}));
+        if(u.pathname==='/api/claude/events'&&q.targetRef&&q.leafRef&&q.fileEpoch&&!q.sessionRef&&!q.scopeRef){
+          const pinned=[A,fx.B,C].find(t=>t.targetRef===q.targetRef); if(!pinned) throw Error('unknown pinned target '+q.targetRef);
+          const info={schemaVersion:1,backend:'claude',source:pinned.source,role:pinned.role,scope:'main',uuid:pinned.uuid,executionId:pinned.executionId,
+            generation:pinned.generation,targetRef:pinned.targetRef,leafRef:q.leafRef,fileEpoch:q.fileEpoch,
+            contextIdentity:fx.pin.contextIdentity,leafUuid:null};
+          return json(env({...info,status:'complete',events:[],targetInfo:info}));
+        }
         if(u.pathname==='/api/claude/events'&&q.sessionRef===C.sessionRef){
           if(q.fileEpoch&&q.fileEpoch!==fx.cEpoch)return json(env({status:'stale-epoch',error:'host epoch changed; reselect'}),409);
           const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):0,end=fx.cRows.length;
@@ -100,8 +108,9 @@
             status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
         }
         if(u.pathname==='/api/claude/context'){const text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
-          return json(env({status:'stored',source:'host',...id(A),targetRevision:Number(q.targetRevision),text,bytes:new TextEncoder().encode(text).length,
-            turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]}));}
+          return json(env({status:'stored',source:'host',...id(A),targetRevision:Number(q.targetRevision),
+            leafRef:fx.pin.leafRef,fileEpoch:fx.pin.fileEpoch,contextIdentity:fx.pin.contextIdentity,leafUuid:null,
+            text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]}));}
         if(u.pathname==='/api/claude/send'){fx.posts.push(body);
           const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
             durable:true,acknowledged:true,status:'acknowledged'};
