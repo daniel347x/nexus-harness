@@ -334,7 +334,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins measured and prior native cells unchanged and fills missing admitted cells from frozen list prices and block tokens; cash dollars reach every applicable window and capped standing bookings remain intact.,
+#   comment=Joins native list-price fallbacks without changing finite cells; records unpriced candidates for one selected-fleet note and emits the unmeasured in-flight count once while capped standing bookings remain intact.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -354,6 +354,8 @@ def build_problem(windows, programs, prices, state, now):
     Work-account prices may use labelled same-plan priors from personal.
     A known list price fills a missing native cell with the existing prior
     spread, visibly unmeasured. Missing prices never remove an admitted seat.
+    Candidate price gaps carry identities for the cockpit's selected-fleet
+    count; an unknown in-flight count is one fleet fact, not a per-program fact.
     """
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     cfg = defaults(programs)
@@ -489,6 +491,12 @@ def build_problem(windows, programs, prices, state, now):
                             "p90": cell["p90"] if number(cell["p90"]) else evaluator._prior_p90(cell["mean"]),
                             "label": evaluator.weakest(cell["label"], "prior"),
                             "basis": cell["fallback"] or "Stage 1 native rate"}
+                applicable = [w for w in adapted if (not routes or routes & {w["pool"], w["account"]})
+                              and window_scope_matches(w, seat["seat"])]
+                if applicable and not any(number(target.get(w["id"], {}).get("mean")) for w in applicable):
+                    note = f"Unpriced seat: {p['key']} | {ladder} | {seat['seat']}"
+                    if note not in p.setdefault("notes", []):
+                        p["notes"].append(note)
         p.update(state=saved.get("state", "queued"),
                  current={k: copy.deepcopy(saved.get(k)) for k in
                           ("lines", "observed_lines", "seats", "role_seats", "audit_level", "logins",
@@ -620,9 +628,9 @@ def build_problem(windows, programs, prices, state, now):
         if "committed_p90" not in prices:
             p["committed_p90"] = {wid: combined_p90(parts, 0.5)
                                    for wid, parts in current_costs.get(p["key"], {}).items()}
-        if unknown_flights:
-            p.setdefault("notes", []).append(
-                f"{len(unknown_flights)} running seats have an unmeasured in-flight commitment; nothing pauses for that")
+    if unknown_flights and rows:
+        rows[0].setdefault("notes", []).append(
+            f"Fleet: {len(unknown_flights)} running seats have an unmeasured in-flight commitment; nothing pauses for that")
     problem = {"schema": "seat-allocation-problem/2", "now": now, "seed": programs.get("seed", 1),
             "horizon_hours": programs.get("horizon_hours", 168), "periods": periods,
             "windows": adapted, "programs": rows,
