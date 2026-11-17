@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import sys
+import conversation_rows
 import item_keys
 from tool_diff import claude_diff, recorded_value
 
@@ -2192,7 +2193,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._event,
     #   slice_labels=opc-pane,opc-rounds,
     #   kind=ast,
-    #   comment=One host row as a conversation event: prose, thinking, calls and turn facts; a result row's fixed receipt fields (origin, subtype, usage, cost); a native task row's labelled observation text plus its run id as its own runId field (a wake-up receipt's origin.runId names that task, so the rounds pop-up says what woke a round from the rows alone, across reloads). A settled main-scope prose row and each call with final input carry star {key} (item_keys: an assistant message by its provider message id, a user message by its record uuid); events adds the page's ref.,
+    #   comment=One host row as a conversation event: prose, thinking, calls and turn facts; a result row's fixed receipt fields (origin, subtype, usage, cost); a native task row's labelled observation text plus its run id as its own runId field (a wake-up receipt's origin.runId names that task, so the rounds pop-up says what woke a round from the rows alone, across reloads). A settled main-scope prose row and each call with final input carry star {key} (item_keys: an assistant message by its provider message id, a user message by its record uuid); events adds the page's ref. conversation_rows.make_row_record then merges the row's semantic facts (rowId, semanticKind, prose availability/hasProse) beside these legacy fields; events adds the page's ref.,
     # ]
     def _event(self, idx, row, cache, turns=None):
         receipt = run_id = None
@@ -2259,8 +2260,10 @@ class ClaudeFacade:
         # ☆ keys: only the main scope's session is a canonical session key (a host agent scope is its Agent call's id).
         session = item_keys.claude_session(idx.execution) if row['scope'] == 'main' else None
         message_id = row.get('message_id')
-        return item_keys.stamp_row(event, session, message_id if row['kind'] == 'assistant' else row['uuid'],
-                                   call_message=message_id)
+        item_keys.stamp_row(event, session, message_id if row['kind'] == 'assistant' else row['uuid'],
+                            call_message=message_id)
+        event.update(conversation_rows.make_row_record(event))
+        return event
 
     @staticmethod
     def _host_raw_bytes(state):
@@ -2847,16 +2850,22 @@ class ClaudeFacade:
 
     @staticmethod
     def _limit_event(row, size):
-        result = {**row, 'text': None, 'calls': [], 'status': 'response-limit', 'bodyBytes': size,
-                'thinking': [{**b, 'text': '', 'availability': 'body-limit' if b['availability'] == 'stored'
-                              else b['availability']} for b in row.get('thinking', [])]}
-        if len(json.dumps(result, ensure_ascii=False).encode()) > PAGE_LIMIT - 64 * 1024:
-            result = {'recordRef': row['recordRef'], 'kind': row['kind'], 'status': 'response-limit',
-                      'text': None, 'textBytes': row.get('textBytes'), 'bodyBytes': size,
+        # The one substitution is conversation_rows.limit_row: identity, scope/time/model, star,
+        # receipt, runId and turnEnd all stay; only the bodies go. A row still over the page
+        # reserve without any body (a pathological diagnostic list, say) sheds repeated call and
+        # diagnostic identity here -- the page bound outranks it -- but keeps the row's own facts.
+        substituted = conversation_rows.limit_row(row, body_bytes=size, limit_bytes=PAGE_LIMIT)
+        if len(json.dumps(substituted, ensure_ascii=False).encode()) > PAGE_LIMIT - 64 * 1024:
+            result = {'status': 'response-limit', 'text': None, 'bodyBytes': size, 'limitBytes': PAGE_LIMIT,
                       'calls': [], 'thinking': [], 'thinkingStatus': 'response-limit',
-                      'thinkingBlocks': len(row.get('thinking', [])), 'partial': row['partial'],
-                      'source': 'host', 'generation': row['generation']}
-        return result
+                      'thinkingBlocks': substituted.get('thinkingBlocks', 0), 'source': 'host',
+                      'generation': row['generation']}
+            result.update({key: substituted[key] for key in (
+                'recordRef', 'uuid', 'kind', 'scope', 'time', 'partial', 'textBytes', 'star',
+                'receipt', 'runId', 'turnEnd', 'model', 'effort', 'isMeta',
+                'rowId', 'aliases', 'semanticKind', 'prose') if key in substituted})
+            return result
+        return substituted
 
     def summary_updates(self, args, result):
         # Host summaries are projected atomically with the page. Native server seam remains.

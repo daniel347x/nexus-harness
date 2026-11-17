@@ -64,14 +64,26 @@ class LeanProjectionTests(unittest.TestCase):
         self.assertEqual({k: user[k] for k in ('uuid', 'kind', 'time', 'partial', 'recordRef')},
                          {'uuid': 'u40', 'kind': 'user', 'time': 1760000040.5, 'partial': False, 'recordRef': 'r40'})
         self.assertIs(user['star'], page['events'][0]['star'], 'the row star is copied as is')
+        self.assertEqual(user['textBytes'], 5000, 'the byte count survives the cut text')
         self.assertEqual(tools['calls'], [{'block': 1, 'id': 'toolu_01', 'name': 'Bash', 'star': CALL_STAR}])
         self.assertEqual(tools['thinking'], [{'blockIndex': 0, 'availability': 'stored', 'streaming': False, 'textBytes': 8000,
                                               'text': 'T' * lean_rows.THINKING_CUT}])
         self.assertEqual(result['receipt'], page['events'][2]['receipt'])
         self.assertEqual(task['runId'], 'run-1')
         for row in lean['events']:
-            self.assertFalse({'textBytes', 'orphanResults', 'source', 'generation', 'provenance', 'replays', 'model'} & set(row))
+            self.assertFalse({'orphanResults', 'source', 'generation', 'provenance', 'replays', 'model'} & set(row))
         self.assertLess(len(json.dumps(lean)), len(json.dumps(page)) // 4)
+
+    def test_turn_end_and_unavailable_bodies_survive_the_projection(self):
+        page = host_page()
+        # An exact OpenCode round boundary, and a body too large to send (text null, bytes kept).
+        page['events'][1]['turnEnd'] = 'succeeded'
+        page['events'][2]['text'] = None
+        lean = lean_rows.lean_page(page)
+        self.assertEqual(lean['events'][1]['turnEnd'], 'succeeded')
+        self.assertIsNone(lean['events'][2]['text'])
+        self.assertNotIn('textEnd', lean['events'][2])
+        self.assertNotIn('turnEnd', lean['events'][0], 'only rows that carry one keep it')
 
     def test_page_keeps_identity_and_paging_and_drops_host_extras(self):
         lean = lean_rows.lean_page(host_page())

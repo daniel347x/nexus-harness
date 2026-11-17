@@ -160,7 +160,8 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(self.row("msg_work_p2")["thinking"][0]["text"], "")
         live = self.row("msg_started_p0")
         self.assertTrue(live["partial"])
-        self.assertEqual(live["thinking"], [{"blockIndex": 0, "availability": "stored", "streaming": True, "text": ""}])
+        self.assertEqual(live["thinking"], [{"blockIndex": 0, "availability": "stored", "streaming": True,
+                                             "text": "", "textBytes": 0}])
         self.assertNotIn("TEST_SENTINEL", json.dumps(self.page))
         self.assertIn("ordinary input key", json.dumps(self.page))
 
@@ -604,6 +605,35 @@ class PagingTests(unittest.TestCase):
             with self.assertRaises(oc.ReaderError) as e: reader.events(id=SID)
             self.assertEqual(e.exception.status, status); self.assertIn("not cropped", str(e.exception)); self.assertFalse(reader.cache)
             self.assertIn(str(value),str(e.exception))
+
+    def test_the_limit_row_keeps_identity_call_star_and_semantic_facts(self):
+        # One row over the response limit keeps uuid, kind, time, model, its calls' identity and
+        # star, textBytes and the semantic record; only the bodies go. The big user text keeps
+        # its role too: an unavailable body is still genuine prose (hasProse true).
+        tools = {"type": "tool", "id": "prt_cut", "name": "shell",
+                 "state": {"status": "completed", "input": {"k%d" % i: "v" * 20 for i in range(120)},
+                           "output": "done"}}
+        self.setup_reader([
+            message(0, text="汉" * 6000),
+            message(1, "assistant", text="", finish="tool-calls", content=[
+                {"type": "text", "text": "the answer"}, tools]),
+            message(2, "idle", outcome="succeeded")], response_limit=3000)
+        rows = {r["uuid"]: r for r in self.reader.events(id=SID, fromSeq=0)["events"]
+                if r.get("status") == "response-limit"}
+        self.assertIn("msg_1_p1", rows)
+        tool = rows["msg_1_p1"]
+        self.assertEqual((tool["semanticKind"], tool["textBytes"], tool["text"]),
+                         ("toolCarrier", 0, None))
+        self.assertEqual(len(tool["calls"]), 1)
+        call = tool["calls"][0]
+        self.assertEqual((call["id"], call["name"], call["status"]), ("prt_cut", "shell", "stored"))
+        self.assertEqual(call["star"]["key"], "item:opencode:" + SID + "@msg_1/prt_cut")
+        self.assertNotIn("previewData", call)
+        for key in ("uuid", "kind", "scope", "time", "model", "rowId", "receipt", "bodyBytes", "limitBytes"):
+            self.assertIn(key, tool, key)
+        self.assertEqual(rows["msg_0_m"]["semanticKind"], "user")
+        self.assertEqual(rows["msg_0_m"]["textBytes"], oc.text_bytes("汉" * 6000))
+        self.assertEqual(rows["msg_0_m"]["prose"], {"availability": "unavailable", "hasProse": True})
 
     def test_failure_never_publishes_prefix_or_erases_last_complete_cache(self):
         page = self.setup_reader([message(i) for i in range(150)])

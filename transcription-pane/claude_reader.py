@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+import conversation_rows
 import item_keys
 from tool_diff import claude_diff, recorded_value
 
@@ -1764,10 +1765,7 @@ class ClaudeReader:
                 row = self._event(index, record, selected, identity)
                 size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
                 if size > PAGE_LIMIT - 32 * 1024:
-                    row = {"recordRef": row["recordRef"], "kind": record.kind, "status": "response-limit",
-                           "bodyBytes": size, "text": None, "limitBytes": PAGE_LIMIT,
-                           "thinking": [], "thinkingStatus": "response-limit",
-                           "thinkingBlocks": len(row.get("thinking", [])), "partial": False}
+                    row = conversation_rows.limit_row(row, body_bytes=size, limit_bytes=PAGE_LIMIT)
                     size = len(json.dumps(row).encode())
                 if rows and (len(rows) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 32 * 1024):
                     break
@@ -1837,14 +1835,22 @@ class ClaudeReader:
             return "ambiguous", None
         return "error" if block["error"] else "stored", (result, block)
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader._event,
+    #   slice_labels=opc-pane,opc-conversation,
+    #   kind=ast,
+    #   comment=One native transcript record as a conversation event: prose, thinking, joined calls with their snapshots, model/effort from the record; a user message is its record uuid, an assistant message's records share its provider id (item_keys stamps star {key}). conversation_rows.make_row_record then merges the row's semantic facts (rowId, semanticKind, prose availability/hasProse) beside these legacy fields; metadata and diagnostic records keep their honest kinds.,
+    # ]
     def _event(self, index, record, selected, identity):
         if record.kind not in ("user", "assistant"):
             self._stable(index)
-            return {"recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
-                    "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
-                    "status": record.reason or "metadata", "text": "", "textBytes": 0,
-                    "calls": [], "thinking": [], "partial": False,
-                    "orphanResults": [], "replays": record.replay, "time": record.time}
+            event = {"recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
+                     "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
+                     "status": record.reason or "metadata", "text": "", "textBytes": 0,
+                     "calls": [], "thinking": [], "partial": False,
+                     "orphanResults": [], "replays": record.replay, "time": record.time}
+            event.update(conversation_rows.make_row_record(event))
+            return event
         text, root = self._read(index, record)
         fields = root.members()
         prose = self._prose(fields, fields["message"].members(), record, main_only=False) if record.kind in ("user", "assistant") else ""
@@ -1887,7 +1893,9 @@ class ClaudeReader:
                                 and fields["origin"].kind == "object" else None)}
         # ☆ keys: one API message's records share its provider message id; a user message is its record uuid.
         message_id = scalar(message, "id", "string") if record.kind == "assistant" else record.uuid
-        return item_keys.stamp_row(event, self._item_session(index, record), message_id)
+        item_keys.stamp_row(event, self._item_session(index, record), message_id)
+        event.update(conversation_rows.make_row_record(event))
+        return event
 
     def _item_session(self, index, record):
         """This record's canonical session key (item_keys): a subagent's is its parent's uuid plus its agent id."""
