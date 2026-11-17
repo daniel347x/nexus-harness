@@ -106,7 +106,7 @@ def adapted_call(fn, **kwargs):
     return fn(**{name: value for name, value in kwargs.items() if name in params})
 
 
-def prepare(record, state, first, demand_mode, demand_bundle):
+def prepare(record, state, first, demand_mode, demand_bundle, new_keys=()):
     """Leg 25's two joins and credit update, with fresh rules and whole-state carry."""
     loop = _LOOP
     captured = record["problem"]
@@ -139,8 +139,11 @@ def prepare(record, state, first, demand_mode, demand_bundle):
     initial = loop.build_problem(captured["windows"], compiled, prices, state, now)
     restore_observed_debits(initial, captured, prices["spend"])
     # The first recorded credit is already post-debit. Do not debit it twice.
-    if first:
+    seed_keys = {p["key"] for p in initial["programs"]} if first else set(new_keys)
+    if seed_keys:
         for p in initial["programs"]:
+            if p["key"] not in seed_keys:
+                continue
             saved = state["programs"][p["key"]]
             for w in initial["windows"]:
                 if loop.scoped_window(w) or w["account"] not in loop.program_accounts(p, initial["windows"]):
@@ -154,8 +157,9 @@ def prepare(record, state, first, demand_mode, demand_bundle):
                 saved.setdefault("credit_resets", {})[wid] = w.get("resets_at")
                 saved.setdefault("credit_units", {})[wid] = saved.get("credit_hours", {}).get(wid, 0) * pace
                 saved.setdefault("line_credit_units", {})[wid] = saved.get("line_credit_hours", {}).get(wid, 0) * pace
-    else:
-        adapted_call(loop.update_credits, problem=initial, state=state, spend=prices["spend"],
+    if not first:
+        debit_problem = {**initial, "programs": [p for p in initial["programs"] if p["key"] not in seed_keys]}
+        adapted_call(loop.update_credits, problem=debit_problem, state=state, spend=prices["spend"],
                      since=state.get("last_look_at", now))
         for key, amounts in prices["spend"].items():
             saved = state["programs"].setdefault(key, {})
@@ -219,12 +223,13 @@ def execute(task):
         record, delta = perturb(source, kind, task["meter"], task["program"])
         state = copy.deepcopy(task["state"])
         state.update(mode="dry_run", frozen=False, acting_on=[])
-        refresh_observations(state, record["problem"], record)
+        new_keys = refresh_observations(state, record["problem"], record)
         state_in = copy.deepcopy(state)
         dump(destination / "state-in.json", state_in)
         prepare_at = time.perf_counter()
         problem, compiled, running, hard = prepare(
-            record, state, task["first"], task["demand"], task.get("demand_bundle") or {})
+            record, state, task["first"], task["demand"], task.get("demand_bundle") or {},
+            new_keys=new_keys)
         prepared_at = time.perf_counter()
 
         def traced_solve(p, **kwargs):

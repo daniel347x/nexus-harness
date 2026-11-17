@@ -285,3 +285,30 @@ def test_captured_controls_do_not_inflate_chain_counts(tmp_path):
     assert report["totals"]["executions"] == 0
     assert report["captured_controls"]["one_look_infeasible"] == 1
     assert report["totals"]["missing_executions"] == 0
+
+
+def test_a_new_programs_post_debit_credit_is_seeded_once(monkeypatch):
+    from allocator_stability import chain
+    import oc_allocator_compile as compiler
+    import oc_allocator_loop as loop
+    record = example()
+    p = record["problem"]["programs"][0]
+    wid = record["problem"]["windows"][0]["id"]
+    p["credit_hours"] = {wid: 10}
+    state = reconstruct_state(record["problem"], record)
+    monkeypatch.setattr(chain, "_LOOP", loop)
+    monkeypatch.setattr(chain, "_COMPILER", compiler)
+    chain.prepare(record, state, True, "off", {})
+    state["last_look_at"] = record["problem"]["now"]
+    later = copy.deepcopy(record)
+    later["problem"]["now"] += 900
+    later["look"] += 900
+    newcomer = copy.deepcopy(later["problem"]["programs"][0])
+    newcomer.update(key="new program", program="new program", credit_hours={wid: 7})
+    later["problem"]["programs"].append(newcomer)
+    later["programs"]["programs"].append(copy.deepcopy(newcomer))
+    new_keys = refresh_observations(state, later["problem"], later)
+    assert new_keys == {"new program"}
+    chain.prepare(later, state, False, "off", {}, new_keys=new_keys)
+    assert state["programs"]["new program"]["credit_hours"][wid] == 7
+    assert state["programs"][p["key"]]["credit_hours"][wid] != 10

@@ -95,7 +95,10 @@ def reconstruct_state(problem, record):
 def refresh_observations(state, problem, record):
     """Refresh captured facts, never apply a replay proposal as an action."""
     first = reconstruct_state(problem, record)
+    new_keys = set()
     for p in problem["programs"]:
+        if p["key"] not in state["programs"]:
+            new_keys.add(p["key"])
         saved = state["programs"].setdefault(p["key"], first["programs"][p["key"]])
         current = p.get("current") or {}
         for name in ("lines", "observed_lines", "seats", "role_seats", "logins",
@@ -106,6 +109,7 @@ def refresh_observations(state, problem, record):
         for name in ("pinned_until", "pinned_allocation"):
             if name in p:
                 saved[name] = copy.deepcopy(p[name])
+    return new_keys
 
 
 def reconstruct_running(problem, record):
