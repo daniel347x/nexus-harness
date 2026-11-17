@@ -157,7 +157,7 @@
     const desktop=async()=>{
       const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
       desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,noteEditor,marks,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
+        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,defaults,refineSettings,noteEditor,marks,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;await sleep(100);
       const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');

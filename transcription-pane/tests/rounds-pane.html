@@ -84,7 +84,7 @@
     const editor=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     const viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
-      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,note,marks,stars,seen,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,refineSettings,note,marks,stars,seen,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     const frame=document.getElementById('pane');let w,d,inner,hw,hd,api;
     const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),button=p=>d.querySelector(`[data-pane-toggle="${p}"]`);
     const loadViewer=async()=>{inner=el('claude-sessions-frame');inner.srcdoc=viewer;await new Promise(r=>inner.onload=r);hw=inner.contentWindow;hd=hw.document;api=hw.fixture.api;await frames();};
