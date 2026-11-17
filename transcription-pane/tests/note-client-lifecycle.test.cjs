@@ -929,6 +929,16 @@ test('two windows: a later Delete does not say not kept locally after the other 
   assert.equal(noteRecords(store, key).some(record => record.text === 'submitted S' && record.base === 'base B'), false);
 });
 
+test('two windows: a typed Save does not say not kept locally after the other window ended the leftover', async () => {
+  const { pageA, pageB } = await twoWindows('item:two-typed');
+  pageA.document.querySelector('.opc-note-cancel').click();
+  const box = pageB.document.querySelector('textarea');
+  box.value = 'submitted S two'; box.fire('input');
+  pageB.document.querySelector('.opc-note-save').click();
+  await flush();
+  assert.equal(falseNotice(pageB).length, 0, 'typed Save showed a false notice: ' + falseNotice(pageB).join(' | '));
+});
+
 test('two windows: the second Cancel does not say not kept locally after the other window ended the leftover', async () => {
   const { store, key, pageA, pageB } = await twoWindows('item:two-cancel');
   pageA.document.querySelector('.opc-note-cancel').click();
