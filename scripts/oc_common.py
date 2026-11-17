@@ -996,9 +996,40 @@ def catalog_window(provider_id: str | None, model_id: str | None) -> int:
     return 0
 
 
-def profile_target(prof: dict, window: int, worker: bool = True) -> float:
-    """A profile's target as a fraction of THIS window (an absolute token target, if a row ever sets one, is divided
-    by it), exactly as in plugins/context-status.ts."""
+# @beacon[
+#   id=opc@context_role,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Classifies native host roles and OpenCode session identity for the shared context targets; worker ownership wins over an inherited Conductor agent.,
+# ]
+def context_role(session: dict) -> str:
+    """The context profile role, from native host role or OpenCode metadata/parentage/agent."""
+    role = str(session.get("role") or "").lower()
+    md = session.get("metadata") or {}
+    if role in ("worker", "helper", "base") or session.get("parentID") or md.get("kind") in ("seat", "helper"):
+        return "worker"
+    if role == "conductor" or md.get("kind") == "conductor" or session.get("agent") == "conductor":
+        return "conductor"
+    return "primary"
+
+
+# @beacon[
+#   id=opc@profile_target,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads the selected role target from the shared profile; Conductors default to max of seventy percent and handoff while primary and worker targets retain their own fields.,
+# ]
+def profile_target(prof: dict, window: int, worker: bool = True, *, role: str | None = None) -> float:
+    """A role's target as a fraction of THIS window, matching plugins/context-status.ts.
+
+    `worker` retains the existing caller API; an explicit role selects conductor, primary or worker.
+    Conductor fractions are optional and otherwise default to max(0.70, the primary handoff).
+    """
+    if role == "conductor":
+        conductor = prof.get("conductor")
+        return float(conductor) if conductor is not None else max(0.70, profile_target(prof, window, worker=False))
+    if role is not None:
+        worker = role == "worker"
     key = "land_by" if worker else "handoff"
     tokens = prof.get(f"{key}_tokens")
     if tokens:
