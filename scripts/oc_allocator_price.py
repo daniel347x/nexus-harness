@@ -48,6 +48,7 @@ PRIORS = {
 }
 LABEL_ORDER = {"unmeasured": 0, "prior": 1, "measured": 2}
 P90_Z = 1.28  # The kernel's specified normal approximation, §6.11.3.
+NEAR_TERM_SECONDS = 12 * 3600  # [ap:QKP393] R1: rolling and first-use p90 horizon.
 
 
 def weakest(*labels):
@@ -405,7 +406,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks native debits and role choices at exact breakpoints with buckets on mean spend and walls on correlated p90; unknown prices retain the measured window watch while missing meter readings and unrelated windows never invent a refusal.,
+#   comment=Checks role choices and mean buckets through the shared native-window check; correlated p90 protects period zero and rolling or first-use breakpoints through twelve hours only.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -413,7 +414,9 @@ def fits_now(plan, context, profiles=None):
     Profiles are window-id → [{start, end, mean, p90}]. A caller may supply
     event breakpoints directly; rolling maxima are not sampled on a grid.
     P90 aggregation uses rho 0.5 inside a program and 0.25 across programs.
-    Paced buckets compare mean spend; hard-cap and rolling walls compare p90.
+    Paced buckets always compare mean spend. Dated hard caps compare p90 only
+    in period zero; later allowances compare mean spend. Rolling and first-use
+    windows compare p90 through twelve hours, then mean, at every breakpoint.
     Family checks use the event's effective role seats, never their union
     with unused ladder defaults.
     A window the plan does not debit cannot refuse this plan.
@@ -426,81 +429,107 @@ def fits_now(plan, context, profiles=None):
     rule = _seat_rules(plan, program)
     if rule:
         return rule
-    now = context["now"]
     profiles = profiles if profiles is not None else context.get("profiles", {})
+    cuts = _cuts(context)
     for window in context.get("windows", []):
-        proposed = profiles.get(window["id"], [])
-        if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
-            continue
-        if not _readable_window(window):
-            continue
-        limit, used = window["limit"], window.get("used", 0)
-        end = max(r["end"] for r in proposed)
-        reset = window.get("resets_at")
-        paced = window.get("scope", "account") == "account" and window.get("kind") not in ("rolling_5h", "wallet") \
-            and reset is not None
-        if not paced and used >= LANGUAGE["defaults"]["window_watch"] * limit:
-            return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
-                            reset or now + window.get("seconds", 0) or None)
-        profile = [r for r in proposed if r.get("p90") is not None]
-        if not profile:
-            continue
-        if window.get("kind") == "rolling_5h" or (reset is None and window.get("seconds")):
-            width = window["seconds"]
-            if window.get("opens_at_first_use"):
-                # Before first use the first planned call opens it. An already
-                # used window with no reset reading cannot promise a refund.
-                reset = reset or (min(r["start"] for r in profile) + width if not used else None)
-            else:
-                breaks = {now, end}
-                for row in profile:
-                    breaks.update((row["start"], row["end"], row["start"] + width, row["end"] + width))
-                for call in window.get("calls", []):
-                    breaks.update((call["at"], call["at"] + width))
-                for at in sorted(t for t in breaks if now <= t <= end + width):
-                    planned = aggregate_p90(_components(profile, at - width, at))
-                    current = _rolling_existing(window, now, at)
-                    excess = planned + current + window.get("in_flight_p90", 0) - limit
-                    if excess > 1e-9:
-                        return _refusal(window, "five_hour", excess, at + width)
-                continue
-        cuts = sorted({now, end, *(r["end"] for r in profile)})
-        if reset is not None and now < reset < end:
-            period = window.get("seconds") or reset - now
-            cuts = sorted(built for built in {*cuts, *(reset + i * period for i in range(1 + int((end - reset) / period)))} if built <= end)
-        for at in cuts[1:]:
-            if reset is not None and at > reset:
-                width = window.get("seconds") or reset - now
-                start = reset + math.floor((at - reset - 1e-9) / width) * width
-                base, reserve, in_flight = 0, window.get("reserve_per_day", 0) * width / 86400, 0
-                until = start + width
-            else:
-                start, base = now, used
-                reserve = window.get("reserve_per_day", 0) * max(0, (reset or end) - now) / 86400
-                in_flight = window.get("in_flight_p90", 0)
-                until = reset
-            components = _components(profile, start, at)
-            other = window.get("other_commitments") or []
-            own = {"mean": sum(row["mean"] for row in components), "p90": aggregate_p90(components)}
-            commitment = aggregate_p90([own, *other], rho=0.25)
-            excess = base + reserve + in_flight + window.get("committed_p90", 0) + commitment - limit
-            if excess > 1e-9:
-                return _refusal(window, "hard_cap", excess, until)
-            if paced and "share" in program:
-                room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)
-                fraction = min(1, (at - start) / max(1, (until or at) - start))
-                credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if start == now else 0
-                credit = credit_hours * program["share"] * room / max(1 / 3600, ((until or at) - start) / 3600)
-                allowed = program["share"] * room * fraction + credit
-                allowed += (program.get("extras") or {}).get(window["id"], 0)
-                cap = (program.get("cap") or {}).get(window["pool"])
-                if cap is not None:
-                    amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
-                    allowed = min(allowed, amount)
-                excess = own["mean"] - allowed
-                if excess > 1e-9:
-                    return _refusal(window, "bucket", excess, until)
+        refusal = _window_refusal(window, profiles.get(window["id"], []), program, context["now"], cuts)
+        if refusal:
+            return refusal
     return {"fits": True, "refused_by": None, "rule": None, "until": None, "short_by": None}
+
+
+# @beacon[
+#   id=oc-allocator-price@_window_refusal,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Owns native-window refusals for both fitting and pricing; mean buckets and later dated limits share exact resets while rolling and first-use risk switches to mean after twelve hours.,
+# ]
+def _window_refusal(window, proposed, program, now, period_cuts):
+    """The one native-window check, shared by the kernel and work envelope."""
+    if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
+        return None
+    if not _readable_window(window):
+        return None
+    limit, used = window["limit"], window["used"]
+    end = max(r["end"] for r in proposed)
+    reset, width = window.get("resets_at"), window.get("seconds")
+    first_use = bool(window.get("opens_at_first_use"))
+    rolling = window.get("kind") == "rolling_5h" or first_use or (reset is None and width)
+    paced = window.get("scope", "account") == "account" and not rolling \
+        and window.get("kind") != "wallet" and reset is not None
+    if not paced and used >= LANGUAGE["defaults"]["window_watch"] * limit:
+        return _refusal(window, "window_watch", used - LANGUAGE["defaults"]["window_watch"] * limit,
+                        reset or now + (width or 0) or None)
+    profile = [r for r in proposed if r.get("p90") is not None]
+    if not profile:
+        return None
+    near = now + NEAR_TERM_SECONDS
+    cuts = {now, end, *(t for t in period_cuts if now < t < end)}
+    for row in profile:
+        cuts.update((row["start"], row["end"]))
+    if rolling and not first_use:
+        breaks = {*cuts, near, *(t + width for t in cuts)}
+        for call in window.get("calls", []):
+            breaks.update((call["at"], call["at"] + width))
+        for at in sorted(t for t in breaks if now <= t <= end + width):
+            parts = _components(profile, at - width, at)
+            if not any(row["mean"] or row["p90"] for row in parts):
+                continue
+            planned = aggregate_p90(parts) if at <= near else sum(r["mean"] for r in parts)
+            excess = planned + _rolling_existing(window, now, at) + window.get("in_flight_p90", 0) - limit
+            if excess > 1e-9:
+                return _refusal(window, "five_hour", excess, at + width)
+        return None
+    if first_use:
+        # A first-use allowance never ages evenly. With no measured reset,
+        # only an unused allowance can acquire a projected opening.
+        reset = reset if reset is not None and reset > now else None
+        if reset is None and not used:
+            starts = [r["start"] for r in profile if r["mean"] or r["p90"]]
+            reset = min(starts) + width if starts else None
+        cuts.add(near)
+    if reset is not None and now < reset < end:
+        period = width or reset - now
+        cuts.update(reset + i * period for i in range(1 + int((end - reset) / period)))
+    for at in sorted(t for t in cuts if now < t <= end):
+        initial = reset is None or at <= reset
+        if not initial:
+            span = width or reset - now
+            start = reset + math.floor((at - reset - 1e-9) / span) * span
+            base, until = 0, start + span
+        else:
+            start, base, until = now, used, reset
+        reserve = 0 if first_use else window.get("reserve_per_day", 0) * max(0, (until or end) - start) / 86400
+        parts = _components(profile, start, at)
+        if not any(row["mean"] or row["p90"] for row in parts):
+            continue
+        mean = sum(row["mean"] for row in parts)
+        risk = at <= near if first_use else at <= period_cuts[1]
+        commitment = mean
+        if risk:
+            commitment = aggregate_p90(parts)
+            if not first_use:
+                commitment = aggregate_p90([{"mean": mean, "p90": commitment},
+                                            *(window.get("other_commitments") or [])], rho=0.25)
+        flying = window.get("in_flight_p90", 0) if initial and (risk or first_use) else 0
+        external = window.get("committed_p90", 0) if risk and not first_use else 0
+        excess = base + reserve + flying + external + commitment - limit
+        if excess > 1e-9:
+            return _refusal(window, "hard_cap", excess, until)
+        if paced and "share" in program:
+            room = max(0, LANGUAGE["defaults"]["aim"] * limit - base - reserve)
+            fraction = min(1, (at - start) / max(1, (until or at) - start))
+            credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if initial else 0
+            credit = credit_hours * program["share"] * room / max(1 / 3600, ((until or at) - start) / 3600)
+            allowed = program["share"] * room * fraction + credit
+            allowed += (program.get("extras") or {}).get(window["id"], 0)
+            cap = (program.get("cap") or {}).get(window["pool"])
+            if cap is not None:
+                amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                allowed = min(allowed, amount)
+            if mean - allowed > 1e-9:
+                return _refusal(window, "bucket", mean - allowed, until)
+    return None
 
 
 class _Draws:
@@ -637,9 +666,16 @@ def _simulation(plan, program, context, shared):
 
 
 def _cuts(context):
+    """Keep the solver's explicit period grid, or the default, cut at resets."""
     now, horizon = context["now"], context.get("horizon_hours", 168) * 3600
     end = now + horizon
-    cuts = {now, end, *(now + h * 3600 for h in LANGUAGE["defaults"]["period_grid_hours"] if h * 3600 < horizon)}
+    periods = context.get("periods")
+    cuts = {now, end}
+    if periods:
+        for period in periods:
+            cuts.update(t for t in (period["start"], period["end"]) if now < t < end)
+    else:
+        cuts.update(now + h * 3600 for h in LANGUAGE["defaults"]["period_grid_hours"] if h * 3600 < horizon)
     for window in context.get("windows", []):
         reset = window.get("resets_at")
         if reset is not None:
@@ -657,17 +693,26 @@ def _quantile(values, fraction):
     return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
 
 
+# @beacon[
+#   id=oc-allocator-price@_capacity,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Defers work across resets using mean native budgets and the kernel's shared period-zero and twelve-hour p90 walls; the histories retain both mean and p90 spend.,
+# ]
 def _capacity(plan, program, context, rate_by_window, throughput, target):
     """Price the work envelope across resets; do not solve for different seats.
 
     Activity-network draws supply this plan's support ratios and throughput.
     This deterministic envelope moves refused work to later periods, reports
-    what remains lost at the horizon, and keeps native limits separate.
+    what remains lost at the horizon, and keeps native limits separate. The
+    shared kernel check clips each period, so the price cannot apply a second,
+    stricter p90 policy to a bucket or a later dated allowance.
     """
     cuts = _cuts(context)
+    kernel_cuts = cuts
     now = context["now"]
     wait = max(now, plan.get("wait_until") or now)
-    cuts = sorted({*cuts, *([wait] if now < wait < cuts[-1] else [])})
+    cuts = sorted({*cuts, *(t for t in (wait, now + NEAR_TERM_SECONDS) if now < t < cuts[-1])})
     spent, histories = {}, {w["id"]: [] for w in context.get("windows", [])}
     pending = done = deferred = arrived = 0.0
     finish, opens = None, []
@@ -685,47 +730,40 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
             if not _readable_window(window):
                 continue
             price_row = rate_by_window[window["id"]]
-            per_work = price_row["p90"]
+            per_work = price_row["mean"]
             if per_work is None or per_work <= 0:
                 continue
             reset, width = window.get("resets_at"), window.get("seconds")
             after = reset is not None and start >= reset
             period = math.floor((start - reset) / (width or reset - now)) + 1 if after else 0
-            used = 0 if after else window.get("used", 0)
-            until = reset + period * (width or reset - now) if after else reset
-            origin = reset + (period - 1) * (width or reset - now) if after else now
-            reserve = window.get("reserve_per_day", 0) * max(0, (until or end) - origin) / 86400
             key = window["id"], period
-            room = window["limit"] - used - reserve - spent.get(key, 0)
-            if not after:
-                room -= window.get("in_flight_p90", 0) + window.get("committed_p90", 0)
-            if reset is None and width and not window.get("opens_at_first_use"):
-                profile = histories[window["id"]]
-                breaks = {start, end, start + width, end + width}
-                for previous in profile:
-                    breaks.update((previous["start"], previous["end"],
-                                   previous["start"] + width, previous["end"] + width))
-                for call in window.get("calls", []):
-                    breaks.update((call["at"], call["at"] + width))
-                room = math.inf
-                for at in breaks:
-                    fraction = max(0, min(at, end) - max(at - width, start)) / (end - start)
-                    if fraction > 0:
-                        held = _rolling_existing(window, now, at) + _integral(profile, at - width, at, "p90")
-                        room = min(room, (window["limit"] - held - window.get("in_flight_p90", 0)) / fraction)
-            if "share" in program and reset is not None and window.get("scope", "account") == "account":
-                origin = reset + (period - 1) * (width or reset - now) if after else now
-                span = max(1, (until or end) - origin)
-                paced = max(0, LANGUAGE["defaults"]["aim"] * window["limit"] - used - reserve)
-                credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if not after else 0
-                allowed = paced * program["share"] * ((end - origin) + credit_hours * 3600) / span
-                allowed += (program.get("extras") or {}).get(window["id"], 0)
-                room = min(room, allowed - spent.get(key, 0))
+            room = math.inf
             cap = (program.get("cap") or {}).get(window["pool"])
             if cap is not None:
                 amount = float(cap[:-1]) / 100 * window["limit"] if isinstance(cap, str) and cap.endswith("%") else float(cap)
                 room = min(room, amount - spent.get(key, 0))
             capacity = min(capacity, max(0, room) / per_work)
+            if price_row["p90"] is None or capacity <= 0:
+                continue
+            profile = histories[window["id"]]
+
+            def fits(work):
+                candidate = {"start": start, "end": end, "mean": work * per_work,
+                             "p90": work * price_row["p90"]}
+                return _window_refusal(window, [*profile, candidate], program, now, kernel_cuts) is None
+
+            if not fits(capacity):
+                if not fits(0):
+                    capacity = 0.0
+                else:
+                    low, high = 0.0, capacity
+                    for _ in range(40):
+                        middle = (low + high) / 2
+                        if fits(middle):
+                            low = middle
+                        else:
+                            high = middle
+                    capacity = low
         take = min(pending, capacity)
         if take > 0:
             if not opens:
@@ -740,8 +778,8 @@ def _capacity(plan, program, context, rate_by_window, throughput, target):
             reset, width = window.get("resets_at"), window.get("seconds")
             period = math.floor((start - reset) / (width or reset - now)) + 1 \
                 if _readable_window(window) and reset is not None and start >= reset else 0
-            if row["p90"] is not None:
-                spent[(window["id"], period)] = spent.get((window["id"], period), 0) + take * row["p90"]
+            if row["mean"] is not None:
+                spent[(window["id"], period)] = spent.get((window["id"], period), 0) + take * row["mean"]
             histories[window["id"]].append({"start": start, "end": end,
                                             "mean": take * row["mean"] if row["mean"] is not None else None,
                                             "p90": take * row["p90"] if row["p90"] is not None else None})
