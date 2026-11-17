@@ -408,7 +408,8 @@ class PromisedBatches(Twins):
     """U16: one POST set over a PinsKind store is one promised batch — every key validated first,
     one publication under the store's existing locks, an operation receipt with per-key prior and
     result values, and 502 unconfirmed (the uncertain receipt, never a partial commit, never an
-    invented success) when the one publication itself fails."""
+    invented success) when the one publication itself fails. A no-effect set on a damaged file
+    answers 502 read-failure, as a GET does, and publishes nothing."""
 
     def batch_set(self, changes, operationId='op-1', kind='stars'):
         body = {'schemaVersion': 1, 'set': changes}
@@ -611,6 +612,113 @@ class PromisedBatches(Twins):
         assert json.loads(self.new.bytes('stars'))['lineage'] == BATCH['lineage']
         assert json.loads(self.new.bytes('stars'))['retained']['program:BATCH1'] == {
             'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'}
+
+    def test_a_no_effect_set_on_a_damaged_file_answers_read_failure(self):
+        """Four no-effect sets × two damage shapes: 502 read-failure, file untouched, one copy, no canonical publish.
+
+        Red before the fix (the route confirms an empty document). Green after.
+        """
+        cases = (
+            ('stars', 'truncated', None),
+            ('stars', 'non-object', None),
+            ('stars', 'truncated', {'mark': 'keep'}),
+            ('stars', 'non-object', {'mark': 'keep'}),
+            ('showcase', 'truncated', None),
+            ('showcase', 'non-object', None),
+            ('bookmarks', 'truncated', None),
+            ('bookmarks', 'non-object', None),
+        )
+        for kind, shape, value in cases:
+            with self.subTest(kind=kind, shape=shape, value=value):
+                payload = self.new.stores[kind]._payload
+                document = {'schemaVersion': 1, payload: {PROGRAM: {'pinned_at': 1}, OTHER: {'pinned_at': 2}}}
+                self.seed(kind, document)
+                status, initial = self.kind(kind)
+                assert status == 200 and PROGRAM in initial['entries'] and OTHER in initial['entries'], initial
+                path = self.new.path(kind)
+                healthy = path.read_bytes()
+                damaged = healthy[:-1] if shape == 'truncated' else b'[1, 2]'
+                for stale in path.parent.glob(path.name + '.unreadable-*'):
+                    stale.unlink()
+                path.write_bytes(damaged)
+                calls = []
+                real = mark_files.publish
+
+                def recording(target, body):
+                    calls.append(Path(target))
+                    return real(target, body)
+
+                with patch.object(mark_files, 'publish', recording):
+                    status, reply = self.batch_set({PROGRAM: value}, kind=kind)
+                copies = list(path.parent.glob(path.name + '.unreadable-*'))
+                assert status == 502, reply
+                assert reply['schemaVersion'] == 1 and reply['status'] == 'read-failure', reply
+                assert 'entries' not in reply and 'operation' not in reply and 'revision' not in reply, reply
+                assert reply['error'].startswith(f'{kind} cannot be read: '), reply['error']
+                if shape == 'non-object':
+                    assert reply['error'] == f'{kind} cannot be read: expected a JSON object', reply['error']
+                assert path.read_bytes() == damaged
+                assert len(copies) == 1 and copies[0].read_bytes() == damaged
+                assert path not in calls, calls
+
+    def test_a_no_effect_set_on_a_healthy_file_answers_the_in_lock_witness(self):
+        """Control: a no-effect set on a healthy file stays 200 confirmed, from the file, and publishes nothing."""
+        self.seed('stars', {'schemaVersion': 1, 'pins': {PROGRAM: {'pinned_at': 1}, OTHER: {'pinned_at': 2}}})
+        path = self.new.path('stars')
+        before = path.read_bytes()
+
+        def refused(target, body):
+            raise AssertionError('a no-effect set on a healthy file publishes nothing')
+
+        with patch.object(mark_files, 'publish', refused):
+            status, reply = self.batch_set({'program:CCCCCC': None})
+        assert status == 200, reply
+        assert reply['operation']['status'] == 'confirmed'
+        assert reply['entries'] == json.loads(before)['pins']
+        assert reply['revision'] == marks.mark_document._stamp(path)
+        assert path.read_bytes() == before
+
+    def test_a_no_effect_set_on_an_absent_file_answers_confirmed_empty(self):
+        """Control: a no-effect set on an absent file stays 200 confirmed, entries {}, and creates nothing."""
+        path = self.new.path('stars')
+        assert not path.exists()
+
+        def refused(target, body):
+            raise AssertionError('a no-effect set on an absent file publishes nothing')
+
+        with patch.object(mark_files, 'publish', refused):
+            status, reply = self.batch_set({'program:CCCCCC': None})
+        assert status == 200, reply
+        assert reply['entries'] == {} and reply['operation']['status'] == 'confirmed'
+        assert reply['revision'] == '0'
+        assert not path.exists()
+
+    def test_a_changing_set_on_a_damaged_file_preserves_then_publishes(self):
+        """Control: a changing ★ on a damaged file stays U03's preserve-then-replace, 200 confirmed."""
+        self.seed('stars', {'schemaVersion': 1, 'pins': {PROGRAM: {'pinned_at': 1}, OTHER: {'pinned_at': 2}}})
+        path = self.new.path('stars')
+        damaged = path.read_bytes()[:-1]
+        for stale in path.parent.glob(path.name + '.unreadable-*'):
+            stale.unlink()
+        path.write_bytes(damaged)
+        calls = []
+        real = mark_files.publish
+
+        def recording(target, body):
+            calls.append(Path(target))
+            return real(target, body)
+
+        with patch.object(mark_files, 'publish', recording):
+            status, reply = self.batch_set({'program:CCCCCC': {}})
+        copies = list(path.parent.glob(path.name + '.unreadable-*'))
+        assert status == 200, reply
+        assert reply['operation']['status'] == 'confirmed'
+        assert 'program:CCCCCC' in reply['entries']
+        assert reply['entries'] == json.loads(path.read_bytes())['pins']
+        assert reply['revision'] == marks.mark_document._stamp(path)
+        assert path.read_bytes() != damaged
+        assert len(copies) == 1 and copies[0].read_bytes() == damaged
+        assert path in calls
 
 
 def root(handle, **extra):

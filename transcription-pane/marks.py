@@ -326,7 +326,7 @@ def _results_committed(entries, outcomes):
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
+#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
 # ]
 class LegacyKind:
     """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
@@ -335,7 +335,8 @@ class LegacyKind:
     kind's one document, every key validated first and then applied and published by one store batch
     callback under the store's existing locks, the reply carrying the operation receipt. A failed
     publication answers 502 unconfirmed with that receipt, unless a fresh read proves the keys
-    committed. ``'per-key'`` is independent per-key locked mutations, each answering its own
+    committed. A no-effect batch over a damaged document answers 502 read-failure, as a GET does,
+    and publishes nothing. ``'per-key'`` is independent per-key locked mutations, each answering its own
     locked result (``session-notes``' C8 saves, ``view-roots``' per-op snapshots), whose grammar
     and replies stay exactly as their owning units left them.
     """
@@ -409,7 +410,9 @@ class LegacyKind:
         A failed publication is 502 unconfirmed: the uncertain receipt (priors, the store's error,
         no invented result), plus a fresh read's entries when that read works, so today's client
         shows the save was not confirmed and nothing was half-applied. A fresh read that proves
-        every key's result committed answers 200 confirmed instead."""
+        every key's result committed answers 200 confirmed instead. A no-effect batch over a
+        damaged document answers 502 read-failure, the same sentence a GET uses, with no receipt
+        and nothing published."""
         try:
             changes = [(key, self.prepare(key, value)) for key, value in body['set'].items()]
         except LookupError as error:
@@ -417,6 +420,9 @@ class LegacyKind:
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
         batch = self.store.apply_batch(changes)
+        if 'read_failure' in batch:
+            detail = batch['read_failure'] or 'not a JSON object'
+            raise MarkError(502, 'read-failure', f'{self.name} cannot be read: {detail}')
         operation = operation_id(body)
         if batch['published']:
             reply = self.envelope(batch['revision'], batch['entries'])

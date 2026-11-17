@@ -602,6 +602,38 @@ test('U16: a 502 unconfirmed publication rolls the star back and says it was not
   }
 });
 
+// Maintained pin of today's unchanged documentKind on base's damaged-file body. It cannot fail before
+// the server fix: the client already throws on any non-OK reply, rolls back and says so. The seam's
+// fail-first evidence is the server-plus-client probe.
+test('U16: a 502 read-failure on a damaged stars file keeps the last-good list and says it cannot be read',async()=>{
+  const prior={[PROGRAM]:{pinned_at:1},[SKEY]:{pinned_at:2}};
+  const failure={schemaVersion:1,status:'read-failure',error:'stars cannot be read: Expecting \',\' delimiter: line 1 column 12 (char 11)'};
+  const requests=[];
+  async function fetch(url,init={}){
+    const u=new URL(url,'http://pane.test');
+    requests.push({method:init.method||'GET',url:u.pathname+u.search});
+    const reply=(code,data)=>({ok:code<400,status:code,text:async()=>JSON.stringify(data)});
+    if((init.method||'GET')==='GET'){
+      if(u.searchParams.get('rev')==='1')return reply(200,{schemaVersion:1,kind:'stars',revision:'1',unchanged:true});
+      return reply(200,{schemaVersion:1,kind:'stars',revision:'1',entries:JSON.parse(JSON.stringify(prior))});
+    }
+    return reply(502,failure);
+  }
+  const {marks,ctx,timers}=load({fetch,requests}),notes=[];
+  ctx.document.body.append=node=>{notes.push(node);};
+  const stars=marks.kind('stars');await settle();
+  assert.equal(await stars.remove(PROGRAM),false);
+  assert.equal(stars.has(PROGRAM),true,'the unstar rolled back');
+  assert.equal(stars.has(SKEY),true,'the other star stays');
+  assert.equal(notes.length,1);
+  assert.match(notes[0].textContent,/^Star not saved: stars cannot be read: /);
+  assert.equal(failure.entries,undefined);
+  assert.equal(failure.operation,undefined);
+  timers[0]();await settle();
+  assert.equal(stars.has(PROGRAM),true,'still there after the next rev poll');
+  assert.equal(stars.has(SKEY),true);
+});
+
 test('U2: view-roots keeps the server\'s order and its list fields; send and lookup speak the kind\'s own grammar',async()=>{
   const card=h=>({root:{id:1,root:true,handle:'[ap:'+h+']'},count:1,cursor:0,note:''});
   const fake=legacyServer('view-roots',{entries:{'view:node:ap:ROOTB2':card('ROOTB2'),'view:node:ap:ROOTA1':card('ROOTA1')},extras:{limit:30,limits:[10,20,30,50,100],notedMax:100}});

@@ -21,7 +21,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one Library star store with its WSL lock: strict mutations verify preservation of malformed or non-object JSON before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read. apply_batch is the marks layer's one promised batch: one lock/read, per-key changes in order, one publication, replying each key's prior and result entries with the committed document captured under the same locks; a failed publication answers uncertain, never a partial commit.,
+#   comment=The one Library star store with its WSL lock: strict mutations verify preservation of malformed or non-object JSON before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read. apply_batch is the marks layer's one promised batch: one lock/read, per-key changes in order, one publication, replying each key's prior and result entries with the committed document captured under the same locks; a failed publication answers uncertain, never a partial commit. A no-effect batch over a damaged document answers read_failure instead of confirming the empty working copy.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -38,7 +38,8 @@ class SessionPins:
     layer's one promised batch over the same locks. Every mutation holds ``self.lock`` and then an
     exclusive flock in WSL (never beside the Library file, which is atomically
     replaced and read back) and reads strictly inside it. I/O errors fail the
-    mutation; malformed or non-object JSON is verified aside before starting empty.
+    mutation; malformed or non-object JSON is verified aside before starting empty. A no-effect
+    ``apply_batch`` on that damaged document answers ``read_failure`` instead of confirming the empty copy.
     The cut-over's lineage is carried unchanged. Display reads stay mtime/size cached and accept any
     ``schemaVersion``; there is no cap, expiry, gate or confirmation.
     """
@@ -140,7 +141,7 @@ class SessionPins:
     #   id=opc-history@SessionPins.apply_batch,
     #   slice_labels=opc-history,opc-marks,
     #   kind=ast,
-    #   comment=The marks layer's one promised batch over the star store's existing thread lock and WSL flock: one strict fresh read, each per-key change (from _set_change/_mark_change) applied in order to the same in-batch document, one publication, and the reply — per-key prior and result entries, the active entries and the change witness — captured while the locks still hold. A failed publication answers published=False with the priors: never a partial commit; whether the file was replaced stays unknown, and the marks route reports that unconfirmed save as a failure unless a fresh read proves the keys committed.,
+    #   comment=The marks layer's one promised batch over the star store's existing thread lock and WSL flock: one strict fresh read, each per-key change (from _set_change/_mark_change) applied in order to the same in-batch document, one publication, and the reply — per-key prior and result entries, the active entries and the change witness — captured while the locks still hold. A failed publication answers published=False with the priors: never a partial commit; whether the file was replaced stays unknown, and the marks route reports that unconfirmed save as a failure unless a fresh read proves the keys committed. A no-effect batch over a damaged document answers read_failure with the strict read's detail and publishes nothing, so the route can say the store cannot be read, as a GET does, instead of confirming an empty list.,
     # ]
     def apply_batch(self, changes):
         """One promised batch (the marks layer's set): both locks and one strict fresh read, each
@@ -149,7 +150,10 @@ class SessionPins:
         (result), the document's active entries and its change witness, captured while the locks
         still hold. A failed publication answers published=False with the prior values: the
         document was never half-applied, and whether it was replaced whole stays honestly unknown.
-        The marks route reports that as 502 unconfirmed unless a fresh read proves the keys committed."""
+        The marks route reports that as 502 unconfirmed unless a fresh read proves the keys committed.
+        A no-effect batch over a damaged document (the strict read's unreadable state) answers
+        read_failure with that read's detail and publishes nothing: not a confirmed empty list,
+        and not a failed publication. A change on that document still preserves, then publishes."""
         with self.lock:
             with self._sidecar():
                 self._stamp = None
@@ -166,6 +170,9 @@ class SessionPins:
                     except OSError as error:
                         return {'published': False, 'error': f'{type(error).__name__}: {error}',
                                 'outcomes': outcomes}
+                elif self._state == 'unreadable':
+                    # No change on a damaged document: not a confirmed empty list, and not a failed publication.
+                    return {'read_failure': self._detail or 'expected a JSON object'}
                 return {'published': True, 'outcomes': outcomes,
                         'entries': {key: dict(value) for key, value in pins.items()},
                         'revision': self._witness()}

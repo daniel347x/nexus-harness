@@ -726,3 +726,34 @@ def test_apply_batch_strict_read_failure_writes_nothing(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match='denied'):
         pins.apply_batch([('program:CCCCCC', pins._set_change('program:CCCCCC', True))])
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('shape', ['truncated', 'non-object'])
+def test_apply_batch_no_effect_on_a_damaged_document_answers_read_failure(tmp_path, monkeypatch, shape):
+    """A no-effect batch over damaged bytes answers read_failure, not a confirmed empty document.
+
+    Red before the fix. The canonical file stays byte-identical; preserve_unreadable's one copy
+    is the only publish, and it is not the canonical path.
+    """
+    path = tmp_path / 'pins.json'
+    pins = seed_batch_store(path)
+    damaged = path.read_bytes()[:-1] if shape == 'truncated' else b'[1, 2]'
+    path.write_bytes(damaged)
+    calls = []
+    real = mark_files.publish
+
+    def recording(target, body):
+        calls.append(Path(target))
+        return real(target, body)
+
+    monkeypatch.setattr(mark_files, 'publish', recording)
+    batch = pins.apply_batch([('program:AAAAAA', pins._set_change('program:AAAAAA', False))])
+    copies = list(path.parent.glob(path.name + '.unreadable-*'))
+    assert set(batch) == {'read_failure'}, batch
+    assert isinstance(batch['read_failure'], str) and batch['read_failure']
+    if shape == 'non-object':
+        assert batch['read_failure'] == 'expected a JSON object'
+    assert 'entries' not in batch and 'outcomes' not in batch and 'published' not in batch
+    assert path.read_bytes() == damaged
+    assert len(copies) == 1 and copies[0].read_bytes() == damaged
+    assert path not in calls, calls

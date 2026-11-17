@@ -1300,7 +1300,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   checked by the kind's forms and the store's own key check, every value before anything is written; a `stars`,
   `showcase` or `bookmarks` set is then **one promised batch**: the store's batch callback
   (`SessionPins.apply_batch`, shared by all three stores) applies every per-key change and publishes **once** under its
-  existing locks, and the reply carries an `operation` receipt — the operation's `id` (an optional `operationId` in the
+  existing locks (a no-effect set on a damaged file answers 502 `read-failure`, as a GET does, and publishes nothing), and the reply carries an `operation` receipt — the operation's `id` (an optional `operationId` in the
   body, else a server name), the captured kind, `confirmed` or `uncertain`, and per key the `prior` entry and, when
   confirmed, the `result` entry (`null` an absent entry; an uncertain key carries no `result`: unknown is never spelled
   as absent). A failed publication answers 502 `unconfirmed` (the store could not confirm the save; nothing was half-applied) with the `uncertain` receipt — pre-batch priors, no invented result — and an honest fresh read when that read works, so today's client shows the save was not confirmed. Whether the document was replaced whole stays unknown; a fresh read that proves every key's result committed answers 200 `confirmed` instead. Repeating an
