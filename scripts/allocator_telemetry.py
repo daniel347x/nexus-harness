@@ -134,6 +134,7 @@ def _rows(db, since, until):
                 continue
             if effort and effort != "default":
                 exact.setdefault(r["matched_call"], set()).add(effort)
+    ledgers = _ledger_accounts()
     for r in rows:
         level, evidence = r["thinking_level"], "call"
         if level in (None, "", "default"):
@@ -156,13 +157,39 @@ def _rows(db, since, until):
         r["program"] = (r["stamp_program"] or
                         (root if r["program_kind"] == "program" or
                          (root or "").startswith("[ap:") else None))
-        r["pool"], r["unit"] = _pool(r["provider"], r["billing_account"])
+        r["pool"], r["unit"] = _pool(r["provider"], r["billing_account"], ledgers=ledgers)
     return rows
 
 
-def _pool(provider, account):
-    if provider == "opencode-go":
-        return "ledger:go", "usd"
+# @beacon[
+#   id=allocator-telemetry@_ledger_accounts,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads only ledger provider and account identities from the validated registry once per row report; no native discovery credential lookup or historical account inference is performed.,
+# ]
+def _ledger_accounts():
+    """Provider to exact ledger labels and ids; registry files only, never credentials."""
+    import oc_subscriptions as subscriptions
+    try:
+        accounts, _ = subscriptions._validate_file(subscriptions.registry_path())
+    except (OSError, subscriptions.RegistryError):
+        return {}
+    providers = {}
+    for account in accounts:
+        if account.provider == "ledger":
+            for provider in account.settings.get("providers", []):
+                providers.setdefault(provider, {})[account.label] = account.id
+    return providers
+
+
+def _pool(provider, account, *, ledgers=None):
+    ledgers = _ledger_accounts() if ledgers is None else ledgers
+    if provider in ledgers or provider == "opencode-go":
+        entries = ledgers.get(provider, {})
+        identity = entries.get(account)
+        identity = identity or (account if account in entries.values() else None)
+        # A single current account is not evidence for an old unbound call.
+        return identity or f"ledger:{account or 'unknown'}", "usd"
     if provider == "zai-coding-plan":
         return f"zai:{account or 'main'}", "credits"
     if provider == "kimi-code-plan-global":
@@ -174,7 +201,10 @@ def _pool(provider, account):
 
 def _money(row, fits):
     api = row["api_proxy_usd"]
-    if row["provider"] == "opencode-go":
+    pool = row.get("pool")
+    if pool is None:
+        pool, _ = _pool(row["provider"], row.get("billing_account"))
+    if pool.startswith("ledger:"):
         return api, api
     if row["provider"] == "openrouter":
         return api, row["source_cost_usd"]

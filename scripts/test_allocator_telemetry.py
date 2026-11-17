@@ -81,6 +81,40 @@ def test_seat_key_round_trip_and_fast_is_distinct():
         t.seat_key("no level")
 
 
+def test_inputs24_registry_ledger_providers_keep_accounts_and_dollars(db, tmp_path, monkeypatch):
+    """Future subscriptions use their registry identities, not a provider-name table."""
+    registry = tmp_path / "subscriptions.json"
+    entries = [
+        {"provider": "ledger", "label": label, "credentials": [{"kind": "ledger"}],
+         "settings": {"providers": providers, "limits": {"*": 200},
+                      "windows": [{"id": "weekly", "seconds": 604800, "share": 1}]}}
+        for label, providers in (("goat", ["commandcode", "shared"]),
+                                 ("max", ["ollama-cloud", "shared"]),
+                                 ("go", ["opencode-go"]))]
+    registry.write_text(json.dumps({"schemaVersion": 1, "accounts": entries}))
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(registry))
+    t = telemetry()
+    mock_fits(monkeypatch, t)
+    samples = [("commandcode", "goat", 2), ("ollama-cloud", "max", 3),
+               ("shared", "goat", 4), ("shared", "max", 5),
+               ("commandcode", None, 6), ("opencode-go", "go", 7)]
+    for i, (provider, account, api) in enumerate(samples):
+        session(db, f"ledger-{i}")
+        call(db, f"ledger-{i}", NOW - 7200, provider=provider, account=account, api=api, cost=.01)
+    rows = t._priced(t._rows(db, NOW - DAY, NOW), {})
+    for row, (provider, account, api) in zip(rows, samples):
+        assert row["pool"] == f"ledger:{account or 'unknown'}"
+        assert row["unit"] == "usd"
+        assert row["cost"] == api  # Ledger allowance is list dollars, not cash-source cost or a fitted point.
+    rates = t.seat_rates(db, NOW - DAY, NOW)["rows"]
+    assert {r["pool"] for r in rates} == {"ledger:goat", "ledger:max", "ledger:go", "ledger:unknown"}
+    assert all(r["unit"] == "usd" and r["pool_units"]["pooled_mean"]["value"] > 0 for r in rates)
+    assert db.execute("SELECT billing_account FROM calls WHERE id='ledger-4:0'").fetchone()[0] is None
+    # An explicit full account id is also exact; shared providers never pick an arbitrary account.
+    assert t._pool("shared", "ledger:max") == ("ledger:max", "usd")
+    assert t._pool("shared", None) == ("ledger:unknown", "usd")
+
+
 def test_pooled_mean_beside_session_median_counts_waiting_hours(db, monkeypatch):
     t = telemetry()
     mock_fits(monkeypatch, t)
