@@ -869,7 +869,9 @@ class SeatBaseIdentity(unittest.TestCase):
                                         text), f"{name} still carries lease/keep-warm machinery")
             self.assertIsNone(re.search(r"\b(load|save)_registry\b|\brecord_hit\b|\breg_lock\b|seatbase-", text),
                               f"{name} still carries registry machinery")
-        for gone in ("oc_ask.sh", "oc_pack.sh", "oc_registry.py", "oc_seatbases.py"):
+        # oc_registry now owns the program's Conductor rows, not the removed seat-base registry.
+        self.assertIn("Conductor registry", (root / "oc_registry.py").read_text(encoding="utf-8"))
+        for gone in ("oc_ask.sh", "oc_pack.sh", "oc_seatbases.py"):
             self.assertFalse((root / gone).exists(), f"{gone} was removed")
 
     def _map_in(self, tmp):
