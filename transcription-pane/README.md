@@ -2485,8 +2485,8 @@ Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choice
 **History choice:** ⚙ → **Refine context** defaults to **Whole conversation**, with no history crop on desktop,
 phone or the OpenCode path. **Budgeted history** switches back in one selection to today's newest-turn crop,
 using the desktop's saved budget (default 50 KiB). The shared/importable `refine_history_mode` setting defaults
-to `whole`; an older saved byte budget does not change that default. The phone honours the same choice in its
-own browser storage and uses its existing 50 KiB budget when explicitly set to `budgeted`. The history budget
+to `whole`; an older saved byte budget does not change that default. The phone honours the same choice and the
+same saved budget (default 50 KiB) in its own browser storage when explicitly set to `budgeted`. The history budget
 never includes the unsent draft. Each draft side is sent **whole** up to a **256 KiB** UTF-8 ceiling; past it, the side keeps
 the end nearest the selection (the before-side's tail, the after-side's head) with a `…` marker, counted in the
 bound and never splitting a Unicode code point. The selected transcription is always sent whole. The context row

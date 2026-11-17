@@ -265,6 +265,18 @@ test('U32: the phone resolves its Refine model and parts through the one resolve
   assert.equal(f.bodies[2].model,'claude-opus-5-5','no saved model: the shared default, no longer the list head');
 });
 
+test('U32: a saved phone history budget is the resolver\'s, and a fresh one stays 51200', async()=>{
+  const saved=phoneFixture();
+  saved.store.set('refine_history_mode','budgeted');
+  saved.store.set('pane_context_kb','80');
+  await saved.refine('budgeted words');
+  assert.equal(saved.requests[0].get('budgetBytes'),'81920');
+  const fresh=phoneFixture();
+  fresh.store.set('refine_history_mode','budgeted');
+  await fresh.refine('fresh budget');
+  assert.equal(fresh.requests[0].get('budgetBytes'),'51200');
+});
+
 test('U32: a stored dictionary value never blocks phone Refine, and no note says dictionary', async()=>{
   const f=phoneFixture({hold:true});
   f.store.set('refine_dictionary','not-json');

@@ -3213,15 +3213,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         info.leafRef !== pin.leafRef || info.fileEpoch !== pin.fileEpoch || info.contextIdentity !== pin.contextIdentity)
       throw Object.assign(new Error('Claude frozen context changed; text kept'),{stale:true});
   }
-  async function refineContext(t, revision, signal) {
+  async function refineContext(t, revision, signal, budgetBytes=null) {
+    // The shared budget, in bytes: a fresh or invalid saved value is 50 KiB, so a fresh phone stays byte-identical.
+    const bytes=budgetBytes == null ? opcRefineResolver.budgetFor(resolverStorage).budget * 1024 : budgetBytes;
     if (backendOf(t) === 'opencode') {
       if (!ocReady(t)) throw new Error('OpenCode Manager identity is not validated yet; text kept');
-      const mode=contextMode(), ctx=await ocApi.context(ocTarget(t),mode,51200,signal);
+      const mode=contextMode(), ctx=await ocApi.context(ocTarget(t),mode,bytes,signal);
       if (revision !== state.selectionRevision || !sameManagerTarget(t)) throw new Error('Selected Manager changed; text kept');
       return {text:ctx.text,historyBoundaries:ctx.historyBoundaries,turns:ctx.turns,historyMode:mode,bytes:ctx.bytes,backend:'opencode'};
     }
     const mode=contextMode(), query={targetRef:t.targetRef,targetRevision:revision,historyMode:mode};
-    if (mode === 'budgeted') query.budgetBytes=51200;
+    if (mode === 'budgeted') query.budgetBytes=bytes;
     const ctx=await request('/api/claude/context?'+new URLSearchParams(query),undefined,{signal});
     if (ctx.status !== 'stored' || ctx.source !== 'host' || ctx.targetRef !== t.targetRef || ctx.executionId !== t.executionId ||
         ctx.generation !== t.generation || ctx.targetRevision !== revision || typeof ctx.text !== 'string' || (ctx.scope && ctx.scope !== 'main') ||
