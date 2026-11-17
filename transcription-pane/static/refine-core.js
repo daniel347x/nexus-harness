@@ -44,42 +44,14 @@
     return level;
   }
   function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
-  function isWordChar(ch) { return !!ch && /[A-Za-z0-9_]/.test(ch); }
-  function protectedBlock(text, dictionaryTerms = []) {
-    const present = [];
-    for (const term of dictionaryTerms) {
-      if (!term) continue;
-      let from = 0, idx;
-      while ((idx = text.indexOf(term, from)) !== -1) {
-        const before = idx > 0 ? text.charAt(idx - 1) : '';
-        const after = idx + term.length < text.length ? text.charAt(idx + term.length) : '';
-        if (!isWordChar(before) && !isWordChar(after)) { present.push(term); break; }
-        from = idx + 1;
-      }
-    }
-    if (!present.length) return '';
-    return [
-      '===== PROTECTED TERMS (custom vocabulary already applied to the text below) =====',
-      'These terms were applied by a personal auto-correct dictionary — a semi-smart, pre-established list',
-      'of custom words/phrases set up by the user — BEFORE this text reached you. They are almost always the',
-      'intended, deliberate forms. DEFAULT: reproduce each EXACTLY as written — keep its casing, spelling,',
-      'and punctuation, do not split or join it, and do not "correct" it into an ordinary word or phrase.',
-      'ESCAPE HATCH: that dictionary is far less intelligent than you, so it occasionally MISFIRES (applies',
-      'a custom term where the surrounding context clearly shows an ordinary word was meant). If — and ONLY',
-      'if — you have VERY HIGH confidence from context that a specific listed term was such a misfire, you',
-      'may change it back; otherwise keep it. Bias heavily toward keeping these.',
-      present.map((t) => '- ' + t).join('\n'),
-      '',
-    ].join('\n') + '\n';
-  }
 
   // @beacon[
   //   id=opc-pane@buildRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; the fixed read-only wrappers around the target are Refine's draft before/after by default, or the caller's own (Read Aloud: the message spoken so far / the rest still to rewrite; a note: the note before/after the selection). `between`: read-only blocks after the history and before the draft, in order (a note's noted item, the chat after it, NOTE MODE: noteContext); a leading run marked stable joins the cached prefix, whose one breakpoint then moves from the history's end to the end of that run. No page state or target cropping.,
+  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile draft/transcription; the fixed read-only wrappers around the target are Refine's draft before/after by default, or the caller's own (Read Aloud: the message spoken so far / the rest still to rewrite; a note: the note before/after the selection). `between`: read-only blocks after the history and before the draft, in order (a note's noted item, the chat after it, NOTE MODE: noteContext); a leading run marked stable joins the cached prefix, whose one breakpoint then moves from the history's end to the end of that run. No page state or target cropping; the deprecated protected-terms block is gone (Dan's ruling, 2026-11-01).,
   // ]
-  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [], wrappers = null, between = [] }) {
+  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', wrappers = null, between = [] }) {
     history = history.trim() ? history : '';
     draftBefore = draftBefore.trim() ? draftBefore : '';
     draftAfter = draftAfter.trim() ? draftAfter : '';
@@ -92,7 +64,7 @@
     for (const block of middle) { if (!block.stable) break; stable += block.text.length + 2; }
     const user = context + middle.map(block => block.text + '\n\n').join('')
       + (draftBefore ? substitute(beforeWrap, { [beforeSlot]: draftBefore }) + '\n\n' : '')
-      + protectedBlock(transcription, dictionaryTerms) + substitute(parts.transcription, { '{{transcription}}': transcription }) + '\n\n'
+      + substitute(parts.transcription, { '{{transcription}}': transcription }) + '\n\n'
       + (draftAfter ? substitute(afterWrap, { [afterSlot]: draftAfter }) + '\n\n' : '')
       + parts.finalfence;
     const placeholder = parts.context.indexOf('{{context}}');
@@ -534,6 +506,6 @@
   }
 
   globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry,
-    refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, protectedBlock, responseText, incompleteResponse,
+    refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

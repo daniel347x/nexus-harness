@@ -17,7 +17,7 @@
   const target = {schemaVersion: 1, backend: 'claude', targetRef: 'T'.repeat(32), storeRef: 'S'.repeat(32), sessionRef: 'J'.repeat(32), scopeRef: 'M'.repeat(32),
     leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null, status: 'authority', uuid: '11111111-1111-4111-8111-111111111111', source: 'host', scope: 'main',
     title: 'Inert chain Manager', executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, role: 'Manager', lifecycle: 'live', capabilities: {nativeInput: true, controls: true}};
-  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-view.js',
+  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js',
     'opencode-manager.js', 'drafts.js', 'manager-order.js', 'note-editor.js', 'reply.js'];
   const json = (body, status = 200) => new Response(JSON.stringify(body), {status});
   async function boot(options = {}) {
@@ -91,7 +91,7 @@
     let hostWindow = e.w;
     if (host === 'framed session note') {
       hostWindow = e.child.contentWindow;
-      for (const name of ['refine-defaults.js', 'refine-core.js', 'note-editor.js']) { const s = hostWindow.document.createElement('script'); s.textContent = await asset(name); hostWindow.document.body.append(s); }
+      for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'note-editor.js']) { const s = hostWindow.document.createElement('script'); s.textContent = await asset(name); hostWindow.document.body.append(s); }
     }
     hostWindow.opcNoteEditor.open({title: 'Chain note', text: '', key: host === 'framed session note' ? 'session:chain' : 'item:opencode:ses_chain001@msg_1', save: async () => true});
     return hostWindow.document.querySelector('.opc-note-editor textarea');
@@ -188,7 +188,7 @@
     requireSetup('W3 setup: actual RA&S control is enabled', !button.disabled, {disabled: button.disabled});
     button.focus(); button.click(); e.d.getElementById('ras-refine').click();
     await until(() => e.probe.models.length === 1, 'Held Refine provider response');
-    const chosen = e.d.getElementById('dict-text');
+    const chosen = e.d.getElementById('part-text');
     for (let p = chosen.parentElement; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true;
     edit(chosen, 'before after', 7);
     const before = snapshot(e, chosen);

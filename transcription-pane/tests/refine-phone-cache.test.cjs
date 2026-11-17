@@ -58,7 +58,7 @@ function phoneFixture({hold=false}={}) {
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=target;ctx.phone.state.selected=target.executionId;
   const words = () => ({draft:el('m-draft').value, original:el('m-original').value, stored:store.get('pane_m_v1:original')});
   return {ctx,el,store,requests,bodies,urls,pin,target,words,
@@ -252,4 +252,93 @@ test('a Manager-list refresh rebinding the fresh row while the provider is held 
   f.release();
   assert.equal(await pending, 'applied', f.el('m-status').textContent);
   assert.equal(f.el('m-draft').value,'clean');
+});
+
+test('U32: the phone resolves its Refine model and parts through the one resolver', async()=>{
+  const f=phoneFixture(); await f.refine();
+  assert.equal(f.bodies[0].model,'claude-opus-5-5','a fresh origin takes the shared default, as before');
+  assert.match(f.bodies[0].system[0].text,/RAW VOICE-DICTATED/,'the four parts resolve as on the desktop');
+  f.store.set('refine_anthropic_model','claude-my-own-tuned'); await f.refine();
+  assert.equal(f.bodies[1].model,'claude-my-own-tuned','a saved model id is an explicit override, catalogue or not');
+  f.store.delete('refine_anthropic_model'); f.store.set('refine_anthropic_models_list','["claude-haiku-4-5"]');
+  await f.refine();
+  assert.equal(f.bodies[2].model,'claude-opus-5-5','no saved model: the shared default, no longer the list head');
+});
+
+test('U32: stored valid phone settings reach the request, an invalid one runs the default and says so', async()=>{
+  const f=phoneFixture();
+  f.store.set('refine_think_level','high');
+  f.store.set('pane_refine_output_tokens','16384');
+  await f.refine('stored settings');
+  assert.equal(f.bodies[0].output_config.effort,'high');
+  assert.equal(f.bodies[0].max_tokens,16384);
+  const bad=phoneFixture();
+  bad.store.set('refine_think_level','nope');
+  await bad.refine('invalid thinking');
+  assert.equal(bad.bodies[0].output_config.effort,'medium');
+  assert.match(bad.el('m-status').textContent,/invalid saved settings/);
+});
+
+test('U32: a settings change while the phone job is held does not change that job\'s request', async()=>{
+  const f=phoneFixture({hold:true});
+  f.store.set('refine_think_level','high');
+  f.store.set('pane_refine_output_tokens','16384');
+  const pending=f.run('held words');
+  await f.untilProvider();
+  f.store.set('refine_think_level','max');
+  f.store.set('refine_anthropic_model','claude-sonnet-5');
+  f.store.set('pane_refine_output_tokens','4096');
+  f.release();
+  assert.equal(await pending,'applied');
+  assert.equal(f.bodies[0].model,'claude-opus-5-5');
+  assert.equal(f.bodies[0].output_config.effort,'high');
+  assert.equal(f.bodies[0].max_tokens,16384);
+});
+
+test('U32: a saved phone history budget is the resolver\'s, and a fresh one stays 51200', async()=>{
+  const saved=phoneFixture();
+  saved.store.set('refine_history_mode','budgeted');
+  saved.store.set('pane_context_kb','80');
+  await saved.refine('budgeted words');
+  assert.equal(saved.requests[0].get('budgetBytes'),'81920');
+  const fresh=phoneFixture();
+  fresh.store.set('refine_history_mode','budgeted');
+  await fresh.refine('fresh budget');
+  assert.equal(fresh.requests[0].get('budgetBytes'),'51200');
+});
+
+test('U32: the phone Read Aloud supplier delegates thinking and budget to the one resolution', ()=>{
+  const f=phoneFixture();
+  f.store.set('refine_anthropic_api_key','offline-not-a-key');
+  f.store.set('refine_think_level','high');
+  f.store.set('refine_history_mode','budgeted');
+  f.store.set('pane_context_kb','80');
+  const spec=f.ctx.phone.test.readAloudSpec({reader:{backend:'claude'},label:'Manager',targetRef:'offline-target'},
+    {uuid:'msg-1',kind:'assistant',text:'Hello',time:1});
+  const s=spec.settings();
+  assert.equal(s.thinking,'high');
+  assert.equal(s.budgetKb,80);
+  assert.equal(s.historyMode,'budgeted');
+  assert.equal(s.apiKey,'offline-not-a-key');
+  f.store.set('refine_think_level','nope');
+  f.store.set('pane_context_kb','1');
+  const bad=spec.settings();
+  assert.equal(bad.thinking,'medium');
+  assert.equal(bad.budgetKb,50);
+});
+
+test('U32: a stored dictionary value never blocks phone Refine, and no note says dictionary', async()=>{
+  const f=phoneFixture({hold:true});
+  f.store.set('refine_dictionary','not-json');
+  const lines=[];
+  const status=f.el('m-status');
+  let text='';
+  Object.defineProperty(status,'textContent',{get(){return text;},set(v){text=String(v);lines.push(text);}});
+  const pending=f.run('raw words');
+  await f.untilProvider();
+  f.release();
+  assert.equal(await pending,'applied');
+  assert.equal(f.el('m-draft').value,'clean');
+  assert.equal(lines.some(line=>/dictionary/i.test(line)),false,lines.join('\n'));
+  assert.equal(JSON.stringify(f.bodies[0]).includes('dictionaryTerms'),false);
 });

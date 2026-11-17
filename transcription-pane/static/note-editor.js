@@ -39,7 +39,13 @@
 (() => {
   'use strict';
   const DRAFTS = 'opc_note_draft_v1:', LIMIT = 16000;
-  const DEFAULT_MODELS = { anthropic: 'claude-opus-5-5', openrouter: 'anthropic/claude-opus-5.5', deepinfra: 'zai-org/GLM-5.2' };
+  // The one resolver's storage adapter (refine-settings.js): this window reads the same
+  // origin-local keys through it; no default table of its own remains in this file.
+  const resolverStorage = {
+    getItem: (key) => setting(key, null),
+    setItem: (key, value) => { store()?.setItem(key, value); },
+    removeItem: (key) => { try { store()?.removeItem(key); } catch (_) {} },
+  };
   // sheet: the phone's whole-screen layout (m.js configures it); setup: where this page enters the Refine key; awake: the
   // page's screen hold for a Refine & Save (m.js holdScreenAwake: it answers its release).
   const config = { sheet: false, setup: 'the editor’s ⚙ Refine settings (desktop)', awake: null };
@@ -52,10 +58,10 @@
   // hear every change through subscribe, so the outline survives any repaint of the row.
   const DONE_MS = 1600, statuses = new Map(), watchers = new Set();
   // Claude writes the note: its model and thinking, per device (stored like the Refine settings); Opus 5.5 at medium by
-  // default, quality and speed both mattering while Dan waits for the blocks.
-  const WRITER_MODELS = [['claude-opus-5-5', 'Opus 5.5'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-fable-5-2', 'Fable 5.2'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5']];
-  const WRITER_THINKING = [['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'extra high'], ['max', 'max']];
-  const WRITER_KEYS = { model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' }, WRITER_DEFAULTS = { model: 'claude-opus-5-5', thinking: 'medium' };
+  // default, quality and speed both mattering while Dan waits for the blocks. One table, in the resolver.
+  const WRITER_MODELS = opcRefineResolver.WRITER_MODEL_OPTIONS;
+  const WRITER_THINKING = opcRefineResolver.WRITER_THINKING_OPTIONS;
+  const WRITER_KEYS = opcRefineResolver.WRITER_KEYS, WRITER_DEFAULTS = opcRefineResolver.WRITER_DEFAULTS;
   // ...and how long: two modes, each its own button, so each tap says which and none is kept: short (the prompt plus
   // NOTE_WRITER_SHORT_*, the first button) or full (the prompt alone, as it always was).
   const WRITER_MODES = { short: '✍️ Short', full: '✍️ Full' };
@@ -344,20 +350,18 @@
     return { node, lead, grow, top() { body.scrollTop = 0; }, abort() { controller.abort(); } };
   }
 
-  // ---- Refine's settings, prompts and dictionary, read fresh at each tap: the desktop editor's own (app.js
-  // opcRefineSettings, as Read Aloud uses them), else this browser's saved ones (the phone's rule).
+  // ---- Refine's settings and prompts, read fresh at each tap through the one resolver
+  // (refine-settings.js): the desktop editor's own when this page can see it (app.js
+  // opcRefineSettings, itself a resolver delegate — Read Aloud uses it the same way), else
+  // this browser's saved ones. The shape is the editor page's adapter shape.
   function refineSettings() {
     for (const w of [globalThis, globalThis.parent]) {
       try { const s = w?.opcRefineSettings?.(); if (s && typeof s.provider === 'string') return s; } catch (_) { /* another origin */ }
     }
-    const saved = setting('refine_provider', 'anthropic'), p = Object.hasOwn(DEFAULT_MODELS, saved) ? saved : 'anthropic';
-    let model = setting('refine_' + p + '_model');
-    if (!model || !model.trim()) {
-      try { const list = JSON.parse(setting('refine_' + p + '_models_list', '[]')); model = Array.isArray(list) && typeof list[0] === 'string' && list[0].trim() ? list[0] : DEFAULT_MODELS[p]; }
-      catch (_) { model = DEFAULT_MODELS[p]; }
-    }
-    return { provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), thinking: setting('refine_think_level', 'medium'), outputTokens: null,
-      historyMode: setting('refine_history_mode', 'whole') === 'budgeted' ? 'budgeted' : 'whole', budgetKb: 50 };
+    const r = opcRefineResolver.resolveRefineSettings(resolverStorage, 'note');
+    return { provider: r.provider, model: r.model, apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
+      thinking: r.thinking, outputTokens: r.outputTokens, historyMode: r.historyMode, budgetKb: r.budget,
+      invalidFields: r.invalidFields, provenance: r.provenance };
   }
   // A starred item's note: the item and its own conversation (never the current Manager's); a session's note: that
   // session's whole conversation. Read once per window through GET /api/item-stars/note-context (key item:… or
@@ -366,7 +370,9 @@
   async function noteConversation(open, settings, signal) {
     if (open.context?.view) return viewRenders(open, signal);
     const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
-    const budget = Math.max(5, Math.min(400, Number(settings.budgetKb) || 50)) * 1024, ask = mode + ':' + budget;
+    // The budget arrives resolved (5–400 KiB valid, an invalid saved value already substituted
+    // and marked by the resolver): no silent clamp here anymore.
+    const budget = settings.budgetKb * 1024, ask = mode + ':' + budget;
     if (open.conversation?.ask === ask) return open.conversation.data;
     const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}), ...(open.context.whole ? { subject: 'whole' } : {}), historyMode: mode, budgetBytes: String(budget) });
     const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
@@ -447,12 +453,8 @@
     return data?.item ? 'with the noted item (conversation unavailable)' : '(conversation unavailable)';
   }
   function refineParts() {
-    const part = (key, def, required) => { const saved = setting(key); return saved === null || (required && !saved.includes(required)) ? def : saved; };
-    return { system: part('refine_system_prompt', REFINE_DEFAULT_SYSTEM_PROMPT), context: part('refine_context_preamble', REFINE_DEFAULT_CONTEXT_PREAMBLE, '{{context}}'),
-      transcription: part('refine_transcription_preamble', REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE, '{{transcription}}'), finalfence: part('refine_final_fence', REFINE_DEFAULT_FINAL_FENCE) };
-  }
-  function dictionary() {
-    try { const terms = JSON.parse(setting('refine_dictionary', '[]')); return Array.isArray(terms) ? terms.filter(t => typeof t === 'string') : []; } catch (_) { return []; }
+    const parts = opcRefineResolver.resolveRefineSettings(resolverStorage, 'note').parts;
+    return { system: parts.system, context: parts.context, transcription: parts.transcription, finalfence: parts.finalfence };
   }
 
   function say(open, text, error = false, extra = '') {
@@ -533,7 +535,7 @@
       ? core.noteContext({ kind: 'session', shown: !!history.trim(), title: open.context.title })
       : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.item ? 'item' : 'session' });
     const request = core.buildRequest({ transcription, parts: refineParts(), history, historyBoundaries: data?.historyBoundaries,
-      dictionaryTerms: dictionary(), draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note });
+      draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note });
     open.lastRequest = request;  // for checks: exactly what went
     const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
       ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
@@ -546,9 +548,11 @@
   }
 
   // ---- Claude writes the note: its settings, its request (the fixed prompt in refine-defaults.js), the reply's blocks.
+  // A thin delegate to the resolver's separate writer entry (the sealed subscription route,
+  // never the browser API route): Opus 5.5 at medium by default, an invalid saved choice
+  // marked and run with the writer default.
   function writerSettings() {
-    const pick = (list, key) => { const saved = setting(WRITER_KEYS[key]); return list.some(([v]) => v === saved) ? saved : WRITER_DEFAULTS[key]; };
-    return { model: pick(WRITER_MODELS, 'model'), thinking: pick(WRITER_THINKING, 'thinking') };
+    return opcRefineResolver.resolveWriterSettings(resolverStorage);
   }
   function writerLabel(s) {
     return (WRITER_MODELS.find(([v]) => v === s.model)?.[1] || s.model) + ' · ' + (WRITER_THINKING.find(([v]) => v === s.thinking)?.[1] || s.thinking);
@@ -797,7 +801,7 @@
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs): the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); first its context (noteConversation: /api/item-stars/note-context): for a starred item's note the item and its OWN conversation (the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed), for a session's note that session's whole conversation (the main Refine's own history choice and budget, user and assistant prose only); then opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary, that history in the chat-history part, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking (a session's note caches per session, as the main Refine per target), each billed call's cost added to the grand total under the editor's Refine tab (spent, in the background Refine & Save too). The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone, as before) and, on completion, what the call cost and its cache read/write. The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. chained (RA&S in this window): RA&S reads Cancel and every stop adds that nothing was saved. Resolves applied, cancelled, failed, refused or closed. No Send exists here.,
+  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs): the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); first its context (noteConversation: /api/item-stars/note-context): for a starred item's note the item and its OWN conversation (the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed), for a session's note that session's whole conversation (the main Refine's own history choice and budget, user and assistant prose only); then opcRefineCore.buildRequest with this browser's saved Refine prompts, that history in the chat-history part, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking (a session's note caches per session, as the main Refine per target), each billed call's cost added to the grand total under the editor's Refine tab (spent, in the background Refine & Save too). The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone, as before) and, on completion, what the call cost and its cache read/write. The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. chained (RA&S in this window): RA&S reads Cancel and every stop adds that nothing was saved. Resolves applied, cancelled, failed, refused or closed. No Send exists here.,
   // ]
   async function refine(open, mode, chained = false) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
@@ -1355,10 +1359,10 @@
       return () => { watchers.delete(fn); };
     },
     // The pieces the reply view (reply.js) shares with this window, so neither keeps a copy: this browser's Refine settings,
-    // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, what kind of subject a context holds and a
+    // prompts, a turn's context read, Claude's model, request and reply parser, what kind of subject a context holds and a
     // call's parts and words, a block's drawing, the note over the page, the message in view, the phone's tap rule, a window's Refine key
     // and what a Refine cost (onto the grand total).
-    engine: Object.freeze({ refineSettings, refineParts, dictionary, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
+    engine: Object.freeze({ refineSettings, refineParts, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
       subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,

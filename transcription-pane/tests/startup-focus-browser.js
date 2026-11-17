@@ -7,7 +7,7 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
   const until = async (fn, name) => { for (let i = 0; i < 300; i++) { if (fn()) return; await sleep(5); } throw Error(name + ' did not settle'); };
   const record = (name, passed, detail) => checks.push({name: 'U08 ' + name, passed: !!passed, ...(detail ? {detail} : {})});
   const asset = name => { if (!cache.has(name)) cache.set(name, fetch(new URL(name, base)).then(r => { if (!r.ok) throw Error('Missing fixture asset: ' + name); return r.text(); })); return cache.get(name); };
-  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'opencode-manager.js', 'drafts.js', 'note-editor.js', 'reply.js'];
+  const libraries = ['vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'opencode-manager.js', 'drafts.js', 'note-editor.js', 'reply.js'];
   const target = {schemaVersion: 1, backend: 'claude', targetRef: 'T'.repeat(32), storeRef: 'S'.repeat(32), sessionRef: 'J'.repeat(32), scopeRef: 'M'.repeat(32),
     leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null, status: 'authority', uuid: '11111111-1111-4111-8111-111111111111', source: 'host', scope: 'main',
     title: 'Fixture Manager', executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, role: 'Manager', lifecycle: 'live', capabilities: {nativeInput: true, controls: true}};
@@ -65,7 +65,7 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     let w = e.w;
     if (host === 'session note') {
       w = e.child.contentWindow;
-      for (const name of ['refine-defaults.js', 'refine-core.js', 'note-editor.js']) { const s = w.document.createElement('script'); s.textContent = await asset(name); w.document.body.append(s); }
+      for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'note-editor.js']) { const s = w.document.createElement('script'); s.textContent = await asset(name); w.document.body.append(s); }
     }
     w.opcNoteEditor.open({title: 'Fixture note', key: host === 'session note' ? 'session:fixture' : key, text: '', save: async () => true});
     return w.document.querySelector('.opc-note-editor textarea');

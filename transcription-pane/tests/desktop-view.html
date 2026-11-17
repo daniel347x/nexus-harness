@@ -20,8 +20,8 @@
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,refineCore,refineView,inspector,reading,historyHTML,historyJS,historyCSS,linksJS,glimpseHTML,glimpseJS,accountsJS]=await Promise.all(
-      ['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','tool-inspector.js','tool-reading.js','sessions.html','sessions.js','sessions.css',
+    const [html,app,defaults,refineCore,refineSettings,refineView,inspector,reading,historyHTML,historyJS,historyCSS,linksJS,glimpseHTML,glimpseJS,accountsJS]=await Promise.all(
+      ['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','tool-inspector.js','tool-reading.js','sessions.html','sessions.js','sessions.css',
          'handle-links.js','glimpse.html','glimpse.js','account-switch.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
@@ -128,7 +128,7 @@
     // ---- the editor page in Claude mode, then the sidebar page in its frame
     const frame=document.getElementById('pane');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineView)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(r=>frame.onload=r);await sleep(80);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
     w.fixture.api.setBackend('claude');
