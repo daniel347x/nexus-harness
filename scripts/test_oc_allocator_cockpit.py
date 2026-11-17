@@ -667,6 +667,25 @@ def test_partial_recorded_plan_prices_cast_per_ladder_not_first_permitted_seat(d
     assert f == before
 
 
+def test_what_if_prices_missing_recorded_ladders_from_cast(home, monkeypatch, look, capsys, display_0245):
+    f = display_0245
+    look["programs"][0]["seats"] = copy.deepcopy(f["allocation"]["programs"][0]["seats"])
+    record = saved_record(home, look)
+    program = record["problem"]["programs"][0]
+    for name in ("cast", "ladders", "current"):
+        program[name] = copy.deepcopy(f["programs"]["programs"][0][name])
+    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    seen = {"original": record}
+    gates(monkeypatch, look, seen)
+    forbid_commands(monkeypatch)
+    before = snapshot(home)
+    assert module().main(["what-if", "[ap:VIEW]", "lines=2"]) == 0
+    expected = f["programs"]["programs"][0]["cast"][0]
+    assert seen["plans"][0]["seats"].get("implementers") == [expected]
+    assert seen["plans"][0]["seats"].get("findings", {}).get("seat") == "gpt-6.1-sol-fast@max"
+    assert snapshot(home) == before
+
+
 def test_plan_selected_and_observed_seats_override_cast_without_losing_role_choices(display_0245):
     row = display_0245["allocation"]["programs"][0]
     program = display_0245["programs"]["programs"][0]
