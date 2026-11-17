@@ -357,7 +357,10 @@ def test_login_stand_switch_then_roomy_old_login_does_not_bounce(fixture, tmp_pa
     fixture["prices"]["committed_p90"][old["id"]] = 0
     second, state, text = run_fixture(fixture, tmp_path, state=state)
     assert loop.pool_login_targets(second["problem"])[0]["claude"] == "third"
-    assert second["login_comparisons"]["claude"]["target"] == "personal"
+    # The last-allocation fallback already retains personal, so there is no
+    # fresh login advice to repeat; it must not bounce back to third.
+    assert second["login_comparisons"]["claude"]["target"] is None
+    assert second["allocation"]["programs"][0]["logins"]["claude"] == "personal"
     assert "six-hour login stand" in text
     assert state["login_stands"]["claude"]["selected"] == "personal"
     assert state["login_stands"]["claude"]["since"] == fixture["now"]
@@ -370,14 +373,14 @@ def test_login_stand_switch_then_roomy_old_login_does_not_bounce(fixture, tmp_pa
 def test_login_stand_paced_bucket_forces_overflow_and_names_it(fixture):
     state, _ = login_fixture(fixture, "claude")
     saved = state["programs"]["[ap:EXAMPLE]"]
-    saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"],
+    saved.update(state="paused", lines=0, logins={"claude": "personal"}, running_accounts=["claude:personal"],
                  credit_hours={"claude:personal/weekly": -24})
     state["login_stands"] = {"claude": {"selected": "personal", "since": fixture["now"] - 60}}
     pr, _ = problem(fixture, state)
     loop.apply_login_stands(pr, state, {"claude_default_for_new_work": "personal"})
-    row = loop.greedy_fill(pr)["programs"][0]
+    row = loop.decide(pr, None)["programs"][0]
     assert row["state"] == "running" and row["logins"]["claude"] == "third"
-    assert "first-stretch paced bucket" in row["why"]
+    assert "would wait (0 instead of 1 lines)" in row["why"]
     assert pr["login_stability"]["claude"]["forced"]
 
 

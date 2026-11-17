@@ -1,0 +1,151 @@
+"""Leg 25: a Claude stand yields only to actual period-zero consequences."""
+import copy
+import types
+
+import pytest
+
+import oc_allocator_loop as loop
+from test_oc_allocator_loop import fixture, isolated, login_fixture, problem
+
+
+def stand_problem(f, *, debt=0, paused=False):
+    state, _ = login_fixture(f, "claude")
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved.update(logins={"claude": "personal"}, running_accounts=["claude:personal"],
+                 credit_hours={"claude:personal/weekly": debt})
+    if paused:
+        saved.update(state="paused", lines=0)
+    state["login_stands"] = {"claude": {"selected": "personal", "since": f["now"] - 60}}
+    pr, _ = problem(f, state)
+    loop.apply_login_stands(pr, state, {"claude_default_for_new_work": "personal"})
+    return pr, state
+
+
+def solved(pr, label, lines=1):
+    p = pr["programs"][0]
+    row = loop.row_template(p)
+    row.update(state="running" if lines else "waiting", lines=lines,
+               seats=copy.deepcopy(p["current"]["seats"]), logins={"claude": label})
+    if not lines:
+        row["wait"] = {"reason": "patience", "until": pr["periods"][0]["end"], "for": "room"}
+    return {"schema": "seat-allocation/2", "decider": "solver", "programs": [row],
+            "notes": [], "waiting": [], "solver": {"forecasts": {
+                p["key"]: [{"primary_hours": 1, "seat_hours": {
+                    "implementers": {f"seat|claude:{label}": lines}}}]}}}
+
+
+def install_solver(monkeypatch, solve):
+    actual = loop.importlib.import_module
+    monkeypatch.setattr(loop.importlib, "import_module",
+                        lambda name: types.SimpleNamespace(solve=solve)
+                        if name == "oc_allocator_plan" else actual(name))
+
+
+@pytest.mark.parametrize("held_lines", [0, 1, 2])
+def test_stand_compares_actual_lines_and_names_each_loss(fixture, monkeypatch, held_lines):
+    pr, _ = stand_problem(fixture)
+    calls = []
+    def solve(candidate, **kwargs):
+        held = "claude:third" in candidate["programs"][0]["rule"]["hard"]
+        calls.append(copy.deepcopy(candidate))
+        return solved(candidate, "personal" if held else "third", held_lines if held else 2)
+    install_solver(monkeypatch, solve)
+    fresh = {}
+    answer = loop.decide(pr, None, fresh_logins=fresh)
+    stand = pr["login_stability"]["claude"]
+    assert len(calls) == 2
+    assert calls[0]["periods"] == calls[1]["periods"]
+    assert calls[0]["horizon_hours"] == calls[1]["horizon_hours"]
+    assert stand["forced"] == (held_lines < 2)
+    assert stand["held"] == (held_lines == 2)
+    assert answer["programs"][0]["logins"]["claude"] == ("third" if held_lines < 2 else "personal")
+    assert fresh["[ap:EXAMPLE]"] == answer["programs"][0]["logins"]
+    if held_lines < 2:
+        assert pr["programs"][0]["words"] in stand["why"]
+        assert f"{held_lines} instead of 2 lines" in stand["why"]
+        expected = "would wait" if held_lines == 0 else "would lose 1 line"
+        assert expected in stand["why"]
+        assert stand["why"] in answer["programs"][0]["why"]
+    else:
+        assert stand["comparison"]["losses"] == []
+        assert "holding costs no program a wait or a line" in stand["why"]
+
+
+@pytest.mark.parametrize("debt,paused,forced", [(0, False, False), (-24, False, False), (-24, True, True)])
+def test_stand_uses_fill_placements_when_no_solver(fixture, debt, paused, forced):
+    pr, _ = stand_problem(fixture, debt=debt, paused=paused)
+    answer = loop.decide(pr, None)
+    stand = pr["login_stability"]["claude"]
+    assert stand["forced"] == forced
+    assert stand["comparison"]["held_decider"] == "greedy"
+    assert stand["comparison"]["unheld_decider"] == "greedy"
+    assert answer["programs"][0]["logins"]["claude"] == ("third" if forced else "personal")
+    assert answer["programs"][0]["lines"] == 1
+
+
+@pytest.mark.parametrize("label", ["personal", None])
+def test_stand_skips_second_solve_without_different_fresh_work(fixture, monkeypatch, label):
+    pr, _ = stand_problem(fixture)
+    calls = []
+    def solve(candidate, **kwargs):
+        calls.append(kwargs)
+        answer = solved(candidate, "personal")
+        if label is None:
+            answer["programs"][0]["logins"] = {}
+            answer["solver"]["forecasts"] = {}
+        return answer
+    install_solver(monkeypatch, solve)
+    loop.decide(pr, None)
+    assert len(calls) == 1
+    assert not pr["login_stability"]["claude"]["comparison"]["held_solved"]
+    assert "claude:third" in pr["programs"][0]["rule"]["hard"]
+
+
+def test_stand_passes_share_one_deadline(fixture, monkeypatch):
+    pr, _ = stand_problem(fixture)
+    pr["language"]["defaults"]["solve_seconds"] = 600
+    clock, limits = [0], []
+    monkeypatch.setattr(loop.time, "perf_counter", lambda: clock[0])
+    def solve(candidate, *, time_limit):
+        limits.append(time_limit)
+        clock[0] += 125
+        held = "claude:third" in candidate["programs"][0]["rule"]["hard"]
+        return solved(candidate, "personal" if held else "third")
+    install_solver(monkeypatch, solve)
+    loop.decide(pr, None)
+    assert limits == [600, 475]
+
+
+def test_stand_native_failure_uses_actual_held_fill(fixture, monkeypatch):
+    pr, _ = stand_problem(fixture, debt=-24, paused=True)
+    def solve(candidate, **kwargs):
+        if "claude:third" in candidate["programs"][0]["rule"]["hard"]:
+            return {"status": "infeasible"}
+        return solved(candidate, "third")
+    install_solver(monkeypatch, solve)
+    answer = loop.decide(pr, None)
+    stand = pr["login_stability"]["claude"]
+    assert answer["decider"] == "solver"
+    assert stand["forced"]
+    assert stand["comparison"]["held_decider"] == "greedy"
+    assert stand["comparison"]["unheld_decider"] == "solver"
+    assert stand["comparison"]["losses"][0]["held_lines"] == 0
+
+
+def test_stand_compares_each_program_not_the_total(fixture):
+    pr, _ = stand_problem(fixture)
+    second = {**pr["programs"][0], "key": "second", "words": "Second program"}
+    pr["programs"].append(second)
+    unheld = {"programs": [{"key": "[ap:EXAMPLE]", "state": "running", "lines": 2},
+                            {"key": "second", "state": "running", "lines": 1}]}
+    held = {"programs": [{"key": "[ap:EXAMPLE]", "state": "running", "lines": 1},
+                          {"key": "second", "state": "running", "lines": 2}]}
+    losses = loop._login_stand_losses(pr, held, unheld)
+    assert [r["key"] for r in losses] == ["[ap:EXAMPLE]"]
+    assert losses[0]["lines_lost"] == 1
+
+
+def test_stand_preview_never_forces_a_real_login(fixture):
+    pr, _ = stand_problem(fixture)
+    pr["programs"][0]["preview_only"] = True
+    assert loop._login_stand_losses(pr, solved(pr, "personal", 0), solved(pr, "third")) == []

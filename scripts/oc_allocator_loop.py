@@ -2720,14 +2720,16 @@ def pool_login_room(problem, room, account, *, seat=None, new_work=None):
 #   id=oc-allocator-loop@apply_login_stands,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies observed six-hour login stands before the decider with p90 room readings; a measured line limit or a paced bucket that fits elsewhere forces overflow and re-arms on the actual move.,
+#   comment=Records observed login stands and native p90 closures; Claude holds are compared by the decider rather than a full-line probe while the ChatGPT path stays unchanged.,
 # ]
 def apply_login_stands(problem, state, running):
-    """Keep the plan authoritative: stability and committed room are route inputs.
+    """Prepare login stability and native room constraints for the decider.
 
     An observed external switch starts its stand at the first look that sees it;
     a journalled successful switch records its exact time. Unknown choice age
     does not invent a fresh stand. Login-only moves need no seat-value payback.
+    Claude's stand is resolved by held and unheld period-zero placements in
+    decide; a full continuous line is not the solver's definition of a line cap.
     """
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     _targets, readings = pool_login_targets(problem)
@@ -2789,7 +2791,14 @@ def apply_login_stands(problem, state, running):
                  for p in problem["programs"] if account in active_accounts(p, windows)):
             forced = f"{account}'s own line, hard cap or window watch forces new work to move"
             close(account, forced, reason="login_line")
-        if not forced and account in readings and number(until) and now < until:
+        if pool == "claude" and account in readings and number(until) and now < until:
+            details[pool] = {
+                "selected": selected, "since": since, "until": until, "held": True, "forced": False,
+                "why": f"{account} keeps its six-hour login stand until {login_reset(until)}",
+                "comparison_accounts": [a for a in accounts if a != account],
+                "limit_why": forced}
+            continue
+        if pool == "chatgpt" and not forced and account in readings and number(until) and now < until:
             for p in problem["programs"]:
                 if (p["state"] not in {"running", "paused"} or p.get("hold") or
                         p["rule"].get("pause") or account not in program_accounts(p, windows)):
@@ -3220,13 +3229,58 @@ def perform_overhead_notices(record, path, problem, history, last):
 
 
 # @beacon[
+#   id=oc-allocator-loop@planned_login_work,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads fresh positive period-zero work for the selector and stand comparison; Claude uses the largest new seat-hour share with earliest reset as the tie break.,
+# ]
+def planned_login_work(problem, allocation, fresh_logins):
+    """Use the same actual decider work to select a login and test its stand."""
+    work = {"claude": {}, "chatgpt": {}}
+    programs = {p["key"]: p for p in problem["programs"]}
+    forecasts = allocation.get("solver", {}).get("forecasts", {})
+    for row in allocation["programs"]:
+        if (row.get("preview_only") or row.get("lines", 0) <= 0 or
+                row["state"] not in {"running", "starting"}):
+            continue
+        fresh = fresh_logins.get(row["key"], {})
+        first = next(iter(forecasts.get(row["key"], [])), None)
+        for pool, label in fresh.items():
+            if pool not in work or row.get("logins", {}).get(pool) != label:
+                continue
+            account = f"{pool}:{label}"
+            if first is not None:
+                hours = sum(value for cells in first.get("seat_hours", {}).values()
+                            for route, value in cells.items() if route.rsplit("|", 1)[-1] == account)
+            else:
+                p = programs.get(row["key"])
+                hours = 0
+                if p:
+                    duration = (problem["periods"][0]["end"] - problem["now"]) / 3600
+                    for ladder, chosen, block, roles in allocation_groups(p, row):
+                        for seat in chosen if isinstance(chosen, list) else [chosen]:
+                            if any(route["account"] == account for route in
+                                   routes_for(p, ladder, problem["windows"], block)
+                                   if route["seat"] == seat.get("seat")):
+                                hours += duration * work_factor(p, row, ladder, seat, roles)
+            if hours > 0:
+                work[pool][label] = work[pool].get(label, 0) + hours
+    choices = {}
+    for pool, amounts in work.items():
+        if amounts:
+            choices[pool] = min(amounts, key=lambda label: (
+                -amounts[label], login_expiry(problem["windows"], f"{pool}:{label}"), label))
+    return work, choices
+
+
+# @beacon[
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Follows fresh period-zero account choices and the largest Claude work share; names the current reserve and next-look move while preserving ChatGPT edges journals and Manager dedupe.,
+#   comment=Follows the shared fresh-work selector and explains real stand consequences; preserves reserve notes ChatGPT edges switch journals and Manager dedupe.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
-    """Fresh plan choices select new work; deduplication is the latest pool decision.
+    """Select fresh work with the same owner used by the login stand comparison.
 
     Each recurrence has its own instance id, so a prior week's notice cannot
     suppress this week's move. The same live decision is still never retried.
@@ -3253,40 +3307,7 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history)
     _reference_targets, pool_states = pool_login_targets(problem)
-    work = {"claude": {}, "chatgpt": {}}
-    programs = {p["key"]: p for p in problem["programs"]}
-    forecasts = allocation.get("solver", {}).get("forecasts", {})
-    for row in allocation["programs"]:
-        if (row.get("preview_only") or row.get("lines", 0) <= 0 or
-                row["state"] not in {"running", "starting"}):
-            continue
-        fresh = fresh_logins.get(row["key"], {})
-        first = next(iter(forecasts.get(row["key"], [])), None)
-        for pool, label in fresh.items():
-            if pool not in work or row.get("logins", {}).get(pool) != label:
-                continue
-            account = f"{pool}:{label}"
-            if first is not None:
-                hours = sum(value for cells in first.get("seat_hours", {}).values()
-                            for route, value in cells.items() if route.rsplit("|", 1)[-1] == account)
-            else:
-                p = programs.get(row["key"])
-                hours = 0
-                if p:
-                    duration = (problem["periods"][0]["end"] - now) / 3600
-                    for ladder, chosen, block, roles in allocation_groups(p, row):
-                        for seat in chosen if isinstance(chosen, list) else [chosen]:
-                            if any(route["account"] == account for route in
-                                   routes_for(p, ladder, problem["windows"], block)
-                                   if route["seat"] == seat.get("seat")):
-                                hours += duration * work_factor(p, row, ladder, seat, roles)
-            if hours > 0:
-                work[pool][label] = work[pool].get(label, 0) + hours
-    choices = {}
-    for pool, amounts in work.items():
-        if amounts:
-            choices[pool] = min(amounts, key=lambda label: (
-                -amounts[label], login_expiry(problem["windows"], f"{pool}:{label}"), label))
+    work, choices = planned_login_work(problem, allocation, fresh_logins)
     for window in problem["windows"]:
         daily = window.get("reserve_per_day", 0)
         if window["pool"] != "claude" or not daily:
@@ -3466,14 +3487,8 @@ def fallback_render(allocation, state, programs):
     return "\n".join(lines) + "\n"
 
 
-# @beacon[
-#   id=oc-allocator-loop@decide,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Uses solved or fresh-fill routes and pauses exhausted overflow only after deciding; retained history cannot restore an unavailable model or a closed login and previews never choose fresh logins.,
-# ]
-def decide(problem, last, *, fresh_logins=None):
-    """Accept period-zero choices; retain history only when it does not restore a closed route."""
+def _decide_once(problem, last, *, fresh_logins, time_limit):
+    """One existing solver/fill pass, with the caller's remaining look budget."""
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -3481,7 +3496,7 @@ def decide(problem, last, *, fresh_logins=None):
             raise
         answer = {"status": "no_solver"}
     else:
-        answer = module.solve(problem, time_limit=problem["language"]["defaults"]["solve_seconds"])
+        answer = module.solve(problem, time_limit=time_limit)
     if answer.get("schema") == "seat-allocation/2":
         for row in answer["programs"]:
             p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
@@ -3527,6 +3542,105 @@ def decide(problem, last, *, fresh_logins=None):
         allocation["decider"] = "last"
     allocation["notes"].append(f"solver: {answer.get('status', 'no_solver')}; the last allocation and greedy fill carry on")
     return allocation
+
+
+def _login_stand_losses(problem, held, unheld):
+    """Compare period-zero line caps, never full-line hours or seat value."""
+    held_rows = {r["key"]: r for r in held["programs"]}
+    programs = {p["key"]: p for p in problem["programs"]}
+    losses = []
+    for row in unheld["programs"]:
+        p = programs.get(row["key"])
+        if p is None or p.get("preview_only") or row.get("preview_only"):
+            continue
+        other = held_rows.get(row["key"], {})
+        offered = row.get("lines", 0) if row["state"] in {"running", "starting"} else 0
+        kept = other.get("lines", 0) if other.get("state") in {"running", "starting"} else 0
+        waits = bool(other.get("wait")) and not row.get("wait") and offered > 0
+        if kept < offered or waits:
+            losses.append({"key": row["key"], "words": p["words"], "held_lines": kept,
+                           "unheld_lines": offered, "lines_lost": max(0, offered - kept),
+                           "waits": bool(waits or kept == 0)})
+    return losses
+
+
+# @beacon[
+#   id=oc-allocator-loop@decide,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Compares Claude held and unheld period-zero placements only when fresh work would leave the stand; both decider passes share one deadline and only actual waits or lost lines force a move.,
+# ]
+def decide(problem, last, *, fresh_logins=None):
+    """Resolve the Claude stand through the actual solver/fill, under one budget.
+
+    Solve unheld first. Only a fresh different Claude route inside the stand
+    needs a held pass. Its route restrictions apply before that pass, so the
+    returned allocation is always the one priced by its own decider. Both
+    passes use the same horizon and share the configured solve deadline.
+    A native failure uses the existing fill and history rules, not another
+    full-line probe. ChatGPT's selection and stand policy are unchanged here.
+    """
+    deadline = time.perf_counter() + problem["language"]["defaults"]["solve_seconds"]
+    unheld_fresh = {}
+    unheld = _decide_once(problem, last, fresh_logins=unheld_fresh,
+                          time_limit=max(0, deadline - time.perf_counter()))
+    stand = problem.get("login_stability", {}).get("claude", {})
+    accounts = stand.get("comparison_accounts")
+    if accounts is None:
+        if fresh_logins is not None:
+            fresh_logins.update(unheld_fresh)
+        return unheld
+
+    held_problem = copy.deepcopy(problem)
+    for p in held_problem["programs"]:
+        p["rule"]["hard"] = sorted(set(p["rule"].get("hard", [])) | set(accounts))
+    work, _choices = planned_login_work(problem, unheld, unheld_fresh)
+    different = any(label != stand["selected"] for label in work["claude"])
+    held_fresh = {}
+    if different:
+        held = _decide_once(held_problem, last, fresh_logins=held_fresh,
+                            time_limit=max(0, deadline - time.perf_counter()))
+        losses = _login_stand_losses(problem, held, unheld)
+    else:
+        # No chosen route is removed by the hold: the same placement is valid,
+        # so no second solve is needed just to rediscover it.
+        held, held_fresh, losses = unheld, unheld_fresh, []
+    comparison = {
+        "held_decider": held["decider"], "unheld_decider": unheld["decider"],
+        "held_solved": different, "period_end": problem["periods"][0]["end"],
+        "horizon_hours": problem["horizon_hours"], "losses": losses}
+    if losses:
+        account = f"claude:{stand['selected']}"
+        consequences = []
+        for loss in losses:
+            lines = f"{loss['held_lines']:g} instead of {loss['unheld_lines']:g} lines"
+            consequence = ("wait" if loss["waits"] else
+                           f"lose {loss['lines_lost']:g} " + ("line" if loss["lines_lost"] == 1 else "lines"))
+            consequences.append(f"{loss['words']} would {consequence} ({lines})")
+        why = f"Holding {account}: " + "; ".join(consequences) + "; the login stand yields"
+        if stand.get("limit_why"):
+            why += "; " + stand["limit_why"]
+        stand.update(held=False, forced=True, why=why, comparison=comparison)
+        answer, chosen_fresh = unheld, unheld_fresh
+    else:
+        held_stand = held_problem["login_stability"]["claude"]
+        held_stand.update(held=True, forced=False, comparison=comparison)
+        if different:
+            held_stand["why"] += "; holding costs no program a wait or a line"
+        problem.clear()
+        problem.update(held_problem)
+        stand = problem["login_stability"]["claude"]
+        answer, chosen_fresh = held, held_fresh
+    # Explain the accepted input, not a post-solve substitution of accounts.
+    for p in problem["programs"]:
+        if f"claude:{stand['selected']}" in program_accounts(p, problem["windows"]):
+            p["rule"]["why"] = "; ".join(filter(None, [p["rule"].get("why"), stand["why"]]))
+    for row in answer["programs"]:
+        if not row.get("preview_only"):
+            row["why"] = "; ".join(filter(None, [row.get("why"), stand["why"]]))
+    if fresh_logins is not None:
+        fresh_logins.update(chosen_fresh)
+    return answer
 
 
 def observed_seat(row):
