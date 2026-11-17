@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 import oc_pins
+import mark_files
 import oc_history_settings
 from oc_pins import SessionPins, star_new_program
 
@@ -632,3 +633,127 @@ def test_bulk_operations_validate_and_only_write_when_changed(tmp_path):
     assert pins.remove_many(['program:5CKYAT']) == {}
     assert pins.restore({}) == {}
     assert pins.path.read_bytes() == before
+
+
+BATCH_SEED = {'schemaVersion': 1,
+              'pins': {'program:AAAAAA': {'pinned_at': 1, 'mark': 'keep', 'note': 'whole'}},
+              'lineage': {'from': 'cut-over', 'at': 0},
+              'retained': {'program:BBBBBB': {'pinned_at': 0, 'extra': ['kept']}}}
+
+
+def seed_batch_store(path):
+    path.write_text(json.dumps(BATCH_SEED), encoding='utf-8')
+    return SessionPins(path, clock=lambda: 10)
+
+
+def test_apply_batch_is_one_publication_answering_each_keys_prior_and_result(tmp_path, monkeypatch):
+    path = tmp_path / 'pins.json'
+    pins = seed_batch_store(path)
+    publishes = []
+    real = mark_files.publish
+    monkeypatch.setattr(mark_files, 'publish', lambda target, body: (publishes.append(target), real(target, body))[1])
+    batch = pins.apply_batch([
+        ('program:CCCCCC', pins._set_change('program:CCCCCC', True)),
+        ('program:BBBBBB', pins._set_change('program:BBBBBB', True)),
+        ('program:AAAAAA', pins._set_change('program:AAAAAA', False)),
+        ('program:CCCCCC', pins._mark_change('program:CCCCCC', 'keep')),
+    ])
+    assert publishes == [path]
+    assert batch['published'] is True
+    assert batch['outcomes'] == [
+        ('program:CCCCCC', None, {'pinned_at': 10}),
+        ('program:BBBBBB', None, {'pinned_at': 0, 'extra': ['kept']}),
+        ('program:AAAAAA', {'pinned_at': 1, 'mark': 'keep', 'note': 'whole'}, None),
+        ('program:CCCCCC', {'pinned_at': 10}, {'pinned_at': 10, 'mark': 'keep'}),
+    ]
+    assert batch['entries'] == {'program:BBBBBB': {'pinned_at': 0, 'extra': ['kept']},
+                                'program:CCCCCC': {'pinned_at': 10, 'mark': 'keep'}}
+    stat = path.stat()
+    assert batch['revision'] == f'{stat.st_mtime_ns}-{stat.st_size}'
+    assert json.loads(path.read_text())['retained']['program:AAAAAA'] == {'pinned_at': 1, 'mark': 'keep', 'note': 'whole'}
+    assert json.loads(path.read_text())['lineage'] == BATCH_SEED['lineage']
+
+
+def test_apply_batch_leaves_the_same_document_as_the_same_changes_one_by_one(tmp_path):
+    sequential, batched = tmp_path / 'one.json', tmp_path / 'two.json'
+    one, two = seed_batch_store(sequential), seed_batch_store(batched)
+    for key, pinned in (('program:CCCCCC', True), ('program:BBBBBB', True), ('program:AAAAAA', False)):
+        one.set(key, pinned)
+    two.apply_batch([('program:CCCCCC', two._set_change('program:CCCCCC', True)),
+                     ('program:BBBBBB', two._set_change('program:BBBBBB', True)),
+                     ('program:AAAAAA', two._set_change('program:AAAAAA', False))])
+    assert json.loads(batched.read_text()) == json.loads(sequential.read_text())
+
+
+def test_apply_batch_with_no_effect_publishes_nothing_and_answers_the_current_witness(tmp_path, monkeypatch):
+    path = tmp_path / 'pins.json'
+    pins = seed_batch_store(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(mark_files, 'publish', lambda target, body: pytest.fail('an unchanged batch publishes nothing'))
+    batch = pins.apply_batch([('program:AAAAAA', pins._set_change('program:AAAAAA', True))])
+    assert batch['published'] is True
+    assert batch['outcomes'] == [('program:AAAAAA', {'pinned_at': 1, 'mark': 'keep', 'note': 'whole'},
+                                  {'pinned_at': 1, 'mark': 'keep', 'note': 'whole'})]
+    assert batch['entries'] == BATCH_SEED['pins']
+    assert path.read_bytes() == before
+
+
+def test_apply_batch_publication_failure_answers_uncertain_and_nothing_partial(tmp_path, monkeypatch):
+    path = tmp_path / 'pins.json'
+    pins = seed_batch_store(path)
+    before = path.read_bytes()
+
+    def refused(target, body):
+        raise OSError('publication refused')
+    monkeypatch.setattr(mark_files, 'publish', refused)
+    batch = pins.apply_batch([('program:CCCCCC', pins._set_change('program:CCCCCC', True)),
+                              ('program:AAAAAA', pins._set_change('program:AAAAAA', False))])
+    assert batch['published'] is False and 'OSError' in batch['error']
+    assert batch['outcomes'] == [('program:CCCCCC', None, {'pinned_at': 10}),
+                                 ('program:AAAAAA', {'pinned_at': 1, 'mark': 'keep', 'note': 'whole'}, None)]
+    assert path.read_bytes() == before  # never a half-applied document
+    assert 'entries' not in batch and 'revision' not in batch
+
+
+def test_apply_batch_strict_read_failure_writes_nothing(tmp_path, monkeypatch):
+    path = tmp_path / 'pins.json'
+    pins = seed_batch_store(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(mark_files, 'publish', lambda target, body: pytest.fail('a failed read never publishes'))
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: (_ for _ in ()).throw(PermissionError('denied'))
+                        if self == path else read_text(self, *a, **k))
+    with pytest.raises(PermissionError, match='denied'):
+        pins.apply_batch([('program:CCCCCC', pins._set_change('program:CCCCCC', True))])
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('shape', ['truncated', 'non-object'])
+def test_apply_batch_no_effect_on_a_damaged_document_answers_read_failure(tmp_path, monkeypatch, shape):
+    """A no-effect batch over damaged bytes answers read_failure, not a confirmed empty document.
+
+    Red before the fix. The canonical file stays byte-identical; preserve_unreadable's one copy
+    is the only publish, and it is not the canonical path.
+    """
+    path = tmp_path / 'pins.json'
+    pins = seed_batch_store(path)
+    damaged = path.read_bytes()[:-1] if shape == 'truncated' else b'[1, 2]'
+    path.write_bytes(damaged)
+    calls = []
+    real = mark_files.publish
+
+    def recording(target, body):
+        calls.append(Path(target))
+        return real(target, body)
+
+    monkeypatch.setattr(mark_files, 'publish', recording)
+    batch = pins.apply_batch([('program:AAAAAA', pins._set_change('program:AAAAAA', False))])
+    copies = list(path.parent.glob(path.name + '.unreadable-*'))
+    assert set(batch) == {'read_failure'}, batch
+    assert isinstance(batch['read_failure'], str) and batch['read_failure']
+    if shape == 'non-object':
+        assert batch['read_failure'] == 'expected a JSON object'
+    assert 'entries' not in batch and 'outcomes' not in batch and 'published' not in batch
+    assert path.read_bytes() == damaged
+    assert len(copies) == 1 and copies[0].read_bytes() == damaged
+    assert path not in calls, calls

@@ -290,11 +290,83 @@ class CardsRoutes(unittest.TestCase):
         self.seed('CARD01')
         for action, body in [('clear', {'schemaVersion': True, 'cores': ['CARD01']}), ('clear', {'schemaVersion': 1, 'group': 'needs_you'}),
                              ('clear', {'schemaVersion': 1, 'cores': ['CARD01', 'bad']}), ('clear', {'schemaVersion': 1, 'cores': 'CARD01'}),
+                             ('clear', {'schemaVersion': 1, 'cores': ['CARD01'], 'operationId': ''}),
+                             ('clear', {'schemaVersion': 1, 'cores': ['CARD01'], 'operationId': 7}),
                              ('restore', {'schemaVersion': 1, 'cleared': [{'core': 'CARD02', 'pinned_at': 1}, {'core': 'CARD03'}]}),
                              ('restore', {'schemaVersion': 1, 'cleared': [None]}), ('restore', {'schemaVersion': 1, 'cleared': 'bad'})]:
             self.assertEqual(self.request('/api/program-cards/' + action, 'POST', body)[0], 400, body)
         self.assertEqual(set(self.pins.all()), {'program:CARD01'})
         self.assertEqual(self.request('/api/program-cards/clear', 'POST', raw=b'not json')[0], 400)
+
+    def test_clear_names_its_operation_and_a_lost_reply_reconciles_exactly(self):
+        self.seed('CARD01')
+        self.pins.mark('program:CARD01', 'keep')
+        removed = self.pins.remove_many(['program:CARD01'])
+        removed['program:CARD01']['note'] = 'why it matters'
+        self.pins.restore(removed)
+        original = self.pins.all()
+        code, first = self.change('clear', cores=['CARD01'], operationId='cards-op-7')
+        self.assertEqual(code, 200)
+        self.assertEqual(first['operationId'], 'cards-op-7')
+        self.assertEqual(first['cleared'], [{'core': 'CARD01', **original['program:CARD01']}])
+        self.assertEqual(first['reconciled'], [])
+        # The reply to that clear was lost; the client repeats the same operation.
+        code, retry = self.change('clear', cores=['CARD01'], operationId='cards-op-7')
+        self.assertEqual(code, 200)
+        self.assertEqual(retry['operationId'], 'cards-op-7')
+        self.assertEqual(retry['cleared'], [])
+        self.assertEqual(retry['reconciled'], [{'core': 'CARD01', **original['program:CARD01']}])  # exact Undo evidence
+        code, restored = self.change('restore', cleared=retry['reconciled'], operationId='cards-op-7')
+        self.assertEqual(code, 200)
+        self.assertEqual(restored['operationId'], 'cards-op-7')
+        self.assertEqual(restored['restored'], retry['reconciled'])
+        self.assertEqual(self.pins.all(), original)
+        self.assertEqual(json.loads(self.path.read_text()).get('retained', {}), {})
+
+    def test_clear_without_an_operation_id_gets_a_server_name(self):
+        self.seed('CARD01')
+        code, reply = self.change('clear', cores=['CARD01'])
+        self.assertEqual(code, 200)
+        self.assertIsInstance(reply['operationId'], str)
+        self.assertTrue(reply['operationId'])
+        self.assertEqual(reply['reconciled'], [])
+
+    def test_cards_clear_plus_a_concurrent_mark_write_both_land(self):
+        import marks
+        self.seed('CARD01')
+        self.seed('CARD02')
+        marks_httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        marks_httpd.marks = marks.Registry({'stars': marks.StarsKind(self.pins)})
+        thread = threading.Thread(target=marks_httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def stop_marks_httpd():
+            marks_httpd.shutdown()
+            marks_httpd.server_close()
+            thread.join()
+        self.addCleanup(stop_marks_httpd)
+        errors = []
+
+        def mark_write():
+            try:
+                connection = http.client.HTTPConnection('127.0.0.1', marks_httpd.server_address[1], timeout=10)
+                body = json.dumps({'schemaVersion': 1, 'operationId': 'race-1',
+                                   'set': {'program:CARD03': {}}}).encode()
+                connection.request('POST', '/api/marks/stars', body=body, headers={'Content-Type': 'application/json'})
+                status = connection.getresponse().status
+                connection.close()
+                assert status == 200, status
+            except BaseException as error:  # noqa: BLE001
+                errors.append(error)
+
+        worker = threading.Thread(target=mark_write)
+        worker.start()
+        code, cleared = self.change('clear', cores=['CARD01'])
+        worker.join(10)
+        self.assertEqual((code, errors), (200, []))
+        self.assertEqual(self.pins.all(), {'program:CARD02': {'pinned_at': 1234.5},
+                                           'program:CARD03': {'pinned_at': 1234.5}})  # no lost update
+        self.assertEqual([row['core'] for row in cleared['cleared']], ['CARD01'])
 
     def test_same_origin_and_loopback_without_origin(self):
         self.assertEqual(self.request()[0], 200)

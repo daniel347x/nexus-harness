@@ -129,12 +129,12 @@ def test_fallback_original_chronology_survives_removal_and_reinsertion(env, caps
 def test_cli_clear_keeps_full_metadata_and_off_keep_cannot_edit_it(env, capsys):
     env.seed('DONE01', state='done', owed='none')
     env.pins.mark('program:DONE01', 'keep')
-    # Hand-added fields are not part of the CLI receipt, but survive in the one store.
+    # Hand-added fields are part of the CLI receipt too (U16): the whole entry is the Undo evidence.
     entry = {**env.pins.remove_many(['program:DONE01'])['program:DONE01'], 'extra': {'雪': 1}}
     env.pins.restore({'program:DONE01': entry})
     card_bytes = (env.cards.folder / 'DONE01.json').read_bytes()
     assert cli.main(['--clear', 'DONE01', '--json']) == 0
-    assert json.loads(capsys.readouterr().out)['cleared'] == [{'core': 'DONE01', 'pinned_at': 100}]
+    assert json.loads(capsys.readouterr().out)['cleared'] == [{'core': 'DONE01', **entry}]
     assert cli.main(['--unkeep', 'DONE01', '--json']) == 0
     reply = capsys.readouterr()
     assert 'is not starred; mark unchanged' in reply.err
@@ -144,6 +144,31 @@ def test_cli_clear_keeps_full_metadata_and_off_keep_cannot_edit_it(env, capsys):
     assert cli.main(['--json']) == 0
     assert rows(json.loads(capsys.readouterr().out))['DONE01']['reason'] == 'kept'
     assert (env.cards.folder / 'DONE01.json').read_bytes() == card_bytes
+
+
+def test_cli_clear_reports_the_whole_entry_for_an_exact_undo(env, capsys):
+    env.seed('DONE01', state='done', owed='none')
+    env.pins.mark('program:DONE01', 'keep')
+    removed = env.pins.remove_many(['program:DONE01'])
+    removed['program:DONE01']['note'] = 'lineage note survives the receipt'
+    env.pins.restore(removed)
+    original = env.pins.all()
+    assert cli.main(['--clear', 'DONE01', '--json']) == 0
+    cleared = json.loads(capsys.readouterr().out)['cleared']
+    assert cleared == [{'core': 'DONE01', **original['program:DONE01']}]
+    assert cleared[0]['mark'] == 'keep' and cleared[0]['note'] == 'lineage note survives the receipt'
+    env.pins.restore({('program:' + row['core']): {k: v for k, v in row.items() if k != 'core'} for row in cleared})
+    assert env.pins.all() == original  # the receipt alone restores the exact entry
+
+
+def test_cli_multi_core_keep_reports_each_core_independently(env, capsys):
+    env.seed('KEPT01', state='done', owed='none')
+    assert cli.main(['--keep', 'KEPT01', 'GONE01', '--json']) == 0
+    reply = capsys.readouterr()
+    assert 'GONE01 is not starred; mark unchanged' in reply.err and 'KEPT01' not in reply.err
+    assert env.pins.get('program:KEPT01')['mark'] == 'keep'  # GONE01's miss changed nothing elsewhere
+    assert cli.main(['--unkeep', 'KEPT01', '--json']) == 0
+    assert 'mark' not in env.pins.get('program:KEPT01')  # independent per-core results, never one invented whole-command claim
 
 
 def test_clear_only_forgettable_by_default_explicit_core_can_clear_needs_you(env, capsys):
