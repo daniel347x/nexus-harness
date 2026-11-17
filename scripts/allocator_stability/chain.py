@@ -161,12 +161,14 @@ def prepare(record, state, first, demand_mode, demand_bundle, new_keys=()):
         debit_problem = {**initial, "programs": [p for p in initial["programs"] if p["key"] not in seed_keys]}
         adapted_call(loop.update_credits, problem=debit_problem, state=state, spend=prices["spend"],
                      since=state.get("last_look_at", now))
-        for key, amounts in prices["spend"].items():
-            saved = state["programs"].setdefault(key, {})
-            for wid, value in amounts.items():
-                if number(value):
-                    saved.setdefault("cap_spend", {})[wid] = (
-                        saved.setdefault("cap_spend", {}).get(wid, 0) + value)
+    # Credit is post-debit at a program's first appearance, but the separate
+    # declared-cap accumulator still needs that appearance's observed debit.
+    for key, amounts in prices["spend"].items():
+        saved = state["programs"].setdefault(key, {})
+        for wid, value in amounts.items():
+            if number(value):
+                saved.setdefault("cap_spend", {})[wid] = (
+                    saved.setdefault("cap_spend", {}).get(wid, 0) + value)
     problem = loop.build_problem(captured["windows"], compiled, prices, state, now)
     restore_observed_debits(problem, captured, prices["spend"])
     for p in problem["programs"]:
@@ -188,8 +190,11 @@ def probe_routes(problem, allocation):
             continue
         probe = {"key": p["key"], "words": p.get("words"), "status": "undecided",
                  "method": "Leg 26 fill candidate; not an exhaustive feasibility proof"}
-        if p.get("hold") or p.get("state") not in {"running", "paused"}:
+        if (p.get("hold") or p.get("state") not in {"running", "paused"} or
+                (p.get("rule") or {}).get("pause") == "cap" or
+                (row.get("wait") or {}).get("reason") == "cap"):
             probe["status"] = "excluded"
+            probe["why"] = "A hold, halt, queue state or declared cap is not an open-route pause"
             results.append(probe)
             continue
         working = copy.deepcopy(problem)
@@ -246,6 +251,8 @@ def execute(task):
             native.append({
                 "call": call, "status": answer.get("status", solver.get("status", "allocation")),
                 "allocation": answer.get("schema") == "seat-allocation/2",
+                "required_accepted": solver.get("required_criteria_accepted"),
+                "whole_line_best_found": solver.get("whole_line_best_found"),
                 "stage": answer.get("stage"), "detail": answer.get("detail"),
                 "seconds": time.perf_counter() - begin,
                 "time_limit": kwargs.get("time_limit"),
@@ -296,6 +303,10 @@ def execute(task):
         (destination / "cockpit.txt").write_text(rendered, encoding="utf-8")
         pauses = pause_counts(problem, answer)
         probes = probe_routes(problem, answer)
+        eligible_keys = {p["key"] for p in pauses["eligible_fundable_probes"]}
+        for probe in probes:
+            if probe["key"] not in eligible_keys:
+                probe["status"] = "excluded"
         from .oracle import check_answer
         oracle = check_answer(problem, native_accepted, plan)
         material = ("state", "lines", "seats", "role_seats", "audit_level", "logins")

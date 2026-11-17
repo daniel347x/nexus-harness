@@ -23,7 +23,7 @@ from allocator_stability.chain import captured_control, execute, initialize_work
 from allocator_stability.frozen import (canonical, digest, dump, file_hash, load,
                                         number, reconstruct_state)
 from allocator_stability.metrics import (boundary_difference, compare_decisions,
-                                         input_drift, reversals)
+                                         input_drift, pause_counts, reversals)
 
 VARIANTS = ("meter_plus", "meter_minus", "clock_plus", "clock_minus", "spend_plus")
 
@@ -91,6 +91,7 @@ def freeze(args):
                            else min(meters, key=lambda k: (-meters[k], k)))
     program = args.program or min(critical or programs, key=lambda k: (
         -(critical or programs)[k], -programs[k], k))
+    variants = args.variants.split(",") if args.variants else []
     manifest = {
         "schema": "allocator-stability-manifest/1",
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -98,9 +99,9 @@ def freeze(args):
         "runner_commit": git(Path(__file__).resolve().parents[2], "rev-parse", "HEAD").decode().strip(),
         "runner_files": {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")},
         "source_looks": str(looks), "inventory_cut": entries[-1]["tag"],
-        "demand": args.demand, "variants": args.variants.split(",") if args.variants else [],
+        "demand": args.demand, "variants": variants,
         "meter": meter, "program": program, "workers": args.workers,
-        "looks": entries, "requested_executions": len(entries) * (1 + len(args.variants.split(",")) if args.variants else 1),
+        "looks": entries, "requested_executions": len(entries) * (1 + len(variants)),
         "requested_captured_controls": len(entries) if args.captured_control else 0,
         "provenance": {
             "reconstruction": "Promoted Leg 25 reconstruction and two-join chain",
@@ -166,10 +167,16 @@ def summarize(manifest, results, output):
             "errors": sum(r["status"] == "error" for r in rows),
             "whole_look_fallbacks": sum(r["whole_look_fallback"] for r in completed),
             "native_calls": len(calls),
+            "accepted_native_calls": sum(bool(c.get("allocation")) for c in calls),
+            "accepted_best_found_native_calls": sum(bool(c.get("allocation")) and
+                                                     c.get("status") == "best_found" for c in calls),
             "infeasible_native_calls": sum(c.get("status") == "infeasible" for c in calls),
+            "infeasible_without_stage": sum(c.get("status") == "infeasible" and
+                                             not c.get("stage") for c in calls),
             "one_look_infeasible_calls": sum(c.get("status") == "infeasible" and c.get("stage") == "one look" for c in calls),
             "plan_infeasible_calls": sum(c.get("status") == "infeasible" and c.get("stage") == "plan" for c in calls),
             "timeout_native_calls": sum(c.get("status") == "timeout" for c in calls),
+            "native_errors": sum(c.get("status") == "native error" for c in calls),
             "mass_pause_executions": sum(r["pauses"]["mass_pause"] for r in completed),
             "critical_pause_executions": sum(r["pauses"]["critical_pause"] for r in completed),
             "paused_programs": sum(len(r["pauses"]["paused"]) for r in completed),
@@ -202,7 +209,8 @@ def summarize(manifest, results, output):
             "fields": {field: {
                 "flips": sum(c["decision"]["counts"].get(field, 0) for c in pairs),
                 "comparisons": sum(c["decision"]["denominators"].get(field, 0) for c in pairs),
-            } for field in ("lines", "seats", "logins", "state", "targets", "raw_notices", "settled_notices")},
+            } for field in ("lines", "seats", "logins", "state", "wait", "binding_windows",
+                             "targets", "raw_notices", "settled_notices")},
         }
     rows = []
     for entry in manifest["looks"]:
@@ -222,6 +230,7 @@ def summarize(manifest, results, output):
         "temporal": temporal, "reversals": reversals(original_done),
         "captured_controls": {
             "requested": manifest.get("requested_captured_controls", 0),
+            "missing": manifest.get("requested_captured_controls", 0) - len(controls),
             "completed": sum(r["status"] == "completed" for r in controls),
             "native_allocations": sum(r.get("allocation", False) for r in controls),
             "infeasible": sum(r.get("native_status") == "infeasible" for r in controls),
@@ -236,6 +245,7 @@ def summarize(manifest, results, output):
         "demand_on": "Not run in this leg" if manifest["demand"] == "off" else "Frozen A1 reports supplied",
         "coverage": manifest["provenance"],
         "pause_verdict": "No confirmed counterexample is not a proof that every wait is necessary",
+        "status_attribution": "Infeasible counts are the native API's reported statuses, not proofs of mathematical infeasibility; unstaged rejections and accepted best-found answers are separate",
     }
     dump(Path(output) / "summary.json", summary)
     lines = [
@@ -252,13 +262,81 @@ def summarize(manifest, results, output):
         lines.append(f"| {row['tag']} | {row['decider']} | {t['completed']} | {t['whole_look_fallbacks']} | "
                      f"{t['infeasible_native_calls']} | {t['mass_pause_executions']} | "
                      f"{t['critical_pause_executions']} | {t['oracle_violations']} | {t['errors']} |")
+    lines.extend(["", "## Separate captured-input controls", "```json",
+                  json.dumps({k: v for k, v in summary["captured_controls"].items() if k != "rows"},
+                             indent=2), "```",
+                  "| Look UTC | Native allocation | Reported status | Stage | Yielded programs | Rounding rows | Seconds |",
+                  "|---|---|---|---|---|---:|---:|"])
+    for control in controls:
+        yielded = ", ".join(sorted(control.get("forced_activity_yields") or {})) or "none"
+        rounding = len((control.get("room_rounding") or {}).get("rows") or [])
+        lines.append(f"| {control['tag']} | {control.get('allocation')} | "
+                     f"{control.get('native_status', control.get('status'))} | "
+                     f"{control.get('stage')} | {yielded} | {rounding} | {control.get('seconds', 0):.3f} |")
     lines.extend(["", "## Sensitivity by kind and sign", "```json",
                   json.dumps(flip_rates, indent=2), "```", "", "## Coverage",
                   *["- " + s for s in manifest["provenance"]["missing"]],
                   "- Fundable-seat probes generate candidates; unresolved negatives are not passes.",
                   "- Native profiles do not certify a final placement changed by a wrapper.",
+                  "- " + summary["status_attribution"],
                   "- This is a dry-run replay, not evidence of acting feedback."])
     (Path(output) / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary
+
+
+def collect_saved(output):
+    """Rebuild count tables from completed receipts without another solve."""
+    output = Path(output).resolve()
+    manifest = load(output / "manifest.json")
+    execution_receipt = output / "run-receipt.json"
+    if not execution_receipt.is_file():
+        raise ValueError("Collection needs the completed execution receipt, not an in-flight run")
+    for suffix in ("json", "md"):
+        source = output / ("summary." + suffix)
+        preserved = output / ("summary.execution." + suffix)
+        if source.is_file() and not preserved.exists():
+            preserved.write_bytes(source.read_bytes())
+    results = []
+    for entry in manifest["looks"]:
+        for kind in ("original", *manifest["variants"]):
+            path = output / "runs" / entry["tag"] / kind / "result.json"
+            if not path.is_file():
+                continue
+            result = load(path)
+            if result["status"] == "completed":
+                result["pauses"] = pause_counts(result["problem"], result["record"]["allocation"])
+                eligible = {p["key"] for p in result["pauses"]["eligible_fundable_probes"]}
+                for probe in result.get("route_probes", []):
+                    if probe["key"] not in eligible:
+                        probe["status"] = "excluded"
+                result["candidate_fundable_pauses"] = sum(
+                    p["status"] == "candidate" for p in result.get("route_probes", []))
+                result["unresolved_paused_programs"] = sum(
+                    p["status"] in {"candidate", "undecided"} for p in result.get("route_probes", []))
+            results.append(result)
+        path = output / "controls" / entry["tag"] / "result.json"
+        if manifest.get("requested_captured_controls") and path.is_file():
+            results.append(load(path))
+    summary = summarize(manifest, results, output)
+    summary["collector_commit"] = git(Path(__file__).resolve().parents[2],
+                                      "rev-parse", "HEAD").decode().strip()
+    summary["collector_files"] = {p.name: file_hash(p) for p in Path(__file__).parent.glob("*.py")}
+    summary["collection_basis"] = (
+        "Completed execution receipts; pause eligibility and comparison tables recomputed, "
+        "with no allocator calls or changes to native answers or carried state")
+    dump(output / "summary.json", summary)
+    with (output / "summary.md").open("a", encoding="utf-8") as stream:
+        stream.write("\n## Report generation\n\n"
+                     f"Collector commit `{summary['collector_commit']}`. "
+                     + summary["collection_basis"] + ".\n")
+    dump(output / "collection-receipt.json", {
+        "collector_commit": summary["collector_commit"],
+        "execution_receipt_sha256": file_hash(execution_receipt),
+        "manifest_sha256": file_hash(output / "manifest.json"),
+        "summary_sha256": file_hash(output / "summary.json"),
+        "totals": summary["totals"], "captured_controls": {
+            k: v for k, v in summary["captured_controls"].items() if k != "rows"},
+    })
     return summary
 
 
@@ -284,7 +362,13 @@ def main(argv=None):
     parser.add_argument("--only", help="Comma-separated complete record stems for a targeted smoke run")
     parser.add_argument("--captured-control", action="store_true",
                         help="Also solve each original captured JSON through the pinned model builder")
+    parser.add_argument("--collect-only", action="store_true",
+                        help="Rebuild reports from a completed output without re-running solves")
     args = parser.parse_args(argv)
+    if args.collect_only:
+        summary = collect_saved(args.out)
+        print(json.dumps(summary["totals"], indent=2), flush=True)
+        return report_exit(summary)
     variants = args.variants.split(",") if args.variants else []
     if any(k not in VARIANTS for k in variants) or len(variants) != len(set(variants)):
         parser.error("--variants must name distinct supported single-input probes")
@@ -341,7 +425,13 @@ def main(argv=None):
         "summary_sha256": file_hash(output / "summary.json"),
     })
     print(json.dumps(summary["totals"], indent=2), flush=True)
-    return 1 if summary["totals"]["errors"] or summary["totals"]["missing_executions"] else 0
+    return report_exit(summary)
+
+
+def report_exit(summary):
+    controls = summary["captured_controls"]
+    return int(bool(summary["totals"]["errors"] or summary["totals"]["missing_executions"]
+                    or controls["errors"] or controls["missing"]))
 
 
 if __name__ == "__main__":
