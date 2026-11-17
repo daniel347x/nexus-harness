@@ -23,6 +23,7 @@ required = (
     ("fastmcp", "fastmcp"),
     ("mcp.shared.exceptions", "mcp"),
     ("yaml", "yaml"),
+    ("jsonschema", "jsonschema"),
     ("highspy", "highspy"),
     ("numpy", "numpy"),
     ("ortools.linear_solver.pywraplp", "ortools"),

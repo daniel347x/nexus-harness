@@ -11,7 +11,7 @@ import pytest
 
 NEXUS_PYTHON = "/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python"
 MODULES = {
-    "pytest", "fastmcp", "mcp.shared.exceptions", "yaml", "highspy", "numpy",
+    "pytest", "fastmcp", "mcp.shared.exceptions", "yaml", "jsonschema", "highspy", "numpy",
     "ortools.linear_solver.pywraplp",
 }
 
@@ -145,13 +145,14 @@ def test_system_python_remains_a_complete_fallback(sandbox):
 
 
 def test_no_complete_python_warns_about_every_missing_package_and_still_runs(sandbox):
-    fake_python(sandbox["nexus"], missing={"highspy", "numpy", "ortools.linear_solver.pywraplp"})
+    fake_python(sandbox["nexus"], missing={
+        "jsonschema", "highspy", "numpy", "ortools.linear_solver.pywraplp"})
     fake_python(sandbox["system"], missing=MODULES - {"pytest"})
     result = invoke(sandbox, "test_example.py")
     assert result.returncode == 0
     assert json.loads(result.stdout)["python"] == str(sandbox["nexus"])
     assert len(result.stderr.splitlines()) == 1
-    assert "highspy numpy ortools" in result.stderr
+    assert "jsonschema highspy numpy ortools" in result.stderr
     assert str(sandbox["launcher"]) in result.stderr and "--setup" in result.stderr
 
 
