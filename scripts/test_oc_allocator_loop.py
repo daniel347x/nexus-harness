@@ -157,6 +157,29 @@ def test_cash_day_landing_reuses_daily_burn_reader(fixture):
     assert pool["state"] == "free"
 
 
+@pytest.mark.parametrize("used,projections,expected", [
+    (10, {"h1": 140, "h6": 110, "h24": 100}, "tight"),
+    (10, {"h1": 110, "h6": 60, "h24": 50}, "on line"),
+    (91, {"h1": 50, "h6": 50, "h24": 50}, "tight"),
+    (10, {"h1": 50, "h6": 50, "h24": 50}, "free")])
+def test_display18_pool_words_match_pools_without_changing_gates(fixture, used, projections, expected):
+    free_preferred(fixture)
+    w = fixture["windows"][0]
+    w.update(used=used, pace={"projected_percent_at_reset": projections})
+    state = seeded(fixture, running=True)
+    state["pools"][w["account"]]["ahead_hours_last"] = 1000
+    state["programs"]["[ap:EXAMPLE]"].update(
+        lines=2, running_accounts=[w["account"]], credit_hours={w["id"]: -5},
+        credit_rates={w["id"]: 1}, credit_at_last_change={w["id"]: 0})
+    pr, _ = problem(fixture, state)
+    rule = pr["programs"][0]["rule"]
+    assert f"; {expected})" in rule["why"]
+    allocation = loop.greedy_fill(pr)
+    assert next(p for p in allocation["pools"] if p["binding"] == w["id"])["state"] == expected
+    # Display uses the 95% aim; the existing rule still uses the 6 h 90% gate.
+    assert loop.unfilled(pr["windows"][0], pr["now"], .9) is (projections["h6"] < 90)
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)
@@ -1387,7 +1410,7 @@ def test_recorded_0115_why_names_causal_accounts_without_changing_choices(record
     assert not daemon.get("extras_restored") and not allocator.get("extras_restored")
     assert "claude:third bucket is 4.21 h behind its share" in daemon["why"]
     assert "zai:main bucket is 48.61 h behind its share" in daemon["why"]
-    assert "112.2–289.8% if recent burn continues (24 h – 6 h burn); on line" in daemon["why"]
+    assert "112.2–289.8% if recent burn continues (24 h – 6 h burn); tight" in daemon["why"]
     assert "15.8–16% if recent burn continues (24 h – 1 h / 6 h burn); free" in daemon["why"]
     assert "Extras cannot keep that line (claude:third: it has no unfilled room)" in daemon["why"]
     assert "unused zai:main room would cover only its own overrun, not claude:third" in daemon["why"]

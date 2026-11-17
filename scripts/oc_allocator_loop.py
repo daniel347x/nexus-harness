@@ -711,6 +711,21 @@ def landing(w, now):
     return None if window_stale(w, now) else w.get("lands")
 
 
+def pool_state(w, now, cfg):
+    """Project the POOLS vocabulary only; unfilled remains the rule's own gate."""
+    from allocator_status import _window_state
+    if window_stale(w, now):
+        return "unmeasured"
+    percent = (100 * w["used"] / w["limit"] if
+               number(w.get("used")) and number(w.get("limit")) and w["limit"] > 0 else None)
+    return _window_state({
+        **w, "enabled": w.get("enabled", True),
+        "period": w.get("period", w.get("kind")), "remaining": w.get("remaining"),
+        "percent_used": percent, "lands": landing(w, now), "aim": cfg["aim"],
+        "would_hold_new_launches": percent is not None and percent >= cfg["window_watch"] * 100,
+    }) or "unknown"
+
+
 # @beacon[
 #   id=oc-allocator-loop@unfilled,
 #   slice_labels=opc-allocator,
@@ -745,10 +760,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies current scope-local walls and six-hour gates; stale readings warn without binding and only line-scaling credit drives throttle steps.,
+#   comment=Applies current scope-local walls and six-hour gates; only line-scaling credit drives throttle steps while human pool words share the POOLS display meaning.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep limits seat-local and throttle only measured line-scaling spend."""
+    """Keep rules unchanged and seat-local; describe pools with the POOLS vocabulary."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -884,11 +899,10 @@ def apply_rules(problem, state, *, hard_accounts=None):
                     position = ("on its share" if balance == 0 else
                                 f"{_number(abs(balance))} h {'behind' if balance < 0 else 'ahead of'} its share")
                     projected = landing(w, now)
-                    pool_state = ("unknown" if projected is None else "free" if
-                                  unfilled(w, now, cfg["unfilled"]) else "on line")
+                    state_word = pool_state(w, now, cfg)
                     facts.append(f"its {w['account']} bucket is {position}"
                                  f" ({'lands ' if projected is not None else ''}"
-                                 f"{_landing_text(w, now)}; {pool_state})")
+                                 f"{_landing_text(w, now)}; {state_word})")
                 proposed = min(rule["lines"], p["max_lines"])
                 action = ("loses a line" if proposed == lines - 1 else
                           "gains a line" if proposed == lines + 1 else
@@ -1596,10 +1610,10 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers buckets and six-hour Extras in queue order; mixed-look previews keep their own proposals but reserve no new work or start slot and never close acting programs' spare room.,
+#   comment=Offers unchanged buckets and six-hour Extras in queue order with POOLS display words; mixed-look previews reserve no new work or start slot and never close acting programs' spare room.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill real claims; mixed-look previews never book their proposed work."""
+    """Fill real claims with shared pool words; previews never book proposed work."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1742,8 +1756,8 @@ def greedy_fill(problem, *, fresh_logins=None):
         projected = landing(w, problem["now"])
         pools.append({"account": w["account"], "used": w.get("used"), "lands": projected or [None, None],
                        "lands_basis": _landing_basis(w, problem["now"]),
-                       "next_reset": w["resets_at"], "state": "unmeasured" if window_stale(w, problem["now"]) else "free" if
-                       unfilled(w, problem["now"], problem["language"]["defaults"]["unfilled"]) else "on line",
+                       "next_reset": w["resets_at"],
+                       "state": pool_state(w, problem["now"], problem["language"]["defaults"]),
                       "binding": w["id"], "basis": w.get("basis"), "expiring": None})
     if fresh_logins is not None:
         fresh_logins.update(fresh)
