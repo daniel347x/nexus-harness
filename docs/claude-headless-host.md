@@ -578,14 +578,19 @@ native fields, unverified API boundary/model/window or auto-compaction not confi
 as fresh. The 30s validity rule is observation-only, not an execution timer or cancellation.
 
 Targets use **`oc_common.context_profile/profile_target`**, reading the one JSON authority in
-`plugins/context-status.ts`. Native explicit model names feed that loader unchanged. Opus5.5 maps
-to its own row; Haiku/Sonnet currently honestly report the authority's fallback. Manager/conductor
-use handoff; worker/helper/base use land_by; an explicit host launch `context_target` wins and is
-preserved on same-UUID resume. No copied target table or OpenCode behavior change. `LAND`/`HANDOFF`
+`plugins/context-status.ts` from disk on every report. Native explicit model names feed that loader
+unchanged. Managers use `handoff` (normally 60%, GPT 65%); Conductors use `conductor` (normally 70%,
+defaulting to max(0.70, `handoff`)); workers/helpers/bases use `land_by` (normally 65%, GPT 70%).
+Grok keeps 90% for every role on its 500K window. An explicit host launch `context_target` wins and
+is preserved on same-UUID resume and Conductor self-resume. No copied target table. `LAND`/`HANDOFF`
 means finish the current thing then output/PARTIAL or baton, not kill/compact. Unknown/stale means
 no unattended continuation based on that reading. Seats use this same reading (D2) and are started
 through `scripts/oc_claude.py`. Existing
 pre-U07 sessions retain their original prompt/MCP snapshots; do not retrofit or restart them.
+
+The role-selection code loads with the host: activate changes to it with `oc.sh claude_restart --warm`
+without replacing native sessions. Once loaded, table-only target changes apply on the next report,
+without a host restart. OpenCode installs and hot-loads its plugin with `restart_oc_server.sh --activate`.
 
 ### One incident feed and journaled recovery
 

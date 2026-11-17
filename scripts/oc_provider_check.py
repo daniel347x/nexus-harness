@@ -115,11 +115,12 @@ def _usage_rows(provider: str, db: Path) -> tuple[int, int] | None:
 #   id=oc-provider-check@check_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One row per recipe piece for an OpenCode provider id: catalog or custom definition, config entry and timeouts, proxy route and upstream, agent files, models, context profiles, usage reader, prices; fail rows are what a hookup still needs. Reads files only.,
+#   comment=One row per OpenCode provider recipe piece including distinct Conductor primary and worker profile targets; catalog config routes agents readers and prices stay file-only checks.,
 # ]
 def check_provider(provider: str, *, config: dict | None = None, catalog: dict | None = None,
                    routes: dict | None = None, agents: list | None = None, profiles: list | None = None,
                    readers: list | None = None, db: Path | None = None) -> list[dict]:
+    """Check provider wiring, including the table's role-specific context targets, without live calls."""
     rows: list[dict] = []
 
     def add(level: str, piece: str, message: str) -> None:
@@ -198,7 +199,10 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
         if profiles and (hit is None or hit is profiles[-1]):
             add("fail", "profile", f"{who}: falls to the fallback context profile; add a CONTEXT_PROFILES row")
         elif hit:
-            add("ok", "profile", f"{who}: {hit['name']} ({hit['handoff']} · {hit['land_by']})")
+            from oc_common import profile_target
+            conductor = profile_target(hit, int(hit.get("window") or 1_000_000), role="conductor")
+            add("ok", "profile", f"{who}: {hit['name']} (conductor {conductor} · "
+                                f"primary {hit['handoff']} · worker {hit['land_by']})")
         cost = _list_cost(provider, model, LIST_PRICES, catalog_models, config_models)
         if cost:
             add("ok", "prices", f"{model}: input {cost['input']} · cache read {cost['cache_read']} · "

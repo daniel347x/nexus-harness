@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import ContextStatusPlugin from "../plugins/context-status.ts"
 
-async function run({ used = 0, model = "gpt-6.1-sol-fast", parentID, metadata = {}, args = {}, window = 872000, unavailable = false } = {}) {
+async function run({ used = 0, model = "gpt-6.1-sol-fast", agent = "mock-agent", parentID, metadata = {}, args = {}, window = 872000, unavailable = false } = {}) {
   const session = { model: { providerID: "mock", id: model }, parentID, metadata, cost: 1.25, tokens: { input: 123 } }
   const before = structuredClone(session)
   let tool
@@ -21,9 +21,9 @@ async function run({ used = 0, model = "gpt-6.1-sol-fast", parentID, metadata = 
     },
     model: { list: async () => ({ data: [{ ...session.model, limit: { context: window, output: 128000 } }] }) },
   })
-  const result = await tool.execute(args, { sessionID: "ses_mock", agent: "mock-agent" })
+  const result = await tool.execute(args, { sessionID: "ses_mock", agent })
   assert.deepEqual(session, before, "advice must not mutate session metadata or targets")
-  assert.equal(result.content.split("\n")[0], "CONTEXT STATUS — session ses_mock (agent: mock-agent)")
+  assert.equal(result.content.split("\n")[0], `CONTEXT STATUS — session ses_mock (agent: ${agent})`)
   return { ...result, tool, verdict: result.content.split("\n").find((line) => line.startsWith("verdict: ")) }
 }
 
@@ -114,5 +114,36 @@ test("other model defaults retain their targets and ordinary advice", async () =
       assert.match(at.verdict, parentID ? /^verdict: LAND:/ : /^verdict: HANDOFF:/)
       assert.doesNotMatch(at.content, /GPT|272|price line/)
     }
+  }
+})
+
+test("Conductor targets are separate from primary and worker targets for every family", async () => {
+  for (const model of ["gpt-6.1-sol", "claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "claude-fable-5-2", "claude-haiku-5-5", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "k3.1-pro", "qwen3.8", "unknown-model", "grok-4.7"]) {
+    const grok = model.startsWith("grok")
+    const window = grok ? 500000 : 1000000
+    const target = grok ? 0.90 : 0.70
+    for (const identity of [{ metadata: { kind: "conductor" } }, { agent: "conductor" }]) {
+      const below = await run({ model, window, ...identity, used: window * 0.69 })
+      assert.equal(below.metadata.role, "conductor")
+      assert.equal(below.metadata.threshold, target)
+      assert.match(below.metadata.thresholdSource, /model profile .* — conductor/)
+      assert.match(below.verdict, /^verdict: OK:/)
+      const at = await run({ model, window, ...identity, used: window * target })
+      assert.match(at.verdict, /^verdict: HANDOFF:/)
+      assert.equal(at.metadata.profile.conductor, target)
+      const stamped = await run({ model, window, ...identity, metadata: { kind: "conductor", context_target: 0.60 } })
+      assert.equal(stamped.metadata.threshold, 0.60)
+      assert.match(stamped.metadata.thresholdSource, /metadata.context_target/)
+      const argument = await run({ model, window, metadata: { kind: "conductor", context_target: 0.60 }, args: { threshold: 0.75 } })
+      assert.equal(argument.metadata.threshold, 0.75)
+    }
+  }
+  const primary = await run({ model: "claude-opus-5-5" })
+  assert.equal(primary.metadata.role, "primary")
+  assert.equal(primary.metadata.threshold, 0.60)
+  for (const identity of [{ parentID: "ses_parent" }, { metadata: { kind: "seat" } }, { metadata: { kind: "helper" } }]) {
+    const worker = await run({ model: "claude-opus-5-5", agent: "conductor", ...identity })
+    assert.equal(worker.metadata.role, "worker")
+    assert.equal(worker.metadata.threshold, 0.65)
   }
 })

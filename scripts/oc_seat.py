@@ -4099,15 +4099,16 @@ FOLLOW_UP_CLAUSE = "[ap:BQP053]"   # ↩️ FOLLOW-UP ON AN EXISTING SEAT (the s
 
 def seat_context(msgs: list[dict], model_id: str, window: int | None = None,
                  land_by: float | None = None, target: float | None = None,
-                 provider_id: str | None = None) -> tuple[int, int, float]:
-    """(tokens in use, window, land_by) from the server's own accounting: the prompt the seat's LAST completed turn was
+                 provider_id: str | None = None, *, role: str = "worker") -> tuple[int, int, float]:
+    """(tokens in use, window, role target) from the server's own accounting: the prompt the seat's LAST completed turn was
     served (input + cache read + cache write) plus what it wrote (output), i.e. what its next turn starts from. Window and
     land_by come from the same profile table the context_status tool uses (plugins/context-status.ts), the window from
     the server's catalog when the profile names none (as the tool does), and a target stamped on the seat at fork
-    (metadata.context_target) beats the profile, exactly as in the tool; --window / --land-by override both."""
+    (metadata.context_target) beats the profile, exactly as in the tool; --window / --land-by override both.
+    Seats default to the worker profile; a known Conductor or primary keeps its own role target."""
     prof = context_profile(model_id)
     win = int(window or prof.get("window") or catalog_window(provider_id, model_id) or 1_000_000)
-    lb = float(land_by or target or profile_target(prof, win, worker=True))
+    lb = float(land_by or target or profile_target(prof, win, role=role))
     done = [m for m in msgs if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed")]
     if not done:
         return 0, win, lb
@@ -4126,10 +4127,10 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume`: an unknown --row (the follow-up's own row) refused first (checked_row, nothing sent); same-session follow-up/context/busy behavior and native level reporting, never a cast-default guess; marked OpenCode pre-passes extend only with --extend (check-only read-only), retaining original socket/identity; warns once (never refuses) when the session's program is sealed now; cc keeps its native owner.,
+#   comment=`oc_seat resume` checks the session role target or its launch stamp before a same-session follow-up; preserves row busy pre-pass and sealed-program behavior and native level reporting while cc keeps its native owner.,
 # ]
 def cmd_resume(a) -> int:
-    """Existing follow-up owner; --extend deliberately adds background in place and reports the native level,
+    """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,
     including an unspecified native default, rather than rereading a cast file.
     """
     a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
@@ -4160,8 +4161,9 @@ def cmd_resume(a) -> int:
         stamped = float(stamped) if stamped not in (None, "") else None
     except (TypeError, ValueError):
         stamped = None
+    from oc_common import context_role
     used, win, lb = seat_context(msgs, model_id, a.window, a.land_by, stamped if stamped and 0 < stamped <= 1 else None,
-                                 provider_id=provider)
+                                 provider_id=provider, role=context_role(session))
     pct = used / win
     kind = (session.get("metadata") or {}).get("kind") or "session"
     print(f"🧮 {a.sid} · {kind} · {agent or '?'}|{provider}/{model_id} · context {used:,} / {win:,} tokens = {pct:.0%} "
