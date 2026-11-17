@@ -59,7 +59,7 @@
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
         .replace('</head>',()=>'<style>'+noteCss+'</style></head>')  // both pages link note-editor.css (the note outline, the Markdown note)
-        .replace('</body>',()=>[mock,shim+'\n{const through=legacyMarks(window.fetch);window.fetch=(url,opts)=>{parent.favoritesFixture.page.push([String(url),opts?.method||"GET"]);return through(url,opts);};}',core,order,...(mobile?[]:[refineDefaults,refineCore,noteJs]),marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,shim+'\n{const through=legacyMarks(window.fetch);window.fetch=(url,opts)=>{const row=[String(url),opts?.method||"GET"];if(opts&&opts.body){try{row.push(JSON.parse(opts.body));}catch(e){row.push(String(opts.body));}}parent.favoritesFixture.page.push(row);return through(url,opts);};}',core,order,...(mobile?[]:[refineDefaults,refineCore,noteJs]),marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(100);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,prefix=mobile?'phone':'desktop',el=id=>d.getElementById(id);
       await api.ocList();await api.loadStars();await sleep(50);
       const program=()=>d.querySelector('.program-head[data-anchor="p:FAV001"]'),favorites=()=>program().querySelector('.program-favorites');
@@ -189,13 +189,16 @@
       const posts=favoritesFixture.notePosts.length;editorEl().querySelector('.opc-note-save').click();await sleep(30);
       const savedRow=freeNote()?.querySelector('.session-note-text')?.textContent;
       favoritesFixture.holdNotes=null;release();await stale;await sleep(20);
-      check(prefix+': Save posts the note once (multi-line), the window goes, and the row shows the new note · '+JSON.stringify([savedRow,favoritesFixture.notePosts.at(-1)]),
-        favoritesFixture.notePosts.length===posts+1&&favoritesFixture.notePosts.at(-1).note==='Edited on the row\nsecond line'&&!editorEl()&&savedRow==='Edited on the row\nsecond line');
+      const marksNote=()=>{const row=[...favoritesFixture.page].reverse().find(r=>String(r[0]).includes('/api/marks/session-notes')&&r[1]==='POST');return row?.[2]?.set?.['session:opencode:ses_freestarred01']||null;};
+      const sent=marksNote();
+      check(prefix+': Save posts the note once (multi-line), the window goes, and the row shows the new note · '+JSON.stringify([savedRow,favoritesFixture.notePosts.at(-1),sent]),
+        favoritesFixture.notePosts.length===posts+1&&favoritesFixture.notePosts.at(-1).note==='Edited on the row\nsecond line'&&sent?.text==='Edited on the row\nsecond line'&&typeof sent.base==='string'&&typeof sent.operationId==='string'&&sent.operationId.length>0&&!('note' in sent)&&!editorEl()&&savedRow==='Edited on the row\nsecond line');
       check(prefix+': a read started before the save cannot bring the old note back',freeNote()?.textContent==='Edited on the row\nsecond line');
       await api.loadSessionNotes();await sleep(10);check(prefix+': the next read agrees',freeNote()?.textContent==='Edited on the row\nsecond line');
       // An empty note removes it: the row's note block goes, and ⋯ offers 📝 Note again.
-      pencil().click();await sleep(10);box().value='  ';editorEl().querySelector('.opc-note-save').click();await sleep(30);
-      check(prefix+': saving an empty note removes it from the row',favoritesFixture.notePosts.at(-1).note===''&&!freeNote()&&!editorEl());
+      pencil().click();await sleep(10);box().value='';editorEl().querySelector('.opc-note-save').click();await sleep(30);
+      const removed=marksNote();
+      check(prefix+': saving an empty note removes it from the row',favoritesFixture.notePosts.at(-1).note===''&&removed?.text===''&&typeof removed.operationId==='string'&&!('note' in removed)&&!freeNote()&&!editorEl());
       freeItem().querySelector('.sidebar-menu-toggle').click();await sleep(10);
       const addNote=d.querySelector('body > .sidebar-menu-panel > .session-note-edit');
       check(prefix+': with no note, ⋯ → 📝 Note is the way in',addNote?.dataset.menuLabel==='📝 Note');
@@ -221,8 +224,9 @@
           const drawnBefore=freeNote();api.inventory(true);await sleep(20);
           check(prefix+': the tree redrawn, that row is still outlined',freeNote()!==drawnBefore&&mark()==='pending'&&style()==='dashed');
           held[0].resolve({text:'A first session note.'});await wait(()=>freeNote()?.querySelector('.session-note-text')?.textContent==='A first session note.'&&mark()==='done');
-          check(prefix+': the save lands: the note on the row with the brief done cue · '+JSON.stringify([mark(),style(),favoritesFixture.notePosts.at(-1)]),
-            freeNote()?.textContent==='A first session note.'&&mark()==='done'&&style()==='solid'&&favoritesFixture.notePosts.at(-1).note==='A first session note.');
+          const rasSent=marksNote();
+          check(prefix+': the save lands: the note on the row with the brief done cue · '+JSON.stringify([mark(),style(),favoritesFixture.notePosts.at(-1),rasSent]),
+            freeNote()?.textContent==='A first session note.'&&mark()==='done'&&style()==='solid'&&favoritesFixture.notePosts.at(-1).note==='A first session note.'&&rasSent?.text==='A first session note.'&&typeof rasSent.operationId==='string'&&!('note' in rasSent));
           await sleep(1700);check(prefix+': …then nothing',mark()===''&&style()==='none'&&freeNote()?.textContent==='A first session note.');
           pencil().click();await sleep(10);ras('um a failing session note');await wait(()=>held.length===2);
           const outlined=mark()==='pending'&&freeNote()?.textContent==='A first session note.';held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));

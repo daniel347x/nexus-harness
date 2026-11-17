@@ -175,7 +175,7 @@
   //   id=opc-pane-tests@makeReader,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Isolated in-memory Library and four protocol readers with native transcript zero-start versus other readers tail-start defaults; request-time snapshots can be held/reordered/failed. Unknown routes and nonfixture origins never fall through to network.,
+  //   comment=Isolated in-memory Library and four protocol readers with native transcript zero-start versus other readers tail-start defaults; request-time snapshots can be held/reordered/failed. Item note posts apply exact text, or legacy note, and answer applied/current; a non-string note body is refused. Unknown routes and nonfixture origins never fall through to network.,
   // ]
   function makeReader({fixtures = SOURCES.map(source=>makeScaleFixture({source})), clock = {now:()=>Date.now()},
       origin = 'http://127.0.0.1:18001', library = {schemaVersion:1,entries:{},bodies:{}}} = {}) {
@@ -266,14 +266,21 @@
           const old=itemEntries[body.key];
           if (!old) return response({schemaVersion:1,error:'fixture item missing'},404);
           if (Object.hasOwn(body,'starred')) old.starred=body.starred;
-          if (Object.hasOwn(body,'note')) { old.note=body.note; old.noted=stamp()/1000; }
+          const words=Object.hasOwn(body,'text')?body.text:(Object.hasOwn(body,'note')?body.note:undefined);
+          if (words!==undefined) {
+            if (typeof words!=='string') return response({schemaVersion:1,error:'fixture note text must be a string'},400);
+            if (words) { old.note=words; old.noted=stamp()/1000; }
+            else delete old.note;
+          }
           mutations.push({request:request.id,kind:'item',body:clone(body),committed:clone(old)});
+          if (words!==undefined) request.noteSave={outcome:'applied',current:words,snapshotRevision:String(mutations.length)};
         }
         if(method==='GET'&&q.key){const entry=itemEntries[q.key];return entry?response({schemaVersion:1,key:q.key,starred:!!entry.starred,entry:clone(entry),body:clone(bodies[entry.hash])}):response({schemaVersion:1,error:'fixture item missing'},404);}
         const entries=clone(itemEntries), stars=Object.fromEntries(Object.entries(entries).filter(([,e])=>e.starred)),
           retained=Object.fromEntries(Object.entries(entries).filter(([,e])=>!e.starred));
+        const noteSave=request.noteSave || null;
         return response({schemaVersion:1,entries,stars,retainedNotes:Object.fromEntries(Object.entries(retained).map(([key,e])=>[key,e.note || ''])),
-          retainedNoted:Object.fromEntries(Object.entries(retained).filter(([,e])=>e.note)),revision:String(mutations.length)});
+          retainedNoted:Object.fromEntries(Object.entries(retained).filter(([,e])=>e.note)),revision:String(mutations.length),...(noteSave || {})});
       }
       if (path === '/api/item-stars/body') { const entry=itemEntries[q.key]; return entry && bodies[entry.hash] ? response({schemaVersion:1,...clone(bodies[entry.hash])}) : response({schemaVersion:1,error:'fixture body missing'},404); }
       if (path === '/api/item-stars/resolve') {

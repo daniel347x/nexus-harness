@@ -1321,7 +1321,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   reported, even if canonical replacement may have happened. `GET ?key=K&versions=1` on these same aliases or note kinds
   reads exact distinct versions and `evidence` on demand, with `versionCount` and `snapshotRevision`; no polling or extra
   per-entry request. K is the existing item/session key, a `view:` entity key for saved views, or the native Recent-root key.
-  Distinct current/submitted/displaced/base strings count once each. Version presentation belongs to the later editor work.
+  Distinct current/submitted/displaced/base strings count once each. The note line and Edit Note window show a quiet actual count after that on-demand read, with Use this version and Keep both joined as ordinary saves that omit base, so the prior current stays as displaced evidence, and a distinct unsent buffer stays for the next Save. Desktop Recent-root notes and a View page with no shared editor expose that same list in the inline note box. A failed versions read says so and does not block Save. Reopening an uncertain edit keeps its operation id and actual base; a View save whose reply never arrived is not a decided failure. A join over 16,000 characters stays whole on screen and is not stored as the current note.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -2820,14 +2820,18 @@ after-save step and closes the window. Declining changes nothing; a failure keep
 while Save, Refine, RA&S or Claude runs. Both buttons use the browser's confirmation, on desktop and phone alike.
 Unsaved text stays on that device (localStorage, per note) until Save, Delete note or Cancel,
 and the next open offers it back, saying so. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
-entry, a whole read's 📝/✎ close that full view) runs once Save has succeeded, never on Cancel, Escape or a failure.
+entry, a whole read's 📝/✎ close that full view) runs once that Save's acknowledgement has arrived, including a
+background Refine & Save, never at the moment the window closes, and never for a newer editor. Cancel, Escape, a
+failure or a reply that never arrived do not run it. Leaving that Save and reopening the same note keeps the edit id
+for an unchanged resend. Once the reopened editor holds different words, the older acknowledgement still runs its
+after-save once, but it does not close that editor or delete the new draft; the next Save sends those words as they stand.
 
 **RA&S** (Refine & Save, between Cancel and Save: the main box's Refine & Send for a note, `refineAndSave`) does Refine and
 Save in one tap. Its menu has the main box's two choices: **Refine, then Save** (the selection, else the whole note) and
 **After ---, then Save** (the selection, else the text after the last `---` line, else the whole note). It refines with
 the window's own Refine (below) and saves with the note's own Save, only once Refine has applied its result. **The window
-closes at once**, as though Save were tapped (the caller's after-save runs then), and the note is refined and saved in
-the background (`inBackground`), so the next note can be started meanwhile: any number of notes at once, each saved to
+closes at once**, and the note is refined and saved in the background (`inBackground`). The caller's after-save runs
+only when that operation is acknowledged, so the next note can be started meanwhile: any number of notes at once, each saved to
 the note it began on, the Refine reading that note's own context as the window's Refine does. Its text stays on the device
 (the note's unsaved copy, the refined text once Refine has applied it) until the save succeeds, so a reload or a closed
 page simply ends the run and the next open of that note offers the text back. A failed Refine or save is never silent: an
@@ -3892,7 +3896,7 @@ The **inner history**, browser-style:
   Notes, age and forklifts play no part. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
   Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
-  Save sends the whole text, and the card and reopened editor keep it whole. On desktop you can keep typing while Save
+  Save sends the exact text with the base that edit began from and one operation id (the same id, and retry, if the reply never arrived). The card and reopened editor keep it whole. A quiet versions control in the inline box reads exact versions on demand; Use this version and Keep both joined keep the prior current, and a failed read does not block Save. On desktop, and in the saved-view inline fallback, you can keep typing while Save
   waits, including while another Save is queued: only the latest issued Save can close its unchanged submitted edit.
   Newer or restored words stay in the same focused box, labelled
   **Unsaved note edits**, for an ordinary next Save (button or Ctrl/Cmd+Enter). **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
@@ -3935,7 +3939,7 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
-   independent. Note-only saves submit `{text}` and project that note onto the complete saved copy while pending, so its
+   independent. Note-only saves submit `{text, base, operationId}` (the exact text, the base that edit began from, and one operation id; retry when the reply never arrived) and project that note onto the complete saved copy while pending, so its
    card, Save again and Unstar/Undo remain usable. Wire command fields never become saved-entry state; queued changes stay
    ordered over replies and refreshes, and only the server stamps times. A note cannot replace a concurrent trail/cursor/device/saved time.
    Save again, ★ and Undo explicitly submit `whole:true` through the same kind. For an old, untagged whole value on an
@@ -5272,7 +5276,7 @@ call with a fake CLI (the sealed argument vector, the prompt on stdin, the selec
 token gone, the switch gate, an API-key or tool route refused at its first frame, the time limit and the page going away
 killing the whole process group, CLI errors in plain words) and the route (schema, origin, its hold on the restart, a closed
 connection heard as gone). `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone, the Programs frame's parent editor,
-desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once, each then showing the refined note;
+desktop) and `rounds-list` a whole read's 📝 → RA&S closing the editor at once and that full view when the save is acknowledged, each then showing the refined note;
 in the same places the entry (or the round's note line) outlined until it has saved, through a repaint, then the done
 cue, a failed Refine clearing it with its red notice kept; and `item-stars` replies held and let go out of order (the
 older arriving last) never repainting the older note, for two notes and for a star with a note.

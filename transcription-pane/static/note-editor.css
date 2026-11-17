@@ -11,6 +11,14 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-top { flex: none; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .opc-note-title { flex: 1; min-width: 0; margin: 0; font-size: 16px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opc-note-count { flex: none; font-size: 12.5px; color: var(--text-dim, #8b93a1); font-variant-numeric: tabular-nums; }
+.opc-note-versions-btn { flex: none; margin-left: 8px; border: 0; background: transparent; color: var(--text-dim, #8b93a1); font: inherit; font-size: 12.5px; cursor: pointer; padding: 0; text-decoration: underline; text-underline-offset: 2px; }
+.opc-note-versions-btn[hidden] { display: none; }
+.opc-note-versions-list { margin: 6px 0; padding: 6px; border: 1px solid var(--line, #2a3140); border-radius: 6px; max-height: 40vh; overflow: auto; }
+.opc-note-versions-list[hidden] { display: none; }
+.opc-note-version { margin: 0 0 8px; }
+.opc-note-version-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 4px; font: inherit; }
+.opc-note-versions-status { margin: 0 0 6px; font-size: 12.5px; color: var(--text-dim, #8b93a1); }
+.opc-item-note[data-versions-only]::before { content: none; }
 .opc-note-where, .opc-note-restored { flex: none; margin: 0; font-size: 12.5px; color: var(--text-dim, #8b93a1); overflow-wrap: anywhere; }
 .opc-note-restored { color: #e9c479; }
 /* The note's own yellow, as it reads on the row and in the ★ list. 16px or more, so iOS never zooms into it. */

@@ -964,16 +964,35 @@
     //   id=opc-pane@saveSessionNote,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The Edit Note window's Save for a session note, live and History alike, through the marks layer's session-notes kind ({note}; an empty note removes it): shown on the row at once, the store's answer adopted, a later edit or a read already under way never undoing it (marks.js keeps pending writes on top); a failure restores the row and rejects with why, so the window stays open with the text. No star, Cards or live-list effect.,
+    //   comment=The Edit Note window's Save for a session note, live and History alike, through the marks layer's session-notes kind. Forwards the captured base, exact text and operation id (retry when the editor says so); an empty note is that same save, not a base-less remove. The row shows the projected note, then the store's answer, so a kept-both current replaces an optimistic submitted text. A failure restores the row and rejects. No star, Cards or live-list effect.,
     // ]
-    async function saveSessionNote(key,text) {
+    function sessionNoteId() {
+      try{if(globalThis.crypto?.randomUUID)return globalThis.crypto.randomUUID();}catch(_){/* no UUID */}
+      return 'op-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);
+    }
+    function sessionCapture(key,textOrCapture) {
+      if(textOrCapture && typeof textOrCapture==='object' && typeof textOrCapture.text==='string')return textOrCapture;
+      return {text:String(textOrCapture ?? ''),base:sessionNote(key),operationId:sessionNoteId(),retry:false};
+    }
+    function sessionBody(capture) {
+      const body={text:String(capture.text ?? '')};
+      if(typeof capture.base==='string')body.base=capture.base;
+      if(typeof capture.operationId==='string' && capture.operationId)body.operationId=capture.operationId;
+      if(capture.retry===true)body.retry=true;
+      return body;
+    }
+    async function saveSessionNote(key,textOrCapture) {
       if(typeof key!=='string' || !key.startsWith('session:'))throw Error('this row has no permanent session key');
       if(!marks)throw Error('session notes need the page reloaded');
-      const note=String(text ?? '').replace(/\r\n?/g,'\n').trim();
-      const done=note?marks.notes.set(key,{note}):marks.notes.remove(key);inventory(true);
+      const capture=sessionCapture(key,textOrCapture),body=sessionBody(capture);
+      const done=marks.notes.set(key,body);inventory(true);
       const saved=await done;inventory(true);
-      if(!saved)throw Error(marks.notes.error() || 'the note was not saved');
-      return true;
+      if(!saved){const error=Error(marks.notes.error() || 'the note was not saved');error.received=marks.notes.received?.() !== false;throw error;}
+      const result=marks.notes.noteResult?.()?.[key];
+      if(result?.keptVersionId || result?.outcome==='keptBoth' || result?.outcome==='merged'){
+        globalThis.opcNoteEditor?.noteAvailability?.(key);void globalThis.opcNoteEditor?.loadVersions?.(key);
+      }
+      return result || true;
     }
     // The Edit Note window (note-editor.js): this page's own; the phone's Programs frame asks /m around it, as for ★ Starred.
     function noteEditor() {
@@ -1000,8 +1019,10 @@
     // ]
     function openSessionNote(key,title) {
       const editor=noteEditor();if(!editor || !key)return false;
+      const versions=()=>marks.notes.lookup({key,versions:'1'}).then(reply=>reply?.ok?reply.data:Promise.reject(Error(reply?.error || 'versions unavailable')));
+      editor.registerVersions?.(key,versions);
       return editor.open({title:'📝 Note · '+(title || 'session'),subtitle:'Shown on this session in Programs, desktop and phone, live and in 📦 History; an empty note removes it.',
-        text:sessionNote(key),key,context:{session:key,title:title || ''},save:text=>saveSessionNote(key,text)});
+        text:sessionNote(key),key,context:{session:key,title:title || ''},save:(text,capture)=>saveSessionNote(key,capture || text),versions});
     }
     // ⋯ → 📝 Note (Edit note when there is one), beside Star: the only way in for a row with no note yet.
     function noteButton(key,title) {
@@ -1016,16 +1037,18 @@
     //   id=opc-pane@noteBlock,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, rendered as Markdown with its line breaks kept (opcItemStars.renderNote; the exact text without the renderer), selectable, its links opening in a new tab, a sibling of the row's tap target so a tap on it opens nothing; its ✎ opens the Edit Note window (openSessionNote). While an RA&S refines and saves the note in the background the block carries the window's status (data-note-pending: outlined, then done briefly; noteStatus), and a session with no note yet shows a dim line saying its note is on its way. Null when the session has no note and none is on its way.,
+    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, rendered as Markdown with its line breaks kept, selectable, its links opening in a new tab; its ✎ opens the Edit Note window. An empty current note is not invented. A quiet versions count shows when a read has one. While an RA&S runs the block carries data-note-pending, and a session with no note yet shows a dim line saying its note is on its way. Null when the session has no note, no versions count and none is on its way.,
     // ]
     function noteBlock(key,anchor,title) {
-      const note=sessionNote(key),pending=noteStatus(key);if(!note && pending!=='pending')return null;
+      const note=sessionNote(key),pending=noteStatus(key);
+      const versions=(()=>{try{return globalThis.opcNoteEditor?.versionLabel?.(globalThis.opcNoteEditor.versionState?.(key)) || '';}catch(_){return '';}})();
+      if(!note && pending!=='pending' && !versions)return null;
       const block=element('div',undefined,'session-note-block');block.dataset.noteKey=key;block.dataset.anchor=anchor+':note';
       if(pending)block.dataset.notePending=pending;
       const text=element('div',undefined,'session-note-text');
-      if(!note){text.classList.add('opc-note-coming');text.textContent='Note on its way: refining and saving…';block.append(text);return block;}
-      if(globalThis.opcItemStars?.renderNote)globalThis.opcItemStars.renderNote(text,note);else text.textContent=note;
-      block.append(text);
+      if(!note && pending==='pending'){text.classList.add('opc-note-coming');text.textContent='Note on its way: refining and saving…';block.append(text);return block;}
+      if(note){if(globalThis.opcItemStars?.renderNote)globalThis.opcItemStars.renderNote(text,note);else text.textContent=note;block.append(text);}
+      if(versions){const count=element('button',versions,'opc-note-versions-btn');count.type='button';count.title='Exact kept versions of this note';pressable(count,()=>openSessionNote(key,title));block.append(count);}
       if(state.sessionNotesAvailable===true && noteEditor()){
         const pencil=element('span',undefined,'session-note-pencil');pencil.title='Edit this note';pencil.setAttribute('aria-label','Edit note');
         pressable(pencil,()=>openSessionNote(key,title));block.append(pencil);

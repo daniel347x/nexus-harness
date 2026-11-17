@@ -475,19 +475,40 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note, and ✍️ from that root's outer history (noteSubject). Save and background RA&S pass full text to saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the equally sized inline card box and native focus. Saved-view notes remain independent.,
+    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note, and ✍️ from that root's outer history (noteSubject). Save and background RA&S pass the captured base, exact text and operation id for this root's key through the existing roots writer, and a lost reply stays that same operation. Desktop or no editor retains the equally sized inline card box, its own base, native focus, and an on-demand versions list whose Use and Keep both joined actions are ordinary note saves. Saved-view notes remain independent.,
     // ]
+    function noteApi() {
+      if (globalThis.opcNoteEditor?.registerVersions) return globalThis.opcNoteEditor;
+      try { return globalThis.parent?.opcNoteEditor || null; } catch (_) { return null; }
+    }
+    function rootVersions(key) {
+      const route = globalThis.opcMarks?.kind?.('view-roots') ? '/api/marks/view-roots' : '/api/view/roots';
+      return fetch(route + '?' + new URLSearchParams({key, versions: '1'}), {cache: 'no-store', credentials: 'same-origin'}).then(async response => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !Array.isArray(data?.versions)) throw new Error(data?.error || 'versions unavailable');
+        return data;
+      });
+    }
+    function savedVersions(vkey) {
+      return saved.lookup({key: vkey, versions: '1'}).then(reply => {
+        if (!reply?.ok || !Array.isArray(reply.data?.versions)) throw new Error(reply?.error || 'versions unavailable');
+        return reply.data;
+      });
+    }
     function startNote(key) {
       const card = cards().find(c => c.key === key); if (!card) return;
       const ed = device === 'phone' ? (() => { try { return editor?.() || null; } catch (_) { return null; } })() : null;
       if (ed?.open) {
-        const t = rootText(card.root || {handle: key}, false);
-        // The editor (including background RA&S) keeps this key and passes its whole buffer, not the later current root.
-        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: 'recent-root:' + key,
+        const t = rootText(card.root || {handle: key}, false), noteKey = 'recent-root:' + key;
+        const versions = () => rootVersions(key);
+        ed.registerVersions?.(noteKey, versions);
+        // The editor (including background RA&S) keeps this key and passes its captured edit, not the later current root.
+        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: noteKey,
           context: noteSubject(t.title, null, card),
-          save: text => saveNote({key, text})});
+          save: (text, capture) => saveNote({key, text: capture?.text ?? text, base: capture?.base, operationId: capture?.operationId, retry: capture?.retry, fromEditor: true}),
+          versions});
       }
-      outer.editing = {key, text: card.note || ''}; paintPanel(true);
+      outer.editing = {key, text: card.note || '', base: card.note || ''}; paintPanel(true);
       const area = $('roots-list')?.querySelector?.('textarea');
       area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
     }
@@ -495,30 +516,160 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNoteSave,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Captures each Recent-root Save's key and full text before yielding and queues its listing prerequisite and note together through the existing ordered writer. Only the latest issued Save can settle that same unchanged inline edit; older ACKs preserve restored words and the original textarea and focus even with another Save queued. The separate saved-view branch remains independent.,
+    //   comment=Captures each Recent-root or saved-view Save's key, exact text, base and operation id before yielding and queues its listing prerequisite and note together through the existing ordered writer. A resend after an unacknowledged attempt reuses that id with retry. Only the latest issued Save can settle that same unchanged inline edit, including the saved-view fallback; older ACKs preserve restored words and the original textarea and focus. A shared-editor save returns the C8 result and does not turn a lost reply into a decided failure. No slice of modern text. The saved-view branch stays field-only.,
     // ]
+    function rootOperationId() {
+      try { if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID(); } catch (_) { /* no UUID */ }
+      return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+    }
+    function operationFor(editing, text) {
+      if (typeof editing.operationId === 'string' && editing.operationId) return {operationId: editing.operationId, retry: editing.retry === true};
+      if (editing.unacked && editing.unacked.text === text) return {operationId: editing.unacked.operationId, retry: true};
+      return {operationId: rootOperationId(), retry: false};
+    }
+    function noteFields(text, base, operation) {
+      return {text, ...(typeof base === 'string' ? {base} : {}), operationId: operation.operationId, ...(operation.retry ? {retry: true} : {})};
+    }
+    function editorResult(data) {
+      const result = {ok: true};
+      for (const field of ['outcome', 'current', 'keptVersionId', 'snapshotRevision']) {
+        if (typeof data?.[field] === 'string') result[field] = data[field];
+      }
+      return result;
+    }
+    function replyArrived(reply) {
+      return !!reply && (reply.ok !== false || reply.status > 0);
+    }
     async function saveNote(editing = outer.editing) {
       if (!editing) return false;
       if (editing.saved) {
         const vkey = savedKey(editing.key), now = saved?.get(vkey);
-        const ok = now ? await saved.set(vkey, {text: editing.text.slice(0, SAVED_NOTE_MAX)}) : false;
-        if (ok && outer.editing === editing) outer.editing = null;
-        paintPanel(!!ok); return !!ok;
+        if (!now) { paintPanel(); return false; }
+        const text = editing.text, operation = operationFor(editing, text), submission = {operationId: operation.operationId, text};
+        editing.submission = submission;  // only the latest issued Save owns settlement of this edit
+        const ok = await saved.set(vkey, noteFields(text, typeof editing.base === 'string' ? editing.base : (now.note || ''), operation));
+        const arrived = ok || (typeof saved.received === 'function' ? saved.received() !== false : true);
+        if (!arrived) editing.unacked = {operationId: operation.operationId, text};
+        else if (editing.unacked?.operationId === operation.operationId) editing.unacked = null;
+        const unchanged = outer.editing === editing && editing.submission === submission && editing.text === text;
+        if (ok && unchanged) outer.editing = null;
+        paintPanel(!!ok && unchanged);
+        const result = saved.noteResult?.()?.[vkey];
+        if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') noteApi()?.noteAvailability?.(vkey);
+        return !!ok;
       }
       // Capture this Save before any await; the inline input listener can keep changing the edit object meanwhile.
-      const {key, text} = editing, submission = {};
-      editing.submission = submission;  // only the latest issued Save owns settlement of this edit, not an older text match
+      const {key, text} = editing, fromEditor = editing.fromEditor === true, operation = operationFor(editing, text), submission = {operationId: operation.operationId, text};
+      if (!fromEditor) editing.submission = submission;  // only the latest issued Save owns settlement of this edit
+      const base = typeof editing.base === 'string' ? editing.base : (fromEditor ? undefined : '');
       // Enqueue listing and note together before yielding: a later Save cannot overtake this note while listing waits.
       if (!outer.list.some(c => c.key === key)) { const snap = snapshot(); if (snap?.key === key) void writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
-      const reply = await writeOuter({op: 'note', key, note: text});
+      const reply = await writeOuter({op: 'note', key, ...noteFields(text, base, operation)});
+      const received = replyArrived(reply);
+      if (!fromEditor) {
+        if (!received) editing.unacked = {operationId: operation.operationId, text};
+        else if (editing.unacked?.operationId === operation.operationId) editing.unacked = null;
+      }
       if (reply?.ok !== false && reply?.data?.schemaVersion === 1) {
-        const settled = outer.editing === editing && editing.submission === submission && editing.text === text;
+        const settled = !fromEditor && outer.editing === editing && editing.submission === submission && editing.text === text;
         if (settled) outer.editing = null;
-        paintPanel(settled); return true;
+        paintPanel(settled);
+        if (reply.data.keptVersionId || reply.data.outcome === 'keptBoth' || reply.data.outcome === 'merged') noteApi()?.noteAvailability?.('recent-root:' + key);
+        return fromEditor ? editorResult(reply.data) : true;
+      }
+      if (fromEditor) {
+        const error = new Error(reply?.error || 'not saved');
+        error.received = received;
+        error.status = reply?.status || 0;
+        throw error;
       }
       paintPanel(); return false;
     }
     function cancelNote() { outer.editing = null; paintPanel(true); }
+    // Inline version choice: a fresh ordinary note, base omitted so the existing missing-base save keeps the prior
+    // current. A distinct textarea buffer is not this save and is not cleared or rebuilt.
+    function joinInline(versions, currentText) {
+      const api = noteApi();
+      if (api?.joinVersions) return api.joinVersions(versions, currentText);
+      const seen = new Set(), parts = [];
+      for (const text of [currentText, ...(versions || []).map(version => version.text)]) {
+        if (typeof text !== 'string' || seen.has(text)) continue;
+        seen.add(text); parts.push(text);
+      }
+      return parts.join('\n\n---\n\n');
+    }
+    async function applyInlineVersion(text) {
+      const editing = outer.editing;
+      if (!editing || typeof text !== 'string') return false;
+      const area = $('roots-list')?.querySelector?.('textarea');
+      const distinct = !!area && area.value !== text;
+      const operation = {operationId: rootOperationId(), retry: false};
+      let ok = false;
+      if (editing.saved) {
+        const vkey = savedKey(editing.key), now = saved?.get(vkey);
+        if (!now) return false;
+        ok = await saved.set(vkey, noteFields(text, undefined, operation));
+        const result = saved.noteResult?.()?.[vkey];
+        if (ok && (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged')) noteApi()?.noteAvailability?.(vkey);
+      } else {
+        if (!outer.list.some(c => c.key === editing.key)) {
+          const snap = snapshot();
+          if (snap?.key === editing.key) void writeOuter({op: 'save', ...snap, ...(device ? {device} : {})});
+        }
+        const reply = await writeOuter({op: 'note', key: editing.key, ...noteFields(text, undefined, operation)});
+        ok = reply?.ok !== false && reply?.data?.schemaVersion === 1;
+        if (ok && (reply.data.keptVersionId || reply.data.outcome === 'keptBoth' || reply.data.outcome === 'merged')) noteApi()?.noteAvailability?.('recent-root:' + editing.key);
+      }
+      if (!ok || distinct || outer.editing !== editing) return ok;
+      if (!area || area.value === text) { outer.editing = null; paintPanel(true); }
+      return true;
+    }
+    async function toggleInlineVersions(list) {
+      const editing = outer.editing;
+      if (!editing) return;
+      if (!list.hidden) { list.hidden = true; return; }
+      list.hidden = false;
+      list.replaceChildren(el('p', 'opc-note-versions-status', 'Reading versions…'));
+      let data = null, failed = '';
+      try {
+        data = editing.saved ? await savedVersions(savedKey(editing.key)) : await rootVersions(editing.key);
+        if (!data || !Array.isArray(data.versions)) throw new Error(data?.error || 'versions unavailable');
+      } catch (error) { failed = error?.message || 'versions unavailable'; data = null; }
+      if (outer.editing !== editing) return;
+      list.replaceChildren();
+      if (!data) {
+        const status = el('p', 'opc-note-versions-status', 'Versions are unavailable. Save still works; your words stay in the note.');
+        if (failed) status.title = failed;
+        list.append(status);
+        return;
+      }
+      const currentText = typeof data.current === 'string' ? data.current : '';
+      for (const version of data.versions) {
+        const row = el('div', 'opc-note-version'), words = el('pre', 'opc-note-version-text');
+        const use = el('button', 'opc-note-button opc-note-version-use', 'Use this version');
+        words.textContent = version.text; use.type = 'button'; use.dataset.act = 'use-version';
+        use.title = 'Save this exact version as the note. Words still being typed stay in the note.';
+        use.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); void applyInlineVersion(version.text); });
+        row.append(words, use); list.append(row);
+      }
+      if ((Number(data.versionCount) || data.versions.length) > 1) {
+        const join = el('button', 'opc-note-button opc-note-versions-join', 'Keep both joined');
+        join.type = 'button'; join.dataset.act = 'join-versions';
+        join.title = 'Save the exact versions joined, as an ordinary note. A join over 16,000 characters stays here and is not the current note.';
+        join.addEventListener('click', event => {
+          event.preventDefault(); event.stopPropagation();
+          const joined = joinInline(data.versions, currentText);
+          if (joined.length > NOTE_MAX) {
+            const words = el('pre', 'opc-note-version-text'); words.textContent = joined;
+            list.append(el('p', 'opc-note-versions-status', 'Joined note is ' + joined.length.toLocaleString() +
+              ' characters, over the 16,000 current-note limit, so it is not the current note. The full words stay here; nothing was cut.'), words);
+            return;
+          }
+          void applyInlineVersion(joined);
+        });
+        list.append(join);
+      }
+    }
     async function removeRoot(key) { await writeOuter({op: 'remove', key}); paintPanel(true); }
     function setLimit(limit) { return writeOuter({op: 'limit', limit: Number(limit)}); }
     // The cards as shown: the root on screen first (its count, place and name from this page, newer than the list's),
@@ -640,11 +791,24 @@ const opcViewHistory = (() => {
       const ed = (() => { try { return editor?.() || null; } catch (_) { return null; } })();
       if (ed?.open) {
         const t = rootText(savedCard(key, value)?.root || {handle: key}, false);
-        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey,
+        const versions = () => savedVersions(vkey);
+        ed.registerVersions?.(vkey, versions);
+        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey, versions,
           context: noteSubject(t.title, {entries: value.entries, cursor: value.cursor}),
-          save: text => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved'); return saved.set(vkey, {text}); }});
+          save: async (text, capture) => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved');
+            const fields = capture && typeof capture.text === 'string' ? noteFields(capture.text, capture.base, {operationId: capture.operationId, retry: capture.retry === true})
+              : noteFields(text, now.note || '', operationFor({}, text));
+            const ok = await saved.set(vkey, fields);
+            if (!ok) {
+              const error = new Error(typeof saved.error === 'function' ? (saved.error() || 'not saved') : 'not saved');
+              error.received = typeof saved.received === 'function' ? saved.received() !== false : true;
+              throw error;
+            }
+            const result = typeof saved.noteResult === 'function' ? saved.noteResult()?.[vkey] : null;
+            if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') noteApi()?.noteAvailability?.(vkey);
+            return result || {ok: true}; }});
       }
-      outer.editing = {key, text: value.note || '', saved: true}; paintPanel(true);
+      outer.editing = {key, text: value.note || '', base: value.note || '', saved: true}; paintPanel(true);
       const area = $('roots-list')?.querySelector?.('textarea');
       area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
       return true;
@@ -777,7 +941,12 @@ const opcViewHistory = (() => {
       area.addEventListener('input', () => { if (outer.editing) { outer.editing.text = area.value; paintPanel(); } });
       const save = el('button', 'g-go', 'Save note'), cancel = el('button', null, 'Cancel');
       save.type = cancel.type = 'button'; save.dataset.act = 'save'; cancel.dataset.act = 'cancel';
-      row.append(save, cancel); box.append(area, row);
+      const versions = el('button', 'opc-note-versions-btn', 'versions');
+      versions.type = 'button'; versions.dataset.act = 'versions-inline';
+      versions.title = 'Exact kept versions of this note. Looking at them does not change the note.';
+      const list = el('div', 'opc-note-versions-list'); list.hidden = true;
+      versions.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); void toggleInlineVersions(list); });
+      row.append(save, cancel); box.append(area, versions, list, row);
       return box;
     }
     // Dan's note on a root, drawn the way every other note is (item-stars.js renderNote's rule): Markdown through the
@@ -859,6 +1028,12 @@ const opcViewHistory = (() => {
       const editing = outer.editing?.key === card.key;
       if (editing) box.append(noteEditor());
       else if (card.note) { const note = el('div', 'g-rcard-note'); note.append(noteBody(card.note)); box.append(note); }
+      const versionKey = card.isSaved ? savedKey(card.key) : 'recent-root:' + card.key;
+      const versionText = noteApi()?.versionLabel?.(noteApi()?.versionState?.(versionKey));
+      if (!editing && versionText) {
+        const versions = el('button', 'opc-note-versions-btn', versionText); versions.type = 'button'; versions.dataset.act = 'versions';
+        versions.title = 'Exact kept versions of this note'; box.append(versions);
+      }
       const foot = el('div', 'g-rcard-foot');
       const meta = (card.isSaved ? [t.source, digText(card), card.here ? 'root showing now' : null, card.saved ? 'saved ' + whenText(card.saved) : null, DEVICE[card.device] || null]
         : [t.source, digText(card), card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
@@ -1073,7 +1248,11 @@ const opcViewHistory = (() => {
         if (inNote(event)) return;
         const h = hit(event); if (!h || h.what === 'typing') return;
         const key = h.card.dataset.key, isSaved = h.card.dataset.saved === 'true';
-        if (h.what === 'note') { if (isSaved) noteSaved(key); else startNote(key); }
+        if (h.what === 'versions-inline' || h.what === 'use-version' || h.what === 'join-versions') return;
+        if (h.what === 'note' || h.what === 'versions') {
+          if (isSaved) noteSaved(key); else startNote(key);
+          if (h.what === 'versions' && outer.editing?.key === key) $('roots-list')?.querySelector?.('.opc-note-versions-btn')?.click();
+        }
         else if (h.what === 'save') void saveNote();
         else if (h.what === 'cancel') cancelNote();
         else if (h.what === 'remove') void removeRoot(key);
@@ -1101,6 +1280,7 @@ const opcViewHistory = (() => {
     wire2();
     // Saved views change here or on the other device (marks.js's cadence): the open list, the cards' ★ and ⋯'s item follow.
     saved?.subscribe?.(() => { paintSaveItem(); paintOuter(); });
+    noteApi()?.subscribeVersions?.(() => paintOuter());
     // Recent roots change on the other device too: a store on the marks layer (view-roots, marks.js's cadence) hands every
     // newer list here, as a read's answer would be.
     roots?.subscribe?.(reply => accept(reply));
