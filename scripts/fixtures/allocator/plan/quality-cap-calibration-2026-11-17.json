@@ -1,0 +1,106 @@
+{
+  "schema": "allocator-quality-cap-calibration/1",
+  "record": "[ap:KGJBEO]",
+  "contract_amendment": "[ap:1JH3S4]",
+  "policy": {
+    "look_budget_seconds": 600,
+    "default_quality_state_cap": 48,
+    "seconds_per_flow_column": 0.0008,
+    "budget_line_flow_columns": 750000,
+    "basis": "One-time exact open-care references on the frozen Leg 4 archive. This is a size forecast, not a runtime guarantee. An early count past the line is a lower bound on size.",
+    "selection": "Keep the exact network inside the configured look budget, even above 48 quality states. Select the first-order tail only beyond that budget."
+  },
+  "environment": {"highspy": "1.16.0", "numpy": "2.5.5", "threads": 1, "maximum_concurrent_runs": 2},
+  "exact_source": {
+    "commit": "5e6226dcf6fba3a4dc437d49530aff09c50fd086",
+    "plan_module_sha256": "48c20e0bafb40c9914175d9029541cee7c3e561b80c91fa2ae280406e458e798",
+    "reference_allowance_seconds": 900,
+    "note": "The larger one-time reference allowance never bound; both exact runs finished inside the new 600-second budget."
+  },
+  "capped_source": {
+    "commit": "cfb2922200133f8fbe65fefb02eb6d7c93306be9",
+    "plan_module_sha256": "60ca5bc8d9b5e4168da23ba607d676dc7a479f7c248a09a119d1779ea76bfbc0",
+    "allowance_seconds": 600
+  },
+  "five_open_programs": {
+    "case": "real,allopen,priced:real",
+    "inputs_sha256": "3c585db7b7856e1cef1a4b83ab10d8edd8e6503345af992ff6ef41dca0018ade",
+    "forecast_flow_columns": 583218,
+    "forecast_seconds": 466.5744,
+    "automatic_form": "exact",
+    "exact": {"wall_seconds": 423.766, "V": 57.824349485, "plan_columns": 582142, "look_columns": 23908, "peak_rss_mib": 1429.3},
+    "forced_capped_comparison": {
+      "scope": "Internal constructor override for loss measurement only; the normal automatic policy keeps this case exact.",
+      "form": "capped at 48",
+      "solve_seconds": 208.287,
+      "frozen_solve_and_cockpit_seconds": 208.288,
+      "V": 57.4721934828,
+      "relative_V_loss": 0.006090098813672758,
+      "plan_columns": 258106,
+      "look_columns": 11200,
+      "maximum_retained_quality_states": 30,
+      "peak_rss_mib": 795.9,
+      "candidate_understatement_bound": 0.4186399689,
+      "answer_sha256": "cf9ee9b77307e8a2972518ee72c43dc5a7dd435bf77f40de49d1d322a2d8e0e7"
+    }
+  },
+  "five_open_programs_claude_scarce": {
+    "case": "real,allopen,priced:real,claude:45",
+    "inputs_sha256": "9c7e915e4f148e53afde8fbe2dba7f9d4143e5c4d2fa271d686091c7261bf10a",
+    "forecast_flow_columns": 578328,
+    "forecast_seconds": 462.6624,
+    "automatic_form": "exact",
+    "exact": {"wall_seconds": 464.81, "V": 30.6081432627, "plan_columns": 577228, "look_columns": 23908, "peak_rss_mib": 1428.2},
+    "forced_capped_comparison": {
+      "scope": "Internal constructor override for loss measurement only, on the same scarce-quota input.",
+      "form": "capped at 48",
+      "solve_seconds": 244.2493,
+      "frozen_solve_and_cockpit_seconds": 244.2502,
+      "V": 30.2547503356,
+      "plan_columns": 255892,
+      "look_columns": 11200,
+      "maximum_retained_quality_states": 30,
+      "peak_rss_mib": 754.5,
+      "candidate_understatement_bound": 0.4237998552,
+      "answer_sha256": "71af9721dc8bfdc00f73df49ceab428c0bd9bd5523cd7cc0a5b4e5a333d381b0"
+    },
+    "note": "Changing Claude used readings to 45 is a quota scenario, not a quality approximation. Only compare exact and capped V within this same scenario."
+  },
+  "six_running_open_programs": {
+    "case": "c6,allopen,priced:real",
+    "inputs_sha256": "699632595505272cbea476e6d129145c9d17dedb3d35908f67129673945fb810",
+    "forecast_flow_columns_lower_bound": 750115,
+    "forecast_seconds_lower_bound": 600.092,
+    "automatic_form": "capped at 48",
+    "status": "timeout",
+    "stage": "plan",
+    "solve_seconds": 562.1142,
+    "V": null,
+    "plan_columns": 742976,
+    "plan_rows": 342053,
+    "peak_rss_mib": 1912.4,
+    "maximum_retained_quality_states": 30,
+    "buckets_optimum": 111.2531278532,
+    "primary_value_optimum": 115.3914405147,
+    "expiry_native_termination": "Optimal",
+    "expiry_independent_check": "failed",
+    "failure_detail": "The continuous plan could not certify the required answer: Independent feasibility check failed",
+    "worst_balance_residual": 0.0000010730339976561254,
+    "retained_balance_tolerance": 0.0000001,
+    "note": "No allocation was published. The existing API reports timeout for this uncertified answer, but the 600-second deadline did not expire. No tolerance, retry, phase floor or fallback was changed to force acceptance.",
+    "answer_sha256": "727be31bf6923aad434f048227ce8daf967ce7fb0a359fca99e03cd9cceaf741"
+  },
+  "cadence": {
+    "installed_systemd_version": "255.4",
+    "service_type": "oneshot",
+    "TimeoutStartSec": 0,
+    "OnCalendar": "*-*-* *:00,15,30,45:00",
+    "Persistent": true,
+    "manual_competitor_exit_code": 3,
+    "missed_tick": "No parallel service instance is started. With systemd 255 calendar behavior, a due activation is retriggered late after the running service finishes.",
+    "outer_deadline": "The service has no outer timeout. The solver allowance bounds optimization, not live input I/O and all other look work.",
+    "timing_scope": "Frozen problem solve and cockpit rendering; live meter and statement I/O were not run.",
+    "source": "https://raw.githubusercontent.com/systemd/systemd/v255/src/core/timer.c",
+    "source_lines": "400-407: the next calendar activation is based on last_trigger, so an elapsed event is due when a long service returns."
+  }
+}

@@ -1970,6 +1970,24 @@ def test_quality_cap_label_is_sparse_and_exact_json_stays_unchanged():
 
 
 @solver
+def test_quality_cap_dispatches_exact_between_five_and_ten_minutes(monkeypatch):
+    monkeypatch.setattr(plan, "_quality_budget", lambda p, n, seconds, **kwargs: {
+        "use_cap": False, "flow_columns": 562500, "estimated_exact_seconds": 450,
+        "count_is_lower_bound": False, "seconds_per_flow_column": .0008, "budget_seconds": seconds})
+    stage, selected = plan._stage, []
+    def record(*args, **kwargs):
+        selected.append(kwargs["quality_state_cap"])
+        return stage(*args, **kwargs)
+    monkeypatch.setattr(plan, "_stage", record)
+    pr = quality_cap_problem()
+    answer = solved(pr, seconds=30, quality_state_cap=1)
+    assert len(selected) == 2 and all(math.isinf(cap) for cap in selected)
+    assert answer.formulation == "exact" and "capped_cells" not in answer["solver"]
+    value = answer["solver"]["forecasts"][pr["programs"][0]["key"]][0]["value"]
+    assert value == pytest.approx(12 * .95 ** 3 * 2 ** (-3 / pr["programs"][0]["patience_hours"]), rel=3e-6)
+
+
+@solver
 def test_quality_cap_label_bound_same_form_in_both_stages_and_same_bytes(monkeypatch):
     import oc_allocator_cockpit as cockpit
     over_budget_quality_forecast(monkeypatch)
