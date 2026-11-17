@@ -542,6 +542,20 @@ class PromisedBatches(Twins):
         assert 'program:LATER1' in json.loads(self.new.bytes('stars'))['pins']  # it did commit, after the witness
 
 
+    def test_a_restarted_server_reads_exactly_what_the_receipt_confirmed(self):
+        self.seed('stars', BATCH)
+        status, reply = self.batch_set({'program:BATCH2': {}, 'program:BATCH1': None})
+        assert status == 200
+        store = self.new.stores['stars']
+        fresh = SessionPins(store.path, store.lock_path)  # what a restarted pane server would construct
+        assert fresh.all() == reply['entries']
+        standing = fresh.standing()
+        assert standing['state'] == 'ok'  # the lineage R4 trusts survived the batch
+        assert json.loads(self.new.bytes('stars'))['lineage'] == BATCH['lineage']
+        assert json.loads(self.new.bytes('stars'))['retained']['program:BATCH1'] == {
+            'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept'}
+
+
 def root(handle, **extra):
     return {'id': 1, 'root': True, 'kind': 'node', 'handle': handle, 'how': 'node', 'name': None, 'from': 'outside', **extra}
 
