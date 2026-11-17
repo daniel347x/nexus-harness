@@ -618,3 +618,19 @@ def test_demand_f4_absent_has_no_keys_and_only_described_program_changes(stateme
         assert demand["source"] == "policy"
     assert result == baseline
     assert result["language"] == compile.LANGUAGE == language_before
+
+
+def test_demand_language_pins_committed_derivation_values():
+    path = Path(__file__).parent / "fixtures/allocator/demand/derivation-2026-11-03-2026-11-17.json"
+    derivation = json.loads(path.read_text(encoding="utf-8"))
+    assert (derivation["since"], derivation["until"]) == ("2026-11-03T00:00:00Z", "2026-11-17T00:00:00Z")
+    assert compile.DEMAND_LANGUAGE["words"].keys() == derivation["words"].keys()
+    for word, row in compile.DEMAND_LANGUAGE["words"].items():
+        assert {field: row[field] for field in ("d", "d90", "label")} == {
+            field: derivation["words"][word][field] for field in ("d", "d90", "label")
+        }
+    assert compile.DEMAND_LANGUAGE["shapes"]["quick"]["conductor"] == derivation["quick_conductor"]["prior"]
+    values = derivation["definition"]["values_used"]
+    for field in ("burst_window_hours", "idle_split_hours"):
+        assert compile.DEMAND_LANGUAGE["constants"][field] == values[field]
+    assert compile.DEMAND_LANGUAGE["constants"]["conductor_min"] == values["quick_conductor_min"]

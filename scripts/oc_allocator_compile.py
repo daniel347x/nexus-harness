@@ -66,24 +66,44 @@ LANGUAGE = {
 #   id=oc-allocator-compile@DEMAND_LANGUAGE,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The separate opt-in demand table owns cadence meanings shape priors and constants; derived placeholders must be replaced from A1's committed derivation before landing.,
+#   comment=The separate opt-in demand table owns fixed cadence meanings shape priors and constants; derived values are copied from A1's committed fourteen-day derivation and never recomputed at a look.,
 # ]
 DEMAND_LANGUAGE = {
     "words": {
         "flat_out": {"d": 1, "d90": 1, "label": "stated",
                      "meaning": "every allowed line, every hour (today's assumption; by definition, no derivation)"},
-        # PLACEHOLDERS: replace with A1's committed derivation before landing.
-        "working": {"d": 0.1590, "d90": 1.0, "label": "stated",
-                    "meaning": "a program in its working stretch"},
-        "daily": {"d": 0.0370, "d90": 0.2356, "label": "stated",
-                  "meaning": "about an hour a day on each line (Dan's example)"},
-        "occasional": {"d": 0.0128, "d90": 0.0749, "label": "stated",
-                       "meaning": "less than half an hour a day on each line"},
+        "working": {
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.working.d.
+            "d": 0.14481110456782853,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.working.d90, capped.
+            "d90": 1,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.working.label.
+            "label": "stated",
+            "meaning": "a program in its working stretch",
+        },
+        "daily": {
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.daily.d.
+            "d": 0.03708820625760462,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.daily.d90, capped.
+            "d90": 0.23715936633748994,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.daily.label.
+            "label": "stated",
+            "meaning": "about an hour a day on each line (Dan's example)",
+        },
+        "occasional": {
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.occasional.d.
+            "d": 0.012741388888270767,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.occasional.d90, capped.
+            "d90": 0.07489212963316176,
+            # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): words.occasional.label.
+            "label": "stated",
+            "meaning": "less than half an hour a day on each line",
+        },
     },
     "shapes": {
         "full": {"d": 1, "d90": 1, "conductor": 1.0, "lines_possible": None, "label": "prior"},
-        # PLACEHOLDER: quick Conductor prior is derived by A1 and clamped to [0.10, 1].
-        "quick": {"d": 1, "d90": 1, "conductor": 1.0, "lines_possible": 1, "label": "prior"},
+        # derivation-2026-11-03-2026-11-17.json [2026-11-03T00:00:00Z, 2026-11-17T00:00:00Z): quick_conductor.prior, already max(0.10, min(1, raw_median)).
+        "quick": {"d": 1, "d90": 1, "conductor": 1, "lines_possible": 1, "label": "prior"},
         "relay_series": {"d": 1, "d90": 1, "conductor": 1.0, "lines_possible": None,
                          "label": "prior (no relay population yet)"},
     },
