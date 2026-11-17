@@ -1307,8 +1307,15 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   every listed root's card keyed `view:<root key>`, most recently used first, beside `limit`, `limits` and `notedMax`;
   `?key=<root key>` adds that root's `opened` inner history; `set` notes (`{note}`) or removes (`null`) a root, and the
   list's own changes keep its op grammar, `{schemaVersion:1,op:visit|open|save|note|remove|limit|describe,…}`). Keys are
-  checked by the kind's forms and the store's own key check, every value before anything is written; each change goes
-  through the store's own method. The Programs rows (desktop and phone, live and 📦 History) read and write ★, 📌, 🔖 and
+  checked by the kind's forms and the store's own key check, every value before anything is written; a `stars`,
+  `showcase` or `bookmarks` set is then **one promised batch**: the store's batch callback
+  (`SessionPins.apply_batch`, shared by all three stores) applies every per-key change and publishes **once** under its
+  existing locks (a no-effect set on a damaged file answers 502 `read-failure`, as a GET does, and publishes nothing), and the reply carries an `operation` receipt — the operation's `id` (an optional `operationId` in the
+  body, else a server name), the captured kind, `confirmed` or `uncertain`, and per key the `prior` entry and, when
+  confirmed, the `result` entry (`null` an absent entry; an uncertain key carries no `result`: unknown is never spelled
+  as absent). A failed publication answers 502 `unconfirmed` (the store could not confirm the save; nothing was half-applied) with the `uncertain` receipt — pre-batch priors, no invented result — and an honest fresh read when that read works, so today's client shows the save was not confirmed. Whether the document was replaced whole stays unknown; a fresh read that proves every key's result committed answers 200 `confirmed` instead. Repeating an
+  `operationId` reconciles against what actually committed. `session-notes` and `view-roots` keep their own per-key
+  locked replies (their note paths above). The Programs rows (desktop and phone, live and 📦 History) read and write ★, 📌, 🔖 and
   📝 only through these kinds (`sessions.js` `adoptMarks`, one cadence for all four), and View its Recent roots. The routes
   above (`/api/pins`, `/api/showcase`, `/api/bookmarks`, `/api/session-notes`, `/api/view/roots`) still answer exactly as
    before, as aliases: a page not yet reloaded still uses them, and `oc.sh human` writes Recent roots' visits.
@@ -1342,7 +1349,11 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   rendered `cores`, not the group selector. `POST /api/program-cards/restore` takes
   `{schemaVersion:1,cleared:[…]}` and returns `restored` plus `pins`, restoring original fields
   only where no star is currently active (never clobbering newer active edits), and removing
-  the restored retained copies. Both use the same-origin JSON policy.
+  the restored retained copies. Both use the same-origin JSON policy, and both take an optional
+  `operationId` (echoed in the reply, else a server name): repeating a clear after a lost reply answers
+  `reconciled` — the whole retained entries of requested cores an earlier clear or unstar had already made
+  inactive — beside an empty `cleared`, so Undo keeps its exact entries either way (the page pushes `cleared` and
+  `reconciled` together; restoring `reconciled` entries is the same exact Undo).
 - `GET /api/program-cards` also carries `seals`: `{sealed: {CORE: {sealed_at, seal, via, outcome}}, reopened: [CORE…],
   queue, scan_as_of}`, from the Library seal index and the seal queue, never Workflowy. `GET /api/program-seal` answers
   the same block plus `scan` (the last status scan: every unsealed program's status word, 🗄️ `archived`, `accepts`,

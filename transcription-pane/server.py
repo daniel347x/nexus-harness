@@ -2920,7 +2920,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
+    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -2948,7 +2948,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self._bounded_json(handler.body_limit)
             return self._json(200, handler.write(handler.shard_of(body), body))
         except (marks.MarkError, ReaderError) as error:
-            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+            body = {'schemaVersion': 1, 'status': error.status, 'error': str(error)}
+            extra = getattr(error, 'payload', None)
+            if extra:
+                body.update(extra)
+            return self._json(error.code, body)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -3291,9 +3295,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._program_cards_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals.,
+    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals. Clear and restore take an optional operationId (echoed, else server-named): a lost reply is reconciled by repeating it, with reconciled carrying the whole retained entries of requested cores an earlier clear or unstar had already made inactive, so Undo stays exact.,
     # ]
     def _program_cards_route(self, path, query):
         """Active favorite cards, one bounded fresh read, and lossless program Clear/Undo."""
@@ -3333,6 +3337,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
                 raise ReaderError(400, 'schema', 'a card change needs schemaVersion 1')
             try:
+                given = args.pop('operationId', None)
+                if given is not None and (not isinstance(given, str) or not given or len(given) > 4096):
+                    raise ValueError('operationId is nonempty text of at most 4096 characters')
+                operation = given or uuid.uuid4().hex
                 if path.endswith('/clear'):
                     if set(args) == {'schemaVersion', 'group'} and args['group'] == 'forgettable':
                         groups = pane_program_cards.snapshot(cards, pins, evidence)['groups']
@@ -3343,7 +3351,14 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         raise ValueError('clear needs group forgettable or cores')
                     removed = pins.remove_many('program:' + core for core in cores)
-                    result = {'cleared': [{'core': key[len('program:'):], **entry} for key, entry in removed.items()]}
+                    # A lost reply's evidence: requested cores this call did not remove because an earlier
+                    # clear or unstar had already made them inactive; their whole retained entries still
+                    # serve an exact Undo. Repeating the operationId reconciles against that same evidence.
+                    held = pins.retained(['program:' + core for core in cores
+                                          if 'program:' + core not in removed])
+                    result = {'operationId': operation,
+                              'cleared': [{'core': key[len('program:'):], **entry} for key, entry in removed.items()],
+                              'reconciled': [{'core': key[len('program:'):], **entry} for key, entry in held.items()]}
                 else:
                     if set(args) != {'schemaVersion', 'cleared'} or not isinstance(args['cleared'], list):
                         raise ValueError('restore needs the cleared list')
@@ -3354,7 +3369,8 @@ class Handler(BaseHTTPRequestHandler):
                         core = program_card_core(entry['core'])
                         entries['program:' + core] = {key: value for key, value in entry.items() if key != 'core'}
                     restored = pins.restore(entries)
-                    result = {'restored': [{'core': key[len('program:'):], **entry} for key, entry in restored.items()]}
+                    result = {'operationId': operation,
+                              'restored': [{'core': key[len('program:'):], **entry} for key, entry in restored.items()]}
                 return self._json(200, {'schemaVersion': 1, **result, 'pins': pins.all()})
             except (ValueError, TypeError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error

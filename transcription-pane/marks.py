@@ -17,6 +17,7 @@ import json
 import math
 import re
 import threading
+from uuid import uuid4
 
 from bookmarks import Bookmarks
 import item_keys
@@ -55,11 +56,16 @@ def _number(value):
 
 
 class MarkError(Exception):
-    """A refused or failed mark request: the route answers {schemaVersion, status, error} with `code`."""
+    """A refused or failed mark request: the route answers {schemaVersion, status, error} with `code`.
 
-    def __init__(self, code, status, message):
+    payload, when set, is merged into that envelope. A failed promised-batch publication carries
+    its operation receipt there, and the fresh entries when that read works. No payload leaves
+    every other kind's envelope bytes unchanged.
+    """
+
+    def __init__(self, code, status, message, payload=None):
         super().__init__(message)
-        self.code, self.status = code, status
+        self.code, self.status, self.payload = code, status, payload
 
 
 class Query(dict):
@@ -282,20 +288,65 @@ class ViewSavedKind(DocumentKind):
         return _number(value.get('saved')) and ('noted' not in value or _number(value['noted']))
 
 
+def operation_id(body):
+    """The operation identity a write's receipt carries: the client's operationId when it sent
+    one, else a fresh server id — a retry that repeats its id reconciles against the same name."""
+    given = body.get('operationId') if isinstance(body, dict) else None
+    return given if isinstance(given, str) and given else uuid4().hex
+
+
+def operation_receipt(operation, kind, entity, outcomes, status, error=None):
+    """The one receipt shape a write's reply carries: the operation's identity, the captured kind
+    and entity, confirmed|uncertain, and per key the entry as it was read before the batch (prior,
+    null for absent) and — confirmed only — the entry the batch left (result, null for absent).
+    An uncertain key carries no result: unknown is never spelled as absent."""
+    keys = {key: ({'prior': prior, 'result': result, 'status': 'confirmed'} if status == 'confirmed'
+                  else {'prior': prior, 'status': 'uncertain'})
+            for key, prior, result in outcomes}
+    receipt = {'id': operation, 'kind': kind, 'entity': entity, 'status': status, 'keys': keys}
+    if error is not None:
+        receipt['error'] = error
+    return receipt
+
+
+def _results_committed(entries, outcomes):
+    """True when a fresh read shows every key's in-batch result exactly (None means absent)."""
+    if not isinstance(entries, dict) or not outcomes:
+        return False
+    for key, _prior, result in outcomes:
+        if result is None:
+            if key in entries:
+                return False
+        elif entries.get(key) != result:
+            return False
+    return True
+
+
 # @beacon[
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} checks every key (the kind's forms and the store's own key check) and value first, then applies each through the store's own methods (its thread lock, WSL flock, strict read and verified publish), answering the GET reply. A subclass names its store, forms, current() and prepare(key, value).,
+#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
 # ]
 class LegacyKind:
-    """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged."""
+    """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
+
+    A kind declares its write promise: ``'batch'`` — one POST set is one promised mutation of the
+    kind's one document, every key validated first and then applied and published by one store batch
+    callback under the store's existing locks, the reply carrying the operation receipt. A failed
+    publication answers 502 unconfirmed with that receipt, unless a fresh read proves the keys
+    committed. A no-effect batch over a damaged document answers 502 read-failure, as a GET does,
+    and publishes nothing. ``'per-key'`` is independent per-key locked mutations, each answering its own
+    locked result (``session-notes``' C8 saves, ``view-roots``' per-op snapshots), whose grammar
+    and replies stay exactly as their owning units left them.
+    """
 
     name = None
     forms = frozenset()  # the entity-key forms (their prefixes) it accepts; the store's own check has the last word
     body_limit = 512 * 1024
     max_keys = 100
     query_fields = frozenset({'rev'})
+    write_promise = 'per-key'
 
     def __init__(self, store=None):
         self.store = store if store is not None else self.make()
@@ -309,7 +360,8 @@ class LegacyKind:
         raise NotImplementedError
 
     def prepare(self, key, value):
-        """One checked change: a callable applying it through the store; ValueError refuses the whole set."""
+        """One checked change: a per-key callable the store's batch callback applies to its fresh
+        read; ValueError refuses the whole set."""
         raise NotImplementedError
 
     def form(self, key):
@@ -320,16 +372,22 @@ class LegacyKind:
         return form
 
     def shard_of(self, args):
-        """GET [?rev=]; POST {schemaVersion: 1, set: {key: value | null}}. One document: no shard."""
+        """GET [?rev=]; POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind
+        also takes operationId, echoed in its receipt). One document: no shard."""
         if isinstance(args, Query):
             if set(args) - self.query_fields:
                 raise MarkError(400, 'schema', f'{self.name} takes only an optional rev=')
             return None
-        if (not isinstance(args, dict) or set(args) != {'schemaVersion', 'set'}
+        optional = {'operationId'} if self.write_promise == 'batch' else set()
+        if (not isinstance(args, dict) or not {'schemaVersion', 'set'} <= set(args)
+                or set(args) - optional - {'schemaVersion', 'set'}
                 or type(args['schemaVersion']) is not int or args['schemaVersion'] != 1
                 or not isinstance(args['set'], dict) or not 1 <= len(args['set']) <= self.max_keys):
             raise MarkError(400, 'schema', f'{self.name} takes {{schemaVersion: 1, set: {{key: value | null}}}} '
                                            f'with 1 to {self.max_keys} keys')
+        if 'operationId' in args and (not isinstance(args['operationId'], str) or not args['operationId']
+                                      or len(args['operationId']) > 4096):
+            raise MarkError(400, 'schema', 'operationId is nonempty text of at most 4096 characters')
         return None
 
     def envelope(self, revision, entries):
@@ -345,22 +403,59 @@ class LegacyKind:
             raise MarkError(502, 'read-failure', str(error)) from None
 
     def write(self, shard, body):
+        """One promised batch: every key validates first, then one store batch callback applies
+        them all and publishes once under the store's existing locks. A published batch answers
+        200 with that batch's receipt — per-key prior and result values, confirmed — beside the
+        committed entries and revision captured under the same lock, never a post-lock reread.
+        A failed publication is 502 unconfirmed: the uncertain receipt (priors, the store's error,
+        no invented result), plus a fresh read's entries when that read works, so today's client
+        shows the save was not confirmed and nothing was half-applied. A fresh read that proves
+        every key's result committed answers 200 confirmed instead. A no-effect batch over a
+        damaged document answers 502 read-failure, the same sentence a GET uses, with no receipt
+        and nothing published."""
         try:
-            changes = [self.prepare(key, value) for key, value in body['set'].items()]
-            for change in changes:
-                change()
+            changes = [(key, self.prepare(key, value)) for key, value in body['set'].items()]
         except LookupError as error:
             raise MarkError(404, 'missing', str(error)) from None
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
-        return self.read(None, None)
+        batch = self.store.apply_batch(changes)
+        if 'read_failure' in batch:
+            detail = batch['read_failure'] or 'not a JSON object'
+            raise MarkError(502, 'read-failure', f'{self.name} cannot be read: {detail}')
+        operation = operation_id(body)
+        if batch['published']:
+            reply = self.envelope(batch['revision'], batch['entries'])
+            return {**reply, 'operation': operation_receipt(operation, self.name, None,
+                                                            batch['outcomes'], 'confirmed')}
+        # The one publication failed. Nothing was half-applied, but whether the file was replaced
+        # stays unknown. One fresh read: prove every key's result committed, or answer 502 with
+        # the uncertain receipt and that read's entries only when the read itself worked.
+        fresh = None
+        try:
+            fresh = self.read(None, None)
+        except MarkError:
+            fresh = None
+        if fresh is not None and _results_committed(fresh.get('entries'), batch['outcomes']):
+            return {**fresh, 'operation': operation_receipt(operation, self.name, None,
+                                                            batch['outcomes'], 'confirmed')}
+        receipt = operation_receipt(operation, self.name, None, batch['outcomes'],
+                                    'uncertain', batch['error'])
+        payload = {'kind': self.name, 'operation': receipt}
+        if isinstance(fresh, dict) and 'entries' in fresh:
+            payload['revision'] = fresh['revision']
+            payload['entries'] = fresh['entries']
+        raise MarkError(502, 'unconfirmed',
+                        'the store could not confirm the save; nothing was half-applied', payload)
 
 
 class PinsKind(LegacyKind):
     """A SessionPins-shaped store, {schemaVersion: 1, <payload>: {key: entry}, …} in its own Library file: its entries
-    are what its pane route answered (active entries only), its keys pass the store's own check."""
+    are what its pane route answered (active entries only), its keys pass the store's own check. One POST set is one
+    promised mutation of that one file: the store's batch callback applies every per-key change and publishes once."""
 
     store_class = SessionPins
+    write_promise = 'batch'
 
     def make(self):
         return self.store_class()
@@ -392,12 +487,12 @@ class StarsKind(PinsKind):
     def prepare(self, key, value):
         self.checked(key, value)
         if value is None:
-            return lambda: self.store.set(key, False)
+            return self.store._set_change(key, False)
         if 'mark' in value:
             if value['mark'] not in ('keep', None):
                 raise ValueError("a star's mark is 'keep' or null")
-            return lambda: self.store.mark(key, value['mark'])
-        return lambda: self.store.set(key, True)
+            return self.store._mark_change(key, value['mark'])
+        return self.store._set_change(key, True)
 
 
 class ShowcaseKind(PinsKind):
@@ -408,7 +503,7 @@ class ShowcaseKind(PinsKind):
 
     def prepare(self, key, value):
         self.checked(key, value)
-        return lambda: self.store.set(key, value is not None)
+        return self.store._set_change(key, value is not None)
 
 
 class BookmarksKind(PinsKind):
@@ -419,7 +514,7 @@ class BookmarksKind(PinsKind):
 
     def prepare(self, key, value):
         self.checked(key, value)
-        return lambda: self.store.set(key, value is not None)
+        return self.store._set_change(key, value is not None)
 
 
 class SessionNotesKind(PinsKind):
@@ -428,6 +523,7 @@ class SessionNotesKind(PinsKind):
     Batches still prevalidate then apply per key, not a new multi-key transaction engine."""
 
     name, forms, store_class = 'session-notes', frozenset({'session'}), SessionNotes
+    write_promise = 'per-key'  # U04's C8 protocol: per-key saves, no batch receipt folded in
 
     def prepare(self, key, value):
         self.checked(key, value)
@@ -467,6 +563,7 @@ class ViewRootsKind(LegacyKind):
     name, forms = 'view-roots', frozenset({'view'})
     body_limit = view_roots.BODY_LIMIT
     query_fields = frozenset({'rev', 'key'})
+    write_promise = 'per-key'  # U03's per-op locked snapshots, kept as they are
 
     def __init__(self, store=None, metadata=None):
         super().__init__(store)
@@ -561,7 +658,7 @@ KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, StarsKind, 
 #   id=opc-marks@Registry,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, and U2's stars, showcase, bookmarks, session-notes and view-roots over their legacy stores), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file.,
+#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, and U2's stars, showcase, bookmarks, session-notes and view-roots over their legacy stores), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
 # ]
 class Registry:
     """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""
