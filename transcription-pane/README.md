@@ -1191,7 +1191,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   epoch) or `fromSeq` (a position; `0` is the first row); neither reads the newest ≤100 rows. Schema-1
   pages of whole rows (≤100 events, 8 MiB) with `busy`, `observedAt`, `runningCalls` and `sessionInfo`; the
   current-tool summary is independent of the requested history window. A larger page or session is a
-  visible 413 (`response-limit` / `session-limit`), an oversized row a placeholder at its own position.
+  visible 413 (`response-limit` / `session-limit`), an oversized row a placeholder at its own position
+  that keeps every available identity and boundary fact (uuid, kind, scope, time, model, its calls'
+  identity and ☆, receipt, `textBytes`) and drops only the bodies (`conversation_rows.limit_row`,
+  the one substitution every reader shares).
   The epoch is index-local: after a pane-server restart or cache eviction an old epoch answers 409
   `stale-epoch` and the viewer re-reads the same `ses_…` by position (rows that no longer match reload that
   conversation's tail with a notice); 502 `read-failure` retries with the usual backoff.
@@ -1372,6 +1375,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   with `cursor`, `leafRef` or `targetRef`; past the end an empty page), or `targetRef`+optional cursor (never mixed with session/scope); every event
   carries `seq`, its position in the scope's rows (host) or on the selected path (native), and every assistant
   event the display-only `model` and `effort` recorded for that message (null when not recorded);
+  every event also carries the shared semantic record beside these legacy fields — `rowId` (its own
+  native identity), `semanticKind` (`user | assistant | toolCarrier | receipt | task | meta | system |
+  shell | unknown`) and `prose {availability, hasProse}` — built by the one owner `conversation_rows.py`
+  for all four readers (History forwards a stored native turn id as `aliases`, never an invented id);
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`. Host pages also carry Boolean `rowsUnreadable`:
@@ -1468,6 +1475,10 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
   row whose `originKind` is `queued`, `steer` or `relay` (a queued task notification a `task` row), an OpenCode notice
   the live notice row (`kind: "synthetic"`, `OpenCode · synthetic` text, meta, no ☆), and an OpenCode turn's stored
   end-of-turn marker the row's `turnEnd` (its outcome; retained run metadata, not a filter on message rounds).
+  Every row also carries the shared semantic record built by `conversation_rows.py` — `rowId` (here the
+  archive's own stable address), `semanticKind` and `prose {availability, hasProse}` — and a turn archived
+  with its native id forwards that id as the row's `aliases` (a turn archived before ids has none; no id
+  is ever invented).
 
 Member rows keep the live shapes, so the sidebar's renderers draw them unchanged: a host session through
 `host_row_fields` (`/api/claude/sessions`' row), an unmanaged transcript as a native row, a subagent as a
@@ -1485,7 +1496,12 @@ prunes any of these mark stores by liveness.
 ### Reader and index limits
 
 Read record 16 MiB; combined selected input/output and prose/page bodies 8 MiB;
-pages ≤100 whole events; scan 1 MiB/1000 lines per refresh (one whole bounded
+pages ≤100 whole events; a row over the page bound is substituted by the one shared limit
+row (`conversation_rows.limit_row`) that keeps every available identity and boundary fact — uuid,
+refs, kind, scope, time, model/effort, `isMeta`, `partial`, the row's and each call's ☆ star,
+receipt, `runId`, `turnEnd`, `textBytes` — and removes only the unavailable bodies (text, call
+previews and inputs, thinking text), each leaving its byte count behind;
+scan 1 MiB/1000 lines per refresh (one whole bounded
 record may cross scan bytes); per-file 100,000 records; aggregate 256 MiB
 summary-accounting units across ≤32 resident indexes; 50,000 opaque handles;
 native inventory 4096 summaries with ≤8 newly discovered files/index refreshes per page;
@@ -4513,7 +4529,8 @@ conversation:** the rows above the loaded window (and past it after ⤒ First or
 read as lean pages for live conversations, in a Manager conversation in the background as it opens (so the pill
 counts every unread round), otherwise while the sheet is open (`phoneOutline` in `m.js`: the conversation's
 `/api/claude/events` or `/api/opencode/events` with `lean=1`, by position, a few small requests for a few
-hundred rows; on the server `lean_rows.py` keeps what the rounds read, cuts long text and drops tool
+hundred rows; on the server `lean_rows.py` keeps what the rounds read — including each row's
+`textBytes` and `turnEnd` — cuts long text and drops tool
 bodies). History reads its ordinary `/api/history/events` pages by `fromSeq` through the conversation's end
 (no `lean=1`, no extra index or store). `seen-latest.js` runs the same round code over either outline: those rounds
 are listed with their own read state, and a tap on one reads the window around it. A pane server without lean pages (before its
