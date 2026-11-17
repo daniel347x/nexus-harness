@@ -134,8 +134,61 @@ def _segment(window, at, now):
     return start, start + width, False
 
 
+def _reset_cuts(problem, window, start, end):
+    """Actual dated resets inside a profile, even when no plan cut remains."""
+    if not _dated(window):
+        return []
+    _, reset, _ = _segment(window, start, problem["now"])
+    width = window.get("seconds")
+    cuts = []
+    while reset is not None and start < reset < end:
+        cuts.append(reset)
+        if not _number(width) or width <= 0:
+            break
+        reset += width
+    return cuts
+
+
+# @beacon[
+#   id=oc-allocator-plan@coalesced_periods,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Merges nearby future plan cuts while preserving the first acted endpoint and every cash day; actual resets remain independent native allowance checkpoints.,
+# ]
+def _coalesced_periods(problem):
+    """Remove sub-quarter-hour future cuts, never move an acted or cash edge."""
+    periods = problem["periods"]
+    start, end = periods[0]["start"], periods[-1]["end"]
+    protected = {start, periods[0]["end"], end}
+    for window in problem["windows"]:
+        if window.get("kind") == "cash_day":
+            protected.update(_reset_cuts(problem, window, start, end))
+    cuts = sorted({start, end, *(p["end"] for p in periods), *protected})
+    kept = [start]
+    for cut in cuts[1:]:
+        if cut - kept[-1] >= 900 or kept[-1] in protected and cut in protected:
+            kept.append(cut)
+        elif cut in protected:
+            kept[-1] = cut
+    return [{"start": a, "end": b} for a, b in zip(kept, kept[1:])]
+
+
+def _paced_at(problem, window, at):
+    """Project the adapter's original cumulative array onto an actual endpoint."""
+    previous_at, previous_room = problem["now"], 0.0
+    for period, amount in zip(problem["periods"], window.get("paced_room", [])):
+        end = period["end"]
+        if at <= end:
+            if not _number(amount) or not _number(previous_room):
+                return None
+            fraction = (at - previous_at) / (end - previous_at)
+            return previous_room + fraction * (amount - previous_room)
+        previous_at, previous_room = end, amount
+    return None
+
+
 def _room(problem, window, start, end, period):
-    """Read the adapter's cumulative pace, localized at each allowance reset."""
+    """Read pace at the actual endpoint, localized at each allowance reset."""
     from oc_allocator_price import window_stale
     now = problem["now"]
     begin, reset, initial = _segment(window, start, now)
@@ -149,9 +202,10 @@ def _room(problem, window, start, end, period):
     pace = available / ((reset - begin) / 3600)
     # G1's paced_room is cumulative across resets. Use it when present, without
     # allowing a previous allowance's spend or credit into the fresh one.
-    supplied = window.get("paced_room", [])
-    if initial and period < len(supplied) and _number(supplied[period]):
-        amount = supplied[period]
+    end = min(end, reset)
+    supplied = _paced_at(problem, window, end) if initial else None
+    if supplied is not None:
+        amount = supplied
     else:
         amount = pace * (end - begin) / 3600
     return amount, pace, begin, initial
@@ -239,6 +293,21 @@ def _expiry(problem, route, start):
                 start > problem["now"] or not _number(window.get("used")) or window["used"] < window["limit"]):
             deadlines.append((reset - problem["now"]) / 3600)
     return min(deadlines, default=INF)
+
+
+def _expiry_weight(problem, route, start, end):
+    """Integrate the existing expiry weight on each side of every real reset."""
+    cuts = {start, end}
+    for window in problem["windows"]:
+        if window["id"] in route["prices"] and window.get("kind") != "cash_day":
+            cuts.update(_reset_cuts(problem, window, start, end))
+    result = 0.0
+    cuts = sorted(cuts)
+    for a, b in zip(cuts, cuts[1:]):
+        expiry = _expiry(problem, route, a)
+        if expiry < INF:
+            result += (b - a) / (end - start) / (1 + expiry / 24)
+    return result
 
 
 def _availability(problem, program, route, start, end, period, needed_hours):
@@ -815,9 +884,9 @@ def _reserve_preview(model, i, program, standing):
 
 
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF):
-    """Optimize real proposals with causal Extras and fixed standing previews."""
+    """Optimize real proposals on coalesced periods with standing previews."""
     from oc_allocator_loop import capped_assignments, FillRoom
-    periods = periods or problem["periods"]
+    periods = periods if periods is not None else _coalesced_periods(problem)
     model = _Model(problem, periods, relaxed)
     model.extras = _extras_pairs(problem)
     cfg = problem["language"]["defaults"]
@@ -1055,9 +1124,9 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                             gate = route_gates.setdefault((col, name), {})
                             gate[f] = 1
                     _charge(model, i, t, name, seat, route, {f: group["ratio"]})
-                    expiry = _expiry(problem, route, start)
-                    if expiry < INF:
-                        model.expiry[f] = group["accepted"] / (1 + expiry / 24)
+                    expiry_weight = _expiry_weight(problem, route, start, end)
+                    if expiry_weight:
+                        model.expiry[f] = group["accepted"] * expiry_weight
                 model.row(0, 0, balance, f"route balance|{i}|{t}|{gi}")
             for (col, name), terms in route_gates.items():
                 terms = dict(terms)
@@ -1146,8 +1215,19 @@ def _external_commitments(problem, window):
     return max(0.0, float(window.get("committed_p90") or 0) - combined_p90(pairs, .25))
 
 
+def _overlap_fractions(periods, start, end):
+    return {t: max(0.0, min(end, period["end"]) - max(start, period["start"])) /
+            (period["end"] - period["start"]) for t, period in enumerate(periods)}
+
+
+# @beacon[
+#   id=oc-allocator-plan@window_limits,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Keeps every native reset and rolling breakpoint as a limit even inside merged plan periods; mean buckets and credit restart at the actual reset and p90 protects the acted stretch.,
+# ]
 def _window_limits(model, first_room):
-    """§6.11: current selected-seat limits; old meters add one warning, no row."""
+    """§6.11 at actual resets; stale meters warn without binding."""
     from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS, window_stale
     problem, periods = model.problem, model.periods
     now, cfg = problem["now"], problem["language"]["defaults"]
@@ -1215,46 +1295,43 @@ def _window_limits(model, first_room):
                     else:
                         model.row(-INF, allowance, mean, f"first-use mean|{window['id']}|{at}", resource=True)
         else:
-            previous = None
-            fractions = {}
-            for t, period in enumerate(periods):
-                start, end = period["start"], period["end"]
-                room, pace, segment, initial = _room(problem, window, start, end, t)
-                if segment != previous:
-                    fractions = {}
-                    previous = segment
-                fractions[t] = 1
-                mean, atoms = _sum_spend(model, window, fractions)
-                if not mean:
-                    continue
-                if room is not None:
-                    model.row(-INF, room, mean, f"paced mean|{window['id']}|{t}", resource=True)
-                    if _bucket(window):
-                        for i, program in enumerate(problem["programs"]):
-                            if program.get("preview_only"):
-                                continue
-                            own, _ = _sum_spend(model, window, fractions, i)
-                            if not own:
-                                continue
-                            credit_hours = min(cfg["credit_hours"], max(-cfg["credit_hours"],
-                                               program.get("credit_hours", {}).get(window["id"], 0))) if initial else 0
-                            credit = credit_hours * program["share"] * pace
-                            allowed = max(0.0, program["share"] * room + credit)
-                            model.row(-INF, allowed, own, f"bucket mean|{i}|{window['id']}|{t}",
-                                      bucket=(i, window["id"]), resource=True)
-                _, reset, _ = _segment(window, start, now)
-                reserve = float(window.get("reserve_per_day") or 0) * max(0, (reset or end) - segment) / 86400
-                base = window["used"] if initial else 0
-                flying = float(window.get("in_flight_p90") or 0) if initial else 0
-                external = _external_commitments(problem, window) if initial else 0
-                # §6.11.3 protects only the commitment that cannot be taken
-                # back. Future periods keep their mean paced/native limits.
-                if t == 0:
-                    model.risk(mean, atoms, max(0.0, cfg["hard_cap"] * limit - base - reserve - flying - external),
-                               f"hard p90|{window['id']}|{t}")
-                elif room is None:
-                    model.row(-INF, max(0.0, cfg["hard_cap"] * limit - base - reserve), mean,
-                              f"dated mean limit|{window['id']}|{t}", resource=True)
+            edges = [now, *_reset_cuts(problem, window, now, periods[-1]["end"]), periods[-1]["end"]]
+            for begin, finish in zip(edges, edges[1:]):
+                checkpoints = sorted({finish, *(p["end"] for p in periods if begin < p["end"] < finish)})
+                for at in checkpoints:
+                    fractions = _overlap_fractions(periods, begin, at)
+                    room, pace, segment, initial = _room(problem, window, begin, at, 0)
+                    mean, atoms = _sum_spend(model, window, fractions)
+                    if not mean:
+                        continue
+                    if room is not None:
+                        model.row(-INF, room, mean, f"paced mean|{window['id']}|{at}", resource=True)
+                        if _bucket(window):
+                            for i, program in enumerate(problem["programs"]):
+                                if program.get("preview_only"):
+                                    continue
+                                own, _ = _sum_spend(model, window, fractions, i)
+                                if not own:
+                                    continue
+                                credit_hours = min(cfg["credit_hours"], max(-cfg["credit_hours"],
+                                                   program.get("credit_hours", {}).get(window["id"], 0))) if initial else 0
+                                credit = credit_hours * program["share"] * pace
+                                allowed = max(0.0, program["share"] * room + credit)
+                                model.row(-INF, allowed, own, f"bucket mean|{i}|{window['id']}|{at}",
+                                          bucket=(i, window["id"]), resource=True)
+                    _, reset, _ = _segment(window, begin, now)
+                    reserve = float(window.get("reserve_per_day") or 0) * max(0, (reset or at) - segment) / 86400
+                    base = window["used"] if initial else 0
+                    flying = float(window.get("in_flight_p90") or 0) if initial else 0
+                    external = _external_commitments(problem, window) if initial else 0
+                    # The acted endpoint is never coalesced. An actual reset
+                    # still separates commitments if it falls inside a profile.
+                    if at <= periods[0]["end"]:
+                        model.risk(mean, atoms, max(0.0, cfg["hard_cap"] * limit - base - reserve - flying - external),
+                                   f"hard p90|{window['id']}|{begin}|0")
+                    elif room is None:
+                        model.row(-INF, max(0.0, cfg["hard_cap"] * limit - base - reserve), mean,
+                                  f"dated mean limit|{window['id']}|{at}", resource=True)
         for i, program in enumerate(problem["programs"]):
             if program.get("preview_only"):
                 continue
@@ -1278,21 +1355,53 @@ def _window_limits(model, first_room):
                     model.row(-INF, max(0.0, value), own, f"Dan's program cap|{i}|{window['id']}", resource=True)
 
 
-def _feasible(model, values):
+def _feasible(model, values, *, violations=None):
+    """Check the loaded row scale; optionally retain every rejecting witness."""
     if values is None:
+        if violations is not None:
+            violations.append({"kind": "missing candidate"})
         return False
+    valid = True
+    def reject(witness):
+        nonlocal valid
+        valid = False
+        if violations is not None:
+            violations.append(witness)
     for row in model.rows:
         value = _dot(row.terms, values)
-        tolerance = FEASIBILITY_TOL * _row_scale(row.terms)
-        if value < row.lower - tolerance or value > row.upper + tolerance:
-            return False
+        scale = _row_scale(row.terms)
+        tolerance = FEASIBILITY_TOL * scale
+        if not math.isfinite(value) or value < row.lower - tolerance or value > row.upper + tolerance:
+            reject({"kind": "linear row", "name": row.name,
+                    "lower": row.lower if math.isfinite(row.lower) else None,
+                    "upper": row.upper if math.isfinite(row.upper) else None,
+                    "activity": value, "residual": max(row.lower - value, value - row.upper),
+                    "row_scale": scale, "tolerance": tolerance})
+            if violations is None:
+                return False
     for col, value in enumerate(values):
-        if value < model.lower[col] - FEASIBILITY_TOL or value > model.upper[col] + FEASIBILITY_TOL:
-            return False
+        if not math.isfinite(value) or value < model.lower[col] - FEASIBILITY_TOL or value > model.upper[col] + FEASIBILITY_TOL:
+            reject({"kind": "column bound", "name": model.names[col], "activity": value,
+                    "lower": model.lower[col], "upper": model.upper[col] if math.isfinite(model.upper[col]) else None,
+                    "tolerance": FEASIBILITY_TOL})
+            if violations is None:
+                return False
         if model.integer[col] and abs(value - round(value)) > FEASIBILITY_TOL:
-            return False
-    return all(_risk_value(risk, values)[0] <= risk.upper + _risk_tolerance(risk, values)
-               for risk in model.risks if math.isfinite(risk.upper))
+            reject({"kind": "integrality", "name": model.names[col], "activity": value,
+                    "tolerance": FEASIBILITY_TOL})
+            if violations is None:
+                return False
+    for risk in model.risks:
+        if not math.isfinite(risk.upper):
+            continue
+        value = _risk_value(risk, values)[0]
+        tolerance = _risk_tolerance(risk, values)
+        if not math.isfinite(value) or value > risk.upper + tolerance:
+            reject({"kind": "p90 wall", "name": risk.name, "upper": risk.upper,
+                    "activity": value, "residual": value - risk.upper, "tolerance": tolerance})
+            if violations is None:
+                return False
+    return valid
 
 
 def _risk_tolerance(risk, values, gradient=None):
@@ -1301,16 +1410,37 @@ def _risk_tolerance(risk, values, gradient=None):
     return FEASIBILITY_TOL * _row_scale(gradient)
 
 
-def _polish(model, values):
+# @beacon[
+#   id=oc-allocator-plan@polish,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Preserves legal future feasibility dust and its balancing equalities while normalizing only acted work locally; rejected candidates retain raw and polished row witnesses.,
+# ]
+def _polish(model, values, *, diagnostics=None):
     """Remove native feasibility dust without changing any input limit.
 
-    Integer choices are rounded exactly, deviations are recomputed, and only
-    continuous work/routing can shrink. This is not a new cap or a minimum
-    work size. A phase is proved only if the result remains feasible under all
-    original limits and stays within its relative objective tolerance.
+    Future work and routing already inside the loaded native tolerance stay
+    untouched: clamping one legal bound residual can break an equality that it
+    was balancing. Acted choices are rounded, deviations recomputed, and only
+    period-zero work/routing can shrink. No tolerance or limit is changed.
+    A phase is proved only if every original check and objective lock holds.
     """
-    result = [min(upper, max(lower, value)) for lower, upper, value in
-              zip(model.lower, model.upper, values)]
+    future = {flow["column"] for flow in model.flows if flow["period"] > 0}
+    future.update(col for col, (_, t) in model.route_group.items() if t > 0)
+    result = [value if col in future else min(upper, max(lower, value))
+              for col, (lower, upper, value) in enumerate(zip(model.lower, model.upper, values))]
+    def reject(reason):
+        if diagnostics is not None:
+            raw, polished = [], []
+            _feasible(model, values, violations=raw)
+            _feasible(model, result, violations=polished)
+            changed = sorted((col for col in range(len(result)) if result[col] != values[col]),
+                             key=lambda col: -abs(result[col] - values[col]))
+            diagnostics.update(reason=reason, raw_violations=raw, polished_violations=polished,
+                               changed_column_count=len(changed),
+                               largest_changes=[{"name": model.names[col], "raw": values[col],
+                                                 "polished": result[col]} for col in changed[:32]])
+        return None
     for col, integral in enumerate(model.integer):
         if integral:
             result[col] = float(round(result[col]))
@@ -1334,12 +1464,12 @@ def _polish(model, values):
         if _dot(row.terms, result) <= row.upper + tolerance:
             continue
         if not committed:
-            return None             # Do not repair a future point outside its solved precision.
+            return reject(f"Future resource row outside solved precision: {row.name}")
         fixed = math.fsum(coef * result[col] for col, coef in row.terms.items() if col not in model.route_group)
         flow = math.fsum(coef * result[col] for col, coef in row.terms.items() if col in model.route_group)
         if fixed + flow > row.upper and flow > 0:
             if fixed > row.upper + 1e-9:
-                return None
+                return reject(f"Fixed period zero cost exceeds the resource row: {row.name}")
             shrink(groups, min(1.0, max(0.0, (row.upper - fixed) / flow)))
     for risk in model.risks:
         if not math.isfinite(risk.upper):
@@ -1352,7 +1482,7 @@ def _polish(model, values):
         if _risk_value(risk, result)[0] <= risk.upper + tolerance:
             continue
         if not committed:
-            return None
+            return reject(f"Future p90 wall outside solved precision: {risk.name}")
         def at(factor):
             def dot(terms):
                 return math.fsum(coef * result[col] *
@@ -1364,7 +1494,7 @@ def _polish(model, values):
                 within.append(math.sqrt(.5 * sum(sd * sd for sd in deviations) + .5 * sum(deviations) ** 2))
             return dot(risk.mean) + 1.28 * math.sqrt(.75 * sum(sd * sd for sd in within) + .25 * sum(within) ** 2)
         if not groups or at(0) > risk.upper + 1e-9:
-            return None
+            return reject(f"Fixed period zero cost exceeds the p90 wall: {risk.name}")
         low, high = 0.0, 1.0
         for _ in range(48):
             middle = (low + high) / 2
@@ -1373,7 +1503,7 @@ def _polish(model, values):
             else:
                 high = middle
         shrink(groups, low)
-    return result if _feasible(model, result) else None
+    return result if _feasible(model, result) else reject("The polished candidate failed the independent check")
 
 
 class _Run:
@@ -1412,7 +1542,8 @@ class _Run:
                 if value > risk.upper + _risk_tolerance(risk, values, gradient):
                     violated.append((risk, value, gradient))
             if not violated:
-                polished = _polish(self.model, values)
+                check = {}
+                polished = _polish(self.model, values, diagnostics=check)
                 if polished is not None:
                     self.values = polished
                 margin = 1e-6 * max(1.0, abs(_dot(objective, values)))
@@ -1453,6 +1584,10 @@ class _Run:
                             "proved": proved, "status": "proved" if proved else "best_found",
                             "required": required, "termination": termination, "native_termination": native_termination,
                             "protection_tolerance": margin})
+        if termination == "Independent feasibility check failed":
+            self.phases[-1]["feasibility_check"] = {
+                **check, "raw_objective": _dot(objective, values),
+                "polished_objective": _dot(objective, polished) if polished is not None else None}
         self.seconds[name] = time.perf_counter() - started
         if self.values is not None and protect and objective:
             self.model.row(value - margin, INF, dict(objective), f"criterion floor|{name}")

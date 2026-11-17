@@ -121,24 +121,40 @@ def solved(p, *, seconds=10, **options):
 
 
 def kernel_check(p, answer):
-    """The shared independent kernel, with every other program's fleet spend."""
+    """Check the shared kernel and actual Extras spend, never erase old debt."""
     profiles = answer["solver"]["profiles"]
     by_key = {row["key"]: row for row in answer["programs"]}
     eligible_extras = plan._extras_pairs(p)
+    evidence = {"programs": {}, "windows": {}}
     for index, program_row in enumerate(p["programs"]):
         if program_row.get("preview_only"):
             continue  # A greedy illustration is not one of the solver's proposed plans.
         row = by_key[program_row["key"]]
         context_program = copy.deepcopy(program_row)
         context_program["extras"] = {}
+        grants = evidence["programs"][program_row["key"]] = {}
         for window_row in p["windows"]:
             own = profiles[program_row["key"]].get(window_row["id"], [])
-            room = window_row["paced_room"][0]
-            if room is not None:
+            room, pace, _, _ = plan._room(p, window_row, p["now"], p["periods"][0]["end"], 0)
+            if room is not None and plan._bucket(window_row):
                 spend = sum(item["mean"] for item in own)
                 share_room = context_program["share"] * room
-                context_program["extras"][window_row["id"]] = (
-                    max(0, spend - share_room) if (index, window_row["id"]) in eligible_extras else 0)
+                depth = p["language"]["defaults"]["credit_hours"]
+                credit = min(depth, max(-depth, context_program.get("credit_hours", {}).get(window_row["id"], 0)))
+                allowance = share_room + credit * context_program["share"] * pace
+                eligible = (index, window_row["id"]) in eligible_extras and spend > 0
+                debt = max(0, -allowance) if eligible else 0
+                extra = max(0, spend - max(0, allowance)) if eligible else 0
+                grant = context_program["extras"][window_row["id"]] = debt + extra
+                grants[window_row["id"]] = {
+                    "account": window_row["account"], "ordinary_allowance": allowance,
+                    "original_credit_hours": program_row.get("credit_hours", {}).get(window_row["id"], 0),
+                    "debt_neutralization": debt, "actual_extras_spend": extra, "context_grant": grant}
+                pool = evidence["windows"].setdefault(window_row["id"], {
+                    "account": window_row["account"], "room": room,
+                    "in_share_spend": 0, "actual_extras_spend": 0})
+                pool["in_share_spend"] += min(spend, max(0, allowance))
+                pool["actual_extras_spend"] += extra
         windows = copy.deepcopy(p["windows"])
         for w in windows:
             # G1's committed_p90 already describes the allocation being
@@ -158,6 +174,10 @@ def kernel_check(p, answer):
         selected = {key: row[key] for key in ("lines", "audit_level", "final_audit", "seats", "role_seats", "logins")}
         check = price.fits_now({**selected, "program": program_row["key"]}, context, profiles[program_row["key"]])
         assert check["fits"], (program_row["key"], check, row, profiles)
+    for wid, pool in evidence["windows"].items():
+        pool["room_after_in_share"] = max(0, pool["room"] - pool["in_share_spend"])
+        assert pool["actual_extras_spend"] <= pool["room_after_in_share"] + 1e-9, (wid, pool)
+    return evidence
 
 
 @pytest.mark.parametrize("program_class", ["ordinary", "critical"])
@@ -888,19 +908,30 @@ def test_overlapping_dollar_limits_are_not_two_purchases():
 
 
 @solver
-def test_real_shape_pruned_and_unpruned_required_optima_match():
+def test_real_shape_pruned_and_unpruned_required_optima_match(record_property):
     pr = json.loads((FIXTURES / "real-look-2026-11-16.problem.json").read_text())
     answers = [plan.solve(pr, time_limit=300, prune_seats=enabled) for enabled in (False, True)]
-    for answer in answers:
+    for enabled, answer in zip((False, True), answers):
         assert answer.get("schema") == "seat-allocation/2", answer
-        assert answer["solver"]["required_criteria_proved"]
-        kernel_check(pr, answer)
-    values = [{(row["stage"], row["name"]): row["optimum"] for row in answer["solver"]["criteria"] if row["required"]}
+        assert answer["solver"]["required_criteria_accepted"]
+        assert answer["solver"]["stage_proofs"]["plan"]["required_proved"]
+        extras_evidence = kernel_check(pr, answer)
+        record_property("pruned" if enabled else "unpruned", plan._json({
+            "baseline": ("Exact R2 pruning" if enabled else
+                         "R2 disabled; pre-R2 exact-equivalent free choices retained"),
+            "answer_sha256": loop.digest(answer), "shape": answer["solver"]["shape"],
+            "criteria": answer["solver"]["criteria"], "stage_proofs": answer["solver"]["stage_proofs"],
+            "timings": answer.timings, "extras_evidence": extras_evidence}))
+    # RACIUD permits a one percent whole-line incumbent. Exact R2 equivalence
+    # is compared on the proved LP optima, not on two best-found MIP points.
+    values = [{row["name"]: row["optimum"] for row in answer["solver"]["criteria"]
+               if row["required"] and row["stage"] == "plan"}
               for answer in answers]
     assert values[0].keys() == values[1].keys()
     for key in values[0]:
         assert values[0][key] == pytest.approx(values[1][key], rel=1e-6, abs=1e-6), key
     assert answers[1]["solver"]["shape"]["plan"]["columns"] < answers[0]["solver"]["shape"]["plan"]["columns"]
+    assert answers[1]["solver"]["shape"]["plan"]["periods"] < len(pr["periods"])
 
 
 def test_strict_neighbor_needs_a_complete_variant(monkeypatch):
@@ -1298,3 +1329,141 @@ def test_ruling5_all_dry_run_keeps_the_shared_solver_simulation():
     assert actual["lines"] == 1
     assert answer["headline"].startswith("2 running")
     assert "standing_profiles" not in answer["solver"]
+
+
+def test_close_future_cuts_merge_without_moving_the_acted_or_cash_endpoints():
+    pr = problem(windows=[
+        window("chatgpt:personal", reset=12 + 5 / 60),
+        window("claude:personal", reset=12 + 10 / 60),
+        window("openrouter:main", reset=24 + 5 / 60, kind="cash_day", seconds=86400, unit="usd")],
+        horizon=72)
+    before = copy.deepcopy(pr)
+    periods = plan._coalesced_periods(pr)
+    cuts = {p["end"] for p in periods}
+    assert periods[0] == pr["periods"][0]
+    assert NOW + 12 * 3600 in cuts
+    assert NOW + (12 + 5 / 60) * 3600 not in cuts
+    assert NOW + (12 + 10 / 60) * 3600 not in cuts
+    for hour in (24 + 5 / 60, 48 + 5 / 60):
+        assert NOW + hour * 3600 in cuts
+    assert NOW + 24 * 3600 not in cuts  # Keep the nearby cash edge, not the grid edge.
+    assert periods[-1]["end"] == pr["periods"][-1]["end"]
+    assert pr == before
+
+
+def test_room_reads_the_actual_endpoint_not_a_coalesced_array_index():
+    pr = problem(windows=[window("chatgpt:personal", reset=12 + 5 / 60)], horizon=18)
+    w = pr["windows"][0]
+    # At this endpoint the native adapter's second entry applies, even though
+    # the caller's plan index no longer indexes that original array.
+    amount, _, _, _ = plan._room(pr, w, NOW, NOW + 12 * 3600, 0)
+    assert amount == pytest.approx(w["paced_room"][1])
+    assert amount > w["paced_room"][0]
+
+
+def test_a_hidden_reset_keeps_native_limits_and_discards_old_credit():
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    p["share"] = .5
+    w = window("chatgpt:personal", reset=12 + 5 / 60, used=90)
+    p["credit_hours"][w["id"]] = 24
+    pr = problem([p], [w], horizon=18)
+    periods = [{"start": NOW + h * 3600, "end": NOW + (h + 6) * 3600} for h in (0, 6, 12)]
+    model = plan._Model(pr, periods, True)
+    columns = []
+    for t in range(3):
+        col = model.var(18, f"test work|{t}")
+        columns.append(col)
+        model.spend[0, w["id"], t] = {col: 1}
+    plan._window_limits(model, None)
+    reset = w["resets_at"]
+    initial = next(row for row in model.rows if row.name == f"bucket mean|0|{w['id']}|{reset}")
+    fresh = next(row for row in model.rows if row.name == f"bucket mean|0|{w['id']}|{periods[-1]['end']}")
+    assert initial.terms[columns[2]] == pytest.approx(1 / 72)
+    assert fresh.terms == {columns[2]: pytest.approx(71 / 72)}
+    expected = .5 * .95 * w["limit"] * (periods[-1]["end"] - reset) / w["seconds"]
+    assert fresh.upper == pytest.approx(expected)  # No old credit, used amount or spend.
+    assert initial.upper > .5 * (.95 * w["limit"] - w["used"])  # Credit exists only before reset.
+    assert any(row.name == f"paced mean|{w['id']}|{reset}" for row in model.rows)
+    values = [0.0] * len(model.lower)
+    values[columns[2]] = expected / (71 / 72) + .01
+    assert plan._dot(fresh.terms, values) > fresh.upper
+
+
+def test_expiry_in_a_merged_period_uses_each_reset_sides_overlap():
+    pr = problem(windows=[window("chatgpt:personal", reset=12 + 5 / 60)], horizon=18)
+    w = pr["windows"][0]
+    route = {"account": w["account"], "prices": {w["id"]: (1, 1)}}
+    start, end = NOW + 12 * 3600, NOW + 18 * 3600
+    reset = w["resets_at"]
+    before = 1 / (1 + (reset - NOW) / 86400)
+    after = 1 / (1 + (reset + w["seconds"] - NOW) / 86400)
+    expected = before / 72 + after * 71 / 72
+    assert plan._expiry_weight(pr, route, start, end) == pytest.approx(expected)
+    assert expected != pytest.approx((before + after) / 2)
+
+
+def test_independent_check_records_raw_and_polished_residuals():
+    model = plan._Model({}, [], True)
+    small = [model.var(5e-8, f"short period work|{i}") for i in range(3)]
+    route = model.var(1, "route balance amount")
+    model.row(0, 0, {**{col: 1 for col in small}, route: -1}, "short period route balance")
+    raw = [1.25e-7] * 3 + [3.75e-7]
+    # Every raw bound is inside the loaded absolute tolerance. Clamping three
+    # tiny-period columns independently can accumulate into a rejecting row.
+    assert plan._feasible(model, raw)
+    diagnostics = {}
+    assert plan._polish(model, raw, diagnostics=diagnostics) is None
+    assert diagnostics["raw_violations"] == []
+    witness = diagnostics["polished_violations"][0]
+    assert witness["name"] == "short period route balance"
+    assert witness["activity"] == pytest.approx(-2.25e-7)
+    assert witness["residual"] == pytest.approx(2.25e-7)
+    assert witness["tolerance"] == plan.FEASIBILITY_TOL
+    assert diagnostics["changed_column_count"] == 3
+
+
+def test_legal_future_bound_dust_keeps_its_balancing_equality():
+    model = plan._Model({}, [], True)
+    x, y, route = [model.var(1, name) for name in ("future work x", "future work y", "future route")]
+    model.flows = [{"column": x, "period": 1}, {"column": y, "period": 1}]
+    model.route_group[route] = (0, 1)
+    model.row(0, 0, {x: 1, y: 1, route: -1}, "future route balance")
+    raw = [-9.280210311177135e-8, 1.6748905181884766e-7, 0.0]
+    assert plan._feasible(model, raw)
+    polished = plan._polish(model, raw)
+    assert polished == raw
+    assert plan._feasible(model, polished)
+    # A future point outside the solver's precision is still rejected.
+    raw[x] = -2 * plan.FEASIBILITY_TOL
+    assert plan._polish(model, raw) is None
+
+
+@solver
+def test_extras_kernel_grant_separates_old_debt_from_actual_pool_spend():
+    p = program(work=None, choices=[seat(SOL, "chatgpt")])
+    w = window("chatgpt:personal", reset=6, limit=18 / .95)
+    p.update(state="running", hard=False, share=1 / 3)
+    p["credit_hours"][w["id"]] = -12
+    p["current"].update(lines=3, seats={"implementers": [{"seat": SOL, "agent": SOL, "lines": 3}]},
+                        logins={"chatgpt": "personal"})
+    pr = problem([p], [w], horizon=6)
+    pr["programs"][0]["prices"][f"{SOL}|implementers"][w["id"]].update(mean=1, p90=1)
+    original_credit = copy.deepcopy(pr["programs"][0]["credit_hours"])
+    answer = solved(pr)
+    evidence = kernel_check(pr, answer)
+    grant = evidence["programs"][p["key"]][w["id"]]
+    pool = evidence["windows"][w["id"]]
+    assert grant["debt_neutralization"] == pytest.approx(6)
+    assert grant["actual_extras_spend"] == pytest.approx(18, rel=3e-6)
+    assert grant["context_grant"] == pytest.approx(24, rel=3e-6)
+    assert pool["actual_extras_spend"] <= pool["room_after_in_share"] + 1e-9
+    assert pr["programs"][0]["credit_hours"] == original_credit
+
+
+@solver
+def test_real_look_certifies_after_short_future_periods_are_merged():
+    pr = json.loads((FIXTURES / "real-look-2026-11-16.problem.json").read_text())
+    answer = solved(pr, seconds=60)
+    assert answer["solver"]["stage_proofs"]["plan"]["required_proved"]
+    assert answer["solver"]["shape"]["plan"]["periods"] == 26
+    assert answer["solver"]["forecasts"][pr["programs"][0]["key"]][0]["end"] == pr["periods"][0]["end"]

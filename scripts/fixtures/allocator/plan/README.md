@@ -7,6 +7,12 @@ backlogs. It is evidence of the producer's real shape, not a new default ladder.
 Its older display-name model windows and older Kimi key are intentionally
 preserved. The solver must not repair them by guessing aliases.
 
+The plan merges future non-cash cuts less than fifteen minutes apart while
+keeping the first acted endpoint and every cash-day cut. This fixture therefore
+has twenty-six decision periods, but every actual reset remains a native limit;
+spend and credit are split at the real reset, not at the merged plan boundary.
+The recorded problem and its digest are unchanged.
+
 SHA-256: `11b9fa2e2dc31925b35f9eabe37e29b8a3e29e521e8eb77cde1a9385ede3a85d`.
 
 The small mathematical fixtures and the seeded timing fleet are constructed in
