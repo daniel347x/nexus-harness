@@ -136,6 +136,12 @@ class SessionPins:
             return '0'
         return f'{stat.st_mtime_ns}-{stat.st_size}'
 
+    # @beacon[
+    #   id=opc-history@SessionPins.apply_batch,
+    #   slice_labels=opc-history,opc-marks,
+    #   kind=ast,
+    #   comment=The marks layer's one promised batch over the star store's existing thread lock and WSL flock: one strict fresh read, each per-key change (from _set_change/_mark_change) applied in order to the same in-batch document, one publication, and the reply — per-key prior and result entries, the active entries and the change witness — captured while the locks still hold. A failed publication answers published=False with the priors: never a partial commit, never a false failure.,
+    # ]
     def apply_batch(self, changes):
         """One promised batch (the marks layer's set): both locks and one strict fresh read, each
         per-key change applied in order to that same in-batch document, one publication when any
@@ -171,6 +177,15 @@ class SessionPins:
     def all(self):
         with self.lock:
             return {key: dict(value) for key, value in self._read().items()}
+
+    def retained(self, keys):
+        """Whole retained entries of these keys that are not active: the evidence a card Clear's
+        lost reply reconciles against (an earlier clear or unstar made them inactive). A display
+        read; the no-retention stores answer nothing."""
+        with self.lock:
+            pins = self._read()
+            return {key: dict(self._retained[key]) for key in keys
+                    if key not in pins and key in self._retained}
 
     def standing(self):
         """Freshly stat/read the ★ store: R4 trusts only a parsed document with lineage."""

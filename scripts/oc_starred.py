@@ -116,7 +116,7 @@ def parser():
     mark.add_argument('--keep', nargs='+', metavar='CORE', help='mark existing stars Keep')
     mark.add_argument('--unkeep', nargs='+', metavar='CORE', help='remove the Keep mark')
     p.add_argument('--sync', action='store_true', help='heal every favorite from Workflowy in one bounded throwaway process')
-    p.add_argument('--json', action='store_true', help='emit the popup’s API envelope, with cleared timestamps when clearing')
+    p.add_argument('--json', action='store_true', help='emit the popup’s API envelope, with the full cleared entries when clearing')
     return p
 
 
@@ -124,7 +124,7 @@ def parser():
 #   id=oc-starred@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The agent twin of Cards: pane first or active local stars in timestamp/key order with cards/seals and boom liveness through the one group rule; Keep/unkeep/Clear use SessionPins directly, whose program Clear retains exact metadata for restar. No confirmation; bounded throwaway sync heals active favorites without stale overwrite.,
+#   comment=The agent twin of Cards: pane first or active local stars in timestamp/key order with cards/seals and boom liveness through the one group rule; Keep/unkeep/Clear use SessionPins directly, whose program Clear retains exact metadata for restar. No confirmation; bounded throwaway sync heals active favorites without stale overwrite. --json Clear reports each removed star's whole entry (mark, notes and every other field), the exact Undo evidence, beside the unchanged view.,
 # ]
 async def run(args):
     pins = SessionPins()
@@ -141,7 +141,7 @@ async def run(args):
         cores = ([core_of(core) for core in args.clear] if args.clear else
                  [row['core'] for g in data['groups'] if g['key'] == 'forgettable' for row in g['programs']])
         removed = pins.remove_many(['program:' + core for core in cores])
-        cleared = [{'core': key.split(':', 1)[1], 'pinned_at': value['pinned_at']} for key, value in removed.items()]
+        cleared = [{'core': key.split(':', 1)[1], **entry} for key, entry in removed.items()]
         # The returned view is the same snapshot less the actual cleared stars.
         gone = {row['core'] for row in cleared}
         for g in data['groups']:
