@@ -5,13 +5,16 @@
  * it closes, so nothing is ever left hidden over the page, and no list redraw (the Programs tree, the ★ list's
  * paintList) can reach the text. The phone's Programs frame opens it here, in /m, through its parent.
  *
- * Unsaved text stays on this device (localStorage, one entry per note key) until Save or Cancel: Escape, a reload or a
- * closed page keeps it, and the next open offers it back, including that draft's own base. Save calls the caller's
- * save(text, capture) with the base this buffer began from and one operation id (the same id, retry true, when a reply
- * never arrived); afterSave runs only for that operation's acknowledgement. That acknowledgement does not close a
- * reopened editor or delete its draft once the editor holds later words. A failure or a lost reply keeps the window
- * open with the text and says why, without inventing an unsaved result. Delete note asks once, then saves empty text
- * through that same path; it is offered only for a saved note.
+ * Unsaved text, full originals and parked results use the shared C8 edit-record owner, in this origin's existing note
+ * prefix: each version is written once under its own key, never one mutable slot per note. Save, Cancel and a
+ * background acknowledgement settle only the exact version they captured. Escape, a reload or a closed page keeps the
+ * words, and the next open offers them back with that draft's own base, without consuming another editor's copy. Save
+ * calls the caller's save(text, capture) with the base this buffer began from and one operation id (the same id, retry
+ * true, when a reply never arrived); afterSave runs only for that operation's acknowledgement. That acknowledgement
+ * does not close a reopened editor or settle its later words. A failed local write keeps the complete record in memory
+ * and quietly says not kept locally, without blocking Save. A failure or a lost reply keeps the window open with the
+ * text and says why, without inventing an unsaved result. Delete note asks once, then saves empty text through that
+ * same path; it is offered only for a saved note.
  * Refine cleans the note (the selection, or the whole note; After --- the part after the last --- line) with this
  * browser's Refine settings and prompts (opcRefineCore) and, as read-only context, for a starred item's note (open's
  * context.item) the item and its own conversation, for a session's note (context.session) that session's whole
@@ -76,9 +79,14 @@
   function el(tag, cls, content) { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
   function setting(key, fallback = null) { try { const v = store()?.getItem(key); return v === null || v === undefined ? fallback : v; } catch (_) { return fallback; } }
+  let recordOwner = null;
+  const receipts = new Set(); // Existing save jobs' captured versions, not another persisted receipt store.
+  function edits() {
+    return recordOwner ||= globalThis.opcEditRecords.create({ prefix: DRAFTS, storage: store,
+      referenced: entry => [...receipts].some(receipt => receipt.witness?.key === entry.witness.key) });
+  }
   function readDraft(key) {
-    if (!key) return null;
-    try { const d = JSON.parse(store()?.getItem(DRAFTS + key) || 'null'); return d && typeof d.text === 'string' ? d : null; } catch (_) { return null; }
+    return key ? edits().read({ targetKind: 'note', key }) : [];
   }
   function newOperationId() {
     try { if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID(); } catch (_) { /* no UUID here */ }
@@ -86,16 +94,15 @@
   }
   // One submitted text whose reply never arrived, per note key. A resend of that text reuses the id and sets retry.
   const unsettled = new Map();
-  // One note's unsaved text on this device, over the base this buffer began from (a restored draft's own base, never a
-  // freshly fetched note). True once it reads back, so a Refine & Save closes its window only with the text safe here.
-  function keepText(key, text, base, editId) {
-    if (!key) return false;
-    if (typeof base === 'string' && text === base) { clearDraft(key); return true; }
-    const entry = JSON.stringify({ text, base: typeof base === 'string' ? base : null, at: Date.now(), ...(editId ? { editId } : {}) });
-    try { store()?.setItem(DRAFTS + key, entry); } catch (_) { /* storage full or refused: the window still holds the text */ }
-    try { return store()?.getItem(DRAFTS + key) === entry; } catch (_) { return false; }
+  // One complete tuple per opportunity. The record owner keeps failed writes in memory; the DOM is not a second store.
+  // The edit's identity is that record's id. A verified write is what lets RA&S close into the background.
+  function keepText(open, patch = {}) {
+    const result = edits().transition(open.edit.record.id, { text: open.box.value, ...patch });
+    open.edit = result;
+    if (open.local) open.local.textContent = result.outcome === 'memoryOnly' ? 'not kept locally' : '';
+    return result;
   }
-  function writeDraft(open) { if (open.key) keepText(open.key, open.box.value, open.base, open.editId); }
+  function writeDraft(open) { return keepText(open); }
   function replyReceived(error) {
     if (!error) return true;
     if (error.received === false || error.status === 0) return false;
@@ -106,6 +113,7 @@
   // The captured edit this Save submits. Same text after an unacknowledged attempt keeps its id and retry; any other
   // Save, including a further edit, allocates a fresh id. A reopened uncertain edit carries that id even when the
   // page allocated no new unsettled row. baseOverride is only for a caller that already knows the buffer's own base.
+  // A version choice passes no base, so the missing-base save keeps the prior current.
   function submission(open, text, baseOverride) {
     const submitted = String(text ?? ''), key = open.key;
     const prior = key ? unsettled.get(key) : null;
@@ -136,15 +144,125 @@
       throw error;
     }
   }
-  function draftStillOwned(key, editId) {
-    const draft = readDraft(key);
-    if (!draft || !draft.editId || !editId) return true;
-    return draft.editId === editId;
+  // Save/Cancel and an acknowledgement settle the captured version, not whichever edit now occupies this note or window.
+  // An original or parked result remains protected, with settled current words, rather than being discarded to make a
+  // count look small. A same-document replacement still sharing this exact revision gets its own record first, so the
+  // acknowledgement cannot delete the live edit that replacement is about to type into.
+  // @beacon[
+  //   id=opc-pane@settleNoteEdit,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save, Cancel, Delete and Send, and that operation's acknowledgement, end that edit's take-over set through the owner, including a lingering equal-text copy whose recovered words are the note this buffer stands on. A resolved equal-text copy is finished before the acknowledgement closes the window, so that unstored record still reaches the finish; an untyped Save and Delete included. A typed copy is finished after close, as before. A resolved copy of those saved words is not reported as not kept locally, including when the captured source is already gone. When the recovered words are not that note, the finish still waits for a durable tuple with the recovered base, and leaves protected words in Recovery rather than as the next automatic draft; failure keeps the set and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so the reopened window stays usable. If that replacement still holds the saved words, the new record's base is those words, so the next Save posts them and they are not left as an unsaved draft; the acknowledgement does not close that window or change its box, words or focus. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
+  // ]
+  function settleEdit(open, captured = open.edit, settled = open.noteText) {
+    // Explicit Save/Cancel and that operation's acknowledgement only. Opening, Escape and close do not call this.
+    const finished = edits().restore(captured.record.id, { settleCopied: true });
+    const copiedUnverified = finished?.outcome === 'memoryOnly';
+    const noteUnverified = () => {
+      if (!copiedUnverified) return;
+      open.recoveryUnverified = true;
+      if (open.local) open.local.textContent = 'not kept locally';
+    };
+    const latest = edits().read(captured.record.id);
+    if (latest?.record.rev !== captured.record.rev) {
+      const cleared = edits().clear(captured.record.id, captured.witness);
+      noteUnverified();
+      return cleared;
+    }
+    const replacement = current && current !== open && current.edit?.record?.id === captured.record.id &&
+      current.edit.record.rev === captured.record.rev ? current : null;
+    if (replacement) {
+      const held = replacement.edit.record;
+      const text = replacement.box ? replacement.box.value : held.text;
+      const savedThese = typeof settled === 'string' && text === settled;
+      replacement.edit = edits().begin({
+        targetKind: held.targetKind, key: held.key, base: savedThese ? settled : held.base,
+        text, original: held.original, parked: held.parked,
+      });
+      replacement.editId = replacement.edit.record.id;
+      replacement.saved = replacement.edit.record.base;
+      replacement.base = replacement.edit.record.base;
+      if (savedThese) {
+        replacement.noteText = settled;
+        if (replacement.args) replacement.args.base = replacement.base;
+      }
+      if (replacement.local) replacement.local.textContent = replacement.edit.outcome === 'memoryOnly' ? 'not kept locally' : '';
+    }
+    let settledOk;
+    if (captured.record.original !== null || captured.record.parked != null) {
+      open.edit = edits().transition(captured.record.id, { text: settled, base: settled });
+      if (open.local) open.local.textContent = open.edit.outcome === 'memoryOnly' ? 'not kept locally' : '';
+      settledOk = open.edit.outcome !== 'memoryOnly';
+    } else if (!captured.witness) {
+      // An intentional discard/successful server save may forget unsent memory, never its originals.
+      open.edit = edits().transition(captured.record.id, { text: settled, base: settled });
+      settledOk = edits().clear(captured.record.id, open.edit.witness);
+    } else {
+      const cleared = edits().clear(captured.record.id, captured.witness);
+      if (cleared) open.edit = edits().read(captured.record.id);
+      settledOk = cleared;
+    }
+    if (replacement?.recovery?.open) paintRecovery(replacement);
+    noteUnverified();
+    return settledOk;
   }
-  // A storage without removeItem still forgets: an empty entry reads as no unsaved text.
-  function clearDraft(key) {
-    if (!key) return;
-    try { store().removeItem(DRAFTS + key); } catch (_) { try { store()?.setItem(DRAFTS + key, 'null'); } catch (__) { /* nothing kept */ } }
+  // The existing recovered-text surface, expanded on demand rather than an opening gate. Each version exposes its
+  // exact words and alternatives; automatic opening copies, while an explicit Restore may consume its exact source.
+  // @beacon[
+  //   id=opc-pane@noteEditorRecovery,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=The shared note editor's on-demand recovery surface: all prefix-discovered versions and full original/parked words with explicit durable-copy-first Restore retaining the recovered base. No chooser gate or record cap; storage failures keep the complete memory tuple and stay visible. A restored edit keeps that record's id and base for the next Save.,
+  // ]
+  function paintRecovery(open) {
+    const entries = readDraft(open.key), surface = open.recovery;
+    surface.hidden = !entries.length;
+    open.recoverySummary.textContent = 'Recovery · ' + entries.length + ' version' + (entries.length === 1 ? '' : 's');
+    if (!surface.open) return;
+    open.recoveryList.replaceChildren();
+    for (const entry of entries) {
+      const record = entry.record, section = el('details'), heading = el('summary', '', clock(record.at) + (entry.outcome === 'memoryOnly' ? ' · not kept locally' : ' · on this device'));
+      section.dataset.editRecordId = record.id; section.dataset.editOwner = record.owner;
+      const preview = (label, text, action) => {
+        const details = el('details'), button = el('button', 'opc-note-button', label === 'Current words' ? 'Restore this edit' : 'Use ' + label.toLowerCase());
+        button.type = 'button'; button.addEventListener('pointerdown', event => event.preventDefault());
+        button.disabled = !!open.run || !!open.writing || !!open.picker || open.saving;
+        button.addEventListener('click', () => {
+          writeDraft(open);
+          const restored = edits().restore(entry, { consume: true, displaced: open.edit });
+          open.edit = restored; open.saved = restored.record.base; open.base = restored.record.base; open.editId = restored.record.id;
+          if (action) open.edit = edits().transition(restored.record.id, { text, original: restored.record.text });
+          open.box.value = open.edit.record.text;
+          open.local.textContent = open.edit.outcome === 'memoryOnly' ? 'not kept locally' : '';
+          open.undoState = open.edit.record.original !== null ? { redo: false, what: 'recovery' } : null;
+          open.selection = null; count(open); paintButtons(open); paintRecovery(open);
+          say(open, 'Recovered words restored with their own base; nothing is saved until Save.');
+          try { open.box.focus({ preventScroll: true }); open.box.setSelectionRange(text.length, text.length); } catch (_) { /* not focusable */ }
+        });
+        const full = el('pre', '', text); full.style.whiteSpace = 'pre-wrap'; full.style.overflowWrap = 'anywhere';
+        details.append(el('summary', '', label), full, button); return details;
+      };
+      section.append(heading, preview('Current words', record.text, false));
+      if (record.original !== null) section.append(preview('Original', record.original, true));
+      if (record.parked != null) section.append(preview('Parked result', record.parked, true));
+      open.recoveryList.append(section);
+    }
+  }
+  // Both transform callers publish through the same tuple transition. A result based on earlier words parks beside
+  // later input instead of replacing it; original and parked survive even a total persistence failure in this page.
+  // @beacon[
+  //   id=opc-pane@applyNoteResult,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=The existing note Refine and accepted writer results share one atomic edit transition: current plus full pre-transform original or a complete result parked beside later input. Durable Undo and the recovery surface use that same tuple; the textarea is only its active presentation.,
+  // ]
+  function applyResult(open, before, next, what) {
+    const parked = open.box.value !== before;
+    keepText(open, { original: before, ...(parked ? { parked: next } : { text: next }) });
+    open.box.value = open.edit.record.text;
+    open.undoState = { redo: false, what: parked ? 'parked' : what };
+    count(open); paintRecovery(open);
+    return !parked;
   }
   function clock(ms) { return new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
   // A note over the page, outside any window (a background Refine & Save that stopped, a note still on its way): at the
@@ -486,7 +604,7 @@
     open.ras.disabled = open.saving || writing || (running && !chained);
     if (busy) open.menu(false);
     open.undo.hidden = !open.undoState || running || writing;
-    open.undo.textContent = open.undoState?.redo ? 'Redo' : 'Undo';
+    open.undo.textContent = open.undoState?.what === 'parked' ? 'Use result' : open.undoState?.redo ? 'Redo' : 'Undo';
     open.saveButton.disabled = busy; open.deleteButton.disabled = busy; open.box.readOnly = busy;
     if (open.write) {
       for (const [button, mode] of [[open.write, 'short'], [open.writeFull, 'full']]) {
@@ -510,6 +628,7 @@
     if (!passage.original.trim()) return { refused: 'Nothing to Refine yet.' };
     if (!passage.transcription.trim()) return { refused: passage.sinceBreak ? 'Nothing after the last ---; your note is unchanged.' : 'The selection is empty; your note is unchanged.' };
     const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
+    keepText(open, { original: passage.original });
     return { core, settings, thinking, passage, what: passage.sinceBreak ? 'the part after the last ---' : passage.usingSelection ? 'the selection' : 'the whole note' };
   }
   const cancelled = () => Object.assign(new Error('Refine canceled.'), { userCanceled: true });
@@ -672,14 +791,16 @@
   //   id=opc-pane@noteEditorWriteAndSave,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. With the note's text safe on this device over that buffer's own base and edit id (keepText, as RA&S checks; a fetched note never stands in for the base) it hands inBackground a job whose text is Claude's (job.produce: writtenNote, the same context, request and sealed call as ✍️, every block kept, --- between them), so the window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. The text in the box goes as ✍️ reads it (hint, instruction, his own words) and blank means everything. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
+  //   comment=✍️ Full (or Short), then Save, in RA&S's menu wherever the note has a subject (an item, a session, a View note): the one-tap twin of ✍️, as RA&B → Send is the reply's. A verified edit tuple (keepText through the shared owner, that buffer's own base and record id, never a fetched note) captures the full pre-writer original, then hands inBackground a job whose text is Claude's (job.produce: writtenNote). The window closes at once and the blocks are saved as the note in the background, with RA&S's own row status, screen hold, failure note and Open. Only that operation's acknowledgement settles the captured version. No key, or a device that would not keep the text: ✍️ itself runs in the window. The plain ✍️ path is unchanged.,
   // ]
   function writeAndSave(open, mode = 'full') {
     if (open.run || open.saving || open.writing || open.picker || !open.context) return Promise.resolve('refused');
     mode = mode === 'short' ? 'short' : 'full';
     const existing = open.box.value;
-    // The text is on this device over the base this buffer began from, with its edit id, before the window goes.
-    if (open.key && keepText(open.key, existing, open.base, open.editId)) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
+    if (!open.key) return writeNote(open, mode);
+    // The full pre-writer original is durable on this device, over the base this buffer began from, before the window goes.
+    const kept = keepText(open, { original: existing });
+    if (kept && kept.outcome !== 'memoryOnly' && kept.witness) return inBackground(open, { produce: signal => writtenNote(open, mode, existing, signal), passage: { original: existing } });
     return writeNote(open, mode);
   }
 
@@ -687,13 +808,14 @@
   //   id=opc-pane@noteEditorWriteNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item, context.session or a View note's context.view; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes, the topic and the one fact that places it) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude and the other waiting (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*, plus NOTE_WRITER_SHORT_* in short mode: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) for the subject's kind (subjectKind: an assistant's message as always; Dan's own message with its one section; a tool call with its input and output around it in place of the conversation, which then does not go, and exactly one block, the reply joined into one should several come back) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line names the mode first (a short note, a full note), then what it is doing, what went (how much of its conversation; for a call its input and output) and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker, its heading naming the mode); a failure says why and leaves the note unchanged.,
+  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item, context.session or a View note's context.view; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude. It captures the full pre-writer original through the shared edit owner, then reads this note's own context (a View note: its outer history's renders) and shows the blocks on the existing picker. Accepted blocks publish atomically with that original through applyResult; a valid result based on older words parks beside later input. A failure says why and leaves the note unchanged. Read-only state, cancellation, screen hold, settings and subject-kind composition remain unchanged.,
   // ]
   async function writeNote(open, mode = 'short') {
     if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
     if (!open.context || open.run || open.saving || open.picker) return 'refused';
     mode = mode === 'full' ? 'full' : 'short';
     const settings = writerSettings(), label = writerLabel(settings), existing = open.box.value;
+    keepText(open, { original: existing });
     const controller = new AbortController(), signal = controller.signal, started = Date.now(), release = holdAwake();
     open.writing = { controller, mode }; paintButtons(open);
     const show = (text, error = false) => { if (current === open) say(open, text, error); };
@@ -731,7 +853,7 @@
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       const done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + seconds + ' s (' + label + ', ' + said + ')';
       open.writing = null;
-      showPicker(open, blocks, done, mode);
+      showPicker(open, blocks, done, mode, existing);
       say(open, done + ': check the ones to keep, then OK.');
       return 'written';
     } catch (e) {
@@ -757,9 +879,9 @@
   //   id=opc-pane@noteEditorPicker,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude's blocks on a sheet over the Edit Note window's working side (the whole panel on the phone; on the desktop the message stays in sight beside it, since he chooses by reading it): a heading saying how many blocks came back, short or full, in how long, with which model and how much context, then one row per block, a checkbox and the block drawn as a note (drawBlock; one block comes checked, several come unchecked), then Cancel and OK (its label counts the checked blocks). OK replaces the note's text with the checked blocks in their order, separated by --- lines (the window's section break), as ordinary note text kept on this device like any edit; the window's Undo then puts the text from before back (Redo brings the blocks again). Cancel, or Escape, closes the sheet and changes nothing. Nothing is saved until Save, as ever.,
+  //   comment=The existing checked-block picker over the note's working side: retain the writer's captured input through OK so useBlocks can atomically publish the chosen blocks and their full original or park a valid result beside later input. One block starts checked; Cancel/Escape leave the current note unchanged. Nothing is saved until Save; durable Undo and Recovery expose the full alternatives after reload.,
   // ]
-  function showPicker(open, blocks, heading, mode) {
+  function showPicker(open, blocks, heading, mode, before) {
     const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
     sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
     const ticks = blocks.map(text => {
@@ -776,7 +898,7 @@
     cancel.addEventListener('click', () => { closePicker(open); say(open, 'Claude’s blocks were closed; your note is unchanged.'); });
     ok.addEventListener('click', () => {
       const chosen = blocks.filter((_, i) => ticks[i].checked);
-      closePicker(open); useBlocks(open, chosen, blocks.length, mode);
+      closePicker(open); useBlocks(open, chosen, blocks.length, mode, before);
     });
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', heading + '. Check the ones to keep: OK makes them the note.'), list, actions);
     paint();
@@ -787,12 +909,12 @@
     open.picker.remove(); open.picker = null; paintButtons(open);
   }
   // OK: the checked blocks become the note's text (--- between them); one Undo puts back what was there.
-  function useBlocks(open, chosen, total, mode) {
-    const before = open.box.value, next = chosen.join('\n\n---\n\n'), kind = mode + ' block' + (total === 1 ? '' : 's');
-    open.undoState = { before, redo: false, what: 'writer' };
-    open.box.value = next; writeDraft(open); count(open); open.selection = null;
+  function useBlocks(open, chosen, total, mode, before = open.box.value) {
+    const next = chosen.join('\n\n---\n\n'), kind = mode + ' block' + (total === 1 ? '' : 's');
+    const applied = applyResult(open, before, next, 'writer'); open.selection = null;
     try { open.box.setSelectionRange(next.length, next.length); } catch (_) { /* not focusable */ }
     paintButtons(open);
+    if (!applied) { say(open, 'Claude’s result is parked beside your later words; Use result brings it back. Nothing is saved until Save.'); return; }
     say(open, (chosen.length ? 'The note is now ' + (chosen.length === total ? (total === 1 ? 'Claude’s ' + kind : 'all ' + total + ' of Claude’s ' + kind) : chosen.length + ' of Claude’s ' + total + ' ' + kind)
       : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
   }
@@ -801,7 +923,7 @@
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs): the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); first its context (noteConversation: /api/item-stars/note-context): for a starred item's note the item and its OWN conversation (the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed), for a session's note that session's whole conversation (the main Refine's own history choice and budget, user and assistant prose only); then opcRefineCore.buildRequest with this browser's saved Refine prompts, that history in the chat-history part, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking (a session's note caches per session, as the main Refine per target), each billed call's cost added to the grand total under the editor's Refine tab (spent, in the background Refine & Save too). The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone, as before) and, on completion, what the call cost and its cache read/write. The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. chained (RA&S in this window): RA&S reads Cancel and every stop adds that nothing was saved. Resolves applied, cancelled, failed, refused or closed. No Send exists here.,
+  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs). begin captures the full original through the shared edit owner. The passage is opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); context is this note's own (a starred item and its conversation, a session's whole conversation; a View note's Refine reads nothing). Each billed call's cost is added to the grand total (spent). applyResult publishes current, original and parked together and parks a valid result if later input exists. Undo survives reopening; a failed local write keeps the complete memory record and says not kept locally without blocking Save. The box is read-only while it runs. chained (RA&S in this window) saves only an applied result. Resolves applied, parked, cancelled, failed, refused or closed. No Send exists here.,
   // ]
   async function refine(open, mode, chained = false) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
@@ -814,8 +936,10 @@
     try {
       const { cleaned, next, said, paid } = await cleanPassage(open, job, controller.signal, text => { if (current === open) say(open, text); });
       if (current !== open) return 'closed';
-      open.undoState = { before: original, redo: false };
-      open.box.value = next; writeDraft(open); count(open);
+      if (!applyResult(open, original, next, 'refine')) {
+        say(open, 'Refine’s result is parked beside your later words; Use result brings it back. Nothing was saved.');
+        return 'parked';
+      }
       if (end === original.length || passage.sinceBreak) open.box.setSelectionRange(next.length, next.length);
       else open.box.setSelectionRange(start, start + cleaned.length);
       open.selection = null;
@@ -836,7 +960,7 @@
   //   id=opc-pane@noteEditorRefineAndSave,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S in the Edit Note window, the main box's Refine & Send for a note: its menu's Refine, then Save (the selection, else the whole note) or After ---, then Save (the selection, else the text after the last --- line, else the whole note; the default) refines with Refine's own pipeline and saves with the caller's own save only when the Refine applied its result. A note with a key whose text is safe on this device (keepText, that buffer's own base) closes its presentation at once and is refined and saved in the background (inBackground). afterSave and draft cleanup wait for that operation's acknowledgement and never belong to a newer editor. Otherwise (no key, or the device would not keep the text) it runs in the window: RA&S reads Cancel, the box is read-only, Save then closes it as Save does. Refine's own checks are the only stops, each saying nothing was saved and leaving the window open; the screen is held awake meanwhile (configure awake). No confirmation.,
+  //   comment=RA&S in the Edit Note window: Refine, then Save or After ---, then Save, with ✍️ Full/Short, then Save where the note has a subject. A verified full edit tuple (writeDraft, that buffer's own base and edit id) closes the presentation at once into the background job; a failed local write or a keyless note keeps the in-window flow and never refuses Save. afterSave and settlement wait for that operation's acknowledgement and never belong to a newer editor. Refine's own checks are the only stops. The screen is held awake meanwhile. No confirmation.,
   // ]
   function refineAndSave(open, mode = 'break') {
     if (open.run) { if (open.run.chained) open.run.controller.abort(); return Promise.resolve('cancelled'); }
@@ -845,7 +969,8 @@
       const job = begin(open, mode);
       if (job.refused) { say(open, 'Refine & Save stopped · ' + job.refused + ' Nothing was saved.', job.error); return Promise.resolve('refused'); }
       // The text is on this device (its unsaved copy, or the saved note itself) before the window goes: nothing can be lost.
-      if (keepText(open.key, open.box.value, open.base, open.editId)) return inBackground(open, job);
+      const kept = writeDraft(open);
+      if (kept.outcome !== 'memoryOnly' && kept.witness) return inBackground(open, job);
     }
     return inWindow(open, mode);
   }
@@ -860,15 +985,16 @@
   //   id=opc-pane@noteEditorInBackground,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A Refine & Save away from its window, one per note key (runs; open refuses that note meanwhile, saying so over the page): the note's key, saver, base, edit and begun passage are captured at the tap; the row status turns pending and the presentation closes at once, text already kept on this device. Only that operation's acknowledgement runs its afterSave and clears its own draft, never a newer editor's. cleanPassage refines with the window's own pipeline, the refined note replaces this device's copy over the same base, then the captured save; a lost reply keeps the same operation id for retry and does not invent an unsaved result. Open on that error reopens the same edit, base and operation. The copy goes only once that save succeeded, then the status turns done for DONE_MS. A failed Refine or save clears the status and toasts (notify, with Open to reopen the text); a reload or a closed page simply ends it, the text kept. Holds the page's screen hold until it lands.,
+  //   comment=A Refine & Save, or ✍️ then Save, away from its window, one per note key (runs; open refuses that note meanwhile): the edit version, caller, base, edit id and begun passage are captured before the presentation closes. applyResult publishes the complete result with its full original; the captured save posts that text, the buffer's own base and one operation id. Only that acknowledgement runs afterSave and settles that version, never a newer editor, a replacement or another owner. A lost reply keeps the same operation id for retry. Open on that error reopens the same edit, base and operation. Unique originals and parked results stay recoverable. A failed Refine or save clears the status and toasts; a reload simply ends the run, the text kept. Holds the screen until it lands.,
   // ]
   function inBackground(open, job) {
     const owned = { key: open.key, saver: open.saver, base: open.base, editId: open.editId, afterSave: open.afterSave,
-      name: open.name, args: open.args, loadVersions: open.loadVersions, operationId: open.carriedOperationId || null };
-    const controller = new AbortController(), release = holdAwake(), run = { controller, name: owned.name };
-    // Open brings the same uncertain edit back: its edit, the base that buffer began from, and the operation whose reply never arrived.
+      name: open.name, args: open.args, loadVersions: open.loadVersions, operationId: open.carriedOperationId || null,
+      captured: open.edit };
+    const controller = new AbortController(), release = holdAwake(), run = { controller, name: owned.name, receipt: open.edit };
     const reopen = () => globalThis.opcNoteEditor.open({ ...owned.args, afterSave: null, editId: owned.editId, base: owned.base,
       operationId: unsettled.get(owned.key)?.operationId || owned.operationId });
+    receipts.add(run.receipt);
     runs.set(owned.key, run); mark(owned.key, 'pending', run);
     // The presentation closes at once. afterSave waits for this operation's acknowledgement, never the close.
     close();
@@ -877,21 +1003,33 @@
       try {
         const { next } = await cleanPassage(open, job, controller.signal, () => {});
         refined = true;
-        const kept = keepText(owned.key, next, owned.base, owned.editId);
-        const capture = submission({ key: owned.key, base: owned.base, editId: owned.editId }, next);
+        receipts.delete(run.receipt);
+        if (!applyResult(open, job.passage.original, next, job.produce ? 'writer' : 'refine')) {
+          mark(owned.key, '', run);
+          notify('Refine & Save · ' + owned.name + ': the result is parked beside later words; nothing was saved.' +
+            (open.edit.outcome === 'memoryOnly' ? ' not kept locally; this page still holds the complete edit.' : ''), { error: true, reopen });
+          return 'parked';
+        }
+        const kept = open.edit.outcome !== 'memoryOnly', version = open.edit;
+        run.receipt = version; receipts.add(version);
+        owned.captured = version; owned.editId = version.record.id;
+        const capture = submission({ key: owned.key, base: owned.base, editId: owned.editId,
+          carriedOperationId: owned.operationId, carriedText: next }, next);
         let result;
         try { result = await callSaver(owned.saver, capture); }
         catch (e) {
           owned.operationId = capture.operationId;
           mark(owned.key, '', run);
           const lost = !replyReceived(e);
-          notify('Refine & Save · ' + owned.name + ': refined, but ' + (lost ? 'the reply did not arrive' : 'not saved') + ': ' + (e?.message || 'not saved') + '. ' +
-            (kept ? 'The refined text is kept on this device.' : 'Your text from before Refine is kept on this device.') +
+          notify('Refine & Save · ' + owned.name + ': ' + (job.produce ? 'written' : 'refined') + ', but ' + (lost ? 'the reply did not arrive' : 'not saved') + ': ' + (e?.message || 'not saved') + '. ' +
+            (kept ? (job.produce ? 'The text is kept on this device.' : 'The refined text is kept on this device.') : 'The current result is not kept locally; this page still holds the complete edit. Your text from before is kept on this device.') +
             (lost ? ' Save again sends the same operation.' : ''),
             { error: true, reopen });
           return 'not saved';
         }
+        receipts.delete(version);
         finishOwned(owned, capture, result);
+        if (open.edit?.outcome === 'memoryOnly' || open.recoveryUnverified) notify('Refine & Save · ' + owned.name + ': saved; recovery is not kept locally. This page still holds its full original and any parked result.', { error: false, reopen });
         mark(owned.key, 'done', run);
         setTimeout(() => { if (statuses.get(owned.key)?.run === run) mark(owned.key, '', run); }, DONE_MS);
         return 'saved';
@@ -903,49 +1041,74 @@
         }
         return 'stopped';
       } finally {
+        receipts.delete(run.receipt);
         if (runs.get(owned.key) === run) runs.delete(owned.key);
         if (statuses.get(owned.key)?.run === run && statuses.get(owned.key).status === 'pending') mark(owned.key, '', run);
         release();
       }
     })();
   }
-  // This operation's acknowledgement only: its afterSave, and the draft and presentation that still hold the words it
-  // submitted. A reused edit id keeps an unchanged resend; it is not authority over later words in a reopened editor, or
-  // over a draft rewritten after this Save was issued. Delete still clears: that draft was not rewritten after the empty
-  // submission. A background run does not pass a presentation, and reopen of that key is already refused while it runs.
+  // This operation's acknowledgement only: its afterSave, and the exact version captured at issue. It belongs to
+  // the presentation that issued it. A different presentation Dan has since reopened stays, even when it still holds
+  // these words: settlement gives that replacement its own record and removes only the captured version. A reused
+  // edit id is not authority over later words. Settlement never deletes by note key. Delete still settles: that
+  // version was not rewritten after the empty submission. A background run does not pass a presentation, and reopen
+  // of that key is already refused while it runs. close() deletes a resolved equal-text record, and that
+  // delete takes the take-over set with it, so an untyped Save or Delete settles that copy first. A typed copy
+  // survives close, and keeps the old order: closing first means a second window's typed Save does not say not
+  // kept locally when the other window already ended the set. Escape, opening and a background close do not
+  // come through here.
   function finishOwned(owned, capture, result) {
     try { owned.afterSave?.(result); } catch (e) { console.error('note after-save', e); }
-    const newer = current && current.key === owned.key && current.editId !== owned.editId;
     const submitted = typeof capture?.text === 'string' ? capture.text : null;
-    const reopened = !!(owned.presentation && current && current !== owned.presentation
-      && current.key === owned.key && current.editId === owned.editId);
+    const reopened = !!(owned.presentation && current && current !== owned.presentation && current.key === owned.key);
     const laterWords = reopened && submitted !== null && current.box.value !== submitted;
-    const draftNow = owned.draftAtIssue !== undefined ? (readDraft(owned.key)?.text ?? null) : undefined;
-    const draftRewritten = owned.draftAtIssue !== undefined && draftNow !== owned.draftAtIssue;
-    if (!newer && !laterWords && !draftRewritten && draftStillOwned(owned.key, owned.editId)) clearDraft(owned.key);
-    if (current && current.editId === owned.editId && !laterWords) close();
+    const sameLiveVersion = reopened && current?.edit?.record?.id === owned.captured?.record?.id
+      && current.edit.record.rev === owned.captured.record.rev;
+    const settle = !!(owned.captured?.record && !owned.versionChoice && !(laterWords && sameLiveVersion));
+    const host = owned.presentation || { edit: owned.captured, local: null, noteText: submitted ?? '', key: owned.key };
+    const record = owned.captured?.record;
+    const resolvedCopy = !!(record && record.text === record.base && record.original == null && record.parked == null);
+    if (settle && resolvedCopy) settleEdit(host, owned.captured, submitted ?? '');
+    if (current && current === owned.presentation && !laterWords) close();
+    if (settle && !resolvedCopy) settleEdit(host, owned.captured, submitted ?? '');
     if (result?.keptVersionId || result?.outcome === 'keptBoth' || result?.outcome === 'merged') void loadVersions(owned.key);
   }
   function undo(open) {
     const u = open.undoState;
     if (!u || open.run || open.writing || open.picker) return;
-    if (u.redo) { open.box.value = u.after; u.redo = false; } else { u.after = open.box.value; open.box.value = u.before; u.redo = true; }
-    writeDraft(open); count(open); paintButtons(open);
+    const record = open.edit.record;
+    if (u.what === 'parked' && record.parked != null) {
+      keepText(open, { text: record.parked, parked: open.box.value });
+    } else {
+      if (record.original === null) return;
+      keepText(open, { text: record.original, original: open.box.value }); u.redo = !u.redo;
+    }
+    open.box.value = open.edit.record.text;
+    count(open); paintButtons(open); paintRecovery(open);
+    if (u.what === 'parked') { say(open, 'The parked result is in the box; the words it replaced remain in Recovery. Nothing is saved until Save.'); return; }
     if (u.what === 'writer') say(open, u.redo ? 'The text from before Claude’s note is back; Redo brings Claude’s blocks back.' : 'Claude’s blocks are back.');
     else say(open, u.redo ? 'The text from before Refine is back; Redo brings the refined text back.' : 'The refined text is back.');
   }
 
   // Save and confirmed Delete note share the caller's save path and successful-close lifecycle. An explicit empty text
   // deletes without replacing the box (or its device draft) before success, so a failed delete keeps the edits intact.
+  // @beacon[
+  //   id=opc-pane@saveNoteEdit,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Save and confirmed Delete post the exact text, the buffer's own base (omitted only for a version choice) and one operation id. The exact edit version is captured before the caller is awaited. Only that acknowledgement runs afterSave and settles that version; a newer version, later words or another owner survive. A lost reply keeps the operation id for retry. Local failure never refuses the server save, and complete recovery stays in memory.,
+  // ]
   async function save(open, text = open.box.value, intent = null) {
     if (open.saving || open.run || open.writing || open.picker) return false;
+    const version = writeDraft(open); receipts.add(version);
     open.saving = true; paintButtons(open); say(open, 'Saving…');
     const capture = submission(open, text, intent?.base);
-    // Snapshot the issuing presentation and the draft it had. A reused edit id is not authority over words written later.
     const owned = { key: open.key, editId: open.editId, afterSave: open.afterSave, presentation: open,
-      draftAtIssue: readDraft(open.key)?.text ?? null };
+      captured: version, draftAtIssue: version?.record?.text ?? null, loadVersions: open.loadVersions };
     try {
       const result = await callSaver(open.saver, capture);
+      receipts.delete(version);
       finishOwned(owned, capture, result);
       return true;
     } catch (e) {
@@ -956,13 +1119,14 @@
       }
       return false;
     } finally {
+      receipts.delete(version);
       open.saving = false;
       if (current === open) paintButtons(open);
     }
   }
   // A version choice is a fresh ordinary note intent. It omits base so the existing missing-base save keeps the prior
   // current as displaced evidence; it does not reuse or retire the editor's unsent submission. A distinct buffer stays
-  // in this editor for the next Save: that acknowledgement is not a save of those words and does not clear their copy.
+  // in this editor for the next Save: that acknowledgement is not a save of those words and does not settle their copy.
   function versionCapture(open, text) {
     return { text: String(text ?? ''), operationId: newOperationId(), retry: false, editId: open.editId, key: open.key };
   }
@@ -972,9 +1136,10 @@
     if (submitted.length > LIMIT) return false;
     open.saving = true; paintButtons(open); say(open, 'Saving…');
     const capture = versionCapture(open, submitted);
-    const distinct = open.box.value !== submitted;
+    const version = open.edit;
     const owned = { key: open.key, editId: open.editId, afterSave: open.afterSave, presentation: open,
-      draftAtIssue: readDraft(open.key)?.text ?? null };
+      captured: version, draftAtIssue: version?.record?.text ?? null, loadVersions: open.loadVersions,
+      versionChoice: open.box.value !== submitted };
     try {
       const result = await callSaver(open.saver, capture);
       const still = current === open;
@@ -999,7 +1164,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). The buffer's base is the saved version it began from, including a restored draft's own base, never a freshly fetched note substituted for that base. A restored or reopened uncertain edit keeps its edit id and, when supplied or still unsettled, its operation id, so Save without another input settles that owned draft and a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close that reopened editor or delete its draft once the editor holds later words; the reused edit id is not authority over them. Quiet versions sit beside the count and load on demand; choosing one keeps the prior current and a distinct unsent buffer. A failed versions read does not block Save. One multi-line textarea with Refine After --- Undo Delete Cancel RA&S and Save plus Short/Full Claude writing for a readable subject, whose RA&S menu adds ✍️ Full/Short, then Save (writeAndSave). Phone: the full visible screen and textEntry's shared ⌨ at the box's lower right while the keyboard is down; desktop: the original panel and textarea. An item shows messageView beside the work or above it on the phone with its larger-view toggle; other notes keep one column. Focus inside the tap raises the keyboard. Escape closes the picker then the menu then the window keeping unsaved text; Cancel drops it; successful Save/Delete close after the caller saves. Background RA&S keeps its per-note run and recovery; a running note says so rather than opening twice. Removed on close with its entry's listeners retired.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root (context.view) its View renders, for ✍️ only (its Refine reads nothing). Prefix discovery restores words that differ from the fetched note with that draft's own base, never a freshly fetched note substituted for them; an open that shows the fetched note, with no such draft, no supplied base and no carried unsettled operation, posts that fetched note as its base. A lingering equal-text copy, whose stored words are the fetched note, is stood on that note without consuming its source. Automatic opening copies without consuming, and a supplied edit id resumes that record. The edit's identity is the record id, and a supplied or still-unsettled operation id is carried so a lost reply resends the same operation. Save passes that base and one operation id; afterSave runs only for that acknowledgement. An older acknowledgement does not close a reopened editor, even when the words still match, and does not settle its later words. Quiet versions sit beside the count; Recovery shows discovered versions, originals and parked words on demand. Escape and close keep an unresolved source; Cancel, Save and Delete end that edit's take-over set, including the lingering equal-text copy, and an untyped Save and Delete reach that finish before the window clears the resolved record. A failed local write stays memory-only and does not refuse Save. Phone: the full visible screen; desktop: the panel. Background RA&S keeps its per-note run; a running note says so rather than opening twice.,
   // ]
   let editSerial = 0;
   function open(args = {}) {
@@ -1018,20 +1183,33 @@
       return false;
     }
     if (current) close();
-    const saved = String(text ?? ''), draft = readDraft(key), restored = !!draft && draft.text !== saved;
+    const saved = String(text ?? '');
     const noteKeyEarly = typeof key === 'string' && key ? key : null;
+    const drafts = readDraft(key);
+    // U06's automatic candidate: newest unresolved revision per edit, a higher text-equals-base revision shadowing
+    // older history. A supplied edit id resumes that record so Escape, reopen and the background error's Open keep it.
+    const latest = edits().automaticCandidates(drafts);
+    const wanted = suppliedEditId == null ? null : String(suppliedEditId);
+    const byIdentity = wanted ? (latest.find(entry => entry.record.id === wanted) || drafts.find(entry => entry.record.id === wanted)) : null;
+    const selected = byIdentity || latest.find(entry => entry.record.text !== entry.record.base) || latest[0];
+    let edit = selected ? edits().restore(selected, { consume: false }) : edits().begin({ targetKind: 'note', key: key || '', base: saved, text: saved });
+    if (!byIdentity && selected && selected.record.text === selected.record.base) edit = edits().transition(edit.record.id, { text: saved, base: saved });
+    const draft = selected && edit.record, restored = !!draft && draft.text !== saved;
     const prior = noteKeyEarly ? unsettled.get(noteKeyEarly) : null;
     const showing = restored ? draft.text : saved;
     const carryUnsettled = prior && prior.text === showing ? prior : null;
-    // Supplied identity, then the draft's own edit, then an unsettled submission of the text we are showing. A fresh
-    // serial is only for a new edit. Never substitute a fetched note for a restored or carried base.
-    const editId = suppliedEditId || (restored && draft.editId) || carryUnsettled?.editId || ++editSerial;
-    if (typeof editId === 'number' && editId >= editSerial) editSerial = editId;
+    const editId = edit.record.id;
     let base;
     if (suppliedBase !== undefined) base = typeof suppliedBase === 'string' ? suppliedBase : undefined;
     else if (restored) base = typeof draft.base === 'string' ? draft.base : undefined;
     else if (carryUnsettled && typeof carryUnsettled.base === 'string') base = carryUnsettled.base;
     else base = saved;
+    if (suppliedBase !== undefined && edit.record.base !== (typeof base === 'string' ? base : null)) {
+      edit = edits().transition(edit.record.id, { base: typeof base === 'string' ? base : null });
+    } else if (suppliedBase === undefined && !restored && !(carryUnsettled && typeof carryUnsettled.base === 'string') && edit.record.base !== saved) {
+      // The box shows the fetched note. A copy of a lingering equal-text record must stand on that note, not keep the pre-save base.
+      edit = edits().transition(edit.record.id, { base: saved }) || edit;
+    }
     const carriedOperationId = typeof suppliedOperationId === 'string' && suppliedOperationId
       ? suppliedOperationId : carryUnsettled?.operationId || null;
     if (carriedOperationId && noteKeyEarly && !unsettled.get(noteKeyEarly)) {
@@ -1088,6 +1266,9 @@
     box.value = restored ? draft.text : saved; box.maxLength = LIMIT; box.spellcheck = true; box.setAttribute('autocapitalize', 'sentences');
     box.setAttribute('aria-label', 'Note'); box.placeholder = 'Why this matters, for later: as many lines as you like.';
     const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
+    const local = el('small', 'opc-note-local', edit.outcome === 'memoryOnly' ? 'not kept locally' : ''); local.setAttribute('role', 'status');
+    const recovery = el('details', 'opc-note-recovery'), recoverySummary = el('summary'), recoveryList = el('div');
+    recovery.append(recoverySummary, recoveryList); recovery.style.maxHeight = '25vh'; recovery.style.overflow = 'auto';
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip; return b; };
     const refineButton = button('Refine', 'opc-note-refine', 'Clean up the selection, or the whole note, with your Refine settings' +
@@ -1123,16 +1304,23 @@
     tools.append(refineButton, afterButton, undoButton); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
     const entry = textEntry(box);
     const versionsList = el('div', 'opc-note-versions-list'); versionsList.hidden = true;
-    work.append(entry.node, versionsList, status, actions); layer.append(panel);
-    // saver: the caller's save(text), afterSave its own step once saved; saveButton: the window's Save; args: how it was
-    // opened (a stopped background Refine & Save's Open brings it back).
-    const noteKey = typeof key === 'string' && key ? key : null;
+    work.append(recovery, entry.node, versionsList, local, status, actions); layer.append(panel);
+    // saver: the caller's save(text, capture), afterSave its own step once that acknowledgement arrives; args: how it was
+    // opened (a stopped background Refine & Save's Open brings the same edit, base and operation back).
+    const noteKey = noteKeyEarly;
     const loadVersionsForOpen = typeof versions === 'function' ? versions : null;
     if (noteKey && loadVersionsForOpen) registerVersions(noteKey, loadVersionsForOpen);
-    const state = { key: noteKey, editId, base, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
-      loadVersions: loadVersionsForOpen, versionsButton, versionsList, carriedOperationId, carriedText: carriedOperationId ? showing : null,
-      name, args: { title, subtitle, text: saved, key, context, message, save: saver, versions: loadVersionsForOpen, editId, base, operationId: carriedOperationId }, layer, work, box, entry, status, count: counter, shown,
-      refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton, run: null, saving: false, undoState: null, selection: null,
+    const state = { key: noteKey, editId, base, context: noteContext, conversation: null,
+      saved: edit.record.base, noteText: saved, edit, local, recovery, recoverySummary, recoveryList,
+      saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
+      loadVersions: loadVersionsForOpen, versionsButton, versionsList,
+      carriedOperationId, carriedText: carriedOperationId ? showing : null,
+      name, args: { title, subtitle, text: saved, key, context, message, save: saver, versions: loadVersionsForOpen, editId, base, operationId: carriedOperationId },
+      layer, work, box, entry, status, count: counter, shown,
+      refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton,
+      run: null, saving: false,
+      undoState: edit.record.parked != null ? { redo: false, what: 'parked' } : edit.record.original !== null ? { redo: false, what: 'recovery' } : null,
+      selection: null,
       write: writeButton, writeFull, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
@@ -1141,7 +1329,7 @@
     refineButton.addEventListener('click', () => void refine(state, 'whole'));
     afterButton.addEventListener('click', () => void refine(state, 'break'));
     undoButton.addEventListener('click', () => undo(state));
-    cancel.addEventListener('click', () => { clearDraft(state.key); close(); });
+    cancel.addEventListener('click', () => { settleEdit(state); close(); });
     // RA&S opens its menu, or, while its Refine runs here, cancels it (no menu).
     rasButton.addEventListener('click', () => { if (state.run?.chained) void refineAndSave(state); else state.menu(rasMenu.hidden); });
     for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void refineAndSave(state, mode); });
@@ -1154,6 +1342,9 @@
       b.addEventListener('click', () => void writeNote(state, mode));
     }
     box.addEventListener('input', () => { writeDraft(state); count(state); remember(state); });
+    recovery.addEventListener('toggle', () => { if (recovery.open) paintRecovery(state); });
+    state.onStorage = event => { if (event.key === null || event.key?.startsWith(DRAFTS)) paintRecovery(state); };
+    window.addEventListener('storage', state.onStorage);
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, () => remember(state));
     state.onSelection = () => remember(state);
     document.addEventListener('selectionchange', state.onSelection);
@@ -1175,7 +1366,7 @@
     };
     window.addEventListener('keydown', state.onKey, true);
     current = state;
-    paintButtons(state); count(state); paintVersionButton(state);
+    paintButtons(state); count(state); paintVersionButton(state); paintRecovery(state);
     if (noteKey) {
       state.unwatchVersions = subscribeVersions(changed => { if (changed === noteKey && current === state) paintVersionButton(state); });
       void loadVersions(noteKey);
@@ -1192,7 +1383,8 @@
     try { while (active?.contentDocument?.activeElement) active = active.contentDocument.activeElement; } catch (_) { /* another origin */ }
     return active;
   }
-  // Closes the window: a Refine still running stops, unsaved text stays on this device (Save and Cancel clear it first).
+  // Close stops foreground work and listeners without clearing unsent recovery. Successful settlement has already
+  // affected only its captured edit; memory-only recovery is named honestly and remains available in this page.
   function close() {
     const open = current;
     if (!open) return false;
@@ -1200,8 +1392,13 @@
     try { open.unwatchVersions?.(); } catch (_) { /* already gone */ }
     open.run?.controller.abort(); open.writing?.controller.abort(); open.shown?.abort(); open.entry.abort();
     window.removeEventListener('keydown', open.onKey, true);
+    window.removeEventListener('storage', open.onStorage);
     document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
+    if (open.edit?.outcome === 'memoryOnly' || open.recoveryUnverified) notify(open.name + ': not kept locally; this page still holds the complete edit. A reload cannot recover memory-only words.',
+      { reopen: () => globalThis.opcNoteEditor.open({ ...open.args, afterSave: null }) });
+    if (open.edit && open.edit.record.text === open.edit.record.base && open.edit.record.original === null && open.edit.record.parked == null)
+      edits().clear(open.edit.record.id, open.edit.witness);
     if (!document.querySelector('.opc-note-editor')) document.body.classList.remove('opc-note-open');
     // Back to the button that opened it (never a text field: that would raise a keyboard again).
     if (open.opener?.isConnected && open.opener.tagName === 'BUTTON') try { open.opener.focus({ preventScroll: true }); } catch (_) { /* gone */ }
