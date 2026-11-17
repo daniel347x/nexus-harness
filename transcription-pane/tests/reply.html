@@ -3,7 +3,7 @@
 <style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
 <div id="row" class="dr-row"></div><pre id="results">running…</pre>
 <script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
-<script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script><script src="../static/drafts.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script><script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
 <script>
 // reply.js with the real prompts, Refine core and note-editor engine. fetch is stubbed: note-context answers the turn's context, the
 // provider (OpenRouter, for its plain JSON) and /api/note-writer each wait for the check to answer them; the host stands in for the page.
@@ -137,7 +137,7 @@
     // the other's event has not reached yet
     const K='item:opencode:'+SID+'@tabs',stored=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+K)||'null'),sentThere=[],opening={star:{key:K,ref:'r2'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two tabs.'};
     const frame=document.createElement('iframe');frame.style.cssText='position:fixed;left:-3000px;width:420px;height:400px';
-    frame.srcdoc='<!doctype html><div id="row" class="dr-row"></div>'+['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','drafts.js','note-editor.js','reply.js'].map(n=>'<script src="../static/'+n+'"><\/script>').join('');
+    frame.srcdoc='<!doctype html><div id="row" class="dr-row"></div>'+['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','drafts.js','edit-records.js','note-editor.js','reply.js'].map(n=>'<script src="../static/'+n+'"><\/script>').join('');
     document.body.append(frame);await new Promise(r=>frame.onload=r);
     const T=frame.contentWindow,B=T.opcReply,inT=s=>T.document.querySelector('.opc-reply '+s),typeThere=t=>{const b=inT('textarea');b.value=t;b.dispatchEvent(new T.Event('input',{bubbles:true}));};
     B.configure({host:{target:()=>target,send(text){sentThere.push(text);return 'd2';}}});B.shelf(T.document.getElementById('row'));
