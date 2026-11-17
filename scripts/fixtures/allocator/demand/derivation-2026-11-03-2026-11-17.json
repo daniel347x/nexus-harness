@@ -1,0 +1,2942 @@
+{
+  "code_commit": "34913fb74dfecd83759d37f41d61fd84c47a0bbb",
+  "counts": {
+    "calls": 238941,
+    "excluded_calls": 42819,
+    "excluded_primary_role_calls": {
+      "prose worker": 1527,
+      "repair": 0
+    },
+    "population_calls": 196122,
+    "population_roots": 192,
+    "population_sessions": 3722,
+    "primary_calls": 43643,
+    "program_days": 221,
+    "quick_life_calls": 327569,
+    "roots": 193,
+    "sessions": 4998
+  },
+  "definition": {
+    "bands": {
+      "daily": {
+        "centre": 1.0,
+        "lower": 0.5,
+        "upper": 2
+      },
+      "occasional": {
+        "centre": 0.25,
+        "lower": 0,
+        "upper": 0.5
+      },
+      "working": {
+        "centre": 6.0,
+        "lower": 2,
+        "upper": 12
+      }
+    },
+    "excluded_programs": [
+      "[ap:SWSMP1]"
+    ],
+    "primary_roles": [
+      "implementer",
+      "quick worker",
+      "repair leg",
+      "spike"
+    ],
+    "program_days": "UTC days with a primary call; equivalent hours divided by the peak of split primary spans.",
+    "quick_life": "First call to last call timestamp over the whole ledger life before the range end.",
+    "since": "2026-11-03T00:00:00Z",
+    "thin_band_size": 5,
+    "until": "2026-11-17T00:00:00Z",
+    "values_used": {
+      "burst_window_hours": 6,
+      "fleet_conductor_since": "2026-11-10T00:00:00+00:00",
+      "half_life_days": 7.0,
+      "idle_split_hours": 2.0,
+      "quick_conductor_max": 1,
+      "quick_conductor_min": 0.1,
+      "word_burst_cap": 1
+    },
+    "windows": "Whole-hour windows wholly inside each UTC day; equal weights for the band's 90th percentile."
+  },
+  "program_days": [
+    {
+      "band": "daily",
+      "day": "2026-11-14",
+      "h": 0.900419862964535,
+      "h6": 0.900419862964535,
+      "peak_count": 1,
+      "program": "[ap:00HJM6]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-08",
+      "h": 0.38149668516634955,
+      "h6": 0.38149668516634955,
+      "peak_count": 1,
+      "program": "[ap:01X2OF]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-06",
+      "h": 19.565890473926718,
+      "h6": 19.565890473926718,
+      "peak_count": 1,
+      "program": "[ap:0HS2ZY]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 0.8913262024135435,
+      "h6": 0.8913262024135435,
+      "peak_count": 1,
+      "program": "[ap:0N55ZC]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-05",
+      "h": 0.8952868865490051,
+      "h6": 0.8952868865490051,
+      "peak_count": 1,
+      "program": "[ap:0ORUG2]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-12",
+      "h": 0.7373077756049523,
+      "h6": 0.7373077756049523,
+      "peak_count": 1,
+      "program": "[ap:0POJU7]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-03",
+      "h": 2.7536446600631654,
+      "h6": 2.7536446600631654,
+      "peak_count": 2,
+      "program": "[ap:0T4L06]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-05",
+      "h": 4.902188055449062,
+      "h6": 3.4194019444121255,
+      "peak_count": 1,
+      "program": "[ap:0T4L06]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 6.68216583331426,
+      "h6": 4.286138611104754,
+      "peak_count": 1,
+      "program": "[ap:0T4L06]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-07",
+      "h": 0.6441386110915078,
+      "h6": 0.6441386110915078,
+      "peak_count": 1,
+      "program": "[ap:0T4L06]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.1823386110862096,
+      "h6": 0.1823386110862096,
+      "peak_count": 1,
+      "program": "[ap:0ZOJC0]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.14797944439782038,
+      "h6": 0.14797944439782038,
+      "peak_count": 1,
+      "program": "[ap:1F7XN3]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.3467735735119038,
+      "h6": 0.3467735735119038,
+      "peak_count": 1,
+      "program": "[ap:1L6HXL]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.29011967470566596,
+      "h6": 0.29011967470566596,
+      "peak_count": 1,
+      "program": "[ap:1RMHCQ]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.3897276576116625,
+      "h6": 0.3897276576116625,
+      "peak_count": 1,
+      "program": "[ap:1UCIMG]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.6290291666984558,
+      "h6": 0.6290291666984558,
+      "peak_count": 1,
+      "program": "[ap:1Z42DE]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 0.6052850521814115,
+      "h6": 0.6052850521814115,
+      "peak_count": 2,
+      "program": "[ap:1Z42DE]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 1.5532568401724345,
+      "h6": 1.5532568401724345,
+      "peak_count": 1,
+      "program": "[ap:20BBVL]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-16",
+      "h": 0.20902302512753715,
+      "h6": 0.20902302512753715,
+      "peak_count": 1,
+      "program": "[ap:20BBVL]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.7394527783709993,
+      "h6": 0.7394527783709993,
+      "peak_count": 1,
+      "program": "[ap:2EFNLU]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-09",
+      "h": 2.5243627728541793,
+      "h6": 2.5243627728541793,
+      "peak_count": 1,
+      "program": "[ap:2MGZ26]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.20278137858310583,
+      "h6": 0.20278137858310583,
+      "peak_count": 1,
+      "program": "[ap:2PBCVN]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-16",
+      "h": 13.2696693420598,
+      "h6": 13.2696693420598,
+      "peak_count": 1,
+      "program": "[ap:2RRCHP]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-15",
+      "h": 3.4754665096278847,
+      "h6": 3.4754665096278847,
+      "peak_count": 2,
+      "program": "[ap:PR0001]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 1.3696267270772626,
+      "h6": 1.3696267270772626,
+      "peak_count": 1,
+      "program": "[ap:2U1D0Z]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 3.81596469663182,
+      "h6": 3.81596469663182,
+      "peak_count": 1,
+      "program": "[ap:2Y8ZEF]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.24414429426955228,
+      "h6": 0.24414429426955228,
+      "peak_count": 1,
+      "program": "[ap:2Y8ZEF]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-13",
+      "h": 0.8587510356425457,
+      "h6": 0.8587510356425457,
+      "peak_count": 1,
+      "program": "[ap:3009OO]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 1.3712018637360994,
+      "h6": 1.3712018637360994,
+      "peak_count": 1,
+      "program": "[ap:3FEV96]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-08",
+      "h": 0.06343967569919406,
+      "h6": 0.06343967569919406,
+      "peak_count": 1,
+      "program": "[ap:3L7DLD]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.21676903996745622,
+      "h6": 0.21676903996745622,
+      "peak_count": 1,
+      "program": "[ap:3L7DLD]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-05",
+      "h": 0.4144185720067505,
+      "h6": 0.4144185720067505,
+      "peak_count": 1,
+      "program": "[ap:3STZPZ]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.7347433332602183,
+      "h6": 0.7347433332602183,
+      "peak_count": 1,
+      "program": "[ap:47OHXT]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.3021141522644453,
+      "h6": 0.3021141522644453,
+      "peak_count": 1,
+      "program": "[ap:47PQZ0]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.11061057867596479,
+      "h6": 0.11061057867596479,
+      "peak_count": 1,
+      "program": "[ap:4A5ZTX]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-16",
+      "h": 0.711885634730835,
+      "h6": 0.711885634730835,
+      "peak_count": 1,
+      "program": "[ap:4F1TOP]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-05",
+      "h": 8.449007131861546,
+      "h6": 8.449007131861546,
+      "peak_count": 2,
+      "program": "[ap:4Q1GMD]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 3.2754977695014924,
+      "h6": 3.2754977695014924,
+      "peak_count": 2,
+      "program": "[ap:4Q1GMD]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 0.856782777706782,
+      "h6": 0.856782777706782,
+      "peak_count": 1,
+      "program": "[ap:4Z4BAI]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.32745166665977904,
+      "h6": 0.32745166665977904,
+      "peak_count": 1,
+      "program": "[ap:55VTVI]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.24041333337624868,
+      "h6": 0.24041333337624868,
+      "peak_count": 1,
+      "program": "[ap:5GOYDK]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.5508908016924001,
+      "h6": 0.5508908016924001,
+      "peak_count": 1,
+      "program": "[ap:5HZZIH]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-12",
+      "h": 2.125738492144067,
+      "h6": 2.125738492144067,
+      "peak_count": 1,
+      "program": "[ap:5P2HZN]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-05",
+      "h": 0.5733267172429379,
+      "h6": 0.5733267172429379,
+      "peak_count": 2,
+      "program": "[ap:5UCCLX]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 1.1561527778042686,
+      "h6": 1.1561527778042686,
+      "peak_count": 1,
+      "program": "[ap:5UDBF8]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.275002222193612,
+      "h6": 0.275002222193612,
+      "peak_count": 1,
+      "program": "[ap:65KKCQ]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-12",
+      "h": 1.125182191120309,
+      "h6": 1.125182191120309,
+      "peak_count": 1,
+      "program": "[ap:6BAKI4]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-14",
+      "h": 3.2315536999996928,
+      "h6": 2.239135986447505,
+      "peak_count": 1,
+      "program": "[ap:6DP6E3]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.3195536110798518,
+      "h6": 0.3195536110798518,
+      "peak_count": 1,
+      "program": "[ap:6LLJ85]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-04",
+      "h": 5.227781573204406,
+      "h6": 3.6293015731941622,
+      "peak_count": 3,
+      "program": "[ap:6MU3WV]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-05",
+      "h": 2.724691296330205,
+      "h6": 1.8860623148414823,
+      "peak_count": 3,
+      "program": "[ap:6MU3WV]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 2.1257165523016734,
+      "h6": 0.8135739828458378,
+      "peak_count": 4,
+      "program": "[ap:6MU3WV]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-07",
+      "h": 2.823234722216924,
+      "h6": 1.5523758333921434,
+      "peak_count": 1,
+      "program": "[ap:6MU3WV]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-08",
+      "h": 2.434182036982642,
+      "h6": 0.910919814772076,
+      "peak_count": 3,
+      "program": "[ap:6MU3WV]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 1.2560388889047833,
+      "h6": 0.8079563889106115,
+      "peak_count": 5,
+      "program": "[ap:6MU3WV]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-14",
+      "h": 0.49730234312758115,
+      "h6": 0.49730234312758115,
+      "peak_count": 1,
+      "program": "[ap:6O22KA]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.9172100782009525,
+      "h6": 0.9172100782009525,
+      "peak_count": 1,
+      "program": "[ap:6VL7DO]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 0.5489502075063608,
+      "h6": 0.5489502075063608,
+      "peak_count": 1,
+      "program": "[ap:6Z9ZSL]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-09",
+      "h": 9.836639690678192,
+      "h6": 3.85401979035858,
+      "peak_count": 1,
+      "program": "[ap:70JRWN]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-10",
+      "h": 2.3297372990269807,
+      "h6": 2.3297372990269807,
+      "peak_count": 1,
+      "program": "[ap:70JRWN]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.22989750001165601,
+      "h6": 0.22989750001165601,
+      "peak_count": 1,
+      "program": "[ap:73PKGZ]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-11",
+      "h": 0.13754861109786565,
+      "h6": 0.13754861109786565,
+      "peak_count": 1,
+      "program": "[ap:77GF3K]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 1.5156233672165997,
+      "h6": 1.5156233672165997,
+      "peak_count": 1,
+      "program": "[ap:7HM0UO]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-03",
+      "h": 20.086583761953435,
+      "h6": 20.086583761953435,
+      "peak_count": 1,
+      "program": "[ap:7S00N0]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.3203199999862247,
+      "h6": 0.3203199999862247,
+      "peak_count": 1,
+      "program": "[ap:8Y0UNL]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.5420139954501819,
+      "h6": 0.5420139954501819,
+      "peak_count": 1,
+      "program": "[ap:96BR9R]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.8331512331874882,
+      "h6": 0.8331512331874882,
+      "peak_count": 1,
+      "program": "[ap:96BR9R]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-04",
+      "h": 0.36418670128856173,
+      "h6": 0.36418670128856173,
+      "peak_count": 1,
+      "program": "[ap:99IIF1]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-04",
+      "h": 0.2678591666618983,
+      "h6": 0.2678591666618983,
+      "peak_count": 1,
+      "program": "[ap:9WDV89]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-10",
+      "h": 0.4128683532116761,
+      "h6": 0.4128683532116761,
+      "peak_count": 1,
+      "program": "[ap:9XY000]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-10",
+      "h": 0.46111524628748884,
+      "h6": 0.46111524628748884,
+      "peak_count": 1,
+      "program": "[ap:ACYWHG]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 0.8289395064390908,
+      "h6": 0.8289395064390908,
+      "peak_count": 1,
+      "program": "[ap:ARB7R4]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 0.8609194957325936,
+      "h6": 0.8609194957325936,
+      "peak_count": 1,
+      "program": "[ap:B0NSRP]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.5439523658348432,
+      "h6": 0.5439523658348432,
+      "peak_count": 1,
+      "program": "[ap:B77D50]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-04",
+      "h": 10.44264507673619,
+      "h6": 10.44264507673619,
+      "peak_count": 1,
+      "program": "[ap:CA8WRA]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.1806864059773748,
+      "h6": 0.1806864059773748,
+      "peak_count": 1,
+      "program": "[ap:CJ66VY]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-04",
+      "h": 10.015430382468832,
+      "h6": 10.015430382468832,
+      "peak_count": 1,
+      "program": "[ap:CK7LCX]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.40677166660626723,
+      "h6": 0.40677166660626723,
+      "peak_count": 1,
+      "program": "[ap:COL7IJ]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-04",
+      "h": 0.49032888895935484,
+      "h6": 0.49032888895935484,
+      "peak_count": 1,
+      "program": "[ap:CVZ9RB]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-10",
+      "h": 0.3406929186150408,
+      "h6": 0.3406929186150408,
+      "peak_count": 1,
+      "program": "[ap:CYD3TH]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-06",
+      "h": 0.15859361112117767,
+      "h6": 0.15859361112117767,
+      "peak_count": 1,
+      "program": "[ap:D2IJCK]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 1.2173997221390407,
+      "h6": 1.2173997221390407,
+      "peak_count": 1,
+      "program": "[ap:DAM8B5]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-04",
+      "h": 12.620501247654964,
+      "h6": 12.620501247654964,
+      "peak_count": 1,
+      "program": "[ap:DOYXVB]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 0.5139740751265139,
+      "h6": 0.5139740751265139,
+      "peak_count": 1,
+      "program": "[ap:DX6KVV]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.44289715051149164,
+      "h6": 0.44289715051149164,
+      "peak_count": 1,
+      "program": "[ap:DX6KVV]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.5962900000148349,
+      "h6": 0.5962900000148349,
+      "peak_count": 1,
+      "program": "[ap:E1DMUA]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.655161711591064,
+      "h6": 0.655161711591064,
+      "peak_count": 1,
+      "program": "[ap:EDGQ38]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-16",
+      "h": 1.216281489425632,
+      "h6": 1.216281489425632,
+      "peak_count": 1,
+      "program": "[ap:EUE4JB]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.1735513423956686,
+      "h6": 0.1735513423956686,
+      "peak_count": 1,
+      "program": "[ap:EV734J]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-16",
+      "h": 0.7248936918607333,
+      "h6": 0.7248936918607333,
+      "peak_count": 1,
+      "program": "[ap:EY0Q2U]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-05",
+      "h": 37.83104368112202,
+      "h6": 37.83104368112202,
+      "peak_count": 1,
+      "program": "[ap:FOSDEM]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-06",
+      "h": 30.332479466807236,
+      "h6": 30.332479466807236,
+      "peak_count": 1,
+      "program": "[ap:FOSDEM]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-14",
+      "h": 0.2959664053565884,
+      "h6": 0.2959664053565884,
+      "peak_count": 1,
+      "program": "[ap:FOSDEM]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-08",
+      "h": 1.7981905555393962,
+      "h6": 1.7981905555393962,
+      "peak_count": 2,
+      "program": "[ap:FT6AU5]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-16",
+      "h": 0.10693574723205072,
+      "h6": 0.10693574723205072,
+      "peak_count": 1,
+      "program": "[ap:G436TY]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-13",
+      "h": 0.43111734066488905,
+      "h6": 0.43111734066488905,
+      "peak_count": 1,
+      "program": "[ap:GFOSSY]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-03",
+      "h": 5.450634166664547,
+      "h6": 5.450634166664547,
+      "peak_count": 1,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 1.4477450694309342,
+      "h6": 1.0965840277738041,
+      "peak_count": 4,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-05",
+      "h": 1.709707222205621,
+      "h6": 1.709707222205621,
+      "peak_count": 3,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 5.84705402781566,
+      "h6": 2.6420344444447093,
+      "peak_count": 2,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-07",
+      "h": 9.522805833220481,
+      "h6": 3.7820761110385255,
+      "peak_count": 1,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-08",
+      "h": 14.580477731297627,
+      "h6": 5.172682493558277,
+      "peak_count": 1,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-09",
+      "h": 2.662704752653025,
+      "h6": 2.1758316209773905,
+      "peak_count": 7,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-16",
+      "h": 2.07444643483792,
+      "h6": 2.07444643483792,
+      "peak_count": 2,
+      "program": "[ap:GRC9YD]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-03",
+      "h": 18.279244404484494,
+      "h6": 18.279244404484494,
+      "peak_count": 1,
+      "program": "[ap:GT9XZT]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-04",
+      "h": 0.35528666661845315,
+      "h6": 0.35528666661845315,
+      "peak_count": 1,
+      "program": "[ap:H6OTTK]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.44935277779897054,
+      "h6": 0.44935277779897054,
+      "peak_count": 1,
+      "program": "[ap:HF3TIV]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.39096516492355166,
+      "h6": 0.39096516492355166,
+      "peak_count": 1,
+      "program": "[ap:HHPPXT]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-06",
+      "h": 0.5918584100534876,
+      "h6": 0.5918584100534876,
+      "peak_count": 1,
+      "program": "[ap:I699C1]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-14",
+      "h": 1.453326117795728,
+      "h6": 1.453326117795728,
+      "peak_count": 1,
+      "program": "[ap:I7FALK]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 5.994189444382985,
+      "h6": 5.14814722220103,
+      "peak_count": 1,
+      "program": "[ap:I81BXE]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 3.882474444376098,
+      "h6": 3.882474444376098,
+      "peak_count": 1,
+      "program": "[ap:I9QK9X]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-07",
+      "h": 3.43330138888624,
+      "h6": 3.383420277767711,
+      "peak_count": 1,
+      "program": "[ap:ICS34R]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.27780373923725454,
+      "h6": 0.27780373923725454,
+      "peak_count": 1,
+      "program": "[ap:IE7IWQ]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.9296780063790624,
+      "h6": 0.9296780063790624,
+      "peak_count": 1,
+      "program": "[ap:ILUK6O]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-05",
+      "h": 0.9335294247859269,
+      "h6": 0.9335294247859269,
+      "peak_count": 1,
+      "program": "[ap:IP8A90]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 0.776995779719576,
+      "h6": 0.776995779719576,
+      "peak_count": 1,
+      "program": "[ap:JEDG6A]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.1971425030447453,
+      "h6": 0.1971425030447453,
+      "peak_count": 1,
+      "program": "[ap:JK99SP]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-10",
+      "h": 4.912883243083627,
+      "h6": 4.912883243083627,
+      "peak_count": 1,
+      "program": "[ap:JLDWAS]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.39261861112382673,
+      "h6": 0.39261861112382673,
+      "peak_count": 1,
+      "program": "[ap:JNP3R3]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 1.4229561980249397,
+      "h6": 1.4229561980249397,
+      "peak_count": 5,
+      "program": "[ap:JQ8GW5]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-13",
+      "h": 1.8565471704182195,
+      "h6": 1.8565471704182195,
+      "peak_count": 2,
+      "program": "[ap:JZL9NG]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.18643027775817447,
+      "h6": 0.18643027775817447,
+      "peak_count": 1,
+      "program": "[ap:K1FTUZ]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-06",
+      "h": 0.7540753718768064,
+      "h6": 0.7540753718768064,
+      "peak_count": 1,
+      "program": "[ap:KAEZZH]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-11",
+      "h": 0.2465482185556751,
+      "h6": 0.2465482185556751,
+      "peak_count": 1,
+      "program": "[ap:KHAGX8]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.3483711185705994,
+      "h6": 0.3483711185705994,
+      "peak_count": 1,
+      "program": "[ap:KN493W]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-12",
+      "h": 2.146469446890205,
+      "h6": 2.146469446890205,
+      "peak_count": 1,
+      "program": "[ap:KXR4PB]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.7210252777735392,
+      "h6": 0.7210252777735392,
+      "peak_count": 1,
+      "program": "[ap:L2HDEZ]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 1.113226111067666,
+      "h6": 1.113226111067666,
+      "peak_count": 1,
+      "program": "[ap:L8EVKI]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.326017124746614,
+      "h6": 0.326017124746614,
+      "peak_count": 1,
+      "program": "[ap:LEME1H]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.37189444442590075,
+      "h6": 0.37189444442590075,
+      "peak_count": 1,
+      "program": "[ap:LW6AQU]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.4699697222312291,
+      "h6": 0.4699697222312291,
+      "peak_count": 1,
+      "program": "[ap:M4TPC9]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-16",
+      "h": 3.512697431645769,
+      "h6": 3.3713753494843863,
+      "peak_count": 5,
+      "program": "[ap:MDQ6N8]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 1.0541510409361408,
+      "h6": 1.0541510409361408,
+      "peak_count": 1,
+      "program": "[ap:MGW5O3]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-15",
+      "h": 0.22899714356360865,
+      "h6": 0.22899714356360865,
+      "peak_count": 1,
+      "program": "[ap:MKX8JN]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.28612370873609294,
+      "h6": 0.28612370873609294,
+      "peak_count": 1,
+      "program": "[ap:MMFZWW]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.9516400666334157,
+      "h6": 0.9516400666334157,
+      "peak_count": 1,
+      "program": "[ap:MO95J5]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 1.4136970772341737,
+      "h6": 1.4136970772341737,
+      "peak_count": 1,
+      "program": "[ap:MR8WKF]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 0.6499068450751461,
+      "h6": 0.6499068450751461,
+      "peak_count": 1,
+      "program": "[ap:N4TK06]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-06",
+      "h": 0.3057933333184984,
+      "h6": 0.3057933333184984,
+      "peak_count": 1,
+      "program": "[ap:N6YYGS]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.34209805561436546,
+      "h6": 0.34209805561436546,
+      "peak_count": 1,
+      "program": "[ap:N9ISR0]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.4787430555290646,
+      "h6": 0.4787430555290646,
+      "peak_count": 1,
+      "program": "[ap:NOLTNV]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 1.4154795869287327,
+      "h6": 1.4154795869287327,
+      "peak_count": 1,
+      "program": "[ap:NQ9P21]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-08",
+      "h": 0.39488246528004417,
+      "h6": 0.39488246528004417,
+      "peak_count": 1,
+      "program": "[ap:NQM6E9]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.17311014171583297,
+      "h6": 0.17311014171583297,
+      "peak_count": 1,
+      "program": "[ap:NQM6E9]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.25452111111746895,
+      "h6": 0.25452111111746895,
+      "peak_count": 1,
+      "program": "[ap:NUCVFC]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-03",
+      "h": 2.350099722213215,
+      "h6": 2.350099722213215,
+      "peak_count": 2,
+      "program": "[ap:O6QON0]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-04",
+      "h": 4.061896944443385,
+      "h6": 4.061896944443385,
+      "peak_count": 1,
+      "program": "[ap:O6QON0]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-10",
+      "h": 0.19326379258666365,
+      "h6": 0.19326379258666365,
+      "peak_count": 1,
+      "program": "[ap:O7GPOR]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 1.4010495405035228,
+      "h6": 1.4010495405035228,
+      "peak_count": 1,
+      "program": "[ap:O8CA9O]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 0.5995048090200561,
+      "h6": 0.5995048090200561,
+      "peak_count": 1,
+      "program": "[ap:OCTYBD]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-13",
+      "h": 7.615948868920204,
+      "h6": 6.082032859838315,
+      "peak_count": 1,
+      "program": "[ap:OMEOGP]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.9178570015651701,
+      "h6": 0.9178570015651701,
+      "peak_count": 1,
+      "program": "[ap:OVI6X6]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-12",
+      "h": 1.3518945570696261,
+      "h6": 1.3518945570696261,
+      "peak_count": 1,
+      "program": "[ap:OZAXEW]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-05",
+      "h": 0.6548277777433396,
+      "h6": 0.6548277777433396,
+      "peak_count": 1,
+      "program": "[ap:OZKWI8]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-04",
+      "h": 9.152264926946755,
+      "h6": 9.152264926946755,
+      "peak_count": 1,
+      "program": "[ap:PJ05IF]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.5536733333269755,
+      "h6": 0.5536733333269755,
+      "peak_count": 1,
+      "program": "[ap:PTOHMM]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-07",
+      "h": 0.03953333331478966,
+      "h6": 0.03953333331478966,
+      "peak_count": 1,
+      "program": "[ap:PYVGH4]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-16",
+      "h": 5.498411324848383,
+      "h6": 5.498411324848383,
+      "peak_count": 1,
+      "program": "[ap:Q0MMT6]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-06",
+      "h": 0.3070404407345374,
+      "h6": 0.3070404407345374,
+      "peak_count": 1,
+      "program": "[ap:Q2UJA9]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.6601032494224364,
+      "h6": 0.6601032494224364,
+      "peak_count": 1,
+      "program": "[ap:Q3KVHJ]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.385674444437027,
+      "h6": 0.385674444437027,
+      "peak_count": 1,
+      "program": "[ap:QKWD3D]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-06",
+      "h": 1.6812963888380263,
+      "h6": 1.6812963888380263,
+      "peak_count": 1,
+      "program": "[ap:R242LX]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.9840122222238117,
+      "h6": 0.9840122222238117,
+      "peak_count": 1,
+      "program": "[ap:R48SVE]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.32018944442272185,
+      "h6": 0.32018944442272185,
+      "peak_count": 1,
+      "program": "[ap:R6SQ6S]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-10",
+      "h": 0.15408838994373902,
+      "h6": 0.15408838994373902,
+      "peak_count": 1,
+      "program": "[ap:RL7EN8]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 1.0597588329002456,
+      "h6": 1.0597588329002456,
+      "peak_count": 1,
+      "program": "[ap:RL7EN8]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-04",
+      "h": 52.81815781856599,
+      "h6": 52.81815781856599,
+      "peak_count": 1,
+      "program": "[ap:RNGDW3]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.5359819164254502,
+      "h6": 0.5359819164254502,
+      "peak_count": 1,
+      "program": "[ap:RXPQ8C]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-05",
+      "h": 0.19755666666560703,
+      "h6": 0.19755666666560703,
+      "peak_count": 1,
+      "program": "[ap:S7OCMV]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.806990081794138,
+      "h6": 0.806990081794138,
+      "peak_count": 1,
+      "program": "[ap:SS6GJY]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-08",
+      "h": 0.6360403319589372,
+      "h6": 0.6360403319589372,
+      "peak_count": 1,
+      "program": "[ap:T2JV4N]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-08",
+      "h": 3.068033171345451,
+      "h6": 3.068033171345451,
+      "peak_count": 1,
+      "program": "[ap:T3FCTW]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 1.3182217711492288,
+      "h6": 1.3182217711492288,
+      "peak_count": 1,
+      "program": "[ap:T7K162]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-12",
+      "h": 0.3598472222354677,
+      "h6": 0.3598472222354677,
+      "peak_count": 1,
+      "program": "[ap:TG7JC6]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-12",
+      "h": 0.888907697951478,
+      "h6": 0.888907697951478,
+      "peak_count": 1,
+      "program": "[ap:TL4SEE]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-08",
+      "h": 0.8045767832566717,
+      "h6": 0.8045767832566717,
+      "peak_count": 1,
+      "program": "[ap:TMD1NL]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-13",
+      "h": 0.2620645796045694,
+      "h6": 0.2620645796045694,
+      "peak_count": 1,
+      "program": "[ap:TO19IJ]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-04",
+      "h": 0.5639998936974329,
+      "h6": 0.5639998936974329,
+      "peak_count": 1,
+      "program": "[ap:TPYUKY]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-15",
+      "h": 2.310911978571489,
+      "h6": 2.310911978571489,
+      "peak_count": 4,
+      "program": "[ap:TZ75CF]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-11",
+      "h": 0.6652017189124161,
+      "h6": 0.6652017189124161,
+      "peak_count": 1,
+      "program": "[ap:U3GPQ3]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.1967527777618832,
+      "h6": 0.1967527777618832,
+      "peak_count": 1,
+      "program": "[ap:U3JS5Z]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-11",
+      "h": 0.2699683333105511,
+      "h6": 0.2699683333105511,
+      "peak_count": 1,
+      "program": "[ap:U52Z4H]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.6218965334275476,
+      "h6": 0.6218965334275476,
+      "peak_count": 1,
+      "program": "[ap:U65VH5]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-12",
+      "h": 2.980286111103164,
+      "h6": 2.980286111103164,
+      "peak_count": 1,
+      "program": "[ap:UFZ5ZE]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-12",
+      "h": 2.029232181439499,
+      "h6": 2.029232181439499,
+      "peak_count": 1,
+      "program": "[ap:UI109F]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-15",
+      "h": 0.42418399374698335,
+      "h6": 0.42418399374698335,
+      "peak_count": 1,
+      "program": "[ap:UKJZQT]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-07",
+      "h": 0.9137824999623828,
+      "h6": 0.9137824999623828,
+      "peak_count": 1,
+      "program": "[ap:UP5Y4H]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.32135728060814117,
+      "h6": 0.32135728060814117,
+      "peak_count": 1,
+      "program": "[ap:UQ2BEE]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 0.5770616666475932,
+      "h6": 0.5770616666475932,
+      "peak_count": 1,
+      "program": "[ap:URMXUZ]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-04",
+      "h": 12.079304633319087,
+      "h6": 12.079304633319087,
+      "peak_count": 1,
+      "program": "[ap:V5F0ET]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-10",
+      "h": 5.001794166564942,
+      "h6": 3.151708055535952,
+      "peak_count": 1,
+      "program": "[ap:VSDYWR]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-08",
+      "h": 0.30819687952951047,
+      "h6": 0.30819687952951047,
+      "peak_count": 1,
+      "program": "[ap:W0JIUO]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-06",
+      "h": 0.9911774559640345,
+      "h6": 0.9911774559640345,
+      "peak_count": 2,
+      "program": "[ap:W5MRA2]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-06",
+      "h": 0.3435844444566303,
+      "h6": 0.3435844444566303,
+      "peak_count": 1,
+      "program": "[ap:WH3T1E]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 1.2506596208382235,
+      "h6": 1.2506596208382235,
+      "peak_count": 1,
+      "program": "[ap:WJGCIM]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-16",
+      "h": 1.0079387504064623,
+      "h6": 1.0079387504064623,
+      "peak_count": 1,
+      "program": "[ap:WMQ8VQ]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-04",
+      "h": 0.2728574999173482,
+      "h6": 0.2728574999173482,
+      "peak_count": 1,
+      "program": "[ap:WUXJXZ]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-16",
+      "h": 2.9290314657810397,
+      "h6": 2.9290314657810397,
+      "peak_count": 1,
+      "program": "[ap:X86O01]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-15",
+      "h": 0.4833310656874879,
+      "h6": 0.4833310656874879,
+      "peak_count": 1,
+      "program": "[ap:XF455J]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-03",
+      "h": 0.4657987492609008,
+      "h6": 0.4657987492609008,
+      "peak_count": 1,
+      "program": "[ap:XLAPFQ]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-13",
+      "h": 0.423698137314054,
+      "h6": 0.423698137314054,
+      "peak_count": 1,
+      "program": "[ap:XOHQ0Y]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-06",
+      "h": 0.4159886111153497,
+      "h6": 0.4159886111153497,
+      "peak_count": 1,
+      "program": "[ap:XWRUP2]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-08",
+      "h": 0.2838069351199344,
+      "h6": 0.2838069351199344,
+      "peak_count": 1,
+      "program": "[ap:XY7ZON]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-07",
+      "h": 0.9185577778021494,
+      "h6": 0.9185577778021494,
+      "peak_count": 1,
+      "program": "[ap:YHL310]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-08",
+      "h": 1.0439083333147896,
+      "h6": 1.0439083333147896,
+      "peak_count": 1,
+      "program": "[ap:YHL310]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-09",
+      "h": 0.2530932636574244,
+      "h6": 0.2530932636574244,
+      "peak_count": 1,
+      "program": "[ap:YKR2ZS]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-08",
+      "h": 1.158274629127622,
+      "h6": 1.158274629127622,
+      "peak_count": 1,
+      "program": "[ap:YL0DLG]"
+    },
+    {
+      "band": "occasional",
+      "day": "2026-11-11",
+      "h": 0.2432041666905085,
+      "h6": 0.2432041666905085,
+      "peak_count": 1,
+      "program": "[ap:YP4ZC3]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-03",
+      "h": 1.3972141666544808,
+      "h6": 1.3972141666544808,
+      "peak_count": 1,
+      "program": "[ap:Z362II]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-15",
+      "h": 0.8545636712027618,
+      "h6": 0.8545636712027618,
+      "peak_count": 1,
+      "program": "[ap:Z8DZPK]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-16",
+      "h": 1.0592513244839556,
+      "h6": 1.0592513244839556,
+      "peak_count": 1,
+      "program": "[ap:Z9KV28]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 0.8027452431902976,
+      "h6": 0.8027452431902976,
+      "peak_count": 1,
+      "program": "[ap:ZBPB8O]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-10",
+      "h": 0.8383955697789669,
+      "h6": 0.8383955697789669,
+      "peak_count": 1,
+      "program": "[ap:ZBPB8O]"
+    },
+    {
+      "band": null,
+      "day": "2026-11-04",
+      "h": 13.675519266543393,
+      "h6": 13.572399329156331,
+      "peak_count": 2,
+      "program": "[ap:ZN65YR]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-05",
+      "h": 1.5212680556376774,
+      "h6": 1.5212680556376774,
+      "peak_count": 1,
+      "program": "[ap:ZN65YR]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-06",
+      "h": 2.589317083325651,
+      "h6": 1.2232059722145399,
+      "peak_count": 2,
+      "program": "[ap:ZN65YR]"
+    },
+    {
+      "band": "working",
+      "day": "2026-11-07",
+      "h": 4.592913611133894,
+      "h6": 4.042629166642826,
+      "peak_count": 1,
+      "program": "[ap:ZN65YR]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-09",
+      "h": 1.2022827191849437,
+      "h6": 1.2022827191849437,
+      "peak_count": 2,
+      "program": "[ap:ZN65YR]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-12",
+      "h": 0.5640585748627953,
+      "h6": 0.5640585748627953,
+      "peak_count": 1,
+      "program": "[ap:ZRVDPR]"
+    },
+    {
+      "band": "daily",
+      "day": "2026-11-06",
+      "h": 0.6117947222126855,
+      "h6": 0.6117947222126855,
+      "peak_count": 1,
+      "program": "[ap:ZVJHI1]"
+    }
+  ],
+  "queries": {
+    "quick_life_parameters": [
+      1792972829.685,
+      1794873600.0
+    ],
+    "quick_life_start": "SELECT min(timestamp) FROM calls WHERE timestamp<?",
+    "quota_fits": "usage_db_report.quota_fits on the same fourteen-day snapshot",
+    "range_parameters": [
+      1793664000.0,
+      1794873600.0
+    ],
+    "rows": [
+      "SELECT c.*, s.seat_role, s.program_root, s.stamp_program, s.attribution, p.kind AS program_kind,\n               s.thinking_level AS session_level, s.model AS session_model\n        FROM calls c LEFT JOIN sessions s ON s.id=c.session_id\n        LEFT JOIN programs p ON p.id=s.program_root\n        WHERE c.timestamp>=? AND c.timestamp<? ORDER BY c.session_id,c.timestamp,c.id",
+      "SELECT t.matched_call,t.payload FROM tap_observations t\n            JOIN calls c ON c.id=t.matched_call\n            WHERE c.timestamp>=? AND c.timestamp<? AND\n                  (c.thinking_level IS NULL OR c.thinking_level IN ('','default'))"
+    ]
+  },
+  "quick_conductor": {
+    "note": "The clamped prior is the figure A3 copies; the raw median is evidence.",
+    "population": [
+      {
+        "conductor_equivalent_hours": 0.6325626599819485,
+        "life_hours": 0.955166666706403,
+        "program": "[ap:00HJM6]",
+        "ratio": 0.6622537008783455
+      },
+      {
+        "conductor_equivalent_hours": 0.7454229194555969,
+        "life_hours": 0.491663888891538,
+        "program": "[ap:01X2OF]",
+        "ratio": 1.5161229781104355
+      },
+      {
+        "conductor_equivalent_hours": 0.7819702778259913,
+        "life_hours": 0.7819702778259913,
+        "program": "[ap:0HS2ZY]",
+        "ratio": 1.0
+      },
+      {
+        "conductor_equivalent_hours": 0.6562375024403283,
+        "life_hours": 0.5464997222026189,
+        "program": "[ap:0N55ZC]",
+        "ratio": 1.2008011638055751
+      },
+      {
+        "conductor_equivalent_hours": 0.6936488857178603,
+        "life_hours": 4.179368611110581,
+        "program": "[ap:0ORUG2]",
+        "ratio": 0.16596977923264286
+      },
+      {
+        "conductor_equivalent_hours": 0.5350592180730914,
+        "life_hours": 0.3578747222158644,
+        "program": "[ap:0POJU7]",
+        "ratio": 1.495102014358958
+      },
+      {
+        "conductor_equivalent_hours": 0.19455750001801383,
+        "life_hours": 0.1972572222020891,
+        "program": "[ap:0ZOJC0]",
+        "ratio": 0.9863136966345931
+      },
+      {
+        "conductor_equivalent_hours": 0.5842564796765436,
+        "life_hours": 0.16760638892650603,
+        "program": "[ap:1F7XN3]",
+        "ratio": 3.485884299629742
+      },
+      {
+        "conductor_equivalent_hours": 0.6036140485267096,
+        "life_hours": 0.37960472226142883,
+        "program": "[ap:1L6HXL]",
+        "ratio": 1.5901120642830373
+      },
+      {
+        "conductor_equivalent_hours": 0.4885030049935917,
+        "life_hours": 0.22871749997138976,
+        "program": "[ap:1RMHCQ]",
+        "ratio": 2.1358357146029423
+      },
+      {
+        "conductor_equivalent_hours": 0.49490148532211187,
+        "life_hours": 0.3451505555046929,
+        "program": "[ap:1UCIMG]",
+        "ratio": 1.4338713278280752
+      },
+      {
+        "conductor_equivalent_hours": 2.4533869631362526,
+        "life_hours": 1.9529255555735694,
+        "program": "[ap:1Z42DE]",
+        "ratio": 1.2562624090479981
+      },
+      {
+        "conductor_equivalent_hours": 0.6613964958761908,
+        "life_hours": 8.104546944432789,
+        "program": "[ap:20BBVL]",
+        "ratio": 0.08160807759038526
+      },
+      {
+        "conductor_equivalent_hours": 0.7293374321513748,
+        "life_hours": 0.6873644444677565,
+        "program": "[ap:2EFNLU]",
+        "ratio": 1.0610636584732267
+      },
+      {
+        "conductor_equivalent_hours": 2.43504727036734,
+        "life_hours": 1.7399452777703603,
+        "program": "[ap:2MGZ26]",
+        "ratio": 1.3994964677784079
+      },
+      {
+        "conductor_equivalent_hours": 0.5022755555311839,
+        "life_hours": 0.5063130555550257,
+        "program": "[ap:2PBCVN]",
+        "ratio": 0.9920256845452743
+      },
+      {
+        "conductor_equivalent_hours": 1.2826614883820553,
+        "life_hours": 0.7206513888306088,
+        "program": "[ap:2RRCHP]",
+        "ratio": 1.7798640344860956
+      },
+      {
+        "conductor_equivalent_hours": 2.1848257664367634,
+        "life_hours": 2.0578216666645472,
+        "program": "[ap:2U1D0Z]",
+        "ratio": 1.0617177386309051
+      },
+      {
+        "conductor_equivalent_hours": 5.609195555514759,
+        "life_hours": 5.615441666642825,
+        "program": "[ap:2Y8ZEF]",
+        "ratio": 0.9988876901410677
+      },
+      {
+        "conductor_equivalent_hours": 0.6697158651033274,
+        "life_hours": 0.48708861112594604,
+        "program": "[ap:3009OO]",
+        "ratio": 1.3749364074746546
+      },
+      {
+        "conductor_equivalent_hours": 0.581040589556365,
+        "life_hours": 0.6934836110803816,
+        "program": "[ap:3FEV96]",
+        "ratio": 0.8378577089243089
+      },
+      {
+        "conductor_equivalent_hours": 0.590416193376893,
+        "life_hours": 0.5209002777602938,
+        "program": "[ap:3L7DLD]",
+        "ratio": 1.1334534047773897
+      },
+      {
+        "conductor_equivalent_hours": 0.7696898220745476,
+        "life_hours": 0.3597619444794125,
+        "program": "[ap:3STZPZ]",
+        "ratio": 2.139442022385982
+      },
+      {
+        "conductor_equivalent_hours": 1.6571093636511116,
+        "life_hours": 0.7339708332882987,
+        "program": "[ap:47OHXT]",
+        "ratio": 2.2577318995456737
+      },
+      {
+        "conductor_equivalent_hours": 0.5287522963267012,
+        "life_hours": 0.32028499994013043,
+        "program": "[ap:47PQZ0]",
+        "ratio": 1.6508806107858272
+      },
+      {
+        "conductor_equivalent_hours": 0.637342584295035,
+        "life_hours": 0.7667499999867545,
+        "program": "[ap:4A5ZTX]",
+        "ratio": 0.8312260636531399
+      },
+      {
+        "conductor_equivalent_hours": 0.6533550290332243,
+        "life_hours": 0.5297052778138055,
+        "program": "[ap:4F1TOP]",
+        "ratio": 1.2334312237358571
+      },
+      {
+        "conductor_equivalent_hours": 5.35896972225772,
+        "life_hours": 5.3602247222264605,
+        "program": "[ap:4Q1GMD]",
+        "ratio": 0.9997658680309547
+      },
+      {
+        "conductor_equivalent_hours": 1.5314507711882996,
+        "life_hours": 1.024517500003179,
+        "program": "[ap:4Z4BAI]",
+        "ratio": 1.4948019640304315
+      },
+      {
+        "conductor_equivalent_hours": 0.5827208535719192,
+        "life_hours": 0.46111249996556175,
+        "program": "[ap:55VTVI]",
+        "ratio": 1.263728165285998
+      },
+      {
+        "conductor_equivalent_hours": 0.5314927200470853,
+        "life_hours": 0.3096683333317439,
+        "program": "[ap:5GOYDK]",
+        "ratio": 1.7163289327284996
+      },
+      {
+        "conductor_equivalent_hours": 0.4280842910950359,
+        "life_hours": 0.6077280555831062,
+        "program": "[ap:5HZZIH]",
+        "ratio": 0.7044010674878178
+      },
+      {
+        "conductor_equivalent_hours": 1.7607481273577814,
+        "life_hours": 2.3018600000275504,
+        "program": "[ap:5P2HZN]",
+        "ratio": 0.7649240732871275
+      },
+      {
+        "conductor_equivalent_hours": 0.4851344444354375,
+        "life_hours": 0.48748055557409925,
+        "program": "[ap:5UCCLX]",
+        "ratio": 0.9951872723704872
+      },
+      {
+        "conductor_equivalent_hours": 0.5462147029204831,
+        "life_hours": 0.2910163888666365,
+        "program": "[ap:65KKCQ]",
+        "ratio": 1.8769207639738663
+      },
+      {
+        "conductor_equivalent_hours": 0.79647151243844,
+        "life_hours": 0.5148500000105963,
+        "program": "[ap:6BAKI4]",
+        "ratio": 1.5469972077732301
+      },
+      {
+        "conductor_equivalent_hours": 3.6229484320121146,
+        "life_hours": 7.251101944446564,
+        "program": "[ap:6DP6E3]",
+        "ratio": 0.4996410834889502
+      },
+      {
+        "conductor_equivalent_hours": 0.48160490196846983,
+        "life_hours": 0.3348236111137602,
+        "program": "[ap:6LLJ85]",
+        "ratio": 1.438383931068825
+      },
+      {
+        "conductor_equivalent_hours": 0.5773048290065599,
+        "life_hours": 0.43152583334181044,
+        "program": "[ap:6O22KA]",
+        "ratio": 1.337822175177351
+      },
+      {
+        "conductor_equivalent_hours": 0.5958380013983312,
+        "life_hours": 0.5808936111132303,
+        "program": "[ap:6VL7DO]",
+        "ratio": 1.025726553019685
+      },
+      {
+        "conductor_equivalent_hours": 0.5648230986006797,
+        "life_hours": 0.6122891666491826,
+        "program": "[ap:6Z9ZSL]",
+        "ratio": 0.9224776941452908
+      },
+      {
+        "conductor_equivalent_hours": 2.504068045792715,
+        "life_hours": 18.967515555553966,
+        "program": "[ap:70JRWN]",
+        "ratio": 0.13201876853394684
+      },
+      {
+        "conductor_equivalent_hours": 0.6060317438163165,
+        "life_hours": 0.3042613889111413,
+        "program": "[ap:73PKGZ]",
+        "ratio": 1.9918128487650677
+      },
+      {
+        "conductor_equivalent_hours": 0.4304903066761513,
+        "life_hours": 0.15390305558840434,
+        "program": "[ap:77GF3K]",
+        "ratio": 2.797152434890228
+      },
+      {
+        "conductor_equivalent_hours": 1.3721894622718622,
+        "life_hours": 1.7322116667032241,
+        "program": "[ap:7HM0UO]",
+        "ratio": 0.7921603858513651
+      },
+      {
+        "conductor_equivalent_hours": 0.7546693797389606,
+        "life_hours": 0.9671227777666516,
+        "program": "[ap:7S00N0]",
+        "ratio": 0.7803242743198507
+      },
+      {
+        "conductor_equivalent_hours": 0.6058805933137413,
+        "life_hours": 0.3394194444682863,
+        "program": "[ap:8Y0UNL]",
+        "ratio": 1.785049746524913
+      },
+      {
+        "conductor_equivalent_hours": 0.6266065966714032,
+        "life_hours": 1.9022755555311839,
+        "program": "[ap:96BR9R]",
+        "ratio": 0.3293984380177939
+      },
+      {
+        "conductor_equivalent_hours": 0.525394674589482,
+        "life_hours": 0.23667472223440805,
+        "program": "[ap:99IIF1]",
+        "ratio": 2.219901938108621
+      },
+      {
+        "conductor_equivalent_hours": 0.5877040688402548,
+        "life_hours": 0.28739638891485003,
+        "program": "[ap:9WDV89]",
+        "ratio": 2.044925028666175
+      },
+      {
+        "conductor_equivalent_hours": 0.8002617932816658,
+        "life_hours": 0.5816308332814111,
+        "program": "[ap:9XY000]",
+        "ratio": 1.3758930020384155
+      },
+      {
+        "conductor_equivalent_hours": 0.8905224543078893,
+        "life_hours": 0.7461341666513019,
+        "program": "[ap:ACYWHG]",
+        "ratio": 1.1935151801245227
+      },
+      {
+        "conductor_equivalent_hours": 0.671355327923767,
+        "life_hours": 0.5409055555529064,
+        "program": "[ap:ARB7R4]",
+        "ratio": 1.2411692226705207
+      },
+      {
+        "conductor_equivalent_hours": 0.7907425758909314,
+        "life_hours": 0.9804530555672116,
+        "program": "[ap:B0NSRP]",
+        "ratio": 0.8065073298521886
+      },
+      {
+        "conductor_equivalent_hours": 0.47391286784909453,
+        "life_hours": 0.35109055558840435,
+        "program": "[ap:B77D50]",
+        "ratio": 1.34983086359258
+      },
+      {
+        "conductor_equivalent_hours": 0.6442650651977908,
+        "life_hours": 0.3483147221803665,
+        "program": "[ap:CA8WRA]",
+        "ratio": 1.84966360642136
+      },
+      {
+        "conductor_equivalent_hours": 0.6430556396991992,
+        "life_hours": 0.6305533333619435,
+        "program": "[ap:CJ66VY]",
+        "ratio": 1.0198275160494303
+      },
+      {
+        "conductor_equivalent_hours": 1.2098674472561273,
+        "life_hours": 0.7411272221803665,
+        "program": "[ap:CK7LCX]",
+        "ratio": 1.6324693130239445
+      },
+      {
+        "conductor_equivalent_hours": 1.3970671934335201,
+        "life_hours": 0.8251972221665912,
+        "program": "[ap:COL7IJ]",
+        "ratio": 1.6930100537244412
+      },
+      {
+        "conductor_equivalent_hours": 0.5622572123147703,
+        "life_hours": 0.5129286111063427,
+        "program": "[ap:CVZ9RB]",
+        "ratio": 1.096170500417261
+      },
+      {
+        "conductor_equivalent_hours": 0.5355425064886306,
+        "life_hours": 0.4447155555089315,
+        "program": "[ap:CYD3TH]",
+        "ratio": 1.2042360557317517
+      },
+      {
+        "conductor_equivalent_hours": 0.6152177162606184,
+        "life_hours": 0.17903638886080847,
+        "program": "[ap:D2IJCK]",
+        "ratio": 3.4362719231279755
+      },
+      {
+        "conductor_equivalent_hours": 2.4247719230508227,
+        "life_hours": 1.234402777751287,
+        "program": "[ap:DAM8B5]",
+        "ratio": 1.9643279865815213
+      },
+      {
+        "conductor_equivalent_hours": 0.8260047814529726,
+        "life_hours": 0.46695111109150783,
+        "program": "[ap:DOYXVB]",
+        "ratio": 1.7689320398492456
+      },
+      {
+        "conductor_equivalent_hours": 1.8856049162218196,
+        "life_hours": 2.909290833340751,
+        "program": "[ap:DX6KVV]",
+        "ratio": 0.6481321477428819
+      },
+      {
+        "conductor_equivalent_hours": 0.9263296653980244,
+        "life_hours": 1.0824063889185587,
+        "program": "[ap:E1DMUA]",
+        "ratio": 0.8558057998193527
+      },
+      {
+        "conductor_equivalent_hours": 0.7683538256781487,
+        "life_hours": 0.47575027777089013,
+        "program": "[ap:EDGQ38]",
+        "ratio": 1.6150360001432713
+      },
+      {
+        "conductor_equivalent_hours": 1.1173723979318497,
+        "life_hours": 1.2498222222593096,
+        "program": "[ap:EUE4JB]",
+        "ratio": 0.8940250685509258
+      },
+      {
+        "conductor_equivalent_hours": 0.44039472222328185,
+        "life_hours": 0.445365555551317,
+        "program": "[ap:EV734J]",
+        "ratio": 0.9888387566885773
+      },
+      {
+        "conductor_equivalent_hours": 1.5881745652441202,
+        "life_hours": 0.8550438888867696,
+        "program": "[ap:EY0Q2U]",
+        "ratio": 1.8574187663183643
+      },
+      {
+        "conductor_equivalent_hours": 6.157069960391226,
+        "life_hours": 214.4908338888486,
+        "program": "[ap:FOSDEM]",
+        "ratio": 0.028705515516723124
+      },
+      {
+        "conductor_equivalent_hours": 3.6594975351545886,
+        "life_hours": 2.9492633333471088,
+        "program": "[ap:FT6AU5]",
+        "ratio": 1.240817492889466
+      },
+      {
+        "conductor_equivalent_hours": 0.4526559349668122,
+        "life_hours": 0.12302805556191339,
+        "program": "[ap:G436TY]",
+        "ratio": 3.6792903285301044
+      },
+      {
+        "conductor_equivalent_hours": 0.5134407947980111,
+        "life_hours": 0.3655230555269453,
+        "program": "[ap:GFOSSY]",
+        "ratio": 1.4046741704372783
+      },
+      {
+        "conductor_equivalent_hours": 0.6384080552032111,
+        "life_hours": 0.7576786111460792,
+        "program": "[ap:GT9XZT]",
+        "ratio": 0.8425842379759709
+      },
+      {
+        "conductor_equivalent_hours": 0.8694181754394589,
+        "life_hours": 0.4549647221962611,
+        "program": "[ap:H6OTTK]",
+        "ratio": 1.910957340258158
+      },
+      {
+        "conductor_equivalent_hours": 0.47271138893233405,
+        "life_hours": 0.47536166667938234,
+        "program": "[ap:HF3TIV]",
+        "ratio": 0.9944247129442269
+      },
+      {
+        "conductor_equivalent_hours": 0.6247587754960027,
+        "life_hours": 0.25881194445821976,
+        "program": "[ap:HHPPXT]",
+        "ratio": 2.4139487719696726
+      },
+      {
+        "conductor_equivalent_hours": 0.5045292251409697,
+        "life_hours": 0.5824108333720102,
+        "program": "[ap:I699C1]",
+        "ratio": 0.8662771985539385
+      },
+      {
+        "conductor_equivalent_hours": 0.6436505878249149,
+        "life_hours": 0.5900361110766729,
+        "program": "[ap:I7FALK]",
+        "ratio": 1.0908664329890057
+      },
+      {
+        "conductor_equivalent_hours": 6.924623333281941,
+        "life_hours": 6.930601666635937,
+        "program": "[ap:I81BXE]",
+        "ratio": 0.9991374005257327
+      },
+      {
+        "conductor_equivalent_hours": 5.563696666691039,
+        "life_hours": 5.572527222235998,
+        "program": "[ap:I9QK9X]",
+        "ratio": 0.9984153409767614
+      },
+      {
+        "conductor_equivalent_hours": 0.6353472154481303,
+        "life_hours": 0.3137274999750985,
+        "program": "[ap:IE7IWQ]",
+        "ratio": 2.025156275744268
+      },
+      {
+        "conductor_equivalent_hours": 0.5216806429512331,
+        "life_hours": 0.6421638889445199,
+        "program": "[ap:ILUK6O]",
+        "ratio": 0.8123792881108329
+      },
+      {
+        "conductor_equivalent_hours": 2.6887075000339085,
+        "life_hours": 4.385047777824932,
+        "program": "[ap:IP8A90]",
+        "ratio": 0.6131535244908003
+      },
+      {
+        "conductor_equivalent_hours": 2.172157872926607,
+        "life_hours": 1.5944944443967608,
+        "program": "[ap:JEDG6A]",
+        "ratio": 1.3622862597984098
+      },
+      {
+        "conductor_equivalent_hours": 0.6986917764847242,
+        "life_hours": 0.24239527775181666,
+        "program": "[ap:JK99SP]",
+        "ratio": 2.882447970789678
+      },
+      {
+        "conductor_equivalent_hours": 0.5458347850643326,
+        "life_hours": 0.509124999973509,
+        "program": "[ap:JLDWAS]",
+        "ratio": 1.0721036780608566
+      },
+      {
+        "conductor_equivalent_hours": 0.8864710179465698,
+        "life_hours": 0.7062741666369968,
+        "program": "[ap:JNP3R3]",
+        "ratio": 1.2551372538055587
+      },
+      {
+        "conductor_equivalent_hours": 0.198753333290418,
+        "life_hours": 0.20201305554972754,
+        "program": "[ap:K1FTUZ]",
+        "ratio": 0.9838638039980188
+      },
+      {
+        "conductor_equivalent_hours": 2.5634611704140196,
+        "life_hours": 0.7784619443946414,
+        "program": "[ap:KAEZZH]",
+        "ratio": 3.292981999791209
+      },
+      {
+        "conductor_equivalent_hours": 0.6146471929731984,
+        "life_hours": 0.19503250002861022,
+        "program": "[ap:KHAGX8]",
+        "ratio": 3.151511634640549
+      },
+      {
+        "conductor_equivalent_hours": 0.510214416852849,
+        "life_hours": 0.2974641666809718,
+        "program": "[ap:KN493W]",
+        "ratio": 1.7152130374077974
+      },
+      {
+        "conductor_equivalent_hours": 0.6153069645980602,
+        "life_hours": 1.0541619444555705,
+        "program": "[ap:KXR4PB]",
+        "ratio": 0.5836930158922023
+      },
+      {
+        "conductor_equivalent_hours": 0.16277078117758045,
+        "life_hours": 1.0957694444391461,
+        "program": "[ap:L2HDEZ]",
+        "ratio": 0.14854473448188943
+      },
+      {
+        "conductor_equivalent_hours": 1.1303061923993016,
+        "life_hours": 1.1260572222206329,
+        "program": "[ap:L8EVKI]",
+        "ratio": 1.0037733163953158
+      },
+      {
+        "conductor_equivalent_hours": 0.569067918567927,
+        "life_hours": 0.286450555589464,
+        "program": "[ap:LEME1H]",
+        "ratio": 1.9866183097354695
+      },
+      {
+        "conductor_equivalent_hours": 0.5775827778047985,
+        "life_hours": 0.5811874999602635,
+        "program": "[ap:LW6AQU]",
+        "ratio": 0.993797660555825
+      },
+      {
+        "conductor_equivalent_hours": 0.5795208756581844,
+        "life_hours": 0.5636275000042386,
+        "program": "[ap:M4TPC9]",
+        "ratio": 1.0281983679891886
+      },
+      {
+        "conductor_equivalent_hours": 13.152386595986183,
+        "life_hours": 6.793636666668786,
+        "program": "[ap:MDQ6N8]",
+        "ratio": 1.9359861648938266
+      },
+      {
+        "conductor_equivalent_hours": 0.7980962444739574,
+        "life_hours": 0.9315844444433848,
+        "program": "[ap:MGW5O3]",
+        "ratio": 0.8567084274907728
+      },
+      {
+        "conductor_equivalent_hours": 0.5175494083413036,
+        "life_hours": 0.3165224999851651,
+        "program": "[ap:MKX8JN]",
+        "ratio": 1.6351109585118289
+      },
+      {
+        "conductor_equivalent_hours": 0.6131688057574963,
+        "life_hours": 0.2086572222577201,
+        "program": "[ap:MMFZWW]",
+        "ratio": 2.9386416589028936
+      },
+      {
+        "conductor_equivalent_hours": 0.49914643212087056,
+        "life_hours": 0.5106980555587345,
+        "program": "[ap:MO95J5]",
+        "ratio": 0.9773807177996287
+      },
+      {
+        "conductor_equivalent_hours": 0.9986116822667138,
+        "life_hours": 0.8240127778053283,
+        "program": "[ap:MR8WKF]",
+        "ratio": 1.2118885885803996
+      },
+      {
+        "conductor_equivalent_hours": 0.5402241780718038,
+        "life_hours": 0.7572491667005751,
+        "program": "[ap:N4TK06]",
+        "ratio": 0.7134034632558593
+      },
+      {
+        "conductor_equivalent_hours": 0.5301878008979478,
+        "life_hours": 0.328482500049803,
+        "program": "[ap:N6YYGS]",
+        "ratio": 1.6140518926200427
+      },
+      {
+        "conductor_equivalent_hours": 0.4395175000031789,
+        "life_hours": 0.44294277780585817,
+        "program": "[ap:N9ISR0]",
+        "ratio": 0.9922669970607794
+      },
+      {
+        "conductor_equivalent_hours": 0.7853670210425983,
+        "life_hours": 0.4994147222571903,
+        "program": "[ap:NOLTNV]",
+        "ratio": 1.572574828176866
+      },
+      {
+        "conductor_equivalent_hours": 0.7224536110957464,
+        "life_hours": 0.728747499982516,
+        "program": "[ap:NQ9P21]",
+        "ratio": 0.991363416153166
+      },
+      {
+        "conductor_equivalent_hours": 1.112244759093318,
+        "life_hours": 0.7273052777846655,
+        "program": "[ap:NQM6E9]",
+        "ratio": 1.5292680983715097
+      },
+      {
+        "conductor_equivalent_hours": 0.33819333328141105,
+        "life_hours": 0.34077916661898294,
+        "program": "[ap:NUCVFC]",
+        "ratio": 0.9924119970031412
+      },
+      {
+        "conductor_equivalent_hours": 0.5719723011382034,
+        "life_hours": 0.3065305555529065,
+        "program": "[ap:O7GPOR]",
+        "ratio": 1.8659552556074048
+      },
+      {
+        "conductor_equivalent_hours": 0.7648097209027057,
+        "life_hours": 1.2884947222471237,
+        "program": "[ap:O8CA9O]",
+        "ratio": 0.5935683768800264
+      },
+      {
+        "conductor_equivalent_hours": 1.0060984271670925,
+        "life_hours": 0.6016386111577352,
+        "program": "[ap:OCTYBD]",
+        "ratio": 1.672263728604542
+      },
+      {
+        "conductor_equivalent_hours": 11.104808201219509,
+        "life_hours": 8.13105472220315,
+        "program": "[ap:OMEOGP]",
+        "ratio": 1.3657278890149451
+      },
+      {
+        "conductor_equivalent_hours": 0.6298866694644413,
+        "life_hours": 0.9972963888777627,
+        "program": "[ap:OVI6X6]",
+        "ratio": 0.6315942547162332
+      },
+      {
+        "conductor_equivalent_hours": 0.7011133650178927,
+        "life_hours": 0.7848036111063428,
+        "program": "[ap:OZAXEW]",
+        "ratio": 0.8933615430611087
+      },
+      {
+        "conductor_equivalent_hours": 0.7383900000651678,
+        "life_hours": 0.7466636111338933,
+        "program": "[ap:OZKWI8]",
+        "ratio": 0.9889192255450066
+      },
+      {
+        "conductor_equivalent_hours": 0.7301210107249381,
+        "life_hours": 0.32811888886822593,
+        "program": "[ap:PJ05IF]",
+        "ratio": 2.2251721418517847
+      },
+      {
+        "conductor_equivalent_hours": 1.424803125026011,
+        "life_hours": 0.5729516666465335,
+        "program": "[ap:PTOHMM]",
+        "ratio": 2.4867771715637637
+      },
+      {
+        "conductor_equivalent_hours": 0.05823000000582801,
+        "life_hours": 0.0618363889058431,
+        "program": "[ap:PYVGH4]",
+        "ratio": 0.9416785332418673
+      },
+      {
+        "conductor_equivalent_hours": 3.885863042529338,
+        "life_hours": 5.357193055616484,
+        "program": "[ap:Q0MMT6]",
+        "ratio": 0.7253543044254112
+      },
+      {
+        "conductor_equivalent_hours": 0.5232951089589405,
+        "life_hours": 0.20700277778837417,
+        "program": "[ap:Q2UJA9]",
+        "ratio": 2.5279617720585494
+      },
+      {
+        "conductor_equivalent_hours": 0.8910852060495209,
+        "life_hours": 1.3230772222412956,
+        "program": "[ap:Q3KVHJ]",
+        "ratio": 0.6734944801936962
+      },
+      {
+        "conductor_equivalent_hours": 0.5452208894448751,
+        "life_hours": 0.4626499999894036,
+        "program": "[ap:QKWD3D]",
+        "ratio": 1.1784737694960827
+      },
+      {
+        "conductor_equivalent_hours": 1.7215132277830647,
+        "life_hours": 1.7820702777306239,
+        "program": "[ap:R242LX]",
+        "ratio": 0.9660187082943353
+      },
+      {
+        "conductor_equivalent_hours": 0.6299074514305685,
+        "life_hours": 1.0079844444327883,
+        "program": "[ap:R48SVE]",
+        "ratio": 0.6249178297439195
+      },
+      {
+        "conductor_equivalent_hours": 0.5551385400452671,
+        "life_hours": 0.3417919444375568,
+        "program": "[ap:R6SQ6S]",
+        "ratio": 1.6242001869259601
+      },
+      {
+        "conductor_equivalent_hours": 2.424701941229206,
+        "life_hours": 2.550626111096806,
+        "program": "[ap:RL7EN8]",
+        "ratio": 0.9506300945796204
+      },
+      {
+        "conductor_equivalent_hours": 2.2281034667106168,
+        "life_hours": 2.598260555598471,
+        "program": "[ap:RNGDW3]",
+        "ratio": 0.857536578427334
+      },
+      {
+        "conductor_equivalent_hours": 0.527887091190237,
+        "life_hours": 0.35598805560006036,
+        "program": "[ap:RXPQ8C]",
+        "ratio": 1.4828786609158005
+      },
+      {
+        "conductor_equivalent_hours": 0.20969333330790202,
+        "life_hours": 0.2121655555566152,
+        "program": "[ap:S7OCMV]",
+        "ratio": 0.988347673861446
+      },
+      {
+        "conductor_equivalent_hours": 0.47290426776428135,
+        "life_hours": 0.8068152777353923,
+        "program": "[ap:SS6GJY]",
+        "ratio": 0.5861369768451233
+      },
+      {
+        "conductor_equivalent_hours": 0.505687980525785,
+        "life_hours": 0.9675838889016045,
+        "program": "[ap:T2JV4N]",
+        "ratio": 0.5226295996927347
+      },
+      {
+        "conductor_equivalent_hours": 3.46623353260178,
+        "life_hours": 2.9086211111148197,
+        "program": "[ap:T3FCTW]",
+        "ratio": 1.1917102297566828
+      },
+      {
+        "conductor_equivalent_hours": 1.4003530801706938,
+        "life_hours": 1.2165172222587797,
+        "program": "[ap:T7K162]",
+        "ratio": 1.1511165272042554
+      },
+      {
+        "conductor_equivalent_hours": 1.3872720264309442,
+        "life_hours": 0.4181847221983804,
+        "program": "[ap:TG7JC6]",
+        "ratio": 3.317366591342961
+      },
+      {
+        "conductor_equivalent_hours": 0.590153758382927,
+        "life_hours": 0.5581205555465486,
+        "program": "[ap:TL4SEE]",
+        "ratio": 1.057394773437451
+      },
+      {
+        "conductor_equivalent_hours": 1.2945093090220348,
+        "life_hours": 0.98718388888571,
+        "program": "[ap:TMD1NL]",
+        "ratio": 1.3113152712441654
+      },
+      {
+        "conductor_equivalent_hours": 0.8302996915246137,
+        "life_hours": 0.2687161111169391,
+        "program": "[ap:TO19IJ]",
+        "ratio": 3.089876852092751
+      },
+      {
+        "conductor_equivalent_hours": 0.5337664525635073,
+        "life_hours": 0.5529913889037238,
+        "program": "[ap:TPYUKY]",
+        "ratio": 0.9652346551393343
+      },
+      {
+        "conductor_equivalent_hours": 0.7682423874297726,
+        "life_hours": 1.1447747222582498,
+        "program": "[ap:U3GPQ3]",
+        "ratio": 0.671086085753442
+      },
+      {
+        "conductor_equivalent_hours": 0.4760161532097312,
+        "life_hours": 0.21452388889259763,
+        "program": "[ap:U3JS5Z]",
+        "ratio": 2.2189424015525416
+      },
+      {
+        "conductor_equivalent_hours": 0.8040962781916295,
+        "life_hours": 0.29395194444391465,
+        "program": "[ap:U52Z4H]",
+        "ratio": 2.735468478403106
+      },
+      {
+        "conductor_equivalent_hours": 1.3114105743951163,
+        "life_hours": 1.1000147222148047,
+        "program": "[ap:U65VH5]",
+        "ratio": 1.192175475392439
+      },
+      {
+        "conductor_equivalent_hours": 2.0892858376365937,
+        "life_hours": 3.0485555555423103,
+        "program": "[ap:UFZ5ZE]",
+        "ratio": 0.6853363173383038
+      },
+      {
+        "conductor_equivalent_hours": 1.5619829701186798,
+        "life_hours": 1.8600397221909628,
+        "program": "[ap:UI109F]",
+        "ratio": 0.8397578565036243
+      },
+      {
+        "conductor_equivalent_hours": 0.5675627092215406,
+        "life_hours": 0.534950555562973,
+        "program": "[ap:UKJZQT]",
+        "ratio": 1.060962930722162
+      },
+      {
+        "conductor_equivalent_hours": 0.946453079980746,
+        "life_hours": 0.9458488888872995,
+        "program": "[ap:UP5Y4H]",
+        "ratio": 1.0006387818398321
+      },
+      {
+        "conductor_equivalent_hours": 0.44435686113071343,
+        "life_hours": 0.26635805553860137,
+        "program": "[ap:UQ2BEE]",
+        "ratio": 1.6682689030454947
+      },
+      {
+        "conductor_equivalent_hours": 1.0698575922530016,
+        "life_hours": 0.6677388888597489,
+        "program": "[ap:URMXUZ]",
+        "ratio": 1.6022095015012872
+      },
+      {
+        "conductor_equivalent_hours": 0.6261571016901446,
+        "life_hours": 0.42954472223917645,
+        "program": "[ap:V5F0ET]",
+        "ratio": 1.4577227219229845
+      },
+      {
+        "conductor_equivalent_hours": 0.5011998978859655,
+        "life_hours": 0.3196049999528461,
+        "program": "[ap:W0JIUO]",
+        "ratio": 1.5681854099901804
+      },
+      {
+        "conductor_equivalent_hours": 0.8945013889339235,
+        "life_hours": 0.8990197222100363,
+        "program": "[ap:W5MRA2]",
+        "ratio": 0.9949741555557807
+      },
+      {
+        "conductor_equivalent_hours": 0.7125258333815468,
+        "life_hours": 0.7150844444831213,
+        "program": "[ap:WH3T1E]",
+        "ratio": 0.9964219455180237
+      },
+      {
+        "conductor_equivalent_hours": 0.5602500615643697,
+        "life_hours": 0.5577819444073571,
+        "program": "[ap:WJGCIM]",
+        "ratio": 1.0044248781835974
+      },
+      {
+        "conductor_equivalent_hours": 0.5491756315240525,
+        "life_hours": 0.5635891666677263,
+        "program": "[ap:WMQ8VQ]",
+        "ratio": 0.9744254574144936
+      },
+      {
+        "conductor_equivalent_hours": 0.7264581212070249,
+        "life_hours": 0.29506027771366966,
+        "program": "[ap:WUXJXZ]",
+        "ratio": 2.462066825247109
+      },
+      {
+        "conductor_equivalent_hours": 3.6643201603884683,
+        "life_hours": 2.3427505556080077,
+        "program": "[ap:X86O01]",
+        "ratio": 1.5641102513525933
+      },
+      {
+        "conductor_equivalent_hours": 0.7241603187278988,
+        "life_hours": 0.43608250002066296,
+        "program": "[ap:XF455J]",
+        "ratio": 1.6606039423585808
+      },
+      {
+        "conductor_equivalent_hours": 0.39747620290767927,
+        "life_hours": 0.48114944444762336,
+        "program": "[ap:XLAPFQ]",
+        "ratio": 0.8260971876710698
+      },
+      {
+        "conductor_equivalent_hours": 0.526238796859929,
+        "life_hours": 0.30275250004397497,
+        "program": "[ap:XOHQ0Y]",
+        "ratio": 1.7381815072823266
+      },
+      {
+        "conductor_equivalent_hours": 0.437788028886554,
+        "life_hours": 0.4357572222418255,
+        "program": "[ap:XWRUP2]",
+        "ratio": 1.0046604084592807
+      },
+      {
+        "conductor_equivalent_hours": 0.6763188475812415,
+        "life_hours": 0.34718138886822597,
+        "program": "[ap:XY7ZON]",
+        "ratio": 1.9480273691685153
+      },
+      {
+        "conductor_equivalent_hours": 2.1302516666385864,
+        "life_hours": 2.129488611155086,
+        "program": "[ap:YHL310]",
+        "ratio": 1.0003583280415322
+      },
+      {
+        "conductor_equivalent_hours": 0.5208186583905634,
+        "life_hours": 0.21112472222910986,
+        "program": "[ap:YKR2ZS]",
+        "ratio": 2.4668767015611635
+      },
+      {
+        "conductor_equivalent_hours": 0.7889438223684538,
+        "life_hours": 2.67245833337307,
+        "program": "[ap:YL0DLG]",
+        "ratio": 0.295212768152939
+      },
+      {
+        "conductor_equivalent_hours": 0.5490273130420065,
+        "life_hours": 0.26269916666878596,
+        "program": "[ap:YP4ZC3]",
+        "ratio": 2.089946915340718
+      },
+      {
+        "conductor_equivalent_hours": 0.6307476126174393,
+        "life_hours": 3.917099444402589,
+        "program": "[ap:Z8DZPK]",
+        "ratio": 0.16102415105104306
+      },
+      {
+        "conductor_equivalent_hours": 0.549776713183182,
+        "life_hours": 0.7429516667127609,
+        "program": "[ap:Z9KV28]",
+        "ratio": 0.7399898779629981
+      },
+      {
+        "conductor_equivalent_hours": 2.2946438472652004,
+        "life_hours": 4.9991161110666065,
+        "program": "[ap:ZBPB8O]",
+        "ratio": 0.45900991220938403
+      },
+      {
+        "conductor_equivalent_hours": 0.5794984331711392,
+        "life_hours": 0.5683061110973359,
+        "program": "[ap:ZRVDPR]",
+        "ratio": 1.019694178639382
+      },
+      {
+        "conductor_equivalent_hours": 1.4490170942847809,
+        "life_hours": 0.636136666668786,
+        "program": "[ap:ZVJHI1]",
+        "ratio": 2.277839291787331
+      }
+    ],
+    "population_count": 174,
+    "prior": 1,
+    "ratio_count": 174,
+    "raw_median": 1.185091999626383
+  },
+  "schema": "allocator-demand-derivation/1",
+  "since": "2026-11-03T00:00:00Z",
+  "until": "2026-11-17T00:00:00Z",
+  "words": {
+    "daily": {
+      "d": 0.03708820625760462,
+      "d90": 0.23715936633748994,
+      "d90_uncapped": 0.23715936633748994,
+      "label": "stated",
+      "median_h": 0.8901169501825108,
+      "p90_h6": 1.4229561980249397,
+      "program_days": 88
+    },
+    "flat_out": {
+      "d": 1,
+      "d90": 1,
+      "d90_uncapped": 1,
+      "label": "stated",
+      "median_h": 24,
+      "p90_h6": 6,
+      "program_days": 0
+    },
+    "occasional": {
+      "d": 0.012741388888270767,
+      "d90": 0.07489212963316176,
+      "d90_uncapped": 0.07489212963316176,
+      "label": "stated",
+      "median_h": 0.3057933333184984,
+      "p90_h6": 0.44935277779897054,
+      "program_days": 79
+    },
+    "working": {
+      "d": 0.14481110456782853,
+      "d90": 1,
+      "d90_uncapped": 1.0136721433063858,
+      "label": "stated",
+      "median_h": 3.4754665096278847,
+      "p90_h6": 6.082032859838315,
+      "program_days": 43
+    }
+  }
+}
