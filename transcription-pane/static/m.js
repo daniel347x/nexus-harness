@@ -4559,20 +4559,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       // selection, or an edit takes the existing park and never applies. An outage fails, except an edited
       // box, which takes that same park (L1's order).
       let stalePin=false;
-      const edited=box.value !== original;
+      const edited=()=>box.value !== original;
       if (!omit && backendOf(t) === 'claude') {
         try { await revalidatePhonePin(t,pin,controller.signal); }
         catch (e) {
           if (controller.signal.aborted) throw new Error('Refine cancelled');
           if (e?.stale) stalePin=true;
-          else if (!edited) throw e;
+          else if (!edited()) throw e;
         }
       }
       let outcome='applied';
-      if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || edited) {
+      const changed=edited();
+      if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || changed) {
         // The existing park: edits stay, or the words stay, and the finished result waits in ⋯. Never applied.
         addedAlt.set(which,{text:next,kind:'refined'}); outcome='discarded';
-        addedSay(which,stopped+(edited
+        addedSay(which,stopped+(changed
           ? 'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'
           : 'Refined, but the selected Manager or its frozen context changed: your words are kept, and the result waits in ⋯ → Use Refine result.')+after,true);
       } else {

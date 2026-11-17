@@ -204,13 +204,14 @@ test('phone ＋: paragraphs follow the first message; an empty box launches toda
   }
 });
 
-// Phone session-start box, with a real Claude context read and the frozen-pin events route. eventsMode() is read at
-// each pin checkpoint. hold lets a test edit the box, or switch the second read, after the provider is entered.
+// Phone session-start box, with a real Claude context read and the frozen-pin events route. eventsMode() is read when
+// each pin reply is answered. hold lets a test edit the box, or switch the second read, after the provider is entered.
+// holdSecond keeps the checkpoint-2 events reply open until releaseSecond, so a test can edit while that read is in flight.
 const PIN = {leafRef:'leaf-ref-frozen', fileEpoch:'file-epoch-frozen', contextIdentity:'context-identity-frozen'};
 const CLAUDE = {source:'host', role:'Manager', scope:'main', uuid:OLD, executionId:'cc-'+OLD, generation:1,
   targetRef:'offline-target', backend:'claude', title:'Manager-Session-219'};
 
-function phonePinned({eventsMode = () => 'match', hold = false, noContext = false, opencode = false} = {}) {
+function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = false, noContext = false, opencode = false} = {}) {
   const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
     setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
@@ -221,7 +222,7 @@ function phonePinned({eventsMode = () => 'match', hold = false, noContext = fals
   if (noContext) storage.set('pane_m_v1:no_context', 'true');
   const store = {get length(){return storage.size;},key:i=>[...storage.keys()][i]??null,getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)};
   const urls = [], calls = [], launches = [];
-  let release = null;
+  let release = null, eventsHeld = null, eventsCount = 0;
   const ctx = {console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,crypto:require('node:crypto').webcrypto,localStorage:store,
     document:{hidden:false,body:node(),documentElement:node(),getElementById:id=>el(id),createElement:()=>node(),createTextNode:t=>({textContent:t}),addEventListener(){},removeEventListener(){}},
     innerHeight:800,scrollY:0,scrollTo(){},requestAnimationFrame:()=>0,visualViewport:null,matchMedia:()=>({matches:false,addEventListener(){},addListener(){}}),performance:{now:()=>Date.now()},
@@ -234,11 +235,16 @@ function phonePinned({eventsMode = () => 'match', hold = false, noContext = fals
           historyMode:q.get('historyMode'), text:'[USER]\nQuestion\n\n[ASSISTANT]\nAnswer', historyBoundaries:[], leafUuid:null});
       }
       if (String(url).startsWith('/api/claude/events?')) {
-        const mode = eventsMode();
-        if (mode === 'stale') return response({schemaVersion:1, backend:'claude', status:'changed-context', error:'rewritten prefix'}, 409);
-        if (mode === 'outage') return response({error:'bad gateway'}, 502);
-        const info = {...CLAUDE, ...PIN, leafUuid:null, schemaVersion:1, backend:'claude'};
-        return response({...info, status:'complete', events:[], targetInfo:info});
+        eventsCount++;
+        const answer = () => {
+          const mode = eventsMode();
+          if (mode === 'stale') return response({schemaVersion:1, backend:'claude', status:'changed-context', error:'rewritten prefix'}, 409);
+          if (mode === 'outage') return response({error:'bad gateway'}, 502);
+          const info = {...CLAUDE, ...PIN, leafUuid:null, schemaVersion:1, backend:'claude'};
+          return response({...info, status:'complete', events:[], targetInfo:info});
+        };
+        if (holdSecond && eventsCount === 2) return new Promise(resolve => { eventsHeld = () => resolve(answer()); });
+        return answer();
       }
       if (url === '/api/claude/first-messages') return response({schemaVersion:1,backend:'claude',manager:'Hello, Manager-Session-{N}.',subSession:TEMPLATE});
       if (url === '/api/claude/launch-manager') { launches.push(body); return response({schemaVersion:1,backend:'claude',uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid}); }
@@ -262,7 +268,8 @@ function phonePinned({eventsMode = () => 'match', hold = false, noContext = fals
   }
   const pinReads = () => urls.filter(u => u.startsWith('/api/claude/events?') || u.startsWith('/api/claude/context?')).length;
   const eventsReads = () => urls.filter(u => u.startsWith('/api/claude/events?')).length;
-  return {ctx, api, el, calls, launches, urls, pinReads, eventsReads, release: () => { const go = release; release = null; go(); }};
+  return {ctx, api, el, calls, launches, urls, pinReads, eventsReads, release: () => { const go = release; release = null; go(); },
+    releaseSecond: () => { const go = eventsHeld; eventsHeld = null; if (go) go(); }, secondHeld: () => eventsCount === 2 && !!eventsHeld};
 }
 
 async function untilCalls(p) {
@@ -379,4 +386,76 @@ test('phone session-start RA&S: a stale pin never starts the session', async () 
   assert.equal(p.el('m-sub-added').value, 'raw reason words');
   assert.equal(p.el('m-sub-undo').textContent, 'Use Refine result');
   assert.match(p.el('m-sub-status').textContent, /Nothing started/);
+});
+
+// An edit typed while checkpoint 2's pin read is in flight, on ↳ and ＋ alike. The read is held open, the box is
+// edited, then the reply lands. A reading taken before that await would apply over the typed words.
+const ADDED_BOXES = ['sub', 'new'];
+const TYPED_DURING = 'raw reason words and more typed meanwhile';
+const PARKED_STATUS = /your edits stay, and the result waits in ⋯ → Use Refine result/;
+
+function fillAdded(p, which, words = 'raw reason words') {
+  if (which === 'sub') { reason(p, words); return; }
+  p.el('m-new-name').value = 'Manager-Session-220';
+  p.el('m-new-opening').checked = true;
+  p.el('m-new-added').value = words;
+}
+
+async function untilSecond(p) {
+  for (let i = 0; i < 200; i++) { if (p.secondHeld()) return; await new Promise(r => setImmediate(r)); }
+  throw new Error('checkpoint-2 pin read was not held');
+}
+
+test('phone session-start: an edit during a healthy checkpoint-2 read parks on ↳ and ＋', async () => {
+  for (const which of ADDED_BOXES) {
+    const p = phonePinned({holdSecond: true});
+    fillAdded(p, which);
+    const pending = p.api.test.refineAdded(which, 'refine');
+    await untilSecond(p);
+    p.el('m-' + which + '-added').value = TYPED_DURING;
+    p.releaseSecond();
+    assert.equal(await pending, 'discarded', which);
+    assert.equal(p.el('m-' + which + '-added').value, TYPED_DURING, which);
+    assert.equal(p.el('m-' + which + '-undo').textContent, 'Use Refine result', which);
+    assert.match(p.el('m-' + which + '-status').textContent, PARKED_STATUS, which);
+    p.api.test.swapAdded(which);
+    assert.equal(p.el('m-' + which + '-added').value, 'Check the overnight test run.', which);
+  }
+});
+
+test('phone session-start: an edit during a checkpoint-2 outage parks and never fails, on ↳ and ＋', async () => {
+  for (const which of ADDED_BOXES) {
+    let mode = 'match';
+    const p = phonePinned({eventsMode: () => mode, holdSecond: true});
+    fillAdded(p, which);
+    const pending = p.api.test.refineAdded(which, 'refine');
+    await untilSecond(p);
+    p.el('m-' + which + '-added').value = TYPED_DURING;
+    mode = 'outage';
+    p.releaseSecond();
+    const outcome = await pending;
+    assert.equal(outcome, 'discarded', which);
+    assert.notEqual(outcome, 'failed', which);
+    assert.equal(p.el('m-' + which + '-added').value, TYPED_DURING, which);
+    assert.equal(p.el('m-' + which + '-undo').textContent, 'Use Refine result', which);
+    assert.match(p.el('m-' + which + '-status').textContent, PARKED_STATUS, which);
+    p.api.test.swapAdded(which);
+    assert.equal(p.el('m-' + which + '-added').value, 'Check the overnight test run.', which);
+  }
+});
+
+test('phone session-start RA&S: an edit during a healthy checkpoint-2 read starts nothing, on ↳ and ＋', async () => {
+  for (const which of ADDED_BOXES) {
+    const p = phonePinned({holdSecond: true});
+    fillAdded(p, which);
+    const pending = p.api.test.refineAddedAndSend(which, 'refine');
+    await untilSecond(p);
+    p.el('m-' + which + '-added').value = TYPED_DURING;
+    p.releaseSecond();
+    await pending; await settle();
+    assert.equal(p.launches.length, 0, which);
+    assert.equal(p.el('m-' + which + '-added').value, TYPED_DURING, which);
+    assert.equal(p.el('m-' + which + '-undo').textContent, 'Use Refine result', which);
+    assert.match(p.el('m-' + which + '-status').textContent, /Nothing started/, which);
+  }
 });
