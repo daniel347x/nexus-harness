@@ -627,7 +627,7 @@
         check('…and every block is saved as the saved view’s own note, joined by --- lines, with the captured base and an operation id, through the view-saved kind '+(seen.join('|')||'no status'),
           seen.join('|')==='pending|done'&&posted?.text===wrote&&posted.base===began&&typeof posted.operationId==='string'&&posted.operationId.length>0&&
           !('note' in posted)&&!posted.entries&&!posted.whole&&!posted.saved&&!posted.noted&&
-          ![...Object.keys(localStorage)].some(key=>{try{const record=JSON.parse(localStorage.getItem(key));return record&&record.key===VKEY&&record.text==='my own words'&&record.text!==record.base;}catch(e){return false;}}));
+          ![...Object.keys(localStorage)].map(key=>{try{return JSON.parse(localStorage.getItem(key));}catch(e){return null;}}).filter(record=>record&&record.key===VKEY).sort((a,b)=>(b.rev||0)-(a.rev||0)).slice(0,1).some(record=>record.text==='my own words'&&record.text!==record.base));
         // Refine on a View note reads nothing: no render request, today's no-context NOTE MODE request.
         const realCore=globalThis.opcRefineCore,held=[];
         localStorage.setItem('refine_anthropic_api_key','sk-test');

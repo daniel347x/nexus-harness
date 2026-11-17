@@ -146,7 +146,7 @@
   //   id=opc-pane@settleNoteEdit,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save, Cancel, Delete and Send, and that operation's acknowledgement, end that edit's take-over set through the owner, after its durable tuple with the recovered base is verified, and leave protected words in Recovery rather than as the next automatic draft; failure keeps the set and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it. If that replacement still holds the saved words, the new record's base is those words, so they are not left as an unsaved draft. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
+  //   comment=Settle only a captured note edit: exact clear for acknowledged unsent words or one complete settled tuple retaining unique originals and parked results. Explicit Save, Cancel, Delete and Send, and that operation's acknowledgement, end that edit's take-over set through the owner, after its durable tuple with the recovered base is verified, and leave protected words in Recovery rather than as the next automatic draft; failure keeps the set and does not refuse Save. A same-document replacement still on that revision receives its own record before the acknowledgement clears it, so the reopened window stays usable and the captured version is not left as that window's draft. A newer revision is never rebased or cleared by an older Save ACK; failed local settlement remains in memory.,
   // ]
   function settleEdit(open, captured = open.edit, settled = open.noteText) {
     // Explicit Save/Cancel and that operation's acknowledgement only. Opening, Escape and close do not call this.
@@ -168,9 +168,8 @@
     if (replacement) {
       const held = replacement.edit.record;
       const text = replacement.box ? replacement.box.value : held.text;
-      const savedThese = typeof settled === 'string' && text === settled;
       replacement.edit = edits().begin({
-        targetKind: held.targetKind, key: held.key, base: savedThese ? settled : held.base,
+        targetKind: held.targetKind, key: held.key, base: held.base,
         text, original: held.original, parked: held.parked,
       });
       replacement.editId = replacement.edit.record.id;
