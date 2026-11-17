@@ -389,11 +389,21 @@ def test_best_found_and_unstaged_rejections_are_not_hidden_as_zero_statuses(tmp_
         {"allocation": False, "status": "infeasible", "stage": None},
         {"allocation": False, "status": "native error"},
     ]
+    period_end = result["problem"]["periods"][0]["end"]
+    result["oracle"]["violations"] = [
+        {"check": "paced mean", "at": period_end + 1},
+        {"check": "hard p90", "at": period_end},
+        {"check": "seat admission"},
+    ]
     summary = summarize(manifest, [result], tmp_path)
     assert summary["totals"]["accepted_best_found_native_calls"] == 1
     assert summary["totals"]["infeasible_without_stage"] == 1
     assert summary["totals"]["native_errors"] == 1
     assert summary["totals"]["timeout_native_calls"] == 0
+    assert summary["totals"]["native_calls_by_reported_status"]["best_found"] == 1
+    assert summary["totals"]["future_forecast_limit_violations"] == 1
+    assert summary["totals"]["period_zero_limit_violations"] == 1
+    assert summary["totals"]["non_temporal_limit_violations"] == 1
     summary["captured_controls"].update(requested=1, missing=1)
     assert report_exit(summary) == 1
 

@@ -121,6 +121,13 @@ seat problem is infeasible. Unstaged rejections, native errors, accepted
 details retained. A failed or missing requested captured-input control makes
 the run incomplete, just as a missing chain does.
 
+Independent limit counts distinguish the acted first period from the returned
+future forecast, and report each check kind separately. A future joined
+forecast exceeding its paced or physical allowance is not relabelled as an
+immediate hard-cap violation, nor erased because a later look would replan it.
+Line-or-seat sensitivity also has a per-program union count, so a program whose
+line and seat both change is not counted twice in that rate.
+
 ## What is exact, and what is not
 
 These are final-code experiments on recorded inputs, not exact reconstructions
