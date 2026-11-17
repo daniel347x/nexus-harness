@@ -497,7 +497,10 @@ def verify_native_consumer_extensions(record):
         assert data['elapsed_s'] >= data['cap_s'] and data['attempts']
         assert all(item['deadline'] == data['deadline'] and item['started'] < data['deadline']
                    for item in data['attempts'])
-        assert all(item['arguments']['verb'] == 'point.read' for item in data['attempts'])
+        # The socket observer's own reads only: the creation header (anchor/point.read, size_only) and the
+        # byte-exact note read (node/read via read_socket; boom publication is checked first by design).
+        # Never a write, and every attempt already carries the one inherited deadline above.
+        assert all(item['arguments']['verb'] in ('point.read', 'read') for item in data['attempts'])
         if case == 'recheck':
             assert len(data['rechecks']) == 1 and data['rechecks'][0]['deadline'] == data['deadline']
     return record
