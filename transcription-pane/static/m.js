@@ -3269,9 +3269,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       if (stalePin || (!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original)) {
         // An edit keeps the edits and parks the finished result in that draft's menu. A known-stale pin
-        // uses the same park and is never applied or sent; without drafts the box is simply left.
+        // uses the same park and is never applied or sent; without drafts the box is simply left. The
+        // stopped mark names what actually happened, so a stale pin never claims an edit that did not occur.
         let kept='';
-        try { if (drafts?.get(id)) { drafts.setAlt(id,next,'refined'); drafts.mark(id,'failed','Refine finished after an edit: its result is in the menu'); kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
+        try { if (drafts?.get(id)) { const parkedCause=draftSame(id,rev,original) ? 'the Manager or its frozen context changed' : 'an edit';
+          drafts.setAlt(id,next,'refined');
+          drafts.mark(id,'failed','Refine finished after '+parkedCause+': its result is in the menu');
+          kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
         stop('Refine completed, but the Manager or text changed'+(stalePin ? ', or its frozen context' : '')+'; your text was kept.'+kept); remindThinking(thinking); return 'discarded';
       }
       // Its own draft gets the result, wherever the box is: the box itself when it shows that draft.

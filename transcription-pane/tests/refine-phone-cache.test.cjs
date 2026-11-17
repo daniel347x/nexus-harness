@@ -44,6 +44,7 @@ function phoneFixture({hold=false}={}) {
         assert.equal(query.has('sessionRef'),false);
         assert.equal(query.has('scopeRef'),false);
         if(eventsMode==='outage') return json({error:'bad gateway'},502);
+        if(eventsMode==='expired') return json({schemaVersion:1,status:'stale',error:'host handle expired; reselect'},409);
         if(eventsMode==='changed') return json({schemaVersion:1,backend:'claude',status:'changed-context',error:'an earlier message Refine read was rewritten'},409);
         if(eventsMode==='generation') return json({schemaVersion:1,backend:'claude',status:'stale-generation',error:'Manager process replaced'},409);
         if(eventsMode==='network') throw new Error('network down');
@@ -215,4 +216,40 @@ test('stale phone RA&S never sends and keeps the draft and original', async()=>{
   await pending;
   kept(f, raw);
   assert.match(f.el('m-status').textContent, /Nothing sent/);
+});
+
+test('the real 409 for a handle a restarted facade no longer owns never applies and keeps the words', async()=>{
+  const f=phoneFixture({hold:true}), raw='raw words';
+  f.el('m-draft').value=raw;
+  const pending=f.ctx.phone.refineSend('refine');
+  await f.untilProvider();
+  // _get_target@1846 answers an expired handle 409 'stale'; the body is server.py@2448's shape.
+  f.setEvents('expired');
+  f.release();
+  await pending;
+  kept(f, raw);
+  assert.match(f.el('m-status').textContent, /Nothing sent/);
+});
+
+test('a Manager-list refresh rebinding the fresh row while the provider is held still applies', async()=>{
+  const f=phoneFixture({hold:true});
+  const pending=f.run('raw words');
+  await f.untilProvider();
+  // A registered row in the real sessions shape (claude_live.py@1284): same execution, generation and
+  // targetRef, all the display fields a live turn moves, none the pin compares. bindManager is the exact
+  // rebind phoneLoadManagers@762 performs (the browser conversation-faults case drives the full refresh).
+  const fresh={...f.target,title:'Manager-Session-901',status:'ready',state:'ready',cwd:'/w/manager-sessions',
+    createdAt:'2026-11-01T00:00:00Z',lifecycle:'live',storeRef:'store-ref-1',sessionRef:'session-ref-1',
+    scopes:[{label:'main',scopeRef:'scope-ref-1'}],capabilities:{nativeInput:true,controls:true,reconnect:true},
+    liveState:{native_session_state:'busy',primary_turn_open:true},lastContext:{bytes:4096,turns:8}};
+  f.ctx.phone.bindManager(fresh);
+  const rebound=f.ctx.phone.state.target;
+  assert.notEqual(rebound, f.target);
+  assert.equal(rebound.executionId, f.target.executionId);
+  assert.equal(rebound.generation, f.target.generation);
+  assert.equal(rebound.targetRef, f.target.targetRef);
+  assert.equal(f.ctx.phone.state.selected, f.target.executionId);
+  f.release();
+  assert.equal(await pending, 'applied', f.el('m-status').textContent);
+  assert.equal(f.el('m-draft').value,'clean');
 });
