@@ -29,6 +29,7 @@ from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
 from oc_archive_inventory import WORKING, is_working_notes
 from oc_archive_inventory import unix_time as timestamp
+from oc_registry import ARCHIVE_KEY, POINTER, read_registry, registry_in_inventory
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 
@@ -37,13 +38,14 @@ _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 #   id=oc-archive-cut@fixture_marks,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The planner and narrow recheck's shared row-local fixture rules; root control records keep subtrees while Doctrine-pointers and Working-notes placement (canonical or `· ‹scope›`-suffixed title) stays connective and standing Briefs keep at any depth.,
+#   comment=The planner and narrow recheck keep root control records and the typed Conductor sessions archive writable; Doctrine-pointers and Working-notes placement stays connective and standing Briefs keep at any depth. The archive has no human-view or expanded program tag.,
 # ]
 def fixture_marks(row, root_id):
-    """Return the existing fixture reasons/extents without planning descendants."""
+    """Keep writable control fixtures, including registry history, without planning descendants."""
     marks, tags = [], row["tags"]
     if row.get("parent_id") == root_id:
         if (decode_record(row["note"], "conductor_state") is not None or
+                decode_record(row["note"], ARCHIVE_KEY) is not None or
                 title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or
                 re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags):
             marks.append(("fixture", "subtree"))
@@ -482,7 +484,7 @@ def navigator_finished(note):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal closed subtrees with shared fixtures and scope roles, including the recheck's existing candidate-local FINAL proof beneath a non-Dock primary ancestor. Unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors. Per-run keep overrides are explicit and reported; keeps naming a whole folder warn.,
+#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; the Conductor registry archive stays writable and its full rows preserve newest Briefs and cut numbering. Unresolved tokens retain their existing diagnostics; per-run keep overrides stay explicit and reported.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
@@ -505,6 +507,7 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
     """
     root = inventory_row(root)
     all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
+    interface = registry_in_inventory(interface, all_rows)
     index = HandleIndex([*all_rows, root])
     root_id = root["id"]
     program = {r["id"]: r for r in all_rows if r.get("in_program", True)}
@@ -618,7 +621,8 @@ def plan_cut(root, rows, interface, state, finished=False, narrow=(), empty_keep
     sessions = interface.get("sessions") or []
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
     for value, reason in ((state.get("stage_configuration"), "fixture"), (seed.get("stage_configuration"), "fixture"),
-                          (seed.get("skyview"), "SkyView"), (seed.get("master_spec"), "MasterSpec"), (newest.get("briefs"), "Brief")):
+                          (interface.get(POINTER), "registry_fixture"), (seed.get("skyview"), "SkyView"),
+                          (seed.get("master_spec"), "MasterSpec"), (newest.get("briefs"), "Brief")):
         if value:
             hard_targets(value, reason)
     for row in program.values():
@@ -922,7 +926,7 @@ async def state_role_matches(wf, program):
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen witnesses; the run owner removes raw files and exact returned or unique new byte-identical keystones on every exit unless kept.,
+#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen witnesses, and the shared full Conductor registry for newest Brief and cut numbering; registry history remains a writable fixture. The run owner cleans raw files and exact keystones unless kept.,
 # ]
 @with_scry_artifacts
 async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_scry=False):
@@ -938,7 +942,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
     root, rows = inventory["root"], inventory["rows"]
     state_row = next((r for r in rows if r.get("parent_id") == root["id"] and decode_record(r["note"],"conductor_state") is not None),None)
     state = decode_record(state_row["note"],"conductor_state") if state_row else None
-    interface = decode_record(root["note"],"program_interface") or {}
+    interface = (await read_registry(wf, root["note"]))[0] or {}
     index, warnings = HandleIndex(rows), []
     if decode_cut_state(state,rows)["keep_source"] != "live":
         for handle in history_locator_references(state):
@@ -974,7 +978,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves one frozen move using shared fixture and monotone scope roles; unresolved tokens never select a primary and newly recognized terminal primaries keep ancestors without weakening the existing conservative recheck. The plan's own per-run overrides apply: a narrowed keep blocks only its own node, never its descendants.,
+#   comment=Rechecks one frozen move with shared fixtures and scope roles; reads full registry history for newest Briefs and keeps the sessions archive writable. Unresolved and newly recognized primaries retain existing conservative behavior; a narrowed keep blocks only its own node.,
 # ]
 @with_scry_artifacts
 async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False, narrow=(), empty_keep=False):
@@ -1124,10 +1128,10 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
             hits = targets(value)
             if hits & ids or (hits - narrowed) & ancestors:
                 return kept("keep_writable")
-        interface = decode_record(top[0]["note"],"program_interface") or {}
+        interface = (await read_registry(wf, top[0]["note"]))[0] or {}
         seed = interface.get("seed") or {}
         newest = max(interface.get("sessions") or [],key=lambda r:int(r.get("number") or 0),default={})
-        for value in (state_row["id"] if state_row else None,(state or {}).get("stage_configuration"),seed.get("stage_configuration"),seed.get("skyview"),seed.get("master_spec"),newest.get("briefs")):
+        for value in (state_row["id"] if state_row else None,(state or {}).get("stage_configuration"),interface.get(POINTER),seed.get("stage_configuration"),seed.get("skyview"),seed.get("master_spec"),newest.get("briefs")):
             if value and blocks(value):
                 return kept("fixture")
         if not finished:

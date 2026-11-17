@@ -255,10 +255,11 @@ class RunningOwners:
 #   id=oc-running@read_running_roots,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Optional bounded root identity/registry enrichment for active ownership candidates only; no reports, socket reads or renders.,
+#   comment=Optional bounded root identity/registry enrichment for active ownership candidates only; the live rows alone through the shared parser's history=False leg (current ownership, never full history), no reports, socket reads or renders.,
 # ]
 async def read_running_roots(handles):
     from oc_view import Workflowy, extract_yaml_block
+    from oc_common import registry_from_note
 
     facts = {}
     notes = []
@@ -278,8 +279,7 @@ async def read_running_roots(handles):
                     # Never parse a clamped/changed/oversized note as a complete registry.
                     if len(text.encode("utf-8")) > ROOT_BYTES + 1024 or "[note:" in text or text.startswith("⚠"):
                         continue
-                    data = extract_yaml_block(text, "program_interface") or {}
-                    iface = data.get("program_interface")
+                    iface, rows = registry_from_note(text, history=False)
                     if not isinstance(iface, dict) or not isinstance(iface.get("sessions"), list):
                         continue
                     policy = (extract_yaml_block(text, "policy") or {}).get("policy")
@@ -291,9 +291,8 @@ async def read_running_roots(handles):
                     facts[handle] = {"validated": True, "name": name,
                                      "canonical": program_handle(ap[0]) if ap else handle,
                                      "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
-                                     "registry_rows": iface["sessions"],
-                                     "registry": [row_session_id(r) for r in iface["sessions"]
-                                                  if isinstance(r, dict) and row_session_id(r)]}
+                                     "registry_rows": rows,
+                                     "registry": [row_session_id(r) for r in rows if row_session_id(r)]}
                 except Exception:
                     notes.append("some program roots could not be verified")
 

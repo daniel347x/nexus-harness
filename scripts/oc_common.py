@@ -66,7 +66,7 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
     AP_RE,
     Workflowy,
     ago,
-    extract_yaml_block,
+    extract_yaml_block as _extract_yaml_block,
     _mcp_url,
 )
 from workflowy_invocation import RPCFailure, TransportFailure  # noqa: E402
@@ -262,6 +262,44 @@ def resolve_sid(handle: str, sessions: list[dict] | None = None, fuzzy: bool = T
 
 # ----------------------------------------------------------------------------- program registry
 
+_registry_compat_failures = set()
+
+
+# @beacon[
+#   id=oc-common@extract_yaml_block,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=Compatibility seam for the unchanged allocator's program-interface reader: only migrated roots project full registry history, history=False stays raw for writers, and unavailable history warns once per revision then returns live rows. Remove the default projection when the allocator explicitly calls the shared registry reader.,
+# ]
+def extract_yaml_block(note: str, key: str, *, history: bool = True) -> dict | None:
+    """Plain YAML parsing except the unchanged allocator's migrated-root read.
+
+    The allocator still scans program_interface.sessions for its Conductor model,
+    including when every row is closed. This compatibility default can return to
+    raw once that owner explicitly uses the registry reader. Writers use
+    history=False or oc_view's plain parser, never this projection. A failed
+    history read is visible on stderr and falls back to the raw live rows.
+    """
+    block = _extract_yaml_block(note, key)
+    if key != "program_interface" or not history or not isinstance(block, dict):
+        return block
+    from oc_registry import archive_handle, registry_from_note
+    interface = block.get("program_interface")
+    pointer = archive_handle(interface) if isinstance(interface, dict) else ""
+    if not pointer:
+        return block
+    cache_key = (pointer, interface.get("sessions_archive_version"))
+    if cache_key in _registry_compat_failures:
+        return block
+    try:
+        resolved, _rows = registry_from_note(note)
+    except Exception as error:
+        _registry_compat_failures.add(cache_key)
+        print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
+              f"only ({' '.join(str(error).split())[:160]}).", file=sys.stderr)
+        return block
+    return {**block, "program_interface": resolved}
+
 
 def ap_core(handle: str) -> str | None:
     m = AP_RE.search(handle or "")
@@ -273,19 +311,16 @@ def ap_core(handle: str) -> str | None:
 #   role=registry_from_note,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Reads the one Conductor registry across live root rows and revision-cached archived rows on demand; history=False is the pure live-only parser and note strings always remain exact edit sources.,
 # ]
-def registry_from_note(root_note: str) -> tuple[dict | None, list[dict]]:
-    """(program_interface dict or None, sessions rows)."""
-    pi = extract_yaml_block(root_note, "program_interface")
-    if not pi:
-        return None, []
-    iface = pi.get("program_interface") or {}
-    rows = iface.get("sessions") or []
-    return iface, [r for r in rows if isinstance(r, dict)]
+def registry_from_note(root_note: str, *, history: bool = True) -> tuple[dict | None, list[dict]]:
+    """The complete registry by default; history=False never reads the archive."""
+    from oc_registry import registry_from_note as read
+    return read(root_note, history=history)
 
 
-def registry_rows(root_note: str) -> list[dict]:
-    return registry_from_note(root_note)[1]
+def registry_rows(root_note: str, *, history: bool = True) -> list[dict]:
+    return registry_from_note(root_note, history=history)[1]
 
 
 # ----------------------------------------------------------------------------- registry binding (decision D4)
