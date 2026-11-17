@@ -18,7 +18,7 @@ CASH = "openrouter:main/cash_day"
 
 def inputs():
     data = json.loads(FIXTURE.read_text())
-    p = program(choices=[seat(PRIME, "openrouter"), seat("alternative@max", "zai")])
+    p = program(choices=[seat(PRIME, "openrouter"), seat("alternative@max", "zai", tier="acceptable")])
     p.update(share=1, max_lines=1, hard=True)
     p["rule"]["lines"] = 1
     windows = [window("openrouter:main", kind="cash_day", reset=24, seconds=86400, unit="usd",
@@ -125,16 +125,16 @@ def test_prime27_twenty_dollar_line_binds_in_every_engine(engine):
         assert answer.get("schema") == "seat-allocation/2", answer
         row = answer["programs"][0]
         assert row["lines"] == 1 and row["wait"] is None
-        # A positive cash route can use only its genuine paced room, never six free hours.
-        profiles = answer["solver"]["profiles"]
-        assert CASH not in profiles or profiles[CASH] is not None
-        primary = [s for s in row["seats"]["implementers"] if s["seat"] == PRIME]
-        if primary:
-            assert row["work_by_seat"][PRIME] < 6
+        # The lower-quality but funded route wins over pretending Prime is free.
+        assert row["seats"]["implementers"][0]["seat"] == "alternative@max"
+        profile = answer["solver"]["profiles"][p["key"]].get(CASH, [])
+        assert sum(part["mean"] for part in profile) <= 20
     elif engine == "fits_now":
         rate = p["prices"][f"{PRIME}|implementers"][CASH]
+        # A null input must remain a null profile, not a fixture TypeError.
         profile = {CASH: [{"start": NOW, "end": NOW + 6 * 3600,
-                          "mean": rate["mean"] * 6, "p90": rate["p90"] * 6}]}
+                          "mean": rate["mean"] * 6 if rate["mean"] is not None else None,
+                          "p90": rate["p90"] * 6 if rate["p90"] is not None else None}]}
         refused = evaluator.fits_now({}, {**problem, "program": p}, profile)
         assert not refused["fits"] and refused["refused_by"] == CASH
     else:
