@@ -1440,7 +1440,7 @@ def book_seat_caps(problem, prices):
 #   id=oc-allocator-loop@enforce_seat_caps,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Rechecks the union of standing and proposed capped seats after every override; prefers the decider choice then admitted overflow without lending a departing handoff slot.,
+#   comment=Rechecks standing plus proposed capped seats after every override and explains full-pool overflow; prefers the decider choice then admitted order without lending a departing handoff slot.,
 # ]
 def enforce_seat_caps(problem, allocation, *, preferred=None, fresh_logins=None):
     """One final cap authority for looks and undo; no new pause or refusal gate."""
@@ -1486,6 +1486,28 @@ def enforce_seat_caps(problem, allocation, *, preferred=None, fresh_logins=None)
                                             if pool in {"claude", "chatgpt"}}
         elif row.get("lines", 0) > 0 and row.get("state") in {"running", "starting"}:
             reserve_current(room, p, row)
+    # A normal solver or fill overflow deserves the same explanation as an
+    # overridden fifth seat; read the completed fleet booking, not queue order.
+    for row in allocation["programs"]:
+        p = next((p for p in problem["programs"] if p["key"] == row["key"]), None)
+        if p is None or not row.get("lines"):
+            continue
+        for ladder, chosen, block, roles in allocation_groups(p, row):
+            name = "role:" + roles[0] if len(roles) == 1 and roles[0] in row.get("role_seats", {}) else ladder
+            chosen = chosen if isinstance(chosen, list) else [chosen]
+            quality = min((s["q"] for s in block.get("seats", [])
+                           if any(s["seat"] == c["seat"] for c in chosen)), default=1)
+            for route in routes_for(p, ladder, problem["windows"], block):
+                pool = route["pool"]
+                if (pool not in problem.get("seat_caps", {}) or route["q"] <= quality or
+                        p.get("seat_cap_standing", {}).get(name, {}).get(pool, 0) or
+                        room.counts.get(pool, 0) < problem["seat_caps"][pool] or
+                        f"{pool.title()} is full" in row["why"]):
+                    continue
+                limit = problem.get("seat_cap_limits", problem["seat_caps"])[pool]
+                count = "four" if limit == 4 else str(limit)
+                row["why"] += (f"; {pool.title()} is full: {count} seats already booked or observed; "
+                               "it uses its next permitted seat")
     allocation.setdefault("notes", []).extend(
         n for n in problem.get("seat_cap_notes", []) if n not in allocation.get("notes", []))
     allocation["waiting"] = [{"key": r["key"], **r["wait"]} for r in allocation["programs"] if r.get("wait")]

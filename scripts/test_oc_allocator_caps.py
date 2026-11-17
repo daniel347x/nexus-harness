@@ -87,6 +87,8 @@ def test_capped24_six_programs_stable_three_looks(tmp_path, monkeypatch, solver)
         assert selections[-1].count(SPEC["kimi"]) == 4
         assert selections[-1].count(SPEC["opus"]) == 2
         assert all(r["lines"] == 1 and not r["wait"] for r in record["allocation"]["programs"])
+        assert all("Kimi is full" in r["why"] for r in record["allocation"]["programs"]
+                   if r["seats"]["conductor"]["seat"] == SPEC["opus"])
         f["now"] += 900
     assert selections[0] == selections[1] == selections[2]
 
@@ -174,3 +176,23 @@ def test_capped24_final_override_cannot_restore_a_fifth(tmp_path, monkeypatch, o
     assert seats(record).count(SPEC["kimi"]) == 4
     assert seats(record)[4] == SPEC["opus"]
     assert "Kimi is full" in record["allocation"]["programs"][4]["why"]
+
+
+def test_capped24_immediate_undo_uses_the_same_cap_owner(tmp_path, monkeypatch):
+    f, state = capped_look()
+    record, saved, _ = run(f, state, tmp_path, monkeypatch, solver=False)
+    target = saved["programs"]["[ap:CAP4]"]
+    previous = loop.allocation_fields(target)
+    previous["seats"]["conductor"] = loop.clean_seat(
+        f["programs"]["programs"][4]["ladders"]["conductor"]["seats"][0])
+    target["previous_allocation"] = previous
+    saved.update(mode="acting", acting_on=["*"])
+    loop.atomic_json(tmp_path / "state.json", saved)
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    monkeypatch.setattr(loop.time, "time", lambda: f["now"] + 60)
+    # The denied fifth Kimi promise is replaced by the already serving Opus,
+    # so undo needs neither an external command nor a new refusal.
+    assert loop.main(["undo", "[ap:CAP4]"]) == 0
+    after = loop.read_json(tmp_path / "state.json")["programs"]["[ap:CAP4]"]
+    assert after["pinned_allocation"]["seats"]["conductor"]["seat"] == SPEC["opus"]
+    assert after["seats"]["conductor"]["seat"] == SPEC["opus"]
