@@ -85,10 +85,15 @@ def _required(note, key, where):
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins policy and declared cast with the running Conductor's provider id and thinking level; accepts legacy modelID and leaves missing identities unreadable.,
+#   comment=Reads policy and declared cast with optional StageConfiguration demand and its home; preserves declared and running Conductor identity precedence without reading living-page demand.,
 # ]
 async def _program(wf, root, running=None):
-    """Keep declared model precedence; normalize the running envelope without guessing."""
+    """Read cast and optional StageConfiguration demand; keep model precedence.
+
+    Demand is carried verbatim, including unreadable values, for the compiler.
+    No section adds no key. The living program_interface supplies only its
+    existing seed pointer and sessions, never a demand home.
+    """
     title, note = await wf.read_note(root)
     policy_block = extract_yaml_block(note, "policy") or {}
     policy = policy_block.get("policy") or {}
@@ -112,6 +117,8 @@ async def _program(wf, root, running=None):
             stage = (extract_yaml_block(child_note, "stage_configuration") or {}).get("stage_configuration")
             if stage is not None:
                 result["cast"] = stage.get("cast") or []
+                if "demand" in stage:
+                    result["demand"] = {"source": "stage_configuration", "section": stage["demand"]}
                 break
     for session in reversed(interface.get("sessions") or []):
         execution = session.get("execution") or {}
@@ -145,7 +152,7 @@ async def _program(wf, root, running=None):
 #   id=oc-allocator-statements@read,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads statements and declared cast handles through the shared client and YAML reader and keeps extra YAML scalars JSON-safe; only a complete good read atomically replaces the last good statements.,
+#   comment=Reads statements and optional demand homes through the shared client and YAML reader without validating sections; absent sections retain today's keys and only a complete read replaces saved statements.,
 # ]
 async def read(wf, configured=None, *, now=None, out=None, running=None):
     """§6.5.1, with last-good retention on any failed read.
@@ -155,6 +162,8 @@ async def read(wf, configured=None, *, now=None, out=None, running=None):
     The optional running observation comes through the existing launcher.
     A declared StageConfiguration handle is read directly, never found by title.
     Extra YAML scalar types are recorded as JSON data rather than rejected.
+    Demand rides in root policy and rootless queue entries; _program adds only
+    a present StageConfiguration section. Unreadable demand never fails a read.
     """
     configured = _settings(configured)
     _, ladders_note = await wf.read_note(configured["ladders"])
