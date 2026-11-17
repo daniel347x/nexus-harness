@@ -397,6 +397,79 @@ def _fallback(db, cell, rate_rows, runs, fits, until):
     return row
 
 
+# @beacon[
+#   id=allocator-telemetry@pricing_bootstrap,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Captures list prices and observed role or block token profiles on the same read-only snapshot; unused catalog models can be priced without seeding the ledger and native conversions retain their account identity.,
+# ]
+def pricing_bootstrap(db, runs, fits, until, *, catalog=None):
+    """Inputs for unmeasured native rates, not a second measured-rate estimator.
+
+    The local catalog covers admitted models with no calls or seeded price row.
+    Ledger prices override it. Token profiles use complete observed runs only;
+    no invented token rate, account assignment or database write is made.
+    """
+    catalog = catalog or Path.home() / ".cache/opencode/models.json"
+    try:
+        models = json.loads(Path(catalog).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        models = {}
+    from usage_db_prices import LIST_PRICES, is_peak, is_go_peak, GO_PEAK_MODELS
+    mapping = {"input_uncached": "input", "cache_read": "cache_read",
+               "cache_write": "cache_write", "output": "output", "reasoning": "output"}
+    listings, providers = {}, {}
+    ledgers = _ledger_accounts()
+    for provider, data in models.items():
+        for model, item in data.get("models", {}).items():
+            cost = item.get("cost") or {}
+            if not any(cost.get(k) for k in ("input", "output", "cache_read")):
+                continue
+            listings.setdefault(provider, {})[model] = {
+                "usd": {token: cost[key] / 1e6 for token, key in mapping.items()
+                        if cost.get(key) is not None}}
+    for (provider, model), (cost, _source) in LIST_PRICES.items():
+        listings.setdefault(provider, {})[model] = {
+            "usd": {token: cost[key] / 1e6 for token, key in mapping.items()
+                    if cost.get(key) is not None}}
+    for row in db.execute("SELECT * FROM prices WHERE context_min=0"):
+        unit = row["unit"].lower()
+        period = ("peak" if is_peak(until) else "off-peak") if unit == "credits" else "standard"
+        if row["period"] == period and row["per_tokens"]:
+            listings.setdefault(row["provider"], {}).setdefault(row["model"], {}).setdefault(
+                unit, {})[row["token_class"]] = row["rate"] / row["per_tokens"]
+    for provider, by_model in listings.items():
+        pool, _ = _pool(provider, None, ledgers=ledgers)
+        targets = set(ledgers.get(provider, {}).values()) or {pool.partition(":")[0]}
+        for target in sorted(targets):
+            providers.setdefault(target, []).append(provider)
+        if provider == "opencode-go" and is_go_peak(until):
+            for model in GO_PEAK_MODELS:
+                for unit, rates in by_model.get(model, {}).items():
+                    by_model[model][unit] = {k: v * 2 for k, v in rates.items()}
+    groups = defaultdict(list)
+    for run in runs:
+        if run["seat_hours"] > 0 and all(c["usage_known"] for c in run["members"]):
+            role = " ".join(run["role"].replace("_", " ").casefold().split())
+            groups[role].append(run)
+            block = _block(role)
+            if block != "unknown":
+                groups["block:" + block].append(run)
+    profiles = {}
+    for role, members in groups.items():
+        hours = sum(r["weighted_seat_hours"] for r in members)
+        if hours:
+            profiles[role] = {token: sum((c[token] or 0) * _weight(c["timestamp"], until)
+                                       for r in members for c in r["members"]) / hours
+                              for token in TOKEN_CLASSES}
+    return {"list_prices": listings, "providers": providers, "tokens_per_hour": profiles,
+            "usd_to_native": {f"{_pool(provider, account, ledgers=ledgers)[0]}": {
+                "factor": fit["points_per_api_proxy_usd"], "window": fit.get("window")}
+                for (provider, account), fit in fits.items()
+                if fit.get("points_per_api_proxy_usd") is not None and fit["points_per_api_proxy_usd"] > 0},
+            "as_of": until, "label": "unmeasured"}
+
+
 def _rates(db, rows, since, until, fits, cells=()):
     runs = _runs(rows, since, until)
     grouped = defaultdict(list)
@@ -418,7 +491,7 @@ def _rates(db, rows, since, until, fits, cells=()):
 #   id=allocator-telemetry@seat_rates,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads recency-weighted role by model by level pool rates beside session medians; thin cells stay visible and requested missing cells use explicit unmeasured fallbacks.,
+#   comment=Reads unchanged recency-weighted seat rates beside a frozen list-price and observed-token bootstrap; thin cells stay visible and requested missing cells retain their explicit unmeasured fallbacks.,
 # ]
 def seat_rates(db, since, until, *, cells=()):
     """Fleet prices with a seven-day half-life and no minimum-sample gate.
@@ -426,14 +499,15 @@ def seat_rates(db, since, until, *, cells=()):
     Costs are weighted at call time, hours by the exact exponential integral.
     Session medians are shown both plain and recency-weighted. Pool and API
     denominators include only completely priced positive-duration runs; missing
-    calls and all observed hours remain visible beside each result.
+    calls and all observed hours remain visible beside each result. The bootstrap
+    captures fallback inputs for unused admitted seats on this same snapshot.
     """
     fits = _pool_fits(quota_fits(db, since, until))
     rows = _priced(_rows(db, since, until), fits)
-    rates, _ = _rates(db, rows, since, until, fits, cells)
+    rates, runs = _rates(db, rows, since, until, fits, cells)
     return _report("rates", since, until, rows=rates, half_life_days=7,
                    conductor_since=iso(max(since, PRELOAD_REWRITE_AT)),
-                   fits=_fit_evidence(fits),
+                    fits=_fit_evidence(fits), bootstrap=pricing_bootstrap(db, runs, fits, until),
                    unresolved_level_calls=sum(r["level_basis"] == "unresolved" for r in rows))
 
 

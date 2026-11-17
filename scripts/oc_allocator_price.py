@@ -246,8 +246,45 @@ def _multiplier(program, window, context):
     return (value.get("value", 1.0), value.get("label", "prior")) if isinstance(value, dict) else (value, "measured")
 
 
+# @beacon[
+#   id=oc-allocator-price@list_rate,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Prices missing native cells from the captured list price and observed role or block token mix; dollars need no meter fit and point conversions remain account-local without a refusal.,
+# ]
+def _list_rate(seat, role, ladder, window, context):
+    """Price the observed block tokens in the requested native currency."""
+    rates = context.get("rates") or {}
+    bootstrap = rates.get("bootstrap", {}) if isinstance(rates, dict) else {}
+    listing = (context.get("list_prices") or {}).get(seat) or {}
+    profiles = context.get("tokens_per_hour") or bootstrap.get("tokens_per_hour", {})
+    tokens = profiles.get(role) or profiles.get(_role(role))
+    if not tokens and bootstrap:
+        from allocator_telemetry import _block
+        tokens = profiles.get("block:" + _block(_role(role)))
+    if not listing:
+        providers = bootstrap.get("providers", {})
+        candidates = providers.get(window["account"], providers.get(window["pool"], []))
+        model = str(seat or "").rpartition("@")[0]
+        listing = next((bootstrap["list_prices"][provider][model] for provider in candidates
+                        if model in bootstrap.get("list_prices", {}).get(provider, {})), {})
+    native = listing.get(window["unit"]) or {}
+    if not native and window["unit"] == "points":
+        factor = bootstrap.get("usd_to_native", {}).get(window["account"], {}).get("factor")
+        if factor:
+            native = {key: value * factor for key, value in listing.get("usd", {}).items()}
+    if tokens and native and all(key in native for key, value in tokens.items() if value):
+        return sum(value * native.get(key, 0) for key, value in tokens.items())
+    return None
+
+
+def _prior_p90(mean):
+    spread = PRIORS["events"]["implementation"]["log_sd"]
+    return mean * math.exp(P90_Z * spread - spread ** 2 / 2)
+
+
 def _rate(seat, role, ladder, window, program, context):
-    """Read line B's role cells, ignoring its provisional role-block registry."""
+    """Keep measured and prior cells; bootstrap missing cells in native units."""
     rows = [r for r in _rate_rows(context) if _row_seat(r) == seat and _matches_account(r, window)
             and _mean(r) is not None]
     conversion = window.get("conversion") or {}
@@ -270,13 +307,7 @@ def _rate(seat, role, ladder, window, program, context):
     else:
         # Line B's requested fallback rows normally supply this calculation.
         # Direct fixture inputs can supply the same list-price/token profile.
-        listing = (context.get("list_prices") or {}).get(seat) or {}
-        tokens = (context.get("tokens_per_hour") or {}).get(role) or {}
-        prices = listing.get(window["unit"]) or {}
-        if tokens and prices and all(key in prices for key, value in tokens.items() if value):
-            mean = sum(value * prices[key] for key, value in tokens.items())
-        else:
-            mean = None
+        mean = _list_rate(seat, role, ladder, window, context)
         p90, label = None, "unmeasured"
         fallback = f"{seat or 'Unknown seat'} in {role}: list price times block tokens per hour; unmeasured"
     if candidates and not own:
@@ -1114,10 +1145,10 @@ def sweep(plans: list, context: dict) -> dict:
 #   id=oc-allocator-price@option_ratios,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Supplies audit shares and line-scaling support eta without Conductor overhead; canonical model scope matching charges each seat only its own native allowances.,
+#   comment=Supplies unchanged audit shares and support eta with native list-price fallbacks for unused seats; measured and prior rates retain their bytes and canonical model scope keeps each allowance local.,
 # ]
 def option_ratios(program: dict, context: dict) -> dict:
-    """Price each option on its own routes and canonical model allowances."""
+    """Price each option on its routes, including unmeasured native list prices."""
     options, prices, speed, fallbacks = [], {}, {}, set()
     shared = {"draws": _Draws(context.get("seed", 1)), "simulations": {}}
     for level in program.get("audit_levels", []):
@@ -1150,8 +1181,7 @@ def option_ratios(program: dict, context: dict) -> dict:
                     rate.update(mean=0.0, p90=0.0, label="measured", fallback=None)
                 if rate["mean"] is not None and rate["p90"] is None:
                     # Telemetry without a dispersion has no measured p90.
-                    rate["p90"] = rate["mean"] * math.exp(P90_Z * PRIORS["events"]["implementation"]["log_sd"]
-                                                          - PRIORS["events"]["implementation"]["log_sd"] ** 2 / 2)
+                    rate["p90"] = _prior_p90(rate["mean"])
                     rate["label"] = weakest(rate["label"], "prior")
                 cell[window["id"]] = {k: rate[k] for k in ("mean", "p90", "label")}
                 if rate["fallback"]:

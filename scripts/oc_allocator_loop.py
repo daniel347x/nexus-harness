@@ -334,7 +334,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins native prices and labelled ChatGPT priors with capped-pool standing bookings; observed sessions are matched once and departing seats stay booked until a later look confirms freedom.,
+#   comment=Joins measured and prior native cells unchanged and fills missing admitted cells from frozen list prices and block tokens; cash dollars reach every applicable window and capped standing bookings remain intact.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -352,6 +352,8 @@ def build_problem(windows, programs, prices, state, now):
     Calls with no program remain pool use, never a root-less entry's debit.
     Observed workers are saved separately from the serving line cap.
     Work-account prices may use labelled same-plan priors from personal.
+    A known list price fills a missing native cell with the existing prior
+    spread, visibly unmeasured. Missing prices never remove an admitted seat.
     """
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     cfg = defaults(programs)
@@ -457,8 +459,36 @@ def build_problem(windows, programs, prices, state, now):
                     if converted and not direct:
                         mean *= conversion["ratio"]
                     mean *= multipliers.get(w["account"], 1)
-                    target[w["id"]] = {"mean": mean, "p90": mean, "label": "prior",
+                    labels = ["prior", *(r["pool_units"]["pooled_mean"].get("label", "unmeasured")
+                                         for r in donors)]
+                    label = min(labels, key={"unmeasured": 0, "prior": 1, "measured": 2}.get)
+                    target[w["id"]] = {"mean": mean, "p90": mean, "label": label,
                                        "basis": "Stage 1 native mean; no measured rate variance"}
+        evaluator = importlib.import_module("oc_allocator_price")
+        context = {**prices.get("context", {}), "rates": prices.get("rates", {}),
+                   "multipliers": {f"{p.get('key')}|{account}": value for account, value in multipliers.items()}}
+        # Existing finite cells, including priors and explicit zeros, are exact
+        # edit boundaries. Only missing applicable native cells are bootstrapped.
+        blocks = [(name, block) for name, block in p["ladders"].items()]
+        blocks.extend((block["ladder"], {**block, "roles": [role]})
+                      for role, block in p.get("role_overrides", {}).items())
+        for ladder, block in blocks:
+            for seat in block.get("seats", []):
+                target = native_prices.setdefault(f"{seat['seat']}|{ladder}", {})
+                routes = {r.get("pool") for r in seat.get("routes", [])}
+                for w in adapted:
+                    if (routes and not routes & {w["pool"], w["account"]} or
+                            not window_scope_matches(w, seat["seat"]) or
+                            number(target.get(w["id"], {}).get("mean"))):
+                        continue
+                    role = next(iter(block.get("roles", [])), ladder)
+                    cell = evaluator._rate(seat["seat"], role, ladder, w, p, context)
+                    if number(cell["mean"]):
+                        target[w["id"]] = {
+                            "mean": cell["mean"],
+                            "p90": cell["p90"] if number(cell["p90"]) else evaluator._prior_p90(cell["mean"]),
+                            "label": evaluator.weakest(cell["label"], "prior"),
+                            "basis": cell["fallback"] or "Stage 1 native rate"}
         p.update(state=saved.get("state", "queued"),
                  current={k: copy.deepcopy(saved.get(k)) for k in
                           ("lines", "observed_lines", "seats", "role_seats", "audit_level", "logins",
