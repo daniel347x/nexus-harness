@@ -108,12 +108,11 @@ def _bucket(window):
 
 
 def _pin_is_forced(problem, program):
-    from oc_allocator_loop import active_accounts
-    accounts = active_accounts(program, problem["windows"])
-    if program.get("pinned_allocation"):
-        accounts |= active_accounts({**program, "current": program["pinned_allocation"]}, problem["windows"])
-    blocked = set(program.get("rule", {}).get("hard", []) + program.get("rule", {}).get("watch", []))
-    return bool(accounts & blocked)
+    """Only limits on the actual current or pinned work can lift Dan's pin."""
+    from oc_allocator_loop import forced_accounts
+    return bool(forced_accounts(program, problem["windows"]) or
+                program.get("pinned_allocation") and forced_accounts(
+                    {**program, "current": program["pinned_allocation"]}, problem["windows"]))
 
 
 def _segment(window, at, now):
@@ -172,6 +171,7 @@ def _blocks(program):
 def _routes(problem, program, block):
     """Expand route accounts while keeping prices native to each real window."""
     from oc_allocator import RULES
+    from oc_allocator_price import window_scope_matches
     result = []
     for order, seat in enumerate(block.get("seats", [])):
         family = _family(seat["seat"])
@@ -188,7 +188,7 @@ def _routes(problem, program, block):
                 prices = {}
                 unknown = []
                 for w in windows:
-                    if w["account"] != account or (w.get("model") and w["model"] != seat["seat"].partition("@")[0]):
+                    if w["account"] != account or not window_scope_matches(w, seat["seat"]):
                         continue
                     cell = cells.get(w["id"])
                     if cell is None or not _number(cell.get("mean")):
@@ -197,7 +197,8 @@ def _routes(problem, program, block):
                         mean = cell["mean"]
                         p90 = cell.get("p90")
                         prices[w["id"]] = (mean, p90 if _number(p90) else mean)
-                routes.append({"account": account, "pool": pool, "agent": route.get("agent") or seat.get("agent"),
+                routes.append({"account": account, "pool": pool, "seat": seat["seat"],
+                               "agent": route.get("agent") or seat.get("agent"),
                                "prices": prices, "unknown": unknown})
         if routes:
             result.append({**seat, "family": family, "order": order, "routes": routes})
@@ -231,7 +232,7 @@ def _expiry(problem, route, start):
 
 
 def _availability(problem, program, route, start, end, period, needed_hours):
-    """Solo requested-line room and the last binding release, never a backlog."""
+    """Solo room and releases from this route's own model or product limits."""
     from oc_allocator_loop import rolling_peak
     rule = program.get("rule", {})
     cfg = problem["language"]["defaults"]
@@ -251,6 +252,11 @@ def _availability(problem, program, route, start, end, period, needed_hours):
             continue
         cell = route["prices"].get(window["id"])
         relevant = cell is not None or window["id"] in route["unknown"]
+        if not relevant:
+            continue
+        if start <= problem["now"] and window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
+            blocked(window)
+            continue
         readable = _number(window.get("used")) and _number(window.get("limit"))
         if readable and start <= problem["now"]:
             if (forced_watch or relevant) and not _bucket(window) and window["used"] >= cfg["window_watch"] * window["limit"]:
@@ -260,8 +266,6 @@ def _availability(problem, program, route, start, end, period, needed_hours):
                                 float(window.get("committed_p90") or 0) > cfg["hard_cap"] * window["limit"]):
                 blocked(window)
                 continue
-        if not relevant:
-            continue
         if cell is None or cell[0] <= 0:
             continue                 # Unknown native cost never invents a refusal.
         mean, p90 = cell
@@ -540,13 +544,18 @@ def _period_limit(problem, program, start, end, index):
 
 
 def _route_allowed(problem, program, route, seat, start, index, *, primary=False):
+    """Apply pool facts to the pool, scoped facts only to matching native debits."""
     if index:
         return True
     rule = program.get("rule", {})
     if route["account"] in rule.get("hard", []):
         return False
     for window in problem["windows"]:
-        if (window["id"] in route["prices"] or window["id"] in route["unknown"]) and not _bucket(window):
+        if window["id"] not in route["prices"] and window["id"] not in route["unknown"]:
+            continue
+        if window["id"] in rule.get("hard_windows", []) + rule.get("watch_windows", []):
+            return False
+        if not _bucket(window):
             if (_number(window.get("used")) and _number(window.get("limit")) and
                     window["used"] >= problem["language"]["defaults"]["window_watch"] * window["limit"]):
                 return False
@@ -763,6 +772,7 @@ def _extras_limit(problem, program, index, extras, limit):
 
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF):
     """Build both stages with G1's causal restoration and bucket-first Extras."""
+    from oc_allocator_loop import capped_assignments
     periods = periods or problem["periods"]
     model = _Model(problem, periods, relaxed)
     model.extras = _extras_pairs(problem)
@@ -797,7 +807,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         # The rule remains the floor for standing work. G1's Extras may give
         # back a withheld line, or offer one more, without fixing the old cut.
         if program.get("state") == "running" and limit0:
-            model.row(min(rule_limit, limit0), limit0, {lines: 1}, f"rule lines with Extras|{i}")
+            minimum = 0 if capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
+            model.row(minimum, limit0, {lines: 1}, f"rule lines with Extras|{i}")
         audit_terms = {}
         for option in options:
             level = option["audit_level"]
@@ -1083,7 +1094,7 @@ def _external_commitments(problem, window):
 
 
 def _window_limits(model, first_room):
-    """§6.11: local allowances, mean buckets, and exact-breakpoint p90 walls."""
+    """§6.11: selected-seat native allowances, mean buckets and breakpoint walls."""
     from oc_allocator_price import _rolling_existing, NEAR_TERM_SECONDS
     problem, periods = model.problem, model.periods
     now, cfg = problem["now"], problem["language"]["defaults"]
@@ -1926,6 +1937,7 @@ def efficient_set(problem: dict, program: str, *, variants=None) -> list:
 
 def _room_left(problem, allocation):
     """Native room left in the priced forecast; unknown cost is never zero."""
+    from oc_allocator_price import window_scope_matches
     result = []
     for window in problem["windows"]:
         if (not _bucket(window) or window["kind"] == "cash_day" or window["resets_at"] <= problem["now"] or
@@ -1946,7 +1958,7 @@ def _room_left(problem, allocation):
                         key, account = seat_account.rsplit("|", 1)
                         if account != window["account"] or hours <= 0:
                             continue
-                        if window.get("model") and window["model"] != key.partition("@")[0]:
+                        if not window_scope_matches(window, key):
                             continue
                         cell = program.get("prices", {}).get(f"{key}|{ladder}", {}).get(window["id"])
                         if cell is None or not _number(cell.get("mean")):

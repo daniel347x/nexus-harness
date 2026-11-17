@@ -414,7 +414,7 @@ def test_fable_allowance_uses_model_id_not_display_name():
     alias = copy.deepcopy(pr)
     alias["windows"][1]["model"] = "Fable"
     answer = solved(alias)
-    assert answer["programs"][0]["lines"] > 0
+    assert answer["programs"][0]["lines"] == 0
 
 
 @solver
@@ -1102,3 +1102,68 @@ def test_ruling1_six_hour_line_owns_solver_extras_start_and_pool_state(projectio
     loop.apply_rules(queued, state)
     assert bool(queued["programs"][0]["rule"]["start_pools"]) is open_room
     assert (solved(queued)["programs"][0]["state"] == "starting") is open_room
+
+
+def solver_ruling2_problem(*, used=91, scope="model:Fable", current_fable=False, replacement=True):
+    """Reuse the loop's own canonical/display model and product-scope facts."""
+    import test_oc_allocator_loop as loop_tests
+    fixture = json.loads(loop_tests.FIXTURE.read_text())
+    compiled, state, seats = loop_tests.ruling2_fixture(fixture, used=used, scope=scope)
+    saved = state["programs"][compiled["key"]]
+    if current_fable:
+        saved["seats"]["implementers"] = [{**seats[1], "lines": 2}]
+    if not replacement:
+        compiled["ladders"]["implementers"]["seats"] = seats[1:]
+    pr, _ = loop_tests.problem(fixture, state)
+    # The loop fixture uses zero patience solely to disable its better-tier
+    # test. Equal preferred tiers need no such shortcut in the solver formula.
+    pr["programs"][0]["patience_hours"] = compiler.LANGUAGE["classes"]["ordinary"]["patience_hours"]
+    current = pr["programs"][0]["current"]
+    current["seats"]["implementers"] = [
+        {key: chosen[key] for key in ("agent", "seat", "lines")}
+        for chosen in current["seats"]["implementers"]]
+    return pr
+
+
+@solver
+@pytest.mark.parametrize("scope", ["model:Fable", "model:claude-fable-5-2", "product"])
+@pytest.mark.parametrize("used", [91, 100])
+def test_ruling2_scoped_fable_limits_leave_opus_and_its_pin_open(scope, used):
+    pr = solver_ruling2_problem(used=used, scope=scope)
+    p = pr["programs"][0]
+    p["pinned_until"] = pr["now"] + 21600
+    p["pinned_allocation"] = copy.deepcopy(p["current"])
+    assert not plan._pin_is_forced(pr, p)
+    row = solved(pr)["programs"][0]
+    assert row["lines"] == loop.greedy_fill(pr)["programs"][0]["lines"] == 2
+    assert row["seats"] == p["pinned_allocation"]["seats"]
+    assert "undo pins" in row["why"]
+    # Even deliberately positive cross-model price cells cannot turn Fable's
+    # allowance into an Opus debit or constrain the Opus native window rows.
+    model = plan._build_model(pr, relaxed=True)
+    assert not model.spend.get((0, "claude:third/weekly:fable", 0))
+
+
+@solver
+@pytest.mark.parametrize("replacement", [True, False])
+def test_ruling2_capped_fable_pin_uses_substitution_or_wait(replacement):
+    pr = solver_ruling2_problem(used=100, current_fable=True, replacement=replacement)
+    p = pr["programs"][0]
+    p["pinned_until"] = pr["now"] + 21600
+    p["pinned_allocation"] = copy.deepcopy(p["current"])
+    assert plan._pin_is_forced(pr, p)
+    row = solved(pr)["programs"][0]
+    greedy = loop.greedy_fill(pr)["programs"][0]
+    assert row["state"] == greedy["state"] == ("running" if replacement else "waiting")
+    assert row["lines"] == greedy["lines"] == (2 if replacement else 0)
+    assert all(s["seat"] != "claude-fable-5-2@max" for s in row["seats"].get("implementers", []))
+
+
+@solver
+def test_ruling2_pool_wide_watch_still_blocks_new_opus_and_fable():
+    pr = solver_ruling2_problem(used=0)
+    p = pr["programs"][0]
+    p.update(state="queued", current={**p["current"], "lines": 0, "seats": {}, "logins": {}})
+    p["rule"].update(lines=1, watch=["claude:third"], watch_windows=[], start_pools=[])
+    pr["windows"][0]["used"] = 91
+    assert solved(pr)["programs"][0]["lines"] == loop.greedy_fill(pr)["programs"][0]["lines"] == 0
