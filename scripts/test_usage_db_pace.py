@@ -180,6 +180,23 @@ def test_native_burn_conversion_precedes_rate_rounding(limit, percent):
     assert pace["burn_per_hour"]["h24"]["rate"] == round(percent * limit / 100 / 24, 3)
 
 
+@pytest.mark.parametrize("limit,unit", [(140000.0, "credits"), (40.0, "usd"),
+                                       (200.0, "points"), (100.0, "percent")])
+def test_hot_hour_compares_native_burn_with_native_line(limit, unit):
+    # The 24 h trend lands at only 65%; the one-hour burst alone makes it hot.
+    # The credit case burns 9,800 credits/h against a 4,083 credits/h line.
+    resets = NOW + 12 * HOUR
+    segment = [(NOW - 24 * HOUR, 50.0, resets),
+               (NOW - HOUR, 53.0, resets), (NOW, 60.0, resets)]
+    pace = quota._pace_from_segment(segment, now=NOW, resets_at=resets,
+                                    percent_now=60.0, limit_value=limit, aim=95.0)
+    assert pace["state"] == "hot", unit
+    assert pace["burn_per_hour"]["h1"]["rate"] == round(7 * limit / 100, 3)
+    assert pace["line_per_hour"] == round(35 * limit / 100 / 12, 3)
+    assert pace["projected_percent_at_reset"]["h24"] == 65.0
+    assert pace["burn_per_hour"]["h1"]["rate"] > 2 * pace["line_per_hour"]
+
+
 def recorded_case(conn, name):
     """Seed exact reduced meter rows; the current live observation stays separate."""
     fixture = json.loads((Path(__file__).parent / "fixtures/usage-pace-0145.json").read_text())
