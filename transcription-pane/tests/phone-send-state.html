@@ -26,7 +26,8 @@
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','opencode-manager.js','drafts.js','m.js'].map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const fx=window.ssFixture={errors:[],requests:[],unknown:[],calls:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:false,claudeBusy:false,
-      claudeRefuse:false,claudeLose:false,intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocHold:false,toasts:[],states:[]};
+      claudeRefuse:false,claudeLose:false,intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocHold:false,toasts:[],states:[],
+      pin:{leafRef:'leaf-ref-frozen',fileEpoch:'file-epoch-frozen',contextIdentity:'context-identity-frozen'}};
     const manager=(n,title)=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
       return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
         scopes:[{label:'main',scopeRef:'main-'+n}],title,createdAt:'2026-10-30T04:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};};
@@ -62,6 +63,12 @@
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null,now=Date.now()/1000;
         let data;
         if(u.pathname==='/api/claude/sessions')data=env({sessions:managers,hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'&&q.targetRef&&q.leafRef&&q.fileEpoch&&!q.sessionRef&&!q.scopeRef){
+          const m=byRef(q.targetRef); if(!m) throw Error('unknown pinned target '+q.targetRef);
+          const info={schemaVersion:1,backend:'claude',source:'host',role:m.role,scope:'main',uuid:m.uuid,executionId:m.executionId,
+            generation:m.generation,targetRef:m.targetRef,leafRef:q.leafRef,fileEpoch:q.fileEpoch,
+            contextIdentity:fx.pin.contextIdentity,leafUuid:null};
+          data=env({...info,status:'complete',events:[],targetInfo:info});}
         else if(u.pathname==='/api/claude/events'){const m=byRef(q.sessionRef);
           data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:m.executionId,generation:1,fileEpoch:'epoch',
             events:q.cursor||q.fromSeq==='9007199254740991'?[]:${JSON.stringify(rows(12))},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
@@ -69,6 +76,7 @@
           settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
         else if(u.pathname==='/api/claude/context'){const m=byRef(q.targetRef),text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
           data=env({status:'stored',source:'host',targetRef:m.targetRef,targetRevision:Number(q.targetRevision),executionId:m.executionId,generation:1,
+            leafRef:fx.pin.leafRef,fileEpoch:fx.pin.fileEpoch,contextIdentity:fx.pin.contextIdentity,leafUuid:null,
             text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]});}
         else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);
           if(fx.claudeRefuse)return json({error:'refused by the fixture host'},409);

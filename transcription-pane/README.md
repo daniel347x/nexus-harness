@@ -1548,13 +1548,13 @@ from Send authority; `leafRef`/`fileEpoch`/`contextIdentity` pin that path durin
 awaits. **A Manager mid-turn never blocks Refine:** later transcript growth is excluded from that
 frozen context and tolerated without any bound (new rows after it, tool calls and results, intermediate
 and final assistant text, the reply that was still streaming at the read and sent nothing, a message
-that was read gaining further blocks), during the read itself and at the desktop's pinned re-checks
-after inference and clipboard (`ClaudeFacade._frozen_changes`: the read remembers the prose each row
+that was read gaining further blocks), during the read itself and at the pinned re-checks
+after inference (desktop and phone) and after clipboard (desktop) (`ClaudeFacade._frozen_changes`: the read remembers the prose each row
 sent, per frozen leaf). Refine still refuses, with `changed-context`, a message it read being
 **rewritten** rather than appended (its prose no longer begins with what was sent), and as before a
 different conversation (another execution, target or session), a new generation (`stale-generation`:
 the Manager's process was replaced; reselect), a changed epoch (`stale-epoch`) or an incomplete index.
-The desktop's pinned re-check no longer compares `leafUuid`, because the frozen path's last row can
+The desktop's pinned re-check, and the phone's, do not compare `leafUuid`, because the frozen path's last row can
 be the reply still in flight, which takes a record UUID as each block lands. Native/windows-history
 retain their strict selected-path behavior.
 
@@ -1838,7 +1838,8 @@ current behavior only.
   Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine, then Send, the main box's Send keys Send. It is one
   more ordinary Refine host (`app.js` `refineAdded` / `refineAddedAndSend`, `m.js` `phoneRefineAdded` /
   `phoneRefineAddedAndSend`): the shared passage rule, the selected Manager's conversation as context
-  (or the explicit no-context choice) and the same request and provider settings as the main box;
+  (or the explicit no-context choice; the phone box re-checks that read's frozen pin at both
+  checkpoints, the same rule as the main phone box) and the same request and provider settings as the main box;
   the first message itself never goes to Refine, and the main draft, its chips and Send are untouched.
   A result applies only to an unchanged box (the words before it stay as Undo Refine and, on the
   desktop, in ↩ Originals); an edit meanwhile keeps the edit and parks the result in ⋯. Send's first
@@ -3328,8 +3329,11 @@ and read by ElevenLabs in a pop-over player.
   ElevenLabs is called only on Test, ↻ Load voices and playback.
   **Spoken lead-ins** is separate and origin-local (`pane_read_aloud_lead_ins_v1`, `on`/`off`, default on even when
   storage is unavailable), alongside the existing local rate and default-off Auto-play opt-in. It speaks known raw
-  reading date/time, transition/count, document last-change/name and section n/N/title facts, never a date guessed from
-  a caption. Browser-local Today/Yesterday/weekday/older date/year wording omits unknown times. Switching speech off
+  reading date/time, transition, document last-change/name and section n/N/title facts, never a date guessed from
+  a caption, then how many unread replies are below this one ("Two more unread below.": `seen-latest.js`
+  `unreadBelow`, by the Rounds pill's definitions; none below says no count, and the ones above are never counted; the
+  Next unread button keeps its own count). Every lead-in, and the Auto-play cue, plays at the player's current speed,
+  as the reading does. Browser-local Today/Yesterday/weekday/older date/year wording omits unknown times. Switching speech off
   stops cue speech, not the visual countdown, rate or mark opt-in. Cue and first-part preparation run concurrently,
   but actual sources/handlers sequence on the one unlocked element under latest playback intent; taps, pause, restart,
   close, Regenerate and switches cannot be taken over by an old cue. Optional cue failure falls through to the usable
@@ -4997,6 +5001,13 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   With drafts it is the draft in the box's own text before its last applied Refine (that draft's menu also offers
   Undo Refine); a Send no longer overwrites it.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
+  A host Refine re-checks that read's frozen pin (`leafRef`, `fileEpoch`, `contextIdentity` on
+  `GET /api/claude/events`, never `leafUuid`) before the provider and again before apply. A replaced
+  generation or target, a rewritten earlier message, or a pin read that cannot finish keeps the text
+  and, for RA&S, sends nothing. A live turn moving on still applies. The session-start boxes do the
+  same re-check (`phoneRefineAdded`: ↳'s reason and ＋'s paragraphs), and their RA&S starts a session
+  only when that Refine applied. An edited draft whose second pin read cannot finish still parks the
+  finished result; an unedited one does not.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.

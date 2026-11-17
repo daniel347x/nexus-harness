@@ -37,7 +37,8 @@
   // /api/read-aloud/*: every message has a saved, complete one-part reading; GETs and audio elements are counted.
   // audioPosts: every part requested (the item id); synth: the parts synthesized; slow: a first synthesis takes SYNTH_MS.
   const SYNTH_MS=4000;
-  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[]};
+  // leadRates: each spoken lead-in's playbackRate as its element starts it.
+  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[],leadRates:[]};
   window.readAloud=(url,init)=>{
     const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
     const g=RA.growing;
@@ -103,7 +104,7 @@
         addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
         removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
         play(){this.paused=false;if(this.onplay)this.onplay();const src=this.src;
-          if(leadUrls.has(src))setTimeout(()=>{if(this.src===src&&!this.paused){this.paused=true;this.onended?.();}},10);
+          if(leadUrls.has(src)){parent.RA.leadRates.push(this.playbackRate);setTimeout(()=>{if(this.src===src&&!this.paused){this.paused=true;this.onended?.();}},10);}
           return Promise.resolve();}
         pause(){this.paused=true;if(this.onpause)this.onpause();}
         removeAttribute(){this._src='';} load(){}
@@ -264,8 +265,9 @@
       const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
       const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
       F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;RA.growing=null;
-      RA.content=null;RA.missing=null;RA.providerCalls=0;RA.cuePosts=[];
-      F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');}catch(_){}  // auto-play off on both devices
+      RA.content=null;RA.missing=null;RA.providerCalls=0;RA.cuePosts=[];RA.leadRates=[];
+      // auto-play off and the configured speed (1.35) on both devices
+      F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');localStorage.removeItem('pane_read_aloud_rate_v1');}catch(_){}
       // Policy-only schedules suppress optional speech; Contents clears the key to exercise the default-on setting.
       try{const v=leadIns==='on'?'on':leadIns==='off'?'off':null;
         if(v){localStorage.setItem('pane_read_aloud_lead_ins_v1',v);F.phoneStore.set('pane_read_aloud_lead_ins_v1',v);}
@@ -660,6 +662,28 @@
     };
     await scenario('phone cue',async()=>{const C=build();await spoken('phone',phoneOpen,C);});
     await scenario('desktop cue',async()=>{const C=build();await spoken('desktop',deskOpen,C);});
+    // The spoken lead-in over each page's real rounds ledger (Early, Alpha, Bravo and Delta unread; Early above the others),
+    // with the speed set to 1.75 on this device: the date, then only the unread replies BELOW the one read (never Early above
+    // it), nothing at none, every lead-in at the current speed. The button keeps its own count of every other unread.
+    const leadIns=async(dev,open,C)=>{
+      localStorage.setItem('pane_read_aloud_rate_v1','1.75');F.phoneStore.set('pane_read_aloud_rate_v1','1.75');
+      const P=await open(),pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid,said=()=>RA.cuePosts.at(-1)?.text||'';
+      P.speak('Alpha');await until(()=>playing('Alpha')&&RA.leadRates.length===1,dev+' Alpha lead-in');await sleep(300);
+      check(dev+': Alpha\'s lead-in is its date, then the unread replies below it only (Bravo, Delta; never Early above) ['+said()+']',
+        RA.cuePosts.length===1&&/ at .+\. Two more unread below\.$/.test(said())&&!/repl/.test(said()));
+      check(dev+': that lead-in plays at the player\'s current speed, as the reading does ['+RA.leadRates.join()+' · '+P.w.document.querySelector('.ra-rate').value+']',
+        RA.leadRates[0]===1.75&&P.w.document.querySelector('.ra-rate').value==='1.75');
+      check(dev+': Next unread keeps its count of every other unread reply ['+pl.skip().textContent+']',pl.skip().textContent==='Next unread · 3 more');
+      await tap(pl,'skip');await until(()=>playing('Bravo')&&RA.leadRates.length===2,dev+' Bravo lead-in');await sleep(300);
+      check(dev+': on Bravo, one unread reply is below it (Delta) ['+said()+']',RA.cuePosts.length===2&&/ at .+\. One more unread below\.$/.test(said()));
+      await tap(pl,'read');await until(()=>playing('Delta')&&RA.leadRates.length===3,dev+' Delta lead-in');await sleep(300);
+      check(dev+': on Delta, none below: the date and straight into the message, no count ['+said()+']',
+        RA.cuePosts.length===3&&/ at [^.]*\.$/.test(said())&&!/unread/.test(said()));
+      check(dev+': every lead-in at the current speed ['+RA.leadRates.join()+'] · no page error ['+F.errors.join(' | ')+']',
+        RA.leadRates.every(r=>r===1.75)&&F.errors.length===0);
+    };
+    await scenario('phone lead-ins',async()=>{const C=build('on');await leadIns('phone',phoneOpen,C);});
+    await scenario('desktop lead-ins',async()=>{const C=build('on');await leadIns('desktop',deskOpen,C);});
     await scenario('phone ahead, new round',async()=>{const C=build();await aheadNew('phone',phoneOpen,C);});
     await scenario('desktop ahead, new round',async()=>{const C=build();await aheadNew('desktop',deskOpen,C);});
     const speechSwitch=async(dev,open,C)=>{

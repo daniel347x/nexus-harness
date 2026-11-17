@@ -1,5 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {pane}=require('./pane-fixture.cjs');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const {pane,messageEvents,streamResponse}=require('./pane-fixture.cjs');
 const ref=c=>c.repeat(32),uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
   leafRef:ref('L'),fileEpoch:ref('E'),uuid,leafUuid:null,source:'host',scope:'main',title:'Manager',executionId:'cc-'+uuid,
@@ -152,4 +153,75 @@ test('U1.1: Refine from an authority-only target still freezes and re-checks its
   const ctx=await f.api.buildContext(frozen);await f.api.revalidateRefineTarget(frozen,undefined,ctx);
   assert.deepEqual(pins,[[context.leafRef,context.fileEpoch]]);
   moved=true;await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/source\/path\/epoch changed/);
+});
+
+// U11 §9: the same pinned envelopes through the desktop's and the phone's validation, one decision.
+// The desktop side is revalidateRefineTarget over a frozen target and its context pin; the phone side is the
+// shipped phoneRefine (both checkpoints) on the actual m.js with an inert provider.
+const parityInfo=()=>({schemaVersion:1,backend:'claude',source:'host',role:'Manager',scope:'main',uuid,
+  executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
+  title:'Manager',cwd:'/fixture',capabilities:{nativeInput:true,controls:true},lifecycle:'live',
+  leafRef:ref('F'),fileEpoch:ref('E'),contextIdentity:ref('C')});
+const parityContext=()=>{const context={...target(),leafRef:ref('F'),leafUuid:null,contextIdentity:ref('C'),
+  targetRevision:0,text:'[ASSISTANT]\nfinal prose',bytes:0,turns:1,users:0,readAt:10,status:'stored'};
+  context.bytes=Buffer.byteLength(context.text);return context;};
+async function parityDesktop(events){
+  const f=pane(),t=target(),context=parityContext();
+  f.api.state.backend='claude';f.api.state.claudeTarget=t;const frozen=f.api.freezeRefineTarget();
+  f.ctx.fetch=async url=>url.startsWith('/api/claude/context?')?response(context):events();
+  const ctx=await f.api.buildContext(frozen);
+  try { await f.api.revalidateRefineTarget(frozen,undefined,ctx); return true; } catch (_) { return false; }
+}
+async function parityPhone(events){
+  const elements=new Map(),store=new Map([['refine_anthropic_api_key','offline-not-a-key']]);
+  const el=id=>{ if(!elements.has(id)) elements.set(id,{value:'',dataset:{},style:{},textContent:'',hidden:false,
+    selectionStart:0,selectionEnd:0,classList:{add(){},remove(){}},setAttribute(name,value){this[name]=String(value);},
+    setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},querySelector(){return null;},
+    replaceChildren(){},append(){},addEventListener(){},removeEventListener(){}}); return elements.get(id); };
+  const t={source:'host',role:'Manager',scope:'main',uuid,executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),backend:'claude'};
+  const context=parityContext();
+  const ctx={TextEncoder,TextDecoder,AbortController,DOMException,URLSearchParams,crypto:require('node:crypto').webcrypto,
+    document:{getElementById:el,addEventListener(){},removeEventListener(){},hidden:false},navigator:{},window:{matchMedia:()=>({matches:true})},
+    localStorage:{getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value)},
+    setTimeout:()=>1,clearTimeout(){},setInterval(){throw new Error('phone provider has no deadline');},
+    fetch:async url=>{
+      url=String(url);
+      if(url.startsWith('/api/claude/context?')) return response(context);
+      if(url.startsWith('/api/claude/events?')) {
+        const q=new URLSearchParams(url.split('?')[1]);
+        assert.equal(q.get('targetRef'),t.targetRef);
+        assert.equal(q.get('leafRef'),context.leafRef);
+        assert.equal(q.get('fileEpoch'),context.fileEpoch);
+        return events();
+      }
+      assert.equal(url,'https://api.anthropic.com/v1/messages');
+      return streamResponse(messageEvents({stop_reason:'end_turn',content:[{type:'text',text:'clean'}]}));
+    }};
+  vm.createContext(ctx);
+  const read=name=>fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
+  vm.runInContext(read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  ctx.phone.state.target=t;ctx.phone.state.selected=t.executionId;
+  el('m-draft').value='raw words';
+  const outcome=await ctx.phone.refine();
+  return {outcome,words:el('m-draft').value,original:el('m-original').value,stored:store.get('pane_m_v1:original')};
+}
+test('U11: the same pinned envelopes decide the same way on the desktop and the phone',async()=>{
+  const modes={
+    'a fresh pin':{applies:true,events:()=>response(envelope({...parityInfo(),leafUuid:null}))},
+    'a streaming leaf taking its record UUID':{applies:true,events:()=>response(envelope({...parityInfo(),leafUuid:'33333333-3333-4333-8333-333333333333'}))},
+    'a rewritten prefix':{applies:false,events:()=>response({schemaVersion:1,backend:'claude',status:'changed-context',error:'an earlier message Refine read was rewritten'},409)},
+    'a replaced generation':{applies:false,events:()=>response({schemaVersion:1,backend:'claude',status:'stale-generation',error:'Manager process replaced'},409)},
+    'a handle a restarted facade no longer owns':{applies:false,events:()=>response({schemaVersion:1,status:'stale',error:'host handle expired; reselect'},409)},
+    'a changed context identity':{applies:false,events:()=>response(envelope({...parityInfo(),contextIdentity:ref('D')}))},
+  };
+  for(const [name,{applies,events}] of Object.entries(modes)){
+    const desktop=await parityDesktop(events),phone=await parityPhone(events);
+    assert.equal(desktop,applies,name+' · desktop decided '+(desktop?'accept':'refuse'));
+    assert.equal(phone.outcome==='applied',applies,
+      name+' · phone outcome '+phone.outcome+' · words '+JSON.stringify(phone.words));
+    if(applies) assert.equal(phone.words,'clean',name);
+    else { assert.equal(phone.words,'raw words',name);
+      assert.equal(phone.original,'raw words',name);
+      assert.equal(phone.stored,'raw words',name); }
+  }
 });
