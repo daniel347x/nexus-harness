@@ -502,7 +502,8 @@ def shell_commands(command: str, cwd: str):
                 if words and words[0] == "cd" and len(words) > 1:
                     cwd = str(normalize_path(words[1], cwd))
                 elif words:
-                    if Path(words[0]).name in ("bash", "sh") and len(words) >= 3 and "c" in words[1].lstrip("-"):
+                    if (Path(words[0]).name in ("bash", "sh") and len(words) >= 3
+                            and words[1].startswith("-") and "c" in words[1].lstrip("-")):
                         yield from shell_commands(words[2], cwd)
                     else:
                         yield words, cwd

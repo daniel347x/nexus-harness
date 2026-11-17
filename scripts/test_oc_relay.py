@@ -2379,3 +2379,16 @@ def test_r3_failed_slot_read_or_edit_receipt_is_unknown_and_never_clean(process_
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["clean"] is False and not runtime.audit_started
     assert any(flag["id"] == "audit_slots" and flag["status"] == "unknown" for flag in state["flags"])
+
+
+@pytest.mark.parametrize("command", [
+    "bash scripts/restart_oc_server.sh --activate",
+    "bash -c 'opencode service restart'",
+])
+def test_r4_c2_shell_command_string_requires_a_c_flag_before_recursing(command):
+    result = R.destructive_scan([tool(command)], {"ses_main"}, "/work/tree", "/scratch/program")
+    assert result["findings"] and result["unknown"] == []
+    segments = list(R.shell_commands(command, "/work/tree"))
+    assert segments[0][0] == (
+        ["bash", "scripts/restart_oc_server.sh", "--activate"] if "--activate" in command
+        else ["opencode", "service", "restart"])
