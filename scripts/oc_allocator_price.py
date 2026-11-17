@@ -1166,9 +1166,17 @@ def _work_limits_text(limits):
         f"{row['window']} ({names.get(row['rule'], row['rule'])})" for row in limits)) if limits else ""
 
 
+# @beacon[
+#   id=oc-allocator-price@text,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Renders unchanged price figures and evidence labels with the cockpit's labelled local times; machine timestamps and calculations are untouched.,
+# ]
 def _text(tag):
+    """Render human text only, sharing the cockpit's labelled local clock."""
+    from oc_allocator_cockpit import _when
     def moment(value):
-        return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return _when(value)
 
     def show(figure, key="value"):
         prefix = {"measured": "", "prior": "~", "unmeasured": "?"}[figure["label"]]

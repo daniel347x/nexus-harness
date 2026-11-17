@@ -863,8 +863,9 @@ def apply_rules(problem, state, *, hard_accounts=None):
             aid = wait.get("account")
             ahead = max(pools.get(aid, {}).get("ahead", [0]), default=0)
             if (wait["reason"] == "turn" and ahead > 0) or (wait["reason"] == "hard_cap" and aid in hard):
+                from oc_allocator_cockpit import _when
                 rule.update(pause=wait["reason"], until=wait.get("until"), account=aid,
-                            why=f"waits until {wait.get('until')} for {aid} to return to its line")
+                            why=f"waits until {_when(wait.get('until'))} for {aid} to return to its line")
                 rule["binding_windows"] = [w["id"] for w in windows if w["account"] == aid and
                                           not window_stale(w, now) and
                                           (wait.get("window") == w["id"] or
@@ -2251,17 +2252,18 @@ def pool_login_targets(problem, *, seat=None):
 
 
 def login_reset(reset):
-    return (datetime.fromtimestamp(round(reset), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-            if number(reset) else "an unreadable reset time")
+    from oc_allocator_cockpit import _when
+    return _when(round(reset)) if number(reset) else "an unreadable reset time"
 
 
 # @beacon[
 #   id=oc-allocator-loop@login_pool_reason,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains the actual selected and target pool-room comparison with both reset times or the selected login's concrete refusing window; never assumes a later login resets first.,
+#   comment=Explains the unchanged login comparison with both reset times in the labelled local zone or the selected login's refusing window; never assumes a later login resets first.,
 # ]
 def login_pool_reason(pool, selected, target, states):
+    """Explain the existing comparison with local display times, never change selection."""
     chosen = states[f"{pool}:{target}"]
     target_words = f"{target} has pool room and resets at {login_reset(chosen['reset'])}"
     current = states.get(f"{pool}:{selected}")
@@ -2394,6 +2396,7 @@ def login_outcome(pool, result, *, target=None):
 
 
 def login_line(action, outcome=None):
+    from oc_allocator_cockpit import _when
     pool, selected, target = action["pool"], action["selected"], action["target"]
     subject = "new Claude work" if pool == "claude" else "ChatGPT"
     command = shlex.join(["bash", "scripts/oc.sh", *login_arguments(pool, target)])
@@ -2410,7 +2413,7 @@ def login_line(action, outcome=None):
         heading = "New Claude work" if pool == "claude" else "ChatGPT"
         what = f"{heading} {selected} → {target}: {words}"
         end = "" if status in {"switched", "already selected"} else f"; the Manager may run: {command}"
-    at = datetime.fromtimestamp(action["at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    at = _when(action["at"])
     return login_detail(f"{what}; why: {action['why']}{end}; look {at}.", limit=1400)
 
 
@@ -2429,7 +2432,8 @@ def manager_notice(record, path, notice):
     """Collect a current recommendation; only flush_manager_notices may send it."""
     pending = record.setdefault("manager_recommendations", {})
     # A look clock is provenance, not a changed recommendation.
-    text = re.sub(r"; look \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\.$", ".", notice["text"])
+    text = re.sub(r"; look (?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC|"
+                  r"[A-Za-z]{3} \d\d [A-Za-z]{3} \d\d:\d\d \S+)\.$", ".", notice["text"])
     signature = notice.get("signature")
     if signature is None and notice["kind"] == "login_notice":
         signature = {key: notice.get(key) for key in
@@ -2571,7 +2575,7 @@ def perform_overhead_notices(record, path, problem, history, last):
 #   id=oc-allocator-loop@perform_login_switches,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Acts once per current global pool-room decision and collects its Manager recommendation for the shared batch; recurring moves keep distinct command identities and true reset reasons.,
+#   comment=Acts once per unchanged pool-room decision and collects its shared Manager recommendation; recurring moves keep distinct command identities and human reset and prior-attempt times are local and labelled.,
 # ]
 def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
     """Program login choices are advice only; deduplication is the latest pool decision.
@@ -2671,7 +2675,7 @@ def perform_login_switches(record, path, problem, running, state, history, last,
             action["outcome"] = outcome
             line = login_line({**action, "why": why, "at": now}, outcome)
             if same:
-                at = datetime.fromtimestamp(action["at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                at = login_reset(action["at"])
                 line += f" Prior attempt at {at}; not run again."
             allocation["notes"].append(line)
             if outcome["status"] not in {"switched", "already selected"}:
@@ -2686,9 +2690,11 @@ def perform_login_switches(record, path, problem, running, state, history, last,
 #   id=oc-allocator-loop@plain_paragraph,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Explains proposals login outcomes and confirmed batched Manager recommendations; a cleared-only update is not described as nothing sent and frozen mode never claims a login switch.,
+#   comment=Explains unchanged proposals login outcomes and batched Manager recommendations with local labelled times; cleared updates are not described as nothing sent and frozen mode never claims a switch.,
 # ]
 def plain_paragraph(allocation, actions, state):
+    """Keep every proposal and notice fact while projecting human timestamps locally."""
+    from oc_allocator_cockpit import _local_times
     steers = [a for a in actions if a["kind"] == "steer"]
     starts = [a for a in actions if a["kind"] == "start" and not a.get("dry_run")]
     dry = state["mode"] == "dry_run" or state.get("frozen") or not state.get("acting_on")
@@ -2717,10 +2723,11 @@ def plain_paragraph(allocation, actions, state):
     plans = [f"{a['words']}: {a.get('why', 'its queue turn fits the room')}" for a in steers + starts]
     login_lines = [line for line in allocation["notes"] if
                    line.startswith(("Would switch ", "New Claude work ", "ChatGPT "))]
-    return lead + (" I would change " + "; ".join(plans) + "." if dry and plans else
+    text = lead + (" I would change " + "; ".join(plans) + "." if dry and plans else
                    " The proposed changes are " + "; ".join(plans) + "." if plans else
                    "" if login_lines else " I would keep the current work as it is; no new change fits this look.") + (
-                   " " + " ".join(login_lines) if login_lines else "")
+                    " " + " ".join(login_lines) if login_lines else "")
+    return _local_times(text)
 
 
 def fallback_render(allocation, state, programs):

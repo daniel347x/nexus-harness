@@ -281,6 +281,37 @@ def test_display18_patience_has_one_rounded_phrasing(fixture, patience, hours, f
                                   "before taking an acceptable one")
 
 
+def test_display18_loop_times_are_local_without_changing_notice_identity(tmp_path, monkeypatch):
+    import time
+    from oc_allocator_cockpit import _when
+    stamp = 1794883540
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            assert loop.login_reset(stamp) == _when(stamp)
+            action = {"pool": "claude", "selected": "third", "target": "personal",
+                      "decision_kind": "recommendation", "mode": "dry_run", "at": stamp,
+                      "why": "personal resets at " + loop.login_reset(stamp)}
+            line = loop.login_line(action)
+            assert "Tue 17 Nov" not in line  # Monday evening locally.
+            assert "Mon 16 Nov 21:45 EST" in line and "UTC" not in line
+            allocation = {"notes": ["Would switch new Claude work; reset 2026-11-17 02:45:40 UTC"]}
+            text = loop.plain_paragraph(allocation, [], loop.initial_state())
+            assert "Mon 16 Nov 21:45 EST" in text and "UTC" not in text
+            monkeypatch.setattr(loop, "record_action", lambda *a, **k: None)
+            record = {}
+            notice = {"kind": "other", "key": "one", "text": "Advice; look " + _when(stamp) + "."}
+            loop.manager_notice(record, tmp_path / "look.json", notice)
+            signature = record["manager_recommendations"]["one"]["signature"]
+            notice["text"] = "Advice; look " + _when(stamp + 900) + "."
+            loop.manager_notice(record, tmp_path / "look.json", notice)
+            assert record["manager_recommendations"]["one"]["signature"] == signature
+            assert record["manager_recommendations"]["one"]["text"] == "Advice."
+    finally:
+        time.tzset()
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)
@@ -1949,9 +1980,9 @@ def test_pool_selector_keeps_third_despite_program_debt(fixture, tmp_path, monke
     assert calls == []
     notes = "\n".join(record["allocation"]["notes"])
     assert "New Claude work stays on third" in notes
-    assert "2026-11-22 07:00:00 UTC" in notes
+    assert loop.login_reset(loop.epoch("2026-11-22T07:00:00Z")) in notes
     assert "ChatGPT stays on personal" in notes
-    assert "2026-11-22 06:32:18 UTC" in notes
+    assert loop.login_reset(loop.epoch("2026-11-22T06:32:18Z")) in notes
     assert "personal's room resets first" not in notes
 
 
@@ -1981,7 +2012,8 @@ def test_pool_selector_switches_for_pool_facts_with_true_why(fixture, tmp_path, 
     assert notice["pool"] == pool and notice["target"] == target
     assert f"{selected} → {target}" in notice["text"]
     assert "pool room" in notice["why"]
-    assert "resets at 2026-" in notice["why"]
+    assert "resets at " + loop.login_reset(next(
+        w["resets_at"] for w in pr["windows"] if w["account"] == f"{pool}:{target}" and loop.dated(w))) in notice["why"]
     assert ("hard cap" if case == "selected is empty" else "before") in notice["why"]
     assert notice["why"] in notice["text"]
 

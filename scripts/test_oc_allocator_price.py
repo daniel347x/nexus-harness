@@ -675,10 +675,30 @@ def test_main_and_text_mark_priors_and_unknowns(plan, context, tmp_path, capsys)
     tag = price.price(plan, context)
     text = price._text(tag)
     assert "~" in text and "defects left (estimate)" in text
-    assert "UTC" in text and "% of room" in text
+    from oc_allocator_cockpit import _when
+    assert _when(tag["figures"]["finish"]["median"]) in text and "% of room" in text
     assert "gpt-test@max" in text and "'routes':" not in text
     del context["program"]["backlog_line_hours"]
     assert "?unmeasured" in price._text(price.price(plan, context))
+
+
+def test_display18_price_times_are_local_and_tag_is_unchanged(plan, context, monkeypatch):
+    tag = price.price(plan, context)
+    stamp = 1794883540
+    tag["figures"]["finish"].update(median=stamp, p90=stamp + 3600)
+    tag["fits_now"].update(fits=False, until=stamp, rule="bucket")
+    before = copy.deepcopy(tag)
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            text = price._text(tag)
+            assert "Mon 16 Nov 21:45 EST" in text
+            assert "Mon 16 Nov 22:45 EST" in text
+            assert "UTC" not in text
+            assert tag == before
+    finally:
+        time.tzset()
 
 
 def test_price_main_answers_help():
