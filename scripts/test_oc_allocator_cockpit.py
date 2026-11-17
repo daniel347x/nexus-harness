@@ -1,5 +1,6 @@
 """Recorded cockpit fixtures: no live statements writes or program actions."""
 import copy
+import hashlib
 import importlib
 import json
 import os
@@ -76,6 +77,83 @@ def test_render_is_pure_and_unbounded_at_twelve_programs(look):
     assert "Fixture program 6" in text
     assert "MODE · acting on Conversation view" in text
     assert look == before and state == old_state and programs == old_programs
+
+
+@pytest.fixture
+def demand_a4():
+    return json.loads((FIXTURES / "demand-a4.json").read_text())
+
+
+@pytest.mark.parametrize("kind", ["measured", "tripped", "compiled"])
+def test_a4_demand_line_is_one_honest_pure_line(look, demand_a4, kind):
+    programs = compile_fixture(look)
+    block = copy.deepcopy(demand_a4["compiled" if kind == "compiled" else "resolved"])
+    if kind == "tripped":
+        block.update(duty_label="stated", effective_burst=1)
+        block["evidence"]["evidence_days"] = 0
+        block["guard"].update(tripped=True, last_6h_line_hours=3.5, threshold_line_hours=0)
+    programs["programs"][0]["demand"] = block
+    before = copy.deepcopy((look, programs))
+    text = module().render(look, {"mode": "dry_run"}, programs)
+    lines = [line for line in text.splitlines() if line.startswith("  demand:")]
+    assert len(lines) == 1
+    if kind in ("measured", "compiled"):
+        assert lines == [demand_a4[f"{kind}_line"]]
+    else:
+        assert "duty 0.25 (stated; evidence 0 days)" in lines[0]
+        assert "burst 0.5 · effective burst 1" in lines[0]
+        assert lines[0].endswith(
+            "The guard tripped: 3.5 primary line-hours in 6 h exceeded 0; this look plans it flat out.")
+    assert "raw_inputs" not in text and "Internal recorded figures" not in text
+    assert "An existing allocation note" not in lines[0]
+    assert (look, programs) == before
+
+
+def test_a4_unadapted_cockpit_bytes_match_base(look, demand_a4, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        text = module().render(look, {"mode": "dry_run"}, compile_fixture(look))
+        assert hashlib.sha256(text.encode()).hexdigest() == demand_a4["unadapted_render_sha256"]
+        assert "  demand:" not in text
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_a4_status_overlays_recorded_demand_without_record_writes(
+        home, monkeypatch, look, capsys, demand_a4, sidecar):
+    record = saved_record(home, look)
+    compiled = record["compiled_programs"]["programs"][0]
+    # saved_record shares this object with its problem; persisted records do not.
+    record["problem"] = copy.deepcopy(record["problem"])
+    compiled["demand"] = copy.deepcopy(demand_a4["compiled"])
+    record["problem"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["resolved"])
+    record_path = home / "looks" / "fixture.json"
+    if sidecar:
+        record_path.with_suffix(".problem.json").write_text(json.dumps(record["problem"]))
+        record["problem"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["compiled"])
+    record_path.write_text(json.dumps(record))
+    before = snapshot(home)
+    stub_pools(monkeypatch, look["look"])
+    forbid_commands(monkeypatch)
+    assert module().main(["status"]) == 0
+    text = capsys.readouterr().out
+    assert [line for line in text.splitlines() if line.startswith("  demand:")] == [
+        demand_a4["measured_line"]]
+    assert (home / "cockpit.txt").read_text() == text
+    assert {key: value for key, value in snapshot(home).items() if key != "cockpit.txt"} == before
+    assert record["compiled_programs"]["programs"][0]["demand"] == demand_a4["compiled"]
+
+
+@pytest.mark.parametrize("value", [None, {}, {"duty": "odd", "evidence": None, "guard": []}])
+def test_a4_incomplete_demand_still_renders(look, value):
+    programs = compile_fixture(look)
+    programs["programs"][0]["demand"] = value
+    text = module().render(look, {"mode": "dry_run"}, programs)
+    assert text.count("  demand:") == 1
+    assert "not recorded" in text and "work left not recorded (not fed)" in text
 
 
 @pytest.fixture

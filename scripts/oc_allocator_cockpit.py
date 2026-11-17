@@ -521,14 +521,53 @@ def _audit_comparison(program="PROGRAM"):
     return f"Compare audits: oc.sh allocator price --program {target} --vary audit_level=light,standard,thorough"
 
 
+def _demand_value(value):
+    """Display recorded demand values without deriving, clamping or feeding them."""
+    if value is None:
+        return "not recorded"
+    return f"{value:.4g}" if type(value) in (int, float) else str(value)
+
+
+# @beacon[
+#   id=oc-allocator-cockpit@demand_line,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Shows one recorded demand line including evidence work left not fed and the guard comparison; missing figures remain visible without a second adapter.,
+# ]
+def _demand_line(block):
+    """Explain the recorded figures, including compiled-only and incomplete blocks."""
+    block = block if isinstance(block, dict) else {}
+    evidence = block.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    guard = block.get("guard")
+    guard = guard if isinstance(guard, dict) else {}
+    work = block.get("work_left")
+    work_text = (f"{_demand_value(work.get('pieces'))} pieces" if isinstance(work, dict)
+                 else _demand_value(work))
+    text = (f"  demand: {_demand_value(block.get('shape'))} · {_demand_value(block.get('cadence'))}"
+            f" · duty {_demand_value(block.get('duty'))}"
+            f" ({_demand_value(block.get('duty_label'))};"
+            f" evidence {_demand_value(evidence.get('evidence_days'))} days)"
+            f" · burst {_demand_value(block.get('burst'))}"
+            f" · effective burst {_demand_value(block.get('effective_burst'))}"
+            f" · the Conductor figure {_demand_value(block.get('conductor'))}"
+            f" · lines possible {_demand_value(block.get('lines_possible'))}"
+            f" · work left {work_text} (not fed)")
+    if guard.get("tripped"):
+        text += (f" · The guard tripped: {_demand_value(guard.get('last_6h_line_hours'))}"
+                 f" primary line-hours in 6 h exceeded {_demand_value(guard.get('threshold_line_hours'))};"
+                 " this look plans it flat out.")
+    return text
+
+
 # @beacon[
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured facts from proposals with full why lines and the ChatGPT combined funding line beside physical account room; unused room stays outside attention.,
+#   comment=Separates captured facts from proposals with full why lines recorded demand figures and ChatGPT combined funding beside physical account room; unused room stays outside attention.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured facts, full reasons and fleet notes without changing choices."""
+    """Render captured facts, recorded demand and full reasons without changing choices."""
     allocation, room_help = _attention(allocation, pools)
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
@@ -595,6 +634,8 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         if row.get("break_even"):
             reason += f"; {row['break_even']}"
         lines.append(f"  why: {reason} · to change it: {consequence}")
+        if "demand" in compiled:
+            lines.append(_demand_line(compiled["demand"]))
     if not allocation.get("programs"):
         lines.append("Program choices not recorded in this look.")
     if not any("oc.sh allocator price" in _text(note) and "--vary audit_level=" in _text(note)
@@ -744,19 +785,25 @@ def _record_view(record, allocation):
 #   id=oc-allocator-cockpit@status,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads fresh line A pools and the latest look with one-day room help outside attention and grouped notes even before a look exists; writes locally and delegates explicit publication to the statements launcher.,
+#   comment=Reads fresh pools and overlays resolved demand from the recorded problem on a copied compiled envelope; renders without record writes and delegates explicit publication to the statements launcher.,
 # ]
 def status(args):
-    """The latest decision with current pools, even before any look exists."""
+    """Show the latest decision and its resolved demand, writing only the local cockpit."""
     from allocator_status import _read_status_inputs, build_status
     from oc_allocator import _ledger_settings
     inputs, notes = _read_status_inputs(args)
     pools = build_status(inputs["usage"], inputs["running"], now=args.now,
                          ledger_settings=_ledger_settings(), agents_dir=args.agents_dir, notes=notes)
     directory = _directory()
-    state, record, allocation, _, gaps = _latest(directory)
+    state, record, allocation, path, gaps = _latest(directory)
     if allocation:
         programs = _compiled(record, directory, gaps)
+        if any("demand" in p for p in _program_index(programs).values()):
+            programs = copy.deepcopy(programs)
+            resolved = _program_index(_problem(record, path))
+            for key, program in _program_index(programs).items():
+                if "demand" in program and "demand" in resolved.get(key, {}):
+                    program["demand"] = copy.deepcopy(resolved[key]["demand"])
         view = _record_view(record, allocation)
         view["notes"] = list(view.get("notes") or []) + gaps
         text = render(view, state, programs, pools=pools)
