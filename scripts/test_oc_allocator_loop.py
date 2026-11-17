@@ -1794,7 +1794,8 @@ def test_restored_cast_is_reserved_before_any_new_extras_line(fixture):
     assert rows["[ap:SECOND]"]["lines"] == 1  # Four total lines would cost 24, not 18.
 
 
-def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp_path):
+@pytest.mark.parametrize("solver_wording", [False, True])
+def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp_path, monkeypatch, solver_wording):
     free_preferred(fixture)
     p = fixture["programs"]["programs"][0]
     p["ladders"]["conductor"] = {
@@ -1817,6 +1818,15 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
         logins={"chatgpt": "personal", "zai": "main"})
     state["programs"][p["key"]]["credit_rates"] = {
         w["id"]: p["share"] * loop.line_rate(w, fixture["now"], .95) for w in fixture["windows"]}
+    if solver_wording:
+        original = loop.decide
+        def decide(*args, **kwargs):
+            answer = original(*args, **kwargs)
+            answer["decider"] = "solver"
+            for row in answer["programs"]:
+                row["why"] = "The solver chose its plan; " + row["why"]
+            return answer
+        monkeypatch.setattr(loop, "decide", decide)
     record, after, _ = run_fixture(fixture, tmp_path, state=state)
     row = record["allocation"]["programs"][0]
     assert row["lines"] == 2 and row["extras_accounts"] == ["chatgpt:personal"]

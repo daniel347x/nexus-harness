@@ -80,6 +80,7 @@ def _role(value):
 
 
 def _program(plan, context):
+    """Resolve compiled settings and the selected row's period-local Extras grant."""
     program = context.get("program")
     if isinstance(program, dict):
         result = program
@@ -98,6 +99,8 @@ def _program(plan, context):
         if "care" in plan:
             word, importance = care_value(plan["care"])
             result.update(care=word, importance=importance)
+    if "extras" in plan:
+        result = {**result, "extras": copy.deepcopy(plan["extras"])}
     return result
 
 
@@ -521,10 +524,10 @@ def fits_now(plan, context, profiles=None):
 #   id=oc-allocator-price@_window_refusal,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Owns native refusals with exact mean budgets and near-term p90 walls; reuses prepared bounds and exact prefix components only within one envelope interval.,
+#   comment=Owns native refusals with exact mean budgets and near-term p90 walls; a published Extras grant applies only in its original allowance and never changes the pool wall.,
 # ]
 def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
-    """Share the unchanged kernel; optionally reuse one fixed envelope prefix."""
+    """Share native limits and period-local Extras; optionally reuse one fixed prefix."""
     if not proposed or all(r.get("p90") == 0 and r.get("mean") == 0 for r in proposed):
         return None
     if not (_cache is not None and _cache.get("prices_known")) and not _readable_window(window, now):
@@ -579,7 +582,8 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
                 credit_hours = (program.get("credit_hours") or {}).get(window["id"], 0) if initial else 0
                 credit = credit_hours * program["share"] * room / max(1 / 3600, ((until or at) - start) / 3600)
                 allowed = program["share"] * room * fraction + credit
-                allowed += (program.get("extras") or {}).get(window["id"], 0)
+                if initial:
+                    allowed += (program.get("extras") or {}).get(window["id"], 0)
                 cap = (program.get("cap") or {}).get(window["pool"])
                 if cap is not None:
                     amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)

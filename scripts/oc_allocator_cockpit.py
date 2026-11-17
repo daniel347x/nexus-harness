@@ -736,13 +736,13 @@ def _problem(record, path):
 #   id=oc-allocator-cockpit@plan,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Completes saved plans from recorded cast roles then observed and selected ladder seats; null audits use the compiled level or standard without choosing preferred alternatives.,
+#   comment=Completes saved plans from cast and selected seats and carries the row's native Extras grant; null audits use the compiled level or standard without choosing alternatives.,
 # ]
 def _plan(row, program=None):
-    """Complete a saved choice from its observed seats and cast, not preferred alternatives."""
+    """Complete saved seats and their Extras grant, never choose preferred alternatives."""
     program = program or {}
     plan = {k: copy.deepcopy(row[k]) for k in (
-        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts")
+        "lines", "audit_level", "final_audit", "seats", "role_seats", "wait_until", "logins", "accounts", "extras")
             if k in row} | {"program": _key(row),
                             "wait_until": (row.get("wait") or {}).get("until")}
     if not plan.get("audit_level"):

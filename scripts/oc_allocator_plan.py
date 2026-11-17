@@ -1787,12 +1787,12 @@ def _stage_proof(model, run):
 #   id=oc-allocator-plan@allocation,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes solved choices with native binding readings and the loop's shared pause wait patience and pool display meanings; no solve constraint or chosen work is changed.,
+#   comment=Publishes solved choices with native binding readings and debt versus actual Extras grants; shares the loop's wait patience and pool words without changing solved work.,
 # ]
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
     """Publish solved work with the loop's causal readings and human row vocabulary."""
     from oc_allocator_loop import (
-        allocation_wait, capped_assignments, digest, forbidden_assignments, landing,
+        allocation_wait, capped_assignments, digest, extras_context, forbidden_assignments, landing,
         patience_words, pool_state, row_template, summary_headline, wait_words, withdrawn_seat_reason)
     from oc_allocator_cockpit import _landing_basis, _when
     from oc_allocator_price import window_stale
@@ -1932,6 +1932,13 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 row["why"] = "strict keeps the cast as written; " + row["why"]
             if removed:
                 row["why"] = withdrawn_seat_reason(program, removed, capped) + "; " + row["why"]
+            eligible = sorted({w["account"] for w in problem["windows"] if (i, w["id"]) in look.extras})
+            spend = {wid: sum(part["mean"] for part in parts)
+                     for wid, parts in _profiles(look, look_run.values, i, first_only=True).items()}
+            row.update(extras_context(problem, program, {**row, "extras_accounts": eligible}, spend=spend))
+            if row.get("extras"):
+                row["extras_accounts"] = sorted(set(row.get("extras_accounts", [])) |
+                                                {item["account"] for item in row["extras_context"].values()})
             if period0["primary_hours"] == 0 and program.get("state") == "running":
                 row["why"] += "; its running line cap stands while the forecast has no new primary work this period"
         else:

@@ -90,7 +90,17 @@ def kernel(window, profiles, program=None):
 def window(**extra):
     return {"id": "pool:main/weekly", "account": "pool:main", "pool": "pool", "unit": "points",
             "scope": "account", "kind": "weekly", "limit": 100, "used": 50, "resets_at": 3600, "seconds": 3600,
-            **extra}
+             **extra}
+
+
+def test_integration4_extras_grant_does_not_repeat_after_its_allowance_reset():
+    w = window(used=0, resets_at=3600, seconds=3600)
+    p = {"share": .1, "credit_hours": {w["id"]: -8}, "extras": {w["id"]: 100}}
+    profile = [{"start": 3600, "end": 7200, "mean": 20, "p90": 20}]
+    refused = kernel(w, profile, p)
+    assert not refused["fits"] and refused["rule"] == "bucket"
+    # A context grant is bookkeeping, not extra native capacity at the wall.
+    assert not kernel(w, [{"start": 0, "end": 3600, "mean": 101, "p90": 101}], p)["fits"]
 
 
 def test_hard_cap_reserve_inflight_and_native_shortfall():

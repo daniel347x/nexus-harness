@@ -1189,6 +1189,41 @@ def cost_accounts(p, room):
             if any(mu > 0 or high > 0 for mu, high in room.own.get((p["key"], w["id"]), []))}
 
 
+# @beacon[
+#   id=oc-allocator-loop@extras_context,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Publishes one-look native Extras grants as debt neutralization plus actual spend above the ordinary bucket; bookkeeping never adds pool capacity or erases credit.,
+# ]
+def extras_context(problem, p, row, *, spend=None):
+    """Project a granted row for price checks, keeping debt and physical spend separate."""
+    now, cfg = problem["now"], problem["language"]["defaults"]
+    if spend is None:
+        hours = (problem["periods"][0]["end"] - now) / 3600
+        spend = {wid: sum(mu for mu, _ in parts)
+                 for wid, parts in cost_profile(p, row, problem["windows"], hours).items()}
+    grants, evidence = {}, {}
+    for w in problem["windows"]:
+        wid = w["id"]
+        if w["account"] not in row.get("extras_accounts", []) or spend.get(wid, 0) <= 0:
+            continue
+        rate = line_rate(w, now, cfg["aim"])
+        room = w.get("paced_room", [None])[0]
+        if rate is None or not number(room):
+            continue
+        credit = min(cfg["credit_hours"], max(-cfg["credit_hours"], p.get("credit_hours", {}).get(wid, 0)))
+        allowance = p["share"] * (room + credit * max(0, rate))
+        debt = max(0, -allowance)
+        actual = max(0, spend[wid] - max(0, allowance))
+        if debt + actual <= 0:
+            continue
+        grants[wid] = debt + actual
+        evidence[wid] = {"account": w["account"], "ordinary_allowance": allowance,
+                         "debt_neutralization": debt, "actual_extras_spend": actual,
+                         "context_grant": grants[wid]}
+    return {"extras": grants, "extras_context": evidence} if grants else {}
+
+
 def choice_uses_window(p, row, ladder, seat, block, window, windows):
     """Match this choice's route and login, not another seat's active account."""
     if not window_scope_matches(window, seat.get("seat")):
@@ -1697,10 +1732,10 @@ def extras_pools(problem, room, rows):
 #   id=oc-allocator-loop@greedy_fill,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Offers unchanged buckets and Extras with POOLS words and causal readings; next change names only wait ends or binding resets and mixed-look previews make no real claims.,
+#   comment=Offers unchanged buckets and Extras with native grant evidence and causal readings; next change names binding events and mixed-look previews make no real claims.,
 # ]
 def greedy_fill(problem, *, fresh_logins=None):
-    """Fill unchanged claims and explain causal readings and the next relevant event."""
+    """Fill unchanged claims and publish grant evidence, causal readings and relevant events."""
     room = FillRoom(problem)
     fresh = {}
     rows, needs, started = [], [], set()
@@ -1829,6 +1864,10 @@ def greedy_fill(problem, *, fresh_logins=None):
             amount = sum(max(0, problem["language"]["defaults"]["aim"] * w["limit"] - (w["used"] or 0))
                          for w in current[:1])
             needs.append(f"{account}: {amount:.4g} {current[0]['unit']} of room would expire; nothing queued can use it")
+    for row in rows:
+        if row.get("extras_accounts"):
+            p = next(p for p in problem["programs"] if p["key"] == row["key"])
+            row.update(extras_context(problem, p, row))
     waiting = [{"key": r["key"], **r["wait"]} for r in rows if r["wait"]]
     events = [(r["wait"]["until"], f"{r['words']}'s {r['wait']['reason'].replace('_', ' ')} wait ends",
                r["wait"]["for"]) for r in rows if r["wait"] and
@@ -2947,10 +2986,10 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Joins measured rules and mixed-look previews before deciding; login and Conductor recommendations flush as one changed-set Manager message before program delivery.,
+#   comment=Joins rules and previews before deciding and books Extras from structured account grants; login and Conductor recommendations share one changed-set Manager message.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
-    """Commit spend and Extras with actionable starts and local forced changes.
+    """Commit spend and structured Extras with actionable starts and local forced changes.
 
     Login actions precede program launches and never mutate program state.
     Fresh positive-work choices are separate from historical fallback. Steers
@@ -3130,7 +3169,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         row = next(r for r in allocation["programs"] if r["key"] == p["key"])
         saved = state["programs"][p["key"]]
         saved["extras_rates"] = {}
-        if (row["why"].startswith("Extras:") and can_act(state, p) and
+        if (row.get("extras_accounts") and not row.get("preview_only") and can_act(state, p) and
                 saved.get("lines") == row["lines"] and saved.get("seats") == row["seats"]):
             for wid, parts in cost_profile(p, row, problem["windows"]).items():
                 w = next(w for w in problem["windows"] if w["id"] == wid)

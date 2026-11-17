@@ -1423,6 +1423,34 @@ def test_integration4_solver_pause_uses_the_shared_action_target():
     assert row["wait"]["for"] == "Dan to resume it"
 
 
+@solver
+def test_integration4_solver_extras_publish_debt_and_actual_spend_for_price():
+    import oc_allocator_cockpit as cockpit
+    pr = parity_running_problem()
+    p = pr["programs"][0]
+    p["credit_hours"] = {w["id"]: -8 for w in pr["windows"]}
+    before = copy.deepcopy(pr)
+    answer = solved(pr)
+    row = answer["programs"][0]
+    assert row["extras"] and row["extras_restored"]
+    for wid, evidence in row["extras_context"].items():
+        assert evidence["debt_neutralization"] > 0
+        assert evidence["actual_extras_spend"] > 0
+        assert row["extras"][wid] == pytest.approx(
+            evidence["debt_neutralization"] + evidence["actual_extras_spend"])
+        assert evidence["actual_extras_spend"] < evidence["debt_neutralization"]
+    greedy = loop.greedy_fill(pr)["programs"][0]
+    assert greedy["extras"] == pytest.approx(row["extras"])
+    for wid, evidence in row["extras_context"].items():
+        assert greedy["extras_context"][wid]["debt_neutralization"] == evidence["debt_neutralization"]
+    selected = cockpit._plan(row, p)
+    context = {"now": pr["now"], "windows": pr["windows"], "program": p}
+    projected = price._program(selected, context)
+    assert projected["extras"] == row["extras"]
+    assert price.fits_now(selected, context, answer["solver"]["profiles"][p["key"]])["fits"]
+    assert pr == before
+
+
 def test_close_future_cuts_merge_without_moving_the_acted_or_cash_endpoints():
     pr = problem(windows=[
         window("chatgpt:personal", reset=12 + 5 / 60),
