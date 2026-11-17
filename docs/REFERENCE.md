@@ -198,10 +198,15 @@ and sender kind `allocator`; calls without `--allocator` keep their existing lab
   updates later selections after its own successful appends, and stops at the first unsuccessful command. Existing
   single-command forms and their output are unchanged.
 - **Tests (all in WSL):** run targeted files in the background with `bash scripts/run_tests.sh scripts/test_example.py`.
-  The launcher selects `OC_PY`, the existing NEXUS WSL venv, then `python3`, using the first with pytest and the MCP
-  dependencies. It disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
-  on exit. Bare system Python may lack `mcp` / `fastmcp`; do not mistake those import failures for regressions or skip
-  the SDK tests. For a separate WSL venv, install `scripts/requirements-test.txt` and set `OC_PY` to its Python.
+  One-time setup: `bash scripts/run_tests.sh --setup` creates or updates
+  `~/.local/share/opencode-companion/test-venv` with `scripts/requirements-test.txt`, including the MCP SDKs,
+  HiGHS / NumPy and the historical replay's OR-Tools dependency. Setup modifies only this test venv.
+  An explicit `OC_PY` wins; otherwise the launcher prefers the test venv, then the existing NEXUS WSL venv, then
+  `python3`, using the first with every dependency. If none is complete, it runs the first with pytest and names
+  missing packages on one stderr line, rather than silently skipping solver or SDK coverage. A complete run adds
+  no launcher output. Pytest always receives `-rs`, so every skip and its reason appears in the summary.
+  The launcher disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
+  on exit. For another WSL venv, install the same requirements and set `OC_PY` to its Python.
   Only when assigned, the broad run is `bash scripts/run_tests.sh scripts --ignore=scripts/test_opencode_server.py
   --ignore=scripts/oc_mcp_silence_test.py` (about 10 minutes), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
   `oc_mcp_silence_test.py` is a live check, not a suite test. Windows cannot collect the suite (`os.getuid` and `fcntl`).

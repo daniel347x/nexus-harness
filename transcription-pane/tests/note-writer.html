@@ -261,8 +261,8 @@
     {
       E.configure({sheet:false});localStorage.clear();context=()=>json(200,ctx);
       const M2=typeof NOTE_WRITER_BLOCK_MARK==='string'?NOTE_WRITER_BLOCK_MARK:'<<<NOTE-BLOCK>>>';
-      const landed=[],afterSaves=[],toasts=()=>[...document.querySelectorAll('.opc-note-toast')],clearToasts=()=>toasts().forEach(t=>t.remove());
-      const saverFor=key=>text=>{landed.push({key,text});return Promise.resolve(true);};
+      const landed=[],captures=[],afterSaves=[],toasts=()=>[...document.querySelectorAll('.opc-note-toast')],clearToasts=()=>toasts().forEach(t=>t.remove());
+      const saverFor=key=>(text,capture)=>{landed.push({key,text});captures.push({key,text,base:capture?.base,operationId:capture?.operationId,retry:capture?.retry===true});return Promise.resolve(true);};
       const openKeyed=(key,text='',extra={})=>{localStorage.removeItem('opc_note_draft_v1:'+key);
         return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key,context:{item:key},save:saverFor(key),afterSave:()=>afterSaves.push(key),...extra});};
       const rasWrite=mode=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-write-'+mode));};
@@ -278,8 +278,8 @@
       tap($('.opc-note-ras'));  // the menu closed again; the write items act from their own tap below
       // ✍️ Full, then Save with the note's own text: close at once, afterSave once, pending, one full request, both blocks saved joined.
       const beforeFull=writes.length;type('my own hint');rasWrite('full');
-      check('✍️ Full, then Save: the window closes at once, afterSave ran once, the note is pending on its row and its text is kept on this device '+JSON.stringify({after:afterSaves,pending:E.pending()}),
-        !editor()&&JSON.stringify(afterSaves)==='["'+itemKey+'"]'&&E.status(itemKey)==='pending'&&JSON.stringify(E.pending())===JSON.stringify([itemKey])&&
+      check('✍️ Full, then Save: the window closes at once, afterSave waits for this operation, the note is pending on its row and its text is kept on this device '+JSON.stringify({after:afterSaves,pending:E.pending()}),
+        !editor()&&afterSaves.length===0&&E.status(itemKey)==='pending'&&JSON.stringify(E.pending())===JSON.stringify([itemKey])&&
         JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'null')?.text==='my own hint');
       await writesReach(beforeFull+1);
       const fullReq=writes.at(-1)?.body||{};
@@ -294,8 +294,9 @@
         JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey)||'null')?.text==='my own hint');
       clearToasts();
       reply(M2+'\nFirst block.\n'+M2+'\nSecond block.');await sleep(20);
-      check('…every block comes back joined by --- lines and saved once with the note’s own key, then the row says done and the device copy goes',
-        JSON.stringify(landed)==='[{"key":"'+itemKey+'","text":"First block.\\n\\n---\\n\\nSecond block."}]'&&E.status(itemKey)==='done'&&!E.pending().length&&
+      check('…every block comes back joined by --- lines and saved once with the note’s own key, its captured base and an operation id, then afterSave runs once and the device copy goes',
+        JSON.stringify(landed)==='[{"key":"'+itemKey+'","text":"First block.\\n\\n---\\n\\nSecond block."}]'&&captures.at(-1)?.base===''&&typeof captures.at(-1)?.operationId==='string'&&captures.at(-1).operationId.length>0&&
+        JSON.stringify(afterSaves)==='["'+itemKey+'"]'&&E.status(itemKey)==='done'&&!E.pending().length&&
         !localStorage.getItem('opc_note_draft_v1:'+itemKey)&&!toasts().length);
       // A blank note, short mode, and one block alone: the text exactly, no --- added.
       const shortKey='item:opencode:ses_w1@msg_ras_short';openKeyed(shortKey,'');
@@ -326,12 +327,14 @@
       E.open({title:'📝 Note · picker build',text:'',key:sessionKey,context:{session:sessionKey,title:'picker build'},save:saverFor(sessionKey),afterSave:()=>afterSaves.push(sessionKey)});
       rasWrite('short');await writesReach(beforeSession+1);
       const sessionReq=writes.at(-1)?.body||{};
-      check('a session’s note too: ✍️ Short, then Save closes the sheet and posts the session request',
-        !editor()&&writes.length===beforeSession+1&&JSON.stringify(afterSaves)==='["'+sessionKey+'"]'&&
+      check('a session’s note too: ✍️ Short, then Save closes the sheet and posts the session request; afterSave waits',
+        !editor()&&writes.length===beforeSession+1&&afterSaves.length===0&&
         JSON.stringify({system:sessionReq.system,user:sessionReq.user})===JSON.stringify(E.engine.writerRequest({context:{session:sessionKey,title:'picker build'}},sessionCtx,'',{mode:'short'}))&&
         sessionReq.user.startsWith('===== THE SUBJECT: a whole session “picker build” ====='));
       reply(M2+'\nFirst session block.\n'+M2+'\nSecond session block.');await sleep(20);
-      check('…its blocks land joined for that session’s note',JSON.stringify(landed)==='[{"key":"'+sessionKey+'","text":"First session block.\\n\\n---\\n\\nSecond session block."}]'&&E.status(sessionKey)==='done');
+      check('…its blocks land joined for that session’s note, with the captured base and an operation id, and afterSave runs once',
+        JSON.stringify(landed)==='[{"key":"'+sessionKey+'","text":"First session block.\\n\\n---\\n\\nSecond session block."}]'&&captures.at(-1)?.key===sessionKey&&captures.at(-1)?.base===''&&typeof captures.at(-1)?.operationId==='string'&&captures.at(-1).operationId.length>0&&
+        JSON.stringify(afterSaves)==='["'+sessionKey+'"]'&&E.status(sessionKey)==='done');
       // No key: it cannot close on a background run, so ✍️ itself runs in the window and its blocks come back on the picker.
       E.configure({sheet:false});context=()=>json(200,ctx);landed.length=0;
       E.open({title:'no key',text:'',context:{item:itemKey},save:text=>{landed.push({key:null,text});return Promise.resolve(true);}});

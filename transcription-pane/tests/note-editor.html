@@ -74,12 +74,13 @@
     tap($('.opc-note-cancel'));
     check('Cancel closes without saving and drops the unsaved text',!editor()&&saves.length===savedCount&&!localStorage.getItem('opc_note_draft_v1:session:test:1'));
     // ---- every Send shortcut saves, heard first: the page's own Send (app.js, on document) never sees it, so the draft this window covers stays where it is
-    const keySaves=[];let keyAnswer=()=>true;const keySaver=text=>{keySaves.push(text);return Promise.resolve().then(()=>keyAnswer());};
+    const keySaves=[],keyCaptures=[];let keyAnswer=()=>true;const keySaver=(text,capture)=>{keySaves.push(text);keyCaptures.push(capture);return Promise.resolve().then(()=>keyAnswer());};
     let pageSend=0;const onSend=e=>{if(['F4','F11','Enter'].includes(e.key))pageSend++;};document.addEventListener('keydown',onSend);
     const pressKey=init=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,cancelable:true,...init}));
     for(const [name,init] of [['F4',{key:'F4'}],['Shift+F11',{key:'F11',shiftKey:true}],['Ctrl+Enter',{key:'Enter',ctrlKey:true}],['Ctrl+Alt+Shift+Enter',{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true}]]){
       E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('saved by '+name);const keyBefore=keySaves.length;pressKey(init);await sleep(10);
       check(name+' saves the note once, closes the window, and never reaches the page\'s Send',keySaves.length===keyBefore+1&&keySaves.at(-1)==='saved by '+name&&!editor()&&pageSend===0);
+      check(name+' sends the buffer base and one operation id',keyCaptures.at(-1)?.text==='saved by '+name&&keyCaptures.at(-1)?.base===''&&typeof keyCaptures.at(-1)?.operationId==='string'&&keyCaptures.at(-1)?.retry===false);
     }
     E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('not by these');const notSaved=keySaves.length;
     pressKey({key:'F4',ctrlKey:true});pressKey({key:'F4',altKey:true});pressKey({key:'F11'});await sleep(10);
@@ -104,7 +105,7 @@
     check('after Cancel the saved note opens as it is',box().value==='first line'&&!$('.opc-note-restored'));
     // A newer saved note than the one the unsaved text started from is named.
     type('typed over');E.close();E.open({title:'t',text:'changed elsewhere',key:'session:test:1',save:saver});
-    check('unsaved text over a note changed elsewhere says Save replaces it',box().value==='typed over'&&/changed since; Save replaces it/.test($('.opc-note-restored')?.textContent || ''));
+    check('unsaved text over a note changed elsewhere says Save keeps both if they differ',box().value==='typed over'&&/changed since; Save keeps both if they differ/.test($('.opc-note-restored')?.textContent || ''));
     tap($('.opc-note-cancel'));
     // Opening another note while one is open closes the first (its unsaved text kept), never stacking two windows.
     E.open({title:'one',text:'a',key:'item:one',save:saver});type('a edited');E.open({title:'two',text:'b',key:'item:two',save:saver});
@@ -325,8 +326,8 @@
       landed.length=0;afterSaves.length=0;awake=0;released=0;const before=calls.length;
       openNote('item:ras-one','the saved note');type('um the first note');ras('refine');await callsReach(before+1);
       const call=calls[before];
-      check('Refine, then Save: the window closes at once, as though saved (its afterSave ran), the text kept on this device; the Refine runs, nothing saved yet',
-        !editor()&&JSON.stringify(afterSaves)==='["item:ras-one"]'&&calls.length===before+1&&call.options.user===expected('um the first note','','',{kind:'item'})&&
+      check('Refine, then Save: the window closes at once, afterSave waits for this operation, the text kept on this device; the Refine runs, nothing saved yet',
+        !editor()&&afterSaves.length===0&&calls.length===before+1&&call.options.user===expected('um the first note','','',{kind:'item'})&&
         draftOf('item:ras-one')?.text==='um the first note'&&draftOf('item:ras-one').base==='the saved note'&&landed.length===0&&
         JSON.stringify(E.pending())==='["item:ras-one"]'&&awake===1&&released===0&&!toasts().length);
       call.resolve({text:'The first note.\n'});await sleep(10);
@@ -428,8 +429,8 @@
       const a=calls.at(-1);
       openNote('item:st-b','');type('um note B');ras('refine');await callsReach(n+2);
       const b=calls.at(-1);
-      check('as RA&S closes the window its note\'s status is pending (already when its afterSave runs), each note on its own; subscribers hear it',
-        afterSaveSaw==='pending'&&E.status('item:st-a')==='pending'&&E.status('item:st-b')==='pending'&&E.status('item:other')===''&&
+      check('as RA&S closes the window its note\'s status is pending and afterSave has not run; each note is on its own; subscribers hear it',
+        afterSaveSaw===null&&E.status('item:st-a')==='pending'&&E.status('item:st-b')==='pending'&&E.status('item:other')===''&&
         heard.join('|')==='item:st-a=pending|item:st-b=pending');
       check('a listener that throws (a frame gone with its page) is dropped; the others still hear',heard.length===2);
       saveAnswer=key=>{seen.push(key+':'+E.status(key));return true;};

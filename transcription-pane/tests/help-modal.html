@@ -165,13 +165,13 @@
       alloc.title==='Seat allocator'&&alloc.columns.join('|')==='You say|What it changes|How long it stands'&&
       alloc.glance.columns.join('|')==='Who decides|What|When|Its one rule'&&
       alloc.glance.rows.map(r=>r.kind+'>'+r.section).join('|')==='You>al-state|The rule loop>al-layers|The plan>al-layers|The allocator agent>al-agent'&&
-      alloc.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&alloc.glance.why.length===4&&
+      alloc.glance.rows.every(r=>r.cells.length===3&&r.cells.every(Boolean))&&alloc.glance.why.length===5&&/it only looks/.test(alloc.glance.why[0])&&
       has(alloc.glance.why.join(' '),/most finished work/,/hours of waiting/,/only four things can pause a program/,/straight from the allocator/)&&
       alloc.sections.every(s=>s.id.startsWith('al-'))&&aall.every(e=>e.id.startsWith('al-'))&&
       new Set([...ids,...aall.map(e=>e.id)]).size===ids.length+aall.length&&!alloc.sections.some(s=>kinds.sections.some(k=>k.id===s.id)));
-    check('allocator: its sections in your order of care: the human interface (what you state, who moves a program on, overriding, the cockpit, what can pause, the gentle start, a week), the formats, the layers (what runs when, the agent, how it chooses), then the asides ('+alloc.sections.map(s=>s.id).join(' · ')+')',
-      alloc.sections.map(s=>s.id).join(' ')==='al-state al-who al-correct al-cockpit al-pause al-start al-week al-formats al-layers al-agent al-chooses al-scripts al-missing al-numbers'&&
-      alloc.sections.slice(0,11).every(s=>!s.aside)&&alloc.sections.slice(11).every(s=>s.aside));
+    check('allocator: its sections in your order of care: where it stands today first, then the human interface (what you state, who moves a program on, overriding, the cockpit, what can pause, the gentle start, a week), the formats, the layers (what runs when, the agent, how it chooses), then the asides ('+alloc.sections.map(s=>s.id).join(' · ')+')',
+      alloc.sections.map(s=>s.id).join(' ')==='al-today al-state al-who al-correct al-cockpit al-pause al-start al-week al-formats al-layers al-agent al-chooses al-scripts al-missing al-numbers'&&
+      alloc.sections.slice(0,12).every(s=>!s.aside)&&alloc.sections.slice(12).every(s=>s.aside)&&alloc.jump===true);
     check('allocator: every entry has an id, a category, a name and the three cells; what you state runs once (ladders, audit ladder, two numbers) then per program (class, care, queue, lists); the corrections run lightest first, then the two questions that change nothing ('+aall.length+' entries)',
       aall.length>=17&&aall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
       entriesOf(asec('al-state')).map(e=>e.id).join(' ')==='al-ladders al-audits al-two-numbers al-class al-care al-queue al-lists'&&
@@ -185,17 +185,17 @@
       has(aent('al-care'),/\*\*strict\*\*, \*\*careful\*\*, \*\*flexible\*\* or \*\*open\*\*/,/Strict means the cast exactly as written/,/admits or excludes/,/at most 11/)&&
       has(aent('al-queue'),/The allocator never reorders the queue/,/Nothing is must-run/)&&
       has(aent('al-lists'),/A list binds/,/a limit, not a preference/,/Astra \*\*or\*\* Fable/,/Astra \*\*and\*\* Fable/)&&
-      (()=>{const t=atables('al-state')[0];return !!t&&t.rows.map(r=>r.join('|')).join('\n')===
+      (()=>{const t=atables('al-state').find(t=>t.columns[0]==='Class');return !!t&&t.rows.map(r=>r.join('|')).join('\n')===
         '**Critical**|The whole line|12 hours|4 hours|12 hours\n**Important**|Half|36 hours|12 hours|36 hours\n**Ordinary**|A third|3 days|23 hours|3 days\n**Background**|A quarter|7 days|54 hours|7 days';})()&&
       /at most 11/.test(JSON.stringify(asec('al-state').items.filter(i=>i.note))));
     check('allocator: the corrections say what changes and how long each stands: freeze until you say go; undo pinned six hours; pin and hold until removed; a halt only you lift; never and move a seat for every program; why and what-if change nothing',
       has(aent('al-freeze'),/changes nothing/,/Until you say go/)&&has(aent('al-undo'),/Six hours/)&&has(aent('al-pin'),/implementers: \{care: strict\}/,/Until you remove the pin/)&&
       has(aent('al-hold'),/Until you lift it/)&&has(aent('al-halt'),/never resumes a halt of yours/)&&has(aent('al-never'),/For every program/)&&has(aent('al-move'),/For every program/)&&
       has(aent('al-what-if'),/same \[\[evaluator\]\] the solver uses/,/lines, audit level, the implementers' seat, care, class/,/oc\.sh allocator price --program/));
-    check('allocator: the cockpit is a worked example and a line-by-line table, its parts in the contract\'s order (the headline, next change and why, pools and every window, why, to change it, waiting, due next, needs you, last changes, the mode); only four things pause a program, each with its end, and a forecast never does; the gentle start has four steps and no week in shadow; a week walked through',
+    check('allocator: the cockpit is the real screen cut down (a dry-run look: observed, then would) and a part-by-part table in the screen\'s own order (the headline, next change expected, pools, a program\'s row, why, to change it, waiting, due next, needs you, last changes, the notes, the mode), then the words on the screen (free, on line, tight); only four things pause a program, each with its end, and a forecast never does; the gentle start has four steps and no week in shadow; a week walked through',
       (()=>{const code=(asec('al-cockpit').items.find(i=>i.code)||{code:[]}).code.join('\n'),t=atables('al-cockpit')[0];
-        return has(code,/nothing needs you/,/^Next change expected:/m,/^POOLS/m,/^PROGRAMS/m,/^WAITING/m,/^DUE NEXT/m,/^NEEDS YOU/m,/^LAST CHANGES/m,/^MODE/m,/why: /,/to change it: /,/five-hour window/)&&!raw(code)&&
-          !!t&&t.rows.map(r=>r[0]).join('|')==='**The headline**|**Next change, and why**|**Pools**|**Every window**|**A program\'s row**|**why …**|**to change it …**|**Waiting**|**Due next**|**Needs you**|**Last changes**|**The mode**';})()&&
+        return has(code,/^ALLOCATOR · .* · dry run would leave /,/^Next change expected:/m,/^POOLS/m,/^PROGRAMS/m,/^WAITING/m,/^DUE NEXT/m,/^NEEDS YOU/m,/^LAST CHANGES/m,/^Note: /m,/^MODE · dry run$/m,/why: /,/to change it: options not recorded/,/· 3 lines · would run 2 lines ·/,/would hold new launches/,/\(turn\)\.$/m,/^This is a dry run: nothing was sent or launched\./m)&&!raw(code)&&
+          !!t&&t.rows.map(r=>r[0]).join('|')==='**The headline**|**Next change expected**|**Pools**|**A program\'s row**|**why …**|**to change it …**|**Waiting**|**Due next**|**Needs you**|**Last changes**|**Note lines**|**Mode, and the last paragraph**'&&atables('al-cockpit')[1].rows.length>=12&&/\*\*Free:\*\*.*\*\*On line:\*\*.*\*\*Tight:\*\*/.test(atables('al-cockpit')[1].rows[0][2]);})()&&
       (()=>{const t=atables('al-pause')[0];return /A forecast alone never does/.test(asec('al-pause').lead[0])&&!!t&&t.rows.length===4&&
         t.rows.map(r=>r[0]).join('|')==='**1 · A pool\'s hard cap**|**2 · Its turn in the queue**|**3 · Its own cap**|**4 · Your halt**'&&t.rows.every(r=>r.length===5&&r.every(Boolean))&&
         /\*\*measured\*\*/.test(t.rows[1][1])&&has(aunder('al-pause','What never pauses a program'),/A forecast/,/58 to 90/,/about 8/);})()&&
@@ -209,7 +209,7 @@
             if(body.length&&body[0].startsWith('{'))try{return JSON.parse(body.join('\n'));}catch(e){return {};}}
           return {};};
         const programs=json('The compiler'),tag=json('Format 4'),problem=json('Format 5'),allocation=json('Format 6');
-        return /locked contract fixes/.test(f.lead.join(' '))&&/the code is being built/.test(f.lead.join(' '))&&!!six&&six.rows.length===6&&six.rows.map(r=>r[0].replace(/[*`]/g,'')).join('|')===
+        return /locked contract fixes/.test(f.lead.join(' '))&&/the code now writes them/.test(f.lead.join(' '))&&!!six&&six.rows.length===6&&six.rows.map(r=>r[0].replace(/[*`]/g,'')).join('|')===
           '1 · The Seat ladders page|2 · A program\'s policy: block|3 · The queue page|4 · The price tag|5 · The problem file|6 · The allocation'&&
           [1,2,3,4,5,6].every(n=>groups.some(g=>g.startsWith('Format '+n+' · ')))&&groups.some(g=>/The compiler/.test(g))&&groups.some(g=>/Meters and telemetry/.test(g))&&
           codes.length>=8&&codes.every(c=>!raw(c.code.join('\n')))&&
@@ -228,11 +228,11 @@
           allocation.waiting[0].reason==='patience'&&allocation.due_next[0].at==='next launch'&&/^🎛️ ALLOCATOR · run · conversation view/.test(allocation.programs[0].steer)&&
           has(aunder('al-formats','Format 6'),/🎛️ ALLOCATOR · ‹verb›/,/🎛️ ALLOCATOR · run · conversation view/,/🎛️ ALLOCATOR · pause · daemon fixes/)&&
           f.items.filter(i=>i.table).some(i=>i.table.rows.map(r=>r[0]).join('|')==='`run`|`pause`|`halt`|`stop`');})());
-    check('allocator: the layers: the rule loop every 15 minutes on measured spend (six rules, credit in hours of pace), the plan across every pool\'s resets solved at every look and acting on its first stretch, the simple fill without the solver, the efficient set as each program\'s class and care moved one step; the agent a later build: the contract\'s four decision moments, what this build does at them (you are the only chooser) and what may be decided while you are away; one sentence, four criteria, no weights and no speed in the number, the GPT-or-GLM example',
+    check('allocator: the layers: the rule loop every 15 minutes on measured spend (its rules, credit in hours of pace), the plan across every pool\'s resets solved at every look and acting on its first stretch, the rule fill when the solver has no answer, the efficient set as each program\'s class and care moved one step; the agent a later build: the contract\'s four decision moments, what this build does at them (you are the only chooser) and what may be decided while you are away; one sentence, four criteria, no weights and no speed in the number, the GPT-or-GLM example',
       (()=>{const l=atables('al-layers');return l.length>=2&&l[0].rows.length===3&&/Every 15 minutes/.test(l[0].rows[0][2])&&/Never acts on a forecast/.test(l[0].rows[0][5])&&/At every look/.test(l[0].rows[1][2])&&/a later build/.test(l[0].rows[2][0])&&
-        l[1].rows.map(r=>r[0]).join('|')==='**Throttle**|**Wait your turn**|**Window watch**|**Hard cap**|**Start**|**Extras**'&&/further ahead than at the last look/.test(l[1].rows[1][1])&&/No start and no added line/.test(l[1].rows[2][2])&&
+        (()=>{const r=l.find(t=>t.columns[0]==='Rule');return !!r&&r.rows.map(x=>x[0]).join('|')==='**Throttle**|**Wait your turn**|**Window watch**|**Hard cap**|**Start**|**Extras**|**A Conductor\'s own spend**|**A stale reading**'&&/further ahead than at the last look/.test(r.rows[1][1])&&/No start and no added line/.test(r.rows[2][2])&&/No line is cut for it/.test(r.rows[6][2]);})()&&
         has(aunder('al-layers','The rule loop'),/hours of pace/,/It may go negative/)&&
-        has(aunder('al-layers','The plan'),/about fourteen periods/,/Only the first stretch is acted on/)&&has(aunder('al-layers','the simple fill'),/resets soonest; then your order on the ladder; then speed/,/It holds for a better tier/)&&
+        has(aunder('al-layers','The plan'),/26 periods on a real look/,/Only the first stretch is acted on/,/It decides role by role/,/same answer to eight digits/,/in about 24 seconds/)&&has(aunder('al-layers','the rule fill'),/expires soonest; then the faster seat; then your order on the ladder/,/It holds for a better tier/,/preview \(rule fill\)/)&&
         has(aunder('al-layers','The efficient set'),/up to four neighbours/,/Nothing is applied without your command/,/oc\.sh allocator set/);})()&&
       (()=>{const a=atables('al-agent'),s=asec('al-agent');return a.length>=4&&/no model in the loop at all/.test(s.lead[0])&&/It does not allocate/.test(s.lead[1])&&/It is not in this build/.test(s.lead[2])&&
         a[0].columns.join('|')==='|In this build|Later, with the agent'&&/You, and only you/.test(a[0].rows[2][1])&&
@@ -242,7 +242,7 @@
         !/the seat is slower/.test(JSON.stringify(c[1]))&&/Speed is not in the number/.test(JSON.stringify(asec('al-chooses').items.filter(i=>i.note)))&&
         has(aunder('al-chooses','Why there are no weights'),/hours of waiting/)&&/It waits/.test(c[2].rows[0][2])&&/All on GLM, now/.test(c[2].rows[0][3])&&/All on GLM, now/.test(c[2].rows[2][2]);})());
     check('allocator: the asides (commands and files with what exists today, when something is missing, every derived number) and the Glossary\'s new words; every table row is as wide as its header; no week in shadow as a step, and never a receipt',
-      has(JSON.stringify(asec('al-scripts')),/oc\.sh allocator status/,/oc\.sh allocator replay/,/HiGHS/,/regression check/,/not built yet/)&&
+      has(JSON.stringify(asec('al-scripts')),/oc\.sh allocator status/,/oc\.sh allocator replay/,/HiGHS/,/regression check/,/Built, and done: the solver decides every look/)&&
       (asec('al-missing').items[0].list||[]).length>=7&&atables('al-numbers').length===4&&
       alloc.sections.every(s=>atables(s.id).every(t=>t.rows.every(r=>r.length===t.columns.length&&r.every(Boolean))))&&
       ['class','care','seat tier','seat ladder','audit ladder','patience','share','bucket','line','the queue','efficient set','chooser','decision moment','rule loop','freeze','pin','gentle start','compiler','price tag','problem file',
@@ -258,46 +258,74 @@
       (()=>{const t=atables('al-correct')[0],text=t?t.rows.map(r=>r.join('|')).join('\n'):'';return !!t&&t.columns.join('|')==='You say|Command|What it writes|How long it lasts'&&t.rows.length===8&&
         has(text,/oc\.sh allocator freeze/,/oc\.sh allocator go/,/oc\.sh allocator undo "\[ap:PROG\]"/,/oc\.sh allocator pin "\[ap:PROG\]" implementers/,/exceptions\.implementers\.care: strict/,/oc\.sh allocator hold "\[ap:PROG\]" 2/,/hold_lines: 2/,
           /oc\.sh allocator set "\[ap:PROG\]" class important/,/oc\.sh allocator never glm53sub-max audits/,/oc\.sh allocator act "\[ap:A\]" "\[ap:B\]"/,/6 hours/);})()&&
-      has(JSON.stringify(asec('al-pause').items.filter(i=>i.note)),/it pauses nothing/,/window watch/,/not one of the four either/,/\*patience\*/)&&
+      has(JSON.stringify(asec('al-pause').items.filter(i=>i.note)),/it pauses nothing/,/window watch/,/not one of the four either/,/\*\(patience\)\*/)&&
       (()=>{const t=atables('al-start')[0],code=(asec('al-start').items.find(i=>i.code)||{code:[]}).code.join('\n');return has(t.rows.map(r=>r[3]).join('|'),/oc\.sh allocator act "\[ap:A\]" "\[ap:B\]"/,/oc\.sh allocator act --all/,/oc\.sh allocator go/)&&
         has(code,/oc\.sh allocator_statements settings --ladders/,/oc\.sh allocator setup/,/oc\.sh allocator timer install/)&&!raw(code);})()&&
-      (()=>{const rows=atables('al-numbers')[2].rows.map(r=>r.join('|')).join('\n');return has(rows,/A look\|Every 15 minutes/,/A solve\|At most 10 seconds/,/still pulling ahead/)&&!/Every 6 hours/.test(rows);})()&&
+      (()=>{const rows=atables('al-numbers')[2].rows.map(r=>r.join('|')).join('\n');return has(rows,/A look\|Every 15 minutes/,/A solve\|At most 5 minutes today; about 10 by your ruling/,/still pulling ahead/)&&!/Every 6 hours/.test(rows);})()&&
       has(JSON.stringify(asec('al-scripts')),/settings\.json/,/state\.json/,/statements\.json/,/looks\//,/cockpit\.txt/,/oc\.sh allocator set/,/oc_allocator_loop\.py/)&&/section by section/.test(content.checked));
     check('allocator: who moves a program on: every state a program can be in, with who moves it on (the allocator straight to its Conductor, the Manager, or you) and what you see; what goes where; the Manager\'s standing jobs; and what is interim today, each with what ends it',
-      (()=>{const s=asec('al-who'),t=atables('al-who'),notes=JSON.stringify(s.items.filter(i=>i.note));return (s.cards||[]).length===3&&/the allocator, the Manager, or you/.test(s.lead[0])&&/\*\*Today\*\*/.test(s.lead[2])&&t.length===5&&
+      (()=>{const s=asec('al-who'),t=atables('al-who'),notes=JSON.stringify(s.items.filter(i=>i.note));return (s.cards||[]).length===3&&/the allocator, the Manager, or you/.test(s.lead[0])&&/\*\*Today none of it is in motion yet\.\*\*/.test(s.lead[2])&&t.length===4&&
         t[0].columns.join('|')==='State|How it got there|Who moves it on|What you see'&&t[0].rows.map(r=>r[0].replace(/\*/g,'')).join('|')===
           'Running, under the allocator\'s lines|Waiting|Paused by the allocator|Paused at its own cap|Held in the queue|Halted by you|Queued, ready to launch|Queued, not ready to launch|Not on the queue page|Shown, not touched'&&
         /straight to its Conductor/.test(t[0].rows[0][2])&&/^\*\*You, then the Manager\.\*\*/.test(t[0].rows[5][2])&&/restart message/.test(t[0].rows[5][2])&&/^\*\*The allocator, by itself:\*\*/.test(t[0].rows[6][2])&&
         /^\*\*The Manager\.\*\*/.test(t[0].rows[7][2])&&/missing start arguments \(launch mode, authority and model\)/.test(t[0].rows[7][3])&&
-        t[1].columns.join('|')==='What|Where it goes|Who acts on it|Does it wait for you?'&&t[1].rows.length===8&&/Seat allocator writes/.test(t[1].rows[0][1])&&/does not pass through the Manager/.test(t[1].rows[0][3])&&/approved to make the switch for you/.test(t[1].rows[4][2])&&
-        t[4].columns.join('|')==='Today|What it means for you|What ends it'&&t[4].rows.length>=8&&/dry run/.test(t[4].rows[0][0])&&/Daemon fixes/.test(t[4].rows[1][0])&&/three lines at most/.test(JSON.stringify(t[4].rows))&&
-        has(notes,/Today: the allocator cannot see a halt/,/Today: the allocator's only message to the Manager is about a login/,/Your own word outranks a line/)&&(notes.match(/\*Ends when\*/g)||[]).length>=2&&
+        t[1].columns.join('|')==='What|Where it goes|Who acts on it|Does it wait for you?'&&t[1].rows.length===9&&/the Manager can move that Conductor seat/.test(t[1].rows[5][1])&&/Seat allocator writes/.test(t[1].rows[0][1])&&/does not pass through the Manager/.test(t[1].rows[0][3])&&/approved to make the switch for you/.test(t[1].rows[4][2])&&
+        (()=>{const d=atables('al-today')[1];return d.columns.join('|')==='Today|What it means for you|What ends it'&&d.rows.length>=9&&/dry run, on a timer/.test(d.rows[0][0])&&/placeholders/.test(d.rows[1][0])&&/three lines at most/.test(JSON.stringify(d.rows));})()&&
+        has(notes,/"mark":"Today","note":"\*\*The allocator cannot see a halt\.\*\*/,/\*\*A change has to hold before it is sent:\*\* for two looks in a row/,/"mark":"Not settled","note":"\*\*Which messages should pass through the Manager is still yours to rule\.\*\*/,/Your own word outranks a line/)&&(notes.match(/\*Ends when\*/g)||[]).length>=1&&
         has(aunder('al-who','What the Manager does'),/Keeps the queue ready to launch/,/Writes restart messages/);})()&&
-      has(JSON.stringify(asec('al-start').items.filter(i=>i.note)),/Today: step 1/,/The Toolkit text is in place/)&&/Today: mind the first correction/.test(JSON.stringify(asec('al-correct').items.filter(i=>i.note)))&&
-      ['halt','ready to launch'].every(t=>terms.has(t))&&/Who moves a program on/.test(alloc.glance.why[3])&&/51ac7af0/.test(content.checked));
-    // Checked against the login switch as built (c3f19c09, 51ac7af0) and main at 7c1686a4, by reading and by offline replay.
+      has(JSON.stringify(asec('al-start').items.filter(i=>i.note)),/Step 1, on a timer, and it stays there on your ruling/,/The Toolkit text is in place/)&&/A correction changes exactly its own key/.test(JSON.stringify(asec('al-correct').items.filter(i=>i.note)))&&
+      ['halt','ready to launch'].every(t=>terms.has(t))&&alloc.glance.why.some(w=>/Who moves a program on/.test(w))&&/51ac7af0/.test(content.checked));
+    // Checked against the login switch as built (c3f19c09, 51ac7af0) and main at 7c1686a4, by reading and by offline replay; again at
+    // main bda7b229 (17 November): the batched message to the Manager, a decision that recurs, the login rule as newly decided.
     check('allocator: login switches, as built: Claude moves at any look and ChatGPT only at a period edge (the first acting look, every six hours from it, either account\'s reset) or at the active account\'s hard cap; acting it switches before any start or line, in its dry run and frozen it only recommends; the line the Manager gets, what the Manager may then do, what you see; a decision is acted on once, and what is faulty today says so with what ends it',
-      (()=>{const s=asec('al-who'),t=atables('al-who'),login=aunder('al-who','Login switches'),notes=JSON.stringify(s.items.filter(i=>i.note)),today=JSON.stringify(t[4].rows);
-        return s.items.filter(i=>i.group).map(i=>i.group).join('|')==='Every state a program can be in|What goes where|Login switches|What the Manager does, standing|Today'&&
+      (()=>{const s=asec('al-who'),t=atables('al-who'),login=aunder('al-who','Login switches'),notes=JSON.stringify(s.items.filter(i=>i.note)),today=JSON.stringify(atables('al-today')[1].rows);
+        return s.items.filter(i=>i.group).map(i=>i.group).join('|')==='Every state a program can be in|What goes where|What the Manager is told|Login switches|What the Manager does, standing'&&
         t[2].columns.join('|')==='Which|When the allocator moves it|What the move does|The command it runs'&&t[2].rows.length===2&&
         has(t[2].rows[0].join('|'),/^\*\*Claude:\*\*/,/At any look/,/Sessions already running stay on theirs/,/oc\.sh claude_accounts use/)&&
         has(t[2].rows[1].join('|'),/^\*\*ChatGPT:\*\*/,/\*\*period edge\*\*/,/first look that acts after a dry run or a freeze/,/every six hours, counted from that look/,/either account's week has reset/,/\[\[hard cap\]\]/,/sessions already running included/,/switches back if the proof fails/,/oc\.sh chatgpt_accounts use/)&&
         t[3].columns.join('|')==='The allocator is|What it does about a login|What the Manager gets|What you see'&&t[3].rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='Acting: on at least one program, and not frozen|In its dry run, or acting on no program|Frozen'&&
         has(t[3].rows[0].join('|'),/before any start or line of that look/,/run once/,/\*switched\*, \*already selected\*, \*refused\*, \*failed\* or \*outcome unknown\*/,/under \*Needs you\* as well/)&&
-        has(t[3].rows[1].join('|'),/Makes no switch/,/without waiting for a period edge/,/approved to run it for you/,/Only one login recommendation went to the Manager/)&&
-        has(t[3].rows[2].join('|'),/only thing a frozen allocator sends/,/not the Manager's/)&&
-        has(login,/Use ‹login› for new work/,/pauses nothing/,/Would switch new Claude work third → personal: dry run, nothing run/,/ChatGPT personal → work: switched; why: a period edge/,/the Manager may run: bash scripts\/oc\.sh claude_accounts use personal --json/,
-          /Run the command a recommendation names/,/never tries the same switch again/,/Manager notice was not confirmed/)&&
-        has(notes,/Seat allocator writes: … \(from Seat allocator, not Dan\)/,/the program inbox when one is open, else the current Manager/,/One decision, acted on once/,/Today: a move the allocator has made once, it does not make again/,/or tries to and cannot/)&&(notes.match(/\*Ends when\*/g)||[]).length>=3&&
-        has(aunder('al-who','What the Manager does'),/In a dry run, or frozen, the allocator only recommends a switch/,/After a switch the allocator could not make/)&&
-        has(today,/build's Conductor runs them, telling the Manager first/,/`4deee18a`/,/`5d3d1cc3`/,/A login move made once is not made again/,/`b4d06532`/,/`75167367`/,/`c3f19c09`, `51ac7af0`/)&&
+        has(t[3].rows[1].join('|'),/Makes no switch/,/without waiting for a period edge/,/approved to run it for you/,/ChatGPT stays on personal/)&&
+        has(t[3].rows[2].join('|'),/The same recommendation/,/not the Manager's/)&&
+        has(login,/Use ‹login› for new work/,/pauses nothing/,/Would switch new Claude work third → personal: dry run, nothing run/,/ChatGPT personal → work: switched; why: work has pool room/,/the Manager may run: bash scripts\/oc\.sh claude_accounts use personal --json/,
+          /Run the command a recommendation names/,/does not try that switch again/,/Manager notice was not confirmed/)&&
+        has(notes,/One decision, acted on once; the same move, when it comes round again, is a new decision/)&&(notes.match(/\*Ends when\*/g)||[]).length>=1&&
+        has(login,/has pool room to its 95% line after mean standing work/,/whose week resets first, for as long as it has room up to its 95% line/,/A forecast never moves a login/,/Prior attempt at …; not run again/)&&
+        has(aunder('al-who','What the Manager is told'),/one message from a look, and none from a look that changes nothing/,/the program inbox when one is open, else the current Manager/,/Seat allocator · dry run · recommendations changed/,/"New:"/,/\*\*Changed\*\*/,/\*\*Cleared\*\*/)&&
+        has(aunder('al-who','What the Manager does'),/In a dry run, or frozen, the allocator only recommends a switch/,/After a switch the allocator could not make/,/May move a Conductor's seat/)&&
+        has(today,/Your word, after the dual audit/,/Some roles have no ladder yet/,/five minutes in the code; your ruling is about ten/,/lists no options yet/,/`oc\.sh allocator what-if` lists them when you ask/,/cannot see a halt/,/Six support ladders cost the plan nothing/)&&
         !/A send that failed can be recorded as delivered|A start can take a pool past its limit|can cost it a line\. A reset|Your `oc\.sh allocator act`/.test(today)&&!/hold you take off/.test(today)&&/^\*\*You:\*\* take the hold off the row\. Meanwhile the allocator neither starts nor resumes it\.$/.test(t[0].rows[4][2]);})()&&
-      has(aent('al-freeze'),/no login switch/,/the only thing it sends while frozen/)&&has(aent('al-undo'),/was not sent; serving allocation unchanged; requested pin lasts six hours/,/never moves a login back/)&&
-      (()=>{const rows=atables('al-cockpit')[0].rows;return /not sent; allocation unchanged; never resent/.test(rows[8][1])&&/a login switch the allocator could not make/.test(rows[9][1])&&/`login:…`/.test(rows[10][1])&&/In a dry run, and frozen/.test(rows[11][1]);})()&&
+      has(aent('al-freeze'),/no login switch/,/It still tells the Manager when its recommendations change/)&&has(aent('al-undo'),/was not sent; serving allocation unchanged; requested pin lasts six hours/,/never moves a login back/)&&
+      (()=>{const rows=atables('al-cockpit')[0].rows;return /\*not sent\*/.test(rows[7][1])&&/a login switch that did not take/.test(rows[8][1])&&/\*New\*, \*Changed\* and \*Cleared\*/.test(rows[9][1])&&/In a dry run, and frozen/.test(rows[11][1]);})()&&
       /A login switch, whatever becomes of it/.test(aunder('al-pause','What never pauses a program'))&&/Logins follow the same steps/.test(JSON.stringify(asec('al-start').items.filter(i=>i.note)))&&
       has(JSON.stringify(asec('al-missing').items[0].list),/A line whose send is refused outright/,/A login switch that is refused, fails, or ends unknown/,/No Manager to tell/)&&
-      has(JSON.stringify(asec('al-scripts')),/only a login recommendation to the Manager/,/Frozen, it still sends the Manager a login recommendation/)&&
+      has(JSON.stringify(asec('al-scripts')),/only its message to the Manager, when its recommendations changed/,/Frozen, it still tells the Manager when its recommendations change/)&&
       ['login switch','period edge'].every(t=>terms.has(t))&&/7c1686a4/.test(content.checked)&&!/receipt/i.test(JSON.stringify(alloc)));
+    // Leg 5, 17 November: an intermediate pass against main at bda7b229: the solver as built, the screen, who is told what.
+    check('allocator: where it stands (17 November): dry runs only, on a timer; what comes next in your order (the fixes, your seat table, stable dry runs, the dual audit, the gentle start, the sidecar); the solver as built (role by role, exact; best found; five minutes today and ten by ruling; the cap not yet; the cadence not settled); your seat table as two pages read at every look; every interim line marked Today (with what ends it), Not yet or Not settled',
+      (()=>{const s=asec('al-today'),t=atables('al-today'),marks=alloc.sections.flatMap(x=>x.items.filter(i=>i.mark)),by=m=>marks.filter(i=>i.mark===m);
+        return /\*\*Today the allocator only looks\.\*\*/.test(s.lead[0])&&/dry runs only/.test(s.lead[0])&&/\*\*What you do now\.\*\*/.test(s.lead[1])&&(s.cards||[]).length===3&&
+        t[0].rows.map(r=>r[0].replace(/\*/g,'')).join('|')==='1 · The algorithm and the fixes|2 · Your seat table|3 · Stable dry runs|4 · The serious dual audit|5 · The gentle start|6 · The parallelization sidecar'&&
+        has(t[0].rows[3].join('|'),/GPT-6 Astra at max/,/Opus 5\.5 at max/,/post-mortem/)&&/Not built/.test(t[0].rows[5][2])&&
+        marks.every(i=>['Today','Not yet','Not settled'].includes(i.mark)&&i.note)&&by('Today').length>=8&&by('Today').every(i=>/\*Ends when\*/.test(i.note))&&
+        by('Not yet').length===3&&by('Not yet').some(i=>/\*\*The parallelization sidecar is not built, and its design is still open\.\*\*/.test(i.note))&&
+        by('Not settled').length===5&&by('Not settled').some(i=>/How often the solver should run/.test(i.note))&&by('Not settled').some(i=>/Which allocator messages pass through the Manager/.test(i.note));})()&&
+      (()=>{const l=atables('al-layers'),says=l.find(t=>t.columns[0]==='What the screen says'),notes=JSON.stringify(asec('al-layers').items.filter(i=>i.note));
+        return !!says&&says.rows.map(r=>r[0]).join('|')==='*decided by solver*|Nothing|*whole line choices are best found, with bounds and gaps recorded*|*solver: timeout; the last allocation and greedy fill carry on*|*capped at N*'&&
+        /\*\*The answer is exact:\*\*/.test(says.rows[1][2])&&/within about 1% of the best/.test(says.rows[2][2])&&/\*\*Not yet on the screen\.\*\*/.test(says.rows[4][2])&&
+        has(notes,/"mark":"Today","note":"\*\*The solver has five minutes in the code\. Your ruling is about ten\.\*\*/,/"mark":"Not yet","note":"\*\*The cap, and its label\.\*\*/,/an answer with no label is exact/,
+          /"mark":"Not settled","note":"\*\*How the 15-minute look and the solve fit together\.\*\*/,/A second look never starts while one is still running/)&&/\*\*It decides every look today\.\*\*/.test(asec('al-layers').lead.join(' '));})()&&
+      (()=>{const st=asec('al-state'),t=atables('al-state')[0],notes=JSON.stringify(st.items.filter(i=>i.note));
+        return st.items.find(i=>i.group).group==='Your seat table'&&t.columns.join('|')==='Page|What is on it|How you edit it|What the allocator does at the next look'&&t.rows.length===2&&
+        has(t.rows[0].join('|'),/Eleven ladders/,/five for authors \(prompt authors, consolidators, spec authors, planners, prose writers\)/,/\*\*Move a seat's line\*\*/,/\*\*Delete its line\*\*/,/without waiting out the usual six hours/)&&
+        has(t.rows[1].join('|'),/\*\*Reorder the rows\*\*/,/counted and left alone/)&&
+        has(notes,/never their contents/,/`pre_pass`, `spine_planner`, `support_planner`, `fan_in`, `spec_auditor`, `whole_unit_auditor`, `closure_auditor`, `verdict_reviewer` and `audit_challenge_reviewer`/,/statements age: 0\.0 min/);})()&&
+      has(aent('al-lists'),/A list is still read through the care word/,/empties the named only list/)&&has(aent('al-class'),/by value/,/your ruling of 16 November/)&&
+      /by value in the same solve/.test(JSON.stringify(atables('al-chooses')[0]))&&/The plan cannot yet make this trade by itself/.test(JSON.stringify(asec('al-chooses').items.filter(i=>i.mark)))&&
+      has(JSON.stringify(asec('al-start').items.filter(i=>i.mark)),/no agent runs `oc\.sh allocator act` until you say so again/,/Step 3 waits for the parallelization sidecar/)&&
+      has(aent('al-why'),/decided by solver/,/--all/)&&has(aent('al-what-if'),/Zero projected spend/,/plan: as running at/)&&
+      ['dry run','seat table','rule fill','best found','recommendation','pool state','landing','unmapped role'].every(t=>terms.has(t))&&
+      !/simple fill stands in|not merged|plugged in|At most 10 seconds|timer is not installed|stretch by stretch|wakes the Manager each time/.test(JSON.stringify(alloc))&&/bda7b229/.test(content.checked)&&/5e6226dc/.test(content.checked)&&/c5543c8b/.test(content.checked));
     check('both pages load help.css, help-content.js then help.js; the phone loads help.css before glare.css',
       /help\.css[\s\S]*<\/head>/.test(desk)&&/help-content\.js"><\/script>\s*<script src="help\.js"/.test(desk)&&
       /help\.css">\s*<link rel="stylesheet" href="\/glare\.css"/.test(phone)&&/\/help-content\.js"><\/script>\s*<script src="\/help\.js"/.test(phone));
@@ -424,11 +452,15 @@
     tabs()[1].click();await sleep(10);
     const ap=()=>q('.opc-help-kinds-pane[data-tab="allocator"]'),aglance=()=>q('.opc-help-glance[data-tab="allocator"]'),asecs=()=>qa('.opc-help-toc-sec',ap());
     const acurrent=()=>asecs().filter(s=>s.getAttribute('aria-current')==='true').map(s=>s.dataset.section).join(),amain=()=>q('.opc-help-main',ap());
-    check('desktop: the Seat allocator tab shows its own organizing table in place of the kinds\' (four deciders, a row each, the bar naming it), its own contents ('+asecs().length+' sections, the asides under a rule) and What you state on show with its seven entries under the tab\'s own three columns',
+    check('desktop: the Seat allocator tab shows its own organizing table in place of the kinds\' (four deciders, a row each, the bar naming it), its own contents ('+asecs().length+' sections, the asides under a rule) Where it stands on show first (its group headings as chips that jump to them, its interim lines badged; the kinds tab has no such chips), then What you state with its seven entries under the tab\'s own three columns',
       tabs()[1].getAttribute('aria-selected')==='true'&&shown(ap())&&!shown(pane())&&shown(aglance())&&!shown(glance())&&rect(aglance()).bottom<=rect(q('.opc-help-tabs')).top+1&&
       qa('tbody tr',aglance()).map(r=>r.querySelector('th button').textContent).join('|')==='You|The rule loop|The plan|The allocator agent'&&
-      qa('thead th',aglance()).map(t=>t.textContent).join('|')===alloc.glance.columns.join('|')&&/four deciders/.test(q('.opc-help-glance-toggle').textContent)&&qa('li',q('.opc-help-why',aglance())).length===4&&
-      asecs().length===alloc.sections.length&&acurrent()==='al-state'&&qa('.opc-help-page',ap()).filter(shown).length===1&&shown(pageOf('al-state'))&&
+      qa('thead th',aglance()).map(t=>t.textContent).join('|')===alloc.glance.columns.join('|')&&/four deciders/.test(q('.opc-help-glance-toggle').textContent)&&qa('li',q('.opc-help-why',aglance())).length===5&&
+      asecs().length===alloc.sections.length&&acurrent()==='al-today'&&qa('.opc-help-page',ap()).filter(shown).length===1&&shown(pageOf('al-today'))&&
+      qa('.opc-help-jump button',pageOf('al-today')).map(b=>b.textContent).join('|')==='What comes next|What is interim today|Not settled'&&
+      qa('.opc-help-note[data-mark] .opc-help-mark',pageOf('al-today')).map(b=>b.textContent).join('|')==='Not yet|Not settled|Not settled|Not settled'&&
+      q('.opc-help-note[data-mark="not-settled"]',pageOf('al-today'))&&!qa('.opc-help-jump',pane()).length&&!qa('.opc-help-mark',pane()).length&&
+      (asecs()[1].click(),true)&&acurrent()==='al-state'&&qa('.opc-help-page',ap()).filter(shown).length===1&&shown(pageOf('al-state'))&&
       qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',ap()).length===7&&qa('.opc-help-toc-rule',ap()).length===1&&
       qa('tbody tr',aglance())[0].classList.contains('opc-help-here')&&qa('details.opc-help-entry',pageOf('al-state')).length===7&&
       qa('.opc-help-cols span',pageOf('al-state')).slice(1).map(c=>c.textContent).join('|')===alloc.columns.join('|'));
@@ -439,11 +471,17 @@
     q('th button',qa('tbody tr',aglance())[3]).click();await sleep(10);
     check('desktop: a row of the allocator\'s table opens its section (the allocator agent), marks only that row, and the contents follow',acurrent()==='al-agent'&&shown(pageOf('al-agent'))&&!shown(pageOf('al-state'))&&
       qa('tbody tr',aglance()).map(r=>r.classList.contains('opc-help-here')).join()==='false,false,false,true'&&amain().scrollTop===0);
-    asecs()[3].click();await sleep(10);
+    asecs()[4].click();await sleep(10);
     const cock=pageOf('al-cockpit'),sample=q('.opc-help-run',cock);
     check('desktop: the cockpit\'s sample screen is one block, shown as written, above its line-by-line table; the page never widens',acurrent()==='al-cockpit'&&!!sample&&sample.tagName==='PRE'&&
       /^ALLOCATOR · /.test(sample.textContent)&&sample.querySelectorAll('span').length>20&&!!(sample.compareDocumentPosition(q('.opc-help-table',cock))&4)&&
       amain().scrollWidth<=amain().clientWidth+1&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    asecs()[2].click();await sleep(10);
+    const who=pageOf('al-who'),wchips=qa('.opc-help-jump button',who),wgroups=qa('.opc-help-group',who),wbefore=rect(wgroups[3]).top;
+    wchips[3].click();await sleep(10);
+    check('desktop: a long section lists its group headings as chips under its definition, above its first heading; a chip brings its heading up to the top',acurrent()==='al-who'&&wchips.length===5&&
+      wchips.map(b=>b.textContent).join('|')===wgroups.map(g=>g.firstChild.textContent).join('|')&&wchips[3].textContent==='Login switches'&&
+      !!(q('.opc-help-jump',who).compareDocumentPosition(wgroups[0])&4)&&wbefore-rect(wgroups[3]).top>400&&rect(wgroups[3]).top>=0&&Math.min(rect(wgroups[3]).top,rect(wgroups[3]).top-rect(amain()).top)<150);
     tabs()[0].click();await sleep(10);
     check('desktop: back on the kinds, their own table is on top again and their section is as it was left; show() with an allocator section switches tab, and back',shown(pane())&&shown(glance())&&!shown(aglance())&&current()==='edges'&&
       (dw.managerHelp.show('al-formats'),shown(ap())&&acurrent()==='al-formats'&&shown(aglance())&&!shown(glance())&&tabs()[1].getAttribute('aria-selected')==='true')&&
@@ -522,24 +560,28 @@
       [...pst.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card')].every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);
     pqa('[role="tab"]')[1].click();await sleep(10);
     const pal=pq('.opc-help-kinds-pane[data-tab="allocator"]'),pag=pq('.opc-help-glance[data-tab="allocator"]'),parow=pag.querySelector('tbody tr');
-    check('phone: the Seat allocator tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, its first section under them, nothing wider than the screen',shown(pal)&&shown(pag)&&!shown(pq('.opc-help-glance'))&&
+    check('phone: the Seat allocator tab: its own table as cards (a cell under its column\'s name), its contents one row of chips, its first section (where it stands) under them with its group headings as a second row of chips that stays in view, nothing wider than the screen',shown(pal)&&shown(pag)&&!shown(pq('.opc-help-glance'))&&
       pw.getComputedStyle(parow).display==='block'&&pw.getComputedStyle(parow.cells[3],'::before').content==='"Its one rule"'&&[...parow.cells].every(inside)&&
-      new Set([...pal.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pal.querySelector('.opc-help-page[data-section="al-state"]'))&&
+      new Set([...pal.querySelectorAll('.opc-help-toc-sec')].map(s=>Math.round(rect(s).top))).size===1&&shown(pal.querySelector('.opc-help-page[data-section="al-today"]'))&&
+      (()=>{const j=pal.querySelector('.opc-help-page[data-section="al-today"] .opc-help-jump'),b=[...j.querySelectorAll('button')];return pw.getComputedStyle(j).position==='sticky'&&
+        pw.getComputedStyle(j.querySelector('.opc-help-jump-label')).display==='none'&&b.length===3&&new Set(b.map(x=>Math.round(rect(x).top))).size===1&&inside(j);})()&&
       pbody.scrollWidth<=pbody.clientWidth+1);
-    pal.querySelectorAll('.opc-help-toc-sec')[3].click();await sleep(10);
+    pal.querySelectorAll('.opc-help-toc-sec')[4].click();await sleep(10);
     const pcock=pal.querySelector('.opc-help-page[data-section="al-cockpit"]'),psample=pcock.querySelector('.opc-help-run');
     check('phone: the cockpit\'s sample screen wraps inside the screen, and each row of its line-by-line table is a card',shown(pcock)&&inside(psample)&&psample.scrollWidth<=psample.clientWidth+1&&
       pw.getComputedStyle(pcock.querySelector('.opc-help-table tbody tr')).display==='block'&&[...pcock.querySelectorAll('.opc-help-table td, .opc-help-note, .opc-help-text')].every(inside)&&
       pbody.scrollWidth<=pbody.clientWidth+1);
-    pal.querySelectorAll('.opc-help-toc-sec')[1].click();await sleep(10);
+    pal.querySelectorAll('.opc-help-toc-sec')[2].click();await sleep(10);
     const pwho=pal.querySelector('.opc-help-page[data-section="al-who"]'),pwt=[...pwho.querySelectorAll('.opc-help-table')],pwrow=n=>pwt[n].querySelector('tbody tr');
-    check('phone: Who moves a program on: its three cards stack in one column, each row of its five tables is a card with a cell under its column\'s name, the examples of the Manager\'s line wrap, and nothing is wider than the screen',
-      shown(pwho)&&!shown(pcock)&&pwt.length===5&&pwt.every((t,n)=>pw.getComputedStyle(pwrow(n)).display==='block'&&rect(pwrow(n).cells[1]).top>=rect(pwrow(n).cells[0]).bottom-1)&&
+    check('phone: Who moves a program on: its three cards stack in one column, each row of its four tables is a card with a cell under its column\'s name, the examples of the Manager\'s line wrap, nothing is wider than the screen, and a chip of its second row brings its heading up under that row',
+      shown(pwho)&&!shown(pcock)&&pwt.length===4&&pwt.every((t,n)=>pw.getComputedStyle(pwrow(n)).display==='block'&&rect(pwrow(n).cells[1]).top>=rect(pwrow(n).cells[0]).bottom-1)&&
       pw.getComputedStyle(pwrow(0).cells[2],'::before').content==='"Who moves it on"'&&pw.getComputedStyle(pwrow(2).cells[1],'::before').content==='"When the allocator moves it"'&&
-      pw.getComputedStyle(pwrow(3).cells[2],'::before').content==='"What the Manager gets"'&&pw.getComputedStyle(pwrow(4).cells[2],'::before').content==='"What ends it"'&&
+      pw.getComputedStyle(pwrow(3).cells[2],'::before').content==='"What the Manager gets"'&&
       pwho.querySelectorAll('.opc-help-card').length===3&&new Set([...pwho.querySelectorAll('.opc-help-card')].map(c=>Math.round(rect(c).left))).size===1&&
-      [...pwho.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card, .opc-help-cases dt, .opc-help-cases dd')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
-      pbody.scrollWidth<=pbody.clientWidth+1);
+      [...pwho.querySelectorAll('.opc-help-table td, .opc-help-text, .opc-help-note, .opc-help-card, .opc-help-cases dt, .opc-help-cases dd, .opc-help-run')].every(n=>inside(n)&&n.scrollWidth<=n.clientWidth+1)&&
+      pbody.scrollWidth<=pbody.clientWidth+1&&
+      (()=>{const j=pwho.querySelector('.opc-help-jump'),g=[...pwho.querySelectorAll('.opc-help-group')];j.querySelectorAll('button')[3].click();const top=rect(g[3]).top,under=rect(j).bottom;
+        return pw.getComputedStyle(j).position==='sticky'&&j.querySelectorAll('button').length===5&&top>=under-2&&top<under+90;})());
     pqa('[role="tab"]')[2].click();await sleep(10);
     check('phone: the Glossary is one column, inside the screen',shown(pq('.opc-help-glossary'))&&new Set(pqa('.opc-help-gloss-term').map(t=>Math.round(rect(t).left))).size===1&&
       pqa('.opc-help-gloss-term').every(inside)&&pbody.scrollWidth<=pbody.clientWidth+1);

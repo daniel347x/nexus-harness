@@ -95,16 +95,43 @@ async function waitFor(test) {
   // Nothing behind the held note reply has overtaken it on the actual HTTP route.
   if (records.filter(r => r.method === 'POST').length !== 1) throw new Error('The write queue was overtaken');
   release();
-  const noteOk = await note;
+  // The real saver returns a C8 object, or throws the explicit I/O rejection. A truthy object is not success:
+  // ok requires that object's outcome, exact current words, target and the POST that carried those words.
+  function observeNote(value, error, submitted) {
+    const post = records.find(r => r.method === 'POST' && r.body?.set?.[vkey]?.text === submitted);
+    const sent = post?.body?.set?.[vkey] || null;
+    const targeted = !!sent && sent.text === submitted && typeof sent.operationId === 'string' && sent.operationId.length > 0
+      && typeof sent.base === 'string' && !Object.hasOwn(sent, 'note') && String(post.url).includes('/api/marks/view-saved');
+    const outcome = value && typeof value.outcome === 'string' ? value.outcome : null;
+    const current = value && typeof value.current === 'string' ? value.current : null;
+    const accepted = outcome === 'applied' || outcome === 'merged' || outcome === 'keptBoth';
+    return {ok: !error && targeted && accepted && current === submitted && value.snapshotRevision !== undefined && post.status === 200,
+      outcome, current, keptVersionId: value?.keptVersionId || null, snapshotRevision: value?.snapshotRevision ?? null,
+      target: targeted ? vkey : null, submitted, sent, status: post?.status ?? null,
+      error: error ? {message: error.message, name: error.name, received: error.received, status: error.status || 0} : null};
+  }
+  let noteValue = null, noteError = null;
+  try { noteValue = await note; }
+  catch (error) {
+    if (!error || typeof error.message !== 'string' || error.message === 'The write queue was overtaken') throw error;
+    noteError = error;
+  }
+  const noteObservation = observeNote(noteValue, noteError, 'client submitted words 🌱');
   let intentOk = intent ? await intent : null;
   if (mode === 'undo') intentOk = await hist.saved.undo();
-  const laterNoteOk = laterNote ? await laterNote : null;
+  let laterValue = null, laterError = null;
+  if (laterNote) {
+    try { laterValue = await laterNote; }
+    catch (error) { laterError = error; }
+  }
+  const laterObservation = laterNote ? observeNote(laterValue, laterError, 'later queued note 🌿') : null;
   await saved.refresh();
   const current = await (await fetch(origin + '/api/marks/view-saved')).json();
   for (const node of doc.body.children) if (node.textContent) notices.push(node.textContent);
   console.log('SAVED_PENDING_RESULT ' + JSON.stringify({mode, initial, otherInitial, initialCards, pending, pendingCard,
     pendingCards, otherPending, publishedWhileHeld, publishedLatest, pendingAfterRefresh, removedImmediately,
     capturedUndo, intendedTrail, queuedProjection, queuedAfterRefresh, busy: [...hist.saved.views.busy],
-    noteOk, intentOk, laterNoteOk, current, settledProjection: saved.get(vkey), settledCard: card(),
+    noteOk: noteObservation.ok, noteResult: noteObservation, intentOk, laterNoteOk: laterObservation ? laterObservation.ok : null,
+    laterNoteResult: laterObservation, current, settledProjection: saved.get(vkey), settledCard: card(),
     error: saved.error(), notices, records}));
 })().catch(error => { release(); console.error(error.stack || String(error)); process.exitCode = 1; });

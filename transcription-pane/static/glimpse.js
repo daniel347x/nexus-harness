@@ -98,6 +98,7 @@ const glimpseView = (() => {
       if (reply.ok) {
         const data = reply.data, out = listOf(data.entries || {}, {limit: data.limit, limits: data.limits, notedMax: data.notedMax});
         if (data.opened) out.opened = data.opened;
+        for (const field of ['outcome', 'current', 'keptVersionId', 'snapshotRevision', 'noteSaves']) if (field in data) out[field] = data[field];
         return {ok: true, status: 200, data: out, error: ''};
       }
       const known = kind.available && !kind.gone() && reply.status > 0;

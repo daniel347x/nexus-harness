@@ -40,7 +40,8 @@ Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.j
   looks, Messages, The boom, stage by stage, then Doorbells and Edge cases). Its rows answer *the prompt goes in · the long
   answer lives · what comes back* and open to reasons, the command, labelled details and fine print; a colour names each
   category. Its shared organizing table sets out the three kinds and why each rule holds; that table also shows above the Glossary.
-- **Seat allocator** (`id: 'allocator'`, `sections`): the human interface and corrections first, then the six formats with
+- **Seat allocator** (`id: 'allocator'`, `sections`): where it stands today first (what is interim, each line badged
+  *Today*, *Not yet* or *Not settled*), then the human interface and corrections, then the six formats with
   worked examples, the rule loop, the plan and the later allocator agent, then technical asides. Its own `glance` sets out
   four deciders (you, the rule loop, the plan, the allocator agent); its row `columns` are *You say · What it changes · How long it stands*.
 - **Glossary** (`id: 'glossary'`, `glossary`): grouped terms for both tabs, with a box that narrows them. A `[[term]]`
@@ -49,11 +50,15 @@ Three tabs follow, all in `window.opcHelpContent.tabs` in `static/help-content.j
 Add a tab as another data object in `tabs`: `id`, `title`, and either `sections` with three `columns` or grouped `glossary`
 terms; an optional four-column `glance` replaces the shared table while that tab is open. Keep tab, section and entry ids
 unique across tabs. `managerHelp.show(sectionId, entryId)` finds the section's tab, so a second tab of sections needs no
-renderer change. Section items may include `{code: [...]}` worked examples; an entry's `runLabel` names its command or
-example block. A short or narrow window scrolls the whole Help as one; the phone gets one column and sideways-scrolling tabs.
+renderer change. Section items may include `{code: [...]}` worked examples and `{note, mark}` notes, whose `mark` shows
+as a badge and sets the note apart; an entry's `runLabel` names its command or example block. A tab's `jump: true` gives
+each section with several group headings a row of chips that jump to them: under the section's definition, and on the
+phone a second row that stays in view under the tabs.
+A short or narrow window scrolls the whole Help as one; the phone gets one column and sideways-scrolling tabs.
 When a work, question or message mode changes, update the content and its `checked` line with the other documentation.
-The allocator build ([ap:MDQ6N8]) owns reconciliation of its tab against the implementation; later allocator changes keep
-that tab, its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
+The allocator build ([ap:MDQ6N8]) supplies the facts (its Results' *Facts for the Help*) and owns reconciliation of its
+tab against the implementation; the passes so far were the Help job's ([ap:FRQ56I]). Later allocator changes keep that
+tab, its Glossary terms and `checked` current too. Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
 Activation for Help content: a page reload, no server restart. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
@@ -1316,7 +1321,7 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   reported, even if canonical replacement may have happened. `GET ?key=K&versions=1` on these same aliases or note kinds
   reads exact distinct versions and `evidence` on demand, with `versionCount` and `snapshotRevision`; no polling or extra
   per-entry request. K is the existing item/session key, a `view:` entity key for saved views, or the native Recent-root key.
-  Distinct current/submitted/displaced/base strings count once each. Version presentation belongs to the later editor work.
+  Distinct current/submitted/displaced/base strings count once each. The note line and Edit Note window show a quiet actual count after that on-demand read, with Use this version and Keep both joined as ordinary saves that omit base, so the prior current stays as displaced evidence, and a distinct unsent buffer stays for the next Save. Desktop Recent-root notes and a View page with no shared editor expose that same list in the inline note box. A failed versions read says so and does not block Save. Reopening an uncertain edit keeps its operation id and actual base; a View save whose reply never arrived is not a decided failure. A join over 16,000 characters stays whole on screen and is not stored as the current note.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -2815,14 +2820,18 @@ after-save step and closes the window. Declining changes nothing; a failure keep
 while Save, Refine, RA&S or Claude runs. Both buttons use the browser's confirmation, on desktop and phone alike.
 Unsaved text stays on that device (localStorage, per note) until Save, Delete note or Cancel,
 and the next open offers it back, saying so. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
-entry, a whole read's 📝/✎ close that full view) runs once Save has succeeded, never on Cancel, Escape or a failure.
+entry, a whole read's 📝/✎ close that full view) runs once that Save's acknowledgement has arrived, including a
+background Refine & Save, never at the moment the window closes, and never for a newer editor. Cancel, Escape, a
+failure or a reply that never arrived do not run it. Leaving that Save and reopening the same note keeps the edit id
+for an unchanged resend. Once the reopened editor holds different words, the older acknowledgement still runs its
+after-save once, but it does not close that editor or delete the new draft; the next Save sends those words as they stand.
 
 **RA&S** (Refine & Save, between Cancel and Save: the main box's Refine & Send for a note, `refineAndSave`) does Refine and
 Save in one tap. Its menu has the main box's two choices: **Refine, then Save** (the selection, else the whole note) and
 **After ---, then Save** (the selection, else the text after the last `---` line, else the whole note). It refines with
 the window's own Refine (below) and saves with the note's own Save, only once Refine has applied its result. **The window
-closes at once**, as though Save were tapped (the caller's after-save runs then), and the note is refined and saved in
-the background (`inBackground`), so the next note can be started meanwhile: any number of notes at once, each saved to
+closes at once**, and the note is refined and saved in the background (`inBackground`). The caller's after-save runs
+only when that operation is acknowledged, so the next note can be started meanwhile: any number of notes at once, each saved to
 the note it began on, the Refine reading that note's own context as the window's Refine does. Its text stays on the device
 (the note's unsaved copy, the refined text once Refine has applied it) until the save succeeds, so a reload or a closed
 page simply ends the run and the next open of that note offers the text back. A failed Refine or save is never silent: an
@@ -3887,7 +3896,7 @@ The **inner history**, browser-style:
   Notes, age and forklifts play no part. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
   Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
-  Save sends the whole text, and the card and reopened editor keep it whole. On desktop you can keep typing while Save
+  Save sends the exact text with the base that edit began from and one operation id (the same id, and retry, if the reply never arrived). The card and reopened editor keep it whole. A quiet versions control in the inline box reads exact versions on demand; Use this version and Keep both joined keep the prior current, and a failed read does not block Save. On desktop, and in the saved-view inline fallback, you can keep typing while Save
   waits, including while another Save is queued: only the latest issued Save can close its unchanged submitted edit.
   Newer or restored words stay in the same focused box, labelled
   **Unsaved note edits**, for an ordinary next Save (button or Ctrl/Cmd+Enter). **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
@@ -3930,7 +3939,7 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
-   independent. Note-only saves submit `{text}` and project that note onto the complete saved copy while pending, so its
+   independent. Note-only saves submit `{text, base, operationId}` (the exact text, the base that edit began from, and one operation id; retry when the reply never arrived) and project that note onto the complete saved copy while pending, so its
    card, Save again and Unstar/Undo remain usable. Wire command fields never become saved-entry state; queued changes stay
    ordered over replies and refreshes, and only the server stamps times. A note cannot replace a concurrent trail/cursor/device/saved time.
    Save again, ★ and Undo explicitly submit `whole:true` through the same kind. For an old, untagged whole value on an
@@ -5267,7 +5276,7 @@ call with a fake CLI (the sealed argument vector, the prompt on stdin, the selec
 token gone, the switch gate, an API-key or tool route refused at its first frame, the time limit and the page going away
 killing the whole process group, CLI errors in plain words) and the route (schema, origin, its hold on the restart, a closed
 connection heard as gone). `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone, the Programs frame's parent editor,
-desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once, each then showing the refined note;
+desktop) and `rounds-list` a whole read's 📝 → RA&S closing the editor at once and that full view when the save is acknowledged, each then showing the refined note;
 in the same places the entry (or the round's note line) outlined until it has saved, through a repaint, then the done
 cue, a failed Refine clearing it with its red notice kept; and `item-stars` replies held and let go out of order (the
 older arriving last) never repainting the older note, for two notes and for a star with a note.

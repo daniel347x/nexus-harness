@@ -3,7 +3,8 @@
 // ❓ Help, on the desktop header and the /m top row: one button ([data-opc-help]) opens one wide modal. At its top, always,
 // an organizing table (At a glance): the Help's own (three kinds, one rule each, and why), or the open tab's own when that
 // tab carries one. Below it the tabs: any tab with sections (a table of contents on the left, one section on the right
-// whose expandable rows repeat that tab's three columns) and the Glossary. The content is data (help-content.js,
+// whose expandable rows repeat that tab's three columns; in a tab that asks for it, a row of chips that jump to the
+// section's group headings) and the Glossary. The content is data (help-content.js,
 // window.opcHelpContent); this file only renders it, so a new entry, section, tab or term is a content edit, not code.
 // Escape, Close or the backdrop closes it.
 const managerHelp = (() => {
@@ -150,10 +151,12 @@ const managerHelp = (() => {
     return box;
   }
 
-  // One section's page: its definition, then its rows in order: entries, group headings, plain notes, tables, lists and
-  // worked examples (code).
-  function section(sec, columns) {
-    const page = el('div', 'opc-help-page');
+  // One section's page: its definition, then its rows in order: entries, group headings, plain notes (a `mark` puts a
+  // badge on one: Today, Not yet, Not settled), tables, lists and worked examples (code). When the tab asks for it
+  // (`jump`), a section with several group headings gets a row of chips under its definition, one a heading, that jump
+  // to them: on the phone, where a long section is one scroll, that row stays in view under the tabs.
+  function section(sec, columns, jump) {
+    const page = el('div', 'opc-help-page'), groups = [];
     page.dataset.section = sec.id;
     const head = page.appendChild(el('div', 'opc-help-sec-head'));
     head.appendChild(el('h2', '', inline(sec.title) + (sec.sub ? `<span>${inline(sec.sub)}</span>` : '')));
@@ -176,8 +179,11 @@ const managerHelp = (() => {
       if (item.group) {
         const group = page.appendChild(el('h3', 'opc-help-group', inline(item.group) + (item.sub ? `<span>${inline(item.sub)}</span>` : '')));
         group.dataset.cat = item.cat || '';
-      } else if (item.note) page.appendChild(el('p', 'opc-help-note', inline(item.note)));
-      else if (item.table) page.appendChild(table(item.table, 'opc-help-table'));
+        groups.push([group, item.group]);
+      } else if (item.note) {
+        const note = page.appendChild(el('p', 'opc-help-note', (item.mark ? `<b class="opc-help-mark">${esc(item.mark)}</b>` : '') + inline(item.note)));
+        if (item.mark) note.dataset.mark = plain(item.mark).replace(/\s+/g, '-');
+      } else if (item.table) page.appendChild(table(item.table, 'opc-help-table'));
       else if (item.text) page.appendChild(el('div', 'opc-help-text')).appendChild(blocks(item.text));
       else if (item.code) page.appendChild(pre(item.code));
       else if (item.list) {
@@ -187,6 +193,14 @@ const managerHelp = (() => {
           list.appendChild(el('dd', '', inline(text)));
         }
       } else page.appendChild(entry(item, columns));
+    }
+    if (jump && groups.length > 1) {
+      const nav = el('nav', 'opc-help-jump');
+      nav.setAttribute('aria-label', 'On this page');
+      nav.appendChild(el('span', 'opc-help-jump-label', 'On this page'));
+      for (const [group, title] of groups) nav.appendChild(button('', inline(title), () => group.scrollIntoView({block: 'start'}))).dataset.cat = group.dataset.cat;
+      page.insertBefore(nav, head.nextSibling);
+      page.classList.add('opc-help-jumps');
     }
     return page;
   }
@@ -207,7 +221,7 @@ const managerHelp = (() => {
         const link = items.appendChild(button('opc-help-toc-item' + (item.small ? ' opc-help-small' : ''), inline(item.toc || item.name), () => showSection(sec.id, item.id)));
         link.dataset.cat = item.cat || '';
       }
-      main.appendChild(section(sec, tab.columns || []));
+      main.appendChild(section(sec, tab.columns || [], tab.jump));
     }
     return pane;
   }

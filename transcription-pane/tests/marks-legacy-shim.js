@@ -35,8 +35,17 @@
       const body = JSON.parse(opts.body);
       let answer = null;
       for (const [key, value] of Object.entries(body.set || {})) {
-        const legacy = kind === 'session-notes' ? {key, note: value === null ? '' : value.note}
-          : kind === 'stars' && value && Object.prototype.hasOwnProperty.call(value, 'mark') ? {key, mark: value.mark} : {key, pinned: value !== null};
+        // Session notes: the modern caller sends exact {text, base?, operationId, retry?}. The fixture's
+        // legacy /api/session-notes fake still stores {note}. Translate only that known shape. A value
+        // with neither text nor note is refused here; it is not turned into a successful empty write.
+        // Stars, showcase and bookmarks keep their existing translation.
+        let legacy;
+        if (kind === 'session-notes') {
+          if (value === null) legacy = {key, note: ''};
+          else if (value && typeof value === 'object' && typeof value.text === 'string') legacy = {key, note: value.text};
+          else if (value && typeof value === 'object' && typeof value.note === 'string') legacy = {key, note: value.note};
+          else return reply(400, {schemaVersion: 1, status: 'bad', error: 'session note needs exact text'});
+        } else legacy = kind === 'stars' && value && Object.prototype.hasOwnProperty.call(value, 'mark') ? {key, mark: value.mark} : {key, pinned: value !== null};
         answer = await inner(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({schemaVersion: 1, ...legacy})});
         if (!answer || !answer.ok) return answer;
       }

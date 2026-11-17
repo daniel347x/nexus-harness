@@ -699,21 +699,44 @@ def test_saved_pending_note_actual_client_preserves_complete_actions(saved_pane,
     assert final == result['current']['entries'] and final[backend.key_for('Y')] == result['otherInitial']
     assert not (set(final[backend.key]) & {'text', 'base', 'operationId', 'retry', 'whole'})
     posts = [r for r in result['records'] if r['method'] == 'POST']
+    def modern_note(body, text, base):
+        assert body['text'] == text and body['base'] == base
+        assert isinstance(body.get('operationId'), str) and body['operationId']
+        assert 'note' not in body and body.get('retry') is not True
+        return body
     if mode == 'note-failure':
         assert result['noteOk'] is False and result['intentOk'] is None
+        observed = result['noteResult']
+        assert observed['ok'] is False and observed['current'] is None
+        assert observed['error']['message'] == 'view-saved store write failed'
+        assert observed['sent']['text'] == 'client submitted words 🌱' and observed['sent']['base'] == A
         assert [r['status'] for r in posts] == [502]
         assert final[backend.key] == result['initial']
         assert result['settledProjection'] == result['initial'] and result['settledCard']['note'] == A
         assert result['error'] == 'view-saved store write failed', 'the actual route reports an honest public I/O error'
         assert any('not saved' in message for message in result['notices'])
         return
-    assert result['noteOk'] is True and result['intentOk'] is True
+    observed = result['noteResult']
+    assert result['noteOk'] is True and observed['ok'] is True and observed['current'] == 'client submitted words 🌱'
+    assert observed['outcome'] in {'applied', 'merged', 'keptBoth'} and observed['target'] == backend.key
+    assert observed['snapshotRevision'] is not None and observed['error'] is None
+    modern_note(observed['sent'], 'client submitted words 🌱', A)
+    assert result['intentOk'] is True
     assert all(r['status'] == 200 for r in posts)
-    assert 'client submitted words 🌱' in exact_versions(backend.versions())
+    # An equal-base later note replaces the first submitted words without keeping them as a version.
+    # save-again and undo leave those words as current or displaced evidence.
+    versions = exact_versions(backend.versions())
+    if mode == 'queued-note':
+        assert 'later queued note 🌿' in versions
+        assert 'client submitted words 🌱' not in versions
+    else:
+        assert 'client submitted words 🌱' in versions
     if mode == 'undo':
         assert result['removedImmediately'] is True and result['capturedUndo']['value'] == result['pendingAfterRefresh']
-        assert [r['body']['set'][backend.key] for r in posts] == [
-            {'text': 'client submitted words 🌱'}, None, {**result['pendingAfterRefresh'], 'whole': True}]
+        assert posts[0]['body']['set'][backend.key]['text'] == 'client submitted words 🌱'
+        modern_note(posts[0]['body']['set'][backend.key], 'client submitted words 🌱', A)
+        assert posts[1]['body']['set'][backend.key] is None
+        assert posts[2]['body']['set'][backend.key] == {**result['pendingAfterRefresh'], 'whole': True}
         assert final[backend.key] == result['pendingAfterRefresh'], 'Undo restores its complete captured copy and supplied times'
     else:
         expected_note = 'later queued note 🌿' if mode == 'queued-note' else 'client submitted words 🌱'
@@ -726,8 +749,11 @@ def test_saved_pending_note_actual_client_preserves_complete_actions(saved_pane,
         assert result['queuedProjection']['entries'] == result['intendedTrail']
         assert result['queuedAfterRefresh'] == result['queuedProjection']
         if mode == 'queued-note':
-            assert result['laterNoteOk'] is True and len(posts) == 3
-            assert posts[2]['body']['set'][backend.key] == {'text': expected_note}
+            later = result['laterNoteResult']
+            assert result['laterNoteOk'] is True and later['ok'] is True and later['current'] == expected_note
+            assert later['outcome'] in {'applied', 'merged', 'keptBoth'} and later['target'] == backend.key
+            assert len(posts) == 3
+            modern_note(posts[2]['body']['set'][backend.key], expected_note, 'client submitted words 🌱')
             assert result['queuedProjection']['note'] == expected_note
 
 
