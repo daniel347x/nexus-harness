@@ -104,7 +104,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, writing text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. A legacy draft's editId becomes the record id when that id is free, so a restored save keeps the same identity. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, writing text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false } = {}) {
@@ -183,8 +183,11 @@
       return outcome(state);
     }
     function fresh(fields) {
-      let id;
-      do { id = String(random()); } while (live.has(id) || keys().some(key => key.startsWith(prefix + component(id) + '~')));
+      const taken = candidate => !candidate || live.has(candidate) || keys().some(key => key.startsWith(prefix + component(candidate) + '~'));
+      let id = fields.id == null ? '' : String(fields.id);
+      if (taken(id)) {
+        do { id = String(random()); } while (taken(id));
+      }
       const record = { id, owner, targetKind: fields.targetKind || 'note', key: String(fields.key ?? ''), base: fields.base ?? null,
         text: String(fields.text ?? fields.base ?? ''), original: fields.original ?? null, parked: fields.parked ?? null, rev: 0, at: now() };
       const carried = storedSet(fields);
@@ -207,7 +210,8 @@
         if (!conversion || conversion.value !== value) {
           conversion = { value, state: fresh({ targetKind: 'note', key: key.slice(prefix.length), text: legacy.text,
             base: typeof legacy.base === 'string' ? legacy.base : null, original: typeof legacy.original === 'string' ? legacy.original : null,
-            parked: typeof legacy.parked === 'string' ? legacy.parked : null }) };
+            parked: typeof legacy.parked === 'string' ? legacy.parked : null,
+            id: legacy.editId == null ? null : String(legacy.editId) }) };
           conversions.set(key, conversion);
         }
         const state = conversion.state;

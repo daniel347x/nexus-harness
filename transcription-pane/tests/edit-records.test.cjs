@@ -64,6 +64,21 @@ test('U06 legacy restore retains its own base, converts before removal and leave
   assert.equal(f.storage.getItem('pane_replies_v1:x'), 'Reply alternate');
 });
 
+test('U06 legacy conversion keeps a U05 editId as the record id when it is free, and a collision keeps both drafts', () => {
+  const raw = JSON.stringify({ text: 'kept words', base: 'own base', at: 3, editId: 7 });
+  const f = fixture({ [P + 'item:kept']: raw });
+  const recovered = f.owner('A').read({ key: 'item:kept' });
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].record.id, '7');
+  assert.equal(recovered[0].record.base, 'own base');
+  assert.equal(recovered[0].record.text, 'kept words');
+  const g = fixture({ [P + 'item:one']: raw, [P + 'item:two']: raw });
+  const both = g.owner('A').read({});
+  assert.equal(both.length, 2);
+  assert.equal(both.filter(entry => entry.record.id === '7').length, 1);
+  assert.ok(both.every(entry => entry.record.text === 'kept words' && entry.record.base === 'own base'));
+});
+
 test('U06 legacy discovery schedule: an old tab changes bytes during conversion, so its new legacy version stays', () => {
   const key = P + 'session:fixture', raw = JSON.stringify({ text: 'old legacy', base: 'base', at: 1 });
   const f = fixture({ [key]: raw }), adapter = f.storage.connect('A', () => {}), set = adapter.setItem;
