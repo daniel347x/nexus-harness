@@ -2361,3 +2361,21 @@ def test_r3_cancel_during_finder_allows_it_to_land_but_prevents_another_auditor_
     assert R.start(audit_args(), runtime=runtime) == 3
     assert R.SeriesStore("[ap:SERIES]").read()["outcome"]["reason"] == "cancelled"
     assert [s["role"] for s in runtime.audit_started] == ["finder"]
+
+
+@pytest.mark.parametrize("failure", ["note", "acknowledgement"])
+def test_r3_failed_slot_read_or_edit_receipt_is_unknown_and_never_clean(process_fixture, failure):
+    runtime = AuditRuntime()
+    native = runtime.read
+    def read(handle):
+        if handle == "[ap:FINDER]":
+            raise OSError("The slot note is unavailable")
+        return native(handle)
+    if failure == "note":
+        runtime.on_wait = lambda: setattr(runtime, "read", read)
+    else:
+        runtime.replace_slots = lambda *a: (_ for _ in ()).throw(OSError("The edit receipt is unavailable"))
+    assert R.start(audit_args(), runtime=runtime) == 1
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["clean"] is False and not runtime.audit_started
+    assert any(flag["id"] == "audit_slots" and flag["status"] == "unknown" for flag in state["flags"])

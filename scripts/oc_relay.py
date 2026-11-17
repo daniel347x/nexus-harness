@@ -2167,6 +2167,16 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
     progress = state["audit_progress"]
     if progress.get("slots_filled"):
         return None
+    def read_note(handle):
+        try:
+            return runtime.read(handle)[1]
+        except Exception as exc:
+            def unknown(current):
+                current["flags"].append({"id": "audit_slots", "status": "unknown",
+                                        "detail": f"The audit slot note could not be read: {exc}"})
+                current["clean"] = False
+            store.update(unknown)
+            raise
     replacements = dict(zip(AUDIT_TOKENS, (state["prescreen_run"]["base"] or "unknown",
                                          state["prescreen_run"]["head"] or "unknown", state["prescreen"])))
     if not progress.get("slots"):
@@ -2174,7 +2184,7 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
         # Read both before replacing anything; a missing token starts no auditor.
         for role in ("finder", "adjudicator"):
             handle = state["audit_sockets"][role]
-            _, note = runtime.read(handle)
+            note = read_note(handle)
             if not all(token in note for token in AUDIT_TOKENS):
                 return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
             after = note
@@ -2186,13 +2196,22 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
     for role, slot in progress["slots"].items():
         if slot["done"]:
             continue
-        _, live = runtime.read(slot["handle"])
+        live = read_note(slot["handle"])
         if live != slot["after"]:
             if not all(token in live for token in AUDIT_TOKENS):
                 return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket is missing an audit slot token")
             # The daemon changes only these exact strings, preserving all other
             # live text even if the author edited it since our first read.
-            if runtime.replace_slots(slot["handle"], replacements) is False:
+            try:
+                matched = runtime.replace_slots(slot["handle"], replacements)
+            except Exception as exc:
+                def unknown(current):
+                    current["flags"].append({"id": "audit_slots", "status": "unknown",
+                                            "detail": f"The audit token edit acknowledgement could not be read: {exc}"})
+                    current["clean"] = False
+                store.update(unknown)
+                raise
+            if matched is False:
                 return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket lost an audit slot token")
         slot["done"] = True
         store.update(lambda current: current.update(audit_progress=progress))
