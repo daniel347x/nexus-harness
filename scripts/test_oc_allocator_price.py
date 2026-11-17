@@ -701,6 +701,33 @@ def test_display18_price_times_are_local_and_tag_is_unchanged(plan, context, mon
         time.tzset()
 
 
+def test_display18_price_rows_round_and_name_zero_windows_without_losing_unknowns(plan, context):
+    tag = price.price(plan, context)
+    native = tag["windows"][0]
+    touched = {**copy.deepcopy(native), "window": "pool:main/touched",
+               "share_of_room": .5334999999999999, "share_of_room_label": "prior",
+               "spend": {"mean": 1, "p90": 2, "label": "prior"}}
+    zero = {**copy.deepcopy(native), "window": "pool:main/zero",
+            "share_of_room": 0, "share_of_room_label": "unmeasured",
+            "spend": {"mean": 0, "p90": 0, "label": "unmeasured"}, "periods": []}
+    unknown = {**copy.deepcopy(native), "window": "pool:main/unknown",
+               "share_of_room": None, "share_of_room_label": "unmeasured",
+               "spend": {"mean": None, "p90": None, "label": "unmeasured"}}
+    tag["windows"] = [touched, zero, unknown]
+    before = copy.deepcopy(tag)
+    text = price._text(tag)
+    row = next(line for line in text.splitlines() if " | " in line and "pool:main/touched" in line)
+    assert "~53.3% of room" in row and "999999" not in row
+    assert "pool:main/unknown: ?unmeasured% of room" in row
+    assert "pool:main/zero" not in row
+    compact = next(line for line in text.splitlines() if "Zero projected spend" in line)
+    assert "pool:main/zero" in compact and "0.0% of room" in compact and "unmeasured" in compact
+    assert "--json" in text and "--all-windows" in text
+    expanded = price._text(tag, all_windows=True)
+    assert "pool:main/zero: ?0.0% of room" in expanded
+    assert tag == before
+
+
 def test_price_main_answers_help():
     with pytest.raises(SystemExit) as result:
         price.main(["--help"])

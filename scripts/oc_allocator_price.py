@@ -1170,10 +1170,10 @@ def _work_limits_text(limits):
 #   id=oc-allocator-price@text,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders unchanged price figures and evidence labels with the cockpit's labelled local times; machine timestamps and calculations are untouched.,
+#   comment=Renders local times and one-decimal figures with zero-spend windows named once per row; unknowns stay inline and --all-windows plus JSON retain every detail.,
 # ]
-def _text(tag):
-    """Render human text only, sharing the cockpit's labelled local clock."""
+def _text(tag, *, all_windows=False):
+    """Round human figures and compact known zeros, never unknown prices or machine data."""
     from oc_allocator_cockpit import _when
     def moment(value):
         return _when(value)
@@ -1185,7 +1185,8 @@ def _text(tag):
             value = moment(value)
         if value is None and key in ("median", "p90") and figure["label"] != "unmeasured":
             return prefix + "beyond horizon"
-        return prefix + (str(value) if value is not None else "unmeasured")
+        return prefix + (f"{value:.1f}" if isinstance(value, (int, float)) else
+                         str(value) if value is not None else "unmeasured")
     rows = tag.get("rows", [tag])
     lines = ["Lines · audit level · seats | finishes (median–90th) | pool share | accepted work/day | repairs | defects left (estimate) | fits now? | efficient"]
     for row in rows:
@@ -1196,7 +1197,18 @@ def _text(tag):
             (f" until {moment(fits['until'])}" if fits["until"] is not None else "; no timed end")
         )
         fit += _work_limits_text(row.get("work_limits", []))
-        pools = ", ".join(f"{w['window']}: {show({'value': w['share_of_room'] * 100 if w['share_of_room'] is not None else None, 'label': w['share_of_room_label']})}% of room" for w in row["windows"])
+        zeros, visible = {}, []
+        for window in row["windows"]:
+            spend = window.get("spend") or {}
+            zero = (window["share_of_room"] == 0 and spend.get("mean") == 0 and spend.get("p90") == 0 and
+                    all(p.get("mean") == 0 and p.get("p90") == 0 for p in window.get("periods", [])))
+            if zero and not all_windows:
+                zeros.setdefault(window["share_of_room_label"], []).append(window["window"])
+            else:
+                visible.append(window)
+        pools = ", ".join(
+            f"{w['window']}: {show({'value': w['share_of_room'] * 100 if w['share_of_room'] is not None else None, 'label': w['share_of_room_label']})}% of room"
+            for w in visible) or "no projected window spend"
         choices = {**plan.get("seats", {}), **plan.get("role_seats", {})}
         seats = "; ".join(
             f"{name}: " + " then ".join(
@@ -1207,7 +1219,11 @@ def _text(tag):
         lines.append(f"{plan.get('lines', 1)} · {plan.get('audit_level', 'thorough')} · {seats} | "
                      f"{show(figures['finish'], 'median')}–{show(figures['finish'], 'p90')} | {pools} | "
                      f"{show(figures['accepted_line_hours_per_day'])} | {show(figures['repair_rounds'])} | "
-                     f"{show(figures['defects_left'])} | {fit} | {'✓' if row['efficient'] else ''}")
+                      f"{show(figures['defects_left'])} | {fit} | {'✓' if row['efficient'] else ''}")
+        if zeros:
+            lines.append("  Zero projected spend: " + "; ".join(
+                f"{', '.join(names)} (0.0% of room; {label} basis)" for label, names in zeros.items()))
+    lines.append("Full figures and period detail: add --json; every window share inline: add --all-windows.")
     return "\n".join(lines)
 
 
@@ -1215,7 +1231,7 @@ def _text(tag):
 #   id=oc-allocator-price@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The price verb reads saved program and context inputs and emits one price tag or an uncapped Cartesian sweep with labelled text or JSON output.,
+#   comment=The price verb reads saved inputs and emits one tag or an uncapped sweep; compact local text keeps every zero window named and --all-windows or JSON exposes the full detail.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="oc.sh allocator price", description=__doc__)
@@ -1227,6 +1243,7 @@ def main(argv=None):
     parser.add_argument("--runs", type=int, default=200)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--all-windows", action="store_true", help="show every window share inline, including zero spend")
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     try:
@@ -1300,7 +1317,8 @@ def main(argv=None):
             result = sweep(plans, context)
         else:
             result = price(plan, context)
-        text = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) if args.json else _text(result)
+        text = (json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) if args.json else
+                _text(result, all_windows=args.all_windows))
         if args.out:
             Path(args.out).write_text(text + "\n", encoding="utf-8")
         else:
