@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """oc_seal.py — seal, finish, seal again or unseal a program; list unsealed programs. One script for the Manager and
-the Manager App: quiescence checked live, the seal note written under the root (or, for a Workflowy-archived root, in
-the 🔒 Seals of archived programs Dock), the root pointer set, the Library seal index appended.
+the Manager App: quiescence checked live over every registry row (archived history included), the seal note written
+under the root (or, for a Workflowy-archived root, in the 🔒 Seals of archived programs Dock), the root pointer set,
+the Library seal index appended, and the root's remaining session rows closed into the writable sessions archive.
 
 THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interface* says the same)
 
@@ -22,7 +23,8 @@ THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interfac
                finished and its card owes nothing, else stopped. With `app:*` a `completed` request on a record that
                does not say finished is sealed `stopped` with a warning: unfinished work is never `completed`.
   --clear-star after a confirmed seal, remove the program ★; the removed entry comes back for Undo.
-  --no-archive do not start the History archive child (a Seal all leaves the History copy to the daily sweep).
+  --no-archive do not start the History archive child (a Seal all leaves the History copy to the daily sweep); the
+               root's registry rows still close into the program's own sessions archive.
   --reopen     Unseal: the seal note goes to `state: reopened` plus a transition, then a reopen index line.
   --root-missing  Manager only: the root is in neither Workflowy nor any archive; the seal note goes into the seals
                Dock, composed from History's facts. Refused with `--via app:*`.
@@ -117,6 +119,7 @@ from oc_common import (
     WorkflowyHTTP,
     CONFIG_SOURCE,
 )
+from oc_registry import RegistryError, move_closed_rows, read_registry
 
 SEAL_NAME = "Program Seal"
 
@@ -489,6 +492,49 @@ def seal_block(note: str) -> dict | None:
     return (block or {}).get("program_seal") if block else None
 
 
+# ----------------------------------------------------------------------------- the registry, whole
+
+# @beacon[
+#   id=oc_seal@registry_history,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Every Conductor registry row of the program — live root rows and archived closed rows — through this run's open client; a registry that cannot be read complete refuses before any write, so a seal never checks only the rows still in the root.,
+# ]
+async def registry_history(wf, root_note: str) -> list[dict]:
+    """The program's complete registry (live and archived) for quiescence and the seal's own counts."""
+    try:
+        return (await read_registry(wf, root_note))[1]
+    except RegistryError as error:
+        text = " ".join(str(error).split())
+        cls = oc_seal_status.classify_error(text)
+        raise Refusal(cls, f"The program's registry history could not be read ({text[:180]}). Nothing written.") from None
+
+
+# @beacon[
+#   id=oc_seal@archive_registry,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Closes and archives every remaining registry row of a live root after the seal has landed; a repeat press finishes an interrupted move, dry runs and archived roots write nothing, and a failed archive is a warning plus a retryable refusal instead of a seal that quietly lost rows.,
+# ]
+async def archive_registry(wf, args, reply, core: str) -> None:
+    """A sealed live root keeps no session rows; the rows stay whole in the writable sessions archive."""
+    if args.dry_run or reply.data.get("root_archived"):
+        return
+    try:
+        moved = await move_closed_rows(wf, f"[ap:{core}]", close_all=True,
+                                       reason=f"program sealed {today()} by oc_seal.py")
+    except Exception as error:  # noqa: BLE001 — the seal stands; the next press finishes the move
+        detail = " ".join(str(error).split())[:200]
+        reply.warn(f"the registry rows could not be archived: {detail}")
+        raise Refusal("transient", f"Sealed in Workflowy ({reply.data['seal']}), but the registry rows could not be "
+                                   f"archived ({detail[:120]}). Press again to finish; the move is retry-safe and "
+                                   "no copy is deleted before its readback.") from None
+    if moved["moved"]:
+        reply.wrote("registry")
+        reply.note(f"{len(moved['moved'])} registry row(s) closed and kept whole in the Conductor sessions archive "
+                   f"{moved['archive']}")
+
+
 # ----------------------------------------------------------------------------- writes
 
 
@@ -818,7 +864,7 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Seal under the per-program lock: read the root and existing seals; finish or seal again without duplicates; check quiescence live; capture under the root or archived-program seals Dock; then pointer index History Board and star. The shared finalizer accounts for released development roots including repeat seals; --dry-run previews writes and cleanup without changing anything.,
+#   comment=Seal under the per-program lock: read the root and existing seals; finish or seal again without duplicates; read the whole registry (archived rows included) through the open client, then check quiescence live; capture under the root or archived-program seals Dock; then pointer index the registry archive History Board and star. The shared finalizer accounts for released development roots including repeat seals; a repeat press finishes an interrupted registry move; --dry-run previews writes and cleanup without changing anything.,
 # ]
 async def run_seal(args, reply: Reply) -> int:
     core, program = args.core, f"[ap:{args.core}]"
@@ -838,6 +884,9 @@ async def run_seal(args, reply: Reply) -> int:
         if not parsed["program"]:
             raise Refusal("conflict", f"{program}: the root note carries no `program_interface` block, so it is "
                                       "not a seeded program (a legacy root is adopted, not sealed blind). Ask a Manager.")
+        # Every row the program ever had, archived ones included: quiescence and the seal's own counts never check
+        # only what is still in the root. One read through this run's open client, before outcome or quiescence.
+        parsed["rows"] = await registry_history(wf, root["note"])
         title = title_of(root["name"], program)
         reply.say(f"SEAL · {program}  {title}{' · 🗄️ record archived' if root['archived'] else ''}")
         latest = oc_seal_ledger.latest()
@@ -1020,8 +1069,10 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
 
 
 async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=(), recheck=True,
-                       index=True) -> int:
-    """Seal writes and live re-check, then the one cleanup hook (repeat/dry-run too) and the reply."""
+                       index=True, registry=True) -> int:
+    """Seal writes and live re-check, then the one cleanup hook (repeat/dry-run too) and the reply.
+
+    registry=False is a root in no store: there are no rows to read or move."""
     if args.dry_run or result == "already_sealed":
         index, recheck = False, False
     try:
@@ -1033,6 +1084,10 @@ async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, n
         reply.warn(f"seal ledger append failed: {detail}; the seal stands.")
         raise Refusal("transient", f"Sealed in Workflowy ({handle}), but the seal index couldn't be written "
                                    f"({detail[:120]}). Press again to finish.")
+    # The sealed root keeps no session rows: closed rows go whole into the writable archive. A repeat press reaches
+    # this too, so an interrupted move finishes there instead of leaving the root growing (or the rows lost).
+    if registry:
+        await archive_registry(wf, args, reply, core)
     if not args.dry_run and result != "already_sealed" and not args.no_archive:
         try:
             start_archive_child(core)
@@ -1102,12 +1157,13 @@ async def seal_root_missing(wf, args, reply: Reply) -> int:
     note = compose_seal(f"[ap:{core}]", args, [], account, outcome)
     if args.dry_run:
         reply.say(note + "\nDRY RUN — nothing written.")
-        return await after_writes(wf, args, reply, core, None, outcome, {"kind": "unknown", "rows": []}, "sealed")
+        return await after_writes(wf, args, reply, core, None, outcome, {"kind": "unknown", "rows": []}, "sealed",
+                                  registry=False)
     reply.data.update(outcome=outcome, root_archived=None)
     handle = await capture_dock(wf, reply, core, core, note)
     reply.data.update(seal=handle, placement="dock")
     return await after_writes(wf, args, reply, core, handle, outcome, {"kind": "unknown", "rows": []}, "sealed",
-                              recheck=False)
+                              recheck=False, registry=False)
 
 
 # ----------------------------------------------------------------------------- reopen

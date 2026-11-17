@@ -33,10 +33,14 @@ def unescape(note: str | None) -> str:
 
 
 def parse_root(note: str | None) -> dict:
-    """Pure: kind, quick_state and the root pointer from a root note (unescaped first)."""
+    """Pure: kind, quick_state, the root pointer and the LIVE registry rows from a root note (unescaped first).
+
+    Every scan here reads many roots and none of them acts on rows; the rows are the root's live rows only, never a
+    registry archive read from inside a parser. A caller that needs the full history (a seal checks every session)
+    hydrates it with `oc_registry.read_registry` on its own open client."""
     from oc_common import quick_policy, registry_from_note
     text = unescape(note)
-    iface, rows = registry_from_note(text)
+    iface, rows = registry_from_note(text, history=False)
     quick = quick_policy(text)
     return {'program': iface is not None, 'kind': 'quick' if quick else 'full',
             'quick_state': quick[1] if quick else None, 'pointer': (iface or {}).get('seal') or None,

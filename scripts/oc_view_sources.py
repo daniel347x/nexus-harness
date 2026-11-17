@@ -667,7 +667,7 @@ async def _stage_source(packet, wf, index, notes):
     root_note = _root_note(packet)
     if quick_policy(root_note) is not None:
         return policy_entries(root_note), None
-    interface = registry_from_note(root_note)[0] or {}
+    interface = registry_from_note(root_note, history=False)[0] or {}
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     value = seed.get("stage_configuration")
     handle = _handle(value.get("handle") if isinstance(value, dict) else value)

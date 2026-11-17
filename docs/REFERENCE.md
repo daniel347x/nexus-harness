@@ -279,6 +279,27 @@ See [the no-click preflight and rollout guide](unattended-execution.md) for the 
 payload, route matrix, held activation and rollback. Repository policy edits remain **prepared**
 until the normal idle-only restart, then need post-activation certification.
 
+## Conductor session registry
+
+A program root's `program_interface.sessions` holds only live rows and launch reservations.
+Closed rows stay whole in one untagged child fixture, reached by `sessions_archive`;
+`sessions_archive_version` invalidates readers' process-local history cache. Daily archive
+cuts keep that fixture writable. The shared `oc_registry` reader joins both places in numeric
+order for numbering, liveness checks, sealing and every historical boom view. Live note text
+is never expanded by a parser or written back with historical rows.
+
+`oc.sh launch` compacts old closed rows before ignition; `--self-resume` closes and moves the
+predecessor after binding its successor. `oc.sh seal` closes every remaining row after the
+seal lands. Other Conductor stops use `oc.sh registry close "[ap:ROOT]" --number N`
+(`--report "[ap:REPORT]"` also links the report). A same-session reattach uses
+`registry activate "[ap:ROOT]" --number N`; it allocates no new number.
+Manual startup uses `registry register "[ap:ROOT]" --authority "…" [--session-id SID]`
+with known `--model` and `--variant`; an unknown identity stays unknown, not a reservation.
+`registry read "[ap:ROOT]" --number N` returns one session; `--live` reads only root rows.
+`registry compact "[ap:ROOT]"` migrates already-closed rows; run it only when its Conductor
+is quiet and no registry write is in progress. Copy/readback precedes root removal, so an
+interrupted move is completed by repeating that registry operation, never by launching again.
+
 ## The boom
 
 `oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`): every program and Manager job with activity in
