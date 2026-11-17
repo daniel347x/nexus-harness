@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import statistics
 import sys
 
 import pytest
@@ -186,3 +187,30 @@ def test_derivation_does_not_write_and_is_deterministic(db, monkeypatch):
     before = db.total_changes
     assert t.derive_demand_language(db) == t.derive_demand_language(db)
     assert db.total_changes == before
+
+
+def test_f15_committed_output_has_every_day_and_reproducible_word_arithmetic():
+    path = Path(__file__).parent / "fixtures/allocator/demand/derivation-2026-11-03-2026-11-17.json"
+    text = path.read_text(encoding="utf-8")
+    report = json.loads(text)
+    assert text == json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    assert report["since"] == "2026-11-03T00:00:00Z"
+    assert report["until"] == "2026-11-17T00:00:00Z"
+    assert len(report["code_commit"]) == 40
+    assert len(report["queries"]["rows"]) == 2
+    assert report["counts"]["program_days"] == len(report["program_days"])
+    assert len({(r["program"], r["day"]) for r in report["program_days"]}) == len(report["program_days"])
+    assert not any(r["program"] == "[ap:SWSMP1]" for r in report["program_days"])
+    for word in ("daily", "occasional", "working"):
+        rows = [r for r in report["program_days"] if r["band"] == word]
+        value = report["words"][word]
+        assert value["program_days"] == len(rows)
+        assert value["median_h"] == statistics.median(r["h"] for r in rows)
+        p90 = sorted(r["h6"] for r in rows)[__import__("math").ceil(.9 * len(rows)) - 1]
+        assert value["p90_h6"] == p90
+        assert value["d"] == value["median_h"] / 24
+        assert value["d90_uncapped"] == max(value["d"], p90 / 6)
+        assert value["d90"] == min(1, value["d90_uncapped"])
+    quick = report["quick_conductor"]
+    assert quick["raw_median"] == statistics.median(r["ratio"] for r in quick["population"])
+    assert quick["prior"] == max(.1, min(1, quick["raw_median"]))
