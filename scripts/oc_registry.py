@@ -339,8 +339,11 @@ async def _archive(wf, program, note):
         if not reply or reply.get("success") is False or not handle:
             raise RegistryError(f"Registry archive creation was not acknowledged: {reply}")
         _, saved = await wf.read_note(handle)
-        if saved != archive:
+        # Workflowy's text reader may put one presentation blank after its name
+        # banner. Accept that framing only; all archive content still matches.
+        if saved not in (archive, "\n" + archive):
             raise RegistryError(f"Registry archive {handle} did not read back exactly")
+        archive = saved
     old, new = _pointer_edit(note, handle, 0)
     await _edit(wf, program, old, new)
     return handle, archive, note.replace(old, new, 1)

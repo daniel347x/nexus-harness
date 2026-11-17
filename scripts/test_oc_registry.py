@@ -130,6 +130,19 @@ def test_null_archive_pointer_is_bound_before_any_source_row_is_removed():
     assert registry.merged_registry(wf.notes[PROGRAM], wf.notes[ARCHIVE])[1] == before
 
 
+def test_live_reader_presentation_blank_does_not_fail_a_new_archive_capture():
+    class FramedWorkflowy(FakeWorkflowy):
+        async def read_note(self, handle):
+            name, note = await super().read_note(handle)
+            return name, "\n" + note
+
+    wf = FramedWorkflowy(root([(1, "stopped"), (2, "running")]))
+    before = registry.live_registry(wf.notes[PROGRAM])[1]
+    asyncio.run(registry.move_closed_rows(wf, PROGRAM))
+    assert registry.merged_registry(wf.notes[PROGRAM], wf.notes[ARCHIVE])[1] == before
+    assert [row["number"] for row in registry.live_registry(wf.notes[PROGRAM])[1]] == [2]
+
+
 def test_seal_moves_every_remaining_row_but_full_history_keeps_each_binding():
     wf = FakeWorkflowy(root([(1, "stopped"), (2, "running"), (3, "registered")]))
     wf.notes[PROGRAM] = wf.notes[PROGRAM].replace("opencode_session_id: null", 'opencode_session_id: "ses_old"', 1)
