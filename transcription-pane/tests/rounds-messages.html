@@ -47,10 +47,15 @@
           return {schemaVersion:1,kind:'round-reads',session,since:0,revision:String(fx.readRev),reads:fx.reads};
         }
         if(url.startsWith('/api/item-stars')){
+          let noteSave=null;
           if(body){fx.starPosts.push(body);const e=fx.E.find(e=>e.star?.key===body.key);
             if(body.starred===true)fx.stars[body.key]={kind:'message',role:e.kind,session,seq:e.seq,time:e.time,label:body.label||{},pinned_at:e.time,excerpt:e.text.slice(0,160)};
-            if('note'in body){if(body.note)fx.stars[body.key].note=body.note;else delete fx.stars[body.key].note;}fx.rev++;}
-          return {schemaVersion:1,revision:String(fx.rev),stars:fx.stars,retainedNotes:{},...(body?{key:body.key,entry:fx.stars[body.key]}:{})};
+            const words=Object.hasOwn(body,'text')?body.text:(Object.hasOwn(body,'note')?body.note:undefined);
+            if(words!==undefined){if(words)fx.stars[body.key].note=words;else delete fx.stars[body.key].note;noteSave=words;}
+            fx.rev++;}
+          const reply={schemaVersion:1,revision:String(fx.rev),stars:fx.stars,retainedNotes:{},...(body?{key:body.key,entry:fx.stars[body.key]}:{})};
+          if(noteSave!==null){reply.outcome='applied';reply.current=noteSave;reply.snapshotRevision=String(fx.rev);}
+          return reply;
         }
         if(url.startsWith('/api/claude/sessions'))return {schemaVersion:1,backend:'claude',sessions:backend==='claude'?[claude]:[],hasMore:false,status:'complete'};
         if(url.startsWith('/api/opencode/programs'))return {schemaVersion:1,backend:'opencode',sessions:[],status:'complete'};
@@ -102,7 +107,9 @@
         row(message).querySelector('.round-note-add').click();await until(()=>d.querySelector('.opc-note-editor'),id+' note editor');
         const box=d.querySelector('.opc-note-editor textarea');box.value=note;box.dispatchEvent(new w.Event('input',{bubbles:true}));d.querySelector('.opc-note-save').click();
         await until(()=>!d.querySelector('.opc-note-editor')&&row(message).textContent.includes(note),id+' note saved');
-        check(id+': star and note save address only '+(message===long?'the long message':'the short message'),fx.starPosts.slice(-2).every(p=>p.key===message.star.key)&&!panel.hidden);
+        const notePost=fx.starPosts.at(-1);
+        check(id+': star and note save address only '+(message===long?'the long message':'the short message'),fx.starPosts.slice(-2).every(p=>p.key===message.star.key)&&!panel.hidden&&
+          notePost?.text===note&&notePost.base===''&&typeof notePost.operationId==='string'&&notePost.operationId.length>0&&!Object.hasOwn(notePost,'note')&&notePost.retry!==true);
       }
       check(id+': both notes stay on their own entries',row(long).textContent.includes('Note on the detailed answer')&&!row(long).textContent.includes('Note on the closing answer')&&row(short).textContent.includes('Note on the closing answer'));
       row(long).querySelector('button.round-read').click();await until(()=>rounds().total===1,id+' mark');
