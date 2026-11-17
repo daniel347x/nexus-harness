@@ -1237,7 +1237,7 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         # The rule remains the floor for standing work. G1's Extras may give
         # back a withheld line, or offer one more, without fixing the old cut.
         if program.get("state") == "running" and limit0:
-            minimum = 0 if capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
+            minimum = 0 if program.get("rule", {}).get("closed_routes") or capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
             model.row(minimum, limit0, {lines: 1}, f"rule lines with Extras|{i}")
         audit_terms = {}
         for option in options:

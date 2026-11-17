@@ -6,13 +6,14 @@ import pytest
 import oc_allocator_loop as loop
 import oc_allocator_plan as plan
 from test_oc_allocator_loop import fixture, isolated, seeded, problem, free_preferred
+from test_oc_allocator_loop import login_fixture
 
 
 def overflow_fixture(f, *, reason="turn", alternative="login"):
     """One running GPT seat, a closed personal account and an admitted escape."""
     free_preferred(f)
     p = f["programs"]["programs"][0]
-    p.update(hard=True, patience_hours=0, max_lines=1)
+    p.update(hard=True, patience_hours=1, max_lines=1)
     native = f["prices"]["programs"][p["key"]]
     native["backlog_line_hours"] = 12
     w = f["windows"][0]
@@ -88,3 +89,62 @@ def test_overflow_turn_closure_survives_a_flat_look_and_clears_on_line(fixture):
     w["used"] = 0
     pr, _ = problem(fixture, state)
     assert "chatgpt:personal" not in pr["programs"][0]["rule"]["hard"]
+
+
+@pytest.mark.parametrize("reason", ["turn", "hard_cap"])
+@pytest.mark.parametrize("decider", ["greedy", "solver"])
+def test_overflow_waits_by_rank_only_after_all_routes_fail(fixture, monkeypatch, reason, decider):
+    state = overflow_fixture(fixture, reason=reason, alternative=None)
+    pr, _ = problem(fixture, state)
+    if decider == "solver":
+        actual = loop.importlib.import_module
+        monkeypatch.setattr(loop.importlib, "import_module",
+                            lambda name: plan if name == "oc_allocator_plan" else actual(name))
+    old = {"programs": [{**pr["programs"][0]["current"], "key": "[ap:EXAMPLE]", "state": "running"}]}
+    answer = loop.decide(pr, old)
+    assert answer["decider"] == decider
+    row = answer["programs"][0]
+    assert row["state"] == "paused" and row["lines"] == 0
+    assert not row["seats"] and not row["role_seats"]
+    assert row["wait"]["reason"] == reason
+    assert row["wait"]["account"] == "chatgpt:personal"
+    assert row["wait"]["window"] == "chatgpt:personal/weekly"
+    assert "waits by rank" in row["why"] and "chatgpt:personal" in row["why"]
+    assert loop.change_for(row, pr["programs"][0], pr["now"])["verb"] == "pause"
+
+
+@pytest.mark.parametrize("decider", ["greedy", "solver"])
+def test_overflow_one_line_fits_before_any_pause(fixture, monkeypatch, decider):
+    state = overflow_fixture(fixture)
+    fixture["programs"]["programs"][0]["max_lines"] = 3
+    saved = state["programs"]["[ap:EXAMPLE]"]
+    saved["lines"] = 3
+    saved["seats"]["implementers"][0]["lines"] = 3
+    native = fixture["prices"]["programs"]["[ap:EXAMPLE]"]
+    native["prices"]["gpt-6.1-sol@xhigh|implementers"]["chatgpt:work/weekly"].update(mean=.25, p90=.25)
+    pr, _ = problem(fixture, state)
+    if decider == "solver":
+        actual = loop.importlib.import_module
+        monkeypatch.setattr(loop.importlib, "import_module",
+                            lambda name: plan if name == "oc_allocator_plan" else actual(name))
+    answer = loop.decide(pr, None)
+    row = answer["programs"][0]
+    assert row["state"] == "running" and row["lines"] > 0
+    if decider == "greedy":
+        assert row["lines"] == 1
+    else:
+        # A solver line is a cap, not six hours of mandatory continuous work.
+        actual_hours = answer["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["primary_hours"]
+        assert 0 < actual_hours < 12
+    assert row["logins"]["chatgpt"] == "work" and not row["wait"]
+
+
+def test_overflow_fallback_never_restores_a_closed_historical_login(fixture):
+    state = overflow_fixture(fixture)
+    pr, _ = problem(fixture, state)
+    old = {"programs": [{**pr["programs"][0]["current"], "key": "[ap:EXAMPLE]", "state": "running"}]}
+    fresh = {}
+    answer = loop.decide(pr, old, fresh_logins=fresh)
+    assert answer["decider"] == "greedy"
+    assert answer["programs"][0]["logins"]["chatgpt"] == "work"
+    assert fresh["[ap:EXAMPLE]"]["chatgpt"] == "work"

@@ -1063,10 +1063,10 @@ def standing_allocation(p, current):
 #   id=oc-allocator-loop@FillRoom,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds complete recorded standing work and explicit identity unknowns transactionally; unpaced watches stay scope-local and every applicable p90 wall still counts all work.,
+#   comment=Seeds complete standing work transactionally and names closed-route refusals; unpaced watches stay scope-local and every applicable p90 wall still counts all work.,
 # ]
 class FillRoom:
-    """Reserve complete standing facts and native costs, enforcing applicable scopes."""
+    """Reserve standing facts and native costs; closed routes refuse with their binding window."""
 
     def __init__(self, problem):
         self.problem = problem
@@ -1115,6 +1115,10 @@ class FillRoom:
                                 w["account"] == seat.get("account") and dated(w)), None)
         blocked = p.get("rule", {}).get("watch", []) + p.get("rule", {}).get("hard", [])
         if seat.get("account") in blocked:
+            closure = p.get("rule", {}).get("closed_routes", {}).get(seat["account"])
+            if closure:
+                return False, next((w for w in self.problem["windows"] if
+                                    w["id"] in closure["binding_windows"]), None)
             return False, next((w for w in self.problem["windows"] if w["account"] == seat["account"] and
                                 number(w.get("used")) and number(w.get("limit")) and
                                 w["used"] >= cfg["window_watch"] * w["limit"]), None)
@@ -1498,10 +1502,10 @@ def patience_words(p, language):
 #   id=oc-allocator-loop@allocation_wait,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Projects a decided pause or failed fit into the shared sentence target and admission reason; neither decider changes its chosen wait time here.,
+#   comment=Names failed-fit and closed-login waits for both deciders; closures retain their ranked reason and binding account without pausing a program that found another route.,
 # ]
 def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
-    """Describe an existing rule or failed fit, without choosing work or a deadline."""
+    """Describe a decided wait, including the closed login that exhausted admitted routes."""
     rule = p.get("rule", {})
     if rule.get("pause"):
         reason = rule["pause"]
@@ -1511,7 +1515,16 @@ def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
                 "for": ("Dan to lift its cap" if reason == "cap" else
                         "Dan to resume it" if reason == "halt" else
                         "room to appear on its pool" if reason == "hard_cap" and rule.get("until") is None else
-                        f"{rule['account']} to return to its line" if rule.get("account") else rule["why"])}
+                         f"{rule['account']} to return to its line" if rule.get("account") else rule["why"])}
+    closed = rule.get("closed_routes", {})
+    aid = (first_failure or {}).get("account")
+    aid = aid if aid in closed else next(iter(closed), None) if not first_failure else None
+    if aid:
+        item = closed[aid]
+        return {"reason": item["reason"], "until": item["until"], "account": aid,
+                "window": next(iter(item["binding_windows"]), None),
+                "for": (f"{aid} to return to its line" if item["reason"] == "turn" else
+                        f"room to appear on {aid}")}
     wait = copy.deepcopy(patience_wait) if patience_wait else {
         "until": release_at(first_failure, now),
         "reason": ("window_watch" if first_failure and not dated(first_failure) else
@@ -1537,10 +1550,10 @@ def allocation_wait(p, windows, now, first_failure=None, *, patience_wait=None):
 #   id=oc-allocator-loop@fill_program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Refits admitted work with causal readings and shared wait targets; retained standing casts are completed for accounting while withdrawn seats and patience keep their existing meanings.,
+#   comment=Tries admitted overflow routes and smaller positive line counts before a ranked wait; closed logins cannot return through standing-cast fallback and every window still binds.,
 # ]
 def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fresh_logins=None):
-    """Refit work unchanged and share wait targets, admission reasons and rounded patience."""
+    """Try permitted overflow work before waiting; never restore work on a closed login."""
     room.release(p)
     row, now = row_template(p), problem["now"]
     rule = p.get("rule", {})
@@ -1709,7 +1722,21 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
         row["binding_windows"].append(binding)
     wait = allocation_wait(p, problem["windows"], now, first_failure,
                            patience_wait=patience_wait)
-    if removed:
+    if rule.get("closed_routes") and current_forced:
+        if not _permission_retry:
+            for lines in range(row["lines"] - 1, 0, -1):
+                less = copy.deepcopy(p)
+                less["rule"]["lines"] = lines
+                trial = copy.deepcopy(room)
+                smaller = fill_program(problem, less, trial, extra=extra, _permission_retry=True,
+                                       fresh_logins=fresh_logins)
+                if smaller["state"] == "running" and smaller["lines"]:
+                    room.adopt(trial)
+                    return smaller
+        row.update(state="paused", lines=0, seats={}, role_seats={}, wait=wait,
+                   why=(rule.get("why", "") + "; no permitted seat has room for new work; waits by rank; " +
+                        wait_words(wait)).lstrip("; "))
+    elif removed:
         if not _permission_retry:
             for lines in range(row["lines"] - 1, 0, -1):
                 less = copy.deepcopy(p)
@@ -2959,10 +2986,10 @@ def fallback_render(allocation, state, programs):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses the solver or a fresh rule fill while excluding preview rows from login advice; historical seats never resurrect a blocked cast or replace an Extras restoration.,
+#   comment=Uses solved or fresh-fill routes and pauses exhausted overflow rows only after the decision; previews and historical closed logins never replace fresh account choices.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
-    """Accept solved real login advice; retain usable history only on the fallback path."""
+    """Accept period-zero choices; retain history only when it does not restore a closed route."""
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -2972,6 +2999,18 @@ def decide(problem, last, *, fresh_logins=None):
     else:
         answer = module.solve(problem, time_limit=problem["language"]["defaults"]["solve_seconds"])
     if answer.get("schema") == "seat-allocation/2":
+        for row in answer["programs"]:
+            p = next(p for p in problem["programs"] if p["key"] == row["key"])
+            if (row["state"] == "waiting" and not row.get("lines") and
+                    p.get("rule", {}).get("closed_routes") and p["state"] in {"running", "paused"}):
+                wait = allocation_wait(p, problem["windows"], problem["now"])
+                solved_until = (row.get("wait") or {}).get("until")
+                if number(solved_until):
+                    wait["until"] = solved_until
+                row.update(state="paused", seats={}, role_seats={}, wait=wait,
+                           why=p["rule"]["why"] + "; no permitted seat fits the plan for new work; waits by rank; " +
+                               wait_words(wait))
+                answer["waiting"] = [{"key": r["key"], **r["wait"]} for r in answer["programs"] if r.get("wait")]
         if fresh_logins is not None:
             fresh_logins.update({r["key"]: {pool: label for pool, label in (r.get("logins") or {}).items()
                                            if pool in {"claude", "chatgpt"}}
@@ -2986,6 +3025,7 @@ def decide(problem, last, *, fresh_logins=None):
         if (row["key"] in old and old[row["key"]].get("state") in {"running", "starting"} and
                 bool(old[row["key"]].get("seats") or old[row["key"]].get("role_seats")) and
                 not p["rule"].get("pause") and p["state"] != "queued" and not row.get("extras_restored") and
+                not forced_accounts(p, problem["windows"]) and
                 not capped_assignments(p, p["current"], problem["windows"]) and
                 not forbidden_assignments(p, old[row["key"]]) and not forbidden_assignments(p, p["current"])):
             # Rules still change lines; solver absence does not replace seats.
