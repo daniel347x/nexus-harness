@@ -239,6 +239,36 @@ def test_display18_no_next_change_when_only_unused_room_resets(fixture):
     assert loop.greedy_fill(pr)["next_change"] is None
 
 
+def test_display18_withdrawn_seat_names_the_seat_and_not_patience(fixture):
+    free_preferred(fixture)
+    p = fixture["programs"]["programs"][0]
+    old = p["ladders"]["implementers"]["seats"].pop(0)
+    state = seeded(fixture, running=True)
+    wid = fixture["windows"][1]["id"]
+    state["programs"]["[ap:EXAMPLE]"].update(
+        seats={"implementers": [{**old, "lines": 1}]},
+        credit_hours={wid: -1}, running_accounts=["chatgpt:personal"])
+    pr, _ = problem(fixture, state)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["state"] == "waiting" and row["lines"] == 0 and not row["seats"]
+    assert row["wait"]["reason"] == "seat_not_admitted"
+    assert "sol61-xhigh is not admitted on the implementers ladder at flexible" in row["why"]
+    assert row["wait"]["for"] == "zai:main's weekly room to reset"
+    assert "/weekly" not in row["why"] and "has room" not in row["why"]
+
+
+def test_display18_patience_and_pause_targets_are_sentence_ready(fixture):
+    import oc_allocator_cockpit as cockpit
+    pr, _ = problem(fixture)
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["wait"]["reason"] == "patience"
+    assert "room to reset" in row["wait"]["for"]
+    assert "for chatgpt:personal's weekly room to reset" in cockpit._wait_text(row["wait"])
+    pr["programs"][0]["rule"].update(pause="halt", until=None, why="Dan halted this program")
+    row = loop.fill_program(pr, pr["programs"][0], loop.FillRoom(pr))
+    assert row["wait"]["for"] == "Dan to resume it"
+
+
 def test_selected_entry_without_start_yields_pool_to_next(real_pace_fixture, tmp_path, monkeypatch):
     f = real_pace_fixture
     duplicate_program(f)
@@ -4096,7 +4126,7 @@ def test_never_current_seat_with_no_admitted_room_waits_without_readmission(fixt
     assert row["state"] == "waiting" and row["lines"] == 0
     assert row["seats"] == {} and row["wait"]["reason"] == "hard_cap"
     assert len(calls) == 1 and loop.parse_steer(calls[0][1])["verb"] == "pause"
-    assert "forbid" in row["why"]
+    assert "sol61-xhigh is not admitted on the implementers ladder at flexible" in row["why"]
     assert saved["programs"]["[ap:EXAMPLE]"]["state"] == "paused"
 
 
