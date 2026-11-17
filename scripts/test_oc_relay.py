@@ -235,13 +235,13 @@ def test_unknown_waits_again_until_its_limit_and_does_not_reset_on_exit_two():
     ("W", lambda c: setattr(c, "wait", R.known(R.Check("W", "stop", "crashed"))), "crashed"),
     ("W2", lambda c: setattr(c, "stall", R.known({"stalled": True})), "stalled"),
     ("L1", lambda c: setattr(c, "note", R.known("## PARTIAL\n")), "crashed"),
-    ("L2", lambda c: setattr(c, "note", R.known("## Result\nNo addendum")), "not_built: BACK"),
+    ("L2", lambda c: setattr(c, "note", R.known("## Result\nNo addendum")), "check_failed: addendum"),
     ("C1", lambda c: setattr(c, "prompt", R.known("Changed")), "check_failed: prompt_changed"),
     ("C3", lambda c: setattr(c, "note", R.known(result_note(confidence="medium", departures=["S1: changed"]))),
      "check_failed: binding"),
     ("C3a", lambda c: setattr(c, "note", R.known(result_note(stale=["S1: out of date"]))), "stale_binding"),
-    ("C5", lambda c: c.git.value.update(head=None), "not_built: BACK"),
-    ("C6", lambda c: c.git.value.update(files=["outside/seam.py"]), "not_built: BACK"),
+    ("C5", lambda c: c.git.value.update(head=None), "check_failed: git"),
+    ("C6", lambda c: c.git.value.update(files=["outside/seam.py"]), "check_failed: diff_outside"),
     ("C12", lambda c: setattr(c, "note", R.known(result_note(step_up="P2"))), "not_built: STEP-UP"),
     ("C13", lambda c: setattr(c, "note", R.known(result_note(landing="blocked", pieces_done=[],
         piece_open="P1: decision needed", confidence="low"))), "low_confidence"),
@@ -255,7 +255,7 @@ def test_r1_stopping_rows_in_table_order(row, change, reason):
         ctx.spills = {"P1": 1}
     change(ctx)
     result = R.landing_check(ctx)
-    assert result["action"] == "stop" and result["reason"] == reason
+    assert result["action"] == ("back" if row in ("L2", "C5", "C6") else "stop") and result["reason"] == reason
     # STEP-UP is deferred until C17 has had the last word.
     assert result["checks"][-1]["id"] == ("C17" if row == "C12" else row)
 
@@ -318,7 +318,7 @@ def test_l2_three_claim_fixtures_and_result_title():
         assert result["checks"][-1]["id"] == "L2" and message in result["detail"]
     ctx = landing()
     ctx.title = R.known("⏳ Unit · S1 Leg 1")
-    assert R.landing_check(ctx)["reason"] == "not_built: BACK"
+    assert R.landing_check(ctx)["reason"] == "check_failed: addendum"
     ctx.title = R.known("[name: not editable] [ap:SOCKET] " + TITLE + " #prog-result")
     assert R.landing_check(ctx)["action"] == "continue"
 
@@ -349,7 +349,7 @@ def test_c6_declared_scope_flags_undeclared_backs_and_future_handup_is_not_a_wri
     ctx.note = R.known(result_note(step_up="P2"))
     ctx.plan["pieces"][1]["touches"] = ["outside/seam.py"]
     result = R.landing_check(ctx)
-    assert result["reason"] == "not_built: BACK" and result["checks"][-1]["id"] == "C6"
+    assert result["reason"] == "check_failed: diff_outside" and result["checks"][-1]["id"] == "C6"
     ctx.plan["series"]["allowed_paths"] = ["outside/*.py"]
     assert R.landing_check(ctx)["reason"] == "not_built: STEP-UP"
     ctx.git.value["files"] = ["src/x.py", "scripts/test_new.py"]
@@ -1025,3 +1025,119 @@ def test_r2_p0_acceptance_baseline_is_recorded_on_its_landing(process_fixture, m
     assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
     baseline = R.SeriesStore("[ap:SERIES]").read()["acceptance_baselines"]
     assert baseline["value"]["test_acceptance.py"] == {"sha256": "digest", "commit": "frontier"}
+
+
+class BackRuntime(FakeRuntime):
+    def __init__(self, *, corrected=True, guard=False):
+        super().__init__(landings=[addendum(landing="done", pieces_done=["P1"])])
+        self.corrected, self.guard = corrected, guard
+        self.back_sends, self.back_waits, self.appends = [], [], []
+        self.crash_after_scope = False
+
+    def append(self, handle, text):
+        self.appends.append((handle, text))
+        self.notes[handle] += "\n\n" + text
+
+    def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
+        self.back_sends.append(message)
+        if self.guard:
+            return {"code": 3, "text": "At the context target", "guard_refused": True}
+        on_scope({"backend": "opencode", "after": 7})
+        if self.crash_after_scope:
+            raise OwnerDied()
+        return {"code": 2, "text": "Still running in the BACK scope", "guard_refused": False}
+
+    def wait_back(self, sid, scope):
+        self.back_waits.append((sid, scope))
+        if self.corrected:
+            socket = self.started[0]["socket"]
+            old = R.parse_addendum(self.notes[socket])[1]
+            self.notes[socket] = self.notes[socket].replace(old, fenced({"addendum": addendum(
+                landing="done", pieces_done=["P1", "P2", "P3"])}), 1)
+        return 0, "The BACK's turn landed"
+
+
+class OwnerDied(BaseException):
+    pass
+
+
+def test_r2_back_once_uses_scoped_wait_and_rewrites_the_same_result(process_fixture):
+    runtime = BackRuntime()
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert len(runtime.started) == len(runtime.back_sends) == len(runtime.back_waits) == 1
+    assert runtime.back_waits[0][1] == {"backend": "opencode", "after": 7}
+    assert runtime.back_sends[0].startswith("BACK from the relay\nL2:")
+    assert runtime.back_sends[0].endswith("fix this, rewrite your addendum in place, land again")
+    assert "## Relay · BACK L2" in runtime.notes["[ap:FIRSTL]"]
+    assert state["legs"][0]["back_counts"] == {"L2": 1}
+    assert state["legs"][0]["leg"] == 1 and state["done"] == ["P1", "P2", "P3"]
+
+
+@pytest.mark.parametrize("guard", [False, True])
+def test_r2_back_second_failure_or_resume_guard_stops_with_the_check_reason(process_fixture, guard):
+    runtime = BackRuntime(corrected=False, guard=guard)
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "check_failed: addendum" and len(runtime.back_sends) == 1
+    assert ("context target" if guard else "failed again") in state["outcome"]["detail"]
+
+
+def test_r2_back_owner_death_recovers_the_exported_scope_without_sending_again(process_fixture, monkeypatch):
+    runtime = BackRuntime()
+    runtime.crash_after_scope = True
+    with pytest.raises(OwnerDied):
+        R.start(start_args(), runtime=runtime)
+    store = R.SeriesStore("[ap:SERIES]")
+    state = store.read()
+    assert state["legs"][0]["phase"] == "back" and state["legs"][0]["back"]["scope"]["after"] == 7
+    store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
+    assert R.owner(store, runtime=runtime) == 3
+    assert len(runtime.back_sends) == len(runtime.back_waits) == 1
+    assert len(runtime.appends) == 1
+
+
+@pytest.mark.parametrize("role,row", [("step-down implementer", "IMPL.primary"), ("step-up implementer", "IMPL.step_up")])
+def test_r2_runtime_back_uses_exact_resume_defaults_and_script_identity(monkeypatch, role, row):
+    import oc_seat
+    seen = {}
+    def native(args):
+        seen.update(vars(args))
+        args.resume_scope = {"backend": "opencode", "after": 4}
+        return 2
+    monkeypatch.setattr(oc_seat, "cmd_resume", native)
+    scopes = []
+    leg = {"session": "ses_leg", "socket": "[ap:SOCKET]", "header": header(role=role)}
+    result = R.Runtime().resume_leg(leg, R.back_message("C7", "No test after edit"), scopes.append, lambda *a: None, 20)
+    assert result["code"] == 2 and scopes == [{"backend": "opencode", "after": 4}]
+    assert {key: seen[key] for key in ("sid", "socket", "row", "timeout", "force", "check_only", "extend", "no_wait",
+                                      "window", "land_by", "model", "variant", "sender")} == {
+        "sid": "ses_leg", "socket": "[ap:SOCKET]", "row": row, "timeout": 540, "force": False, "check_only": False,
+        "extend": False, "no_wait": False, "window": None, "land_by": None, "model": None, "variant": None,
+        "sender": ("oc_relay", "script")}
+    import oc_telemetry
+    assert not oc_telemetry.FOLLOWUP_RX.search(seen["message"])
+
+
+def test_r2_wait_back_keeps_the_scope_and_never_accepts_the_old_turn(monkeypatch):
+    import oc_seat
+    seen = []
+    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, maximum, **kw: seen.append(kw) or 0)
+    monkeypatch.setattr(oc_seat, "oc_get", lambda *a, **kw: {})
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([{}, {}], []))
+    assert R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2})[0] == 5
+    assert seen == [{"after": 2, "tail": 0}]
+    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([{}, {}, {}], []))
+    assert R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2})[0] == 0
+
+
+def test_r2_back_stall_is_w2_not_a_context_guard_refusal(process_fixture):
+    runtime = BackRuntime()
+    runtime.resume_leg = lambda *a: {"code": 3, "text": "Native scoped wait is open",
+                                    "guard_refused": False, "stalled": {"stalled": True, "busy": True}}
+    assert R.start(start_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    assert state["outcome"]["reason"] == "stalled"

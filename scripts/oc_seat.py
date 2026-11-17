@@ -4129,12 +4129,13 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume` keeps its row busy pre-pass and context guards and scoped wait; optional in-process message and sender inputs support a scripted BACK while absent inputs preserve today's text and caller stamp exactly; cc keeps its native owner.,
+#   comment=`oc_seat resume` keeps its guards and scoped wait with optional in-process message and sender inputs for BACK; exports resume_scope before sending so a dead relay owner can re-attach without a duplicate send; absent inputs preserve today's text and caller stamp.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner; --extend deliberately adds background in place and reports the native level,
     including an unspecified native default, rather than rereading a cast file. Optional in-process message
     and sender inputs change only the follow-up text and sender identity, never the guards or scoped wait.
+    The output-only resume_scope attribute exposes that wait's exact scope before the send.
     """
     a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
     if oc_backend.is_claude_handle(a.sid):
@@ -4179,6 +4180,7 @@ def cmd_resume(a) -> int:
         before = len(split_session_turns(session, msgs)[0])
     except ValueError as e:
         raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
+    a.resume_scope = {"backend": "opencode", "after": before}
     seal_warning((session.get("metadata") or {}).get("program"))
     if variant != prior:
         set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
@@ -4197,7 +4199,7 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…` retains native context quota pre-pass and admission guards and its acknowledged follow-up wait; optional in-process message and sender inputs support scripted BACK without changing today's absent-input behavior or adding CLI flags.,
+#   comment=`oc_seat resume cc-…` retains native guards and its acknowledged follow-up wait with optional in-process message and sender inputs for BACK; exports the exact eid and prior input in resume_scope before sending without adding CLI flags.,
 # ]
 def cmd_resume_claude(a) -> int:
     """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
@@ -4205,7 +4207,8 @@ def cmd_resume_claude(a) -> int:
     thinking level before the follow-up is sent (oc_claude.switch_choice / plan_switch / apply_switch). --check-only
     prints the context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0).
     A pre-pass (label `pre_pass`, `dispatch --pre-pass`) is resumed only with --extend, to extend its reading on
-    purpose. Optional in-process message and sender inputs affect only the sent text and identity."""
+    purpose. Optional in-process message and sender inputs affect only the sent text and identity;
+    output-only resume_scope exposes the exact eid and prior input before the send."""
     for flag, value in (("--window", a.window), ("--land-by", a.land_by)):
         if value is not None:
             why = "its target is the launch target or its role profile (shown by --check-only); --force sends past it"
@@ -4229,6 +4232,7 @@ def cmd_resume_claude(a) -> int:
                              f"(`{SEAT_HINT} fork --base {eid} --socket \"[ap:JOB]\"`). "
                              "To extend its reading on purpose, pass --extend. Nothing sent.")
         seal_warning(status.get("program") or (status.get("labels") or {}).get("program"))
+        a.resume_scope = {"backend": "claude", "sid": eid, "prior_input_uuid": status.get("last_input_uuid")}
         message, sender = getattr(a, "message", None), getattr(a, "sender", None)
         oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket) if message is None else message,
                             force=a.force,   # prints its own 📨 line

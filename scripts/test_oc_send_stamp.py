@@ -252,3 +252,21 @@ def test_relay_send_stamp_override_does_not_change_defaults_or_seed_identity(mon
                                      sender=("oc_relay", "script"))
     assert calls == ["caller"]
     assert scripted == {**normal, "sender": "oc_relay", "sender_kind": "script"}
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_relay_resume_scope_is_exported_before_send_without_an_extra_input(monkeypatch, backend):
+    args, seen = relay_resume_fixture(monkeypatch, backend)
+    sent = seen["sent"]
+    class ObservedArgs(SimpleNamespace):
+        def __setattr__(self, key, value):
+            if key == "resume_scope":
+                assert sent == []
+                seen["scope_before_send"] = value
+            super().__setattr__(key, value)
+    observed = ObservedArgs(**vars(args))
+    observed.message, observed.sender = "BACK from the relay\nC7: check the test", ("oc_relay", "script")
+    assert oc_seat.cmd_resume(observed) == 2
+    expected = {"backend": "opencode", "after": 2} if backend == "opencode" else {
+        "backend": "claude", "sid": "cc-worker", "prior_input_uuid": None}
+    assert observed.resume_scope == seen["scope_before_send"] == expected

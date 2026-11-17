@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -654,9 +655,45 @@ def row_l1(ctx: Landing) -> Check:
         "L1", "stop", "crashed", "The newest socket marker is not ## Result")
 
 
+BACK_REASONS = {"L2": "check_failed: addendum", "C4": "check_failed: acceptance",
+                "C5": "check_failed: git", "C6": "check_failed: diff_outside",
+                "C7": "check_failed: not_run", "C8": "check_failed: claim", "C9": "check_failed: unnamed_red"}
+
+
 def back(check: str, detail: str) -> Check:
-    # Replaced by R2's resume owner, in one place.
-    return Check(check, "stop", "not_built: BACK", detail)
+    return Check(check, "back", BACK_REASONS[check], detail)
+
+
+def back_message(check: str, trigger: str) -> str:
+    return f"BACK from the relay\n{check}: {trigger}\nfix this, rewrite your addendum in place, land again"
+
+
+class ResumeNamespace(argparse.Namespace):
+    """Persists the existing resume owner's exact scope before its send."""
+    def __init__(self, on_scope, **values):
+        object.__setattr__(self, "_on_scope", on_scope)
+        super().__init__(**values)
+
+    def __setattr__(self, key, value):
+        if key == "resume_scope":
+            self._on_scope(value)
+        super().__setattr__(key, value)
+
+
+class ThreadOutput:
+    """Capture only the native resume thread, not the owner's report output."""
+    def __init__(self, target, original):
+        self.target, self.original = target, original
+        self.thread = threading.get_ident()
+
+    def write(self, text):
+        return (self.target if threading.get_ident() == self.thread else self.original).write(text)
+
+    def flush(self):
+        return (self.target if threading.get_ident() == self.thread else self.original).flush()
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
 
 
 def row_l2(ctx: Landing) -> Check:
@@ -1017,6 +1054,17 @@ class Runtime:
     def capture(self, parent, name, note) -> str:
         return asyncio.run(self._capture(parent, name, note))
 
+    async def _append(self, handle, text):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            reply = await wf.call("node", "append_note", {"node_handle": handle, "text": text, "separator": "\n\n"})
+        value = json.loads(reply) if isinstance(reply, str) else reply
+        if not isinstance(value, dict) or not value.get("success"):
+            raise RuntimeError(f"Append was not acknowledged: {reply}")
+
+    def append(self, handle, text):
+        return asyncio.run(self._append(handle, text))
+
     def validate_agent(self, agent: str) -> None:
         import oc_backend
         import oc_quick
@@ -1065,6 +1113,61 @@ class Runtime:
             return (exc.code if isinstance(exc.code, int) else 1), output.getvalue() + str(exc)
         except Exception as exc:
             return 5, output.getvalue() + f"Seat observation failed: {exc}"
+
+    def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
+        """Call the actual resume owner once; W2 observes its native scoped wait."""
+        import oc_seat
+        import oc_backend
+        args = ResumeNamespace(on_scope, sid=leg["session"], socket=leg["socket"],
+            row="IMPL.step_up" if leg["header"]["role"] == "step-up implementer" else "IMPL.primary",
+            timeout=540, force=False, check_only=False, extend=False, no_wait=False,
+            window=None, land_by=None, model=None, variant=None, message=message, sender=("oc_relay", "script"))
+        done, answer, output = threading.Event(), {}, io.StringIO()
+        def run():
+            try:
+                with contextlib.redirect_stdout(ThreadOutput(output, sys.stdout)), \
+                        contextlib.redirect_stderr(ThreadOutput(output, sys.stderr)):
+                    answer["code"] = oc_seat.cmd_resume(args)
+                answer["guard_refused"] = answer["code"] == 3
+            except (SystemExit, oc_backend.SeatError) as exc:
+                answer.update(code=getattr(exc, "exit_code", 1), guard_refused=True, error=str(exc))
+            except Exception as exc:
+                answer.update(code=5, guard_refused=False, error=f"Resume observation failed: {exc}")
+            finally:
+                done.set()
+        threading.Thread(target=run, daemon=True).start()
+        while not done.wait(5):
+            observed = self.stall(leg["session"], stall_minutes)
+            on_observation(observed)
+            if observed.status == "available" and observed.value["stalled"]:
+                return {"code": 3, "stalled": observed.value, "text": output.getvalue(), "guard_refused": False}
+        answer["text"] = output.getvalue() + answer.get("error", "")
+        return answer
+
+    def wait_back(self, sid, scope) -> tuple[int, str]:
+        """Continue only the existing owner's exported scope, never send again."""
+        import oc_seat
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = (oc_seat.do_wait(sid, 5, after=scope["after"], tail=0) if scope["backend"] == "opencode"
+                        else oc_seat.oc_claude.wait(scope["sid"], max_s=5, tail=0))
+            if code == 0:
+                # A persisted pre-send scope is not proof of a new completed turn.
+                if scope["backend"] == "opencode":
+                    session = oc_seat.oc_get(f"/api/session/{sid}", timeout=20)
+                    turns = oc_seat.split_session_turns(session, oc_seat.oc_messages(sid))[0]
+                    if len(turns) <= scope["after"]:
+                        return 5, "The BACK's scoped turn has not been observed; no resend"
+                else:
+                    current = oc_seat.oc_claude.status(scope["sid"])
+                    if current.get("last_input_uuid") == scope.get("prior_input_uuid"):
+                        return 5, "The BACK's acknowledged input has not been observed; no resend"
+            return code, output.getvalue()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 1), output.getvalue() + str(exc)
+        except Exception as exc:
+            return 5, output.getvalue() + f"Scoped BACK observation failed: {exc}"
 
     def stall(self, sid, minutes) -> Evidence:
         import oc_seat
@@ -1317,6 +1420,53 @@ def save_leg(store: SeriesStore, leg: dict, **fields) -> dict:
     return store.update(edit)
 
 
+# @beacon[
+#   id=oc-relay@send_back,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Appends one BACK instruction and delegates once to the guarded resume owner while persisting its scope.,
+# ]
+def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> int | None:
+    check = result["checks"][-1]["id"]
+    counts = leg.setdefault("back_counts", {})
+    if counts.get(check, 0):
+        return finish(store, runtime, result["reason"], f"{check} failed again: {result['detail']}")
+    counts[check] = 1
+    message = back_message(check, result["detail"])
+    leg["back"] = {"check": check, "reason": result["reason"], "message": message,
+                   "phase": "prepared", "scope": None}
+    leg["phase"] = "back"
+    save_leg(store, leg)
+    return None
+
+
+def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict) -> tuple[dict, int | None]:
+    request = leg["back"]
+    if request["scope"] is not None:
+        code, text = runtime.wait_back(leg["session"], request["scope"])
+        return {"code": code, "text": text, "guard_refused": False}, None
+    section = f"## Relay · BACK {request['check']}\n\n{request['message']}"
+    _, note = runtime.read(leg["socket"])
+    if section not in note:
+        runtime.append(leg["socket"], section)
+    def scope(value):
+        request.update(scope=value, phase="waiting")
+        save_leg(store, leg)
+    def observation(value):
+        if value.status == "unknown":
+            flags = leg.setdefault("observation_flags", [])
+            item = unavailable("W2", value).record()
+            if item not in flags:
+                flags.append(item)
+            save_leg(store, leg)
+    result = runtime.resume_leg(leg, request["message"], scope, observation, options["stall_minutes"])
+    if result.get("stalled") is not None:
+        return result, finish(store, runtime, "stalled", str(result["stalled"]))
+    if result["guard_refused"]:
+        return result, finish(store, runtime, request["reason"], result["text"])
+    return result, None
+
+
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
     state = store.read()
     if state["cancel_requested"]:
@@ -1360,7 +1510,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Owns one leg at a time through oc_seat then processes its landing before selecting another or reporting.,
+#   comment=Owns one leg at a time through oc_seat including one guarded BACK per failed check and scoped recovery before another start.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -1422,7 +1572,13 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 leg["phase"] = "running"
                 save_leg(store, leg)
             if leg["phase"] != "landed":
-                code, text = runtime.wait_leg(leg["session"])
+                if leg["phase"] == "back":
+                    observed, terminal = observe_back(store, runtime, leg, state["options"])
+                    if terminal is not None:
+                        return terminal
+                    code, text = observed["code"], observed["text"]
+                else:
+                    code, text = runtime.wait_leg(leg["session"])
                 mapped = wait_mapping(code, text=text, unknown_since=leg.get("unknown_since"), now=time.time(),
                                       unknown_minutes=state["options"]["unknown_minutes"])
                 if code == 5 and mapped.data:
@@ -1449,6 +1605,8 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 if code != 0:
                     continue
                 leg.update(phase="landed", end=utc_now())
+                if leg.get("back"):
+                    leg["back"]["phase"] = "landed"
                 save_leg(store, leg)
             note, title, prompt = Evidence("unknown"), Evidence("unknown"), Evidence("unknown")
             try:
@@ -1490,7 +1648,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             if ctx.addendum:
                 leg["addendum"], leg["raw_addendum"] = ctx.addendum, ctx.raw_addendum
             l2 = next((c for c in result["checks"] if c["id"] == "L2"), None)
-            if ctx.addendum and l2 and l2["status"] != "stop":
+            if ctx.addendum and l2 and l2["status"] not in ("stop", "back"):
                 done = set(leg["prior_done"]) | set(ctx.addendum["pieces_done"])
                 pending = dict(leg["prior_pending"])
                 for check in result["checks"]:
@@ -1519,6 +1677,10 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                     continue
                 leg["phase"] = "processed"
             save_leg(store, leg, **fields)
+            if result["action"] == "back":
+                if (terminal := send_back(store, runtime, leg, result)) is not None:
+                    return terminal
+                continue
             if result["action"] == "stop":
                 return finish(store, runtime, result["reason"], result["detail"])
     except Exception as exc:
