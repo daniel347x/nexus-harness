@@ -180,3 +180,207 @@ def test_stepup_continues_on_the_same_seat_until_that_piece_is_done():
     value = addendum(landing="continues", pieces_done=[], piece_open="P1: continue")
     selected = R.next_seat(pieces, set(), previous=previous, addendum=value, step_up_available=False)
     assert selected["role"] == "step-up implementer" and selected["pieces"] == ["P1"]
+
+
+TITLE = "⚖️ RESULT · Unit · Leg 1 · continues · @abcdef1 (base abcdef0) · contract [ap:SPEC] · 1/0/0"
+
+
+def landing(value=None, *, pieces=None, **changes):
+    value = value or addendum()
+    prompt = "S1: [binding] Keep the contract\nS2: Ordinary guidance\n"
+    h = header(pieces=[p["id"] for p in pieces] if pieces else ["P1"])
+    h["standing_prompt"]["sha256"] = R.prompt_sha256(prompt)
+    return R.Landing(
+        plan=plan(*(pieces or [piece(), piece("P2"), piece("P3")])), header=h, done=set(),
+        note=R.known("## Result\n" + fenced({"addendum": value})), title=R.known(TITLE), prompt=R.known(prompt),
+        git=R.known({"head": "abcdef1", "tree": "tree", "pushed": True, "empty": False, "files": ["scripts/x.py"]}),
+        wait=R.known(R.Check("W", "pass")), stall=R.known({"stalled": False}),
+        spills={}, pending={}, legs_used=1, leg_cap=4, **changes)
+
+
+@pytest.mark.parametrize("code,status,reason", [
+    (0, "pass", ""), (2, "wait", ""), (4, "stop", "crashed"),
+    (5, "wait", ""), (1, "stop", "crashed"),
+])
+def test_wait_mapping(code, status, reason):
+    check = R.wait_mapping(code, text="Session gone" if code == 1 else "", now=1000)
+    assert (check.status, check.reason) == (status, reason)
+    if code == 1:
+        assert "gone" in check.detail
+
+
+def test_unknown_waits_again_until_its_limit_and_does_not_reset_on_exit_two():
+    first = R.wait_mapping(5, now=1000)
+    assert first.data["unknown_since"] == 1000
+    assert R.wait_mapping(5, now=2799, unknown_since=1000).status == "wait"
+    assert R.wait_mapping(5, now=2800, unknown_since=1000).reason == "crashed"
+
+
+@pytest.mark.parametrize("row,change,reason", [
+    ("W", lambda c: setattr(c, "wait", R.known(R.Check("W", "stop", "crashed"))), "crashed"),
+    ("W2", lambda c: setattr(c, "stall", R.known({"stalled": True})), "stalled"),
+    ("L1", lambda c: setattr(c, "note", R.known("## PARTIAL\n")), "crashed"),
+    ("L2", lambda c: setattr(c, "note", R.known("## Result\nNo addendum")), "not_built: BACK"),
+    ("C1", lambda c: setattr(c, "prompt", R.known("Changed")), "check_failed: prompt_changed"),
+    ("C3", lambda c: setattr(c, "note", R.known(result_note(confidence="medium", departures=["S1: changed"]))),
+     "check_failed: binding"),
+    ("C3a", lambda c: setattr(c, "note", R.known(result_note(stale=["S1: out of date"]))), "stale_binding"),
+    ("C5", lambda c: c.git.value.update(head=None), "not_built: BACK"),
+    ("C6", lambda c: c.git.value.update(files=["outside/seam.py"]), "not_built: BACK"),
+    ("C12", lambda c: setattr(c, "note", R.known(result_note(step_up="P2"))), "not_built: STEP-UP"),
+    ("C13", lambda c: setattr(c, "note", R.known(result_note(landing="blocked", pieces_done=[],
+        piece_open="P1: decision needed", confidence="low"))), "low_confidence"),
+    ("C16", lambda c: setattr(c, "note", R.known(result_note(landing="continues", pieces_done=[],
+        piece_open="P1: halfway"))), "spill_limit"),
+    ("C17", lambda c: setattr(c, "legs_used", 4), "not_built: prescreen and audit pair"),
+])
+def test_r1_stopping_rows_in_table_order(row, change, reason):
+    ctx = landing()
+    if row == "C16":
+        ctx.spills = {"P1": 1}
+    change(ctx)
+    result = R.landing_check(ctx)
+    assert result["action"] == "stop" and result["reason"] == reason
+    # STEP-UP is deferred until C17 has had the last word.
+    assert result["checks"][-1]["id"] == ("C17" if row == "C12" else row)
+
+
+def test_r2_rows_are_explicit_named_slots_never_silent_passes():
+    result = R.landing_check(landing())
+    assert result["action"] == "continue"
+    assert [c["id"] for c in result["checks"]] == [
+        "W", "W2", "L1", "L2", "F", "C1", "C2", "C3", "C3a", "C4", "C5", "C6",
+        "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17"]
+    assert {c["id"] for c in result["checks"] if c["status"] == "not_built"} == {
+        "F", "C2", "C4", "C7", "C8", "C9", "C10", "C11"}
+
+
+def test_na_and_unknown_never_pass_and_only_unknown_flags():
+    ctx = landing()
+    ctx.git = R.Evidence("n/a", detail="No git input by construction")
+    result = R.landing_check(ctx)
+    assert not result["flags"]
+    assert all(c["status"] == "n/a" for c in result["checks"] if c["id"] in ("C5", "C6"))
+    ctx.git = R.Evidence("unknown", detail="Git read failed")
+    result = R.landing_check(ctx)
+    assert {c["id"] for c in result["flags"]} == {"C5", "C6"}
+    assert result["action"] == "continue"
+
+
+def test_flags_accumulate_first_stop_ends_and_cap_wins_over_stepup():
+    ctx = landing(addendum(confidence="low", departures=["S2: used a different helper"],
+                          step_up="P2", pieces_done=["P1"]))
+    ctx.legs_used = 4
+    result = R.landing_check(ctx)
+    assert result["reason"] == "not_built: prescreen and audit pair"
+    assert [c["id"] for c in result["flags"]] == ["C14", "C15"]
+    assert result["step_up"]["piece"] == "P2"
+    ctx.prompt = R.known("Changed standing prompt")
+    result = R.landing_check(ctx)
+    assert result["reason"] == "check_failed: prompt_changed" and result["checks"][-1]["id"] == "C1"
+
+
+def test_l2_three_claim_fixtures_and_result_title():
+    fixtures = [
+        (addendum(landing="done"), "land next"),
+        (addendum(pieces_done=["P2"]), "header"),
+        (addendum(step_up="P99"), "planned"),
+    ]
+    for value, message in fixtures:
+        ctx = landing(value)
+        result = R.landing_check(ctx)
+        assert result["checks"][-1]["id"] == "L2" and message in result["detail"]
+    ctx = landing()
+    ctx.title = R.known("⏳ Unit · S1 Leg 1")
+    assert R.landing_check(ctx)["reason"] == "not_built: BACK"
+    ctx.title = R.known("[name: not editable] [ap:SOCKET] " + TITLE + " #prog-result")
+    assert R.landing_check(ctx)["action"] == "continue"
+
+
+def test_c3a_nonbinding_stale_does_not_fire():
+    result = R.landing_check(landing(addendum(stale=["S2: old guidance"])))
+    assert result["action"] == "continue"
+    assert next(c for c in result["checks"] if c["id"] == "C3a")["status"] == "pass"
+
+
+@pytest.mark.parametrize("head,pushed,empty", [(None, True, False), ("head", False, False), ("head", True, True)])
+def test_c5_exact_git_triggers(head, pushed, empty):
+    ctx = landing()
+    ctx.git.value.update(head=head, pushed=pushed, empty=empty)
+    assert R.landing_check(ctx)["checks"][-1]["id"] == "C5"
+    ctx.plan["series"]["push"] = "none"
+    ctx.git.value.update(head="head", pushed=False, empty=True)
+    ctx.note = R.known(result_note(landing="blocked", pieces_done=[], piece_open="P1: stopped"))
+    assert R.landing_check(ctx)["checks"][-1]["id"] == "C13"  # blocked, not git
+
+
+def test_c6_declared_scope_flags_undeclared_backs_and_future_handup_is_not_a_write_grant():
+    value = addendum(confidence="medium", departures=["outside/seam.py: declared deviation"])
+    ctx = landing(value)
+    ctx.git.value["files"] = ["outside/seam.py"]
+    result = R.landing_check(ctx)
+    assert [c["id"] for c in result["flags"]] == ["C6", "C15"]
+    ctx.note = R.known(result_note(step_up="P2"))
+    ctx.plan["pieces"][1]["touches"] = ["outside/seam.py"]
+    result = R.landing_check(ctx)
+    assert result["reason"] == "not_built: BACK" and result["checks"][-1]["id"] == "C6"
+    ctx.plan["series"]["allowed_paths"] = ["outside/*.py"]
+    assert R.landing_check(ctx)["reason"] == "not_built: STEP-UP"
+    ctx.git.value["files"] = ["src/x.py", "scripts/test_new.py"]
+    assert R.row_c6(ctx).status == "pass"
+
+
+def test_c12_pending_handup_and_c13_blocked_pending_decision():
+    pieces = [piece(), piece("P2"), piece("P3", after=["P2"])]
+    ctx = landing(addendum(step_up="P3"), pieces=pieces)
+    result = R.landing_check(ctx)
+    pending = next(c for c in result["checks"] if c["id"] == "C12")
+    assert pending["status"] == "pending" and pending["data"]["piece"] == "P3"
+    assert result["action"] == "continue"
+    ctx.note = R.known(result_note(landing="blocked", pieces_done=[], piece_open="P1: stopped",
+                                 step_up="P3", confidence="low"))
+    assert R.landing_check(ctx)["reason"] == "low_confidence"
+
+
+def test_c14_finished_handup_is_only_a_flag_and_c13_flag_is_a_decision():
+    ctx = landing(addendum(step_up="P1"))
+    result = R.landing_check(ctx)
+    assert result["action"] == "continue" and [c["id"] for c in result["flags"]] == ["C14"]
+    ctx.note = R.known(result_note(flag="question", flag_detail="Which interface should this use?"))
+    assert R.landing_check(ctx)["reason"] == "blocked"
+
+
+def test_both_spill_limits_and_exact_one_third_boundary():
+    pieces = [piece(f"P{i}") for i in range(1, 7)]
+    ctx = landing(addendum(landing="continues", pieces_done=[], piece_open="P1: half"), pieces=pieces)
+    assert R.landing_check(ctx)["action"] == "continue"
+    ctx.spills = {"P2": 1}
+    assert R.landing_check(ctx)["action"] == "continue"  # exactly one third
+    ctx.spills["P3"] = 1
+    assert R.landing_check(ctx)["reason"] == "spill_limit"
+    ctx.spills = {"P1": 1}
+    assert R.landing_check(ctx)["reason"] == "spill_limit"  # same piece twice
+
+
+def test_git_facts_reads_committed_delta_and_push_state(tmp_path):
+    import subprocess
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True).stdout.strip()
+    git("init")
+    git("config", "user.name", "Relay test")
+    git("config", "user.email", "relay@example.invalid")
+    empty = R.git_facts(tmp_path, None)
+    assert empty.status == "available" and empty.value["head"] is None
+    (tmp_path / "one.py").write_text("base\n")
+    git("add", ".")
+    git("commit", "-m", "Base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / "one.py").write_text("head\n")
+    git("commit", "-am", "Head")
+    facts = R.git_facts(tmp_path, base)
+    assert facts.status == "available"
+    assert facts.value["files"] == ["one.py"] and facts.value["base"] == base
+    assert facts.value["pushed"] is False and facts.value["tree"] == git("rev-parse", "HEAD^{tree}")
+    git("update-ref", "refs/remotes/origin/test", "HEAD")
+    assert R.git_facts(tmp_path, base).value["pushed"] is True
+    assert R.git_facts(tmp_path / "missing", base).status == "unknown"
