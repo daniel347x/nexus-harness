@@ -596,6 +596,8 @@
           win().querySelector('.opc-note-write-full')?.textContent==='✍️ Full');
         const p0=calls.writes.length,r1=calls.renders.length;
         box().value='my own words';box().dispatchEvent(new Event('input',{bubbles:true}));
+        const beganDraft=JSON.parse(localStorage.getItem('opc_note_draft_v1:'+VKEY)||'null');
+        const began=beganDraft&&typeof beganDraft.base==='string'?beganDraft.base:(fx.saved.entries[VKEY]?.note||'');
         win().querySelector('.opc-note-write-full').click();
         const fullCall=await reach(p0+1),fullBody=fullCall?.body||{};
         check('phone saved view: ✍️ Full posts the full View request, the note’s text as Dan’s existing text, and the same trail renders',
@@ -612,15 +614,18 @@
         const writeItem=win().querySelector('.opc-note-ras-write-full');
         check('the saved view’s RA&S menu lists ✍️ Full, then Save',!!writeItem);
         writeItem.click();
+        const heldAtClose=JSON.parse(localStorage.getItem('opc_note_draft_v1:'+VKEY)||'null');
         check('✍️ Full, then Save closes the saved view’s window at once and marks its card pending '+JSON.stringify({status:NE.status(VKEY),pending:NE.pending()}),
           !document.querySelector('.opc-note-editor')&&NE.status(VKEY)==='pending'&&JSON.stringify(NE.pending())===JSON.stringify([VKEY])&&
-          JSON.parse(localStorage.getItem('opc_note_draft_v1:'+VKEY)||'null')?.text==='my own words');
+          heldAtClose?.text==='my own words'&&heldAtClose.base===began&&typeof heldAtClose.editId==='number');
         const rasCall=await reach(w0+1);answered(rasCall,M+'\nSaved block one.\n'+M+'\nSaved block two.');
         await until(()=>fx.saved.entries[VKEY]?.note==='Saved block one.\n\n---\n\nSaved block two.','the saved view’s note written');
         off();
         const posted=fx.saved.log.filter(r=>r.method==='POST').at(-1)?.body?.set?.[VKEY];
-        check('…and every block is saved as the saved view’s own note, joined by --- lines, through the view-saved kind '+(seen.join('|')||'no status'),
-          seen.join('|')==='pending|done'&&JSON.stringify(posted)==='{"text":"Saved block one.\\n\\n---\\n\\nSaved block two."}'&&!localStorage.getItem('opc_note_draft_v1:'+VKEY));
+        const wrote='Saved block one.\n\n---\n\nSaved block two.';
+        check('…and every block is saved as the saved view’s own note, joined by --- lines, with the captured base and an operation id, through the view-saved kind '+(seen.join('|')||'no status'),
+          seen.join('|')==='pending|done'&&posted?.text===wrote&&posted.base===began&&typeof posted.operationId==='string'&&posted.operationId.length>0&&
+          !('note' in posted)&&!posted.entries&&!posted.whole&&!posted.saved&&!posted.noted&&!localStorage.getItem('opc_note_draft_v1:'+VKEY));
         // Refine on a View note reads nothing: no render request, today's no-context NOTE MODE request.
         const realCore=globalThis.opcRefineCore,held=[];
         localStorage.setItem('refine_anthropic_api_key','sk-test');
