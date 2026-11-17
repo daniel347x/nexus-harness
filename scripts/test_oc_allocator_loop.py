@@ -2639,6 +2639,58 @@ def test_withdrawn_role_exception_restores_parent_at_next_boundary(occupancy_fix
     assert steers[0]["after"]["role_seats"] == {}
 
 
+@pytest.mark.parametrize("reset,days", [("2026-12-01", 30), ("2027-02-01", 31),
+                                        ("2027-03-01", 28), ("2028-03-01", 29)])
+def test_kimi_month_width_enables_measured_turn_relay(occupancy_fixture, reset, days):
+    f = occupancy_fixture
+    w = f["windows"][-1]
+    w.update(seconds=None, period="monthly", resets_at=loop.epoch(reset + "T00:00:00Z"))
+    f["now"] = w["resets_at"] - 10 * 86400
+    width = days * 86400
+    elapsed = width - 10 * 86400
+    hourly = .95 * w["limit"] / (days * 24)
+    w["used"] = .95 * w["limit"] * elapsed / width + 4 * hourly
+    state = seeded(f, running=True)
+    p = f["programs"]["programs"][0]
+    p["ladders"] = {"implementers": {**p["ladders"]["implementers"],
+                                      "seats": p["ladders"]["support"]["seats"]}}
+    second = duplicate_program(f)
+    state["programs"][second["key"]] = copy.deepcopy(state["programs"][p["key"]])
+    state["programs"][second["key"]]["running_accounts"] = ["kimi:main"]
+    state["programs"][p["key"]]["running_accounts"] = ["kimi:main"]
+    state["pools"]["kimi:main"]["ahead_hours_last"] = 3.5
+    pr, _ = problem(f, state)
+    month = next(item for item in pr["windows"] if item["id"] == w["id"])
+    assert month["seconds"] == width
+    assert loop.window_ahead(month, f["now"], .95) == pytest.approx(4)
+    assert pr["programs"][1]["rule"]["pause"] == "turn"
+    assert pr["programs"][1]["rule"]["until"] == pytest.approx(f["now"] + 4 * 3600)
+    assert not pr["programs"][0]["rule"].get("pause")
+    # The relay is measured and worsening, never a forecast or a flat overrun.
+    for basis, previous in [("stale", 3.5), ("measured", 4.01)]:
+        control = copy.deepcopy(f)
+        control["windows"][-1]["basis"] = basis
+        old = copy.deepcopy(state)
+        old["pools"]["kimi:main"]["ahead_hours_last"] = previous
+        checked, _ = problem(control, old)
+        assert not any(p["rule"].get("pause") == "turn" for p in checked["programs"])
+
+
+def test_missing_period_width_uses_observed_previous_reset(occupancy_fixture):
+    f = occupancy_fixture
+    w = f["windows"][-1]
+    w.update(seconds=None, kind="period", period="period", resets_at=f["now"] + 10 * 86400)
+    state = seeded(f, running=True)
+    previous = w["resets_at"] - 31 * 86400
+    state["programs"]["[ap:EXAMPLE]"]["credit_resets"] = {w["id"]: previous}
+    pr, _ = problem(f, state)
+    assert next(item for item in pr["windows"] if item["id"] == w["id"])["seconds"] == 31 * 86400
+    # A future reset is not evidence of a previous boundary.
+    state["programs"]["[ap:EXAMPLE]"]["credit_resets"][w["id"]] = w["resets_at"]
+    pr, _ = problem(f, state)
+    assert next(item for item in pr["windows"] if item["id"] == w["id"])["seconds"] is None
+
+
 def test_family_rule_and_seat_caps(fixture):
     free_preferred(fixture)
     program = fixture["programs"]["programs"][0]

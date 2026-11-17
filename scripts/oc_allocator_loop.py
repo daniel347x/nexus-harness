@@ -7,6 +7,7 @@ LANGUAGE belongs to the compiler; fixtures may supply its compiled copy.
 from __future__ import annotations
 
 import argparse
+import calendar
 import copy
 import fcntl
 import hashlib
@@ -148,6 +149,32 @@ def period_start(window, now, previous_reset=None):
     return max(starts, default=None)
 
 
+def window_seconds(window, state, now):
+    """Keep reported widths, else derive a dated period from known boundaries."""
+    width = window.get("seconds")
+    if number(width) and width > 0:
+        return width
+    if not dated(window):
+        return width
+    reset = window["resets_at"]
+    previous = [saved.get(field, {}).get(window["id"])
+                for saved in state.get("programs", {}).values()
+                for field in ("credit_resets", "credit_period_starts")]
+    previous = [at for at in previous if number(at) and at <= now and at < reset]
+    if previous:
+        return reset - max(previous)
+    period = window.get("period") or window.get("kind")
+    if period in {"daily", "weekly"}:
+        return {"daily": 86400, "weekly": 7 * 86400}[period]
+    if period == "monthly":
+        end = datetime.fromtimestamp(reset, timezone.utc)
+        year, month = (end.year, end.month - 1) if end.month > 1 else (end.year - 1, 12)
+        start = end.replace(year=year, month=month,
+                            day=min(end.day, calendar.monthrange(year, month)[1]))
+        return reset - start.timestamp()
+    return width
+
+
 def reserve(window, now):
     return float(window.get("reserve_per_day") or 0) * max(
         0, (window.get("resets_at") or now) - now) / 86400
@@ -183,7 +210,7 @@ def paced_room(window, end, now, aim):
 #   id=oc-allocator-loop@build_problem,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Adapts windows and joins native prices permissions and commitments; priced credit spend stays in its dated allowance while cap debits retain every selected call.,
+#   comment=Adapts dated widths from reported periods or known resets and joins native prices permissions and commitments; credit spend stays allowance-local and cap debits retain attributed calls.,
 # ]
 def build_problem(windows, programs, prices, state, now):
     """The cross-gate join of §6.6; inputs are never mutated.
@@ -194,6 +221,8 @@ def build_problem(windows, programs, prices, state, now):
     ratio; target-native rates are not converted again. Unknown conversions
     leave child point prices unmeasured, not copied from the parent allowance.
     Landing ranges come unchanged from line A's attach_pace reader.
+    Missing dated widths use known resets or the reported calendar period, not
+    a guessed fixed thirty-day month.
     Timestamped credit spend is allowance-local; cap debits retain all selected
     calls without changing the existing whole-program cap semantics.
     """
@@ -217,6 +246,7 @@ def build_problem(windows, programs, prices, state, now):
             w["scope"] = "model"
         if w.get("unit") == "percent":
             w["unit"] = "points"
+        w["seconds"] = window_seconds(w, state, now)
         wallets = programs.get("pools", {}).get("wallets")
         if w.get("enabled") is False or (w.get("kind") == "wallet" and
                                          not (wallets is True or wallets == "on")):
