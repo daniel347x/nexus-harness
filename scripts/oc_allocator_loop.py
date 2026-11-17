@@ -2819,10 +2819,10 @@ def fallback_render(allocation, state, programs):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Uses the solver or a fresh greedy fill with historical seats only where still usable; capped model substitutions and Extras restorations never resurrect an old blocked cast.,
+#   comment=Uses the solver or a fresh rule fill while excluding preview rows from login advice; historical seats never resurrect a blocked cast or replace an Extras restoration.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
-    """Retain history except for current Extras or forced scoped substitutions."""
+    """Accept solved real login advice; retain usable history only on the fallback path."""
     try:
         module = importlib.import_module("oc_allocator_plan")
     except ModuleNotFoundError as exc:
@@ -2835,7 +2835,7 @@ def decide(problem, last, *, fresh_logins=None):
         if fresh_logins is not None:
             fresh_logins.update({r["key"]: {pool: label for pool, label in (r.get("logins") or {}).items()
                                            if pool in {"claude", "chatgpt"}}
-                                 for r in answer["programs"] if r.get("lines", 0) > 0 and
+                                  for r in answer["programs"] if not r.get("preview_only") and r.get("lines", 0) > 0 and
                                  r["state"] in {"running", "starting"}})
         return answer
     allocation = greedy_fill(problem, fresh_logins=fresh_logins)

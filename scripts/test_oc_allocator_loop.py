@@ -1836,6 +1836,22 @@ def test_restored_extras_credit_belongs_only_to_the_granted_account(fixture, tmp
     assert record["actions"] == []  # Keeping the cast sends no steer.
 
 
+@pytest.mark.parametrize("row_state", ["running", "starting"])
+def test_integration4_preview_solver_row_never_advises_a_login(fixture, monkeypatch, row_state):
+    pr, _ = problem(fixture)
+    actual = {**loop.row_template(pr["programs"][0]), "state": row_state, "lines": 1,
+              "logins": {"chatgpt": "personal"}}
+    preview = {**copy.deepcopy(actual), "key": "[ap:PREVIEW]", "preview_only": True,
+               "logins": {"chatgpt": "work", "claude": "third"}}
+    answer = {"schema": "seat-allocation/2", "decider": "solver", "programs": [preview, actual]}
+    original = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", lambda name: types.SimpleNamespace(
+        solve=lambda *a, **kw: answer) if name == "oc_allocator_plan" else original(name))
+    fresh = {}
+    assert loop.decide(pr, None, fresh_logins=fresh) is answer
+    assert fresh == {actual["key"]: {"chatgpt": "personal"}}
+
+
 @pytest.mark.parametrize("change", [
     {"verb": "run", "lines": 3},
     {"verb": "run", "lines": 2, "held_by_dan": True},
