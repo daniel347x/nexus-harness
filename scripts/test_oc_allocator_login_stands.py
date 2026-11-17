@@ -107,6 +107,25 @@ def test_stand_skips_second_solve_without_different_fresh_work(fixture, monkeypa
     assert "claude:third" in pr["programs"][0]["rule"]["hard"]
 
 
+def test_stand_checks_native_account_cells_beyond_the_summary_login(fixture, monkeypatch):
+    pr, _ = stand_problem(fixture)
+    calls = []
+    def solve(candidate, **kwargs):
+        held = "claude:third" in candidate["programs"][0]["rule"]["hard"]
+        calls.append(held)
+        answer = solved(candidate, "personal")
+        cells = answer["solver"]["forecasts"]["[ap:EXAMPLE]"][0]["seat_hours"]["implementers"]
+        if not held:
+            cells["seat|claude:third"] = 1
+        return answer
+    install_solver(monkeypatch, solve)
+    answer = loop.decide(pr, None)
+    assert calls == [False, True]
+    assert answer["programs"][0]["logins"]["claude"] == "personal"
+    assert pr["login_stability"]["claude"]["comparison"]["held_evaluated"]
+    assert not pr["login_stability"]["claude"]["forced"]
+
+
 def test_stand_passes_share_one_deadline(fixture, monkeypatch):
     pr, _ = stand_problem(fixture)
     pr["language"]["defaults"]["solve_seconds"] = 600

@@ -3606,7 +3606,7 @@ def _login_stand_losses(problem, held, unheld):
 #   id=oc-allocator-loop@decide,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compares Claude held and unheld period-zero placements only when fresh work would leave the stand; the held pass gets only the deadline remainder and actual waits or lost lines alone force a move.,
+#   comment=Compares Claude held and unheld period-zero placements when fresh work uses another route including mixed native account cells; only the remaining deadline and actual waits or lost lines govern a forced move.,
 # ]
 def decide(problem, last, *, fresh_logins=None):
     """Resolve the Claude stand through the actual solver/fill, under one budget.
@@ -3617,6 +3617,8 @@ def decide(problem, last, *, fresh_logins=None):
     passes use the same horizon and share the configured solve deadline.
     A native failure uses the existing fill and history rules, not another
     full-line probe. ChatGPT's selection and stand policy are unchanged here.
+    Native account cells, not just a row's summary login, determine whether
+    the held input would remove any chosen work.
     """
     deadline = time.perf_counter() + problem["language"]["defaults"]["solve_seconds"]
     unheld_fresh = {}
@@ -3634,6 +3636,14 @@ def decide(problem, last, *, fresh_logins=None):
         p["rule"]["hard"] = sorted(set(p["rule"].get("hard", [])) | set(accounts))
     work, _choices = planned_login_work(problem, unheld, unheld_fresh)
     different = any(label != stand["selected"] for label in work["claude"])
+    if not different:
+        forecasts = unheld.get("solver", {}).get("forecasts", {})
+        different = any(
+            hours > 0 and route.rsplit("|", 1)[-1] in accounts
+            for row in unheld["programs"] if unheld_fresh.get(row["key"], {}).get("claude") and
+            not row.get("preview_only") and row["state"] in {"running", "starting"} and row.get("lines", 0) > 0
+            for first in forecasts.get(row["key"], [])[:1]
+            for cells in first.get("seat_hours", {}).values() for route, hours in cells.items())
     held_fresh = {}
     if different:
         held = _decide_once(held_problem, last, fresh_logins=held_fresh,
