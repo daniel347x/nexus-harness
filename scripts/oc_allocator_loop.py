@@ -3380,11 +3380,74 @@ def remember_manager_notice(state, action):
                ("id", "at", "sequence", "recommendations", "receipt", "result")}}
 
 
+def _manager_decision_line(notice):
+    """Keep the move and any approved command; leave explanations in the record."""
+    text = notice["text"]
+    if notice["kind"] == "login_notice":
+        decision = text.partition("; why: ")[0]
+        for marker, label in (
+                ("; the Manager is approved to carry it out on Dan's behalf: ", "; approved: "),
+                ("; the Manager may run: ", "; the Manager may run: ")):
+            if marker in text:
+                return decision + label + text.rpartition(marker)[2]
+        return decision.rstrip(".") + "."
+    if notice["kind"] == "overhead_notice":
+        return text.replace(" with line-independent spend; no implementer line is cut for it", "", 1)
+    return text
+
+
+# @beacon[
+#   id=oc-allocator-loop@manager_notice_text,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Composes the existing Manager batch unchanged when it fits the steer owner's cap; otherwise keeps whole decision lines and approved commands before the full-look path with an exact count of any overflow.,
+# ]
+def manager_notice_text(record, path, groups):
+    """Budget the actual pre-label steer text, not its later sender wrapper.
+
+    Full recommendation objects remain in the journal and look. Only an
+    overlong batch uses decision-first wording and the record pointer; if
+    even the decision list overflows, keep its whole prefix and count the
+    remaining lines rather than cutting one or sending a second message.
+    """
+    from oc_allocator_cockpit import _local_times
+    from oc_steer import MANAGER_CAP
+
+    header = f"Seat allocator · {record['allocation']['mode'].replace('_', ' ')} · recommendations changed"
+    lines = [header]
+    for heading, keys, entries in groups:
+        if keys:
+            lines.append(heading + ":")
+            lines.extend("- " + entries[key]["text"] for key in keys)
+    text = _local_times("\n".join(lines))
+    if len(text) <= MANAGER_CAP:
+        return text
+
+    decisions = [(heading, _local_times(_manager_decision_line(entries[key])))
+                 for heading, keys, entries in groups for key in keys]
+    kept = len(decisions)
+    while True:
+        lines = [header]
+        previous_heading = None
+        for heading, decision in decisions[:kept]:
+            if heading != previous_heading:
+                lines.append(heading + ":")
+                previous_heading = heading
+            lines.append("- " + decision)
+        if kept < len(decisions):
+            lines.append(f"{len(decisions) - kept} more decision lines in the full look record.")
+        lines.append(f"Full look record: {path}")
+        text = "\n".join(lines)
+        if len(text) <= MANAGER_CAP or kept == 0:
+            return text
+        kept -= 1
+
+
 # @beacon[
 #   id=oc-allocator-loop@flush_manager_notices,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reports new Conductor overruns after two looks or a five-percent bucket margin but clears them only after two hours of observed recovery; other kinds keep two looks and one unchanged attempted set is never resent.,
+#   comment=Reports new Conductor overruns after two looks or a five-percent bucket margin and clears them after two hours of observed recovery; other kinds keep two looks and the single length-budgeted batch is never resent unchanged.,
 # ]
 def flush_manager_notices(record, path, state, history=(), *, crash=None):
     """Hold Conductor recovery for two hours before the once-only batch sender.
@@ -3394,7 +3457,6 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
     their clearance must remain observed for two hours. A returning overrun
     cancels that recovery candidate without changing allocation or spend.
     """
-    from oc_allocator_cockpit import _local_times
     for action in history:
         if action["kind"] == "manager_notice":
             remember_manager_notice(state, action)
@@ -3446,14 +3508,9 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
     cleared = sorted(previous.keys() - current.keys())
     attempted = last
     if new or changed or cleared:
-        lines = [f"Seat allocator · {record['allocation']['mode'].replace('_', ' ')} · recommendations changed"]
-        for heading, keys, entries in (("New", new, current), ("Changed", changed, current),
-                                       ("Cleared", cleared, previous)):
-            if keys:
-                lines.append(heading + ":")
-                lines.extend("- " + entries[key]["text"] for key in keys)
         sequence = (last.get("sequence") or 0) + 1
-        text = _local_times("\n".join(lines))
+        text = manager_notice_text(record, path, (
+            ("New", new, current), ("Changed", changed, current), ("Cleared", cleared, previous)))
         action = {
             "id": digest({"recommendations": {key: value["signature"] for key, value in current.items()},
                           "previous": last.get("id"), "sequence": sequence}),

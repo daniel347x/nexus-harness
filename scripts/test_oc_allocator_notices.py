@@ -1,9 +1,12 @@
 """Manager hysteresis observes looks, not delivery retries or allocation changes."""
 import copy
+import re
 
 import pytest
 
 import oc_allocator_loop as loop
+from oc_allocator_cockpit import _local_times
+from oc_steer import MANAGER_CAP
 
 
 @pytest.fixture
@@ -179,3 +182,134 @@ def test_row46_saved_live_hover_sends_at_most_one_new_and_one_clear(notices):
     assert [action["changes"] for action in sent] == [
         {"new": ["over"], "changed": [], "cleared": []},
         {"new": [], "changed": [], "cleared": ["over"]}]
+
+
+ROW58_LOGINS = [
+    {
+        "pool": "chatgpt", "selected": "personal", "target": "work",
+        "why": (
+            "personal has no pool room to its 95% line in chatgpt:personal/weekly after p90 "
+            "standing, in-flight and new work; work has the earliest reset with room for the "
+            "coming period's fleet work and resets at Tue 24 Nov 13:17 EST, and a switch moves "
+            "every running GPT session; ChatGPT moves from personal to work: personal has no "
+            "pool room to its 95% line in chatgpt:personal/weekly after p90 standing, in-flight "
+            "and new work; work has the earliest reset with room for the fleet, and a switch "
+            "moves every running GPT session; the first acting look is a period edge"),
+    },
+    {
+        "pool": "claude", "selected": "personal", "target": "third",
+        "why": (
+            "the solver period-0 plan selects claude:third for 4.79383e-05 new seat-hours; it "
+            "carries the most new Claude work, ties by earliest reset; third resets at Sun 22 "
+            "Nov 02:00 EST; personal resets at Sun 22 Nov 16:00 EST; personal reached its hard "
+            "cap on claude:personal/weekly after in-flight work, commitments and reserve; "
+            "reference pool reading: third has pool room (the plan, not this reading, selects "
+            "the login); Holding claude:personal: conversation view would wait (0 instead of "
+            "2 lines); the login stand yields; personal reached its hard cap on "
+            "claude:personal/weekly after in-flight work, commitments and reserve"),
+    },
+]
+
+
+@pytest.fixture
+def row58(notices, tmp_path):
+    """Reconstruct the two login items in the saved 18:15:40Z, 1,730-character batch."""
+    _, sent = notices
+    record = {"look": 1794939340.2121403, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    path = tmp_path / "2026-11-17T18-15-40.212140Z.json"
+    for number, fields in enumerate(ROW58_LOGINS):
+        loop.login_notice(record, path, {
+            **fields, "id": f"row58-{number}", "at": record["look"],
+            "decision_kind": "recommendation", "mode": "dry_run"}, set())
+    original = _local_times("Seat allocator · dry run · recommendations changed\nNew:\n" +
+                            "\n".join("- " + record["manager_recommendations"][key]["text"]
+                                      for key in sorted(record["manager_recommendations"])))
+    assert len(original) == 1730
+    state = loop.initial_state()
+    state["manager_notice_candidates"] = {
+        "schema": "allocator-manager-candidates/1", "look": record["look"] - 900,
+        "items": {key: {"signature": copy.deepcopy(item["signature"]), "count": 1}
+                  for key, item in record["manager_recommendations"].items()}}
+    return record, path, state, sent
+
+
+def test_row58_saved_1730_character_batch_keeps_both_decisions_and_record_pointer(row58):
+    record, path, state, sent = row58
+    before = copy.deepcopy(record["allocation"])
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1 and len(sent[0]["text"]) <= MANAGER_CAP
+    text = sent[0]["text"]
+    assert "New:" in text and str(path) in text
+    assert "Would switch ChatGPT personal → work" in text
+    assert "Would switch new Claude work personal → third" in text
+    assert "bash scripts/oc.sh chatgpt_accounts use work --json --timeout 10 --probe-timeout 60" in text
+    assert "bash scripts/oc.sh claude_accounts use third --json" in text
+    assert record["allocation"] == before
+    assert sent[0]["recommendations"] == state["last_manager_notice"]["recommendations"]
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1
+
+
+def test_row58_more_decisions_than_budget_keeps_whole_prefix_and_exact_remainder(notices, tmp_path):
+    _, sent = notices
+    record = {"look": 1000, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    path = tmp_path / "overflow.json"
+    texts = [f"Program {number:02}: move its Conductor to an acceptable seat; " +
+             "the complete decision remains on this one line." for number in range(30)]
+    for number, text in enumerate(texts):
+        loop.manager_notice(record, path, {
+            "id": str(number), "key": f"future:{number:02}", "kind": "future_notice", "text": text})
+    state = loop.initial_state()
+    loop.flush_manager_notices(record, path, state)
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(sent) == 1 and len(sent[0]["text"]) <= MANAGER_CAP
+    text = sent[0]["text"]
+    included = [line[2:] for line in text.splitlines() if line.startswith("- ")]
+    assert included and included == texts[:len(included)]
+    assert str(path) in text
+    assert re.search(rf"\b{len(texts) - len(included)} more decision lines\b", text)
+    assert len(sent[0]["recommendations"]) == len(texts)
+
+
+def test_a_batch_at_the_steer_cap_is_byte_identical_without_a_pointer(notices, tmp_path):
+    _, sent = notices
+    record = {"look": 1000, "actions": [],
+              "allocation": {"mode": "dry_run", "needs_you": [], "notes": []}}
+    prefix = "Seat allocator · dry run · recommendations changed\nNew:\n- "
+    text = "Explain " + "x" * (MANAGER_CAP - len(prefix) - len("Explain .")) + "."
+    loop.manager_notice(record, tmp_path / "fits.json", {
+        "id": "fits", "key": "fits", "kind": "future_notice", "text": text})
+    state = loop.initial_state()
+    loop.flush_manager_notices(record, tmp_path / "fits.json", state)
+    record["look"] += 900
+    loop.flush_manager_notices(record, tmp_path / "fits.json", state)
+    assert sent[0]["text"] == prefix + text
+    assert len(sent[0]["text"]) == MANAGER_CAP
+
+
+def test_compact_refusal_is_remembered_without_retry_and_keeps_the_full_journal(row58, monkeypatch):
+    record, path, state, _ = row58
+    attempted = []
+
+    def refuse(record, path, action, *, execute=False):
+        record["actions"].append(action)
+        if execute:
+            attempted.append(copy.deepcopy(action))
+            action["receipt"] = {"delivery_state": "not sent"}
+            action["result"] = {"stdout": "REFUSED: no Manager is on duty. Nothing sent."}
+
+    monkeypatch.setattr(loop, "record_action", refuse)
+    recommendations = copy.deepcopy(record["manager_recommendations"])
+    loop.flush_manager_notices(record, path, state)
+    ident = state["last_manager_notice"]["id"]
+    record["look"] += 900
+    loop.flush_manager_notices(record, path, state)
+    assert len(attempted) == 1 and len(attempted[0]["text"]) <= MANAGER_CAP
+    assert state["last_manager_notice"]["id"] == ident
+    assert state["last_manager_notice"]["recommendations"] == recommendations
+    assert state["last_manager_notice"]["receipt"]["delivery_state"] == "not sent"
+    assert any("never resent" in line for line in record["allocation"]["needs_you"])
