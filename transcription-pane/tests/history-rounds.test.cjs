@@ -212,3 +212,38 @@ test('Conversation controls: one shared read-reply index includes text beside to
   assert.equal(f.lib.readReplies(f.read(items,{history:null,end:true})).size,0,'a conversation without read state gains no read controls');
   assert.equal(f.lib.readReplies(null).size,0);assert.equal(s.rounds.length,2);
 });
+
+// Message-model restatement of U09's two cases. The metadata row is never an entry, a reply or a read key;
+// the answer's entry keeps its key and time; unread counts ignore the metadata row.
+const answerStar={key:'item:claude:cc-fixture@answer',ref:'answer-ref'};
+function metaKept(history, items) {
+  const reads={available:true,isRead:()=>false},s=fixture().read(items,{history,end:true,reads});
+  assert.equal(s.rounds.length,1,'a metadata row is never an entry');
+  const entry=s.rounds[0];
+  assert.equal(entry.id,answerStar.key);
+  assert.equal(entry.info.readKey,answerStar.key,'a metadata row does not take the read key');
+  assert.equal(entry.info.readTime,1700,'the answer keeps its time');
+  assert.equal(entry.info.star,answerStar);
+  assert.equal(entry.info.reply.star,answerStar);
+  assert.equal(entry.info.reply.head,'Genuine answer');
+  assert.equal(s.rounds.some(e=>String(e.info?.reply?.head || '').includes('unknown part') || String(e.info?.reply?.head || '').includes('labelled detail')),false);
+  assert.equal(s.total,1,'unread counts the answer and ignores the metadata row');
+  assert.equal(fixture().lib.unread(items,{history,reads}),1);
+  assert.deepEqual([...fixture().lib.readReplies(s).keys()],[answerStar.key],'a metadata row gains no read control');
+  return s;
+}
+test('U09 live: assistant isMeta after the answer is not an entry and the answer keeps its read key',()=>{
+  metaKept(null,rows([
+    {kind:'user',text:'Dan asks'},
+    {text:'Genuine answer',star:answerStar,time:1700},
+    {text:'OpenCode · unknown part · future\nlabelled detail',isMeta:true,originKind:'future-part',time:1800},
+    {kind:'result',receipt:{subtype:'success'},shown:false}
+  ]));
+});
+test('U09 History: metadata beside a tool-ended answer is not an entry, a reply or a read key',()=>{
+  for (const history of ['claude','opencode']) metaKept(history,rows([
+    {kind:'user',text:'Dan asks'},
+    {text:'Genuine answer',star:answerStar,calls:1,time:1700},
+    {text:'Claude isMeta record\nlabelled detail',isMeta:true,originKind:'unknown',time:1800,...(history==='opencode'?{turnEnd:'succeeded'}:{})}
+  ]));
+});

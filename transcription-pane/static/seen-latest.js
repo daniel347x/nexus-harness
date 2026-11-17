@@ -68,7 +68,8 @@
     return {head: text.slice(0, CLIP), tail: row?.end === undefined ? text.slice(-CLIP) : typeof row.end === 'string' ? row.end.slice(-CLIP) : null};
   }
   // One message's reply and read key, shared by the pill, the list and the Programs rows' counts. Tool calls do not
-  // disqualify its text. A partial message stays under way until it settles or its run ends. Metadata is not prose.
+  // disqualify its text. A partial message stays under way until it settles or its run ends. A labelled metadata row
+  // (isMeta) is not prose: assistantText excludes it, so it never becomes the reply or the read key.
   function judge(rows, end) {
     const content = rows.filter(row => row.node || row.shown);
     const spoke = [...content].reverse().find(assistantText), final = spoke && !(spoke.partial && !end) ? spoke : null;
@@ -125,7 +126,7 @@
   //   id=opc-pane@unreadRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Counts unread assistant messages through the pill's own split and judge over a whole node-less outline: text beside tool calls counts too, metadata and textless rows do not. Each distinct existing message item key uses its latest represented time with reads.isRead, exactly as the shared ledger; partial tails and messages without keys never count. Equals the Rounds pill for the same rows and marks. No ledger or request of its own.,
+  //   comment=Counts unread assistant messages through the pill's own split and judge over a whole node-less outline: text beside tool calls counts too, metadata and textless rows do not, and a metadata row never supplies the read key. Each distinct existing message item key uses its latest represented time with reads.isRead, exactly as the shared ledger; partial tails and messages without keys never count. Equals the Rounds pill for the same rows and marks. No ledger or request of its own.,
   // ]
   function unread(items, {history = null, reads = null} = {}) {
     if (typeof reads?.isRead !== 'function' || !Array.isArray(items)) return 0;
@@ -243,7 +244,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The one message-round ledger for desktop and phone, live and History: split supplies every assistant text message, even beside calls; judge supplies its own star, read key, time and jump target. Existing item keys keep identities stable through native row replacements; a represented row replaced by a partial or textless row leaves no stale completed entry. Node-less outlines join resident rows through the same summary, retaining entries outside the window. Receipts retain run wake facts, never a one-reply filter. Explicit read marks alone determine unread positions, exactly as unread counts Programs rows. No separate History painter or favorite store.,
+    //   comment=The one message-round ledger for desktop and phone, live and History: split supplies every assistant text message, even beside calls; judge supplies its own star, read key, time and jump target. A metadata row (isMeta) never becomes an entry, a reply or a read key. Existing item keys keep identities stable through native row replacements; a represented row replaced by a partial or textless row leaves no stale completed entry. Node-less outlines join resident rows through the same summary, retaining entries outside the window. Receipts retain run wake facts, never a one-reply filter. Explicit read marks alone determine unread positions, exactly as unread counts Programs rows. No separate History painter or favorite store.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the

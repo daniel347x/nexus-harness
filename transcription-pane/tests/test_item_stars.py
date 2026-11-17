@@ -589,8 +589,28 @@ class Routes(unittest.TestCase):
         key = 'item:' + CLAUDE + '@msg_report'
         code, where = self.request('/api/item-stars/resolve?' + urlencode({'key': key}))
         self.assertEqual((code, where['live'], where['trimmed'], where['history']['key']), (200, None, True, CLAUDE))
+        self.assertEqual(where['history']['program'], None)
+        self.assertNotIn('manager', where['history'])
         code, where = self.resolve_in(key, 'claude', ['old_host_handle', 'main'])
         self.assertEqual((code, where['available'], where['seq'], where['trimmed']), (200, False, None, True))
+
+    def test_resolve_history_projects_recorded_role_and_program_not_a_send_claim(self):
+        class Archive:
+            def route(self, path, query):
+                return {'claude': [], 'opencode': [{
+                    'id': 'ses_mgr000000001', 'sessionRef': 'h_oc', 'scopes': [{'scopeRef': 'h_main'}],
+                    'title': 'Manager-Session-9', 'kind': 'manager', 'role': 'Manager', 'manager': True,
+                    'program': 'AB12CD', 'lineage': {'program': 'SHOULD'},
+                    'archived': {'key': 'opencode:ses_mgr000000001'}}]}
+
+        self.httpd.history_archive = Archive()
+        code, where = self.request('/api/item-stars/resolve?' + urlencode({'key': 'item:opencode:ses_mgr000000001@msg_1'}))
+        self.assertEqual(code, 200)
+        self.assertEqual(where['history'], {
+            'key': 'opencode:ses_mgr000000001', 'sessionRef': 'h_oc', 'scopeRef': 'h_main',
+            'title': 'Manager-Session-9', 'program': 'AB12CD', 'role': 'Manager', 'displayRole': None,
+            'roleSource': None, 'kind': 'manager', 'ocRole': None, 'archivedBackend': 'opencode'})
+        self.assertNotIn('manager', where['history'])
 
     def test_resolve_destination_schema_and_unavailable_reader(self):
         key = 'item:' + OC + '@msg_gone'
