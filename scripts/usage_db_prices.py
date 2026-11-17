@@ -15,14 +15,22 @@ KIMI_SOURCE = "https://platform.kimi.ai/docs/pricing/chat; https://www.kimi.ai/r
 GO_SOURCE = ("https://opencode.ai/docs/console/go/ (off-peak; double during DeepSeek's peak, 01:00-04:00 and "
              "06:00-10:00 UTC on weekdays, applied per call by price_calls)")
 FABLE_52_SOURCE = "https://platform.claude.com/docs/en/models/fable-5-2/overview (cache write: the 5-minute rate)"
+CLAUDE_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing (reviewed 2026-11-17; base context and 5-minute cache write)"
+OPENROUTER_DS41_SOURCE = "https://openrouter.ai/api/v1/models (reviewed 2026-11-17; exact -1017 listing, not the routed invoice)"
 # Published USD per million tokens for a (provider, model) the models.dev catalog lacks or prices wrongly for the
 # plan; a row here wins over the catalog. A new subscription's rows go here (docs/subscription-providers.md, step 5).
 LIST_PRICES = {
     ("kimi-code-plan-global", "k3.1-pro"): ({"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 10}, KIMI_SOURCE),
     ("kimi-code-plan-global", "k3.1-pro-highspeed"): (
         {"input": 4, "cache_read": 0.2, "cache_write": 4, "output": 20}, KIMI_SOURCE),
-    ("opencode-go", "deepseek-v4.1-flash"): ({"input": 0.15, "cache_read": 0.003, "output": 0.6}, GO_SOURCE),
-    ("opencode-go", "deepseek-v4-pro"): ({"input": 0.66, "cache_read": 0.022, "output": 1.98}, GO_SOURCE),
+    ("opencode-go", "deepseek-v4.1-flash"): ({"input": 0.15, "cache_read": 0.003, "cache_write": 0.15, "output": 0.6}, GO_SOURCE),
+    ("opencode-go", "deepseek-v4-pro"): ({"input": 0.66, "cache_read": 0.022, "cache_write": 0.66, "output": 1.98}, GO_SOURCE),
+    ("openrouter", "deepseek/deepseek-v4.1-flash-1017"): (
+        {"input": 0.036, "cache_read": 0.010, "cache_write": 0.036, "output": 0.50}, OPENROUTER_DS41_SOURCE),
+    ("anthropic", "claude-haiku-5-5"): (
+        {"input": 0.10, "cache_read": 0.01, "cache_write": 0.125, "output": 0.50}, CLAUDE_SOURCE),
+    ("anthropic", "claude-sonnet-5-5"): (
+        {"input": 2, "cache_read": 0.10, "cache_write": 2.5, "output": 10}, CLAUDE_SOURCE),
     # Not in the catalog yet; without this row its "-2" reads as a date suffix and it would be priced as Fable 5.
     ("anthropic", "claude-fable-5-2"): (
         {"input": 8, "cache_read": 0.2, "cache_write": 10, "output": 40}, FABLE_52_SOURCE),

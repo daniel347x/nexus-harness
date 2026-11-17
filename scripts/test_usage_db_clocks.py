@@ -74,6 +74,26 @@ class OpenCodeClocks(unittest.TestCase):
     def test_an_unsettled_call_records_its_first_output(self):
         self.assertEqual(self.clocks()["msg_open"], (1_500, None, None))
 
+    def test_pending_call_settles_even_after_the_requested_lookback_has_passed_it(self):
+        self.clocks()
+        finished = message(T0 + 120_000, [{"type": "reasoning", "time": {"created": T0 + 121_500}}],
+                           streamed=T0 + 130_000, completed=T0 + 140_000)
+        self.src.execute("UPDATE session_message SET data=? WHERE id='msg_open'", (json.dumps(finished),))
+        self.src.commit()
+        ingest_opencode(self.db, self.src, T0 / 1000 + 3 * 3600, T0 / 1000 + 5 * 3600)
+        row = self.db.execute("SELECT duration_ms,streamed_duration_ms FROM calls WHERE id='opencode:msg_open'").fetchone()
+        self.assertEqual(tuple(row), (20_000, 10_000))
+
+    def test_source_cursor_catches_calls_inside_a_gap_longer_than_the_lookback(self):
+        self.clocks()
+        created = T0 + 4000_000
+        data = message(created, [], streamed=created + 500, completed=created + 600)
+        self.src.execute("INSERT INTO session_message VALUES ('msg_gap','ses_test',9,?,?, 'assistant',?)",
+                         (created, created, json.dumps(data)))
+        self.src.commit()
+        ingest_opencode(self.db, self.src, T0 / 1000 + 10_000, T0 / 1000 + 17_200)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls WHERE id='opencode:msg_gap'").fetchone()[0], 1)
+
     def test_a_ledger_without_the_column_gains_it_and_keeps_its_rows(self):
         path = Path(self.tmp.name) / "old.sqlite"
         old = sqlite3.connect(path)
@@ -198,6 +218,15 @@ class ClaudeClocks(unittest.TestCase):
         receipt = ingest_claude(self.db, self.projects, {}, S0 - 60, S0 + 3600)
         self.assertEqual(receipt["calls_upserted"], 1)
         self.assertNotIn("timing_lines", receipt)
+
+    def test_source_interval_catches_a_native_response_after_a_timer_gap(self):
+        ingest_claude(self.db, self.projects, {}, S0 - 60, S0 + 60)
+        self.transcript(BASE, [assistant(BASE, "msg_gap", S0 + 120)])
+        receipt = ingest_claude(self.db, self.projects, {}, S0 + 4 * 3600, S0 + 6 * 3600)
+        self.assertEqual(receipt["calls_upserted"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls WHERE id='claude:msg_gap'").fetchone()[0], 1)
+        again = ingest_claude(self.db, self.projects, {}, S0 + 4 * 3600, S0 + 6 * 3600)
+        self.assertEqual(again.get("calls_upserted", 0), 0)
 
 
 if __name__ == "__main__":

@@ -180,11 +180,17 @@
                       "properties": {
                         "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"},
                         "label": {"type": "string", "maxLength": 32},
-                        "seconds": {"type": "integer", "minimum": 1, "description": "A rolling window of this length."},
+                        "seconds": {"type": "integer", "minimum": 1, "description": "Window length; rolling unless reset selects another mode."},
+                        "reset": {"type": "string", "enum": ["rolling", "first_use", "weekly_utc"], "description": "Optional reset rule: rolling lookback, a window opened by first use, or Monday 00:00 UTC. Omission keeps rolling behavior."},
                         "anchor": {"type": "string", "description": "ISO date-time of the purchase: the billing month restarts on its day each month."},
                         "share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "The fraction of one period's limits this window allows."}
                       },
-                      "oneOf": [{"required": ["seconds"]}, {"required": ["anchor"]}]
+                      "oneOf": [{"required": ["seconds"]}, {"required": ["anchor"]}],
+                      "allOf": [
+                        {"if": {"required": ["reset"]}, "then": {"required": ["seconds"]}},
+                        {"if": {"properties": {"reset": {"const": "weekly_utc"}}, "required": ["reset"]},
+                         "then": {"properties": {"seconds": {"const": 604800}}}}
+                      ]
                     }
                   },
                   "concurrency": {"type": ["integer", "null"], "minimum": 1, "description": "Requests in flight the plan allows, when published."}

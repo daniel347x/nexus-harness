@@ -55,9 +55,10 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Incrementally loads native OpenCode and deduplicated Claude responses (with the Claude host's call clocks and each round trip's model start and end) into the independent ledger, copies launch stamps into sessions, rebuilds the turns and tool_calls of every session whose live source changed, enriches GPT tiers, binds each credential-dependent call to the account its recorded credential bills, loads every provider refusal as an event row from the proxy log, the quota guard's journal and OpenCode's error parts, stamps phase and activity, prices GLM and records a quota snapshot on every successful build.,
+#   comment=Loads calls turns attribution refusals phases and prices over one shared interval that includes any gap after the last successful build; preserves launch stamps and native clocks and samples every quota without changing source stores or inferring past accounts from today's login.,
 # ]
 def build(db, args, since, until):
+    """Build every telemetry link over the same interval, including an intervening timer gap."""
     from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
@@ -65,7 +66,13 @@ def build(db, args, since, until):
     from usage_db_quota import import_history, sample
     from usage_db_turns import ingest_turns, reclass
     started = time.time()
+    requested_since = since
+    last = db.execute("SELECT MAX(until) FROM builds WHERE completed_at IS NOT NULL AND until<=?", (until,)).fetchone()[0]
+    if last is not None:
+        since = min(since, last)
     receipt = {"since": since, "until": until, "program": args.program, "warnings": []}
+    if since != requested_since:
+        receipt["requested_since"] = requested_since
     before = db.execute("SELECT count(*) FROM calls").fetchone()[0]
     records = read_host(args.host_db)
     with open_source(args.opencode_db) as source:

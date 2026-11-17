@@ -15,7 +15,7 @@ import math
 import os
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -52,13 +52,14 @@ def _anchor_start(anchor: str, now: float) -> tuple[float, float]:
     return start.timestamp(), end.timestamp()
 
 
-def _spend(db: sqlite3.Connection, providers: list[str], since: float) -> dict[str, dict]:
+def _spend(db: sqlite3.Connection, providers: list[str], since: float, until: float) -> dict[str, dict]:
+    """Priced calls inside one account window through the observation instant."""
     marks = ",".join("?" for _ in providers)
     rows = db.execute(
         f"SELECT model, COALESCE(SUM(api_proxy_usd), 0), COUNT(*), "
         f"SUM(CASE WHEN api_proxy_usd IS NULL AND usage_known = 1 THEN 1 ELSE 0 END) "
-        f"FROM calls WHERE provider IN ({marks}) AND timestamp >= ? GROUP BY model",
-        (*providers, since))
+        f"FROM calls WHERE provider IN ({marks}) AND timestamp >= ? AND timestamp <= ? GROUP BY model",
+        (*providers, since, until))
     return {str(model): {"usd": float(usd or 0), "calls": int(calls or 0), "unpriced": int(unpriced or 0)}
             for model, usd, calls, unpriced in rows}
 
@@ -77,26 +78,63 @@ def _share_used(spend: dict[str, dict], limits: dict[str, float]) -> tuple[float
 
 
 # @beacon[
+#   id=oc-usage-ledger@window_bounds,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Find one configured ledger window's bounds using the existing billing-month anchor rolling lookback Monday UTC reset or first-use opening reconstructed from retained allowance-bearing calls; no provider clock is invented.,
+# ]
+def window_bounds(db: sqlite3.Connection, providers: list[str], window: dict, now: float) -> tuple[float, float | None]:
+    """A ledger estimate's lower bound and reset; absent reset modes retain rolling behavior."""
+    if window.get("anchor"):
+        return _anchor_start(window["anchor"], now)
+    seconds = int(window["seconds"])
+    mode = window.get("reset", "rolling")
+    if mode == "weekly_utc":
+        current = datetime.fromtimestamp(now, timezone.utc)
+        start = (current - timedelta(days=current.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+        return start.timestamp(), start.timestamp() + seconds
+    if mode == "first_use":
+        marks = ",".join("?" for _ in providers)
+        # A free call opens no allowance window. Unpriced usage may have spent
+        # allowance, so retain its timing rather than silently skipping it.
+        calls = db.execute(
+            f"SELECT timestamp FROM calls WHERE provider IN ({marks}) AND timestamp <= ? "
+            f"AND usage_known=1 AND (api_proxy_usd > 0 OR api_proxy_usd IS NULL) ORDER BY timestamp",
+            (*providers, now))
+        start = None
+        for (stamp,) in calls:
+            if start is None or stamp >= start + seconds:
+                start = stamp
+        if start is not None and now < start + seconds:
+            return start, start + seconds
+        return now, None  # The next allowance-bearing call will open the next window.
+    return now - seconds, None
+
+
+# @beacon[
 #   id=oc-usage-ledger@parse_ledger,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Turn the usage database's priced calls into estimated percent windows for one ledger account: rolling windows by seconds, the billing month by its anchor, per-model list-price allowances; unpriced or unlimited calls become notes, never silent zeros.,
+#   comment=Turn priced calls into estimated account-share points with per-model allowances and each configured rolling first-use Monday UTC or billing-month reset; name unpriced and unlimited calls without treating estimates as provider meters.,
 # ]
 def parse_ledger(db: sqlite3.Connection, settings: dict, now: float) -> dict:
+    """Estimate each configured window from its real reset rule and retained calls."""
     providers = list(settings["providers"])
     limits = {str(k): float(v) for k, v in settings["limits"].items()}
     windows, notes, spent = [], [], {}
     unlimited_calls = unpriced_calls = 0
     for row in settings["windows"]:
         share = float(row["share"])
+        since, resets = window_bounds(db, providers, row, now)
         if row.get("anchor"):
-            since, resets = _anchor_start(row["anchor"], now)
             kind, label, seconds, semantics = "monthly", row.get("label") or "monthly", None, "timestamp"
         else:
             seconds = int(row["seconds"])
             kind, label = KINDS.get(seconds, ("period", f"{seconds // 3600} h"))
-            label, since, resets, semantics = row.get("label") or label, now - seconds, None, "unknown"
-        spend = _spend(db, providers, since)
+            label = row.get("label") or label
+            semantics = ("rolling_after_consumption" if row.get("reset") == "first_use" else
+                         "timestamp" if resets is not None else "unknown")
+        spend = _spend(db, providers, since, now)
         fraction, unlimited, unpriced = _share_used(spend, limits)
         unlimited_calls, unpriced_calls = max(unlimited_calls, unlimited), max(unpriced_calls, unpriced)
         percent = fraction / share * 100

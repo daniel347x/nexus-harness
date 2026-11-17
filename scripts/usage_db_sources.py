@@ -222,14 +222,17 @@ def _stamp_columns(stamp):
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Uses the source time index before set-based JSON extraction; excludes exact fork-copy ids and revisits unsettled calls while upserting one logical provider response per native message, with its first-output (TTFT), stream-end and completion clocks and its model start and end (request start, stream end).,
+#   comment=Uses the indexed creation-time cursor continuously across build gaps and revisits unsettled calls regardless of age; excludes exact fork copies and preserves one logical response with request output stream and completion clocks.,
 # ]
 def ingest_opencode(db, source, since, until):
+    """Continue the retained source cursor, including gaps and old pending settlements."""
     key = "opencode:" + str(source.execute("PRAGMA database_list").fetchone()[2])
     previous = state_get(db, key, {})
     # The index is on creation, not update. Revisit recent starts plus every
     # unfinished row already in the ledger; delayed tool settlement is not lost.
-    low = max(since, previous.get("until", since) - 300) if previous.get("since", since + 1) <= since else since
+    low = since
+    if previous.get("since", since + 1) <= since and previous.get("until", until + 1) < until:
+        low = max(previous["since"], previous["until"] - 300)
     pending = [r[0].removeprefix("opencode:") for r in db.execute(
         "SELECT id FROM calls WHERE source='opencode' AND (usage_known=0 OR finish IS NULL OR duration_ms IS NULL)")]
     query = """SELECT id,session_id,seq,time_created,time_updated,
@@ -243,9 +246,10 @@ def ingest_opencode(db, source, since, until):
         AND type IN ('assistant','compaction')
         AND length(id)-length(replace(id,'_',''))=1"""
     diagnostics = Counter()
-    def consume(rows):
+    def consume(rows, lower=low):
         for row in rows:
-            if not since <= row["time_created"] / 1000 < until:
+            created = row["time_created"] / 1000
+            if created >= until or (lower is not None and created < lower):
                 continue
             model, tokens, clock, provider_state, finish, error, cost = json.loads(row["fields"])
             model, clock, provider_state = model or {}, clock or {}, provider_state or {}
@@ -300,7 +304,7 @@ def ingest_opencode(db, source, since, until):
     consume(source.execute(query.format(where="time_created>=? AND time_created<?"), (int(low * 1000), int(until * 1000))))
     for offset in range(0, len(pending), 400):
         ids = pending[offset:offset + 400]
-        consume(source.execute(query.format(where="id IN (" + ",".join("?" for _ in ids) + ")"), ids))
+        consume(source.execute(query.format(where="id IN (" + ",".join("?" for _ in ids) + ")"), ids), lower=None)
     state_put(db, key, {"since": min(since, previous.get("since", since)), "until": max(until, previous.get("until", until))})
     return dict(diagnostics)
 

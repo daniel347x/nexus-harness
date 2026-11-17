@@ -74,3 +74,35 @@ def test_peak_multipliers_are_data_for_actual_calls(tmp_path, monkeypatch):
     rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM calls")}
     assert rows["go_peak"]["api_proxy_usd"] == pytest.approx(3 * rows["go_off"]["api_proxy_usd"])
     assert rows["glm_off"]["glm_credits"] == pytest.approx(rows["glm_peak"]["glm_credits"] / 3)
+
+
+@pytest.mark.parametrize("provider,model,expected", [
+    ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 0.036 + 0.010 + 0.036 + 0.50),
+    ("anthropic", "claude-haiku-5-5", 0.10 + 0.01 + 0.125 + 0.50),
+    ("anthropic", "claude-sonnet-5-5", 2 + 0.10 + 2.5 + 10),
+])
+def test_reviewed_exact_model_prices_override_missing_or_stale_catalog_entries(tmp_path, provider, model, expected):
+    import json
+
+    catalog = tmp_path / "models.json"
+    catalog.write_text(json.dumps({provider: {"models": {model: {"cost": {
+        "input": 100, "cache_read": 100, "cache_write": 100, "output": 100}}}}}))
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
+               "cache_read,cache_write,output,source_cost_usd) VALUES ('c','s',?,?,?,1,1000000,1000000,1000000,1000000,7)",
+               (MON_OFF, provider, model))
+    prices.seed_prices(db, catalog)
+    prices.price_calls(db)
+    row = db.execute("SELECT api_proxy_usd,source_cost_usd FROM calls").fetchone()
+    assert row["api_proxy_usd"] == pytest.approx(expected)
+    assert row["source_cost_usd"] == 7  # Correcting a proxy never rewrites the provider's recorded charge.
+
+
+def test_go_cache_writes_use_the_miss_price_instead_of_leaving_the_whole_call_unpriced(tmp_path):
+    db = usage_db_store.connect(tmp_path / "usage.sqlite")
+    db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
+               "cache_read,cache_write,output) VALUES ('c','s',?,'opencode-go','deepseek-v4.1-flash',1,0,0,1000000,0)",
+               (MON_OFF,))
+    prices.seed_prices(db, tmp_path / "missing-catalog")
+    prices.price_calls(db)
+    assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(0.15)

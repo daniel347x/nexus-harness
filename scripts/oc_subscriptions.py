@@ -306,7 +306,7 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
 
 
 def _ledger_settings_error(settings: dict) -> str | None:
-    """A ledger account's settings: which OpenCode providers it counts, the allowance, and the windows."""
+    """Validate ledger allowances and optional reset modes without changing legacy rolling windows."""
     providers = settings.get("providers")
     if not isinstance(providers, list) or not providers or not all(
             isinstance(p, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", p) for p in providers):
@@ -320,8 +320,8 @@ def _ledger_settings_error(settings: dict) -> str | None:
         return "windows must be a non-empty array"
     ids: set[str] = set()
     for row in windows:
-        if not isinstance(row, dict) or set(row) - {"id", "label", "seconds", "anchor", "share"}:
-            return "each window takes only id, label, seconds or anchor, and share"
+        if not isinstance(row, dict) or set(row) - {"id", "label", "seconds", "anchor", "share", "reset"}:
+            return "each window takes only id, label, seconds or anchor, share, and optional reset"
         window_id = row.get("id")
         if not isinstance(window_id, str) or not LABEL_RE.fullmatch(window_id) or window_id in ids:
             return "each window needs a unique id matching ^[a-z0-9][a-z0-9-]{0,31}$"
@@ -336,6 +336,11 @@ def _ledger_settings_error(settings: dict) -> str | None:
             return f"window {window_id}: seconds must be a positive integer"
         if "anchor" in row and (not isinstance(row["anchor"], str) or _epoch(row["anchor"]) is None):
             return f"window {window_id}: anchor must be an ISO date-time (the plan's purchase time)"
+        if "reset" in row:
+            if row["reset"] not in ("rolling", "first_use", "weekly_utc") or "seconds" not in row:
+                return f"window {window_id}: reset must be rolling, first_use or weekly_utc on a seconds window"
+            if row["reset"] == "weekly_utc" and row["seconds"] != 604800:
+                return f"window {window_id}: weekly_utc requires seconds 604800"
     concurrency = settings.get("concurrency")
     if concurrency is not None and (type(concurrency) is not int or concurrency <= 0):
         return "concurrency must be a positive integer or null"

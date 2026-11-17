@@ -819,9 +819,15 @@ class _ClaudeIngest:
     # --------------------------------------------------------------------- run
 
     def run(self):
+        """Continue the last successful source interval before advancing its durable cursor."""
         started = time.perf_counter()
         if not self.projects.is_dir():
             return {"status": "Native Claude projects root is unavailable"}
+        key = "claude:" + str(self.projects)
+        requested_since = self.since
+        previous = state_get(self.db, key, {})
+        if previous.get("since", self.since + 1) <= self.since and previous.get("until", self.until + 1) < self.until:
+            self.since = max(previous["since"], previous["until"] - 300)
         self._load_files()
         files = sorted(set(self.projects.glob("*/*.jsonl")) |
                        set(self.projects.glob("*/*/subagents/*.jsonl")))
@@ -838,6 +844,8 @@ class _ClaudeIngest:
             self.timing_pending = set()
             self.diagnostics["timing_failure"] = type(error).__name__
         self._emit()
+        state_put(self.db, key, {"since": min(requested_since, previous.get("since", requested_since)),
+                                "until": max(self.until, previous.get("until", self.until))})
         self.diagnostics["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         return dict(self.diagnostics)
 
@@ -846,15 +854,17 @@ class _ClaudeIngest:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Streams finite native transcript snapshots from persisted byte offsets, merges provider-message counters and fork claims, retains current-generation account and launch-effort evidence without assigning it backwards to older generations, and fills first-output and stream clocks and each round trip's model start and end from the host's call-timing sidecar by provider message id.,
+#   comment=Streams finite native transcripts from byte offsets and a continuous successful-build interval across timer gaps; merges response counters and fork claims while keeping generation-bound account effort and optional call clocks without assigning today's login backwards.,
 # ]
 def ingest_claude(db, projects, records, since, until, timings=None):
-    """Upsert native Claude responses in ``[since, until)`` and their sessions.
+    """Upsert native Claude responses and sessions, continuing any intervening build gap.
 
     ``projects`` is the native projects root, ``records`` is
     ``oc_claude_usage.read_host`` keyed by native UUID, ``timings`` the host's
     ``call-timings`` folder (None: no clocks), and all times are epoch
-    seconds. Returns a diagnostics dictionary; a missing projects root returns
+    seconds. A prior successful cursor continues through a later requested
+    lookback; an explicitly wider historical start still backfills that window.
+    Returns a diagnostics dictionary; a missing projects root returns
     a status instead of raising. The caller owns the transaction.
     """
     return _ClaudeIngest(db, projects, records, since, until, timings).run()

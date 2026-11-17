@@ -98,6 +98,73 @@ def test_billing_month_clamps_to_short_months():
     assert end == datetime(2026, 2, 28, 9, tzinfo=timezone.utc).timestamp()
 
 
+def test_first_use_window_reopens_on_the_first_call_after_the_previous_window_ends(tmp_path):
+    settings = {**SETTINGS, "windows": [{"id": "5h", "seconds": 18000, "reset": "first_use", "share": 0.2}]}
+    opening = NOW - 8 * 3600
+    path = _db(tmp_path, [
+        ("opencode-go", "deepseek-v4.1-flash", opening, 8.0),
+        ("opencode-go", "deepseek-v4.1-flash", opening + 4 * 3600, 3.0),
+        ("opencode-go", "deepseek-v4.1-flash", NOW - 2 * 3600, 4.0),
+        ("opencode-go", "deepseek-v4.1-flash", NOW - 3600, 2.0),
+        ("opencode-go", "deepseek-v4.1-flash", NOW + 60, 99.0),  # not yet observed
+    ])
+    window = _windows(ledger.ledger_usage("go", settings, now=NOW, path=path))["5h"]
+    assert window["percent_used"] == 15.0  # $6 / $40, not the trailing five-hour $9
+    assert window["resets_at"] == NOW + 3 * 3600
+    assert window["reset_semantics"] == "rolling_after_consumption"
+    assert window["kind"] == "rolling_5h"
+
+
+def test_first_use_window_is_empty_until_the_next_paid_call(tmp_path):
+    settings = {**SETTINGS, "windows": [{"id": "5h", "seconds": 18000, "reset": "first_use", "share": 0.2}]}
+    path = _db(tmp_path, [
+        ("opencode-go", "deepseek-v4.1-flash", NOW - 6 * 3600, 4.0),
+        ("opencode-go", "deepseek-v4.1-flash", NOW - 60, 0.0),  # free use opens no allowance
+    ])
+    window = _windows(ledger.ledger_usage("go", settings, now=NOW, path=path))["5h"]
+    assert window["percent_used"] == 0 and window["resets_at"] is None
+
+
+def test_weekly_utc_resets_monday_and_never_counts_the_previous_week(tmp_path):
+    monday = datetime(2026, 11, 16, tzinfo=timezone.utc).timestamp()
+    settings = {**SETTINGS, "windows": [{"id": "weekly", "seconds": 604800, "reset": "weekly_utc", "share": 0.5}]}
+    path = _db(tmp_path, [
+        ("opencode-go", "deepseek-v4.1-flash", monday - 1, 50.0),
+        ("opencode-go", "deepseek-v4.1-flash", monday, 4.0),
+        ("opencode-go", "deepseek-v4.1-flash", NOW - 60, 2.0),
+    ])
+    window = _windows(ledger.ledger_usage("go", settings, now=NOW, path=path))["weekly"]
+    assert window["percent_used"] == 6.0
+    assert window["resets_at"] == monday + 604800
+    assert window["reset_semantics"] == "timestamp"
+    edge = _windows(ledger.ledger_usage("go", settings, now=monday + 604800, path=path))["weekly"]
+    assert edge["percent_used"] == 0 and edge["resets_at"] == monday + 2 * 604800
+
+
+def test_reset_modes_are_optional_and_the_public_schema_matches_validation(tmp_path):
+    import jsonschema
+
+    schema = json.loads((Path(__file__).resolve().parent.parent / "config/subscriptions.schema.json").read_text())
+    for reset in (None, "rolling", "first_use", "weekly_utc"):
+        window = {"id": "weekly", "seconds": 604800, "share": 0.5}
+        if reset is not None:
+            window["reset"] = reset
+        settings = {**SETTINGS, "windows": [window]}
+        path = _registry_file(tmp_path, settings)
+        assert subs._validate_file(path)[0][0].settings["windows"] == [window]
+        jsonschema.validate(json.loads(path.read_text()), schema)
+    for window in (
+        {"id": "weekly", "seconds": 18000, "reset": "weekly_utc", "share": 0.5},
+        {"id": "monthly", "anchor": "2026-11-10T00:00:00Z", "reset": "first_use", "share": 1},
+        {"id": "weekly", "seconds": 604800, "reset": "unknown", "share": 0.5},
+    ):
+        path = _registry_file(tmp_path, {**SETTINGS, "windows": [window]})
+        with pytest.raises(subs.RegistryError):
+            subs._validate_file(path)
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(json.loads(path.read_text()), schema)
+
+
 def _registry_file(tmp_path: Path, settings: dict) -> Path:
     path = tmp_path / "subscriptions.json"
     path.write_text(json.dumps({"schemaVersion": 1, "accounts": [

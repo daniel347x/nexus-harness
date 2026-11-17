@@ -48,6 +48,9 @@ or the registry form (`chatgpt:personal`, `grok:main`, `ledger:go`), which also
 selects that subscription's provider. Native transcript cursors and the OpenAI tap's byte offset are durable.
 OpenCode uses its creation-time index, revisits unsettled calls, and extracts
 scalar usage and tool names in SQL before Python receives any row.
+Both native loaders continue their last successful interval across timer gaps;
+an old pending OpenCode call is revisited even after the current lookback passes
+its start. An explicitly earlier `--since` still backfills retained history.
 
 ## Keeping it filled and backed up
 
@@ -348,8 +351,8 @@ schedule. Thinking-level cohorts are observational, not controlled comparisons.
 
 Other providers' public token-class list prices are stored as **dollar proxies**,
 not subscription bills. Catalog prices come from the local OpenCode model catalog;
-a `LIST_PRICES` row in `scripts/usage_db_prices.py` (Kimi K3.1 Pro's and OpenCode Go's
-DeepSeek price pages today) wins over it, which is where a new subscription's published prices go when the
+a `LIST_PRICES` row in `scripts/usage_db_prices.py` (Kimi, Go DeepSeek, exact
+OpenRouter DeepSeek `-1017`, and Claude Haiku/Sonnet 5.5 today) wins over it, which is where a new subscription's published prices go when the
 catalog lacks the model or prices the plan route at $0 (docs/subscription-providers.md).
 OpenCode Go's DeepSeek calls made in DeepSeek's peak (01:00–04:00 and 06:00–10:00 UTC on
 weekdays) are priced at double the stored off-peak row.
@@ -358,6 +361,11 @@ the quota sampler never stores a ledger reading as a meter reading. The proxy om
 long-context surcharge for subscription comparisons. Claude's default cache-write
 TTL price may understate a one-hour write; GPT priority uses the supplied 2.5×
 subscription-use approximation. Neither assumption is a fitted quota formula.
+These proxies are not invoices: `source_cost_usd` retains the charge recorded by
+OpenCode, and OpenRouter seat rates use that charge. An advertised model listing
+can differ from the endpoint that served the call. Catalog `prices.observed_at`
+is the local seed time, not a fresh vendor verification; reviewed overrides name
+their review date in `source`.
 
 ## Meter calibration
 

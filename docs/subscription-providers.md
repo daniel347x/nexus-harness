@@ -127,8 +127,8 @@ table; shortened here):
     "providers": ["opencode-go"],
     "limits": {"deepseek-v4.1-flash": 200, "glm-5.3-flash": 180, "mimo-v2.6-flash": 120},
     "windows": [
-      {"id": "5h", "seconds": 18000, "share": 0.2},
-      {"id": "weekly", "seconds": 604800, "share": 0.5},
+      {"id": "5h", "seconds": 18000, "reset": "first_use", "share": 0.2},
+      {"id": "weekly", "seconds": 604800, "reset": "weekly_utc", "share": 0.5},
       {"id": "monthly", "anchor": "2026-11-10T00:00:00-05:00", "share": 1}
     ]
   }
@@ -141,7 +141,11 @@ table; shortened here):
   (OpenCode Go, Command Code). Calls on a model with no limit are named in a note, not counted.
 - `windows`: `seconds` for a rolling window, or `anchor` (the purchase time) for the billing month, which restarts on
   that day each month at that time and UTC offset; `share` is the fraction of a period's limits the window allows
-  (Go: 5 h 0.2, week 0.5). The billing window's reset is a timestamp; a rolling window has none.
+  (Go: 5 h 0.2, week 0.5). Optional `reset: "first_use"` opens a fixed-duration window on the first allowance-bearing
+  call after its predecessor ends; `reset: "weekly_utc"` requires 604800 seconds and resets Monday at 00:00 UTC.
+  Omitting `reset` keeps the rolling lookback and its unknown reset. First-use boundaries are reconstructed from
+  retained calls, so outside use or missing history can shift the estimate. Go's published rules are first-use 5 h,
+  Monday UTC weekly, and monthly at each new paid period ([Go documentation](https://opencode.ai/docs/console/go/)).
 - `concurrency`: requests in flight, when the plan publishes it (it becomes `capabilities.concurrency_limit`).
 
 The reading is honest about what it is: its source says estimate; it is stale when the database has not loaded calls
