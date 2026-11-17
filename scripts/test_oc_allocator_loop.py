@@ -143,6 +143,25 @@ def test_fix21_look_preserves_observed_counts_through_record_view(fixture, tmp_p
     assert not any(a.get("sent_this_look") for a in record["actions"])
 
 
+def test_fix21_unqueued_records_stay_outside_actions_and_problem(fixture, tmp_path):
+    f = free_preferred(fixture)
+    examples = json.loads((FIXTURE.parent.parent / "cockpit" / "row49-observations.json").read_text())[
+        "not_on_queue"]
+    for example in examples:
+        f["running"].setdefault("sessions", []).append(
+            {"sid": example["key"], "program": example["key"], "role": "quick worker"})
+    counts = {p["key"]: {"lines": p["lines"]} for p in examples}
+    record, saved, text = run_fixture(f, tmp_path, state=seeded(f, running=True), counts=counts)
+    keys = {p["key"] for p in examples}
+    rows = [p for p in record["allocation"]["programs"] if p["key"] in keys]
+    assert [(p["key"], p["lines"]) for p in rows] == [(p["key"], p["lines"]) for p in examples]
+    assert not keys.intersection(p["key"] for p in record["problem"]["programs"])
+    assert not keys.intersection(saved["programs"])
+    assert not keys.intersection(a["key"] for a in record["actions"])
+    assert "3 not on the queue" in text.splitlines()[0]
+    assert "would be not on queue" not in text
+
+
 def duplicate_program(f, key="[ap:SECOND]", place=2):
     p = copy.deepcopy(f["programs"]["programs"][0])
     p.update(key=key, program=key, words="second queue entry", queue_place=place)

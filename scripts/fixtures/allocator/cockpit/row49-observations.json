@@ -4,5 +4,10 @@
     {"key": "[ap:MDQ6N8]", "words": "seat allocator", "observed_lines": 0, "cap": 3, "proposed_lines": 3},
     {"key": "[ap:GRC9YD]", "words": "daemon fixes", "observed_lines": 0, "cap": 2, "proposed_lines": 1},
     {"key": "[ap:6MU3WV]", "words": "conversation view", "observed_lines": 1, "cap": 3, "proposed_lines": 2}
+  ],
+  "not_on_queue": [
+    {"key": "[ap:6UDGCZ]", "lines": 1},
+    {"key": "[ap:N084F1]", "lines": 1},
+    {"key": "[ap:YVQEXP]", "lines": 0}
   ]
 }

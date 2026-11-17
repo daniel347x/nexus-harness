@@ -108,10 +108,12 @@ def _cast_matches(seat, cast):
 #   id=oc-allocator-cockpit@seats,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Shows only proven cast differences after normalizing role spellings; one unknown-comparison note covers the program and why --all retains every selected seat.,
+#   comment=Shows only proven cast differences after normalizing role spellings and marks unqueued casts unread; one unknown note covers managed programs and why --all retains every selected seat.,
 # ]
 def _seats(row, compiled, *, all_seats=False):
-    """Separate proven changes from missing comparisons without hiding selected seats."""
+    """Show proven changes or an honest unread cast, never an empty cast comparison."""
+    if row.get("state") == "not_on_queue":
+        return "cast not read"
     cast = compiled.get("cast", row.get("cast", []))
     differences, inventory, unknown = [], [], []
     unreadable = False
@@ -362,6 +364,8 @@ def _observation(row, compiled):
     """Keep captured worker counts distinct from an unobserved legacy line cap."""
     if row.get("observed") is not None:
         observed = dict(row["observed"])
+    elif row.get("state") == "not_on_queue":
+        return {"state": "not_on_queue", "lines": row.get("lines")}
     else:
         current = compiled.get("current") or {}
         observed = {**current, "state": current.get("state", compiled.get("state"))}
@@ -387,7 +391,10 @@ def _dry_headline(allocation, compiled_index):
     observed = [_observation(row, compiled_index.get(_key(row), {})) for row in rows]
     known = [o for o in observed if o.get("state")]
     running = sum(o["state"] == "running" for o in known)
-    facts = f"{running} running, {len(known) - running} waiting"
+    outside = sum(o["state"] == "not_on_queue" for o in known)
+    facts = f"{running} running, {len(known) - running - outside} waiting"
+    if outside:
+        facts += f", {outside} not on the queue"
     if len(known) != len(rows):
         facts += f", {len(rows) - len(known)} observed states not recorded"
     proposal = allocation.get("headline") or "the look did not record a headline"
@@ -414,10 +421,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured observations and labelled legacy caps from dry-run proposals and rule-fill previews; retains local times sentence waits every reason and grouped note facts.,
+#   comment=Separates captured observations and labelled legacy caps from proposals while counting unqueued work as observations only; unread casts and unpriced pace never become measured facts.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured observations or explicit legacy caps beside unchanged proposals."""
+    """Render captured facts, legacy caps and unqueued observations without inventing data."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -433,6 +440,8 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     dry = _mode(allocation, state, index) in ("dry run", "frozen")
     headline = (_dry_headline(allocation, compiled_index) if dry else
                 allocation.get("headline") or "the look did not record a headline")
+    if not dry and (outside := sum(r.get("state") == "not_on_queue" for r in allocation.get("programs") or [])):
+        headline += f" · {outside} not on the queue"
     lines = [f"ALLOCATOR · {_when(look)} · {headline}" +
              (f" · last look {_number(age / 60)} min ago" if age > 1800 else "")]
     change = allocation.get("next_change") or {}
@@ -443,7 +452,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     for row in allocation.get("programs") or []:
         key = _key(row)
         compiled = compiled_index.get(key, {})
-        pace = row.get("pace_hours")
+        pace = None if row.get("state") == "not_on_queue" else row.get("pace_hours")
         pace_text = ("pace not recorded" if pace is None else "on pace" if pace == 0 else
                      f"{_number(abs(pace))} h {'ahead' if pace > 0 else 'behind'}")
         audits = row.get("audit_level")

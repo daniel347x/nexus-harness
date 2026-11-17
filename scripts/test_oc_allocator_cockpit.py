@@ -913,6 +913,39 @@ def test_fix21_legacy_caps_are_not_observations(display_0245):
     assert record == before
 
 
+@pytest.mark.parametrize("mode", ["dry_run", "frozen", "acting"])
+def test_fix21_unqueued_rows_are_their_own_observations(display_0245, mode):
+    from oc_allocator_loop import row_template
+    f = display_0245
+    examples = json.loads((FIXTURES / "row49-observations.json").read_text())["not_on_queue"]
+    for example in examples:
+        row = row_template({"key": example["key"], "words": example["key"],
+                            "class": "ordinary", "care": "strict", "current": {"lines": 0},
+                            "rule": {"lines": 0}})
+        row.update(state="not_on_queue", lines=example["lines"],
+                   why="Not on Dan's queue; counted in the meters and left alone.")
+        f["allocation"]["programs"].append(row)
+    record = {"problem": f["programs"], "allocation": f["allocation"]}
+    state = {"mode": "acting" if mode == "acting" else "dry_run",
+             "acting_on": ["*"], "frozen": mode == "frozen"}
+    before = copy.deepcopy(record)
+    text = module().render(module()._record_view(record, f["allocation"]), state, f["programs"])
+    headline = text.splitlines()[0]
+    assert "3 not on the queue" in headline
+    assert "observed states not recorded" not in headline
+    if mode != "acting":
+        assert "4 running, 1 waiting, 3 not on the queue" in headline
+    for example in examples:
+        row = next(line for line in text.splitlines() if line.startswith(example["key"] + " · "))
+        assert f" · {module()._lines(example['lines'])} · " in row
+        assert row.endswith(" · not on queue")
+        assert "would" not in row and "observed state not recorded" not in row
+        assert "cast not read" in row and "pace not recorded" in row
+        assert "as written" not in row and "on pace" not in row
+        assert example["key"] not in text.splitlines()[-1]
+    assert record == before
+
+
 def test_direct_loop_render_uses_observed_state_when_compiled_programs_have_no_current(display_0245):
     f = display_0245
     state = {"mode": "dry_run", "programs": {}}
