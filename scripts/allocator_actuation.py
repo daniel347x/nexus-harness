@@ -219,10 +219,23 @@ def _role(row) -> tuple[str, str]:
 #   id=allocator-actuation@count_lines,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Counts observed primary seats and all serving seats by role and pool; exposes missing piece identity rather than claiming exact in-flight lines.,
+#   comment=Reads one fresh running envelope for the standalone lines verb and delegates the unchanged role and pool projection; the look shares its own observation instead.,
 # ]
 def count_lines(program) -> dict:
-    """Count the program in view --running --json --no-workflowy.
+    """Read the fleet once for the standalone verb, then project this program."""
+    _program(program)
+    result = _invoke(["view", "--running", "--json", "--no-workflowy"])
+    return count_lines_from_running(program, None, invocation=result)
+
+
+# @beacon[
+#   id=allocator-actuation@count_lines_from_running,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Projects one program from a supplied fresh running envelope without another read; preserves role pool unknown-seat and malformed-row evidence including failed launcher results.,
+# ]
+def count_lines_from_running(program, running, *, invocation=None) -> dict:
+    """Project today's line count without observing or mutating the fleet.
 
     lines is the observed primary-seat proxy: each implementer, quick job or
     fan-out member contributes one; a known support seat contributes none.
@@ -233,7 +246,8 @@ def count_lines(program) -> dict:
     or second data source silently fills that gap.
     """
     handle, _ = _program(program)
-    result = _invoke(["view", "--running", "--json", "--no-workflowy"])
+    result = dict(invocation) if invocation is not None else {
+        "exit_code": 0, "error": None, "stderr": "", "stdout": json.dumps(running)}
     result.update(program=handle, lines=None, seat_count=None, exact=False, seats=[], primary_seats=[],
                   support_seats=[], unclassified_seats=[], by_role={}, by_pool={}, as_of=None, notes=[],
                   status="error", basis="observed primary seats in the running envelope, not distinct pieces",
@@ -241,7 +255,7 @@ def count_lines(program) -> dict:
                            "multiple seats on one piece cannot be reconstructed. Pass socket and parent_seat through "
                            "the running projection, plus an explicit line id where a socket is not one piece."])
     try:
-        wire = json.loads(result["stdout"])
+        wire = json.loads(result["stdout"]) if invocation is not None else running
         if result["exit_code"] != 0 or wire.get("status") == "error" or not isinstance(wire.get("sessions"), list):
             raise ValueError(wire.get("error") or "the running envelope is unavailable or malformed")
         rows = []

@@ -4571,10 +4571,10 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads live or fixture inputs and passes adapted programs their saved exposure and started roots; the preview still precedes measured options and native spend keeps its own account attribution.,
+#   comment=Shares one fresh running envelope across every program count with per-root reads on observation failure; keeps demand exposure preview order and native spend attribution unchanged.,
 # ]
 def read_live(args, state):
-    """Join native inputs and demand exposure without mutating compiled programs or state."""
+    """Join fresh inputs and share the fleet observation, retaining per-root fallback."""
     now = args.now if args.now is not None else time.time()
     statements = read_json(args.statements) if args.statements else None
     if args.programs:
@@ -4605,9 +4605,12 @@ def read_live(args, state):
                 prices = read_telemetry(programs, state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now)
         except (sqlite3.Error, OSError) as exc:
             prices = {"notes": [f"telemetry unreadable: {exc}; rates stay unmeasured and nothing pauses for it"]}
+    running_observed = False
     try:
         running = read_json(args.running) if args.running else _launch(
             ["view", "--running", "--json", "--no-workflowy"])
+        running_observed = (isinstance(running, dict) and running.get("status") != "error" and
+                            isinstance(running.get("sessions"), list))
     except Exception as exc:
         running = {"sessions": [], "notes": [f"running observation unreadable: {exc}"]}
         prices.setdefault("notes", []).extend(running["notes"])
@@ -4657,7 +4660,8 @@ def read_live(args, state):
             roots = {p["key"]: p["program"] for p in programs["programs"] if p.get("program")}
             roots.update({r["program"]: r["program"] for r in running.get("sessions", []) if r.get("program")})
             for key, root in sorted(roots.items()):
-                counts[key] = actuation.count_lines(root)
+                counts[key] = (actuation.count_lines_from_running(root, running) if running_observed
+                               else actuation.count_lines(root))
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     if not args.prices:
         try:
