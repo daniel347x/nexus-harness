@@ -3,6 +3,7 @@ agreement rule; tool-call intervals, background runs and their notices; tt0.4 cl
 counted; incremental ingest; sessions.stamp_* and calls.model_start / model_end."""
 from datetime import datetime, timezone
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -312,6 +313,8 @@ class Ledger(unittest.TestCase):
 
     def test_a_never_seen_source_older_than_the_window_waits_for_the_backfill(self):
         self.write(user(0, "go", "a"))
+        # Incremental admission uses the file's mtime, not its transcript timestamps or today's clock.
+        os.utime(self.path, (S0, S0))
         self.assertEqual(self.ingest(since=S0 + 10 * 86400), {})
         self.assertEqual(T.ingest_turns(self.db, None, {}, self.root / "projects", None, 0, S0 + 3600,
                                         everything=True)["turns"], 1)
