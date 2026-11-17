@@ -1721,13 +1721,13 @@ def test_recorded_0115_why_names_causal_accounts_without_changing_choices(record
     assert daemon["state"] == allocator["state"] == "running"
     assert daemon["lines"] == 1 and allocator["lines"] == 2
     assert not daemon.get("extras_restored") and not allocator.get("extras_restored")
-    assert "claude:third bucket is 4.21 h behind its share" in daemon["why"]
-    assert "zai:main bucket is 48.61 h behind its share" in daemon["why"]
+    assert "claude:third line-scaling credit is 4.21 h behind its share" in daemon["why"]
+    assert "zai:main line-scaling credit is 48.61 h behind its share" in daemon["why"]
     assert "112.2–289.8% if recent burn continues (24 h – 6 h burn); tight" in daemon["why"]
     assert "15.8–16% if recent burn continues (24 h – 1 h / 6 h burn); free" in daemon["why"]
     assert "Extras cannot keep that line (claude:third: it has no unfilled room)" in daemon["why"]
     assert "unused zai:main room would cover only its own overrun, not claude:third" in daemon["why"]
-    assert "chatgpt:personal bucket is 10.32 h behind its share" in allocator["why"]
+    assert "chatgpt:personal line-scaling credit is 10.32 h behind its share" in allocator["why"]
     assert "104.4–208.4% if recent burn continues (24 h – 6 h burn)" in allocator["why"]
     assert "loses a line" in daemon["why"] and "loses a line" in allocator["why"]
     for row in rows.values():
@@ -1784,8 +1784,8 @@ def test_bucket_why_uses_actual_balance_not_hysteresis_band(fixture, balance, ba
     pr, _ = problem(fixture, state)
     rule = pr["programs"][0]["rule"]
     assert rule["lines"] == expected_lines
-    assert f"chatgpt:personal bucket is {position} its share" in rule["why"]
-    assert f"its bucket {step} at least 4 h since the last lines change" in rule["why"]
+    assert f"chatgpt:personal line-scaling credit is {position} its share" in rule["why"]
+    assert f"its line-scaling credit {step} at least 4 h since the last lines change" in rule["why"]
     assert "31–55% if recent burn continues (1 h – 6 h burn)" in rule["why"]
     assert ("gains a line" if step == "gained" else "loses a line") in rule["why"]
 
@@ -1885,7 +1885,7 @@ def test_near_line_pool_still_cuts_the_overrunning_program(fixture):
     assert loop.window_ahead(pr["windows"][0], pr["now"], .95) == pytest.approx(0)
     rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
     assert rows["[ap:EXAMPLE]"]["lines"] == 1
-    assert "bucket fell" in rows["[ap:EXAMPLE]"]["why"]
+    assert "line-scaling credit fell" in rows["[ap:EXAMPLE]"]["why"]
     assert rows["[ap:SECOND]"]["lines"] == 2
 
 
@@ -1902,7 +1902,7 @@ def test_usable_queue_gets_its_bucket_before_debt_extras(fixture):
     rows = {r["key"]: r for r in loop.greedy_fill(pr)["programs"]}
     assert rows["[ap:SECOND]"]["state"] == "starting"
     assert rows["[ap:EXAMPLE]"]["lines"] == 1
-    assert "bucket fell" in rows["[ap:EXAMPLE]"]["why"]
+    assert "line-scaling credit fell" in rows["[ap:EXAMPLE]"]["why"]
 
 
 def test_extras_use_queue_order_even_if_program_rows_are_reversed(fixture):
@@ -2446,6 +2446,27 @@ def ruling3_fixture(fixture, conductor_spend=6):
          "timestamp": fixture["now"] - 3600, "cost": 8 - conductor_spend, "role": "implementer",
          "seat": seats[0]["seat"]}]
     return compiled, state, w
+
+
+def test_fix21_recovery_names_line_credit_and_separate_total_debt(fixture):
+    example = json.loads((FIXTURE.parent.parent / "cockpit" / "row49-observations.json").read_text())[
+        "allocator_balance"]
+    compiled, state, w = ruling3_fixture(fixture)
+    compiled["max_lines"] = example["lines"]
+    saved = state["programs"][compiled["key"]]
+    saved.update(lines=example["lines"], credit_hours={w["id"]: example["total_hours"]},
+                 line_credit_hours={w["id"]: example["line_scaling_hours"]},
+                 line_credit_at_last_change={w["id"]: 0},
+                 overhead_seats={w["id"]: ["claude-opus-5-5@max"]})
+    pr, _ = problem(fixture, state)
+    rule = pr["programs"][0]["rule"]
+    assert rule["lines"] == example["lines"] and not rule.get("pause")
+    assert "line-scaling credit is 24 h ahead of its share" in rule["why"]
+    assert "total credit is 36.38 h behind its share" in rule["why"]
+    assert "line-scaling credit gained at least 4 h" in rule["why"]
+    assert "keeps 3 lines" in rule["why"] and "its bucket gained" not in rule["why"]
+    assert saved["credit_hours"][w["id"]] == example["total_hours"]
+    assert saved["line_credit_hours"][w["id"]] == example["line_scaling_hours"]
 
 
 @pytest.mark.parametrize("conductor_spend,lines", [(6, 2), (2, 1)])
@@ -4141,7 +4162,7 @@ def test_throttle_still_reduces_lines_in_debt(fixture):
     pr, _ = problem(fixture, state)
     row = loop.greedy_fill(pr)["programs"][0]
     assert row["state"] == "running" and row["lines"] == 1
-    assert "bucket fell" in row["why"]
+    assert "line-scaling credit fell" in row["why"]
 
 
 def test_existing_cast_reserves_room_for_later_programs(fixture):

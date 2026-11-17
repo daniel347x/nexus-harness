@@ -946,6 +946,33 @@ def test_fix21_unqueued_rows_are_their_own_observations(display_0245, mode):
     assert record == before
 
 
+@pytest.mark.parametrize("source", ["new", "legacy"])
+def test_fix21_pace_names_its_window_not_the_turn_wait(display_0245, source):
+    from oc_allocator_loop import row_template
+    f = display_0245
+    example = json.loads((FIXTURES / "row49-observations.json").read_text())["archive_balance"]
+    program = f["programs"]["programs"][3]
+    program.update(words="unified archiving", **{"class": "ordinary", "care": "flexible"},
+                   credit_hours=example["credit_hours"], rule={"lines": 0})
+    row = row_template(program)
+    if source == "legacy":
+        row.pop("pace_window", None)
+    row.update(state="paused", lines=0, wait=copy.deepcopy(example["wait"]),
+               why="Grok is ahead of its measured line.")
+    f["allocation"]["programs"][3] = row
+    f["allocation"]["waiting"] = [{"key": program["key"], **example["wait"]}]
+    record = {"problem": f["programs"], "allocation": f["allocation"]}
+    before = copy.deepcopy(record)
+    view = module()._record_view(record, f["allocation"])
+    assert view["programs"][3].get("pace_window") == example["pace_window"]
+    text = module().render(view, {"mode": "dry_run"}, f["programs"])
+    line = next(line for line in text.splitlines() if line.startswith("unified archiving · "))
+    assert "332.11 h behind on claude:third (weekly)" in line
+    assert "waits until" in text and "grok:main to return to its line" in text
+    assert view["programs"][3]["wait"] == example["wait"]
+    assert record == before
+
+
 def test_direct_loop_render_uses_observed_state_when_compiled_programs_have_no_current(display_0245):
     f = display_0245
     state = {"mode": "dry_run", "programs": {}}

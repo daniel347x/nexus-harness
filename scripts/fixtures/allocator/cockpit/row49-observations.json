@@ -9,5 +9,16 @@
     {"key": "[ap:6UDGCZ]", "lines": 1},
     {"key": "[ap:N084F1]", "lines": 1},
     {"key": "[ap:YVQEXP]", "lines": 0}
-  ]
+  ],
+  "archive_balance": {
+    "credit_hours": {"claude:third/weekly": -332.10753337401934, "grok:main/weekly": -10.979305208081074},
+    "pace_window": "claude:third/weekly",
+    "wait": {"account": "grok:main", "window": "grok:main/weekly", "reason": "turn",
+             "for": "grok:main to return to its line", "until": 1794922681.5693157}
+  },
+  "allocator_balance": {
+    "total_hours": -36.38067804847633,
+    "line_scaling_hours": 24,
+    "lines": 3
+  }
 }

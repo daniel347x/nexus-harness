@@ -761,10 +761,10 @@ def overrun_seats(p, window, windows, saved):
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies scoped walls and unpaced watches while retaining causal readings and signed Conductor notice balances; line gates and the full p90 wall are unchanged.,
+#   comment=Keeps scoped walls and line gates unchanged while explaining line-scaling credit separately from total credit with overhead; signed Conductor notice balances retain their meaning.,
 # ]
 def apply_rules(problem, state, *, hard_accounts=None):
-    """Keep scoped walls and line rules, with the contract's unpaced-only watch."""
+    """Keep every rule gate unchanged and name the balance that caused a line step."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
     watch_windows, hard_windows = [], []
@@ -920,11 +920,18 @@ def apply_rules(problem, state, *, hard_accounts=None):
                 facts = []
                 for w in causes:
                     balance = credit.get(w["id"], 0)
-                    position = ("on its share" if balance == 0 else
-                                f"{_number(abs(balance))} h {'behind' if balance < 0 else 'ahead of'} its share")
+                    scaling = line_credit.get(w["id"], balance)
+                    position = ("on its share" if scaling == 0 else
+                                f"{_number(abs(scaling))} h {'behind' if scaling < 0 else 'ahead of'} its share")
+                    total = ""
+                    if not math.isclose(balance, scaling, rel_tol=1e-9, abs_tol=1e-9):
+                        total_position = ("on its share" if balance == 0 else
+                                          f"{_number(abs(balance))} h "
+                                          f"{'behind' if balance < 0 else 'ahead of'} its share")
+                        total = f"; total credit is {total_position}"
                     projected = landing(w, now)
                     state_word = pool_state(w, now, cfg)
-                    facts.append(f"its {w['account']} bucket is {position}"
+                    facts.append(f"its {w['account']} line-scaling credit is {position}{total}"
                                  f" ({'lands ' if projected is not None else ''}"
                                  f"{_landing_text(w, now)}; {state_word})")
                 proposed = min(rule["lines"], p["max_lines"])
@@ -932,7 +939,7 @@ def apply_rules(problem, state, *, hard_accounts=None):
                           "gains a line" if proposed == lines + 1 else
                           f"keeps {proposed} {'line' if proposed == 1 else 'lines'}")
                 rule["why"] = ("; ".join(facts) +
-                               f"; its bucket {step} at least {cfg['throttle_hours']} h since the last lines change,"
+                               f"; its line-scaling credit {step} at least {cfg['throttle_hours']} h since the last lines change,"
                                f" so it {action}")
             if p.get("hold_lines") is not None:
                 rule.update(lines=p["hold_lines"], why="Dan holds these lines")
@@ -1372,12 +1379,15 @@ def reserve_current(room, p, row, *, complete=False):
 
 
 def row_template(p):
+    """Keep the unchanged minimum total-credit figure beside its source window."""
+    credits = p.get("credit_hours", {})
+    source = min(credits, key=lambda wid: (credits[wid], wid), default=None)
     return {"key": p["key"], "words": p["words"], "class": p["class"], "care": p["care"],
             "state": "running", "lines": p["rule"].get("lines", p["current"]["lines"]),
             "audit_level": p["current"].get("audit_level"), "final_audit": p.get("final_audit", False),
             "seats": {}, "role_seats": {}, "logins": {}, "wait": None,
             "binding_windows": list(p["rule"].get("binding_windows", [])),
-            "pace_hours": min(p.get("credit_hours", {}).values(), default=0),
+            "pace_hours": min(credits.values(), default=0), "pace_window": source,
             "finish": {"median": None, "p90": None}, "why": "", "to_change_it": [],
             "break_even": "", "changes": [], "steer": None}
 

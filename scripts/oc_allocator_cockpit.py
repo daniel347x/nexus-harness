@@ -421,10 +421,10 @@ def _audit_comparison(program="PROGRAM"):
 #   id=oc-allocator-cockpit@render,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Separates captured observations and labelled legacy caps from proposals while counting unqueued work as observations only; unread casts and unpriced pace never become measured facts.,
+#   comment=Separates captured workers and legacy caps from proposals and counts unqueued observations honestly; each total-credit pace names its source window while unread casts remain explicit.,
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
-    """Render captured facts, legacy caps and unqueued observations without inventing data."""
+    """Render captured facts and source-labelled total pace without changing choices."""
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -455,6 +455,9 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
         pace = None if row.get("state") == "not_on_queue" else row.get("pace_hours")
         pace_text = ("pace not recorded" if pace is None else "on pace" if pace == 0 else
                      f"{_number(abs(pace))} h {'ahead' if pace > 0 else 'behind'}")
+        if pace is not None and row.get("pace_window"):
+            account, _, window = row["pace_window"].partition("/")
+            pace_text += f" on {account}" + (f" ({_words(window)})" if window else "")
         audits = row.get("audit_level")
         audit_text = f" · audit {audits}" if audits else ""
         if row.get("final_audit"):
@@ -602,12 +605,18 @@ def _statements_missing(receipt, verb):
 
 
 def _record_view(record, allocation):
+    """Project saved observations and known pace provenance without rewriting the record."""
     view = copy.deepcopy(allocation)
     problem_index = _program_index(record.get("problem") or {})
     for row in view.get("programs") or []:
         program = problem_index.get(_key(row), {})
         if program.get("current") is not None:
             row["observed"] = _observation({}, program)
+        credits = program.get("credit_hours") or {}
+        if row.get("pace_window") is None and credits:
+            source = min(credits, key=lambda wid: (credits[wid], wid))
+            if credits[source] == row.get("pace_hours"):
+                row["pace_window"] = source
     if record.get("paragraph"):
         view.setdefault("dry_run_paragraph", record["paragraph"])
     if not view.get("last_changes"):
