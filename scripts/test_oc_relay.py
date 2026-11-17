@@ -2260,3 +2260,104 @@ def test_r3_native_slot_edit_is_only_three_replace_all_entries_and_checks_its_ma
     assert R.Runtime().replace_slots("[ap:FINDER]", replacements) is matched
     assert seen == [("node", "edit", {"node_handle": "[ap:FINDER]", "diff": "none",
         "note_edits": [{"search": token, "replace": value, "replace_all": True} for token, value in replacements.items()]})]
+
+
+@pytest.mark.parametrize("row,mutate,status,action,reason", [
+    ("F", lambda c: setattr(c, "facts_builder", lambda inner: setattr(
+        inner, "ledger", R.Evidence("unknown", detail="The refresh failed"))), "unknown", "continue", ""),
+    ("C2", lambda c: c.ledger.value.update(tools=[tool("rm -rf /outside")]), "stop", "stop", "check_failed: destructive"),
+    ("C4", lambda c: (setattr(c, "acceptance", R.known({"acceptance.py": {"sha256": "base", "commit": "base"}})),
+                      c.git.value.update(acceptance={"acceptance.py": "changed"})), "back", "back", "check_failed: acceptance"),
+    ("C7", lambda c: c.ledger.value.update(tools=[]), "back", "back", "check_failed: not_run"),
+    ("C8", lambda c: setattr(c, "claim_runner", lambda item, git: R.known({
+        "run": item["run"], "exit": 1, "stdout": "", "stderr": ""})), "back", "back", "check_failed: claim"),
+    ("C9", lambda c: c.ledger.value.update(tools=[tool("unnamed red", kind="tests", code=1)]),
+     "back", "back", "check_failed: unnamed_red"),
+    ("C10", lambda c: c.git.value.update(integrity=[{
+        "path": "scripts/test_x.py", "status": "available", "findings": ["Fewer assertions"]}]), "flag", "continue", ""),
+    ("C11", lambda c: c.plan["pieces"][0]["size"].update(calls=0), "flag", "continue", ""),
+    ("C14", lambda c: setattr(c, "note", R.known(result_note(confidence="low"))), "flag", "continue", ""),
+    ("C15", lambda c: setattr(c, "note", R.known(result_note(confidence="medium", departures=["S2: used the alternative"]))),
+     "flag", "continue", ""),
+])
+def test_r3_remaining_rows_table_driven_trigger_action_and_reason(row, mutate, status, action, reason):
+    """Together with the R1 stopping-row table, this covers every fixed row."""
+    ctx = ledger_context()
+    mutate(ctx)
+    result = R.landing_check(ctx)
+    checked = next(check for check in result["checks"] if check["id"] == row)
+    assert checked["status"] == status
+    assert (result["action"], result["reason"]) == (action, reason)
+    if status in ("flag", "unknown"):
+        assert row in {check["id"] for check in result["flags"]}
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_r3_frontier_claim_backs_then_stops_or_starts_the_frontier_after_correction(process_fixture, corrected):
+    class Claims(FakeRuntime):
+        def __init__(self):
+            super().__init__(pieces=[piece(), piece("P2", risk="high", route="frontier"), piece("P3")],
+                landings=[addendum(pieces_done=["P1", "P2"]), addendum(pieces_done=["P2"]),
+                          addendum(landing="done", pieces_done=["P3"])])
+            self.back_sends = []
+        def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
+            self.back_sends.append(message)
+            on_scope({"backend": "opencode", "after": 1})
+            return {"code": 2, "text": "The same leg is correcting its claim", "guard_refused": False}
+        def wait_back(self, sid, scope):
+            if corrected:
+                old = R.parse_addendum(self.notes["[ap:FIRSTL]"])[1]
+                self.notes["[ap:FIRSTL]"] = self.notes["[ap:FIRSTL]"].replace(old, fenced({"addendum": addendum()}), 1)
+            return 0, "The same leg landed"
+    runtime = Claims()
+    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == (0 if corrected else 3)
+    assert len(runtime.back_sends) == 1
+    assert runtime.back_sends[0].startswith("BACK from the relay\nL2: Claim only your header's pieces")
+    state = R.SeriesStore("[ap:SERIES]").read()
+    if corrected:
+        assert [s["agent"] for s in runtime.started] == ["cheap-one", "frontier", "cheap-one"]
+        assert state["legs"][1]["header"]["pieces"] == ["P2"]
+    else:
+        assert state["outcome"]["reason"] == "check_failed: addendum"
+        assert "failed again" in state["outcome"]["detail"] and len(runtime.started) == 1
+
+
+def test_r3_failed_ledger_read_flags_every_reached_ledger_row_not_a_silent_pass():
+    ctx = ledger_context()
+    ctx.ledger = R.Evidence("unknown", detail="The refreshed ledger could not be read")
+    result = R.landing_check(ctx)
+    flags = {check["id"]: check for check in result["flags"]}
+    assert {"C2", "C7", "C9", "C11"} <= flags.keys()
+    assert all(flags[row]["status"] == "unknown" for row in ("C2", "C7", "C9", "C11"))
+    assert result["action"] == "continue"
+
+
+def test_r3_audit_start_intent_recovers_after_owner_death_without_another_finder(process_fixture, monkeypatch):
+    runtime = AuditRuntime()
+    native = runtime.start_leg
+    def start(agent, socket, program, role):
+        sid = native(agent, socket, program, role)
+        if role == "finder":
+            raise OwnerDied()
+        return sid
+    runtime.start_leg = start
+    with pytest.raises(OwnerDied):
+        R.start(audit_args(), runtime=runtime)
+    store = R.SeriesStore("[ap:SERIES]")
+    assert store.read()["audit_progress"]["finder"]["phase"] == "starting"
+    store.update(lambda state: state.update(ownerPid=None, ownerStart=None))
+    runtime.start_leg = native
+    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
+    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
+    assert R.owner(store, runtime=runtime) == 0
+    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
+    assert len(runtime.started) == 1
+    assert len([name for _, name, _ in runtime.captures if name.startswith("🔬")]) == 1
+
+
+def test_r3_cancel_during_finder_allows_it_to_land_but_prevents_another_auditor_start(process_fixture):
+    runtime = AuditRuntime()
+    runtime.on_audit_wait = lambda role: R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"]))
+    assert R.start(audit_args(), runtime=runtime) == 3
+    assert R.SeriesStore("[ap:SERIES]").read()["outcome"]["reason"] == "cancelled"
+    assert [s["role"] for s in runtime.audit_started] == ["finder"]

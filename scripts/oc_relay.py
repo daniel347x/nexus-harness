@@ -350,12 +350,12 @@ def depends_on(pid: str, blocked: set[str], pieces: list[dict]) -> bool:
 #   id=oc-relay@next_seat,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Selects the next seat and its ordered piece run across frontier and pending hand-up boundaries.,
+#   comment=Selects the exact next seat and piece run with ready hand-ups frontier boundaries and transitive independent-work diversion.,
 # ]
 def next_seat(pieces: list[dict], done: set[str], *, previous: dict | None = None,
               addendum: dict | None = None, pending: dict[str, str] | None = None,
               step_up_available: bool = True) -> dict | None:
-    """§6.2's piece run and §6.4's next-seat rule, with no process or I/O."""
+    """The locked piece run, ready hand-ups and no-seat diversion, without I/O."""
     pending = dict(pending or {})
     undone = [p for p in pieces if p["id"] not in done]
     if not undone:
@@ -2227,9 +2227,13 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
         if not run["session"]:
             # Read the cast at this start's intent, just as the leg owner does.
             def claim(current):
+                if current["cancel_requested"]:
+                    return
                 run.update(phase="starting", agent=current["cast"][role], start=utc_now())
                 current["audit_progress"] = copy.deepcopy(progress)
             state = store.update(claim)
+            if state["cancel_requested"]:
+                return finish(store, runtime, "cancelled", "No further auditor was started")
             try:
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -2258,10 +2262,10 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
 #   id=oc-relay@run_audit_pair,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs the finder then the adjudicator through native seats only after complete Findings and Coverage and reads the verdict title without judging.,
+#   comment=Runs the native split pair only after complete Findings and Coverage marks failed reads unknown and reads the verdict title without judging.,
 # ]
 def run_audit_pair(store: SeriesStore, runtime: Runtime) -> int | None:
-    """Resume each completed stage, never restart a completed finder."""
+    """Continue each recorded stage; incomplete or unreadable findings never advance."""
     if (terminal := fill_audit_slots(store, runtime)) is not None:
         return terminal
     if (terminal := wait_auditor(store, runtime, "finder")) is not None:
@@ -2457,9 +2461,10 @@ def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict)
 #   id=oc-relay@start_with_fallback,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Starts through the existing seat owner and walks only the armed agent list after native refusal or a proved first-turn provider error.,
+#   comment=Uses the existing seat owner for cheap-list fallback or one frontier attempt diverting a refused step-up without trying a cheaper seat.,
 # ]
 def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
+    """Only step-down legs walk a list; a refused stronger start is deferred."""
     import oc_backend
     while True:
         state = store.read()
@@ -2538,10 +2543,10 @@ def defer_step_up(store: SeriesStore, leg: dict) -> None:
 #   id=oc-relay@prepare_next,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Prepares the next exact piece run including stronger-seat continuations pending hand-ups and independent no-seat diversion.,
+#   comment=Closes a completed series or prepares its exact next piece run with stronger continuations pending hand-ups and independent no-seat diversion.,
 # ]
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
-    """Extend the one next-socket owner; no handed-up piece returns to cheap seats."""
+    """Close the series or extend its one next-socket owner without a cheap redo."""
     state = store.read()
     if state["cancel_requested"]:
         return finish(store, runtime, "cancelled", "The running leg's landing was processed; no further start")
@@ -2901,9 +2906,10 @@ def cancel(args) -> int:
 #   id=oc-relay@resume,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Rearms from the locked state with a refreshed prompt and cast continuing landed legs or an interrupted audit without another completed-finder start.,
+#   comment=Rearms with a refreshed prompt and cast continuing landed work partial audits or a deferred audit without restarting a completed finder.,
 # ]
 def resume(args, *, runtime: Runtime | None = None) -> int:
+    """Continue the existing leg or closing phase, including an armed deferred pair."""
     runtime = runtime or Runtime()
     store = SeriesStore(args.series)
     proposed = store.read()
@@ -3152,10 +3158,10 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
 #   id=oc-relay@prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes a standalone close-short pre-screen and its paths without changing owner state or starting any seat.,
+#   comment=Publishes standalone close-short evidence including both lumped records without changing owner state or starting any seat.,
 # ]
 def prescreen(args, *, runtime: Runtime | None = None) -> int:
-    """A standalone run reads one locked snapshot and never writes series state."""
+    """Read the locked series snapshot and its saved pair record, without a state write."""
     state = SeriesStore(args.series).read()
     result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head, records=report_records(state))
     print(f"Pre-screen: {result['handle']}")
